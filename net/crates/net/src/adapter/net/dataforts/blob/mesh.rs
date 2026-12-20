@@ -2627,9 +2627,9 @@ impl MeshBlobAdapter {
     }
 
     /// Look up an open `RedexFile` for the chunk identified by
-    /// `hash`, opening (and caching) it on miss. Used by
-    /// `fetch_chunk` / `store_chunk_locked` / `chunk_exists` to
-    /// elide the per-call `chunk_channel` build, `chunk_file_config`
+    /// `hash`, opening (and caching) it on miss, which **creates** a
+    /// chunk file that does not exist: readers go through
+    /// [`Self::held_chunk_file`]. The cache is there to elide the per-call `chunk_channel` build, `chunk_file_config`
     /// (which clones `self.replication`), `Redex::open_file`'s ACL
     /// probe + replication validate + reopen-match — none of which
     /// vary across operations on the same hash.
@@ -2650,6 +2650,23 @@ impl MeshBlobAdapter {
             .map_err(|e| BlobError::Backend(format!("mesh blob: open chunk file: {}", e)))?;
         self.chunk_file_cache.lock().put(*hash, file.clone());
         Ok(file)
+    }
+
+    /// The chunk file for `hash` if this node has one, without creating
+    /// it. Peers ask for hashes of their choosing, so a probe that opened a
+    /// file for each would leave a permanent empty file (and, with
+    /// replication on, a replication runtime) per unknown hash.
+    fn held_chunk_file(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<Option<crate::adapter::net::redex::RedexFile>, BlobError> {
+        if let Some(file) = self.chunk_file_cache.lock().get(hash).cloned() {
+            return Ok(Some(file));
+        }
+        if !self.redex.has_file(&Self::chunk_channel(hash)) {
+            return Ok(None);
+        }
+        self.open_chunk_file_cached(hash).map(Some)
     }
 
     /// `RedexFileConfig` template applied to every chunk open. The
@@ -2927,19 +2944,17 @@ impl MeshBlobAdapter {
         // PERF_AUDIT §6.7 — cached open elides the per-call
         // channel name build + RedexFileConfig clone + Redex ACL
         // probe + replication validate + reopen-match.
-        let file = self.open_chunk_file_cached(hash)?;
+        let not_found = || BlobError::NotFound(format!("mesh://{}", hex32(hash)));
+        let file = self.held_chunk_file(hash)?.ok_or_else(not_found)?;
         let len = file.len() as u64;
         if len == 0 {
-            return Err(BlobError::NotFound(format!("mesh://{}", hex32(hash))));
+            return Err(not_found());
         }
         // Chunks are content-addressed single-event files; read seq 0.
         // Future variations (heat-sourced replicas with multi-event
         // append history) would walk the chain — out of scope here.
         let events = file.read_range(0, len);
-        let first = events
-            .into_iter()
-            .next()
-            .ok_or_else(|| BlobError::NotFound(format!("mesh://{}", hex32(hash))))?;
+        let first = events.into_iter().next().ok_or_else(not_found)?;
         let bytes = first.payload;
         // Defense-in-depth verification — a corrupted on-disk chunk
         // shouldn't propagate silently. The substrate verifies
@@ -4165,25 +4180,16 @@ fn hex_encode(bytes: &[u8; 32]) -> String {
 }
 
 impl MeshBlobAdapter {
-    /// Local-storage existence probe — checks the chunk file is open
-    /// with non-zero length. Sync; the `BlobAdapter::exists` async
-    /// wrapper above just routes here.
+    /// Local-storage existence probe — checks there is a chunk file with
+    /// non-zero length. Sync; the `BlobAdapter::exists` async wrapper
+    /// above just routes here.
     ///
-    /// Side effect: when the adapter is configured with
-    /// [`MeshBlobAdapter::with_replication`], the underlying
-    /// `Redex::open_file` registers the chunk channel with the
-    /// replication runtime as part of the open. A pure
-    /// "probe-without-side-effects" semantic would require a
-    /// `stat`-only path that doesn't go through `open_file`;
-    /// today, an `exists` query on a not-yet-locally-resident
-    /// hash will cause the substrate to begin advertising +
-    /// pulling that hash. Callers running long-tail existence
-    /// scans against an arbitrarily-large hash list should be
-    /// aware that the side effect compounds.
+    /// A chunk that is not here is only reported, never opened: with
+    /// [`MeshBlobAdapter::with_replication`], pulling it is what
+    /// `prefetch` is for.
     fn chunk_exists(&self, hash: &[u8; 32]) -> Result<bool, BlobError> {
         // PERF_AUDIT §6.7 — cached open.
-        let file = self.open_chunk_file_cached(hash)?;
-        Ok(!file.is_empty())
+        Ok(self.held_chunk_file(hash)?.is_some_and(|f| !f.is_empty()))
     }
 
     /// Flush every chunk file referenced by `blob_ref` to disk.
@@ -4282,6 +4288,38 @@ mod tests {
             hash,
             payload.len() as u64,
         )
+    }
+
+    /// Asking for a chunk this node does not have creates nothing, open or
+    /// on disk; a chunk stored by an earlier process is still found.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn probing_for_an_absent_chunk_creates_no_file() {
+        use crate::adapter::net::dataforts::blob::adapter::BlobAdapter;
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let redex = Arc::new(Redex::new().with_persistent_dir(dir.path()));
+            MeshBlobAdapter::new("mesh-test", redex).with_persistent(true)
+        };
+
+        let adapter = open();
+        for n in 0..8u8 {
+            let err = adapter.fetch_chunk(&[n; 32]).await.unwrap_err();
+            assert!(matches!(err, BlobError::NotFound(_)), "{err:?}");
+            assert!(!adapter.chunk_exists(&[n; 32]).unwrap());
+        }
+        assert_eq!(adapter.redex.build_count(), 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let payload = b"held".to_vec();
+        let blob = small_ref_for(&payload);
+        adapter.store(&blob, &payload).await.unwrap();
+        adapter.sync_blob(&blob).await.unwrap();
+        drop(adapter);
+
+        let reopened = open();
+        assert!(reopened.exists(&blob).await.unwrap());
+        assert_eq!(reopened.fetch(&blob).await.unwrap().as_ref(), b"held");
     }
 
     /// PERF_AUDIT §6.7 — the chunk-file handle cache MUST

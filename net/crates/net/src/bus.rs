@@ -218,6 +218,11 @@ impl Drop for IngestGuard<'_> {
     }
 }
 
+/// Drained batches (of up to 1,000 events) that can wait for a shard's batch
+/// worker. Only enough to keep the worker busy: what waits here is past the
+/// ring, so past the configured capacity and back-pressure.
+const BATCH_QUEUE: usize = 32;
+
 /// Number of cache-padded slots the in-flight counter stripes
 /// across. 32 is large enough to absorb typical core counts
 /// without collisions; small enough that the cold `sum()` path
@@ -227,13 +232,14 @@ const IN_FLIGHT_STRIPE_SLOTS: usize = 32;
 /// Striped, cache-padded `in_flight_ingests` counter. Per
 /// PERF_AUDIT §1.1 — splits the single contended `AtomicU64` into
 /// 32 cache-padded slots so each producer hits its own line.
-/// Shutdown's wait-for-zero loop sums the slots.
-struct StripedInFlight {
+/// Shutdown's wait-for-zero loop sums the slots. The C ABI counts its
+/// operations with one as well (`ffi::NetHandle`).
+pub(crate) struct StripedInFlight {
     slots: [CachePadded<AtomicU64>; IN_FLIGHT_STRIPE_SLOTS],
 }
 
 impl StripedInFlight {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
         }
@@ -244,7 +250,7 @@ impl StripedInFlight {
     /// producer thread hit the same cache line; first call
     /// derives an index from `thread::current().id()`.
     #[inline(always)]
-    fn slot_for_current_thread(&self) -> usize {
+    pub(crate) fn slot_for_current_thread(&self) -> usize {
         thread_local! {
             static SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         }
@@ -263,18 +269,23 @@ impl StripedInFlight {
     }
 
     #[inline(always)]
-    fn fetch_add_at(&self, slot: usize, n: u64) {
+    pub(crate) fn fetch_add_at(&self, slot: usize, n: u64) {
         self.slots[slot].fetch_add(n, AtomicOrdering::SeqCst);
     }
 
     #[inline(always)]
-    fn fetch_sub_at(&self, slot: usize, n: u64) {
+    pub(crate) fn fetch_sub_at(&self, slot: usize, n: u64) {
         self.slots[slot].fetch_sub(n, AtomicOrdering::SeqCst);
     }
 
     /// Sum across all slots with SeqCst loads. Cold path —
     /// shutdown's wait-for-zero + reconciliation only.
-    fn sum(&self) -> u64 {
+    ///
+    /// The slots are read one after another, which is enough for
+    /// shutdown: an operation it must wait for was counted before the
+    /// shutdown flag was set, so its slot is seen non-zero until that
+    /// operation ends, and one counted later sees the flag and backs out.
+    pub(crate) fn sum(&self) -> u64 {
         self.slots
             .iter()
             .map(|s| s.load(AtomicOrdering::SeqCst))
@@ -454,7 +465,7 @@ impl EventBus {
             std::collections::HashMap::with_capacity(config.num_shards as usize);
 
         for shard_id in 0..config.num_shards {
-            let (tx, rx) = mpsc::channel::<Vec<crate::event::InternalEvent>>(1024);
+            let (tx, rx) = mpsc::channel::<Vec<crate::event::InternalEvent>>(BATCH_QUEUE);
 
             let next_sequence = Arc::new(AtomicU64::new(0));
 
@@ -597,7 +608,7 @@ impl EventBus {
         .map_err(|e| AdapterError::Fatal(e.to_string()))?;
 
         // Step 2: spawn workers and register the sender.
-        let (tx, rx) = mpsc::channel::<Vec<crate::event::InternalEvent>>(1024);
+        let (tx, rx) = mpsc::channel::<Vec<crate::event::InternalEvent>>(BATCH_QUEUE);
 
         let next_sequence = Arc::new(AtomicU64::new(0));
 
@@ -2863,7 +2874,7 @@ fn spawn_drain_worker_for_shard(
                 // Final drain: loop until the ring buffer is empty.
                 // A single 10k batch is not enough — the ring
                 // buffer can hold up to `ring_buffer_capacity`
-                // events (default 1M) and any leftover would be
+                // events (default 65,536) and any leftover would be
                 // silently lost on shutdown.
                 //
                 // Pre-fix this broke at the first
@@ -3479,6 +3490,42 @@ mod tests {
         async fn is_healthy(&self) -> bool {
             true
         }
+    }
+
+    /// Back-pressure has to start while the backlog is still small: with the
+    /// default sizes a sink that stops took two million events per shard
+    /// first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_adapter_pushes_back_at_the_default_sizes() {
+        const STALL: Duration = Duration::from_secs(3_600);
+        let config = EventBusConfig::builder()
+            .num_shards(1)
+            .backpressure_mode(crate::config::BackpressureMode::FailProducer)
+            .adapter_timeout(STALL)
+            .build()
+            .unwrap();
+        let ring = config.ring_buffer_capacity;
+        let adapter = SlowAdapter::new(STALL, 0, || AdapterError::Fatal("unused".into()));
+        let bus = EventBus::new_with_adapter(config, Box::new(adapter))
+            .await
+            .unwrap();
+
+        let event = RawEvent::from_bytes(&b"{}"[..]);
+        let mut accepted = 0usize;
+        let mut refused = 0;
+        // Full is when a refusal stands although the drain had time to move
+        // what it still can.
+        while refused < 10 && accepted < 1_000_000 {
+            if bus.ingest_raw(event.clone()).is_ok() {
+                accepted += 1;
+                refused = 0;
+            } else {
+                refused += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        assert!(accepted >= ring, "only {accepted} of a {ring}-event ring");
+        assert!(accepted < 2 * ring, "took {accepted} events first");
     }
 
     /// BUG_AUDIT_2026_11_14 ING-03: an accepted batch feeds the shard's

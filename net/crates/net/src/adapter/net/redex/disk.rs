@@ -312,6 +312,9 @@ pub(super) struct DiskSegment {
     /// terminating on a sync error.
     #[cfg(test)]
     fail_next_sync: AtomicBool,
+    /// Test-only injection: runs at the start of the next `sync()`.
+    #[cfg(test)]
+    on_next_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only injection: when set, the next `compact_to` returns
     /// `RedexError::Io` before touching any file. Used to exercise
     /// the `sweep_retention` rollback path — verifies
@@ -733,6 +736,8 @@ impl DiskSegment {
             fail_after_dat_write: AtomicBool::new(false),
             #[cfg(test)]
             fail_next_sync: AtomicBool::new(false),
+            #[cfg(test)]
+            on_next_sync: Mutex::new(None),
             #[cfg(test)]
             fail_next_compact: AtomicBool::new(false),
             #[cfg(test)]
@@ -1396,6 +1401,13 @@ impl DiskSegment {
         if self.fail_next_sync.swap(false, Ordering::AcqRel) {
             return Err(RedexError::Io("test-injected sync failure".into()));
         }
+        #[cfg(test)]
+        {
+            let hook = self.on_next_sync.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         self.worker_dat_file
             .lock()
             .sync_all()
@@ -1431,6 +1443,13 @@ impl DiskSegment {
     #[cfg(test)]
     pub(super) fn arm_next_sync_failure(&self) {
         self.fail_next_sync.store(true, Ordering::Release);
+    }
+
+    /// Test-only: run `hook` at the start of the next `sync()`, e.g. to
+    /// stand in for a slow disk.
+    #[cfg(test)]
+    pub(super) fn on_next_sync(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_next_sync.lock() = Some(Box::new(hook));
     }
 
     /// Test-only: arm a one-shot failure on the next `compact_to`

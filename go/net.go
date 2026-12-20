@@ -100,7 +100,7 @@ type Config struct {
 	NumShards int `json:"num_shards,omitempty"`
 
 	// RingBufferCapacity is the capacity of each shard's ring buffer.
-	// Must be a power of 2. Defaults to 1048576 (1M events).
+	// Must be a power of 2. Defaults to 65536.
 	RingBufferCapacity int `json:"ring_buffer_capacity,omitempty"`
 
 	// BackpressureMode determines behavior when buffers are full.

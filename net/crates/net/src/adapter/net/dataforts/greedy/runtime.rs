@@ -1006,7 +1006,7 @@ impl GreedyRuntime {
         // acquisition covers both note_appended and the per-channel
         // bytes_resident gauge read; the metrics set runs after
         // dropping the lock so the contention window stays tight.
-        let (sweep, resident_bytes, released) = {
+        let (sweep, mut resident_bytes, released, trim) = {
             let mut cache = self.inner.cache.lock();
             let sweep = cache.note_appended(channel, payload_bytes, now);
             let resident = cache.get(channel).map(|e| e.bytes).unwrap_or(0);
@@ -1018,9 +1018,21 @@ impl GreedyRuntime {
             // file or recorded fresh references into the bucket that
             // the old eviction then drained.
             let released = self.detach_evicted_locked(&sweep.evicted);
-            (sweep, resident, released)
+            let trim = cache.due_for_trim(channel, self.inner.config.per_channel_cap_bytes);
+            (sweep, resident, released, trim)
         };
         drop(accounting);
+        // The file's retention is the per-channel cap, but nothing else
+        // sweeps it. Only a file this cache opened: one it shares is the
+        // application's to trim, by the application's retention.
+        if let Some(file) = trim {
+            if self.inner.owned_files.lock().contains_key(channel) {
+                // As in `resync_cache_bytes`.
+                let _accounting = self.inner.append_accounting.write();
+                file.sweep_retention();
+                resident_bytes = self.inner.cache.lock().resync_channel(channel);
+            }
+        }
         self.inner
             .metrics
             .for_channel(channel.as_str())
@@ -2303,6 +2315,69 @@ mod tests {
             0,
             "inline payloads must not bump refcount entries"
         );
+    }
+
+    /// One busy channel holds its own cap's worth, not the cluster's.
+    #[tokio::test]
+    async fn a_channel_is_held_to_its_own_cap() {
+        let cap = super::super::config::MIN_PER_CHANNEL_CAP_BYTES;
+        let cfg = GreedyConfig::default()
+            .with_intent_match(super::super::IntentMatchPolicy::Disabled)
+            .with_per_channel_cap_bytes(cap)
+            .with_total_cap_bytes(64 * cap);
+        let (rt, _sink) = build_runtime(cfg);
+        let chain = chain_caps_with_scope("any");
+
+        // 8 MiB in large events, then index records more than payload.
+        for (name, size, count) in [
+            ("test/cap-large", 64 * 1024, 128),
+            ("test/cap-tiny", 1, 80_000),
+        ] {
+            let channel = cn(name);
+            for _ in 0..count {
+                rt.dispatch_event(&channel, 0xAA, &chain, &vec![7u8; size])
+                    .await;
+            }
+            let cache = rt.inner.cache.lock();
+            let entry = cache.get(&channel).expect("still cached");
+            let held = entry.file.retained_bytes()
+                + entry.file.len() as u64 * crate::adapter::net::redex::REDEX_ENTRY_SIZE as u64;
+            assert!(held <= cap + cap / 8, "{name} holds {held} of {cap}");
+            assert!(held >= cap / 2, "{name} kept only {held} of {cap}");
+            assert_eq!(entry.bytes, entry.file.retained_bytes(), "{name}");
+            assert_eq!(entry.file.next_seq(), count as u64);
+        }
+        let cache = rt.inner.cache.lock();
+        let sum: u64 = cache.channels().map(|c| cache.get(c).unwrap().bytes).sum();
+        assert_eq!(cache.total_bytes(), sum);
+    }
+
+    /// A file the application opened keeps what the application's config
+    /// says, however much passes through the cache.
+    #[tokio::test]
+    async fn a_shared_file_is_not_trimmed() {
+        let cap = super::super::config::MIN_PER_CHANNEL_CAP_BYTES;
+        let cfg = GreedyConfig::default()
+            .with_intent_match(super::super::IntentMatchPolicy::Disabled)
+            .with_per_channel_cap_bytes(cap)
+            .with_total_cap_bytes(64 * cap);
+        let redex = Arc::new(Redex::new());
+        let channel = cn("test/cap-shared");
+        let small = RedexFileConfig::default().with_retention_max_bytes(1024);
+        let file = redex.open_file(&channel, small).unwrap();
+        let rt = GreedyRuntime::new(
+            cfg,
+            redex.clone(),
+            Arc::new(RecorderSink::default()) as Arc<dyn ChainTagSink>,
+            Arc::new(CapabilitySet::default()),
+            IntentRegistry::new(),
+        );
+        let chain = chain_caps_with_scope("any");
+        for _ in 0..32 {
+            rt.dispatch_event(&channel, 0xAA, &chain, &vec![7u8; 64 * 1024])
+                .await;
+        }
+        assert_eq!(file.len(), 32);
     }
 
     #[tokio::test]

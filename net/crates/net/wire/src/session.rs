@@ -212,6 +212,9 @@ pub struct NetSession {
     /// subsequent reopen. Entries are inserted on `close_stream` and
     /// lazily garbage-collected by `is_grant_quarantined` on read.
     recently_closed: DashMap<u64, Instant>,
+    /// Streams an arriving packet created since the last
+    /// [`Self::enforce_stream_cap`] pass.
+    peer_created_streams: AtomicUsize,
     /// Streams whose RECEIVE half ended locally and whose peer has
     /// not been told yet (NR2/NR4).
     ///
@@ -311,19 +314,19 @@ pub const CONTROL_STREAM_ID: u64 = u64::MAX;
 ///
 /// `DashMap::new()` sizes its shard count from the host's CPU count
 /// (four per CPU, as cache-padded locks): 8 KiB per map on a 32-thread
-/// host, two maps per session. Under `compact-buffers` (firmware, one
-/// or two cores, one thread driving the node) the count is pinned to
-/// four, the minimum that still shards, so a session's footprint does
-/// not depend on the machine.
+/// host, two maps per session. The retransmit tick locks every shard of
+/// every session each 25 ms, streams or none, so the count is what a tick
+/// costs. It is 16, what a 4-CPU host gets by default: only the threads
+/// sending to this one peer share the map. Under `compact-buffers`
+/// (firmware, one or two cores, one thread driving the node) it is four,
+/// the minimum that still shards.
 fn session_map<K: Eq + std::hash::Hash, V>() -> DashMap<K, V> {
-    #[cfg(feature = "compact-buffers")]
-    {
-        DashMap::with_shard_amount(4)
-    }
-    #[cfg(not(feature = "compact-buffers"))]
-    {
-        DashMap::new()
-    }
+    const SHARDS: usize = if cfg!(feature = "compact-buffers") {
+        4
+    } else {
+        16
+    };
+    DashMap::with_shard_amount(SHARDS)
 }
 
 impl NetSession {
@@ -370,6 +373,7 @@ impl NetSession {
             receive_lifetime_retired: AtomicBool::new(false),
             stream_epoch_counter: AtomicU64::new(1),
             recently_closed: session_map(),
+            peer_created_streams: AtomicUsize::new(0),
             receive_terminals: parking_lot::Mutex::new(Vec::new()),
             send_failed: parking_lot::Mutex::new(std::collections::HashSet::new()),
             recv_failed: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -868,10 +872,10 @@ impl NetSession {
         reliable: bool,
         mode_boundary: Option<u64>,
     ) -> dashmap::mapref::one::RefMut<'_, u64, StreamState> {
-        let stream = self
-            .streams
-            .entry(stream_id)
-            .or_insert_with(|| self.implicit_stream_state(stream_id, reliable));
+        let stream = self.streams.entry(stream_id).or_insert_with(|| {
+            self.peer_created_streams.fetch_add(1, Ordering::Relaxed);
+            self.implicit_stream_state(stream_id, reliable)
+        });
         match mode_boundary {
             // A stated boundary promotes as well as places: it is
             // the sender saying "reliable from here", which is
@@ -2464,73 +2468,7 @@ impl NetSession {
         }
 
         // Pass 2: if still over the cap, LRU-evict the oldest.
-        //
-        // The (key, last_activity) pair is captured in the same
-        // iteration that selects the victim, then `remove_if`
-        // re-checks the activity stamp atomically before
-        // removing. If a concurrent `open_stream_full` reused the
-        // same `stream_id` slot or `touch`-ed it between selection
-        // and removal, the stamp differs and we skip the eviction
-        // for this round (it'll be re-evaluated on the next sweep
-        // if the cap is still exceeded). Pre-fix the iter then
-        // remove pair was non-atomic, so a freshly-opened stream
-        // could be torn down in the gap between selection and
-        // removal — observed as "stream just opened, immediately
-        // closed" in production logs.
-        while self.streams.len() > max_streams {
-            let oldest = self
-                .streams
-                .iter()
-                .min_by_key(|e| e.value().last_activity_ns())
-                .map(|e| (*e.key(), e.value().last_activity_ns()));
-            match oldest {
-                Some((sid, expected_activity_ns)) => {
-                    let removed = self
-                        .streams
-                        .remove_if(&sid, |_, v| v.last_activity_ns() == expected_activity_ns);
-                    match removed {
-                        Some((_, state)) => {
-                            state.deactivate();
-                            self.recently_closed.insert(sid, SystemClock::now());
-                            self.retire_send_half(sid, &state);
-                            evicted += 1;
-                            // NR4: the cap branch is the sharper half
-                            // — it can take a gapped stream that is
-                            // still owed recovery, not merely one the
-                            // sender has given up on. R4-9: and it is
-                            // the branch that fires with an EMPTY
-                            // hold, because the frame whose
-                            // acceptance opened the gap is still on
-                            // its way to `hold_in_order_frame`.
-                            let discarded = self.forget_in_order_hold(&state);
-                            let accepted_undelivered =
-                                state.with_reliability(|r| r.rx_accepted_undelivered());
-                            if discarded > 0 || accepted_undelivered {
-                                self.note_receive_terminal(sid);
-                            }
-                            tracing::warn!(
-                                stream_id = format!("{:#x}", sid),
-                                reason = "cap_exceeded",
-                                total_streams = self.streams.len(),
-                                max_streams = max_streams,
-                                discarded,
-                                accepted_undelivered,
-                                "stream evicted: max_streams cap"
-                            );
-                        }
-                        None => {
-                            // The stream was touched / replaced
-                            // between selection and removal. Pick a
-                            // new victim on the next loop iteration.
-                            // Bail if the cap is no longer exceeded,
-                            // otherwise the loop terminates anyway.
-                            continue;
-                        }
-                    }
-                }
-                None => break,
-            }
-        }
+        evicted += self.evict_to_cap(max_streams);
 
         // Piggyback on this idle-stream sweep: drop any
         // `recently_closed` entry whose insertion time is past
@@ -2549,6 +2487,96 @@ impl NetSession {
             .retain(|_, inserted_at| inserted_at.elapsed() < GRANT_QUARANTINE_WINDOW);
 
         evicted
+    }
+
+    /// Evict the least recently active streams until at most `max_streams`
+    /// are left. One pass: the victims are chosen together, because
+    /// rescanning every stream for each victim made a large excess
+    /// quadratic — on the heartbeat task, ahead of the failure detector.
+    ///
+    /// Each victim is removed only if its activity stamp is still the one it
+    /// was chosen by. A stream touched or reopened in between is left alone
+    /// (a stream that was just opened must not be torn down), so the count
+    /// can stay slightly over the cap until the next pass.
+    ///
+    /// What an eviction owes the peer is described on
+    /// [`Self::evict_idle_streams`]. The cap is the sharper half of it: it
+    /// can take a gapped stream that is still owed recovery, and one whose
+    /// hold is empty only because the frame that opened the gap is still on
+    /// its way to `hold_in_order_frame` (NR4, R4-9).
+    fn evict_to_cap(&self, max_streams: usize) -> usize {
+        if self.streams.len() <= max_streams {
+            return 0;
+        }
+        let mut by_age: Vec<(u64, u64)> = self
+            .streams
+            .iter()
+            .map(|e| (e.value().last_activity_ns(), *e.key()))
+            .collect();
+        let excess = by_age.len().saturating_sub(max_streams);
+        if excess == 0 {
+            return 0;
+        }
+        if excess < by_age.len() {
+            by_age.select_nth_unstable(excess);
+            by_age.truncate(excess);
+        }
+
+        let mut evicted = 0;
+        for (chosen_at, sid) in by_age {
+            let Some((_, state)) = self
+                .streams
+                .remove_if(&sid, |_, v| v.last_activity_ns() == chosen_at)
+            else {
+                continue;
+            };
+            state.deactivate();
+            self.recently_closed.insert(sid, SystemClock::now());
+            self.retire_send_half(sid, &state);
+            evicted += 1;
+            let discarded = self.forget_in_order_hold(&state);
+            let accepted_undelivered = state.with_reliability(|r| r.rx_accepted_undelivered());
+            if discarded > 0 || accepted_undelivered {
+                self.note_receive_terminal(sid);
+            }
+            tracing::debug!(
+                stream_id = format!("{:#x}", sid),
+                reason = "cap_exceeded",
+                discarded,
+                accepted_undelivered,
+                "stream evicted: max_streams cap"
+            );
+        }
+        if evicted > 0 {
+            // One line per pass: a peer decides how many victims there are.
+            tracing::warn!(
+                reason = "cap_exceeded",
+                evicted,
+                total_streams = self.streams.len(),
+                max_streams,
+                "streams evicted: max_streams cap"
+            );
+        }
+        evicted
+    }
+
+    /// Hold the streams a peer created to `max_streams`, between the
+    /// heartbeat's passes. The receive path calls this before it lets a
+    /// packet create another one. Returns how many were evicted.
+    ///
+    /// Any packet can name a new stream id, so waiting for the next
+    /// heartbeat let one peer create as many streams as it could send
+    /// packets in the meantime. A pass costs a walk over the session's
+    /// streams, so it runs once per 1/16 of the cap rather than once per
+    /// stream: the count stays within that much of the cap, and a packet
+    /// that creates nothing pays one load.
+    pub fn enforce_stream_cap(&self, max_streams: usize) -> usize {
+        let slack = (max_streams / 16).max(1);
+        if self.peer_created_streams.load(Ordering::Relaxed) < slack {
+            return 0;
+        }
+        self.peer_created_streams.store(0, Ordering::Relaxed);
+        self.evict_to_cap(max_streams)
     }
 
     /// Get stream state (read-only)
@@ -4988,6 +5016,63 @@ mod tests {
         let evicted = session.evict_idle_streams(Duration::from_nanos(u64::MAX), 1, "test");
         assert_eq!(evicted, 2);
         assert_eq!(session.stream_count(), 1);
+    }
+
+    /// The cap pass takes the oldest streams and only those, however many
+    /// there are.
+    #[test]
+    fn cap_eviction_takes_the_oldest_streams_in_one_pass() {
+        let peer_addr: PeerAddr = PeerAddr::Udp("127.0.0.1:9999".parse().unwrap());
+        let session = NetSession::new(test_keys(), peer_addr, 4, false);
+        for sid in 0..1_000u64 {
+            session.get_or_create_stream(sid);
+        }
+        // Stamps in the reverse order of the ids, so id order is not age order.
+        for sid in 0..1_000u64 {
+            session
+                .get_stream(sid)
+                .unwrap()
+                .last_activity
+                .store(1_000_000 - sid, Ordering::Release);
+        }
+
+        let evicted = session.evict_idle_streams(Duration::from_nanos(u64::MAX), 100, "test");
+
+        assert_eq!(evicted, 900);
+        assert_eq!(session.stream_count(), 100);
+        for sid in 0..1_000u64 {
+            assert_eq!(session.get_stream(sid).is_some(), sid < 100, "stream {sid}");
+        }
+    }
+
+    /// A peer that names a new stream in every packet is held near the cap
+    /// by the receive path itself, not by the next heartbeat.
+    #[test]
+    fn streams_created_by_arriving_packets_stay_near_the_cap() {
+        const CAP: usize = 64;
+        let peer_addr: PeerAddr = PeerAddr::Udp("127.0.0.1:9999".parse().unwrap());
+        let session = NetSession::new(test_keys(), peer_addr, 4, false);
+        let mut most = 0;
+        for sid in 0..10_000u64 {
+            session.enforce_stream_cap(CAP);
+            session
+                .get_or_create_stream_for_packet(sid, false, None)
+                .touch();
+            most = most.max(session.stream_count());
+        }
+        assert!(most >= CAP, "the cap itself is usable, saw {most}");
+        assert!(most <= CAP + CAP / 16, "saw {most} streams at once");
+
+        // Packets on streams that exist never trigger a pass.
+        let pending = session.peer_created_streams.load(Ordering::Relaxed);
+        let live = *session.streams.iter().next().unwrap().key();
+        for _ in 0..1_000 {
+            session.get_or_create_stream_for_packet(live, false, None);
+        }
+        assert_eq!(
+            session.peer_created_streams.load(Ordering::Relaxed),
+            pending
+        );
     }
 
     /// Regression for BUG_AUDIT_2026_04_30_CORE.md #105: pre-fix

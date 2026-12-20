@@ -969,6 +969,25 @@ impl Redex {
         self.files.get(name).map(|r| r.clone())
     }
 
+    /// Whether opening `name` would find a file rather than create one: it
+    /// is open here, or the persistent directory holds it.
+    ///
+    /// For callers that probe for files they do not own, which
+    /// [`Self::open_file`] would create. A directory that cannot be read
+    /// counts as present, so that the open reports why.
+    pub fn has_file(&self, name: &ChannelName) -> bool {
+        if self.files.contains_key(name) {
+            return true;
+        }
+        #[cfg(feature = "redex-disk")]
+        if let Some(base) = self.persistent_dir.as_ref() {
+            return super::disk::channel_dir(base, name)
+                .try_exists()
+                .unwrap_or(true);
+        }
+        false
+    }
+
     /// Close and remove a file. Outstanding tail streams receive
     /// `RedexError::Closed`. No-op if no file is open under `name`.
     /// If the channel had a replication runtime spawned, the runtime

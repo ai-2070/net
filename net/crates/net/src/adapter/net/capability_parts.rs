@@ -464,24 +464,32 @@ impl PartKey {
 /// Verified parts, bounded, oldest out.
 #[derive(Debug, Default)]
 struct Dedup {
-    seen: HashMap<PartKey, u64>,
+    /// By origin, so a failed peer's parts are forgotten without walking
+    /// everyone's.
+    seen: HashMap<u64, HashMap<PartKey, u64>>,
     order: VecDeque<(PartKey, u64)>,
     next: u64,
 }
 
 impl Dedup {
     fn contains(&self, key: &PartKey) -> bool {
-        self.seen.contains_key(key)
+        self.seen
+            .get(&key.origin)
+            .is_some_and(|parts| parts.contains_key(key))
     }
 
     fn insert(&mut self, key: PartKey) {
         self.next += 1;
-        self.seen.insert(key, self.next);
+        self.seen
+            .entry(key.origin)
+            .or_default()
+            .insert(key, self.next);
         self.order.push_back((key, self.next));
         while self.order.len() > PART_DEDUP_CAPACITY {
             if let Some((old, seq)) = self.order.pop_front() {
-                if self.seen.get(&old) == Some(&seq) {
-                    self.seen.remove(&old);
+                let newest = self.seen.get(&old.origin).and_then(|p| p.get(&old));
+                if newest == Some(&seq) {
+                    self.forget(&old);
                 }
             }
         }
@@ -491,13 +499,18 @@ impl Dedup {
     /// dropped as a duplicate (the receiver marks a part missing again
     /// when the partial entry it fed expires).
     fn forget(&mut self, key: &PartKey) {
-        self.seen.remove(key);
+        if let Some(parts) = self.seen.get_mut(&key.origin) {
+            parts.remove(key);
+            if parts.is_empty() {
+                self.seen.remove(&key.origin);
+            }
+        }
     }
 
     /// Forget every part of `origin`, so its next copies verify again (and
     /// a direct one pins again) instead of dropping as duplicates.
     fn forget_origin(&mut self, origin: u64) {
-        self.seen.retain(|key, _| key.origin != origin);
+        self.seen.remove(&origin);
     }
 }
 
@@ -898,6 +911,23 @@ impl RepairState {
 
 type RevisionKey = (StreamId, u64, u32);
 
+/// Delivering peers by stream and then `(era, revision)`
+/// ([`RepairClient::deliverers`]).
+type Deliverers = HashMap<StreamId, BTreeMap<(u64, u32), Vec<u64>>>;
+
+/// The peers that delivered parts of revision `key`, then those that
+/// delivered parts of its era by revision (so a peer can come twice).
+fn delivered_by(deliverers: &Deliverers, key: RevisionKey) -> impl Iterator<Item = u64> + '_ {
+    let (stream, era, revision) = key;
+    let revisions = deliverers.get(&stream);
+    let own = revisions.and_then(|r| r.get(&(era, revision)));
+    let of_era = revisions
+        .into_iter()
+        .flat_map(move |r| r.range((era, 0)..=(era, u32::MAX)))
+        .map(|(_, peers)| peers);
+    own.into_iter().chain(of_era).flatten().copied()
+}
+
 /// What the relay cache holds of one `Want` ([`PartCache::lookup`]).
 #[derive(Debug, Default)]
 struct CacheLookup {
@@ -1007,8 +1037,10 @@ struct Inner {
 /// ([`org`]), which asks with sealed `Want`s instead of cleartext ones.
 #[derive(Debug, Default)]
 pub(super) struct RepairClient {
-    /// Delivering peers per revision, first delivery first.
-    deliverers: HashMap<RevisionKey, Vec<u64>>,
+    /// Delivering peers, first delivery first, by stream and then by
+    /// `(era, revision)`: a lookup reads one stream's revisions, not every
+    /// origin's.
+    deliverers: Deliverers,
     repairs: HashMap<RevisionKey, RepairState>,
     /// Per repair source, a mirror of the serve budget it answers this
     /// node under ([`REPAIR_SERVE_BUDGET_PER_SEC`]): the repair client
@@ -1782,6 +1814,15 @@ impl CapabilityParts {
             inner
                 .parts_origins
                 .retain(|_, expiry| u64::from(*expiry) > now_secs);
+            // An origin that departed leaves these two as well: it is bound
+            // again by its next direct part, and has nothing to revive.
+            let (held, store) = (&inner.parts_origins, &inner.store);
+            inner
+                .direct_origins
+                .retain(|origin| held.contains_key(origin) || store.is_complete(*origin).is_some());
+            inner
+                .awaiting_revival
+                .retain(|origin| store.entry_count(*origin) > 0);
         }
         let mono = now.mono_ms;
         inner
@@ -2052,7 +2093,9 @@ impl RepairClient {
         self.activity.insert(stream, now_ms);
         let peers = self
             .deliverers
-            .entry((stream, header.era, header.revision))
+            .entry(stream)
+            .or_default()
+            .entry((header.era, header.revision))
             .or_default();
         if !peers.contains(&from) && peers.len() < MAX_DELIVERERS {
             peers.push(from);
@@ -2078,8 +2121,13 @@ impl RepairClient {
             .streams()
             .filter_map(|stream| receiver.era(stream).map(|(era, _)| (stream, era)))
             .collect();
-        let current = |key: &RevisionKey| live.get(&key.0) == Some(&key.1);
-        self.deliverers.retain(|key, _| current(key));
+        self.deliverers.retain(|stream, revisions| {
+            let Some(current) = live.get(stream) else {
+                return false;
+            };
+            revisions.retain(|(era, _), _| era == current);
+            !revisions.is_empty()
+        });
         self.activity.retain(|stream, _| live.contains_key(stream));
     }
 
@@ -2114,28 +2162,17 @@ impl RepairClient {
         has_session: &dyn Fn(u64) -> bool,
         extra_sources: &[u64],
     ) -> Vec<u64> {
-        let (stream, era, _) = key;
         let mut sources: Vec<u64> = Vec::new();
         let mut push = |peer: u64| {
             if peer != waiter && !sources.contains(&peer) {
                 sources.push(peer);
             }
         };
-        if let Some(peers) = self.deliverers.get(&key) {
-            peers.iter().copied().for_each(&mut push);
-        }
-        let mut era_peers: Vec<(&RevisionKey, &Vec<u64>)> = self
-            .deliverers
-            .iter()
-            .filter(|((s, e, _), _)| *s == stream && *e == era)
-            .collect();
-        era_peers.sort_by_key(|(key, _)| key.2);
-        for (_, peers) in era_peers {
-            peers.iter().copied().for_each(&mut push);
-        }
+        delivered_by(&self.deliverers, key).for_each(&mut push);
         extra_sources.iter().copied().for_each(&mut push);
-        if has_session(stream.origin) {
-            push(stream.origin);
+        let origin = key.0.origin;
+        if has_session(origin) {
+            push(origin);
         }
         sources
     }
@@ -2245,18 +2282,7 @@ impl RepairClient {
                         sources.push(peer);
                     }
                 };
-                if let Some(peers) = self.deliverers.get(&key) {
-                    peers.iter().copied().for_each(&mut push);
-                }
-                let mut era_peers: Vec<(&RevisionKey, &Vec<u64>)> = self
-                    .deliverers
-                    .iter()
-                    .filter(|((s, era, _), _)| *s == stream && *era == revision.era)
-                    .collect();
-                era_peers.sort_by_key(|(key, _)| key.2);
-                for (_, peers) in era_peers {
-                    peers.iter().copied().for_each(&mut push);
-                }
+                delivered_by(&self.deliverers, key).for_each(&mut push);
                 extra_sources.iter().copied().for_each(&mut push);
                 if has_session(stream.origin) {
                     push(stream.origin);

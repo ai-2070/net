@@ -135,7 +135,7 @@ mesh.close_stream(&stream)?;
 **Lifecycle.**
 
 - `StreamState` carries a `last_activity_ns` timestamp refreshed on every send and receive.
-- The `MeshNode` heartbeat loop periodically evicts streams idle longer than `MeshNodeConfig::stream_idle_timeout` (default 5 min) and enforces the `max_streams` cap (default 4096) via LRU eviction, both logged (`reason=idle_timeout` or `reason=cap_exceeded`).
+- The `MeshNode` heartbeat loop periodically evicts streams idle longer than `MeshNodeConfig::stream_idle_timeout` (default 5 min) and enforces the `max_streams` cap (default 4096) via LRU eviction, both logged (`reason=idle_timeout` or `reason=cap_exceeded`). The receive path enforces the same cap as packets create streams, so a peer that names a new stream id in every packet stays within 1/16 of it.
 
 **Ordering contract.**
 

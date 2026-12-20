@@ -312,7 +312,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = tokio::time::sleep(d) => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "Interval fsync failed; continuing"
@@ -342,7 +342,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = task_signal.notified() => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "EveryN fsync failed; tail may be unsynced"
@@ -369,7 +369,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = tokio::time::sleep(period) => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "IntervalOrBytes (timer) fsync failed; continuing"
@@ -377,7 +377,7 @@ impl RedexFile {
                                 }
                             }
                             _ = task_signal.notified() => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "IntervalOrBytes (bytes) fsync failed; continuing"
@@ -407,7 +407,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = task_signal.notified() => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "IntervalOrBytes (bytes) fsync failed; continuing"
@@ -1439,37 +1439,46 @@ impl RedexFile {
         out
     }
 
-    /// Read the events from `start` that cover the first `bytes` bytes of
+    /// Read the events from `start` that cover the first `bytes.end` bytes of
     /// `[start, end)`, each costing its payload's size plus
-    /// `per_event_overhead`: the event that reaches `bytes` is the last one read. Where
-    /// [`Self::read_range_limited`] stops before the budget is exceeded, this
-    /// stops once it is met, for a caller that wants a byte range.
+    /// `per_event_overhead`: the event that reaches `bytes.end` is the last one
+    /// read. Where [`Self::read_range_limited`] stops before the budget is
+    /// exceeded, this stops once it is met, for a caller that wants a byte
+    /// range.
+    ///
+    /// An event that begins before `bytes.start` is not checked against its
+    /// checksum: a caller reading the range piece by piece had it checked by
+    /// the piece it began in, and checking it again for every piece hashed a
+    /// large event once per piece.
     pub(super) fn read_range_covering(
         &self,
         start: u64,
         end: u64,
-        bytes: u64,
+        bytes: std::ops::Range<u64>,
         per_event_overhead: u64,
     ) -> Vec<RedexEvent> {
         let mut state = self.inner.state.lock();
         let lo = state.index.partition_point(|e| e.seq < start);
         let mut covered: u64 = 0;
-        let entries: Vec<RedexEntry> = state.index[lo..]
-            .iter()
-            .take_while(|e| {
-                let wanted = e.seq < end && covered < bytes;
-                covered = covered
-                    .saturating_add(u64::from(e.payload_size()))
-                    .saturating_add(per_event_overhead);
-                wanted
-            })
-            .copied()
-            .collect();
-        let segment = &mut state.segment;
-        entries
-            .iter()
-            .filter_map(|entry| materialize(entry, segment))
-            .collect()
+        let FileState { index, segment, .. } = &mut *state;
+        let mut out = Vec::new();
+        for entry in &index[lo..] {
+            if entry.seq >= end || covered >= bytes.end {
+                break;
+            }
+            out.extend(if covered < bytes.start {
+                load_payload(entry, segment).map(|payload| RedexEvent {
+                    entry: *entry,
+                    payload,
+                })
+            } else {
+                materialize(entry, segment)
+            });
+            covered = covered
+                .saturating_add(u64::from(entry.payload_size()))
+                .saturating_add(per_event_overhead);
+        }
+        out
     }
 
     /// Read a single event by sequence. Returns `None` when `seq`
@@ -1711,14 +1720,9 @@ impl RedexFile {
             .iter()
             .skip(drop)
             .map(|entry| {
-                #[allow(unused_mut)] // mut is used only on the redex-disk path
                 let mut e = *entry;
-                #[cfg(feature = "redex-disk")]
-                {
-                    if !e.is_inline() && self.inner.disk.is_some() {
-                        e.payload_offset =
-                            (e.payload_offset as u64).saturating_sub(dat_base) as u32;
-                    }
+                if !e.is_inline() {
+                    e.payload_offset = (e.payload_offset as u64).saturating_sub(dat_base) as u32;
                 }
                 e
             })
@@ -1734,10 +1738,9 @@ impl RedexFile {
         state.chain = new_chain;
         state.chain_anchor = new_chain_anchor;
         state.segment.evict_prefix_to(dat_base);
-        #[cfg(feature = "redex-disk")]
-        if self.inner.disk.is_some() {
-            state.segment.rebase_to_zero();
-        }
+        // In-memory files too: offsets are `u32`, so a base that only grew
+        // would end the file after 4 GiB of lifetime payload.
+        state.segment.rebase_to_zero();
 
         // `state` drops at the end of the function — all
         // subsequent appenders see the post-compaction layout.
@@ -1830,9 +1833,20 @@ impl RedexFile {
             // index-first-segment-second sequence, which left the
             // index referencing payload offsets the segment no
             // longer carried on a hypothetical evict panic.
-            let new_index: Vec<RedexEntry> = state.index[drop_count..].to_vec();
+            let new_index: Vec<RedexEntry> = state.index[drop_count..]
+                .iter()
+                .map(|entry| {
+                    let mut e = *entry;
+                    if !e.is_inline() {
+                        e.payload_offset =
+                            (e.payload_offset as u64).saturating_sub(dat_base) as u32;
+                    }
+                    e
+                })
+                .collect();
             let new_timestamps: Vec<u64> = state.timestamps[drop_count..].to_vec();
             state.segment.evict_prefix_to(dat_base);
+            state.segment.rebase_to_zero();
             state.index = new_index;
             state.timestamps = new_timestamps;
         }
@@ -1983,6 +1997,15 @@ impl RedexFile {
         self.same_instance(other)
     }
 
+    /// Test-only: flip the last live payload byte, behind its checksum.
+    #[cfg(test)]
+    pub(super) fn corrupt_last_payload_byte_for_test(&self) {
+        let mut state = self.inner.state.lock();
+        state.segment.with_bytes_for_test_mut(|bytes| {
+            *bytes.last_mut().expect("a live payload") ^= 1;
+        });
+    }
+
     /// Whether two handles are the same file instance (not merely the
     /// same name: a closed-and-reopened channel is another instance).
     pub(crate) fn same_instance(&self, other: &RedexFile) -> bool {
@@ -2037,12 +2060,10 @@ impl std::fmt::Debug for RedexFile {
 /// returning `None` (same channel `materialize` already uses for
 /// "couldn't construct an event" signals).
 fn materialize(entry: &RedexEntry, segment: &mut HeapSegment) -> Option<RedexEvent> {
-    let payload = if entry.is_inline() {
-        Bytes::copy_from_slice(&entry.inline_payload()?)
-    } else {
-        segment.read(entry.payload_offset as u64, entry.payload_len)?
-    };
+    let payload = load_payload(entry, segment)?;
 
+    #[cfg(test)]
+    PAYLOAD_BYTES_CHECKED.with(|n| n.set(n.get() + payload.len() as u64));
     let stored = entry.checksum();
     let computed = super::entry::payload_checksum(&payload);
     if stored != computed {
@@ -2059,6 +2080,35 @@ fn materialize(entry: &RedexEntry, segment: &mut HeapSegment) -> Option<RedexEve
         entry: *entry,
         payload,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test witness: payload bytes [`materialize`] hashed on this thread.
+    pub(super) static PAYLOAD_BYTES_CHECKED: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// An entry's payload as stored, not checked against its checksum.
+fn load_payload(entry: &RedexEntry, segment: &mut HeapSegment) -> Option<Bytes> {
+    if entry.is_inline() {
+        Some(Bytes::copy_from_slice(&entry.inline_payload()?))
+    } else {
+        segment.read(entry.payload_offset as u64, entry.payload_len)
+    }
+}
+
+/// Fsync from a background task. The call blocks for as long as the disk
+/// takes, so on a multi-threaded runtime it first hands the worker's other
+/// tasks to another thread. A current-thread runtime has none to hand them
+/// to.
+#[cfg(feature = "redex-disk")]
+fn sync_from_worker(disk: &DiskSegment) -> Result<(), RedexError> {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::current().runtime_flavor() {
+        RuntimeFlavor::CurrentThread => disk.sync(),
+        _ => tokio::task::block_in_place(|| disk.sync()),
+    }
 }
 
 fn notify_watchers(watchers: &mut Vec<TailWatcher>, event: &RedexEvent) {
@@ -2085,13 +2135,11 @@ fn notify_watchers(watchers: &mut Vec<TailWatcher>, event: &RedexEvent) {
 /// Convert a segment offset to the `u32` field that lives in
 /// `RedexEntry::payload_offset`. Returns
 /// `Err(SegmentOffsetOverflow { offset })` if the absolute segment
-/// offset has passed `u32::MAX` — this can only happen on a
-/// persistent file whose lifetime heap bytes (append + eviction +
-/// re-append) have crossed the 4 GB threshold. The segment itself
-/// caps at 3 GB live, so this fires on `base_offset` growth, not
-/// live-data growth. The right long-term fix is a sweep-time offset
-/// renormalization (v2); until then we surface the overflow instead
-/// of silently truncating.
+/// offset has passed `u32::MAX`. The segment caps at 3 GB live, and
+/// every eviction (`try_sweep_retention`, `skip_to`) rebases the
+/// survivors to offset 0, on disk and in memory alike, so this is not
+/// expected to fire. If it does, the overflow is surfaced instead of
+/// silently truncated.
 #[inline]
 fn offset_to_u32(offset: u64) -> Result<u32, RedexError> {
     u32::try_from(offset).map_err(|_| RedexError::SegmentOffsetOverflow { offset })
@@ -2597,8 +2645,8 @@ mod tests {
         }
         // Ten events at 8 + 12 bytes each.
         assert_eq!(f.read_range_limited(0, 50, 200, 12).len(), 10);
-        assert_eq!(f.read_range_covering(0, 50, 200, 12).len(), 10);
-        assert_eq!(f.read_range_covering(0, 50, 201, 12).len(), 11);
+        assert_eq!(f.read_range_covering(0, 50, 0..200, 12).len(), 10);
+        assert_eq!(f.read_range_covering(0, 50, 0..201, 12).len(), 11);
         assert_eq!(f.retained_bytes(), 400);
     }
 
@@ -2772,6 +2820,54 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].entry.seq, 7);
         assert_eq!(events[2].entry.seq, 9);
+    }
+
+    /// An entry's offset is a `u32`. The sweep used to rebase it for
+    /// disk-backed files only, so an in-memory file stopped accepting
+    /// appends after 4 GiB of lifetime payload, however little was live.
+    #[test]
+    fn retention_rebases_an_in_memory_file() {
+        let f = RedexFile::new(
+            ChannelName::new("t-mem-rebase").unwrap(),
+            RedexFileConfig::default().with_retention_max_events(2),
+        );
+        f.append(b"first").unwrap();
+        f.append(b"second").unwrap();
+        // Put the file just short of the end of the offset space, as 4 GiB
+        // of appends and sweeps would have.
+        {
+            let mut state = f.inner.state.lock();
+            let shift = u32::MAX - 64;
+            state.segment.force_base_offset(shift as u64);
+            for e in state.index.iter_mut() {
+                e.payload_offset += shift;
+            }
+        }
+        f.append(b"third").unwrap();
+        f.sweep_retention();
+        assert_eq!(f.inner.state.lock().segment.base_offset(), 0);
+
+        let big = vec![7u8; 128];
+        assert_eq!(f.append(&big).unwrap(), 3);
+        let events = f.read_range(0, 100);
+        let payloads: Vec<&[u8]> = events.iter().map(|e| e.payload.as_ref()).collect();
+        assert_eq!(payloads, [b"second".as_ref(), b"third", &big]);
+    }
+
+    /// The same for a replica that skips ahead.
+    #[test]
+    fn skip_to_rebases_the_segment() {
+        let f = make_file("skip/rebase");
+        f.append(b"gone").unwrap();
+        f.inner
+            .state
+            .lock()
+            .segment
+            .force_base_offset(u32::MAX as u64 - 8);
+        f.skip_to(10).unwrap();
+        assert_eq!(f.inner.state.lock().segment.base_offset(), 0);
+        assert_eq!(f.append(&[1u8; 64]).unwrap(), 10);
+        assert_eq!(f.read_range(0, 100)[0].payload.as_ref(), &[1u8; 64]);
     }
 
     #[test]
@@ -3438,6 +3534,33 @@ mod tests {
             "50 notifies arriving while worker is parked must coalesce \
              into exactly 1 worker sync"
         );
+        f.close().unwrap();
+    }
+
+    /// A slow disk holds up the file's fsync, not the runtime: with one
+    /// async worker and its fsync stuck, other tasks still run.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_background_fsync_does_not_hold_an_async_worker() {
+        let dir = tmp_persistent_dir("fsync_slow_disk");
+        let f = make_persistent_with_policy("fsync/slow", &dir, super::FsyncPolicy::EveryN(1));
+        let disk = f.disk().expect("persistent file has disk").clone();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (stuck, is_stuck) = tokio::sync::oneshot::channel();
+        disk.on_next_sync(move || {
+            let _ = stuck.send(());
+            let _ = held.recv();
+        });
+        f.append(b"x").unwrap();
+        let wait = std::time::Duration::from_secs(5);
+        tokio::time::timeout(wait, is_stuck)
+            .await
+            .expect("the worker syncs")
+            .unwrap();
+
+        let other = tokio::time::timeout(wait, tokio::spawn(async { 7 })).await;
+        release.send(()).unwrap();
+        assert_eq!(other.expect("another task runs meanwhile").unwrap(), 7);
         f.close().unwrap();
     }
 

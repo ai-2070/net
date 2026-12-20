@@ -32,7 +32,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use crate::adapter::net::channel::ChannelName;
-use crate::adapter::net::redex::RedexFile;
+use crate::adapter::net::redex::{RedexFile, REDEX_ENTRY_SIZE};
+
+/// What retention counts of a file holding `payload_bytes` of payload.
+fn footprint_of(file: &RedexFile, payload_bytes: u64) -> u64 {
+    payload_bytes.saturating_add(file.len() as u64 * REDEX_ENTRY_SIZE as u64)
+}
 
 /// One per-channel cache entry.
 pub struct GreedyCacheEntry {
@@ -48,6 +53,9 @@ pub struct GreedyCacheEntry {
     /// Bytes appended to this cache file since registration.
     /// Upper bound on retained bytes (retention may evict).
     pub bytes: u64,
+    /// `bytes` plus the index record of each event: what retention
+    /// holds against the per-channel cap.
+    footprint: u64,
     /// Most-recently-observed `origin_hash` for the chain this
     /// cache entry holds. Set on first cache-write and refreshed
     /// on each subsequent observation. Used by the data-gravity
@@ -217,9 +225,34 @@ impl GreedyCacheRegistry {
         for entry in self.entries.values_mut() {
             let on_disk = entry.file.retained_bytes();
             entry.bytes = on_disk;
+            entry.footprint = footprint_of(&entry.file, on_disk);
             new_total = new_total.saturating_add(on_disk);
         }
         self.total_bytes = new_total;
+    }
+
+    /// `channel`'s file, if what it holds is past `cap_bytes` by an eighth
+    /// and so is due a retention sweep. A sweep walks the file's index, so
+    /// it is worth one per so many bytes, not one per event.
+    pub fn due_for_trim(&self, channel: &ChannelName, cap_bytes: u64) -> Option<RedexFile> {
+        let entry = self.entries.get(channel)?;
+        (entry.footprint > cap_bytes.saturating_add(cap_bytes / 8)).then(|| entry.file.clone())
+    }
+
+    /// [`Self::resync_bytes_from_files`] for one channel. Returns its byte
+    /// count, 0 if it is not cached.
+    pub fn resync_channel(&mut self, channel: &ChannelName) -> u64 {
+        let Some(entry) = self.entries.get_mut(channel) else {
+            return 0;
+        };
+        let retained = entry.file.retained_bytes();
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(entry.bytes)
+            .saturating_add(retained);
+        entry.bytes = retained;
+        entry.footprint = footprint_of(&entry.file, retained);
+        retained
     }
 
     /// Cluster-wide cap.
@@ -295,6 +328,7 @@ impl GreedyCacheRegistry {
             // the registry's accounting.
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
             prev.bytes = 0;
+            prev.footprint = 0;
             prev.file = file;
             prev.last_read = now;
             prev.lru_pos = new_pos;
@@ -309,6 +343,7 @@ impl GreedyCacheRegistry {
                 file,
                 last_read: now,
                 bytes: 0,
+                footprint: 0,
                 origin_hash: 0,
                 lru_pos: new_pos,
             },
@@ -382,6 +417,10 @@ impl GreedyCacheRegistry {
             return EvictionSweep::default();
         };
         entry.bytes = entry.bytes.saturating_add(payload_bytes);
+        entry.footprint = entry
+            .footprint
+            .saturating_add(payload_bytes)
+            .saturating_add(REDEX_ENTRY_SIZE as u64);
         self.total_bytes = self.total_bytes.saturating_add(payload_bytes);
 
         self.evict_until_under_cap()

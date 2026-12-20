@@ -22,6 +22,10 @@ use super::envelope::IntoRedexPayload;
 use super::error::CortexAdapterError;
 use super::meta::EVENT_META_SIZE;
 
+/// How many events the fold task takes from a backlog before it lets other
+/// tasks run.
+const CATCHUP_YIELD_EVENTS: usize = 64;
+
 /// Process-wide cap on in-flight RYW waits across every
 /// `CortexAdapter` in the process. `CortexAdapterConfig::ryw_inflight_cap`
 /// bounds per-adapter; this caps the total. Operators running
@@ -995,7 +999,16 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
                                         break 'catchup None;
                                     }
                                     let mut halted = false;
-                                    for event in events {
+                                    for (i, event) in events.into_iter().enumerate() {
+                                        // A backlog can be the whole log,
+                                        // and no await below is ever
+                                        // pending: let the worker's other
+                                        // tasks in. It is still READ at
+                                        // once, so a retention sweep cannot
+                                        // take the rest of it meanwhile.
+                                        if i > 0 && i % CATCHUP_YIELD_EVENTS == 0 {
+                                            tokio::task::yield_now().await;
+                                        }
                                         if handle_event(
                                             &inner_task,
                                             &mut fold,
@@ -2518,6 +2531,41 @@ mod tests {
             "fold task must stay alive after recovering from tail lag",
         );
         assert_eq!(adapter.fold_errors(), 0);
+    }
+
+    /// Opening on a long log does not keep the worker until the log is
+    /// folded.
+    #[tokio::test(flavor = "current_thread")]
+    async fn catch_up_lets_other_tasks_run() {
+        const EVENTS: u64 = 50 * CATCHUP_YIELD_EVENTS as u64;
+        let redex = Redex::new();
+        let name = cn("cortex/catch-up-yields");
+        let file = redex
+            .open_file(&name, RedexFileConfig::default().with_tail_buffer_size(4))
+            .unwrap();
+        for _ in 0..EVENTS {
+            file.append(b"").unwrap();
+        }
+        let adapter = CortexAdapter::<u64>::open(
+            &redex,
+            &name,
+            RedexFileConfig::default(), // ignored on reopen
+            CortexAdapterConfig::default(),
+            CountFold,
+            0u64,
+        )
+        .unwrap();
+
+        // On this one thread, every look at a half-folded state is a turn
+        // the fold task gave up.
+        let mut partial = 0;
+        while *adapter.state().read() < EVENTS {
+            if *adapter.state().read() > 0 {
+                partial += 1;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(partial >= 40, "only {partial} turns in {EVENTS} events");
     }
 
     /// BUG_AUDIT_2026_11_14 PERSIST-04: a from-beginning materializer on a

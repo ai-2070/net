@@ -339,8 +339,10 @@ pub struct NetHandle {
     shutting_down: std::sync::atomic::AtomicBool,
     /// Number of in-flight FFI operations (excluding shutdown itself).
     /// `net_shutdown` spins until this drops to zero (with a deadline)
-    /// before reading `bus` / `runtime` to call shutdown.
-    active_ops: std::sync::atomic::AtomicU32,
+    /// before reading `bus` / `runtime` to call shutdown. Striped by
+    /// thread: every call counts itself in and out, and on one counter
+    /// producers on several threads would take turns at its cache line.
+    active_ops: crate::bus::StripedInFlight,
     /// Set to `true` after `net_shutdown` has consumed `bus` /
     /// `runtime` via `ManuallyDrop::take`. A second `net_shutdown`
     /// call observes this and returns `Success` without re-taking
@@ -368,6 +370,8 @@ const FFI_SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 /// RAII guard that increments `active_ops` on creation and decrements on drop.
 struct FfiOpGuard<'a> {
     handle: &'a NetHandle,
+    /// The `active_ops` slot this op was counted in.
+    slot: usize,
 }
 
 impl<'a> FfiOpGuard<'a> {
@@ -385,29 +389,24 @@ impl<'a> FfiOpGuard<'a> {
     /// if `shutting_down` was reset somehow, an op that would touch the
     /// already-taken `ManuallyDrop` fields is rejected.
     fn try_enter(handle: &'a NetHandle) -> Option<Self> {
-        handle
-            .active_ops
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let slot = handle.active_ops.slot_for_current_thread();
+        handle.active_ops.fetch_add_at(slot, 1);
         if handle
             .shutting_down
             .load(std::sync::atomic::Ordering::SeqCst)
             || handle.bus_taken.load(std::sync::atomic::Ordering::SeqCst)
         {
-            handle
-                .active_ops
-                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            handle.active_ops.fetch_sub_at(slot, 1);
             None
         } else {
-            Some(Self { handle })
+            Some(Self { handle, slot })
         }
     }
 }
 
 impl Drop for FfiOpGuard<'_> {
     fn drop(&mut self) {
-        self.handle
-            .active_ops
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.handle.active_ops.fetch_sub_at(self.slot, 1);
     }
 }
 
@@ -815,7 +814,7 @@ fn create_with_config(runtime: Runtime, config: EventBusConfig) -> *mut NetHandl
         bus: std::mem::ManuallyDrop::new(bus),
         runtime: std::mem::ManuallyDrop::new(runtime),
         shutting_down: std::sync::atomic::AtomicBool::new(false),
-        active_ops: std::sync::atomic::AtomicU32::new(0),
+        active_ops: crate::bus::StripedInFlight::new(),
         bus_taken: std::sync::atomic::AtomicBool::new(false),
         shutdown_completed: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1534,11 +1533,7 @@ pub unsafe extern "C" fn net_shutdown(handle: *mut NetHandle) -> c_int {
         let deadline = std::time::Instant::now() + FFI_SHUTDOWN_DEADLINE;
         let mut drained = false;
         loop {
-            if handle_ref
-                .active_ops
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == 0
-            {
+            if handle_ref.active_ops.sum() == 0 {
                 drained = true;
                 break;
             }
@@ -2204,6 +2199,48 @@ mod tests {
             first, second,
             "net_version must return the same static pointer on every call"
         );
+    }
+
+    /// Operations are counted per thread and shutdown sums the counts: it
+    /// has to see every operation in flight, whichever thread it is on.
+    #[test]
+    fn shutdown_waits_for_operations_on_every_thread() {
+        let config = CString::new(r#"{"num_shards":1,"ring_buffer_capacity":1024}"#).unwrap();
+        let handle = unsafe { net_init(config.as_ptr()) };
+        assert!(!handle.is_null());
+        // SAFETY: the box behind a `NetHandle` is never freed.
+        let node: &'static NetHandle = unsafe { &*handle };
+
+        const THREADS: usize = 8;
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ops: Vec<_> = (0..THREADS)
+            .map(|i| {
+                let (entered, ended) = (entered.clone(), ended.clone());
+                std::thread::spawn(move || {
+                    let op = enter_ffi_op(node).expect("not shutting down");
+                    entered.wait();
+                    entered.wait(); // counted
+                    std::thread::sleep(std::time::Duration::from_millis(20 * i as u64));
+                    ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(op);
+                })
+            })
+            .collect();
+        entered.wait();
+        assert_eq!(node.active_ops.sum(), THREADS as u64);
+        entered.wait();
+
+        let code = unsafe { net_shutdown(handle) };
+        assert_eq!(code, c_int::from(NetError::Success));
+        assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), THREADS);
+        for op in ops {
+            op.join().unwrap();
+        }
+
+        let refused = enter_ffi_op(node).err().expect("shut down");
+        assert_eq!(refused, c_int::from(NetError::ShuttingDown));
+        assert_eq!(node.active_ops.sum(), 0, "a refused call counts itself out");
     }
 
     /// Build a `ConsumeResponse` with the given raw event payloads —

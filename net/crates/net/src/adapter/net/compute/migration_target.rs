@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -113,9 +113,13 @@ impl TargetMigrationState {
 struct CompletedTargetState {
     orchestrator_node: u64,
     replayed_through: u64,
-    #[allow(dead_code)]
     completed_at: Instant,
 }
+
+/// How long a [`CompletedTargetState`] is kept. A lost `ActivateAck` is
+/// retried within seconds; an hour is far past any orchestrator that is
+/// still asking.
+const COMPLETED_RECORD_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// Scalar inputs for [`MigrationTargetHandler::restore_snapshot`]. Bundled
 /// into a struct to keep the call site under the "too many arguments"
@@ -156,7 +160,8 @@ pub struct MigrationTargetHandler {
     /// Completed migrations retained for ActivateAck idempotency. A
     /// retried `ActivateTarget` after a lost `ActivateAck` looks up the
     /// stored `(orchestrator_node, replayed_through)` and re-sends the
-    /// same ack instead of failing with `DaemonNotFound`.
+    /// same ack instead of failing with `DaemonNotFound`. Records older
+    /// than [`COMPLETED_RECORD_TTL`] go when the next migration completes.
     completed: DashMap<u64, CompletedTargetState>,
 }
 
@@ -494,6 +499,8 @@ impl MigrationTargetHandler {
     /// `DaemonNotFound` gap on `activate()` retries.
     pub fn complete(&self, daemon_origin: u64) -> Result<(), MigrationError> {
         use dashmap::mapref::entry::Entry;
+        self.completed
+            .retain(|_, done| done.completed_at.elapsed() < COMPLETED_RECORD_TTL);
         match self.migrations.entry(daemon_origin) {
             Entry::Occupied(occ) => {
                 let completion = {
@@ -1112,6 +1119,46 @@ mod tests {
     /// the audit (#141) this was a minor unbounded leak — one
     /// `CompletedTargetState` per affected daemon, accumulating
     /// indefinitely.
+    /// A daemon that migrated in long ago leaves no record behind; one that
+    /// just did is still there for a retried `ActivateTarget`.
+    #[test]
+    fn completed_records_expire() {
+        let reg = Arc::new(DaemonRegistry::new());
+        let handler = MigrationTargetHandler::new(reg);
+        let migrate_in = || {
+            let kp = EntityKeypair::generate();
+            let origin = kp.origin_hash();
+            let snapshot = make_snapshot(&kp, 0, 0);
+            handler
+                .restore_snapshot(
+                    RestoreContext {
+                        daemon_origin: origin,
+                        snapshot: &snapshot,
+                        source_node: 0x1111,
+                        orchestrator_node: 0x2222,
+                    },
+                    kp.clone(),
+                    || Box::new(AccumDaemon { total: 0 }),
+                    DaemonHostConfig::default(),
+                )
+                .unwrap();
+            handler.complete(origin).unwrap();
+            origin
+        };
+        let old = migrate_in();
+        let recent = migrate_in();
+        // `Instant` may not reach an hour back on a host just booted.
+        let Some(long_ago) = Instant::now().checked_sub(COMPLETED_RECORD_TTL) else {
+            return;
+        };
+        handler.completed.get_mut(&old).unwrap().completed_at = long_ago;
+
+        let new = migrate_in();
+        assert!(!handler.completed.contains_key(&old));
+        assert!(handler.activate(recent).is_ok());
+        assert!(handler.activate(new).is_ok());
+    }
+
     #[test]
     fn abort_clears_completed_idempotency_record() {
         let reg = Arc::new(DaemonRegistry::new());

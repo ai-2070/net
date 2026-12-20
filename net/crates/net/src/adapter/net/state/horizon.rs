@@ -43,6 +43,11 @@ pub struct ObservedHorizon {
     entries: HashMap<u64, u64>,
     /// Logical time (incremented on each observation).
     logical_time: u64,
+    /// The 64-bit filter over `entries`' origins ([`Self::encode`]).
+    /// Origins are only ever added, so it is kept as they are: hashing
+    /// every origin again for each event cost more the longer the holder
+    /// lived.
+    encoded: u64,
 }
 
 impl ObservedHorizon {
@@ -60,7 +65,11 @@ impl ObservedHorizon {
     /// builds. The `merge` path at line 75 uses the same
     /// convention.
     pub fn observe(&mut self, origin_hash: u64, sequence: u64) {
-        let entry = self.entries.entry(origin_hash).or_insert(0);
+        let encoded = &mut self.encoded;
+        let entry = self.entries.entry(origin_hash).or_insert_with(|| {
+            *encoded |= HorizonEncoder::bloom_bits_for_origin(origin_hash);
+            0
+        });
         if sequence > *entry {
             *entry = sequence;
             self.logical_time = self.logical_time.saturating_add(1);
@@ -119,6 +128,7 @@ impl ObservedHorizon {
                 *entry = seq;
             }
         }
+        self.encoded |= other.encoded;
         // `saturating_add` so a pathological u64::MAX logical clock
         // on either side doesn't panic in debug or wrap in release.
         // Unreachable in practice but consistent with `observe()`'s
@@ -202,13 +212,10 @@ impl HorizonEncoder {
         (1u64 << p1) | (1u64 << p2) | (1u64 << p3)
     }
 
-    /// Encode a full horizon into 8 bytes (a 64-bit bloom filter).
+    /// Encode a full horizon into 8 bytes (a 64-bit bloom filter). O(1):
+    /// the horizon keeps its filter up to date.
     pub fn encode(horizon: &ObservedHorizon) -> u64 {
-        let mut bloom: u64 = 0;
-        for &origin_hash in horizon.entries.keys() {
-            bloom |= Self::bloom_bits_for_origin(origin_hash);
-        }
-        bloom
+        horizon.encoded
     }
 
     /// Check if an origin_hash is possibly in a compressed horizon.
@@ -267,6 +274,29 @@ mod tests {
         assert!(h.has_observed(0xAAAA, 5));
         assert!(h.has_observed(0xAAAA, 10));
         assert!(!h.has_observed(0xAAAA, 11));
+    }
+
+    /// The filter is kept as origins are added, so it has to stay what
+    /// hashing every origin gives, whichever way they came in.
+    #[test]
+    fn the_kept_filter_matches_one_built_from_every_origin() {
+        fn rebuilt(h: &ObservedHorizon) -> u64 {
+            h.entries.keys().fold(0, |bloom, &origin| {
+                bloom | HorizonEncoder::bloom_bits_for_origin(origin)
+            })
+        }
+        let mut a = ObservedHorizon::new();
+        let mut b = ObservedHorizon::new();
+        for i in 0..6u64 {
+            a.observe(0xA000 + i, i); // the first at sequence 0
+            a.observe(0xA000 + i, i + 7);
+            assert_eq!(a.encode(), rebuilt(&a));
+            b.observe(0xB000 + i, i);
+        }
+        a.merge(&b);
+        assert_eq!(a.entity_count(), 12);
+        assert_eq!(a.encode(), rebuilt(&a));
+        assert_eq!(a.clone().encode(), rebuilt(&a));
     }
 
     /// Regression for BUG_AUDIT_2026_04_30_CORE.md #140:

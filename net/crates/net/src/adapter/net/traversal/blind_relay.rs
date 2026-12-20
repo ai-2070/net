@@ -60,7 +60,7 @@
 //! is claimed to cross proxies or TLS-inspecting middleboxes: it is plain TCP,
 //! carrying the same end-to-end ciphertext.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -570,6 +570,9 @@ pub struct RelayCore {
     config: RelayConfig,
     state: Mutex<State>,
     stats: RelayStats,
+    /// Test witness: signatures checked.
+    #[cfg(test)]
+    verifications: AtomicU64,
 }
 
 impl RelayCore {
@@ -582,6 +585,8 @@ impl RelayCore {
             config,
             state: Mutex::new(State::default()),
             stats: RelayStats::default(),
+            #[cfg(test)]
+            verifications: AtomicU64::new(0),
         })
     }
 
@@ -642,10 +647,16 @@ impl RelayCore {
                 let fresh = [bucket, bucket.saturating_sub(1)]
                     .iter()
                     .any(|b| self.nonce(from, &entity, *b) == nonce);
-                let signed = entity
-                    .verify_bytes(&register_message(&nonce, from, &entity), &signature)
-                    .is_ok();
-                if !fresh || !signed {
+                // In this order: a stale or made-up nonce costs two hashes,
+                // not a signature check.
+                let proven = fresh && {
+                    #[cfg(test)]
+                    self.verifications.fetch_add(1, Ordering::Relaxed);
+                    entity
+                        .verify_bytes(&register_message(&nonce, from, &entity), &signature)
+                        .is_ok()
+                };
+                if !proven {
                     return self.refuse(from, Refusal::BadProof);
                 }
                 let id = registration_id(&entity);
@@ -847,6 +858,9 @@ impl RelayCore {
 
     /// Expire registrations (and their channels), idle channels and stale
     /// pending splices.
+    ///
+    /// Nothing is forwarded meanwhile, so a pass over live state compares
+    /// timestamps and looks nothing up.
     pub fn sweep(&self, now: Instant) {
         let mut s = self.state.lock();
         let State {
@@ -856,13 +870,30 @@ impl RelayCore {
         } = &mut *s;
         let stale = self.config.splice_accept_wait * 2;
         pending_splices.retain(|_, (_, opened)| now.duration_since(*opened) < stale);
-        registrations.retain(|_, r| r.expires > now);
-        channels.retain(|_, c| {
-            registrations.contains_key(&c.id)
-                && now.duration_since(c.last_seen) < self.config.channel_idle
+        let mut expired = HashSet::new();
+        registrations.retain(|id, r| {
+            let live = r.expires > now;
+            if !live {
+                expired.insert(*id);
+            }
+            live
         });
-        for reg in registrations.values_mut() {
-            reg.channels.retain(|ch| channels.contains_key(ch));
+        // Registrations that outlive one of their channels.
+        let mut shrunk = HashSet::new();
+        channels.retain(|_, c| {
+            if !expired.is_empty() && expired.contains(&c.id) {
+                return false;
+            }
+            let live = now.duration_since(c.last_seen) < self.config.channel_idle;
+            if !live {
+                shrunk.insert(c.id);
+            }
+            live
+        });
+        for id in shrunk {
+            if let Some(reg) = registrations.get_mut(&id) {
+                reg.channels.retain(|ch| channels.contains_key(ch));
+            }
         }
     }
 
@@ -898,6 +929,10 @@ fn unix_now() -> u64 {
 
 /// How long a new TCP connection may take to send its preamble.
 const PREAMBLE_WAIT: Duration = Duration::from_secs(5);
+/// The UDP socket's buffers: what arrives while the relay is busy (it has one
+/// receive loop, which also runs [`RelayCore::sweep`]) waits here. The OS
+/// default, 64 to 208 KiB, holds a few hundred datagrams.
+const UDP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// Offer resend interval while a joiner waits.
 const OFFER_RESEND: Duration = Duration::from_millis(1_000);
 
@@ -954,6 +989,10 @@ impl BlindRelay {
             let port = listener.local_addr()?.port();
             match UdpSocket::bind(SocketAddr::new(addr.ip(), port)).await {
                 Ok(socket) => {
+                    // As much as the OS grants; a relay with less still works.
+                    let options = socket2::SockRef::from(&socket);
+                    let _ = options.set_recv_buffer_size(UDP_BUFFER_BYTES);
+                    let _ = options.set_send_buffer_size(UDP_BUFFER_BYTES);
                     return Ok(Self {
                         shared: Arc::new(Shared {
                             socket: Arc::new(socket),
@@ -1938,6 +1977,63 @@ mod tests {
             decoded(relay.handle(device, &proof, 1_000, now)).1,
             Message::Registered { .. }
         ));
+        assert_eq!(
+            relay.verifications.load(Ordering::Relaxed),
+            2,
+            "only the two with a fresh nonce cost a signature check"
+        );
+    }
+
+    /// An idle channel goes and gives its registration the room back; the
+    /// registration's other channel, and another registration's, stay.
+    #[test]
+    fn a_sweep_drops_only_idle_channels() {
+        let config = RelayConfig {
+            max_channels_per_registration: 2,
+            registration_ttl: Duration::from_secs(600),
+            ..RelayConfig::default()
+        };
+        let idle = config.channel_idle;
+        let relay = RelayCore::new(config).unwrap();
+        let start = Instant::now();
+        let joiner = addr("203.0.113.9:40000");
+        let kps = [EntityKeypair::generate(), EntityKeypair::generate()];
+        let bind = |kp: &EntityKeypair, at: Instant| {
+            let id = registration_id(kp.entity_id());
+            match decoded(relay.handle(joiner, &Message::Bind { id }.encode(), 1_000, at)).1 {
+                Message::Bound { channel, .. } => Ok(channel),
+                other => Err(other),
+            }
+        };
+        register(&relay, &kps[0], addr("198.51.100.7:5000"), start);
+        register(&relay, &kps[1], addr("198.51.100.8:5000"), start);
+        let quiet = bind(&kps[0], start).unwrap();
+        let busy = bind(&kps[0], start).unwrap();
+        let other = bind(&kps[1], start).unwrap();
+        assert_eq!(
+            bind(&kps[0], start),
+            Err(Message::Refused(Refusal::Capacity))
+        );
+
+        let later = start + idle;
+        let send = |channel: u32, at: Instant| {
+            let payload = b"x".to_vec();
+            relay.handle(
+                joiner,
+                &Message::Data { channel, payload }.encode(),
+                1_000,
+                at,
+            )
+        };
+        let before = later - Duration::from_secs(1);
+        assert_ne!(send(busy, before), Action::Drop);
+        assert_ne!(send(other, before), Action::Drop);
+        relay.sweep(later);
+
+        assert_eq!(relay.sizes(), (2, 2));
+        assert_eq!(send(quiet, later), Action::Drop);
+        assert_ne!(send(busy, later), Action::Drop);
+        assert!(bind(&kps[0], later).is_ok(), "the room came back");
     }
 
     #[test]

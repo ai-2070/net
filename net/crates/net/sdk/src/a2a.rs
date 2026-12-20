@@ -51,6 +51,7 @@
 //! its cross-version note is on the variant.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -757,6 +758,15 @@ fn retention_of(e: &Entry, default: u64) -> u64 {
     e.retention_secs.unwrap_or(default)
 }
 
+/// Whether `e` is a terminal record past its retention at `now`.
+fn is_retired(e: &Entry, default: u64, now: u64) -> bool {
+    e.state.is_terminal() && now.saturating_sub(e.updated_at) > retention_of(e, default)
+}
+
+/// How often [`TaskRegistry::reserve`] walks the table for records past
+/// their retention.
+const RETIRED_SWEEP_SECS: u64 = 10;
+
 /// Who submitted a task.
 ///
 /// A task id is a **name, not a bearer capability**: it is
@@ -1198,6 +1208,8 @@ fn release_reservation(
 pub struct TaskRegistry {
     inner: Arc<Mutex<HashMap<(TaskOwner, String), Entry>>>,
     hook: Option<TerminalHook>,
+    /// When [`Self::reserve`] last walked the table (unix seconds).
+    swept_at: Arc<AtomicU64>,
 }
 
 impl TaskRegistry {
@@ -1252,8 +1264,9 @@ impl TaskRegistry {
     /// Two different owners may use the same task id without interfering:
     /// entries are keyed by the pair.
     ///
-    /// Also evicts terminal records past their retention (per-entry
-    /// override, else [`TERMINAL_RECORD_TTL_SECS`]; see
+    /// A terminal record past its retention (per-entry override, else
+    /// [`TERMINAL_RECORD_TTL_SECS`]) is not an entry the owner still has.
+    /// Every 10 seconds at most, this also evicts all such records (see
     /// [`Self::evict_terminal`]) so a long-lived executor's table doesn't
     /// grow without bound; [`Self::forget`] remains the immediate path.
     pub fn reserve(
@@ -1265,10 +1278,19 @@ impl TaskRegistry {
         let key = (owner, id.clone());
         let mut map = self.inner.lock();
         let now = now_secs();
-        map.retain(|_, e| {
-            !e.state.is_terminal()
-                || now.saturating_sub(e.updated_at) <= retention_of(e, TERMINAL_RECORD_TTL_SECS)
-        });
+        // Only the entry asked about has to be judged now; walking the
+        // table on every submission cost more the busier the executor was.
+        // A clock that stepped back sweeps too.
+        let swept_at = self.swept_at.load(Ordering::Relaxed);
+        if now.abs_diff(swept_at) >= RETIRED_SWEEP_SECS {
+            self.swept_at.store(now, Ordering::Relaxed);
+            map.retain(|_, e| !is_retired(e, TERMINAL_RECORD_TTL_SECS, now));
+        } else if map
+            .get(&key)
+            .is_some_and(|e| is_retired(e, TERMINAL_RECORD_TTL_SECS, now))
+        {
+            map.remove(&key);
+        }
         if let Some(existing) = map.get(&key) {
             if existing.brief != brief {
                 return Err(SubmitRejection::IdReusedForDifferentBrief { task_id: id });
@@ -1452,15 +1474,13 @@ impl TaskRegistry {
     /// with a [`AdmissionTicket::with_retention`] override uses it;
     /// everything else uses `ttl_secs`. In-flight tasks (including
     /// unlaunched reservations) are never touched.
-    /// [`Self::reserve`] runs this automatically with
+    /// [`Self::reserve`] does this now and then with
     /// [`TERMINAL_RECORD_TTL_SECS`]; exposed for callers that want a tighter
-    /// housekeeping schedule than "on the next submission".
+    /// housekeeping schedule than that.
     pub fn evict_terminal(&self, ttl_secs: u64, now: u64) -> usize {
         let mut map = self.inner.lock();
         let before = map.len();
-        map.retain(|_, e| {
-            !e.state.is_terminal() || now.saturating_sub(e.updated_at) <= retention_of(e, ttl_secs)
-        });
+        map.retain(|_, e| !is_retired(e, ttl_secs, now));
         before - map.len()
     }
 }
@@ -2363,6 +2383,50 @@ mod tests {
             "a terminal state was announced more than once"
         );
         assert!(reg.forget(TaskOwner::Local, &done));
+    }
+
+    /// The table is walked now and then, but a record past its retention is
+    /// gone for its own id at once.
+    #[tokio::test]
+    async fn a_retired_id_can_be_submitted_again_before_the_table_is_walked() {
+        let reg = TaskRegistry::new();
+        let finish = |prompt: &'static str| {
+            let reg = reg.clone();
+            async move {
+                let brief = TaskBrief::new(prompt);
+                let id = reg
+                    .submit(TaskOwner::Local, brief, completing_executor())
+                    .expect("submit");
+                wait_terminal(&reg, &id).await;
+                let mut map = reg.inner.lock();
+                let entry = map.get_mut(&(TaskOwner::Local, id.clone())).unwrap();
+                entry.updated_at -= TERMINAL_RECORD_TTL_SECS + 1;
+                id
+            }
+        };
+        let first = finish("first").await;
+        let second = finish("second").await;
+        reg.swept_at.store(now_secs(), Ordering::Relaxed);
+
+        // Another brief under the retired id: new work, not a reuse.
+        let mut again = TaskBrief::new("another");
+        again.task_id = first.clone();
+        assert!(matches!(
+            reg.reserve(TaskOwner::Local, again),
+            Ok(Admission::Reserved(_))
+        ));
+        assert!(reg.status(TaskOwner::Local, &second).is_some());
+
+        // Once the walk is due, any submission retires the rest.
+        reg.swept_at
+            .store(now_secs() - RETIRED_SWEEP_SECS, Ordering::Relaxed);
+        reg.submit(
+            TaskOwner::Local,
+            TaskBrief::new("later"),
+            completing_executor(),
+        )
+        .expect("submit");
+        assert!(reg.status(TaskOwner::Local, &second).is_none());
     }
 
     #[tokio::test]

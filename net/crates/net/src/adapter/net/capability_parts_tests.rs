@@ -86,6 +86,105 @@ fn refresh_part(kp: &EntityKeypair, header: &PartHeader) -> Vec<u8> {
     sign(kp, encode_refresh_part(header).expect("encode"))
 }
 
+#[test]
+fn the_dedup_forgets_one_origin_and_keeps_its_bound() {
+    let mut dedup = Dedup::default();
+    for origin in 1..=3 {
+        for part in 0..10 {
+            dedup.insert(key(origin, 0, part));
+        }
+    }
+    dedup.forget_origin(2);
+    assert!(dedup.contains(&key(1, 0, 4)));
+    assert!(!dedup.contains(&key(2, 0, 4)));
+    assert!(dedup.contains(&key(3, 0, 4)));
+
+    // Seen again after being forgotten: the older record of the same part
+    // leaving the window does not take the newer one with it.
+    dedup.insert(key(2, 0, 4));
+    for n in 0..PART_DEDUP_CAPACITY as u32 - 1 {
+        dedup.insert(key(9, n >> 16, n as u16));
+    }
+    assert_eq!(dedup.order.len(), PART_DEDUP_CAPACITY);
+    assert!(dedup.contains(&key(2, 0, 4)), "the newer record stands");
+    assert!(!dedup.contains(&key(1, 0, 4)), "left the window");
+    assert!(!dedup.seen.contains_key(&3), "an empty origin is dropped");
+    assert!(dedup.contains(&key(9, 1, 7)));
+}
+
+/// An origin that went away for good leaves no per-origin state behind.
+#[test]
+fn a_departed_origin_leaves_the_per_origin_sets() {
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let kp = EntityKeypair::generate();
+    let origin = kp.entity_id().node_id();
+    let bytes = records_part(&kp, &header(&kp, era(), 0, 0, 1), &[node_entry()]);
+    feed(&parts, origin, &bytes, at(0)).expect("taken");
+    parts.housekeeping(at(0), &fold, &no_session, true);
+    parts.on_origin_failed(origin);
+    parts.housekeeping(
+        Now {
+            mono_ms: 2_000,
+            unix_ms: unix_ms() + 2_000,
+        },
+        &fold,
+        &no_session,
+        true,
+    );
+    {
+        let inner = parts.inner.lock();
+        assert!(inner.direct_origins.contains(&origin), "still held");
+        assert!(inner.awaiting_revival.contains(&origin), "still held");
+    }
+
+    // Past the entries' expiry (300 s), over a few passes.
+    for secs in 400..404u64 {
+        let now = Now {
+            mono_ms: secs * 1_000,
+            unix_ms: unix_ms() + secs * 1_000,
+        };
+        parts.housekeeping(now, &fold, &no_session, true);
+    }
+    let inner = parts.inner.lock();
+    assert!(inner.direct_origins.is_empty());
+    assert!(inner.awaiting_revival.is_empty());
+}
+
+/// Sources come from the stream's own era, the revision asked about first
+/// and the others by revision, whatever else the node has heard.
+#[test]
+fn the_sources_of_a_revision_are_its_own_streams_and_eras() {
+    let (a, b) = (EntityKeypair::generate(), EntityKeypair::generate());
+    let stream = |kp: &EntityKeypair| StreamId {
+        origin: kp.entity_id().node_id(),
+        scope: 0,
+    };
+    let mut repair = RepairClient::default();
+    let mut note = |kp: &EntityKeypair, era: u64, revision: u32, from: u64| {
+        repair.note_taken(stream(kp), &header(kp, era, revision, 0, 1), from, 0);
+    };
+    note(&a, 2, 5, 15);
+    note(&a, 2, 3, 13);
+    note(&a, 2, 4, 14);
+    note(&a, 2, 4, 13);
+    note(&a, 1, 4, 99); // another era
+    note(&a, 3, 4, 98); // another era
+    note(&b, 2, 4, 97); // another origin
+
+    let sources =
+        |key: RevisionKey, waiter: u64| repair.pull_sources(key, waiter, &no_session, &[]);
+    assert_eq!(sources((stream(&a), 2, 4), 0), [14, 13, 15]);
+    assert_eq!(
+        sources((stream(&a), 2, 4), 14),
+        [13, 15],
+        "never the waiter"
+    );
+    assert_eq!(sources((stream(&a), 2, 9), 0), [13, 14, 15]);
+    assert_eq!(sources((stream(&a), 7, 4), 0), [0u64; 0]);
+    assert_eq!(sources((stream(&b), 2, 4), 0), [97]);
+}
+
 /// What the handler does with a part short of the mesh: admit, verify,
 /// ingest. `None` when it was not admitted.
 fn feed(parts: &CapabilityParts, from: u64, bytes: &[u8], now: Now) -> Option<Ingest> {

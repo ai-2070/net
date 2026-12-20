@@ -95,19 +95,16 @@ use super::protocol::{self, EventFrame, PacketFlags, HEADER_SIZE, MAGIC, TAG_SIZ
 /// receiver in lockstep.
 const PACKET_WIRE_OVERHEAD: usize = HEADER_SIZE + TAG_SIZE;
 
-/// Drainer wake interval for the pending-stream-grants queue. The
+/// Fallback wake interval for the pending-stream-grants drainer. The
 /// receive path enqueues `(peer_node_id, stream_id) → total_consumed`
-/// on every accepted packet and notifies the drainer; the drainer
-/// also self-wakes on this interval as a safety net so a single
-/// inbound packet whose Notify fires during a contention race still
-/// gets emitted within bounded time. Grants are authoritative —
-/// every emission carries the receiver's full `total_consumed` —
-/// so the slight delay between enqueue and emission only affects
-/// freshness, not correctness. 1 ms keeps the worst-case
-/// backpressure-clearing latency well under the SDK's
-/// `send_with_retry` initial 5 ms backoff. See T1.1 in
+/// on every accepted packet and then notifies the drainer, whose
+/// `Notify` stores that permit if the drainer is busy, so no grant
+/// waits for this interval. It bounds how long the drainer takes to
+/// see a shutdown that was signalled between its check and its wait
+/// (`notify_waiters` stores nothing). It was 1 ms, about a thousand
+/// wakeups a second on every idle node. See T1.1 in
 /// `PERF_AUDIT_2026_05_19_NRPC.md`.
-const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
+const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Tick interval for the timeout-driven retransmit loop (STREAM_RETRANSMIT
 /// D-4). Half the reliability RTO (`ReliableStream::DEFAULT_RTO`, 50 ms)
@@ -2351,7 +2348,58 @@ struct RetainedChain {
 /// token-gated or not. A cleanup that read the membership's generation
 /// before deciding to evict recognises a re-subscribe accepted after its
 /// check (CHAN-02).
-type SubscriptionGenerations = DashMap<(u64, ChannelHash), u64>;
+type SubscriptionGenerations = SubscriptionMap<u64>;
+
+/// What the node keeps per membership `(node_id, channel_hash)`, held by
+/// peer so that a failed peer's memberships go without visiting everyone
+/// else's.
+struct SubscriptionMap<V> {
+    by_peer: DashMap<u64, HashMap<ChannelHash, V>>,
+}
+
+impl<V> SubscriptionMap<V> {
+    fn new() -> Self {
+        Self {
+            by_peer: DashMap::new(),
+        }
+    }
+
+    fn insert(&self, (node_id, channel): (u64, ChannelHash), value: V) {
+        self.by_peer
+            .entry(node_id)
+            .or_default()
+            .insert(channel, value);
+    }
+
+    fn get(
+        &self,
+        (node_id, channel): &(u64, ChannelHash),
+    ) -> Option<dashmap::mapref::one::MappedRef<'_, u64, HashMap<ChannelHash, V>, V>> {
+        self.by_peer
+            .get(node_id)?
+            .try_map(|channels| channels.get(channel))
+            .ok()
+    }
+
+    fn remove(&self, (node_id, channel): &(u64, ChannelHash)) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut peer) = self.by_peer.entry(*node_id) {
+            peer.get_mut().remove(channel);
+            if peer.get().is_empty() {
+                peer.remove();
+            }
+        }
+    }
+
+    /// Drop every membership of `node_id`.
+    fn remove_peer(&self, node_id: u64) {
+        self.by_peer.remove(&node_id);
+    }
+
+    /// Memberships held, over all peers.
+    fn len(&self) -> usize {
+        self.by_peer.iter().map(|channels| channels.len()).sum()
+    }
+}
 
 /// Source of [`SubscriptionGenerations`] values.
 static NEXT_SUBSCRIPTION_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -2396,7 +2444,7 @@ fn evict_subscription_unless_replaced(
     inspected: Option<u64>,
     guard: &AuthGuard,
     roster: &SubscriberRoster,
-    subscriber_chains: &DashMap<(u64, ChannelHash), RetainedChain>,
+    subscriber_chains: &SubscriptionMap<RetainedChain>,
     subscription_generations: &SubscriptionGenerations,
     membership_fence: &DashMap<(u64, ChannelHash), MembershipFence>,
 ) -> bool {
@@ -3092,6 +3140,8 @@ struct DispatchCtx {
     /// handshake responder completes here).
     packet_pool_size: usize,
     default_reliable: bool,
+    /// Streams one session may hold ([`MeshNodeConfig::max_streams`]).
+    max_streams: usize,
     /// Idle/heartbeat window for an established session. Used by the
     /// routed-handshake rotation gate to refuse swapping a live
     /// session's keys until the existing session has gone silent for
@@ -3406,7 +3456,7 @@ struct DispatchCtx {
     /// current time + revocation so an expired or revoked credential
     /// gets the subscriber evicted without the peer re-presenting.
     /// Entries are dropped on unsubscribe / roster removal.
-    subscriber_chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>>,
+    subscriber_chains: Arc<SubscriptionMap<RetainedChain>>,
     /// The generation of every accepted subscription (CHAN-02); see
     /// [`SubscriptionGenerations`].
     subscription_generations: Arc<SubscriptionGenerations>,
@@ -5726,7 +5776,7 @@ impl MembershipFailure {
 /// this comment got backwards.
 fn evict_failed_peer_channel_state(
     node_id: u64,
-    subscriber_chains: &DashMap<(u64, ChannelHash), RetainedChain>,
+    subscriber_chains: &SubscriptionMap<RetainedChain>,
     #[cfg(feature = "cortex")] rpc_reply_subscriptions: &dashmap::DashMap<
         (u64, u64),
         ReplySubscription,
@@ -5741,7 +5791,7 @@ fn evict_failed_peer_channel_state(
         rpc_corrective_announced,
         rpc_peer_failure_gen,
     );
-    subscriber_chains.retain(|(nid, _), _| *nid != node_id);
+    subscriber_chains.remove_peer(node_id);
 }
 
 /// Forget that we subscribed to `node_id`'s reply channels, so the next
@@ -6163,7 +6213,7 @@ fn sweep_expired_subscribers(
     token_cache: Option<&Arc<TokenCache>>,
     peer_entity_ids: &DashMap<u64, EntityId>,
     channel_configs: Option<&Arc<ChannelConfigRegistry>>,
-    subscriber_chains: &DashMap<(u64, ChannelHash), RetainedChain>,
+    subscriber_chains: &SubscriptionMap<RetainedChain>,
     subscription_generations: &SubscriptionGenerations,
     membership_fence: &DashMap<(u64, ChannelHash), MembershipFence>,
 ) {
@@ -15699,7 +15749,7 @@ pub struct MeshNode {
     /// Verified subscribe token chains, keyed by `(node_id,
     /// channel_hash)`. Shared with `MeshNode`; see the field of the
     /// same name there.
-    subscriber_chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>>,
+    subscriber_chains: Arc<SubscriptionMap<RetainedChain>>,
     /// Shared with `MeshNode`; see the field of the same name there.
     subscription_generations: Arc<SubscriptionGenerations>,
     /// This node's own publish credentials, keyed by `channel_hash`.
@@ -16296,10 +16346,11 @@ impl MeshNode {
         // a failed peer never sends, and the sweep can't reclaim them
         // (it only visits peers still in `peer_entity_ids`, which the
         // callback below clears).
-        let subscriber_chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>> =
-            Arc::new(DashMap::new());
+        let subscriber_chains: Arc<SubscriptionMap<RetainedChain>> =
+            Arc::new(SubscriptionMap::new());
         let subscriber_chains_failure = subscriber_chains.clone();
-        let subscription_generations: Arc<SubscriptionGenerations> = Arc::new(DashMap::new());
+        let subscription_generations: Arc<SubscriptionGenerations> =
+            Arc::new(SubscriptionMap::new());
         let subscription_generations_failure = subscription_generations.clone();
         // Hoisted out of the `Self { .. }` literal so the failure
         // closure — which runs before `Self` exists — can hold a clone
@@ -16750,7 +16801,7 @@ impl MeshNode {
                     // alive again, which then reinstalls it (slice 1).
                     capability_parts_failure.on_origin_failed(node_id);
                     if failure_applies() {
-                        subscription_generations_failure.retain(|(nid, _), _| *nid != node_id);
+                        subscription_generations_failure.remove_peer(node_id);
                         evict_failed_peer_channel_state(
                             node_id,
                             &subscriber_chains_failure,
@@ -31422,6 +31473,7 @@ impl MeshNode {
             tx_progress: self.tx_progress.clone(),
             packet_pool_size: self.config.packet_pool_size,
             default_reliable: self.config.default_reliable,
+            max_streams: self.config.max_streams,
             session_timeout: self.config.session_timeout,
             busy_liveness: self.session_rotation_defer_window(),
             roster: self.roster.clone(),
@@ -37251,6 +37303,7 @@ impl MeshNode {
             ) {
                 return InboundDisposition::Drop;
             }
+            session.enforce_stream_cap(ctx.max_streams);
             let stream = session.get_or_create_stream_for_packet(
                 stream_id,
                 ctx.default_reliable || reliable_pkt,
@@ -37550,15 +37603,10 @@ impl MeshNode {
 
         tokio::spawn(async move {
             while !shutdown.load(Ordering::Acquire) {
-                // Wait for either a fresh enqueue or the drain
-                // interval, whichever fires first. The interval
-                // wake is a safety net for the case where a Notify
-                // signal raced ahead of the enqueue itself (Notify
-                // has sticky-permits semantics, so a `notify_one`
-                // followed by another `notify_one` before any
-                // `.notified()` await collapses to a single wake —
-                // a borderline-pathological case but worth covering
-                // since the cost is just a 1 ms sleep).
+                // Wait for a fresh enqueue. The receive path notifies
+                // after it inserts, so permits that collapse into one
+                // wake still find every entry in the map below. The
+                // interval is for shutdown (see the constant).
                 tokio::select! {
                     _ = notify.notified() => {}
                     _ = tokio::time::sleep(STREAM_GRANT_DRAIN_INTERVAL) => {}
@@ -74324,7 +74372,7 @@ mod membership_failure_tests {
         const FAILED: u64 = 0xF0;
         const HEALTHY: u64 = 0xB0;
 
-        let chains: DashMap<(u64, ChannelHash), RetainedChain> = DashMap::new();
+        let chains: SubscriptionMap<RetainedChain> = SubscriptionMap::new();
         #[cfg(feature = "cortex")]
         let replies: dashmap::DashMap<(u64, u64), ReplySubscription> = dashmap::DashMap::new();
 
@@ -74381,6 +74429,12 @@ mod membership_failure_tests {
             chains.get(&(HEALTHY, 1)).is_some(),
             "a healthy peer's state must survive another peer's failure"
         );
+        assert_eq!(chains.len(), 1);
+        chains.remove(&(HEALTHY, 1));
+        assert!(
+            chains.by_peer.is_empty(),
+            "a peer's last membership takes the peer's entry with it"
+        );
 
         #[cfg(feature = "cortex")]
         {
@@ -74436,7 +74490,7 @@ mod membership_failure_tests {
     #[test]
     fn a_subscribe_spanning_a_failure_observes_a_generation_change() {
         const TARGET: u64 = 0xC0FFEE;
-        let chains: DashMap<(u64, ChannelHash), RetainedChain> = DashMap::new();
+        let chains: SubscriptionMap<RetainedChain> = SubscriptionMap::new();
         let replies: dashmap::DashMap<(u64, u64), ReplySubscription> = dashmap::DashMap::new();
         let latch: dashmap::DashSet<u64> = dashmap::DashSet::new();
         let gens = PeerFailureGenerations::new();
@@ -74642,7 +74696,7 @@ mod membership_failure_tests {
         assert!(latch.insert(B), "a different target is independent");
 
         // Failure clears only that target's latch.
-        let chains: DashMap<(u64, ChannelHash), RetainedChain> = DashMap::new();
+        let chains: SubscriptionMap<RetainedChain> = SubscriptionMap::new();
         let replies: dashmap::DashMap<(u64, u64), ReplySubscription> = dashmap::DashMap::new();
         let gens = PeerFailureGenerations::new();
         evict_failed_peer_channel_state(A, &chains, &replies, &latch, &gens);
@@ -76481,8 +76535,8 @@ mod cpol01_sweep_tests {
             None,
             &peers,
             Some(&configs),
-            &DashMap::new(),
-            &DashMap::new(),
+            &SubscriptionMap::new(),
+            &SubscriptionMap::new(),
             &DashMap::new(),
         );
 
@@ -76526,8 +76580,8 @@ mod chan02_stale_eviction_tests {
 
         let roster = Arc::new(SubscriberRoster::new());
         let guard = Arc::new(AuthGuard::new());
-        let chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>> = Arc::new(DashMap::new());
-        let gens: Arc<SubscriptionGenerations> = Arc::new(DashMap::new());
+        let chains: Arc<SubscriptionMap<RetainedChain>> = Arc::new(SubscriptionMap::new());
+        let gens: Arc<SubscriptionGenerations> = Arc::new(SubscriptionMap::new());
         let peers = DashMap::new();
         peers.insert(node, subscriber.entity_id().clone());
         let configs = Arc::new(ChannelConfigRegistry::new());
@@ -76619,7 +76673,7 @@ mod chan02_stale_eviction_tests {
         let node = 8u64;
         let roster = SubscriberRoster::new();
         let guard = AuthGuard::new();
-        let chains = DashMap::new();
+        let chains = SubscriptionMap::new();
         let peers = DashMap::new();
         peers.insert(node, subscriber.entity_id().clone());
         let configs = Arc::new(ChannelConfigRegistry::new());
@@ -76638,7 +76692,7 @@ mod chan02_stale_eviction_tests {
         roster.add(channel.clone(), node);
         guard.allow_channel(subscriber_principal(node), &name);
 
-        let gens = DashMap::new();
+        let gens = SubscriptionMap::new();
         gens.insert((node, hash), 1);
         sweep_expired_subscribers(
             &roster,
@@ -76669,8 +76723,8 @@ mod chan02_stale_eviction_tests {
         let node = 9u64;
         let roster = Arc::new(SubscriberRoster::new());
         let guard = Arc::new(AuthGuard::new());
-        let chains: DashMap<(u64, ChannelHash), RetainedChain> = DashMap::new();
-        let gens: Arc<SubscriptionGenerations> = Arc::new(DashMap::new());
+        let chains: SubscriptionMap<RetainedChain> = SubscriptionMap::new();
+        let gens: Arc<SubscriptionGenerations> = Arc::new(SubscriptionMap::new());
         let peers = DashMap::new();
         peers.insert(node, subscriber.entity_id().clone());
         let configs = Arc::new(ChannelConfigRegistry::new());
