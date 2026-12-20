@@ -233,6 +233,17 @@ pub mod wire {
     /// Wire type: target acknowledges activation.
     pub const MSG_ACTIVATE_ACK: u8 = 9;
 
+    /// Whether an encoded message makes the ones sent before it for the same
+    /// daemon pointless: it begins an attempt, or it ends one.
+    pub fn starts_over(message: &[u8]) -> bool {
+        match message.first() {
+            Some(&MSG_TAKE_SNAPSHOT | &MSG_FAILED) => true,
+            // Origin and `seq_through` come before the chunk's index.
+            Some(&MSG_SNAPSHOT_READY) => message.get(17..21) == Some(&[0; 4]),
+            _ => false,
+        }
+    }
+
     /// The daemon an encoded message is about: every message has it right
     /// after its type.
     pub fn daemon_origin(message: &[u8]) -> Option<u64> {
@@ -1887,6 +1898,17 @@ impl MigrationOrchestrator {
         }
     }
 
+    /// Note that a piece of `daemon_origin`'s snapshot has been sent. A large
+    /// one on a slow link takes longer than the progress timeout.
+    pub fn snapshot_piece_sent(&self, daemon_origin: u64) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            let mut record = entry.lock();
+            if !record.handed_over() {
+                let _ = record.advance();
+            }
+        }
+    }
+
     /// Look for migrations that have stopped, to be called now and then.
     ///
     /// Until the source has been told to hand over, a participant that has
@@ -2764,6 +2786,31 @@ mod tests {
         let all: Vec<u8> = (wire::MSG_TAKE_SNAPSHOT..=wire::MSG_ACTIVATE_ACK).collect();
         assert_eq!(types, all, "every type is covered");
         assert_eq!(wire::daemon_origin(&[0; 8]), None);
+    }
+
+    #[test]
+    fn the_first_chunk_and_the_last_word_start_over() {
+        let chunk = |chunk_index| MigrationMessage::SnapshotReady {
+            daemon_origin: u64::MAX,
+            snapshot_bytes: vec![1],
+            seq_through: u64::MAX,
+            chunk_index,
+            total_chunks: 1 << 20,
+        };
+        let starts_over = |message| wire::starts_over(&wire::encode(&message).unwrap());
+        assert!(starts_over(chunk(0)));
+        assert!([1, 256, 1 << 16]
+            .into_iter()
+            .all(|i| !starts_over(chunk(i))));
+        assert!(starts_over(MigrationMessage::MigrationFailed {
+            daemon_origin: 1,
+            reason: MigrationFailureReason::NotReady,
+        }));
+        assert!(!starts_over(MigrationMessage::CutoverNotify {
+            daemon_origin: 1,
+            target_node: 0,
+        }));
+        assert!(!wire::starts_over(&[]));
     }
 
     /// The largest snapshot that is sent is the largest a target accepts.

@@ -14,6 +14,7 @@ are relative to `net/crates/net/`; `net/` stands for `src/adapter/net/`.
 |---|---|---|---|
 | 1 | 2026-12-20 | A migration whose peer fails or that makes no progress ends with an error. After the handover the pending message is repeated, and a source answers each repeat with the same final events. A source that gave up refuses a late cutover. New failure kind `outcome-unknown`, and `MigrationOpts::progress_timeout` | `a_migration_that_loses_a_message_still_ends` (every message type, lost once and always, with two and three nodes), `a_repeated_cutover_carries_the_final_events_again`, `a_failed_peer_ends_a_migration_and_never_leaves_two_daemons`, `a_source_that_gave_up_refuses_a_late_cutover`, `wait_returns_when_the_target_stops_answering` |
 | 2 | 2026-12-20 | Migration messages are handled on a task for each daemon, in order, and not on the ingress task. What waits is limited to 128 MiB for the node | `a_slow_restore_does_not_stop_the_node_from_receiving`, `a_daemon_has_one_task_while_it_has_messages`, `what_waits_is_bounded` |
+| 3 | 2026-12-20 | To a peer that announces the tag, every migration message goes on a reliable stream, with one queue for each peer and daemon. A new attempt drops what waits of the last one. A resent packet carries its subprotocol id | `a_large_snapshot_survives_one_percent_loss` (10 MiB), `a_migration_driven_by_a_third_node_survives_heavy_loss` (every other packet lost on each hop), `a_peer_without_the_tag_gets_datagrams`, `a_new_attempt_drops_what_waits_of_the_last_one` |
 
 **Changed from the plan as agreed.** The receive path already does what
 slice 2 was to add. It records, acknowledges and orders packets of the
@@ -115,8 +116,8 @@ stream id only has to be unused in the session: the subprotocol id in the top
 16 bits and a random 48-bit nonce below. Messages are matched to a migration by
 the `daemon_origin` they carry, never by the id.
 
-A resent packet must carry the subprotocol id again. The resend path rebuilds a
-packet from its descriptor, which has no field for it yet.
+A resent packet must carry the subprotocol id again, so the descriptor it is
+rebuilt from has it too.
 
 ### Sending
 
@@ -143,8 +144,13 @@ that is not locked.
 
 A node announces `net.compute.migration_stream@1` when it can receive these
 streams. A sender uses a stream only to a peer that announces it, and sends
-datagrams as today otherwise. The choice is made once per migration and hop and
-kept, so the messages of one hop are never split.
+datagrams as today otherwise. The choice is made when a hop's queue starts and
+kept until it has been empty for five seconds, so the messages of one hop are
+never split.
+
+A node announces when the application calls `announce_capabilities`, and every
+150 s otherwise. Until the first announcement arrives its peers send it
+datagrams.
 
 The old path stays for as long as such nodes are supported. The receiver
 accepts either.
@@ -171,7 +177,7 @@ Each is one commit or PR, and leaves migration working.
 2. **Handle messages off the ingress task**, in order for each daemon. Done.
 3. **Send reliably** to peers that announce the tag: the queue, the resend
    descriptor, the SDK's initial messages, and forwarding through an
-   orchestrator. A send counts as progress.
+   orchestrator. A send counts as progress. Done.
 4. **Say that a restore has begun**, so that a slow `restore()` is not taken
    for a stall.
 5. **Measure**, and record the results here and in the audit.

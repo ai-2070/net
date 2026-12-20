@@ -64,9 +64,8 @@ use ::net::adapter::net::identity::PermissionToken;
 
 use ::net::adapter::net::behavior::capability::CapabilitySet;
 use ::net::adapter::net::compute::{
-    chunk_snapshot, orchestrator::wire as migration_wire, DaemonFactoryRegistry, DaemonHost,
-    DaemonRegistry, MigrationMessage, MigrationOrchestrator, MigrationSourceHandler,
-    MigrationTargetHandler, Scheduler,
+    chunk_snapshot, DaemonFactoryRegistry, DaemonHost, DaemonRegistry, MigrationMessage,
+    MigrationOrchestrator, MigrationSourceHandler, MigrationTargetHandler, Scheduler,
 };
 use ::net::adapter::net::identity::EntityId;
 use ::net::adapter::net::subprotocol::{
@@ -1689,25 +1688,10 @@ impl DaemonRuntime {
         dest_node: u64,
         msg: &MigrationMessage,
     ) -> Result<(), DaemonError> {
-        let addr = self
-            .inner
-            .mesh
-            .inner()
-            .peer_addr(dest_node)
-            .ok_or(DaemonError::Migration(MigrationError::TargetUnavailable(
-                dest_node,
-            )))?;
-        let bytes = migration_wire::encode(msg).map_err(DaemonError::Migration)?;
-        self.inner
-            .mesh
-            .inner()
-            .send_subprotocol(addr, SUBPROTOCOL_MIGRATION, &bytes)
+        let mesh = self.inner.mesh.inner();
+        mesh.send_migration_message(dest_node, msg)
             .await
-            .map_err(|e| {
-                DaemonError::Migration(MigrationError::StateFailed(format!(
-                    "send_subprotocol failed: {e}"
-                )))
-            })
+            .map_err(DaemonError::Migration)
     }
 
     /// Choose a node for a new daemon with `requirements`, ordered by an

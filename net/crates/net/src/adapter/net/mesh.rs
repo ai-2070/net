@@ -447,6 +447,7 @@ fn retransmit_descriptor(
     events: &[Bytes],
     flags: PacketFlags,
     fragment: Option<net_wire::reliability::FragmentStamp>,
+    header: Option<net_wire::reliability::HeaderStamp>,
 ) -> Arc<super::RetransmitDescriptor> {
     Arc::new(super::RetransmitDescriptor {
         seq,
@@ -454,8 +455,30 @@ fn retransmit_descriptor(
         events: events.to_vec(),
         flags,
         fragment,
-        header: None,
+        header,
     })
+}
+
+/// Build a packet again from its descriptor, under a fresh counter.
+///
+/// Everything its header carried is stamped again. A piece without its
+/// fragment stamp, which is one-shot, would be handed to the peer's
+/// application as a whole event. The channel hash is sticky on a pooled
+/// builder, so it is cleared when absent. And without its subprotocol a
+/// control message would arrive as stream data.
+fn rebuild_packet(
+    builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
+    d: &super::RetransmitDescriptor,
+) -> Bytes {
+    if let Some(f) = d.fragment {
+        builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
+    }
+    builder.set_channel_hash(d.header.map_or(0, |h| h.channel_hash));
+    if let Some(h) = d.header {
+        builder.set_origin_hash(h.origin_hash);
+    }
+    let subprotocol_id = d.header.map_or(0, |h| h.subprotocol_id);
+    builder.build_subprotocol(d.stream_id, d.seq, &d.events, d.flags, subprotocol_id)
 }
 
 /// One entry in the per-mesh pending-grant queue. Captures the
@@ -14326,6 +14349,8 @@ pub struct MeshNode {
     migration_handler: Arc<ArcSwapOption<MigrationSubprotocolHandler>>,
     /// Messages waiting for it.
     migration_inbox: Arc<migration::MigrationInbox>,
+    /// Messages of migrations on their way to peers.
+    migration_outbox: Arc<migration::MigrationOutbox>,
     /// OA-1: node-local persisted org revocation maxima. Shared
     /// with [`DispatchCtx`] so announcement ingest floor-checks
     /// owner certs; installed via
@@ -17165,6 +17190,7 @@ impl MeshNode {
             cancel_registry: Arc::new(crate::adapter::net::cancel_registry::CancelRegistry::new()),
             migration_handler: Arc::new(ArcSwapOption::empty()),
             migration_inbox: Arc::default(),
+            migration_outbox: Arc::default(),
             org_revocation,
             node_authority: Arc::new(ArcSwapOption::empty()),
             scoped_discovery,
@@ -35624,24 +35650,7 @@ impl MeshNode {
                     // allocation + full-packet memcpy per
                     // retransmit. Loss-path only, but the burst
                     // fires exactly when the link is stressed.
-                    // A rebuild is a second build, and the fragment
-                    // stamp is one-shot: restamp it from the
-                    // descriptor or the recovered piece arrives with
-                    // `frag_flags == 0` and is delivered as a whole
-                    // event — a partial payload handed to the peer's
-                    // application, which is precisely the failure
-                    // reassembly exists to prevent.
-                    if let Some(f) = d.fragment {
-                        builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
-                    }
-                    // Restamp the routing header (channel hash is sticky
-                    // on a pooled builder, so clear it when absent).
-                    builder.set_channel_hash(d.header.map_or(0, |h| h.channel_hash));
-                    if let Some(h) = d.header {
-                        builder.set_origin_hash(h.origin_hash);
-                    }
-                    let p = builder.build(d.stream_id, d.seq, &d.events, d.flags);
-                    packets.push(p);
+                    packets.push(rebuild_packet(&mut builder, d));
                 }
             }
             if !packets.is_empty() {
@@ -37690,18 +37699,7 @@ impl MeshNode {
                     let pool = session.thread_local_pool();
                     let mut builder = pool.get();
                     for d in due {
-                        // Same one-shot restamp as the NACK path:
-                        // a rebuilt piece without its fragment
-                        // header is a partial payload at the peer.
-                        if let Some(f) = d.fragment {
-                            builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
-                        }
-                        // Restamp the routing header (see the NACK path).
-                        builder.set_channel_hash(d.header.map_or(0, |h| h.channel_hash));
-                        if let Some(h) = d.header {
-                            builder.set_origin_hash(h.origin_hash);
-                        }
-                        let packet = builder.build(d.stream_id, d.seq, &d.events, d.flags);
+                        let packet = rebuild_packet(&mut builder, &d);
                         if sink.send(&addr.frame(&packet), addr.addr).await.is_ok() {
                             control_stats
                                 .retransmit_packets_sent
@@ -38084,10 +38082,8 @@ impl MeshNode {
                                 failure_detector.status(node) == NodeStatus::Failed
                             });
                             let node = self_weak.get().and_then(std::sync::Weak::upgrade);
-                            if let Some(node) = node.filter(|_| !outbound.is_empty()) {
-                                tokio::spawn(async move {
-                                    node.send_migration(outbound, 0).await;
-                                });
+                            if let Some(node) = node {
+                                node.queue_migration(outbound, 0);
                             }
                         }
 
@@ -38946,7 +38942,7 @@ impl MeshNode {
                 send_datagram(&self.sink, &route.frame(&packet), peer_addr).await?;
             }
             ticket.commit(*bytes, || {
-                retransmit_descriptor(stream_id, seq, events, flags, None)
+                retransmit_descriptor(stream_id, seq, events, flags, None, None)
             });
         }
 
@@ -39012,7 +39008,7 @@ impl MeshNode {
             // Retransmits are rebuilt for the session's own route, which
             // is how every registered packet to this peer is recovered.
             ticket.commit(*bytes, || {
-                retransmit_descriptor(stream_id, seq, events, flags, None)
+                retransmit_descriptor(stream_id, seq, events, flags, None, None)
             });
         }
 
@@ -51287,6 +51283,7 @@ impl MeshNode {
                 header: Some(net_wire::reliability::HeaderStamp {
                     channel_hash: channel_hash as u16,
                     origin_hash: self.identity.origin_hash(),
+                    subprotocol_id: 0,
                 }),
             })
         });
@@ -51323,14 +51320,7 @@ impl MeshNode {
             let pool = session.thread_local_pool();
             let mut builder = pool.get();
             for d in &due {
-                if let Some(f) = d.fragment {
-                    builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
-                }
-                builder.set_channel_hash(d.header.map_or(0, |h| h.channel_hash));
-                if let Some(h) = d.header {
-                    builder.set_origin_hash(h.origin_hash);
-                }
-                packets.push(builder.build(d.stream_id, d.seq, &d.events, d.flags));
+                packets.push(rebuild_packet(&mut builder, d));
             }
         }
         for packet in packets {
@@ -52158,6 +52148,7 @@ impl MeshNode {
         } else {
             caps
         };
+        let caps = caps.add_tag(migration::MIGRATION_STREAM_TAG.to_string());
 
         // Stage 5 ruling 4: advertise that this node's stream
         // receive path reassembles leaf fragment groups, so a
@@ -56955,7 +56946,13 @@ impl MeshNode {
             };
             let seq = ticket.seq();
             let flags = ticket.flags();
-            let packet = builder.build(stream_id, seq, batch, flags);
+            let subprotocol_id = stream.config().subprotocol_id;
+            let header = (subprotocol_id != 0).then(|| net_wire::reliability::HeaderStamp {
+                channel_hash: 0,
+                origin_hash: self.identity.origin_hash(),
+                subprotocol_id,
+            });
+            let packet = builder.build_subprotocol(stream_id, seq, batch, flags, subprotocol_id);
             match self
                 .deliver_stream_packet(scheduled, &packet, peer_addr, stream_id)
                 .await
@@ -56966,7 +56963,7 @@ impl MeshNode {
                     // rides with the flags it was sent with, so a lost
                     // boundary re-announces itself on rebuild.
                     ticket.commit(needed, || {
-                        retransmit_descriptor(stream_id, seq, batch, flags, None)
+                        retransmit_descriptor(stream_id, seq, batch, flags, None, header)
                     });
                     *committed_any = true;
                     return Ok(());
@@ -57122,7 +57119,7 @@ impl MeshNode {
                 {
                     Ok(()) => {
                         ticket.commit(piece_bytes, || {
-                            retransmit_descriptor(stream_id, seq, batch, flags, Some(stamp))
+                            retransmit_descriptor(stream_id, seq, batch, flags, Some(stamp), None)
                         });
                         *committed_any = true;
                         break;
