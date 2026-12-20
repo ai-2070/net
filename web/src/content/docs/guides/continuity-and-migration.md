@@ -33,7 +33,7 @@ directly. Applications in every language, Rust included, normally start a migrat
 through the daemon runtime, which drives the orchestrator and hands back a handle; see
 [Watching it happen](#watching-it-happen).
 
-Once started, the orchestrator drives every step. The source node snapshots the daemon (state plus causal chain head plus observed horizon); the target restores from the snapshot using a local `DaemonFactoryRegistry` that knows how to construct daemons of this kind; events that arrive on the source during the transfer are buffered and shipped to the target via `BufferedEvents`; the target replays the buffer in strict sequence order; routing flips at cutover; the source cleans up.
+Once started, the orchestrator drives every step. The source node snapshots the daemon (state plus causal chain head plus observed horizon); the target restores from the snapshot using a local `DaemonFactoryRegistry` that knows how to construct daemons of this kind; the daemon goes on answering its callers on the source, which logs the events it processes and ships them to the target via `BufferedEvents`; the target replays them in the same order and drops the outputs; routing flips at cutover; the source cleans up.
 
 ### Watching it happen
 
@@ -141,7 +141,7 @@ What survives a migration:
 
 - **The daemon's identity.** The origin hash and entity id don't change, and by default the ed25519 keypair travels with the snapshot, sealed to the target node. Clients addressing the daemon by origin don't notice the move.
 - **The causal chain.** The target resumes at `snapshot.through_seq + 1`. Events from before cutover and after cutover form one contiguous chain.
-- **In-flight events.** Events that arrived on the source during the transfer are buffered there, shipped to the target, and replayed in order. Nothing is dropped.
+- **In-flight events.** Events that the source processed during the transfer are logged there, shipped to the target, and replayed in the same order. Nothing is dropped, provided that `process` leads to the same state when it gets the same events again. If the events cannot be handed over, for instance because one was over 7,000 bytes, the migration fails and the daemon stays on the source.
 - **Routing.** Peers reach the daemon by `origin_hash`, which doesn't change. The routing plane updates as part of cutover.
 
 What doesn't survive a migration:

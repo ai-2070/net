@@ -4,6 +4,7 @@
 //! daemon outputs in CausalLinks. The daemon only sees events and
 //! produces payloads — all chain management is the host's job.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -57,6 +58,64 @@ pub struct DaemonHost {
     /// keypair (B) beside the adopted chain (origin A), and
     /// `StateSnapshot::from_bytes` rejected every one of them.
     chain_entity: Option<crate::adapter::net::identity::EntityId>,
+    /// Set while this daemon moves to another node.
+    moving: Option<MoveLog>,
+    /// Handed over to another node: what is processed here now is lost.
+    handed_over: bool,
+}
+
+/// The most bytes and events to keep for a target, which accepts no more
+/// (`MAX_PENDING_BUFFER_BYTES` there).
+const MAX_LOGGED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LOGGED_EVENTS: usize = 1_000_000;
+
+/// The events a daemon has processed since the snapshot it moves with.
+///
+/// It goes on serving its callers here until the cutover, so their outputs
+/// are sent once, by this copy. The target replays the events onto the
+/// snapshot to reach the same state. `StandbyGroup` does the same for a
+/// failover.
+///
+/// The log is the host's, so that the lock which orders events also places
+/// each one either before the snapshot or in the log.
+struct MoveLog {
+    /// The snapshot's `through_seq`. The first event has the position after
+    /// it. An event's own sequence does not say where it goes: that counts
+    /// its sender's events, and a daemon can have many senders.
+    base: u64,
+    events: Vec<CausalEvent>,
+    bytes: usize,
+    /// `events.len()`, for those who do not hold the host.
+    count: Arc<AtomicUsize>,
+    /// Why the log no longer leads to the daemon's state.
+    broken: Option<String>,
+}
+
+impl MoveLog {
+    fn push(&mut self, event: &CausalEvent) {
+        if self.broken.is_some() {
+            return;
+        }
+        let bytes = event.payload.len();
+        let max = super::orchestrator::wire::MAX_BUFFERED_EVENT_PAYLOAD;
+        if bytes > max {
+            self.break_off(format!(
+                "an event of {bytes} bytes arrived during the move, and at most {max} can be sent on"
+            ));
+        } else if self.events.len() >= MAX_LOGGED_EVENTS || self.bytes + bytes > MAX_LOGGED_BYTES {
+            self.break_off("too many events arrived during the move to send on".into());
+        } else {
+            self.bytes += bytes;
+            self.events.push(event.clone());
+            self.count.store(self.events.len(), Ordering::Relaxed);
+        }
+    }
+
+    fn break_off(&mut self, why: String) {
+        self.events = Vec::new();
+        self.count.store(0, Ordering::Relaxed);
+        self.broken = Some(why);
+    }
 }
 
 impl DaemonHost {
@@ -76,6 +135,8 @@ impl DaemonHost {
             stats: DaemonStats::default(),
             subscriptions: Arc::new(DashMap::new()),
             chain_entity: None,
+            moving: None,
+            handed_over: false,
         }
     }
 
@@ -114,6 +175,8 @@ impl DaemonHost {
             stats: DaemonStats::default(),
             subscriptions: Arc::new(DashMap::new()),
             chain_entity: None,
+            moving: None,
+            handed_over: false,
         })
     }
 
@@ -215,6 +278,8 @@ impl DaemonHost {
             stats: DaemonStats::default(),
             subscriptions,
             chain_entity: None,
+            moving: None,
+            handed_over: false,
         })
     }
 
@@ -223,8 +288,13 @@ impl DaemonHost {
     /// Updates the observed horizon, calls `daemon.process()`, and wraps
     /// any outputs in CausalLinks via the chain builder.
     ///
-    /// Returns the wrapped output events (ready to send on the mesh).
+    /// Returns the wrapped output events (ready to send on the mesh), or
+    /// `NotFound` once the daemon has been handed over to another node.
     pub fn deliver(&mut self, event: &CausalEvent) -> Result<Vec<CausalEvent>, DaemonError> {
+        if self.handed_over {
+            return Err(DaemonError::NotFound(self.keypair.origin_hash()));
+        }
+
         // Update horizon with what we've observed
         self.horizon
             .observe(event.link.origin_hash, event.link.sequence);
@@ -239,6 +309,9 @@ impl DaemonHost {
         };
 
         self.stats.events_processed += 1;
+        if let Some(log) = &mut self.moving {
+            log.push(event);
+        }
 
         // Nothing to attach a horizon to. Daemons with low output ratio
         // (filtering, observing, state-update workloads) take this
@@ -260,6 +333,50 @@ impl DaemonHost {
         }
 
         Ok(causal_outputs)
+    }
+
+    /// Take the snapshot this daemon moves to another node with, and log what
+    /// it processes from here on. Also returns the number of logged events.
+    pub(super) fn begin_move(&mut self) -> Option<(StateSnapshot, Arc<AtomicUsize>)> {
+        let snapshot = self.take_snapshot()?;
+        let count = Arc::new(AtomicUsize::new(0));
+        self.moving = Some(MoveLog {
+            base: snapshot.through_seq,
+            events: Vec::new(),
+            bytes: 0,
+            count: count.clone(),
+            broken: None,
+        });
+        Some((snapshot, count))
+    }
+
+    /// Stop processing, and return the events the target does not have with
+    /// the position of the last one.
+    ///
+    /// Fails, and the daemon goes on here, if the target could not reach this
+    /// daemon's state: the log broke off, or there are events and the target
+    /// `replays` none.
+    pub(super) fn hand_over(&mut self, replays: bool) -> Result<(Vec<CausalEvent>, u64), String> {
+        let Some(log) = self.moving.take() else {
+            return Err("the daemon was replaced during the move".into());
+        };
+        if let Some(why) = log.broken {
+            return Err(why);
+        }
+        let count = log.events.len();
+        if count > 0 && !replays {
+            return Err(format!(
+                "{count} events arrived during the move, and the target's version cannot replay them"
+            ));
+        }
+        self.handed_over = true;
+        Ok((log.events, log.base.saturating_add(count as u64)))
+    }
+
+    /// The move has ended and the daemon stays.
+    pub(super) fn end_move(&mut self) {
+        self.moving = None;
+        self.handed_over = false;
     }
 
     /// Take a snapshot of the daemon's current state.
@@ -320,6 +437,9 @@ impl DaemonHost {
                 snapshot.entity_id.origin_hash(),
                 snapshot.chain_link.origin_hash
             )));
+        }
+        if let Some(log) = &mut self.moving {
+            log.break_off("the daemon's state was replaced during the move".into());
         }
         // Push the daemon's state across.
         self.daemon.restore(snapshot.state.clone())?;

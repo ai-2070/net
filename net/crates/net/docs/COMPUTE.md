@@ -88,7 +88,9 @@ Snapshot -> Transfer -> Restore -> Replay -> Cutover -> Complete
 
 Phase transitions are validated -- calling `set_snapshot()` in the wrong phase returns `MigrationError::WrongPhase`. The snapshot's `origin_hash` is verified against the daemon being migrated.
 
-Events arriving during migration are buffered and replayed after restore. This ensures no events are lost during the transfer window.
+The daemon goes on working at its source until the cutover, and callers get its outputs from there as before. Its host logs the events it processes after the snapshot. At the cutover the source stops it, and the target replays the logged events onto the restored state; their outputs are dropped, since the source has sent them. So `process()` has to lead to the same state when it gets the same events again. Events are placed by their position after the snapshot, not by their own sequence, which counts one sender's events.
+
+If the target could not reach the daemon's state that way, the source refuses the cutover: the migration fails and the daemon stays where it was. That happens when an event over 7,000 bytes or more than 64 MiB of events arrived during the move, when a standby group replaced the daemon's state meanwhile, or when events arrived and the target runs a version that cannot replay them.
 
 ### Migration Orchestrator
 
@@ -135,8 +137,8 @@ This is a deployment control, not a transferable authority: it cannot express de
 │ (source node)         │     │ (target node)          │
 │                       │     │                        │
 │ snapshot() ──────────────────> restore()             │
-│ buffer_event() ──────────────> replay_events()       │
-│ on_cutover() ─────────────────> activate()           │
+│ on_cutover() ────────────────> replay_from()         │
+│                       │     │ activate()             │
 │ cleanup()             │     │                        │
 └───────────────────────┘     └────────────────────────┘
 ```
@@ -147,7 +149,7 @@ This is a deployment control, not a transferable authority: it cannot express de
 
 `MigrationSourceHandler` manages the source node's role:
 - Takes a snapshot of the local daemon
-- Buffers events arriving during transfer/replay phases
+- Has the daemon's host log the events it processes from then on, and hands them over at cutover
 - Stops accepting writes at cutover
 - Unregisters the daemon after cleanup
 
@@ -210,7 +212,7 @@ With all six phases wired over the subprotocol, a daemon's *worldline* — its c
 - **`EntityId`** — the ed25519 public key is part of the snapshot. Clients addressing the daemon by origin don't notice the move.
 - **Causal-chain sequence.** The target resumes at `snapshot.through_seq + 1`. Events produced before cutover and events produced after cutover form a single contiguous chain; observers can verify continuity via `CausalLink.parent_hash`.
 - **Observed horizon.** `StateSnapshot.horizon` is preserved in memory on the source but not carried across the wire today — the compact snapshot format omits it, so the target reconstructs a fresh horizon on restore. Good enough for current workloads; worth tightening if cross-entity causal reasoning becomes load-bearing.
-- **In-flight events.** Events that arrived on the source while the migration was flying are buffered there, shipped to the target in `BufferedEvents`, and replayed in strict sequence order. Nothing is dropped.
+- **In-flight events.** Events that the source processed while the migration was flying are logged there, shipped to the target in `BufferedEvents`, and replayed in the same order. Nothing is dropped.
 - **Routing.** Peers reach the daemon by its `origin_hash`, which didn't change. The routing plane (`SUBPROTOCOL_MIGRATION` cleanup on the source + the target's existing session plumbing) is the only thing that needs to update, and it does.
 
 **What "immortal" does not cover:**

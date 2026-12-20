@@ -264,24 +264,19 @@ fn test_end_to_end_migration_local_source() {
     source_handler
         .start_snapshot(origin, 0x2222, 0x1111)
         .unwrap();
-    source_handler
-        .buffer_event(origin, make_event(0xFFFF, 6))
-        .unwrap();
-    source_handler
-        .buffer_event(origin, make_event(0xFFFF, 7))
-        .unwrap();
+    for seq in 6..=7 {
+        source_reg
+            .deliver(origin, &make_event(0xFFFF, seq))
+            .unwrap();
+    }
 
     // Phase 2→3: Notify orchestrator restore is complete
     let _buffered_msg = orch.on_restore_complete(origin, seq_through).unwrap();
     // Orchestrator may have its own buffered events (none in this case since
     // we buffered on the source handler directly)
 
-    // Phase 3: Replay buffered events from source on target
-    let buffered_events = source_handler.take_buffered_events(origin).unwrap();
-    assert_eq!(buffered_events.len(), 2);
-    let replayed_through = target_handler
-        .replay_events(origin, buffered_events)
-        .unwrap();
+    // Phase 3: nothing to replay yet
+    let replayed_through = target_handler.replay_events(origin, vec![]).unwrap();
 
     // Phase 3→4: Replay complete
     let cutover_msg = orch
@@ -299,8 +294,15 @@ fn test_end_to_end_migration_local_source() {
     }
 
     // Phase 4: Cutover — source stops accepting writes
-    let final_events = source_handler.on_cutover(origin).unwrap();
-    assert!(final_events.is_empty()); // already drained
+    let final_events = source_handler.on_cutover(origin, true).unwrap();
+    assert_eq!(final_events.len(), 2);
+    target_handler
+        .replay_from(origin, seq_through + 1, final_events)
+        .unwrap();
+    assert_eq!(
+        target_handler.replayed_through(origin),
+        source_handler.final_through(origin)
+    );
 
     // Phase 4: Activate target
     target_handler.activate(origin).unwrap();
@@ -516,7 +518,7 @@ fn test_subprotocol_handler_cutover_notify_dispatch() {
     source.start_snapshot(origin, 0x2222, 0x1111).unwrap();
 
     // Buffer an event on source
-    source.buffer_event(origin, make_event(0xFFFF, 1)).unwrap();
+    reg.deliver(origin, &make_event(0xFFFF, 1)).unwrap();
 
     // Orchestrator starts migration
     orch.start_migration(origin, 0x1111, 0x2222).unwrap();
@@ -529,6 +531,7 @@ fn test_subprotocol_handler_cutover_notify_dispatch() {
     let cutover_msg = MigrationMessage::CutoverNotify {
         daemon_origin: origin,
         target_node: 0x2222,
+        replays: true,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cutover_msg).unwrap(), 0x3333)
@@ -572,13 +575,13 @@ fn cutover_final_events_are_chunked_to_fit_one_packet() {
     let handler = MigrationSubprotocolHandler::new(orch.clone(), source.clone(), target, 0x1111);
 
     source.start_snapshot(origin, 0x2222, 0x1111).unwrap();
-    source
-        .buffer_event(origin, make_sized_event(0xFFFF, 1, 4096))
-        .unwrap();
-    source
-        .buffer_event(origin, make_sized_event(0xFFFF, 2, 4096))
-        .unwrap();
-    source.buffer_event(origin, make_event(0xFFFF, 3)).unwrap();
+    for event in [
+        make_sized_event(0xFFFF, 1, 4096),
+        make_sized_event(0xFFFF, 2, 4096),
+        make_event(0xFFFF, 3),
+    ] {
+        reg.deliver(origin, &event).unwrap();
+    }
     orch.start_migration(origin, 0x1111, 0x2222).unwrap();
     orch.on_restore_complete(origin, 5).unwrap();
     orch.on_replay_complete(origin, 5, make_link(origin, 5))
@@ -587,6 +590,7 @@ fn cutover_final_events_are_chunked_to_fit_one_packet() {
     let cutover = MigrationMessage::CutoverNotify {
         daemon_origin: origin,
         target_node: 0x2222,
+        replays: true,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cutover).unwrap(), 0x3333)
@@ -608,34 +612,6 @@ fn cutover_final_events_are_chunked_to_fit_one_packet() {
         seqs,
         vec![1, 2, 3],
         "every final event is shipped, in order"
-    );
-}
-
-/// SUBP-04: an event no single `BufferedEvents` message can carry is
-/// refused when it is buffered, not drained at cutover with no way to
-/// reach the target.
-#[test]
-fn buffer_event_refuses_an_event_no_migration_message_can_carry() {
-    use net::adapter::net::compute::orchestrator::wire;
-
-    let reg = Arc::new(DaemonRegistry::new());
-    let (_, origin) = register_counter_daemon(&reg, 5);
-    let source = MigrationSourceHandler::new(reg);
-    source.start_snapshot(origin, 0x2222, 0x1111).unwrap();
-
-    let max = wire::MAX_BUFFERED_EVENT_PAYLOAD;
-    assert_eq!(
-        source
-            .buffer_event(origin, make_sized_event(0xFFFF, 1, max))
-            .ok(),
-        Some(true),
-        "an event at the limit is buffered"
-    );
-    assert!(
-        source
-            .buffer_event(origin, make_sized_event(0xFFFF, 2, max + 1))
-            .is_err(),
-        "an event above the limit is refused"
     );
 }
 
@@ -1014,8 +990,8 @@ fn test_event_buffer_flows_to_target_replay() {
 
     // Events arrive during migration
     for seq in 11..=15 {
-        source_handler
-            .buffer_event(origin, make_event(0xFFFF, seq))
+        source_reg
+            .deliver(origin, &make_event(0xFFFF, seq))
             .unwrap();
     }
 
@@ -1034,13 +1010,14 @@ fn test_event_buffer_flows_to_target_replay() {
         )
         .unwrap();
 
-    // Drain buffered events from source
-    let buffered = source_handler.take_buffered_events(origin).unwrap();
-    assert_eq!(buffered.len(), 5);
+    // The source stops, and hands over what it processed since
+    let events = source_handler.on_cutover(origin, true).unwrap();
+    assert_eq!(events.len(), 5);
 
     // Replay on target
-    let replayed = target_handler.replay_events(origin, buffered).unwrap();
-    assert_eq!(replayed, 15); // replayed through seq 15
+    let first = snapshot.through_seq + 1;
+    let replayed = target_handler.replay_from(origin, first, events).unwrap();
+    assert_eq!(Some(replayed), source_handler.final_through(origin));
 
     // Verify target daemon processed the events
     let target_stats = target_reg.stats(origin).unwrap();
@@ -1167,10 +1144,12 @@ fn test_wire_roundtrip_all_message_types() {
                 sequence: 200,
                 parent_hash: 0xDEAD_BEEF,
             },
+            replays: true,
         },
         MigrationMessage::CutoverNotify {
             daemon_origin: 0x6666,
             target_node: 0x7777,
+            replays: true,
         },
         MigrationMessage::CleanupComplete {
             daemon_origin: 0x8888,
@@ -1189,6 +1168,7 @@ fn test_wire_roundtrip_all_message_types() {
         MigrationMessage::BufferedEvents {
             daemon_origin: 0xAAAA,
             events: vec![make_event(0xBBBB, 1), make_event(0xBBBB, 2)],
+            first: None,
         },
     ];
 
@@ -1303,6 +1283,7 @@ fn test_regression_cutover_routed_to_source_not_target() {
             sequence: 10,
             parent_hash: 0,
         },
+        replays: true,
     };
     let outbound = handler
         .handle_message(&wire::encode(&replay_msg).unwrap(), target_node)
@@ -1543,6 +1524,7 @@ fn test_regression_full_handler_routing_chain() {
             sequence: 20,
             parent_hash: 0,
         },
+        replays: true,
     };
     let outbound = handler
         .handle_message(&wire::encode(&replay_msg).unwrap(), target_node)
@@ -1684,6 +1666,7 @@ fn test_regression_cleanup_complete_prefers_recorded_orchestrator() {
     let cutover = MigrationMessage::CutoverNotify {
         daemon_origin: origin,
         target_node,
+        replays: true,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cutover).unwrap(), relay_node)
@@ -3484,11 +3467,10 @@ fn activation_waits_for_the_final_replay_it_was_told_about() {
         {
             buffered = true;
             for seq in 6..=8 {
-                assert!(source
-                    .handler
-                    .source_handler()
-                    .buffer_event(origin, make_event(0xFFFF, seq))
-                    .unwrap());
+                source
+                    .reg
+                    .deliver(origin, &make_event(0xFFFF, seq))
+                    .unwrap();
             }
         }
         for o in out {
@@ -3705,7 +3687,7 @@ fn a_refused_take_snapshot_is_answered_not_dropped() {
 fn the_largest_bufferable_event_decodes_at_the_target() {
     use net::adapter::net::compute::orchestrator::wire;
     let event = make_sized_event(0xAA, 1, wire::MAX_BUFFERED_EVENT_PAYLOAD);
-    for msg in wire::chunk_buffered_events(0xAA, vec![event]) {
+    for msg in wire::chunk_buffered_events(0xAA, 1, vec![event]) {
         let bytes = wire::encode(&msg).unwrap();
         assert!(bytes.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES);
         assert!(
