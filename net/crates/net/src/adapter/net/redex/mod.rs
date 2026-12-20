@@ -57,6 +57,8 @@ pub use event::RedexEvent;
 pub use file::RedexFile;
 pub use fold::RedexFold;
 pub use index::{IndexOp, IndexStart, RedexIndex};
+#[cfg(feature = "dataforts")]
+pub(crate) use manager::CloseIfUnused;
 pub use manager::{Redex, ReplicationChannelStatus};
 pub use ordered::OrderedAppender;
 pub use replication::{

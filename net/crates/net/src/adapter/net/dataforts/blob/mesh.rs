@@ -66,7 +66,9 @@ use super::refcount::{BlobRefcountTable, DEFAULT_RETENTION_FLOOR};
 use crate::adapter::net::behavior::TopologyScope;
 use crate::adapter::net::channel::AclPrincipal;
 use crate::adapter::net::channel::{AuthGuard, ChannelName};
-use crate::adapter::net::redex::{Redex, RedexFileConfig, ReplicationConfig};
+use crate::adapter::net::redex::{
+    CloseIfUnused, Redex, RedexFile, RedexFileConfig, ReplicationConfig,
+};
 
 /// Per-chunk storage channel prefix. Each blob chunk lives at
 /// `dataforts/blob/<hex32>` keyed on its BLAKE3 hash.
@@ -127,14 +129,62 @@ type RsEncoderCache = Arc<parking_lot::Mutex<HashMap<(u8, u8), Arc<super::erasur
 /// PERF_AUDIT_2026_06_10_FULL_CRATE.md §6.1.
 pub(crate) const BLAKE3_OFFLOAD_THRESHOLD_BYTES: usize = 128 * 1024;
 
-/// Capacity of the per-adapter chunk-file handle LRU (PERF_AUDIT
-/// §6.7). Const-evaluated so the non-zero proof needs no runtime
-/// `expect`.
-const CHUNK_FILE_HANDLE_CACHE_CAP: std::num::NonZeroUsize = match std::num::NonZeroUsize::new(64) {
-    Some(cap) => cap,
-    // Unreachable: 64 != 0. Evaluated at compile time.
-    None => panic!("chunk-file handle cache cap must be non-zero"),
-};
+/// The most chunk files [`OpenChunks`] remembers, and the most payload
+/// bytes in them: an open file keeps its payload in memory and, on disk, six
+/// file handles.
+const MAX_OPEN_CHUNKS: usize = 64;
+const MAX_OPEN_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Recently used chunk files, by hash, each with its payload size.
+struct OpenChunks(lru::LruCache<[u8; 32], (RedexFile, u64)>);
+
+impl OpenChunks {
+    /// The most one call to [`Self::take_excess`] returns, so that files in
+    /// use elsewhere cannot make a call try them all.
+    const TRIM_BATCH: usize = 8;
+
+    fn new() -> Self {
+        // Bounded by `take_excess`, which hands the evicted files out.
+        Self(lru::LruCache::unbounded())
+    }
+
+    /// The file for `hash`, unless it was closed under this cache, as a
+    /// deletion through another adapter of the same `Redex` does.
+    fn get(&mut self, hash: &[u8; 32]) -> Option<RedexFile> {
+        let (file, _) = self.0.get(hash)?;
+        if file.is_closed() {
+            self.0.pop(hash);
+            return None;
+        }
+        Some(file.clone())
+    }
+
+    fn put(&mut self, hash: [u8; 32], file: RedexFile, bytes: u64) {
+        self.0.put(hash, (file, bytes));
+    }
+
+    fn remove(&mut self, hash: &[u8; 32]) {
+        self.0.pop(hash);
+    }
+
+    /// Take the least recently used files that are over the limits. Never
+    /// the most recent one.
+    fn take_excess(&mut self) -> Vec<([u8; 32], RedexFile, u64)> {
+        let mut bytes: u64 = self.0.iter().map(|(_, (_, bytes))| bytes).sum();
+        let mut excess = Vec::new();
+        while excess.len() < Self::TRIM_BATCH
+            && self.0.len() > 1
+            && (self.0.len() > MAX_OPEN_CHUNKS || bytes > MAX_OPEN_CHUNK_BYTES)
+        {
+            let Some((hash, (file, size))) = self.0.pop_lru() else {
+                break;
+            };
+            bytes = bytes.saturating_sub(size);
+            excess.push((hash, file, size));
+        }
+        excess
+    }
+}
 
 /// Hash `bytes` with blake3, moving the work to the tokio blocking
 /// pool when `bytes.len() >= BLAKE3_OFFLOAD_THRESHOLD_BYTES`.
@@ -306,7 +356,7 @@ impl Default for OverflowConfig {
 }
 
 /// `mesh://`-scheme adapter that stores chunks as content-addressed
-/// [`RedexFile`](crate::adapter::net::redex::RedexFile)s. See the
+/// [`RedexFile`]s. See the
 /// module-level docs for the dispatch shape.
 #[derive(Clone)]
 pub struct MeshBlobAdapter {
@@ -381,7 +431,8 @@ pub struct MeshBlobAdapter {
     #[allow(clippy::type_complexity)]
     gc_delete_hook: Arc<parking_lot::Mutex<Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>>>,
     /// Small LRU of open chunk-file `RedexFile` handles keyed by
-    /// blob hash.
+    /// blob hash. With chunks on disk it also bounds the open files: what
+    /// leaves it is closed ([`Self::remember_chunk_file`]).
     ///
     /// **PERF_AUDIT §6.7** — pre-fix every `fetch_chunk` /
     /// `store_chunk` / `chunk_exists` rebuilt the channel name + a
@@ -396,13 +447,10 @@ pub struct MeshBlobAdapter {
     /// touch.
     ///
     /// The cap is intentionally small: tree walks burst over a
-    /// handful of nodes + chunks at a time, and a stale cached
-    /// handle is functionally identical to a fresh open because
-    /// `Redex::open_file` is idempotent on `(name, config)` — an
-    /// LRU eviction just means the next access pays the open
-    /// cost once, then re-caches.
-    chunk_file_cache:
-        Arc<parking_lot::Mutex<lru::LruCache<[u8; 32], crate::adapter::net::redex::RedexFile>>>,
+    /// handful of nodes + chunks at a time — an LRU eviction just
+    /// means the next access pays the open cost once, then
+    /// re-caches.
+    chunk_file_cache: Arc<parking_lot::Mutex<OpenChunks>>,
     /// Active-overflow knobs (v0.3 P1 surface). Held behind
     /// an `Arc<RwLock<_>>` so the boolean toggle + threshold
     /// updates are cheap, lock-free for the steady-state
@@ -509,12 +557,9 @@ impl MeshBlobAdapter {
             in_flight_stores: Arc::new(DashMap::new()),
             #[cfg(test)]
             gc_delete_hook: Arc::default(),
-            // PERF_AUDIT §6.7 — 64-entry LRU; covers a typical
-            // tree walk's working set (depth × fanout) without
-            // pinning much memory.
-            chunk_file_cache: Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
-                CHUNK_FILE_HANDLE_CACHE_CAP,
-            ))),
+            // PERF_AUDIT §6.7 — covers a typical tree walk's working
+            // set (depth × fanout) without pinning much memory.
+            chunk_file_cache: Arc::new(parking_lot::Mutex::new(OpenChunks::new())),
             overflow: Arc::new(parking_lot::RwLock::new(OverflowConfig::default())),
             overflow_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tree_node_cache: None,
@@ -1279,7 +1324,7 @@ impl MeshBlobAdapter {
             // chunk) and a post-sweep re-store would hit the stale
             // non-empty idempotent fast-path and silently skip the
             // append — losing the newly-stored data.
-            self.chunk_file_cache.lock().pop(&hash);
+            self.chunk_file_cache.lock().remove(&hash);
             drop(lifecycle_guard);
             self.release_hash_lifecycle(&hash, lifecycle);
             swept = swept.saturating_add(1);
@@ -1348,7 +1393,7 @@ impl MeshBlobAdapter {
         // handle. A re-store of the same hash after delete must
         // open a fresh RedexFile rather than hitting the stale
         // handle for the just-unlinked file.
-        self.chunk_file_cache.lock().pop(hash);
+        self.chunk_file_cache.lock().remove(hash);
         Ok(())
     }
 
@@ -2634,12 +2679,11 @@ impl MeshBlobAdapter {
     /// probe + replication validate + reopen-match — none of which
     /// vary across operations on the same hash.
     ///
+    /// The file stays open at least as long as the returned handle.
+    ///
     /// Per PERF_AUDIT §6.7.
-    fn open_chunk_file_cached(
-        &self,
-        hash: &[u8; 32],
-    ) -> Result<crate::adapter::net::redex::RedexFile, BlobError> {
-        if let Some(file) = self.chunk_file_cache.lock().get(hash).cloned() {
+    fn open_chunk_file_cached(&self, hash: &[u8; 32]) -> Result<RedexFile, BlobError> {
+        if let Some(file) = self.chunk_file_cache.lock().get(hash) {
             return Ok(file);
         }
         let channel = Self::chunk_channel(hash);
@@ -2648,19 +2692,50 @@ impl MeshBlobAdapter {
             .redex
             .open_file(&channel, cfg)
             .map_err(|e| BlobError::Backend(format!("mesh blob: open chunk file: {}", e)))?;
-        self.chunk_file_cache.lock().put(*hash, file.clone());
+        self.remember_chunk_file(hash, &file);
         Ok(file)
+    }
+
+    /// Whether a chunk file that is not in use can be closed: the chunk is
+    /// on disk, and no replication runtime has to serve it.
+    fn closes_chunk_files(&self) -> bool {
+        self.persistent && self.replication.is_none()
+    }
+
+    /// Cache `file` as the one for `hash`, noting its size, and let go of
+    /// the least recently used ones past the cache's limits. Where
+    /// [`Self::closes_chunk_files`], that closes them; they would otherwise
+    /// stay open, payload and all, for as long as the `Redex` lives.
+    ///
+    /// One that is in use goes back into the cache, for a later call to
+    /// close. So the limits can be exceeded, by the files in use.
+    fn remember_chunk_file(&self, hash: &[u8; 32], file: &RedexFile) {
+        let size = file.retained_bytes();
+        let excess = {
+            let mut open = self.chunk_file_cache.lock();
+            open.put(*hash, file.clone(), size);
+            open.take_excess()
+        };
+        if !self.closes_chunk_files() {
+            return;
+        }
+        for (hash, file, size) in excess {
+            let channel = Self::chunk_channel(&hash);
+            if let CloseIfUnused::InUse(file) = self.redex.close_if_unused(&channel, file) {
+                let mut open = self.chunk_file_cache.lock();
+                if open.get(&hash).is_none() {
+                    open.put(hash, file, size);
+                }
+            }
+        }
     }
 
     /// The chunk file for `hash` if this node has one, without creating
     /// it. Peers ask for hashes of their choosing, so a probe that opened a
     /// file for each would leave a permanent empty file (and, with
     /// replication on, a replication runtime) per unknown hash.
-    fn held_chunk_file(
-        &self,
-        hash: &[u8; 32],
-    ) -> Result<Option<crate::adapter::net::redex::RedexFile>, BlobError> {
-        if let Some(file) = self.chunk_file_cache.lock().get(hash).cloned() {
+    fn held_chunk_file(&self, hash: &[u8; 32]) -> Result<Option<RedexFile>, BlobError> {
+        if let Some(file) = self.chunk_file_cache.lock().get(hash) {
             return Ok(Some(file));
         }
         if !self.redex.has_file(&Self::chunk_channel(hash)) {
@@ -2919,6 +2994,8 @@ impl MeshBlobAdapter {
         }
         file.append(bytes)
             .map_err(|e| BlobError::Backend(format!("mesh blob: append chunk: {}", e)))?;
+        // It was empty when it was opened; its size counts from here on.
+        self.remember_chunk_file(hash, &file);
         self.refcount
             .store_observed(*hash, bytes.len() as u64, now_ms);
         Ok(())
@@ -2945,6 +3022,15 @@ impl MeshBlobAdapter {
         // channel name build + RedexFileConfig clone + Redex ACL
         // probe + replication validate + reopen-match.
         let not_found = || BlobError::NotFound(format!("mesh://{}", hex32(hash)));
+        // A closed chunk is read without opening its file. One that does
+        // not hash right goes on to the open, which repairs what it can.
+        if self.closes_chunk_files() {
+            if let Some(bytes) = self.redex.read_first_of_closed(&Self::chunk_channel(hash)) {
+                if blake3::hash(&bytes) == *hash {
+                    return Ok(bytes);
+                }
+            }
+        }
         let file = self.held_chunk_file(hash)?.ok_or_else(not_found)?;
         let len = file.len() as u64;
         if len == 0 {
@@ -3998,9 +4084,10 @@ impl BlobAdapter for MeshBlobAdapter {
         };
         for hash in hashes {
             let channel = Self::chunk_channel(&hash);
-            self.redex.open_file(&channel, cfg.clone()).map_err(|e| {
+            let file = self.redex.open_file(&channel, cfg.clone()).map_err(|e| {
                 BlobError::Backend(format!("mesh blob: prefetch open chunk: {}", e))
             })?;
+            self.remember_chunk_file(&hash, &file);
         }
         Ok(())
     }
@@ -4187,7 +4274,19 @@ impl MeshBlobAdapter {
     /// A chunk that is not here is only reported, never opened: with
     /// [`MeshBlobAdapter::with_replication`], pulling it is what
     /// `prefetch` is for.
+    ///
+    /// Nor is a closed one, which would read all of it: the GC sweep asks
+    /// about whole stripes at a time.
     fn chunk_exists(&self, hash: &[u8; 32]) -> Result<bool, BlobError> {
+        if self.closes_chunk_files() {
+            let held = self
+                .redex
+                .holds_event(&Self::chunk_channel(hash))
+                .map_err(|e| BlobError::Backend(format!("mesh blob: probe chunk file: {}", e)))?;
+            if let Some(held) = held {
+                return Ok(held);
+            }
+        }
         // PERF_AUDIT §6.7 — cached open.
         Ok(self.held_chunk_file(hash)?.is_some_and(|f| !f.is_empty()))
     }
@@ -4224,29 +4323,31 @@ impl MeshBlobAdapter {
                 ));
             }
         };
-        // `get_file` returns `None` if no file is registered; a sync of a
-        // not-yet-stored chunk is a layering bug, surfaced as a typed error
-        // before anything is synced.
-        let files = hashes
-            .iter()
-            .map(|hash| {
-                self.redex
-                    .get_file(&Self::chunk_channel(hash))
-                    .ok_or_else(|| {
-                        BlobError::NotFound(format!(
-                            "mesh blob: chunk {} not stored locally — sync_blob \
-                             requires prior store",
-                            hex32(hash)
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        // A sync of a not-yet-stored chunk is a layering bug, surfaced as a
+        // typed error before anything is synced.
+        let not_stored = |hash: &[u8; 32]| {
+            BlobError::NotFound(format!(
+                "mesh blob: chunk {} not stored locally — sync_blob \
+                 requires prior store",
+                hex32(hash)
+            ))
+        };
+        for hash in &hashes {
+            if !self.redex.has_file(&Self::chunk_channel(hash)) {
+                return Err(not_stored(hash));
+            }
+        }
         // Each sync is three fsyncs, ~2 ms a chunk: on the blocking pool, and
         // several at once, since the files are independent.
         use futures::TryStreamExt;
         const CONCURRENT_SYNCS: usize = 8;
-        futures::stream::iter(files.into_iter().map(Ok))
-            .try_for_each_concurrent(CONCURRENT_SYNCS, |file| async move {
+        futures::stream::iter(hashes.into_iter().map(Ok))
+            .try_for_each_concurrent(CONCURRENT_SYNCS, |hash| async move {
+                // Opened again if it was closed since: an fsync covers the
+                // file, whichever handle wrote to it.
+                let file = self
+                    .held_chunk_file(&hash)?
+                    .ok_or_else(|| not_stored(&hash))?;
                 tokio::task::spawn_blocking(move || file.sync())
                     .await
                     .map_err(|e| BlobError::Backend(format!("mesh blob: chunk sync task: {e}")))?
@@ -4320,6 +4421,197 @@ mod tests {
         let reopened = open();
         assert!(reopened.exists(&blob).await.unwrap());
         assert_eq!(reopened.fetch(&blob).await.unwrap().as_ref(), b"held");
+    }
+
+    #[cfg(feature = "redex-disk")]
+    fn persistent_adapter(dir: &std::path::Path) -> MeshBlobAdapter {
+        let redex = Arc::new(Redex::new().with_persistent_dir(dir));
+        MeshBlobAdapter::new("mesh-test", redex).with_persistent(true)
+    }
+
+    /// Store `count` distinct chunks of `size` bytes.
+    async fn store_chunks(
+        adapter: &MeshBlobAdapter,
+        count: usize,
+        size: usize,
+    ) -> Vec<([u8; 32], Vec<u8>)> {
+        let mut stored = Vec::new();
+        for n in 0..count {
+            let mut bytes = vec![0x5A; size];
+            bytes[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            let hash: [u8; 32] = blake3::hash(&bytes).into();
+            adapter.store_chunk(&hash, &bytes).await.unwrap();
+            stored.push((hash, bytes));
+        }
+        stored
+    }
+
+    /// Every chunk is a file, and an open file keeps its payload in memory
+    /// and six handles. Only the recently used ones stay open, and what was
+    /// closed can still be asked about, read, stored again and synced.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn chunk_files_on_disk_are_closed_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = persistent_adapter(dir.path());
+        let chunks = store_chunks(&adapter, 3 * MAX_OPEN_CHUNKS, 2_000).await;
+        assert_eq!(adapter.redex.open_files().len(), MAX_OPEN_CHUNKS);
+
+        let opened = adapter.redex.build_count();
+        for (hash, bytes) in &chunks {
+            assert!(adapter.chunk_exists(hash).unwrap());
+            assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+        }
+        assert_eq!(adapter.redex.build_count(), opened, "nothing was opened");
+
+        for (hash, bytes) in &chunks {
+            assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+            adapter.store_chunk(hash, bytes).await.unwrap();
+            let blob = BlobRef::small("mesh://x", *hash, bytes.len() as u64);
+            adapter.sync_blob(&blob).await.unwrap();
+        }
+        assert_eq!(adapter.redex.open_files().len(), MAX_OPEN_CHUNKS);
+
+        let (closed, _) = &chunks[0];
+        adapter.delete_chunk(closed).await.unwrap();
+        assert!(!adapter.chunk_exists(closed).unwrap());
+        assert!(adapter.fetch_chunk(closed).await.is_err());
+    }
+
+    /// A closed chunk damaged on disk is not served, and storing it again
+    /// replaces it. One too small for a payload file works like the rest.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_closed_chunk_is_checked_when_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let tiny = b"12345678";
+        let tiny_hash: [u8; 32] = blake3::hash(tiny).into();
+        let chunks = {
+            let adapter = persistent_adapter(dir.path());
+            adapter.store_chunk(&tiny_hash, tiny).await.unwrap();
+            store_chunks(&adapter, 3, 2_000).await
+        };
+        let dat = |n: usize| {
+            let channel = MeshBlobAdapter::chunk_channel(&chunks[n].0);
+            dir.path().join(channel.as_str()).join("v0000000001/dat")
+        };
+        let mut flipped = std::fs::read(dat(0)).unwrap();
+        flipped[1_000] ^= 1;
+        std::fs::write(dat(0), flipped).unwrap();
+        std::fs::write(dat(1), &chunks[1].1[..500]).unwrap();
+
+        let adapter = persistent_adapter(dir.path());
+        assert!(!adapter.chunk_exists(&chunks[1].0).unwrap(), "cut short");
+        for (hash, bytes) in &chunks[..2] {
+            assert!(adapter.fetch_chunk(hash).await.is_err());
+            adapter.store_chunk(hash, bytes).await.unwrap();
+            assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+        }
+        let (hash, bytes) = &chunks[2];
+        assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+        assert!(adapter.chunk_exists(&tiny_hash).unwrap());
+        assert_eq!(
+            adapter.fetch_chunk(&tiny_hash).await.unwrap().as_ref(),
+            tiny
+        );
+    }
+
+    /// Full chunks reach the limit on bytes long before the one on files.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn open_chunk_files_are_bounded_in_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = persistent_adapter(dir.path());
+        let size = BLOB_CHUNK_SIZE_BYTES as usize;
+        let chunks = store_chunks(&adapter, 24, size).await;
+        let open = || -> u64 {
+            let files = adapter.redex.open_files();
+            files.iter().map(|file| file.retained_bytes()).sum()
+        };
+        assert_eq!(open(), MAX_OPEN_CHUNK_BYTES);
+        for (hash, bytes) in &chunks {
+            assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+        }
+        assert_eq!(open(), MAX_OPEN_CHUNK_BYTES);
+    }
+
+    /// A chunk in memory only is never closed: that would lose it.
+    #[tokio::test]
+    async fn chunk_files_in_memory_stay_open() {
+        let adapter = make_adapter();
+        let chunks = store_chunks(&adapter, 3 * MAX_OPEN_CHUNKS, 100).await;
+        for (hash, bytes) in &chunks {
+            assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+        }
+        // Nor by an adapter that takes it to be on disk.
+        let other = MeshBlobAdapter::new("other", Arc::clone(&adapter.redex)).with_persistent(true);
+        for (hash, bytes) in &chunks {
+            assert_eq!(other.fetch_chunk(hash).await.unwrap(), bytes);
+        }
+        for (hash, bytes) in &chunks {
+            assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+        }
+    }
+
+    /// A chunk file someone holds or tails is not closed under them, and is
+    /// once they are done with it.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_chunk_file_in_use_stays_open_until_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = persistent_adapter(dir.path());
+        let chunks = store_chunks(&adapter, 2, 100).await;
+        let file = |n: usize| {
+            let channel = MeshBlobAdapter::chunk_channel(&chunks[n].0);
+            adapter.redex.get_file(&channel)
+        };
+        let held = file(0).unwrap();
+        let tail = file(1).unwrap().tail(0);
+        let mut after = 1_000;
+        let mut store_more = async || {
+            for _ in 0..2 * MAX_OPEN_CHUNKS {
+                after += 1;
+                let bytes = format!("chunk {after}").into_bytes();
+                let hash: [u8; 32] = blake3::hash(&bytes).into();
+                adapter.store_chunk(&hash, &bytes).await.unwrap();
+            }
+        };
+
+        store_more().await;
+        assert!(!held.is_closed());
+        assert!(file(1).is_some(), "a tail needs the file open");
+
+        drop((held, tail));
+        store_more().await;
+        assert!(file(0).is_none() && file(1).is_none());
+    }
+
+    /// Stores, reads and probes of the same chunks while they are being
+    /// closed and opened again.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn chunks_are_never_missing_while_their_files_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = persistent_adapter(dir.path());
+        let chunks = Arc::new(store_chunks(&adapter, 2 * MAX_OPEN_CHUNKS, 500).await);
+        let tasks = (0..16usize).map(|task| {
+            let (adapter, chunks) = (adapter.clone(), Arc::clone(&chunks));
+            tokio::spawn(async move {
+                for step in 0..400 {
+                    let (hash, bytes) = &chunks[(task * 31 + step * 7) % chunks.len()];
+                    match step % 3 {
+                        0 => adapter.store_chunk(hash, bytes).await.unwrap(),
+                        1 => assert!(adapter.chunk_exists(hash).unwrap()),
+                        _ => assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes),
+                    }
+                }
+            })
+        });
+        for task in futures::future::join_all(tasks).await {
+            task.unwrap();
+        }
+        let open = adapter.redex.open_files().len();
+        assert!(open <= MAX_OPEN_CHUNKS + 16, "{open} open");
     }
 
     /// PERF_AUDIT §6.7 — the chunk-file handle cache MUST

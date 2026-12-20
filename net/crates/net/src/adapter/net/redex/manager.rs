@@ -189,6 +189,17 @@ fn shut_down_runtimes(handles: Vec<Arc<super::replication_runtime::ReplicationRu
     }
 }
 
+/// What [`Redex::close_if_unused`] did.
+#[cfg(feature = "dataforts")]
+pub(crate) enum CloseIfUnused {
+    /// The file is closed, by this call or before it.
+    Closed,
+    /// Someone else holds or tails it. The handle comes back.
+    InUse(RedexFile),
+    /// It is in memory only, so closing it would lose it.
+    OnlyCopy,
+}
+
 /// Manager for a set of RedEX files bound to channel names.
 pub struct Redex {
     files: DashMap<ChannelName, RedexFile>,
@@ -1045,6 +1056,81 @@ impl Redex {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Close `name` if nothing uses it: `file`, which is given up, was the
+    /// last handle besides this manager's, and nobody tails it. For a
+    /// consumer with more files than it can keep open. No fsync: what the
+    /// appends left unsynced stays so, and [`Self::open_file`] followed by
+    /// [`RedexFile::sync`] still makes it durable.
+    ///
+    /// Every other handle comes from this map's entry or from another
+    /// handle, so with the entry held the check cannot go stale. A
+    /// replicated file is always in use, by its runtime.
+    #[cfg(feature = "dataforts")]
+    pub(crate) fn close_if_unused(&self, name: &ChannelName, file: RedexFile) -> CloseIfUnused {
+        let dashmap::mapref::entry::Entry::Occupied(occ) = self.files.entry(name.clone()) else {
+            return CloseIfUnused::Closed;
+        };
+        if !occ.get().same_instance(&file) {
+            return CloseIfUnused::Closed;
+        }
+        if !file.is_disk_backed() {
+            return CloseIfUnused::OnlyCopy;
+        }
+        drop(file);
+        if !occ.get().is_unused() {
+            return CloseIfUnused::InUse(occ.get().clone());
+        }
+        occ.get().close_without_sync();
+        occ.remove();
+        CloseIfUnused::Closed
+    }
+
+    /// Whether `name` holds an event here, without opening a closed file:
+    /// that would read all of it. It is then not checked either, so a
+    /// damaged file counts until it is opened. `None` when only an open can
+    /// tell.
+    #[cfg(feature = "dataforts")]
+    pub(crate) fn holds_event(&self, name: &ChannelName) -> Result<Option<bool>, RedexError> {
+        if !self.has_file(name) {
+            return Ok(Some(false));
+        }
+        if !self.may_open(name) {
+            return Err(RedexError::Unauthorized);
+        }
+        if let Some(file) = self.get_file(name) {
+            return Ok(Some(!file.is_empty()));
+        }
+        #[cfg(feature = "redex-disk")]
+        if let Some(base) = self.persistent_dir.as_ref() {
+            return Ok(super::disk::holds_entry(base, name));
+        }
+        Ok(None)
+    }
+
+    /// The payload of the first event of `name`, read from disk without
+    /// opening the file, which costs several times the read. **Unchecked**:
+    /// the caller has to know what it should be. `None` when the file is
+    /// open, or an open is needed to say more.
+    #[cfg(feature = "dataforts")]
+    pub(crate) fn read_first_of_closed(&self, name: &ChannelName) -> Option<bytes::Bytes> {
+        if self.files.contains_key(name) || !self.may_open(name) {
+            return None;
+        }
+        #[cfg(feature = "redex-disk")]
+        if let Some(base) = self.persistent_dir.as_ref() {
+            return super::disk::read_first_payload(base, name).map(Into::into);
+        }
+        None
+    }
+
+    /// The check [`Self::open_file`] makes, for what stands in for an open.
+    #[cfg(feature = "dataforts")]
+    fn may_open(&self, name: &ChannelName) -> bool {
+        self.auth
+            .as_ref()
+            .is_none_or(|auth| auth.is_authorized_full(self.principal, name))
     }
 
     /// Close the file (as [`Self::close_file`]) AND unlink any
