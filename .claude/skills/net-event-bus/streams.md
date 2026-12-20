@@ -230,6 +230,7 @@ loop {
 **Key facts:**
 - `Mesh::recv_shard(shard_id, limit)` and `Mesh::recv(limit)` (shard-0 shortcut) are the receive surface (`net/crates/net/sdk/src/mesh.rs:460-470`).
 - These methods drain the **MeshNode's inbound shard buffer** — they're not stream-scoped. Inbound events from any peer / any stream land in the shards; you filter on the consumer.
+- The buffer holds at most 64 MiB of events (`MeshBuilder::inbound_queue_bytes`, `MeshNodeConfig::inbound_queue_bytes`). Past it, a reliable event waits with its sender, which keeps resending it, and a fire-and-forget event is dropped; `MeshNode::inbound_refused()` counts both. A node that never reads the buffer (an RPC-only service, say) no longer grows without limit, but its peers' reliable streams to it stall and eventually fail. Events taken by an nRPC handler, a blob transfer or a per-stream sink never enter the buffer and are not limited by it.
 
 ### TypeScript / Python — the receive surface
 

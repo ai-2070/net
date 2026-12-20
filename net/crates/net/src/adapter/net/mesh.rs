@@ -1224,8 +1224,55 @@ use crate::adapter::{Adapter, ShardPollResult};
 use crate::error::AdapterError;
 use crate::event::{Batch, StoredEvent};
 
-/// Inbound event queues (same type as NetAdapter uses).
-type InboundQueues = Arc<DashMap<u16, SegQueue<StoredEvent>>>;
+/// The application's inbound event queues, one per shard, which
+/// [`MeshNode::poll_shard`] drains.
+type InboundQueues = Arc<InboundQueue>;
+
+/// See [`InboundQueues`]. What they hold is bounded
+/// ([`MeshNodeConfig::inbound_queue_bytes`]): a node that does not read
+/// them, an RPC-only service for one, used to keep everything its peers
+/// sent it.
+#[derive(Default)]
+pub(crate) struct InboundQueue {
+    shards: DashMap<u16, SegQueue<StoredEvent>>,
+    /// Payload bytes the shards hold.
+    bytes: AtomicUsize,
+    /// Above this many, nothing more is queued. `usize::MAX` is no limit.
+    limit: usize,
+    /// Events that found the queue full: fire-and-forget ones dropped, and
+    /// reliable packets refused, which their senders keep and resend.
+    refused: AtomicU64,
+}
+
+impl InboundQueue {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Default::default()
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) >= self.limit
+    }
+
+    fn push(&self, shard: u16, event: StoredEvent) {
+        self.bytes.fetch_add(event.raw.len(), Ordering::Relaxed);
+        self.shards.entry(shard).or_default().push(event);
+    }
+
+    fn pop(&self, shard: u16) -> Option<StoredEvent> {
+        let event = self.shards.get(&shard)?.pop()?;
+        self.bytes.fetch_sub(event.raw.len(), Ordering::Relaxed);
+        Some(event)
+    }
+
+    fn has_more(&self, shard: u16) -> bool {
+        self.shards
+            .get(&shard)
+            .is_some_and(|queue| !queue.is_empty())
+    }
+}
 
 /// Where a direct-handshake initiator waits for its `msg2` while some
 /// OTHER consumer of the node's shared socket is the one that actually
@@ -4018,6 +4065,14 @@ pub struct MeshNodeConfig {
     /// (the SDK / FFI path) — re-broadcasting needs an owned `Arc`. A bare
     /// [`MeshNode::start`] omits it.
     pub capability_reannounce_interval: Duration,
+    /// The most event payload bytes the application's inbound queues hold
+    /// for [`MeshNode::poll_shard`]. Past it, a reliable packet bound for
+    /// them is not accepted, so its sender keeps it and sends it again, and
+    /// a fire-and-forget event is dropped; [`MeshNode::inbound_refused`]
+    /// counts both. A sender whose packets wait longer than its retries
+    /// last gives up on its stream, so a reader may pause, not stop.
+    /// `usize::MAX` is no limit, as before. Default 64 MiB.
+    pub inbound_queue_bytes: usize,
     /// Carry this node's Noise static public key in its signed
     /// capability announcement, so a peer that learns of it through a
     /// hub can open an endpoint-authenticated session to it (the key is
@@ -4501,6 +4556,7 @@ impl MeshNodeConfig {
             #[cfg(feature = "cortex")]
             protected_call_limits: super::cortex::rpc::CallLimits::q1_defaults(),
             capability_reannounce_interval: Duration::from_secs(150),
+            inbound_queue_bytes: 64 << 20,
             announce_noise_key: false,
             capability_parts: capability_parts_default(),
             enable_stream_ack_ranges: true,
@@ -4691,6 +4747,13 @@ impl MeshNodeConfig {
     /// [`Self::capability_parts`]).
     pub fn with_capability_parts(mut self, enable: bool) -> Self {
         self.capability_parts = enable;
+        self
+    }
+
+    /// Bound the application's inbound queues. See
+    /// [`Self::inbound_queue_bytes`].
+    pub fn with_inbound_queue_bytes(mut self, bytes: usize) -> Self {
+        self.inbound_queue_bytes = bytes;
         self
     }
 
@@ -16130,6 +16193,7 @@ impl MeshNode {
         config: MeshNodeConfig,
     ) -> Result<Self, AdapterError> {
         let node_id = identity.node_id();
+        let inbound = Arc::new(InboundQueue::new(config.inbound_queue_bytes));
 
         // A zero heartbeat interval busy-loops the heartbeat task (a
         // pegged core) and a zero session timeout expires every session
@@ -17254,7 +17318,7 @@ impl MeshNode {
             addr_to_node,
             router,
             failure_detector,
-            inbound: Arc::new(DashMap::new()),
+            inbound,
             #[cfg(feature = "cortex")]
             rpc_inbound_dispatchers: Arc::new(DashMap::new()),
             stream_inbound: Arc::new(DashMap::new()),
@@ -36736,6 +36800,18 @@ impl MeshNode {
         // sequence, carried to reassembly instead of re-read there.
         let mut accepted: Option<StreamLifetime> = released;
         if released.is_none() && parsed.header.subprotocol_id == 0 {
+            // A full application queue takes no more. A reliable packet
+            // that would go there is not accepted, so its sender keeps it
+            // and sends it again; the queue's reader sets the pace. One
+            // for an RPC dispatcher or a stream's own sink does not wait
+            // for a queue it never enters.
+            if parsed.header.flags.contains(PacketFlags::RELIABLE)
+                && ctx.inbound.is_full()
+                && Self::feeds_inbound_queue(&parsed, ctx)
+            {
+                ctx.inbound.refused.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             let window = super::DEFAULT_STREAM_WINDOW_BYTES;
             match Self::account_inbound_stream_packet(
                 &parsed,
@@ -37170,8 +37246,8 @@ impl MeshNode {
             return;
         }
 
-        let queue = inbound.entry(shard_id).or_default();
         let seq = parsed.header.sequence;
+        let reliable = parsed.header.flags.contains(PacketFlags::RELIABLE);
         for (i, event_data) in events.into_iter().enumerate() {
             #[cfg(feature = "dataforts")]
             if let (Some(observer), Some(caps)) = (&greedy, &chain_caps) {
@@ -37185,8 +37261,37 @@ impl MeshNode {
             use std::fmt::Write;
             let mut event_id = String::with_capacity(24);
             let _ = write!(event_id, "{}:{}", seq, i);
-            queue.push(StoredEvent::new(event_id, event_data, seq, shard_id));
+            if !reliable && inbound.is_full() {
+                // Reliable events were refused at acceptance, before they
+                // were acknowledged; one accepted is delivered, even past
+                // the limit.
+                inbound.refused.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            inbound.push(
+                shard_id,
+                StoredEvent::new(event_id, event_data, seq, shard_id),
+            );
         }
+    }
+
+    /// Whether the events of a data packet end in the application's
+    /// inbound queue: no nRPC dispatcher takes its channel, and neither a
+    /// blob transfer nor a sink its stream. Mirrors the diversions in [`Self::dispatch_local_packet`].
+    fn feeds_inbound_queue(parsed: &ParsedPacket, ctx: &DispatchCtx) -> bool {
+        #[cfg(feature = "cortex")]
+        if ctx
+            .rpc_inbound_dispatchers
+            .get(&parsed.header.channel_hash)
+            .is_some_and(|entry| !entry.is_empty())
+        {
+            return false;
+        }
+        #[cfg(feature = "dataforts")]
+        if super::dataforts::blob::is_transfer_stream_id(parsed.header.stream_id) {
+            return false;
+        }
+        !ctx.stream_inbound.contains_key(&parsed.header.stream_id)
     }
 
     /// Record one inbound packet against **its stream's** receive
@@ -37577,6 +37682,18 @@ impl MeshNode {
                 | net_wire::stream_window::SUBPROTOCOL_STREAM_RESET
                 | net_wire::stream_window::SUBPROTOCOL_STREAM_ACK
         )
+    }
+
+    /// Events that found the application's inbound queues full
+    /// ([`MeshNodeConfig::inbound_queue_bytes`]): fire-and-forget ones
+    /// dropped, and reliable packets refused, which their senders resend.
+    pub fn inbound_refused(&self) -> u64 {
+        self.inbound.refused.load(Ordering::Relaxed)
+    }
+
+    /// Payload bytes the application's inbound queues hold now.
+    pub fn inbound_queued_bytes(&self) -> usize {
+        self.inbound.bytes.load(Ordering::Relaxed)
     }
 
     /// Control-plane emission counters (STREAM_ACK_BATCHING B-4):
@@ -60191,11 +60308,6 @@ impl Adapter for MeshNode {
         from_id: Option<&str>,
         limit: usize,
     ) -> Result<ShardPollResult, AdapterError> {
-        let queue = match self.inbound.get(&shard_id) {
-            Some(q) => q,
-            None => return Ok(ShardPollResult::empty()),
-        };
-
         let mut events = Vec::with_capacity(limit.min(1000));
         let mut last_id = None;
         // from_id is ignored — the SegQueue is consume-once, so every pop
@@ -60205,7 +60317,7 @@ impl Adapter for MeshNode {
         let _ = from_id;
 
         for _ in 0..limit {
-            match queue.pop() {
+            match self.inbound.pop(shard_id) {
                 Some(event) => {
                     last_id = Some(event.id.clone());
                     events.push(event);
@@ -60214,7 +60326,7 @@ impl Adapter for MeshNode {
             }
         }
 
-        let has_more = !queue.is_empty();
+        let has_more = self.inbound.has_more(shard_id);
 
         Ok(ShardPollResult {
             events,

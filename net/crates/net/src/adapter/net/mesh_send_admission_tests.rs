@@ -441,3 +441,142 @@ fn the_nodes_own_origin_hash_is_not_recomputed() {
         );
     }
 }
+
+/// Two connected nodes; `b`'s application queue holds `limit` bytes.
+async fn queue_pair(limit: usize) -> (Arc<MeshNode>, Arc<MeshNode>) {
+    let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32])
+        .with_heartbeat_interval(Duration::from_millis(200))
+        .with_session_timeout(Duration::from_secs(10));
+    let a = Arc::new(
+        MeshNode::new(EntityKeypair::generate(), config.clone())
+            .await
+            .unwrap(),
+    );
+    let config = config.with_inbound_queue_bytes(limit);
+    let b = Arc::new(
+        MeshNode::new(EntityKeypair::generate(), config)
+            .await
+            .unwrap(),
+    );
+    let (accepted, connected) = tokio::join!(
+        b.accept(a.node_id()),
+        a.connect(b.local_addr(), b.public_key(), b.node_id())
+    );
+    accepted.unwrap();
+    connected.unwrap();
+    a.start();
+    b.start();
+    (a, b)
+}
+
+/// Everything `b`'s application queues hold, drained.
+async fn drain_queue(b: &MeshNode) -> Vec<Bytes> {
+    let mut got = Vec::new();
+    for shard in 0..4 {
+        let polled = b.poll_shard(shard, None, 10_000).await.unwrap();
+        got.extend(polled.events.into_iter().map(|event| event.raw));
+    }
+    got
+}
+
+/// Issue 62: a node that does not read its application queue used to keep
+/// all a peer sent it. Past the limit a reliable packet is refused, so its
+/// sender keeps it, and once the queue is read every event arrives, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_inbound_queue_holds_reliable_events_back_until_read() {
+    const LIMIT: usize = 64 << 10;
+    const EVENTS: usize = 96;
+    const STREAM: u64 = 0x4000_0000_0000_00D1;
+    let (a, b) = queue_pair(LIMIT).await;
+    let event = |i: usize| {
+        let mut body = vec![b'.'; 4096];
+        body[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        Bytes::from(body)
+    };
+    let stream = a
+        .open_stream(
+            b.node_id(),
+            STREAM,
+            StreamConfig::new().with_reliability(super::super::stream::Reliability::Reliable),
+        )
+        .unwrap();
+    let sending = tokio::spawn({
+        let a = a.clone();
+        async move {
+            for i in 0..EVENTS {
+                loop {
+                    match a.send_with_retry(&stream, &[event(i)], 8).await {
+                        Ok(()) => break,
+                        Err(StreamError::Backpressure) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await
+                        }
+                        Err(e) => panic!("event {i}: {e}"),
+                    }
+                }
+            }
+        }
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while b.inbound_refused() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing was refused"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = b.inbound_queued_bytes();
+    assert!(
+        held < 2 * LIMIT,
+        "{held} bytes queued past a {LIMIT}-byte limit"
+    );
+
+    let mut got = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while got.len() < EVENTS {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} of {EVENTS} events arrived",
+            got.len()
+        );
+        got.extend(drain_queue(&b).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sending.await.unwrap();
+    let order: Vec<u64> = got
+        .iter()
+        .map(|raw| u64::from_le_bytes(raw[..8].try_into().unwrap()))
+        .collect();
+    assert_eq!(order, (0..EVENTS as u64).collect::<Vec<_>>());
+    assert_eq!(b.inbound_queued_bytes(), 0);
+}
+
+/// Issue 62: a fire-and-forget event that finds the queue full is dropped
+/// and counted; nothing will send it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_inbound_queue_drops_fire_and_forget_events() {
+    let (a, b) = queue_pair(0).await;
+    let stream = a
+        .open_stream(
+            b.node_id(),
+            0x4000_0000_0000_00D2,
+            StreamConfig::new().with_reliability(super::super::stream::Reliability::FireAndForget),
+        )
+        .unwrap();
+    for _ in 0..10 {
+        a.send_on_stream(&stream, &[Bytes::from_static(b"dropped")])
+            .await
+            .unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while b.inbound_refused() < 10 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} refused",
+            b.inbound_refused()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(drain_queue(&b).await.is_empty());
+}

@@ -267,6 +267,7 @@ pub struct MeshBuilder {
     announce_noise_key: bool,
     /// `None` keeps the core's default.
     capability_parts: Option<bool>,
+    inbound_queue_bytes: Option<usize>,
     #[cfg(feature = "nat-traversal")]
     auto_direct_upgrade: bool,
     /// `None` keeps the core's default.
@@ -308,6 +309,7 @@ impl MeshBuilder {
             try_port_mapping: false,
             announce_noise_key: false,
             capability_parts: None,
+            inbound_queue_bytes: None,
             #[cfg(feature = "nat-traversal")]
             auto_direct_upgrade: true,
             admission_replay: None,
@@ -584,6 +586,16 @@ impl MeshBuilder {
         self
     }
 
+    /// The most event bytes held for [`Mesh::recv`] and
+    /// [`Mesh::recv_shard`]. Past it, a reliable event waits with its
+    /// sender, which sends it again, and a fire-and-forget one is dropped.
+    /// Default 64 MiB; `usize::MAX` is no limit. See
+    /// `MeshNodeConfig::inbound_queue_bytes`.
+    pub fn inbound_queue_bytes(mut self, bytes: usize) -> Self {
+        self.inbound_queue_bytes = Some(bytes);
+        self
+    }
+
     /// Enable the background direct-path upgrade: once a session
     /// to a peer is established via a relay, the mesh
     /// opportunistically re-handshakes over a direct path and
@@ -720,6 +732,9 @@ impl MeshBuilder {
         }
         if let Some(enable) = self.capability_parts {
             config = config.with_capability_parts(enable);
+        }
+        if let Some(bytes) = self.inbound_queue_bytes {
+            config = config.with_inbound_queue_bytes(bytes);
         }
         #[cfg(feature = "port-mapping")]
         if self.try_port_mapping {
