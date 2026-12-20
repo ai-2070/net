@@ -14,6 +14,7 @@
 # edited: net_mesh_capabilities_of, net_mesh_find_capabilities added by hand (intended C-ABI addition, CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md slice 6: capability snapshots with the `complete` flag)
 # edited: the 7 service-description entry points added by hand (intended C-ABI addition, NRPC_SERVICE_RETURN_TYPES_PLAN.md phase 5): net_rpc_describe_service, net_rpc_service_description_{close,free}, net_rpc_service_descriptor, net_rpc_service_descriptors, net_rpc_node_services, net_rpc_service_schema_fingerprint
 # edited: the 7 service-validation entry points added by hand (intended C-ABI addition, NRPC_SERVICE_RETURN_TYPES_PLAN.md phase 8): net_rpc_serve_validated, net_rpc_serve_streaming_validated, net_rpc_service_validator_{compile,for,directions,check,free}
+# edited: 3 event-record symbols added by hand (intended C-ABI addition, perf issue 28: payloads as bytes): net_redex_file_read_range_bytes, net_redex_tail_next_bytes, net_mesh_recv_shard_bytes
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -321,6 +322,7 @@ net_mesh_publish
 net_mesh_publish_island_topology
 net_mesh_reclassify_nat
 net_mesh_recv_shard
+net_mesh_recv_shard_bytes
 net_mesh_reflex_addr
 net_mesh_register_channel
 net_mesh_release_island
@@ -453,6 +455,7 @@ net_redex_file_close
 net_redex_file_free
 net_redex_file_len
 net_redex_file_read_range
+net_redex_file_read_range_bytes
 net_redex_file_sweep_retention
 net_redex_file_sync
 net_redex_file_tail
@@ -467,6 +470,7 @@ net_redex_replication_runtime_count
 net_redex_sweep_retention
 net_redex_tail_free
 net_redex_tail_next
+net_redex_tail_next_bytes
 net_redis_dedup_capacity
 net_redis_dedup_clear
 net_redis_dedup_free

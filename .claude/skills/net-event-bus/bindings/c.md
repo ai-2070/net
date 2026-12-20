@@ -66,7 +66,9 @@ loop on an interval. Pass `NULL` as the cursor on the first call.
 
 The mesh handle is a different story: `net_mesh_register_channel`,
 `net_mesh_subscribe_channel` / `..._with_token`, and `net_mesh_publish` give C
-the full distributed-channel surface, with `net_mesh_recv_shard` for delivery.
+the full distributed-channel surface, with `net_mesh_recv_shard` (or
+`net_mesh_recv_shard_bytes`, whose payloads are bytes rather than base64 in
+JSON) for delivery.
 What C lacks is the TS/Python `node.channel()` convenience label over local
 ingestion.
 

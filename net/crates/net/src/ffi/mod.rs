@@ -251,6 +251,9 @@ pub mod transport_stubs;
 #[allow(missing_docs)]
 pub mod aggregator;
 
+#[cfg(feature = "net")]
+mod records;
+
 /// C FFI for stateless predicate evaluation (Phase 9c of
 /// `CAPABILITY_SYSTEM_SDK_PLAN.md`). Pure helpers — no handles,
 /// no state. Mirrors the SDK-layer `evaluatePredicate` /

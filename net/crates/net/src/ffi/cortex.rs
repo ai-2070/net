@@ -1408,6 +1408,34 @@ impl From<RedexEvent> for RedexEventJson {
     }
 }
 
+/// One event of the `_bytes` functions: `seq` u64, `checksum` u32, `flags`
+/// u32 (bit 0: stored inline), `payload_len` u64, then the payload.
+fn redex_record_head(ev: &RedexEvent) -> [u8; 24] {
+    let mut head = [0u8; 24];
+    head[..8].copy_from_slice(&ev.entry.seq.to_le_bytes());
+    head[8..12].copy_from_slice(&ev.entry.checksum().to_le_bytes());
+    head[12..16].copy_from_slice(&u32::from(ev.entry.is_inline()).to_le_bytes());
+    head[16..].copy_from_slice(&(ev.payload.len() as u64).to_le_bytes());
+    head
+}
+
+/// # Safety
+/// `out_ptr` and `out_len` must be valid for writes.
+unsafe fn write_redex_records(
+    events: &[RedexEvent],
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    let heads: Vec<[u8; 24]> = events.iter().map(redex_record_head).collect();
+    let records: Vec<[&[u8]; 2]> = heads
+        .iter()
+        .zip(events)
+        .map(|(head, ev)| [&head[..], &ev.payload[..]])
+        .collect();
+    // SAFETY: this function's contract is `write_records`'s.
+    unsafe { super::records::write_records(&records, out_ptr, out_len) }
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -1459,6 +1487,39 @@ pub unsafe extern "C" fn net_redex_file_read_range(
         .map(RedexEventJson::from)
         .collect();
     write_json_out(&events, out_json, out_len)
+}
+
+/// [`net_redex_file_read_range`] with the payloads as bytes. Writes one
+/// buffer of records, oldest first, for the caller to free with
+/// `net_free_bytes(*out_buf, *out_len)`; an empty range writes NULL and 0.
+///
+/// A record is `seq` u64, `checksum` u32, `flags` u32 (bit 0: stored
+/// inline), `payload_len` u64, then that many payload bytes. Integers are
+/// little-endian, and nothing is padded or aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_redex_file_read_range_bytes(
+    handle: *mut RedexFileHandle,
+    start: u64,
+    end: u64,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    if handle.is_null() || out_buf.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    // SAFETY: both checked non-null above; the caller vouches for the rest.
+    unsafe {
+        *out_buf = ptr::null_mut();
+        *out_len = 0;
+    }
+    let file = unsafe { &*handle };
+    let _op = match file.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let events = file.inner.read_range(start, end);
+    // SAFETY: as above.
+    unsafe { write_redex_records(&events, out_buf, out_len) }
 }
 
 #[unsafe(no_mangle)]
@@ -1599,7 +1660,41 @@ pub unsafe extern "C" fn net_redex_tail_next(
     // fix the function returned NET_ERR_TIMEOUT and
     // NET_ERR_STREAM_ENDED without touching the out params.
     zero_out_json(out_json, out_len);
-    let cursor = unsafe { &*cursor };
+    let deliver = |ev: RedexEvent| write_json_out(&RedexEventJson::from(ev), out_json, out_len);
+    redex_tail_next(unsafe { &*cursor }, timeout_ms, deliver)
+}
+
+/// [`net_redex_tail_next`] with the payload as bytes: on `0`, one record as
+/// [`net_redex_file_read_range_bytes`] describes it, for the caller to free
+/// with `net_free_bytes(*out_buf, *out_len)`. Any other return writes NULL
+/// and 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_redex_tail_next_bytes(
+    cursor: *mut RedexTailHandle,
+    timeout_ms: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    if cursor.is_null() || out_buf.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    // SAFETY: both checked non-null above; the caller vouches for the rest.
+    unsafe {
+        *out_buf = ptr::null_mut();
+        *out_len = 0;
+    }
+    // SAFETY: as above.
+    let deliver = |ev: RedexEvent| unsafe { write_redex_records(&[ev], out_buf, out_len) };
+    redex_tail_next(unsafe { &*cursor }, timeout_ms, deliver)
+}
+
+/// Wait for the cursor's next event and `deliver` it, outside the cursor's
+/// lock.
+fn redex_tail_next(
+    cursor: &RedexTailHandle,
+    timeout_ms: u32,
+    deliver: impl FnOnce(RedexEvent) -> c_int,
+) -> c_int {
     let _op = match cursor.guard.try_enter() {
         Some(op) => op,
         None => return NetError::ShuttingDown.into(),
@@ -1625,8 +1720,8 @@ pub unsafe extern "C" fn net_redex_tail_next(
         };
         match outcome {
             Some(Ok(ev)) => {
-                // Drop the cursor guard BEFORE the JSON
-                // serialization so concurrent callers on the
+                // Drop the cursor guard BEFORE the event is
+                // serialized so concurrent callers on the
                 // same cursor don't stall waiting for our
                 // write_json_out to finish. Pre-fix the
                 // serialization ran inside the TokioMutex
@@ -1637,8 +1732,7 @@ pub unsafe extern "C" fn net_redex_tail_next(
                 // the mutex was only protecting the stream
                 // poll, not the event itself.
                 drop(guard);
-                let js = RedexEventJson::from(ev);
-                write_json_out(&js, out_json, out_len)
+                deliver(ev)
             }
             Some(Err(RedexError::Closed)) | None => {
                 *guard = None;
@@ -5793,6 +5887,105 @@ mod tests {
             assert_eq!(net_redex_file_sync(file), NetError::ShuttingDown as c_int);
             assert_eq!(net_redex_file_close(file), NetError::ShuttingDown as c_int);
 
+            net_redex_free(r);
+        }
+    }
+
+    /// The `_bytes` functions give the events the JSON ones do, in the
+    /// documented layout, with the payload as it was appended.
+    #[test]
+    fn events_as_bytes_match_the_json_form() {
+        struct Record {
+            seq: u64,
+            checksum: u32,
+            inline: bool,
+            payload: Vec<u8>,
+        }
+        fn take(buf: *mut u8, len: usize) -> Vec<Record> {
+            if buf.is_null() {
+                assert_eq!(len, 0);
+                return Vec::new();
+            }
+            let mut rest = unsafe { std::slice::from_raw_parts(buf, len) };
+            let mut records = Vec::new();
+            while !rest.is_empty() {
+                let (head, after) = rest.split_at(24);
+                let payload_len = u64::from_le_bytes(head[16..].try_into().unwrap()) as usize;
+                let (payload, after) = after.split_at(payload_len);
+                let flags = u32::from_le_bytes(head[12..16].try_into().unwrap());
+                assert!(flags <= 1);
+                records.push(Record {
+                    seq: u64::from_le_bytes(head[..8].try_into().unwrap()),
+                    checksum: u32::from_le_bytes(head[8..12].try_into().unwrap()),
+                    inline: flags == 1,
+                    payload: payload.to_vec(),
+                });
+                rest = after;
+            }
+            unsafe { crate::ffi::mesh::net_free_bytes(buf, len) };
+            records
+        }
+
+        let r = redex();
+        let name = CString::new("bytes/range").unwrap();
+        let mut file: *mut RedexFileHandle = ptr::null_mut();
+        let rc = unsafe { net_redex_open_file(r, name.as_ptr(), ptr::null(), &mut file) };
+        assert_eq!(rc, 0);
+        let payloads: Vec<Vec<u8>> = [0usize, 1, 8, 9, 255, 70_000]
+            .iter()
+            .map(|len| (0..*len).map(|i| (i * 7) as u8).collect())
+            .collect();
+        for payload in &payloads {
+            let mut seq = 0u64;
+            let rc =
+                unsafe { net_redex_file_append(file, payload.as_ptr(), payload.len(), &mut seq) };
+            assert_eq!(rc, 0);
+        }
+
+        let (mut json, mut json_len) = (ptr::null_mut::<c_char>(), 0usize);
+        let rc = unsafe { net_redex_file_read_range(file, 0, 99, &mut json, &mut json_len) };
+        assert_eq!(rc, 0);
+        let text = unsafe { CStr::from_ptr(json) }.to_str().unwrap().to_owned();
+        unsafe { crate::ffi::net_free_string(json) };
+        let want: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+
+        let (mut buf, mut len) = (ptr::null_mut::<u8>(), 0usize);
+        let rc = unsafe { net_redex_file_read_range_bytes(file, 0, 99, &mut buf, &mut len) };
+        assert_eq!(rc, 0);
+        let got = take(buf, len);
+        assert_eq!(got.len(), payloads.len());
+
+        let mut cursor: *mut RedexTailHandle = ptr::null_mut();
+        assert_eq!(unsafe { net_redex_file_tail(file, 0, &mut cursor) }, 0);
+        for ((record, want), payload) in got.iter().zip(&want).zip(&payloads) {
+            let (mut buf, mut len) = (ptr::null_mut::<u8>(), 0usize);
+            let rc = unsafe { net_redex_tail_next_bytes(cursor, 5_000, &mut buf, &mut len) };
+            assert_eq!(rc, 0);
+            let tailed = take(buf, len);
+            assert_eq!(tailed.len(), 1);
+            for record in [record, &tailed[0]] {
+                assert_eq!(want["seq"], record.seq);
+                assert_eq!(want["checksum"], record.checksum);
+                assert_eq!(want["is_inline"], record.inline);
+                assert!(record.payload == *payload);
+            }
+        }
+
+        // Nothing to give: NULL and 0, over whatever was there.
+        let (mut buf, mut len) = (ptr::dangling_mut::<u8>(), 7usize);
+        let rc = unsafe { net_redex_tail_next_bytes(cursor, 1, &mut buf, &mut len) };
+        assert_eq!((rc, buf.is_null(), len), (NET_ERR_TIMEOUT, true, 0));
+        let (mut buf, mut len) = (ptr::dangling_mut::<u8>(), 7usize);
+        let rc = unsafe { net_redex_file_read_range_bytes(file, 50, 99, &mut buf, &mut len) };
+        assert_eq!((rc, buf.is_null(), len), (0, true, 0));
+        unsafe {
+            assert_eq!(net_redex_file_close(file), 0);
+            let rc = net_redex_tail_next_bytes(cursor, 1_000, &mut buf, &mut len);
+            assert_eq!(rc, NET_ERR_STREAM_ENDED);
+            net_redex_tail_free(cursor);
+            net_redex_file_free(file);
+            let rc = net_redex_file_read_range_bytes(file, 0, 1, &mut buf, &mut len);
+            assert_eq!(rc, NetError::ShuttingDown as c_int);
             net_redex_free(r);
         }
     }

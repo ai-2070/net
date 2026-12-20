@@ -10,9 +10,9 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 220 | 105 | 120 |
+| `net.go.h` | 221 | 105 | 120 |
 | `net.h` | 43 | 28 | 32 |
-| `net_cortex.h` | 115 | 2 | 8 |
+| `net_cortex.h` | 117 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
 | `net_mcp.h` | 22 | 20 | 20 |
 | `net_meshdb.h` | 28 | 25 | 25 |
@@ -198,6 +198,7 @@ both.
 | `net_mesh_publish_island_topology` | islands | – | – |
 | `net_mesh_reclassify_nat` | – | – | – |
 | `net_mesh_recv_shard` | – | – | liveconfig |
+| `net_mesh_recv_shard_bytes` | – | – | – |
 | `net_mesh_reflex_addr` | – | – | – |
 | `net_mesh_register_channel` | – | – | liveconfig, tokenchannel |
 | `net_mesh_release_island` | islands | – | – |
@@ -334,6 +335,7 @@ both.
 | `net_redex_file_free` | – | – | eventlog, jobqueue |
 | `net_redex_file_len` | – | – | eventlog, jobqueue |
 | `net_redex_file_read_range` | – | – | eventlog, jobqueue |
+| `net_redex_file_read_range_bytes` | – | – | – |
 | `net_redex_file_sweep_retention` | – | – | – |
 | `net_redex_file_sync` | – | – | – |
 | `net_redex_file_tail` | – | – | – |
@@ -348,6 +350,7 @@ both.
 | `net_redex_sweep_retention` | – | – | – |
 | `net_redex_tail_free` | – | – | – |
 | `net_redex_tail_next` | – | – | – |
+| `net_redex_tail_next_bytes` | – | – | – |
 | `net_shard_group_free` | – | – | – |
 | `net_shard_group_new` | – | – | – |
 | `net_tasks_adapter_close` | – | – | – |

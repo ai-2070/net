@@ -2430,19 +2430,11 @@ pub unsafe extern "C" fn net_mesh_recv_shard(
     if handle.is_null() || out_json.is_null() || out_len.is_null() {
         return NetError::NullPointer.into();
     }
-    let h = unsafe { &*handle };
-    let _op = match h.guard.try_enter() {
-        Some(op) => op,
-        None => return NetError::ShuttingDown.into(),
+    let events = match take_shard_events(unsafe { &*handle }, shard_id, limit) {
+        Ok(events) => events,
+        Err(code) => return code,
     };
-    let node = Arc::clone(&h.inner);
-    let result = block_on(async move { node.poll_shard(shard_id, None, limit as usize).await });
-    let result = match result {
-        Ok(r) => r,
-        Err(e) => return adapter_err_to_code(&e),
-    };
-    let events: Vec<RecvEventJson> = result
-        .events
+    let events: Vec<RecvEventJson> = events
         .into_iter()
         .map(|e| RecvEventJson {
             id: e.id,
@@ -2452,6 +2444,82 @@ pub unsafe extern "C" fn net_mesh_recv_shard(
         })
         .collect();
     write_json_out(&events, out_json, out_len)
+}
+
+/// [`net_mesh_recv_shard`] with the payloads as bytes. Writes one buffer of
+/// records for the caller to free with `net_free_bytes(*out_buf, *out_len)`;
+/// no events writes NULL and 0.
+///
+/// A record is `insertion_ts` u64, `shard_id` u16, `id_len` u16,
+/// `payload_len` u32, then the id (UTF-8) and the payload. Integers are
+/// little-endian, and nothing is padded or aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_recv_shard_bytes(
+    handle: *mut MeshNodeHandle,
+    shard_id: u16,
+    limit: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    if handle.is_null() || out_buf.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    // SAFETY: both checked non-null above; the caller vouches for the rest.
+    unsafe {
+        *out_buf = std::ptr::null_mut();
+        *out_len = 0;
+    }
+    let events = match take_shard_events(unsafe { &*handle }, shard_id, limit) {
+        Ok(events) => events,
+        Err(code) => return code,
+    };
+    // SAFETY: as above.
+    unsafe { write_shard_records(&events, out_buf, out_len) }
+}
+
+fn take_shard_events(
+    h: &MeshNodeHandle,
+    shard_id: u16,
+    limit: u32,
+) -> Result<Vec<crate::event::StoredEvent>, c_int> {
+    let Some(_op) = h.guard.try_enter() else {
+        return Err(NetError::ShuttingDown.into());
+    };
+    let node = Arc::clone(&h.inner);
+    block_on(async move { node.poll_shard(shard_id, None, limit as usize).await })
+        .map(|result| result.events)
+        .map_err(|e| adapter_err_to_code(&e))
+}
+
+/// # Safety
+/// `out_buf` and `out_len` must be valid for writes.
+unsafe fn write_shard_records(
+    events: &[crate::event::StoredEvent],
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    let mut heads: Vec<[u8; 16]> = Vec::with_capacity(events.len());
+    for e in events {
+        // An id is a short counter and a packet is under 64 KiB, so neither
+        // length is ever out of range.
+        let (Ok(id_len), Ok(payload_len)) = (u16::try_from(e.id.len()), u32::try_from(e.raw.len()))
+        else {
+            return NetError::IntOverflow.into();
+        };
+        let mut head = [0u8; 16];
+        head[..8].copy_from_slice(&e.insertion_ts.to_le_bytes());
+        head[8..10].copy_from_slice(&e.shard_id.to_le_bytes());
+        head[10..12].copy_from_slice(&id_len.to_le_bytes());
+        head[12..].copy_from_slice(&payload_len.to_le_bytes());
+        heads.push(head);
+    }
+    let records: Vec<[&[u8]; 3]> = heads
+        .iter()
+        .zip(events)
+        .map(|(head, e)| [&head[..], e.id.as_bytes(), &e.raw[..]])
+        .collect();
+    // SAFETY: this function's contract is `write_records`'s.
+    unsafe { super::records::write_records(&records, out_buf, out_len) }
 }
 
 fn encode_b64(bytes: &[u8]) -> String {
@@ -6285,6 +6353,31 @@ mod tests {
             // a real buffer must not abort or corrupt the allocator.
             unsafe { net_free_bytes(ptr, len) };
         }
+    }
+
+    /// The documented layout of `net_mesh_recv_shard_bytes`, byte for byte.
+    #[test]
+    fn shard_records_have_the_documented_layout() {
+        let event = |id: &str, raw: &'static [u8], ts, shard| {
+            crate::event::StoredEvent::new(id.into(), Bytes::from_static(raw), ts, shard)
+        };
+        let events = [
+            event("12:0", b"\x00\xffab", 0x0102_0304_0506_0708, 0x0A0B),
+            event("", b"", 1, 2),
+        ];
+        let (mut buf, mut len) = (std::ptr::null_mut::<u8>(), 0usize);
+        assert_eq!(
+            unsafe { write_shard_records(&events, &mut buf, &mut len) },
+            0
+        );
+        let mut want = vec![8u8, 7, 6, 5, 4, 3, 2, 1, 0x0B, 0x0A, 4, 0, 4, 0, 0, 0];
+        want.extend_from_slice(b"12:0\x00\xffab");
+        want.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(unsafe { std::slice::from_raw_parts(buf, len) }, &want[..]);
+        unsafe { net_free_bytes(buf, len) };
+
+        assert_eq!(unsafe { write_shard_records(&[], &mut buf, &mut len) }, 0);
+        assert!(buf.is_null() && len == 0);
     }
 
     #[test]
