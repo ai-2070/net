@@ -1113,6 +1113,11 @@ impl NetRouter {
                 super::linux::BatchedTransport::new_send_only(socket.as_raw_fd())
             };
 
+            // An interval, not a sleep per wait: a packet now and then would
+            // restart a sleep, and the idle queues would stay.
+            let mut idle_sweep = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+            idle_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
             while running.load(Ordering::Acquire) {
                 // Dequeue and send
                 if let Some(first) = scheduler.dequeue() {
@@ -1290,7 +1295,7 @@ impl NetRouter {
                     // close.
                     tokio::select! {
                         _ = scheduler.wait() => {}
-                        _ = tokio::time::sleep(IDLE_SWEEP_INTERVAL) => {
+                        _ = idle_sweep.tick() => {
                             scheduler.cleanup_empty();
                         }
                     }
