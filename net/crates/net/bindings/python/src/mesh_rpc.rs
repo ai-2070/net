@@ -1494,7 +1494,7 @@ impl PyRpcStream {
     }
 
     /// Grant `n` additional flow-control credits to the server's
-    /// pump. No-op if the call didn't set `stream_window_initial`.
+    /// pump. The window is `stream_window_initial`, or 64 chunks.
     fn grant(&self, n: u32) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -1506,7 +1506,7 @@ impl PyRpcStream {
         }
     }
 
-    /// `True` if the call set `stream_window_initial`.
+    /// `True`: every streaming call has a response window.
     fn flow_controlled(&self) -> bool {
         self.flow_controlled
     }
@@ -4293,8 +4293,8 @@ impl PyAsyncRpcStream {
     }
 
     /// Grant `n` additional flow-control credits to the server's
-    /// pump. No-op if the call didn't set `stream_window_initial`, or
-    /// once the stream is closed. Sync, and never waits on a pull.
+    /// pump. The window is `stream_window_initial`, or 64 chunks.
+    /// No-op once the stream is closed. Sync, and never waits on a pull.
     ///
     /// The grant's publish is spawned, so it runs inside this mesh's
     /// runtime: called from the asyncio thread with no runtime entered it
@@ -4309,7 +4309,7 @@ impl PyAsyncRpcStream {
         self.grant.grant(n);
     }
 
-    /// `True` if the call set `stream_window_initial`.
+    /// `True`: every streaming call has a response window.
     fn flow_controlled(&self) -> bool {
         self.flow_controlled
     }

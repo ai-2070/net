@@ -293,6 +293,75 @@ async fn rpc_streaming_window_throttles_pump_until_grants() {
     drop(stream);
 }
 
+/// A caller that sets no window gets the default one: a stream it does not
+/// read holds at most that many chunks, and reading it gets every chunk.
+/// The server used to send them all, however slowly the caller read.
+#[tokio::test]
+async fn an_unread_stream_holds_at_most_the_default_window() {
+    use futures::StreamExt;
+    use net::adapter::net::mesh_rpc::DEFAULT_STREAM_WINDOW_CHUNKS;
+    const CHUNKS: usize = 300;
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+
+    struct EmitNHandler;
+    #[async_trait::async_trait]
+    impl net::adapter::net::cortex::RpcStreamingHandler for EmitNHandler {
+        async fn call(
+            &self,
+            _ctx: RpcContext,
+            sink: net::adapter::net::cortex::RpcResponseSink,
+        ) -> Result<(), RpcHandlerError> {
+            for i in 0..CHUNKS {
+                sink.send(format!("chunk-{i}").into_bytes());
+            }
+            Ok(())
+        }
+    }
+    let _serve = server
+        .serve_rpc_streaming("unread", Arc::new(EmitNHandler))
+        .expect("serve_rpc_streaming");
+    let mut stream = caller
+        .call_streaming(
+            server.node_id(),
+            "unread",
+            Bytes::from_static(b""),
+            CallOptions::default(),
+        )
+        .await
+        .expect("call_streaming");
+    assert!(stream.flow_controlled());
+
+    let emitted = || {
+        server
+            .rpc_metrics_snapshot()
+            .services
+            .iter()
+            .find(|s| s.service == "unread")
+            .map(|s| s.streaming_chunks_emitted_total)
+            .unwrap_or(0)
+    };
+    let window = u64::from(DEFAULT_STREAM_WINDOW_CHUNKS);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while emitted() < window {
+        assert!(std::time::Instant::now() < deadline, "got {}", emitted());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(emitted(), window, "the server waits for the caller");
+
+    let mut got = 0;
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("the stream keeps coming")
+    {
+        assert_eq!(chunk.expect("chunk"), format!("chunk-{got}").into_bytes());
+        got += 1;
+    }
+    assert_eq!(got, CHUNKS);
+}
+
 /// Flow control under auto-grant: caller sets a small window, the
 /// server emits N >> window chunks, and the caller drains
 /// normally. RpcStream::poll_next auto-grants 1 credit per
