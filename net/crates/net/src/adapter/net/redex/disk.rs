@@ -2097,6 +2097,49 @@ fn committed_generation_is_usable(channel_dir: &Path, gen: u32) -> std::io::Resu
     Ok(true)
 }
 
+/// The first entry of the closed channel `name`, and its `dat` file, going
+/// by the files' lengths alone: an open would read and check all of it. So
+/// the payload may be damaged. `Some(None)` when there is no whole entry,
+/// `None` when only an open can tell.
+#[cfg(feature = "dataforts")]
+fn first_entry(base_dir: &Path, name: &ChannelName) -> Option<Option<(RedexEntry, File)>> {
+    let channel_dir = channel_dir(base_dir, name);
+    let live_dir = gen_dir(&channel_dir, read_manifest(&channel_dir)?);
+    let mut idx = File::open(live_dir.join("idx")).ok()?;
+    if idx.metadata().ok()?.len() < REDEX_ENTRY_SIZE as u64 {
+        return Some(None);
+    }
+    let mut first = [0u8; REDEX_ENTRY_SIZE];
+    idx.read_exact(&mut first).ok()?;
+    let entry = RedexEntry::from_bytes(&first);
+    let dat = File::open(live_dir.join("dat")).ok()?;
+    let end = u64::from(entry.payload_offset) + u64::from(entry.payload_len);
+    let whole = entry.is_inline() || end <= dat.metadata().ok()?.len();
+    Some(whole.then_some((entry, dat)))
+}
+
+/// Whether the closed channel `name` holds an entry, as [`first_entry`]
+/// tells.
+#[cfg(feature = "dataforts")]
+pub(super) fn holds_entry(base_dir: &Path, name: &ChannelName) -> Option<bool> {
+    first_entry(base_dir, name).map(|entry| entry.is_some())
+}
+
+/// The payload of the closed channel `name`'s first entry, unchecked. `None`
+/// when there is none to be had without an open.
+#[cfg(feature = "dataforts")]
+pub(super) fn read_first_payload(base_dir: &Path, name: &ChannelName) -> Option<Vec<u8>> {
+    let (entry, mut dat) = first_entry(base_dir, name)??;
+    if entry.is_inline() {
+        return entry.inline_payload().map(|payload| payload.to_vec());
+    }
+    dat.seek(SeekFrom::Start(entry.payload_offset.into()))
+        .ok()?;
+    let mut payload = vec![0; entry.payload_len as usize];
+    dat.read_exact(&mut payload).ok()?;
+    Some(payload)
+}
+
 /// Best-effort delete of `gen_dir(channel_dir, gen)`. Failure is
 /// logged but not surfaced — orphan generation cleanup is a
 /// background concern; the live generation is unaffected.

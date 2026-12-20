@@ -1888,6 +1888,22 @@ impl RedexFile {
         self.shut();
     }
 
+    /// [`Self::close`] without the fsync, for a file that will be opened
+    /// again: it is as durable as the appends to it were.
+    #[cfg(feature = "dataforts")]
+    pub(super) fn close_without_sync(&self) {
+        self.shut();
+    }
+
+    /// Whether this is the only handle and nobody tails the file. Stays so
+    /// only while the caller keeps others from cloning this handle.
+    #[cfg(feature = "dataforts")]
+    pub(super) fn is_unused(&self) -> bool {
+        // A watcher whose tail was dropped stays listed until an append.
+        let tailed = |state: &FileState| state.watchers.iter().any(|w| !w.sender.is_closed());
+        Arc::strong_count(&self.inner) == 1 && !tailed(&self.inner.state.lock())
+    }
+
     /// Close to readers, writers and the fsync task. Returns whether this
     /// call is the one that did.
     fn shut(&self) -> bool {

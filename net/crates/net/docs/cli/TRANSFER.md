@@ -254,8 +254,9 @@ bytes are partitioned. The `recv-dir` summary reports
 the whole blob in memory. `recv-blob` writes each verified chunk to
 its `<out>.partial.<nonce>` staging file as it arrives; `send-blob` reads the source (file or
 stdin) one chunk at a time, hashing and (with `--store`) persisting each
-before reading the next. Peak memory is roughly **one chunk** (4 MiB), so
-the practical size ceiling for a single file is free disk, not RAM.
+before reading the next. The store keeps its recently used chunks open, up
+to 64 of them or 64 MiB, so peak memory is roughly **one chunk** (4 MiB) plus
+that, and the practical size ceiling for a single file is free disk, not RAM.
 
 The one hard bound that remains is **per chunk**: the receiver rejects any
 single chunk whose declared length exceeds `TRANSFER_MAX_CHUNK_BYTES`
