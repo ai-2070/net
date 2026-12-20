@@ -12,11 +12,13 @@ from you, not what was lost after it was accepted.
 
   - drop_oldest (the default) evicts to make room, so publish always succeeds
     and events_dropped never moves. The loss shows only in events_evicted.
-  - drop_newest and fail_producer refuse the producer instead, so the publish
-    call and events_dropped both see it.
+  - drop_newest and fail_producer refuse the producer instead, so the count
+    publish_batch() returns and events_dropped both see it.
 
 The exact counts vary between runs and between bindings — the drain worker
-races the producer. The shape is what matters, not the numbers.
+races the producer. The shape is what matters, not the numbers. One publish()
+at a time is slower than the drain worker, so nothing is lost that way; it takes
+a batch to overrun the buffer.
 """
 
 from dataclasses import dataclass
@@ -34,8 +36,7 @@ def measure(mode: str) -> None:
     # construction, and neither is caught by a type checker.
     with NetNode(shards=1, buffer_capacity=1024, backpressure=mode) as node:
         ch = node.channel("ticks", Tick)
-        for seq in range(20_000):
-            ch.publish(Tick(seq=seq))
+        ch.publish_batch([Tick(seq=seq) for seq in range(20_000)])
 
         stats = node.stats()
         print(
@@ -49,7 +50,7 @@ def main() -> None:
     for mode in ("drop_oldest", "drop_newest", "fail_producer"):
         measure(mode)
     print("\ndrop_oldest tells the producer nothing — and it is the default.")
-    print("Watch evicted. The other two refuse, so publish() and dropped agree.")
+    print("Watch evicted. The other two refuse, so the producer sees it too.")
 
 
 if __name__ == "__main__":

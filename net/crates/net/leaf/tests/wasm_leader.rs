@@ -3292,11 +3292,11 @@ async fn a_proxied_send_broadcasts_another_streams_terminal_event_instead_of_pan
     // One sweep per attempt outside any server borrow spends X's
     // retry budget. Attempts are paced by the wire's backed-off RTO
     // (`ReliableStream::retransmit_timeout`), so attempt `n` needs
-    // `DEFAULT_RTO << n` to come due and each sweep that fires resets
+    // `UNKNOWN_PATH_RTO << n` to come due and each sweep that fires resets
     // the packet's `sent_at` — the waits are read off that ladder
     // rather than assumed to be one fixed RTO apart. None of these
     // sweeps can give up yet.
-    let rto = net_wire::reliability::ReliableStream::DEFAULT_RTO;
+    let rto = net_wire::reliability::ReliableStream::UNKNOWN_PATH_RTO;
     let attempts = net_wire::reliability::ReliableStream::DEFAULT_MAX_RETRIES;
     for attempt in 0..attempts {
         let due = net_wire::reliability::ReliableStream::retransmit_timeout(rto, attempt);

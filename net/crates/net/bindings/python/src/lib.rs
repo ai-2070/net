@@ -2867,6 +2867,7 @@ mod mesh_bindings {
             max_inflight = None,
             max_wait_ms = None,
         ))]
+        #[allow(clippy::too_many_arguments)]
         fn publish<'py>(
             &self,
             py: Python<'py>,
@@ -4195,6 +4196,7 @@ mod mesh_bindings {
             max_inflight = None,
             max_wait_ms = None,
         ))]
+        #[allow(clippy::too_many_arguments)]
         fn publish<'py>(
             &self,
             py: Python<'py>,

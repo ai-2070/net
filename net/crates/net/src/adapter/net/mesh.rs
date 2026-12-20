@@ -57461,7 +57461,6 @@ impl MeshNode {
     /// Watch the send window of `stream_id` on the live session with
     /// `peer_node_id`, for a publish refused as backpressure
     /// ([`is_publish_backpressure`]). `None` without a session.
-    #[cfg(feature = "cortex")]
     pub(super) fn watch_peer_stream(
         &self,
         peer_node_id: u64,
