@@ -10,7 +10,17 @@ are relative to `net/crates/net/`; `net/` stands for `src/adapter/net/`.
 
 ## Progress
 
-Nothing has landed yet.
+| Slice | Date | What changed | Proof |
+|---|---|---|---|
+| 1 | 2026-12-20 | A migration whose peer fails or that makes no progress ends with an error. After the handover the pending message is repeated, and a source answers each repeat with the same final events. A source that gave up refuses a late cutover. New failure kind `outcome-unknown`, and `MigrationOpts::progress_timeout` | `a_migration_that_loses_a_message_still_ends` (every message type, lost once and always, with two and three nodes), `a_repeated_cutover_carries_the_final_events_again`, `a_failed_peer_ends_a_migration_and_never_leaves_two_daemons`, `a_source_that_gave_up_refuses_a_late_cutover`, `wait_returns_when_the_target_stops_answering` |
+
+**Changed from the plan as agreed.** The receive path already does what
+slice 2 was to add. It records, acknowledges and orders packets of the
+migration subprotocol by their stream, as it does for application streams
+(`accounts_inbound_subprotocol`, `net/mesh.rs`). So a migration message only
+has to be *sent* reliably, as today's subprotocol packet. No range of stream
+ids is reserved, nothing is diverted on receive, and the question of
+applications using those ids falls away. The design below says it that way.
 
 ## The gap
 
@@ -99,15 +109,13 @@ encoding, one message per event.
 
 ### Stream ids
 
-A migration stream needs an id the receiver recognises, as transfer streams
-have bit 61 set and bit 48 clear. Proposed: bit 60 set, bits 61, 49 and 48
-clear, and a 48-bit random nonce. Streams are matched to a migration by the
-`daemon_origin` in each message, never by the id.
+Migration packets keep their subprotocol id, which is what routes them, so the
+stream id only has to be unused in the session: the subprotocol id in the top
+16 bits and a random 48-bit nonce below. Messages are matched to a migration by
+the `daemon_origin` they carry, never by the id.
 
-Application code can open a stream with any id. To check in slice 1: whether
-anything reserves these ranges today. If nothing does, such a stream would
-reach the migration handler, which must refuse what it cannot decode, and the
-range should be refused to callers of `open_stream`.
+A resent packet must carry the subprotocol id again. The resend path rebuilds a
+packet from its descriptor, which has no field for it yet.
 
 ### Sending
 
@@ -120,14 +128,15 @@ bounded already. When the migration ends, its streams close after they drain.
 
 ### Receiving
 
-Messages from a migration stream are put in order, then handled on a task for
-that migration, not on the ingress task. Restoring a 64 MiB snapshot stalls
-every peer for an estimated 40 ms today.
+Nothing new is needed for order or acknowledgement. What changes is where the
+work runs: a migration's messages are handled on a task of its own, not on the
+ingress task. Restoring a 64 MiB snapshot stalls every peer for an estimated
+40 ms today.
 
 This changes an assumption. Handlers run one at a time now because ingress is
-one task. With one task per migration, two migrations run at once, and one
-migration's messages from two peers can too. Slice 2 has to show that the
-orchestrator, source and target each lock per daemon, or serialise by daemon.
+one task. One queue per daemon keeps that true for each migration; two
+migrations then run at once, so the handlers may share no state across daemons
+that is not locked.
 
 ### Falling back
 
@@ -157,16 +166,14 @@ nodes.
 
 Each is one commit or PR, and leaves migration working.
 
-1. **Fail instead of hanging.** The last table, on today's datagrams: peer
-   failure and lack of progress end a migration. No wire change, and worth
-   having alone. Includes the check on stream ids.
-2. **Receive.** Recognise migration streams, order them, and handle each
-   migration on its own task. Announce the tag. Nothing sends on them yet.
-3. **Send.** The queue, the choice of path, and the SDK's initial messages.
-4. **Three nodes.** Forwarding through an orchestrator on its own streams,
-   including a path with one old node on either side.
-5. **Remove the workarounds that are now dead** on the stream path, and record
-   the results in the audit.
+1. **Fail instead of hanging.** The last table, on today's datagrams. Done.
+2. **Handle messages off the ingress task**, in order for each daemon.
+3. **Send reliably** to peers that announce the tag: the queue, the resend
+   descriptor, the SDK's initial messages, and forwarding through an
+   orchestrator. A send counts as progress.
+4. **Say that a restore has begun**, so that a slow `restore()` is not taken
+   for a stall.
+5. **Measure**, and record the results here and in the audit.
 
 ## Tests
 

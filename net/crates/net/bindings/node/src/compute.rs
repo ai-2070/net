@@ -122,6 +122,7 @@ fn format_migration_failure_reason(reason: &MigrationFailureReason) -> String {
         MigrationFailureReason::NotReadyTimeout { attempts } => {
             format!("migration: not-ready-timeout: {attempts}")
         }
+        MigrationFailureReason::OutcomeUnknown(msg) => format!("migration: outcome-unknown: {msg}"),
     }
 }
 

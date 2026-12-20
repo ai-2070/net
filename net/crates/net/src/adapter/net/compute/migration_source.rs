@@ -5,7 +5,7 @@
 //! cleaning up the daemon after the target is live.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -50,6 +50,38 @@ struct SourceMigrationState {
     started_at: Instant,
 }
 
+/// What a source keeps of a migration it has handed over.
+///
+/// The orchestrator repeats `CutoverNotify` when nothing comes of it, and the
+/// answer must be the same each time: the final events, and the sequence they
+/// end at. Without this record a repeat was answered with neither, and the
+/// target went live without the events.
+struct HandedOver {
+    target_node: u64,
+    orchestrator_node: u64,
+    final_events: Vec<CausalEvent>,
+    final_through: u64,
+    at: Instant,
+}
+
+/// How long a source can answer a repeated cutover for. Longer than an
+/// orchestrator repeats it by default, and short enough that what it holds
+/// (up to [`MAX_SOURCE_BUFFERED_BYTES`]) does not linger.
+const HANDED_OVER_TTL: Duration = Duration::from_secs(600);
+
+/// The source's answer to a cutover.
+#[derive(Debug, Clone)]
+pub struct Handover {
+    /// Where the final events go.
+    pub target_node: u64,
+    /// Whom to tell.
+    pub orchestrator_node: u64,
+    /// Events the target does not have yet.
+    pub final_events: Vec<CausalEvent>,
+    /// The last sequence this source accepted.
+    pub final_through: u64,
+}
+
 /// Handles the source node's role in daemon migration.
 ///
 /// The source handler:
@@ -71,6 +103,8 @@ pub struct MigrationSourceHandler {
     /// non-idempotent side-effect (counter bumps, deferred I/O,
     /// etc.) inside the user's snapshot impl.
     snapshots_in_progress: DashMap<u64, ()>,
+    /// Migrations handed over recently: daemon_origin → what was sent.
+    handed_over: DashMap<u64, HandedOver>,
 }
 
 impl MigrationSourceHandler {
@@ -80,6 +114,7 @@ impl MigrationSourceHandler {
             daemon_registry,
             migrations: DashMap::new(),
             snapshots_in_progress: DashMap::new(),
+            handed_over: DashMap::new(),
         }
     }
 
@@ -189,6 +224,9 @@ impl MigrationSourceHandler {
             }
             dashmap::mapref::entry::Entry::Vacant(entry) => entry,
         };
+        // An earlier handover says nothing about this migration: answering
+        // its cutover from there would end it with the daemon live here too.
+        self.handed_over.remove(&daemon_origin);
         entry.insert(Mutex::new(SourceMigrationState {
             daemon_origin,
             target_node,
@@ -348,9 +386,43 @@ impl MigrationSourceHandler {
         let mut state = entry.lock();
         state.phase = MigrationPhase::Cutover;
 
-        // Return any remaining buffered events for final sync.
-        state.buffered_bytes = 0;
-        Ok(std::mem::take(&mut state.buffered_events))
+        // The remaining buffered events, for the final sync. They stay here
+        // too, for a cutover that has to be repeated.
+        Ok(state.buffered_events.clone())
+    }
+
+    /// What this source sent when it handed `daemon_origin` over, if it did
+    /// so recently.
+    pub fn handed_over(&self, daemon_origin: u64) -> Option<Handover> {
+        let done = self.handed_over.get(&daemon_origin)?;
+        (done.at.elapsed() < HANDED_OVER_TTL).then(|| Handover {
+            target_node: done.target_node,
+            orchestrator_node: done.orchestrator_node,
+            final_events: done.final_events.clone(),
+            final_through: done.final_through,
+        })
+    }
+
+    /// Whether the daemon is live here with no migration under way.
+    pub fn runs_here(&self, daemon_origin: u64) -> bool {
+        self.daemon_registry.contains(daemon_origin) && !self.is_migrating(daemon_origin)
+    }
+
+    /// Give up the migrations whose orchestrator has failed and that have not
+    /// been handed over: the daemon goes on here. A cutover that still
+    /// arrives is refused (see [`Self::runs_here`]), so it cannot end up live
+    /// on both sides. Returns the daemons concerned.
+    pub fn abandon_orphans(&self, failed: &dyn Fn(u64) -> bool) -> Vec<u64> {
+        let mut orphans = Vec::new();
+        self.migrations.retain(|origin, entry| {
+            let state = entry.get_mut();
+            let orphan = state.phase != MigrationPhase::Cutover && failed(state.orchestrator_node);
+            if orphan {
+                orphans.push(*origin);
+            }
+            !orphan
+        });
+        orphans
     }
 
     /// The last event sequence this source accepted for `daemon_origin`'s
@@ -393,6 +465,21 @@ impl MigrationSourceHandler {
             });
         }
         drop(entry);
+
+        // A repeated cutover is answered from this.
+        self.handed_over
+            .retain(|_, done| done.at.elapsed() < HANDED_OVER_TTL);
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            let mut state = entry.lock();
+            let done = HandedOver {
+                target_node: state.target_node,
+                orchestrator_node: state.orchestrator_node,
+                final_events: std::mem::take(&mut state.buffered_events),
+                final_through: state.last_buffered_seq,
+                at: Instant::now(),
+            };
+            self.handed_over.insert(daemon_origin, done);
+        }
 
         // Unregister daemon from local registry. Only reached when the
         // migration record exists AND is in Cutover — i.e. the local

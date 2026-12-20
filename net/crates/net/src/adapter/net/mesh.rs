@@ -38085,6 +38085,8 @@ impl MeshNode {
         let sensing_leader = self.sensing_leader.clone();
         let local_node_id = self.node_id;
         let interval = self.config.heartbeat_interval;
+        let migration_handler = self.migration_handler.clone();
+        let self_weak = self.self_weak.clone();
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
         let partition_filter = self.partition_filter.clone();
@@ -38205,6 +38207,20 @@ impl MeshNode {
                             }
                             // Pingwave (raw UDP — not encrypted, topology is public)
                             let _ = sink.send(&pw_bytes, peer_addr).await;
+                        }
+
+                        // A migration nobody answers ends here, or has its
+                        // pending message repeated.
+                        if let Some(handler) = migration_handler.load_full() {
+                            let outbound = handler.check_progress(&|node| {
+                                failure_detector.status(node) == NodeStatus::Failed
+                            });
+                            let node = self_weak.get().and_then(std::sync::Weak::upgrade);
+                            if let Some(node) = node.filter(|_| !outbound.is_empty()) {
+                                tokio::spawn(async move {
+                                    node.send_migration_messages(outbound).await;
+                                });
+                            }
                         }
 
                         // Drop routes whose `updated_at` is past the age
@@ -51719,6 +51735,41 @@ impl MeshNode {
             payload,
         )
         .await
+    }
+
+    /// Send what a migration handler returned, in order. A message to this
+    /// node goes through the handler, and what that returns follows.
+    async fn send_migration_messages(
+        &self,
+        messages: Vec<super::subprotocol::OutboundMigrationMessage>,
+    ) {
+        let mut pending = std::collections::VecDeque::from(messages);
+        while let Some(message) = pending.pop_front() {
+            if message.dest_node != self.node_id {
+                let sent = self
+                    .send_subprotocol_to_node(
+                        message.dest_node,
+                        SUBPROTOCOL_MIGRATION,
+                        &message.payload,
+                    )
+                    .await;
+                if let Err(e) = sent {
+                    tracing::debug!(
+                        to = format!("{:#x}", message.dest_node),
+                        error = %e,
+                        "migration message not sent"
+                    );
+                }
+                continue;
+            }
+            let Some(handler) = self.migration_handler.load_full() else {
+                return;
+            };
+            match handler.handle_message(&message.payload, self.node_id) {
+                Ok(more) => pending.extend(more),
+                Err(e) => tracing::warn!(error = %e, "migration handler loopback error"),
+            }
+        }
     }
 
     /// Send a raw subprotocol message to a peer by NODE ID.

@@ -1476,6 +1476,9 @@ impl DaemonRuntime {
             .orchestrator
             .start_migration(origin_hash, source_node, target_node)
             .map_err(DaemonError::Migration)?;
+        self.inner
+            .orchestrator
+            .set_progress_timeout(origin_hash, opts.progress_timeout);
 
         // Local-source path: `start_migration` builds chunked
         // `SnapshotReady` messages synchronously from the local
@@ -2155,6 +2158,17 @@ pub struct MigrationOpts {
     /// `None`: no retry. The first `NotReady` surfaces as a
     /// terminal failure to the caller.
     pub retry_not_ready: Option<std::time::Duration>,
+
+    /// How long the migration may go without progress before it fails
+    /// (default 60 s).
+    ///
+    /// Until the source has been told to hand over, it then keeps its daemon
+    /// and the caller sees [`MigrationFailureReason::StateFailed`]. After
+    /// that the caller sees [`MigrationFailureReason::OutcomeUnknown`]: the
+    /// daemon may be live on the target, or nowhere, and is not started again
+    /// on the source. A daemon whose `restore()` takes longer than this needs
+    /// a longer limit. Checked once per heartbeat interval.
+    pub progress_timeout: std::time::Duration,
 }
 
 impl Default for MigrationOpts {
@@ -2162,6 +2176,7 @@ impl Default for MigrationOpts {
         Self {
             transport_identity: true,
             retry_not_ready: Some(std::time::Duration::from_secs(30)),
+            progress_timeout: net::adapter::net::compute::DEFAULT_PROGRESS_TIMEOUT,
         }
     }
 }
@@ -2223,10 +2238,10 @@ impl MigrationHandle {
     /// ever having seen `Complete` — either an explicit abort or a
     /// failure at some upstream stage.
     ///
-    /// This method does **not** enforce any wall-clock timeout. A
-    /// migration that stalls waiting on an unresponsive peer will
-    /// block indefinitely; callers that want a bound should use
-    /// [`Self::wait_with_timeout`] instead.
+    /// This method has no deadline of its own, and returns all the same: a
+    /// migration whose peer fails, or that makes no progress for
+    /// [`MigrationOpts::progress_timeout`], ends with an error. Use
+    /// [`Self::wait_with_timeout`] to bound the whole migration.
     ///
     /// Polls every 50 ms. The implementation is deliberately
     /// simple — Stage 2 of `DAEMON_IDENTITY_MIGRATION_PLAN.md` and
@@ -2472,6 +2487,10 @@ impl MigrationHandle {
             .orchestrator
             .start_migration(self.origin_hash, self.source_node, self.target_node)
             .map_err(DaemonError::Migration)?;
+        self.runtime
+            .inner
+            .orchestrator
+            .set_progress_timeout(self.origin_hash, self.opts.progress_timeout);
         #[cfg(feature = "fixtures")]
         retry_hold::pause(self.origin_hash).await;
 

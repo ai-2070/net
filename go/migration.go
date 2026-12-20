@@ -32,6 +32,10 @@ import (
 // migration failure message. Matches the kind vocabulary used by
 // the Node + Python bindings so callers can write portable
 // dispatch logic.
+//
+// MigrationErrKindOutcomeUnknown means the source was told to hand the
+// daemon over and nobody has confirmed the result since: it may be
+// live on the target, or nowhere. It is not started again on the source.
 type MigrationErrorKind string
 
 const (
@@ -42,6 +46,7 @@ const (
 	MigrationErrKindAlreadyMigrating        MigrationErrorKind = "already-migrating"
 	MigrationErrKindIdentityTransportFailed MigrationErrorKind = "identity-transport-failed"
 	MigrationErrKindNotReadyTimeout         MigrationErrorKind = "not-ready-timeout"
+	MigrationErrKindOutcomeUnknown          MigrationErrorKind = "outcome-unknown"
 	MigrationErrKindDaemonNotFound          MigrationErrorKind = "daemon-not-found"
 	MigrationErrKindTargetUnavailable       MigrationErrorKind = "target-unavailable"
 	MigrationErrKindWrongPhase              MigrationErrorKind = "wrong-phase"
@@ -107,6 +112,7 @@ func parseMigrationError(d *DaemonError) *MigrationError {
 		MigrationErrKindAlreadyMigrating,
 		MigrationErrKindIdentityTransportFailed,
 		MigrationErrKindNotReadyTimeout,
+		MigrationErrKindOutcomeUnknown,
 		MigrationErrKindDaemonNotFound,
 		MigrationErrKindTargetUnavailable,
 		MigrationErrKindWrongPhase,

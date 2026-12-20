@@ -1603,8 +1603,8 @@ int                     net_compute_spawn_from_snapshot(
  * CString) so the Go side can dispatch on the stable kind:
  * `not-ready` | `factory-not-found` | `compute-not-supported` |
  * `state-failed` | `already-migrating` | `identity-transport-failed` |
- * `not-ready-timeout` | `daemon-not-found` | `target-unavailable` |
- * `wrong-phase` | `snapshot-too-large`.
+ * `not-ready-timeout` | `outcome-unknown` | `daemon-not-found` |
+ * `target-unavailable` | `wrong-phase` | `snapshot-too-large`.
  */
 
 typedef struct net_compute_migration_handle_s net_compute_migration_handle_t;

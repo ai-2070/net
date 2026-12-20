@@ -663,6 +663,7 @@ async fn expect_migration_without_envelope_fails_cleanly() {
             MigrationOpts {
                 transport_identity: false,
                 retry_not_ready: None,
+                ..Default::default()
             },
         )
         .await
@@ -746,6 +747,71 @@ async fn migration_to_node_without_compute_runtime_surfaces_compute_not_supporte
         DaemonError::MigrationFailed(MigrationFailureReason::ComputeNotSupported) => {}
         other => panic!("expected ComputeNotSupported, got {other:?}"),
     }
+}
+
+/// A target that goes quiet does not leave `wait` hanging: the migration fails
+/// for lack of progress, the daemon stays where it was, and it can migrate
+/// once the target is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_returns_when_the_target_stops_answering() {
+    let node = || async {
+        let mesh = MeshBuilder::new("127.0.0.1:0", &PSK).unwrap();
+        mesh.heartbeat_ms(100).build().await.expect("build")
+    };
+    let (a, b) = (node().await, node().await);
+    handshake(&a, &b).await;
+    let target_addr = b.inner().local_addr().to_string();
+    let source_rt = DaemonRuntime::new(Arc::new(a));
+    let target_rt = DaemonRuntime::new(Arc::new(b));
+    for rt in [&source_rt, &target_rt] {
+        rt.register_factory("counter", counter_factory()).unwrap();
+        rt.start().await.unwrap();
+        rt.mesh().start().expect("mesh start");
+    }
+    let identity = Identity::generate();
+    let daemon = source_rt
+        .spawn("counter", identity.clone(), DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .register_migration_target_identity("counter", identity, DaemonHostConfig::default())
+        .expect("target identity");
+
+    let migrate = || {
+        let opts = MigrationOpts {
+            progress_timeout: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let source = source_rt.mesh().inner().node_id();
+        let target = target_rt.mesh().inner().node_id();
+        source_rt.start_migration_with(daemon.origin_hash, source, target, opts)
+    };
+    source_rt.mesh().block_peer(&target_addr).expect("block");
+    let stuck = migrate().await.expect("start");
+    let outcome = tokio::time::timeout(Duration::from_secs(20), stuck.wait())
+        .await
+        .expect("wait returns");
+    assert!(
+        matches!(
+            &outcome,
+            Err(DaemonError::MigrationFailed(MigrationFailureReason::StateFailed(why)))
+                if why.contains("no progress") || why.contains("failed in phase")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(source_rt.daemon_count(), 1, "the source keeps its daemon");
+    assert_eq!(target_rt.daemon_count(), 0);
+
+    source_rt
+        .mesh()
+        .unblock_peer(&target_addr)
+        .expect("unblock");
+    let again = migrate().await.expect("start again");
+    tokio::time::timeout(Duration::from_secs(20), again.wait())
+        .await
+        .expect("wait returns")
+        .expect("migrates");
+    assert_eq!((source_rt.daemon_count(), target_rt.daemon_count()), (0, 1));
 }
 
 /// `MigrationOpts { retry_not_ready: None }` is the one-shot
@@ -1268,6 +1334,7 @@ async fn transport_identity_strict_rejects_when_peer_static_unknown() {
             MigrationOpts {
                 transport_identity: true,
                 retry_not_ready: None,
+                ..Default::default()
             },
         )
         .await
@@ -1329,6 +1396,7 @@ async fn transport_identity_false_proceeds_unsealed_under_nkpsk0_responder_sourc
             MigrationOpts {
                 transport_identity: false,
                 retry_not_ready: None,
+                ..Default::default()
             },
         )
         .await
