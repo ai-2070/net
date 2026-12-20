@@ -1315,7 +1315,7 @@ pub fn may_execute(
         may_execute_with_caller(
             state,
             target_node,
-            capability_tag,
+            Some(capability_tag),
             caller_node,
             caller_subnet.as_ref(),
             &caller_groups,
@@ -1448,13 +1448,69 @@ pub fn may_execute_batch(
                 may_execute_with_caller(
                     state,
                     *target_node,
-                    capability_tag,
+                    Some(capability_tag),
                     caller_node,
                     caller_subnet.as_ref(),
                     &caller_groups,
                 )
             })
             .collect()
+    })
+}
+
+/// Who a call to a service may be routed to. See [`service_candidates`].
+pub(crate) struct ServiceCandidates {
+    /// How many nodes carry the service's tag, whatever the selectors say.
+    pub(crate) serving: usize,
+    /// Those that carry the selectors' tags too, in id order, and whether
+    /// each one lets the caller execute.
+    pub(crate) nodes: Vec<(NodeId, bool)>,
+}
+
+/// The nodes carrying `service_tag`, narrowed by `selector_tags`, with the
+/// [`may_execute_batch`] verdict for `caller` (all `true` for `None`). One
+/// read of the fold, so a provider cannot be found under one announcement and
+/// judged by the next.
+pub(crate) fn service_candidates(
+    fold: &Fold<CapabilityFold>,
+    service_tag: &str,
+    selector_tags: &[String],
+    caller: Option<NodeId>,
+) -> ServiceCandidates {
+    let serving_filter = LegacyFilter::default().require_tag(service_tag);
+    let matching_filter = selector_tags
+        .iter()
+        .fold(serving_filter.clone(), |filter, tag| {
+            filter.require_tag(tag)
+        });
+    let (serving_filter, matching_filter) = (
+        translate_filter(&serving_filter),
+        translate_filter(&matching_filter),
+    );
+    fold.with_state_and_index(|state, index| {
+        let nodes_for = |filter| {
+            let keys = resolve_candidate_keys(state, index, filter);
+            let mut nodes: Vec<NodeId> = keys.keys().map(|key| key.1).collect();
+            nodes.sort_unstable();
+            nodes.dedup();
+            nodes
+        };
+        let mut nodes = nodes_for(&serving_filter);
+        let serving = nodes.len();
+        if !selector_tags.is_empty() {
+            nodes = nodes_for(&matching_filter);
+        }
+        let axes = caller.map(|caller| (caller, derive_caller_axes(state, caller)));
+        let nodes = nodes.into_iter().map(|node| {
+            let admitted = axes.as_ref().is_none_or(|(caller, (subnet, groups))| {
+                may_execute_with_caller(state, node, None, *caller, subnet.as_ref(), groups)
+            });
+            (node, admitted)
+        });
+        ServiceCandidates {
+            serving,
+            nodes: nodes.collect(),
+        }
     })
 }
 
@@ -1515,11 +1571,13 @@ fn derive_caller_axes(
 
 /// Internal: per-target verdict that takes the pre-derived caller
 /// axes instead of re-walking the caller's entries per call. Same
-/// semantics as the inner body of [`may_execute`].
+/// semantics as the inner body of [`may_execute`]. `capability_tag` is
+/// `None` when the caller has already found the target by that tag, in this
+/// same `state`.
 fn may_execute_with_caller(
     state: &super::state::FoldState<CapabilityFold>,
     target_node: NodeId,
-    capability_tag: &str,
+    capability_tag: Option<&str>,
     caller_node: NodeId,
     caller_subnet: Option<&super::super::subnet::SubnetId>,
     caller_groups: &[super::super::group::GroupId],
@@ -1527,7 +1585,7 @@ fn may_execute_with_caller(
     let Some(keys) = state.keys_for(target_node) else {
         return false;
     };
-    let mut target_carries_tag = false;
+    let mut target_carries_tag = capability_tag.is_none();
     let mut allowed_nodes: Vec<u64> = Vec::new();
     let mut allowed_subnets: Vec<super::super::subnet::SubnetId> = Vec::new();
     let mut allowed_groups: Vec<super::super::group::GroupId> = Vec::new();
@@ -1535,8 +1593,8 @@ fn may_execute_with_caller(
         let Some(entry) = state.entries.get(k) else {
             continue;
         };
-        if entry.payload.tags.iter().any(|t| t == capability_tag) {
-            target_carries_tag = true;
+        if let Some(wanted) = capability_tag.filter(|_| !target_carries_tag) {
+            target_carries_tag = entry.payload.tags.iter().any(|t| t == wanted);
         }
         allowed_nodes.extend(entry.payload.allowed_nodes.iter().copied());
         allowed_subnets.extend(entry.payload.allowed_subnets.iter().copied());
@@ -4425,6 +4483,66 @@ mod tests {
             "permissive admits, restricted admits caller via node axis, \
              no-tag denies, unknown denies"
         );
+    }
+
+    /// [`service_candidates`] finds and judges as the separate reads do, with
+    /// allow-lists on any of a node's entries and selectors that must all be
+    /// on one entry.
+    #[test]
+    fn service_candidates_agrees_with_the_separate_reads() {
+        let fold = new_fold();
+        let kp = EntityKeypair::generate();
+        let (caller, tag) = (0xCA11, "nrpc:echo");
+        let announce = |node: NodeId, class: u64, tags: &[&str], allowed: &[u64]| {
+            let mut ann = sign_member(&kp, node, class, tags.to_vec(), None);
+            let mut payload = ann.payload.clone();
+            payload.allowed_nodes = allowed.to_vec();
+            ann = SignedAnnouncement::sign(
+                &kp,
+                super::super::capability::CapabilityFold::KIND_ID,
+                class,
+                node,
+                1,
+                EnvelopeMeta::default(),
+                payload,
+            )
+            .expect("sign");
+            fold.apply(ann).expect("apply");
+        };
+        announce(1, 0x100, &[tag, "v:1"], &[]);
+        announce(2, 0x100, &[tag, "v:2"], &[caller]);
+        announce(3, 0x100, &[tag, "v:1"], &[99]);
+        announce(4, 0x100, &["other"], &[]);
+        // The tag on one entry, the restriction or the selector on another.
+        announce(5, 0x100, &[tag], &[]);
+        announce(5, 0x200, &["v:1"], &[99]);
+        announce(6, 0x200, &[tag], &[]);
+        announce(6, 0x100, &[tag, "v:1"], &[caller]);
+
+        let nodes_with = |tags: &[&str]| {
+            let filter = tags
+                .iter()
+                .fold(LegacyFilter::default(), |f, t| f.require_tag(*t));
+            find_nodes_matching(&fold, &filter)
+        };
+        for selector in [None, Some("v:1"), Some("v:2"), Some("v:9")] {
+            let selectors: Vec<String> = selector.iter().map(|s| s.to_string()).collect();
+            let wanted: Vec<&str> = std::iter::once(tag).chain(selector).collect();
+            let expected = nodes_with(&wanted);
+            let verdicts = may_execute_batch(&fold, &expected, tag, caller);
+            let expected: Vec<(NodeId, bool)> = expected.into_iter().zip(verdicts).collect();
+            let found = service_candidates(&fold, tag, &selectors, Some(caller));
+            assert_eq!(found.nodes, expected, "{selector:?}");
+            assert_eq!(found.serving, nodes_with(&[tag]).len());
+
+            let unjudged = service_candidates(&fold, tag, &selectors, None);
+            assert!(unjudged.nodes.iter().all(|(_, admitted)| *admitted));
+            assert_eq!(unjudged.nodes.len(), expected.len());
+        }
+        let all = service_candidates(&fold, tag, &[], Some(caller));
+        let want = vec![(1, true), (2, true), (3, false), (5, false), (6, true)];
+        assert_eq!(all.nodes, want);
+        assert_eq!(service_candidates(&fold, "nrpc:none", &[], None).serving, 0);
     }
 
     /// OA-2 §2.4a: `has_local_capability` reports tag presence

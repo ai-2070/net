@@ -459,7 +459,7 @@ impl RedexFile {
         self.inner.state.lock().index.is_empty()
     }
 
-    /// Sum of `payload_len` across every currently-retained entry.
+    /// Sum of the payload sizes of every currently-retained entry.
     /// Reflects the substrate's authoritative view of bytes-on-disk
     /// after retention trim; callers that maintain their own
     /// monotonic byte counters (e.g. greedy's GreedyCacheRegistry)
@@ -468,7 +468,11 @@ impl RedexFile {
     /// shouldn't call it per-event.
     pub fn retained_bytes(&self) -> u64 {
         let state = self.inner.state.lock();
-        state.index.iter().map(|e| u64::from(e.payload_len)).sum()
+        state
+            .index
+            .iter()
+            .map(|e| u64::from(e.payload_size()))
+            .sum()
     }
 
     /// Next sequence to be assigned (== total append count since open,
@@ -1373,7 +1377,7 @@ impl RedexFile {
     }
 
     /// Read events in `[start, end)` up to a cumulative byte budget,
-    /// where each event costs `payload_len + per_event_overhead`.
+    /// where each event costs its payload's size plus `per_event_overhead`.
     /// Pre-walks the index (which is cheap — `RedexEntry: Copy`,
     /// no payload touch, no checksum) to find the first index slice
     /// whose cost sum reaches `max_payload_bytes`, then materializes
@@ -1418,7 +1422,7 @@ impl RedexFile {
         let mut acc: u64 = 0;
         let mut take_count: usize = 0;
         for entry in range {
-            let cost = u64::from(entry.payload_len).saturating_add(per_event_overhead);
+            let cost = u64::from(entry.payload_size()).saturating_add(per_event_overhead);
             if take_count > 0 && acc.saturating_add(cost) > max_payload_bytes {
                 break;
             }
@@ -1433,6 +1437,39 @@ impl RedexFile {
             }
         }
         out
+    }
+
+    /// Read the events from `start` that cover the first `bytes` bytes of
+    /// `[start, end)`, each costing its payload's size plus
+    /// `per_event_overhead`: the event that reaches `bytes` is the last one read. Where
+    /// [`Self::read_range_limited`] stops before the budget is exceeded, this
+    /// stops once it is met, for a caller that wants a byte range.
+    pub(super) fn read_range_covering(
+        &self,
+        start: u64,
+        end: u64,
+        bytes: u64,
+        per_event_overhead: u64,
+    ) -> Vec<RedexEvent> {
+        let mut state = self.inner.state.lock();
+        let lo = state.index.partition_point(|e| e.seq < start);
+        let mut covered: u64 = 0;
+        let entries: Vec<RedexEntry> = state.index[lo..]
+            .iter()
+            .take_while(|e| {
+                let wanted = e.seq < end && covered < bytes;
+                covered = covered
+                    .saturating_add(u64::from(e.payload_size()))
+                    .saturating_add(per_event_overhead);
+                wanted
+            })
+            .copied()
+            .collect();
+        let segment = &mut state.segment;
+        entries
+            .iter()
+            .filter_map(|entry| materialize(entry, segment))
+            .collect()
     }
 
     /// Read a single event by sequence. Returns `None` when `seq`
@@ -1820,8 +1857,28 @@ impl RedexFile {
     /// `FsyncPolicy` — this is the caller's explicit durability
     /// barrier.
     pub fn close(&self) -> Result<(), RedexError> {
-        if self.inner.closed.swap(true, Ordering::AcqRel) {
+        if !self.shut() {
             return Ok(());
+        }
+        #[cfg(feature = "redex-disk")]
+        if let Some(disk) = self.disk() {
+            disk.sync()?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::close`] for a file that is about to be deleted: the same,
+    /// without the fsync, which would make durable what is going away. A
+    /// caller that then fails to delete it owes it a [`Self::sync`].
+    pub(super) fn close_for_deletion(&self) {
+        self.shut();
+    }
+
+    /// Close to readers, writers and the fsync task. Returns whether this
+    /// call is the one that did.
+    fn shut(&self) -> bool {
+        if self.inner.closed.swap(true, Ordering::AcqRel) {
+            return false;
         }
         let mut state = self.inner.state.lock();
         for w in state.watchers.drain(..) {
@@ -1849,12 +1906,22 @@ impl RedexFile {
             if let Some(shutdown) = self.inner.fsync_shutdown.as_ref() {
                 shutdown.notify_one();
             }
-            if let Some(disk) = self.disk() {
-                disk.sync()?;
-            }
         }
 
-        Ok(())
+        true
+    }
+
+    /// Whether appends also land in a disk segment, so that
+    /// [`Self::sync`] has something to make durable.
+    pub(super) fn is_disk_backed(&self) -> bool {
+        #[cfg(feature = "redex-disk")]
+        {
+            self.disk().is_some()
+        }
+        #[cfg(not(feature = "redex-disk"))]
+        {
+            false
+        }
     }
 
     /// Fsync the disk segment (no-op for heap-only files).
@@ -1882,7 +1949,7 @@ impl RedexFile {
 
     /// Test-only: make the next `n` [`Self::sync`] calls fail.
     #[cfg(test)]
-    pub(super) fn fail_next_syncs_for_test(&self, n: u32) {
+    pub(crate) fn fail_next_syncs_for_test(&self, n: u32) {
         self.inner
             .injected_sync_failures
             .store(n, std::sync::atomic::Ordering::SeqCst);
@@ -2520,6 +2587,21 @@ mod tests {
     /// returns Vec::new() without taking the file lock or walking
     /// the index. Ensures the limited variant matches the
     /// unbounded variant's edge-case contract.
+    /// An inline entry costs its 8 bytes. Its `payload_len` field is payload:
+    /// here `u32::MAX`, which used to end both reads at the first event.
+    #[test]
+    fn bounded_reads_count_an_inline_payload_as_eight_bytes() {
+        let f = make_file("t/inline_cost");
+        for _ in 0..50 {
+            f.append_inline(&[0xFF; INLINE_PAYLOAD_SIZE]).unwrap();
+        }
+        // Ten events at 8 + 12 bytes each.
+        assert_eq!(f.read_range_limited(0, 50, 200, 12).len(), 10);
+        assert_eq!(f.read_range_covering(0, 50, 200, 12).len(), 10);
+        assert_eq!(f.read_range_covering(0, 50, 201, 12).len(), 11);
+        assert_eq!(f.retained_bytes(), 400);
+    }
+
     #[test]
     fn read_range_limited_empty_range_short_circuits() {
         let f = make_file("perf-5-1-empty");

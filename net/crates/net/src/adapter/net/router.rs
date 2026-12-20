@@ -969,11 +969,6 @@ impl NetRouter {
             self.routing_table.record_drop(stream_id);
             return Err(RouterError::TtlExpired);
         }
-        // All drop gates passed — count this packet as
-        // successfully ingressed for the stream before queueing
-        // the forward.
-        self.routing_table.record_in(stream_id, len);
-
         // Fast path (perf #18): if the inbound `data` is sole-
         // owned (the typical case for UDP packets just received
         // from the socket), `try_into_mut` returns the same
@@ -1012,11 +1007,13 @@ impl NetRouter {
         if self.scheduler.enqueue(packet) {
             self.packets_forwarded.fetch_add(1, Ordering::Relaxed);
             self.bytes_forwarded.fetch_add(len, Ordering::Relaxed);
-            self.routing_table.record_out(stream_id, len);
+            self.routing_table.record_forwarded(stream_id, len);
             self.record_latency(start);
             Ok(RouteAction::Forwarded(next_hop))
         } else {
+            // It passed every gate, so it did come in; it was dropped here.
             self.packets_dropped.fetch_add(1, Ordering::Relaxed);
+            self.routing_table.record_in(stream_id, len);
             self.routing_table.record_drop(stream_id);
             Err(RouterError::QueueFull)
         }

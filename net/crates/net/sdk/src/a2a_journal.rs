@@ -57,8 +57,9 @@
 //!
 //! Every mutation — journal or memory — runs the same check-then-mutate
 //! body ([`AdmissionStore`]); only the durability differs. The journal
-//! writes through in-process mutex → `.lock` → load → check → temp +
-//! fsync + rename; the in-memory [`A2aAdmissions`] applies it under a
+//! writes through in-process mutex → `.lock` → check → temp + fsync +
+//! rename, against the state it last published rather than a fresh parse
+//! of the file, which only its owner writes; the in-memory [`A2aAdmissions`] applies it under a
 //! `parking_lot` mutex and forgets everything at process exit. An
 //! all-free catalog therefore needs no journal, and a handler written
 //! against the trait never learns which one it has.
@@ -1967,9 +1968,13 @@ impl StoreState {
 /// `#[serde(default)]` instead.
 const JOURNAL_VERSION: u32 = 1;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct JournalFile {
     #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "there is one version so far; a malformed one is still refused"
+    )]
     version: u32,
     #[serde(default)]
     records: Vec<AdmissionRecord>,
@@ -2028,15 +2033,29 @@ impl JournalFile {
             slot_floor: self.slot_floor,
         }
     }
+}
 
-    fn from_state(state: &StoreState) -> Self {
+/// [`JournalFile`] as it is written: the same fields, borrowed, so that a
+/// write does not copy every record to serialize it.
+#[derive(Serialize)]
+struct JournalFileRef<'a> {
+    version: u32,
+    records: Vec<&'a AdmissionRecord>,
+    ledger: Vec<&'a LaunchLedgerEntry>,
+    detached: Vec<&'a AdmissionRecord>,
+    next_generation: u64,
+    slot_floor: &'a BTreeMap<String, u64>,
+}
+
+impl<'a> JournalFileRef<'a> {
+    fn from_state(state: &'a StoreState) -> Self {
         Self {
             version: JOURNAL_VERSION,
-            records: state.records.values().cloned().collect(),
-            ledger: state.ledger.values().cloned().collect(),
-            detached: state.detached.values().cloned().collect(),
+            records: state.records.values().collect(),
+            ledger: state.ledger.values().collect(),
+            detached: state.detached.values().collect(),
             next_generation: state.next_generation,
-            slot_floor: state.slot_floor.clone(),
+            slot_floor: &state.slot_floor,
         }
     }
 }
@@ -2194,6 +2213,11 @@ pub struct A2aAdmissionJournal {
 #[derive(Debug)]
 struct JournalFiles {
     path: PathBuf,
+    /// What the file holds, as of this owner's last write or load, so that an
+    /// operation does not parse the whole history again. Stored only by a
+    /// writer, while it holds the write guards. Dropped when a write fails,
+    /// because the file may then be either image.
+    committed: Mutex<Option<Committed>>,
     /// Distinguishes this journal's concurrent temp files from each
     /// other. The destination **filename** is what distinguishes them
     /// from a same-stem sibling's (`admissions.json` and
@@ -2213,6 +2237,9 @@ struct JournalFiles {
     /// How many atomic replaces this journal has published.
     #[cfg(feature = "testing")]
     writes: std::sync::atomic::AtomicU64,
+    /// How many times an operation had to parse the file.
+    #[cfg(feature = "testing")]
+    reads: std::sync::atomic::AtomicU64,
     /// How many writers are inside the worker right now.
     #[cfg(feature = "testing")]
     in_worker: std::sync::atomic::AtomicU64,
@@ -2222,10 +2249,23 @@ struct JournalFiles {
     hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
+/// A journal file's length and modification time. Nobody but the owner writes
+/// the file, so this is not how writers are kept apart. It is how a file
+/// damaged or replaced behind the owner's back is still noticed, and read,
+/// rather than papered over from memory.
+type FileStamp = Option<(u64, SystemTime)>;
+
+#[derive(Debug)]
+struct Committed {
+    stamp: FileStamp,
+    state: Arc<StoreState>,
+}
+
 impl JournalFiles {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
+            committed: Mutex::new(None),
             seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             fail_write: std::sync::atomic::AtomicU64::new(0),
@@ -2233,6 +2273,8 @@ impl JournalFiles {
             fail_next_barrier: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "testing")]
             writes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             in_worker: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
@@ -2247,11 +2289,45 @@ impl JournalFiles {
         }
     }
 
-    /// Read the journal. A missing file is an empty journal (first run);
-    /// an unparseable one is [`A2aJournalError::Corrupt`]. No lock: the
-    /// atomic rename is what prevents a torn read.
-    fn load(&self) -> Result<StoreState, A2aJournalError> {
-        load_at(&self.path)
+    /// The published state: the one in memory while the file is still the one
+    /// it came from, else the file's. A missing file is an empty journal
+    /// (first run); an unparseable one is [`A2aJournalError::Corrupt`]. No
+    /// lock: the atomic rename is what prevents a torn read.
+    fn load(&self) -> Result<Arc<StoreState>, A2aJournalError> {
+        let stamp = self.stamp();
+        if let Some(committed) = self.committed.lock().as_ref() {
+            if committed.stamp == stamp {
+                return Ok(Arc::clone(&committed.state));
+            }
+        }
+        #[cfg(feature = "testing")]
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        load_at(&self.path).map(Arc::new)
+    }
+
+    fn stamp(&self) -> FileStamp {
+        let meta = std::fs::metadata(&self.path).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    }
+
+    /// Publish `state` and keep it as what the file holds. The caller holds
+    /// the write guards.
+    fn commit(&self, state: StoreState) -> Result<(), A2aJournalError> {
+        // Forgotten first: whatever happens below, the next reader asks the
+        // file unless this write is known to have landed.
+        *self.committed.lock() = None;
+        self.publish(&state)?;
+        #[cfg(feature = "testing")]
+        assert_eq!(
+            load_at(&self.path).as_ref().ok(),
+            Some(&state),
+            "what is kept in memory must be what a restart would read"
+        );
+        *self.committed.lock() = Some(Committed {
+            stamp: self.stamp(),
+            state: Arc::new(state),
+        });
+        Ok(())
     }
 
     /// Publish `state`: exclusive 0600 temp, `sync_all`, atomic rename,
@@ -2291,7 +2367,7 @@ impl JournalFiles {
             }
         }
 
-        let bytes = serde_json::to_vec_pretty(&JournalFile::from_state(state))
+        let bytes = serde_json::to_vec_pretty(&JournalFileRef::from_state(state))
             .map_err(|e| self.io_err(format!("serialize admission journal: {e}")))?;
 
         let tmp = self.create_temp()?;
@@ -2456,9 +2532,19 @@ impl A2aAdmissionJournal {
 
         let files = Arc::new(JournalFiles::new(path));
         let write_mu = Arc::new(tokio::sync::Mutex::new(()));
-        let mut state = {
+        let state = {
             let files = Arc::clone(&files);
-            blocking(move || files.load()).await?
+            blocking(move || {
+                // The only writer there can be is this one, from here on.
+                let stamp = files.stamp();
+                let state = files.load()?;
+                *files.committed.lock() = Some(Committed {
+                    stamp,
+                    state: Arc::clone(&state),
+                });
+                Ok(state)
+            })
+            .await?
         };
         let recovered = state
             .records
@@ -2478,7 +2564,7 @@ impl A2aAdmissionJournal {
         // handle is a successor: whatever was deciding when the previous
         // owner stopped is not deciding now, and leaving the hold would
         // consume a capacity slot no work will ever use. Cleared
-        // durably, because every mutation reloads from the file.
+        // durably, because the file is what the next owner reads.
         //
         // Nothing else about the inherited state is rewritten — the
         // recovery table on `AdmissionState::status` is what reads it.
@@ -2489,6 +2575,7 @@ impl A2aAdmissionJournal {
             .map(|(k, _)| k.clone())
             .collect();
         if !stale.is_empty() {
+            let mut state = StoreState::clone(&state);
             for k in &stale {
                 if let Some(r) = state.records.get_mut(k) {
                     r.deciding = false;
@@ -2519,7 +2606,7 @@ impl A2aAdmissionJournal {
                 let _serialized = serialized;
                 let _lock = lock;
                 let _owner = owner;
-                files.publish(&state)
+                files.commit(state)
             })
             .await?;
         }
@@ -2623,8 +2710,21 @@ impl A2aAdmissionJournal {
         self.files.writes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// in-process mutex → `.lock` → load → check → temp + fsync +
-    /// rename + barrier. `f` decides; a refusal from it publishes
+    /// **Testing seam**: how many times this journal has parsed its file.
+    /// Opening it is one.
+    #[cfg(feature = "testing")]
+    pub fn file_reads(&self) -> u64 {
+        self.files.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The published state, read off the runtime thread.
+    async fn load(&self) -> Result<Arc<StoreState>, A2aJournalError> {
+        let files = Arc::clone(&self.files);
+        blocking(move || files.load()).await
+    }
+
+    /// in-process mutex → `.lock` → check → temp + fsync + rename +
+    /// barrier. `f` decides; a refusal from it publishes
     /// nothing.
     async fn mutate<R: Send + 'static>(
         &self,
@@ -2666,10 +2766,12 @@ impl A2aAdmissionJournal {
                 .in_worker
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let out = (|| {
-                let mut state = files.load()?;
+                // `f` works on a copy: a refusal, or a write that fails,
+                // leaves the published state as it is.
+                let mut state = StoreState::clone(&*files.load()?);
                 let (out, dirty) = f(&mut state)?;
                 if dirty {
-                    files.publish(&state)?;
+                    files.commit(state)?;
                 }
                 Ok(out)
             })();
@@ -2719,12 +2821,6 @@ fn load_at(path: &Path) -> Result<StoreState, A2aJournalError> {
     Ok(file.into_state())
 }
 
-/// Read the journal at `path` off the runtime thread.
-async fn load(path: &Path) -> Result<StoreState, A2aJournalError> {
-    let path = path.to_path_buf();
-    blocking(move || load_at(&path)).await
-}
-
 #[async_trait::async_trait]
 impl AdmissionStore for A2aAdmissionJournal {
     async fn lookup(
@@ -2732,7 +2828,8 @@ impl AdmissionStore for A2aAdmissionJournal {
         owner: TaskOwner,
         task_id: &str,
     ) -> Result<Option<AdmissionRecord>, A2aJournalError> {
-        Ok(load(&self.files.path)
+        Ok(self
+            .load()
             .await?
             .records
             .get(&key(owner, task_id))
@@ -2823,7 +2920,7 @@ impl AdmissionStore for A2aAdmissionJournal {
     }
 
     async fn in_flight(&self, service_id: &str, now: u64) -> Result<u64, A2aJournalError> {
-        Ok(load(&self.files.path).await?.in_flight(service_id, now))
+        Ok(self.load().await?.in_flight(service_id, now))
     }
 
     async fn transition(
@@ -2920,14 +3017,11 @@ impl AdmissionStore for A2aAdmissionJournal {
     }
 
     async fn ledger_has(&self, owner: TaskOwner, task_id: &str) -> Result<bool, A2aJournalError> {
-        Ok(load(&self.files.path)
-            .await?
-            .ledger
-            .contains_key(&key(owner, task_id)))
+        Ok(self.load().await?.ledger.contains_key(&key(owner, task_id)))
     }
 
     async fn unresolved(&self) -> Result<Vec<AdmissionRecord>, A2aJournalError> {
-        Ok(load(&self.files.path).await?.unresolved())
+        Ok(self.load().await?.unresolved())
     }
 
     async fn forget(&self, owner: TaskOwner, task_id: &str) -> Result<bool, A2aJournalError> {

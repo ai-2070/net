@@ -519,17 +519,8 @@ impl PacketPool {
     /// Create a new packet pool with origin identity
     pub fn with_origin(size: usize, key: &[u8; 32], session_id: u64, origin_hash: u64) -> Self {
         let tx_counter = Arc::new(AtomicU64::new(0));
+        // Empty: builders are made as they are first needed, and come back.
         let builders = ArrayQueue::new(size);
-
-        // Pre-populate the pool with builders sharing the same TX counter
-        for _ in 0..size {
-            let _ = builders.push(PacketBuilder::with_shared_counter(
-                key,
-                session_id,
-                origin_hash,
-                tx_counter.clone(),
-            ));
-        }
 
         Self {
             builders,
@@ -841,17 +832,12 @@ impl ThreadLocalPool {
         local_capacity: usize,
     ) -> Self {
         let tx_counter = Arc::new(AtomicU64::new(0));
+        // Empty, not filled with `size` builders: each holds a packet buffer
+        // of `PACKET_BUFFER_CAPACITY`, so filling it reserved half a megabyte
+        // for every peer session, most of which never have more than one or
+        // two packets being built at once. `acquire` makes one when there is
+        // none, and `release` keeps it.
         let shared = ArrayQueue::new(size);
-
-        // Pre-populate the shared pool with builders sharing the same TX counter
-        for _ in 0..size {
-            let _ = shared.push(PacketBuilder::with_shared_counter(
-                key,
-                session_id,
-                origin_hash,
-                tx_counter.clone(),
-            ));
-        }
 
         Self {
             pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
@@ -1154,6 +1140,29 @@ mod tests {
     )]
     use super::*;
 
+    /// A session that never sends reserves no packet buffers, and one that
+    /// does keeps the builders it needed, up to the pool's bounds.
+    #[test]
+    fn builders_are_made_when_needed_and_kept() {
+        let pool = ThreadLocalPool::with_local_capacity(4, &[7; 32], 1, 0, 2);
+        assert_eq!(pool.shared_available(), 0);
+        let many: Vec<_> = (0..20).map(|_| pool.acquire()).collect();
+        assert_eq!(pool.shared_available(), 0);
+        for builder in many {
+            pool.release(builder);
+        }
+        // Four stay on this thread (twice the local capacity), four in the
+        // shared pool, and the rest are dropped.
+        assert_eq!(pool.shared_available(), 4);
+        let again: Vec<_> = (0..8).map(|_| pool.acquire()).collect();
+        assert_eq!((again.len(), pool.shared_available()), (8, 0));
+
+        let shared = PacketPool::new(2, &[7; 32], 1);
+        assert_eq!(shared.available(), 0);
+        drop((shared.get(), shared.get(), shared.get()));
+        assert_eq!(shared.available(), 2);
+    }
+
     #[test]
     fn test_thread_local_pool_basic() {
         let key = [0x42u8; 32];
@@ -1334,13 +1343,12 @@ mod tests {
         let session_id = 0xDEAD_FACE;
         let pool = PacketPool::new(4, &key, session_id);
         assert_eq!(pool.session_id, session_id);
-        // `get` returns a PooledBuilder; drop returns it to the
-        // pool, so the available count is restored.
-        {
-            let _b = pool.get();
-        }
-        // Pool length back at capacity after the guard drops.
-        assert_eq!(pool.builders.len(), 4);
+        // `get` makes a builder; dropping the guard puts it in the pool,
+        // where the next `get` finds it.
+        drop(pool.get());
+        assert_eq!(pool.builders.len(), 1);
+        drop(pool.get());
+        assert_eq!(pool.builders.len(), 1);
     }
 
     #[test]

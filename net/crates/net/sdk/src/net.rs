@@ -6,7 +6,7 @@ use bytes::Bytes;
 use serde::Serialize;
 
 use net::event::RawEvent;
-use net::{ConsumeRequest, Event, EventBus, StoredEvent};
+use net::{ConsumeRequest, EventBus, StoredEvent};
 
 use crate::config::NetBuilder;
 use crate::error::Result;
@@ -91,6 +91,15 @@ pub struct Net {
     bus: Arc<EventBus>,
 }
 
+/// An event as the bus stores it: its JSON, written once.
+///
+/// Going through a `serde_json::Value` first cost about six times as much,
+/// only for the bus to serialize the tree again. Fields are written in the
+/// order the type declares them.
+fn encode<T: Serialize>(event: &T) -> Result<RawEvent> {
+    Ok(RawEvent::from_bytes(serde_json::to_vec(event)?))
+}
+
 impl Net {
     /// Create a builder for configuring a new node.
     pub fn builder() -> NetBuilder {
@@ -115,9 +124,7 @@ impl Net {
     ///
     /// Serializes `T` to JSON via serde and ingests it.
     pub fn emit<T: Serialize>(&self, event: &T) -> Result<Receipt> {
-        let value = serde_json::to_value(event)?;
-        let e = Event::new(value);
-        let (shard_id, timestamp) = self.bus.ingest(e)?;
+        let (shard_id, timestamp) = self.bus.ingest_raw(encode(event)?)?;
         Ok(Receipt {
             shard_id,
             timestamp,
@@ -148,8 +155,7 @@ impl Net {
     pub fn emit_batch<T: Serialize>(&self, events: &[T]) -> Result<usize> {
         let mut raw_events = Vec::with_capacity(events.len());
         for event in events {
-            let value = serde_json::to_value(event)?;
-            raw_events.push(RawEvent::from_value(value));
+            raw_events.push(encode(event)?);
         }
         Ok(self.bus.ingest_raw_batch(raw_events))
     }
@@ -249,5 +255,35 @@ impl Net {
     /// Get a reference to the underlying `EventBus`.
     pub fn bus(&self) -> &EventBus {
         &self.bus
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A typed event carries the same JSON value it did when it went through
+    /// a `Value`, and an event that is not JSON is still refused.
+    #[test]
+    fn a_typed_event_is_encoded_once_and_losslessly() {
+        #[derive(Serialize)]
+        struct Event {
+            user: String,
+            amount: f64,
+            id: u64,
+            note: Option<String>,
+        }
+        let event = Event {
+            user: "a \"quoted\" name".into(),
+            amount: 12.5,
+            id: u64::MAX,
+            note: None,
+        };
+        let raw = encode(&event).unwrap();
+        assert_eq!(raw.as_bytes(), serde_json::to_vec(&event).unwrap());
+        assert_eq!(raw.parse().unwrap(), serde_json::to_value(&event).unwrap());
+
+        let unrepresentable = std::collections::HashMap::from([((1, 2), 3)]);
+        assert!(encode(&unrepresentable).is_err());
     }
 }

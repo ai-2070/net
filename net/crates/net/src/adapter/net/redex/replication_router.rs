@@ -145,6 +145,7 @@ mod tests {
                 tail_seq: 0,
                 role: ReplicaRole::Replica,
                 wall_clock_ms: 0,
+                features: 0,
             },
         }
     }

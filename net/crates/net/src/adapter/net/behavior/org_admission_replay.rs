@@ -33,11 +33,29 @@
 //! ([`AdmissionReplayConfig::max_entries`]) caps memory against a
 //! caller flooding novel `call_id`s; once full of unexpired
 //! entries, new admissions DENY with [`ReplayOutcome::CapacityExhausted`]
-//! and bump a metric rather than evicting a live guard. The guard
+//! and bump a metric rather than evicting a live guard.
+//!
+//! The caps are therefore RATE limits. An entry lives for the proof's
+//! remaining life plus the 300 s skew ceiling, about 330 s for the default
+//! 30 s proof, so a cap of N admits about N / 330 calls a second for as long
+//! as a caller keeps going.
+//!
+//! Only the total is needed to bound memory. The per-caller and per-org
+//! limits are there for fairness, because a full guard refuses everybody: they
+//! apply once the guard is
+//! [`AdmissionReplayConfig::fair_share_from_percent`] full, so that a lone
+//! busy caller on a quiet node is not held to a share nobody else wants.
+//!
+//! Expired entries leave in expiry order, a few per
+//! admission, so a guard running at its cap does not sweep itself on every
+//! call.
+//!
+//! The guard
 //! is VOLATILE by contract — cross-restart idempotency is the
 //! application's concern (as it is for nRPC today).
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -46,22 +64,26 @@ use parking_lot::Mutex;
 use super::org::OrgId;
 use crate::adapter::net::identity::EntityId;
 
-/// Provisional ceiling on tracked in-flight+recent admissions
-/// (plan §2.5: "constants frozen after measurement"). Sized so a
+/// Ceiling on tracked in-flight+recent admissions (plan §2.5). At about
+/// 330 s an entry it admits ~3,100 protected calls a second per provider
+/// node, for up to ~300 MiB, allocated only as calls arrive. It was 65,536,
+/// which stopped a provider at ~200 a second. Sized so a
 /// burst of legitimate concurrent callers fits comfortably while a
 /// single caller cannot exhaust process memory with novel
 /// `call_id`s. Flagged for OA-2 measurement before freeze.
-pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 65_536;
+pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 1_048_576;
 
-/// Provisional per-caller ceiling (E1.5, verdict §10). Policy runs
+/// Per-caller ceiling (E1.5, verdict §10): ~200 protected calls a second
+/// sustained, from one caller to one provider, once the guard is busy
+/// ([`AdmissionReplayConfig::fair_share_from_percent`]). It was 4,096, which
+/// is 12 a second. Policy runs
 /// AFTER replay insertion, so even a policy-vetoed VALID proof
 /// consumes a slot; without a per-caller sub-ceiling a single
 /// credentialed caller could fill the whole global map and starve
 /// every other org fail-closed. Sized to admit a healthy concurrent
 /// burst from one caller while leaving ample global headroom for
-/// everyone else (16× fits under the global default). Flagged for
-/// OA-2 measurement before freeze.
-pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER: usize = 4_096;
+/// everyone else (16× fits under the global default).
+pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER: usize = 65_536;
 
 /// Entries reserved for the PROVIDER'S OWN owner org (§5).
 ///
@@ -75,7 +97,7 @@ pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER: usize = 4_096;
 /// Raising `max_entries` does not fix that — it only changes the coalition
 /// size. Partitioning does: external callers can never touch this reserve, so
 /// no external coalition of any size can deny the provider's own org.
-pub const DEFAULT_OWNER_RESERVED_REPLAY_ENTRIES: usize = 16_384;
+pub const DEFAULT_OWNER_RESERVED_REPLAY_ENTRIES: usize = 262_144;
 
 /// Aggregate ceiling for ONE external acting organization, across ALL of its
 /// member identities (§5).
@@ -85,7 +107,13 @@ pub const DEFAULT_OWNER_RESERVED_REPLAY_ENTRIES: usize = 16_384;
 /// is keyed on the VERIFIED acting organization — never the certificate
 /// issuer, the peer/session, or any claimed wire field — because those are
 /// either attacker-chosen or free to mint.
-pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_EXTERNAL_ORG: usize = 4_096;
+pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_EXTERNAL_ORG: usize = 65_536;
+
+/// How full the guard is when the per-caller and per-org limits start to
+/// apply. At half, one caller alone can sustain ~1,600 calls a second (~1,200
+/// from an external org, which half the external pool allows), and the other
+/// half is left to be shared out.
+pub const DEFAULT_FAIR_SHARE_FROM_PERCENT: u8 = 50;
 
 /// Replay-guard ceilings — a global map cap plus a per-caller
 /// sub-ceiling (E1.5) so one caller cannot consume another's
@@ -96,9 +124,10 @@ pub struct AdmissionReplayConfig {
     /// entries across ALL callers. At capacity, a novel admission
     /// denies rather than evicting an unexpired guard.
     pub max_entries: usize,
-    /// Maximum simultaneously-retained entries for ONE caller.
-    /// Checked before the global cap, so a flooding caller hits its
-    /// own ceiling first and never denies other callers.
+    /// Maximum simultaneously-retained entries for ONE caller, once
+    /// [`Self::fair_share_from_percent`] is reached. Checked before the
+    /// global cap, so a flooding caller hits its own ceiling first and
+    /// never denies other callers.
     pub max_entries_per_caller: usize,
     /// Entries within [`Self::max_entries`] reserved for the provider's OWN
     /// owner org, which external callers can never consume (§5).
@@ -108,10 +137,23 @@ pub struct AdmissionReplayConfig {
     /// any size, from any number of orgs — can deny an owner-org call.
     pub owner_reserved_entries: usize,
     /// Aggregate ceiling for ONE external acting org across all of its member
-    /// identities (§5). The provider's own owner org is deliberately NOT
+    /// identities (§5), once [`Self::fair_share_from_percent`] is reached.
+    /// The provider's own owner org is deliberately NOT
     /// subject to this: it is bounded per-identity and by the global cap, and
     /// may borrow whatever external capacity is idle.
     pub max_entries_per_external_org: usize,
+    /// How full the guard must be, in percent, before
+    /// [`Self::max_entries_per_caller`] and
+    /// [`Self::max_entries_per_external_org`] apply. Below it only the total
+    /// and the owner reserve do. `0` applies them always.
+    ///
+    /// For an external caller the external pool counts as well as the whole
+    /// guard, whichever is fuller: with a large owner reserve the pool can be
+    /// nearly gone while the guard still looks empty.
+    ///
+    /// A caller that filled the guard this far keeps what it holds until it
+    /// expires, so this is also the most one caller can keep from the others.
+    pub fair_share_from_percent: u8,
 }
 
 impl Default for AdmissionReplayConfig {
@@ -121,6 +163,7 @@ impl Default for AdmissionReplayConfig {
             max_entries_per_caller: DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER,
             owner_reserved_entries: DEFAULT_OWNER_RESERVED_REPLAY_ENTRIES,
             max_entries_per_external_org: DEFAULT_MAX_REPLAY_ENTRIES_PER_EXTERNAL_ORG,
+            fair_share_from_percent: DEFAULT_FAIR_SHARE_FROM_PERCENT,
         }
     }
 }
@@ -165,6 +208,13 @@ impl AdmissionReplayConfig {
             return Err(ReplayConfigError::PerExternalOrgAboveExternalPool {
                 per_org: self.max_entries_per_external_org,
                 external_pool,
+            });
+        }
+        // At 100 the limits would start to apply when nothing is left to
+        // share, so one caller could fill the guard.
+        if self.fair_share_from_percent >= 100 {
+            return Err(ReplayConfigError::FairShareNotBelowFull {
+                percent: self.fair_share_from_percent,
             });
         }
         Ok(())
@@ -214,6 +264,13 @@ pub enum ReplayConfigError {
         per_org: usize,
         /// The derived external pool size.
         external_pool: usize,
+    },
+    /// `fair_share_from_percent >= 100` — one caller could fill the guard
+    /// before any limit applied to it.
+    #[error("replay fair_share_from_percent ({percent}) must be < 100")]
+    FairShareNotBelowFull {
+        /// The configured threshold.
+        percent: u8,
     },
 }
 
@@ -330,7 +387,25 @@ struct ReplayState {
     /// acting org is not the provider's own. Mirrors the summed external
     /// `by_org` values so the pool bound is a field read.
     external_total: usize,
+    /// Every recorded window, earliest end first: `(expires_at, caller,
+    /// call_id)`. Reclamation pops this instead of walking the map, so it
+    /// costs O(log n) per entry reclaimed whatever is still live. An entry has
+    /// exactly one record with its own `expires_at`. A call id reused after
+    /// its window closed leaves the old record behind, already due, and
+    /// reclamation drops it without touching the entry that took its place.
+    by_expiry: BinaryHeap<Reverse<(Instant, EntityId, u64)>>,
 }
+
+/// Expired entries an admission reclaims on its way in, whoever they belong
+/// to. More than one, so the guard shrinks after a burst; few, so no single
+/// call pays for a large backlog under the lock.
+const RECLAIM_PER_ADMISSION: usize = 8;
+
+/// The most an admission reclaims to find out whether a caller or an org over
+/// its share is to be refused. A caller that went quiet can leave hundreds of
+/// thousands of expired entries, and clearing them all in one call would stall
+/// every other protected call on the lock.
+const RECLAIM_PER_SHARE_CHECK: usize = 256;
 
 impl ReplayState {
     /// Charge one entry to every counter it consumes. The four counters move
@@ -353,8 +428,7 @@ impl ReplayState {
     }
 
     /// Charge one entry's per-org and external-pool share — every counter
-    /// except `total`. Split out so [`Self::charge`] and the expired-overwrite path
-    /// share one implementation of the quota moves.
+    /// except `total`.
     fn charge_quota(&mut self, entry_external: bool, acting_org: &OrgId) {
         *self.by_org.entry(*acting_org).or_insert(0) += 1;
         if entry_external {
@@ -381,62 +455,68 @@ impl ReplayState {
         }
     }
 
-    /// Drop `caller`'s expired entries (and the caller bucket if it
-    /// empties), releasing each from every counter it held.
-    fn reclaim_caller(&mut self, caller: &EntityId, now: Instant) {
+    /// Whether any window has closed as of `now` and is still recorded.
+    fn has_expired(&self, now: Instant) -> bool {
+        let earliest = self.by_expiry.peek();
+        earliest.is_some_and(|Reverse((expires_at, _, _))| *expires_at <= now)
+    }
+
+    /// Take the earliest record if its window has closed as of `now`, and drop
+    /// its entry. `None` if no window has; otherwise how many entries went,
+    /// which is none for the record of a call id that was reused since.
+    fn reclaim_one(&mut self, now: Instant) -> Option<usize> {
+        if !self.has_expired(now) {
+            return None;
+        }
+        let Reverse((expires_at, caller, call_id)) = self.by_expiry.pop()?;
+        let held = self.by_caller.get(&caller).and_then(|c| c.get(&call_id));
+        if held.is_none_or(|entry| entry.expires_at != expires_at) {
+            return Some(0);
+        }
+        self.remove_entry(&caller, call_id);
+        Some(1)
+    }
+
+    /// Drop one entry, releasing it from every counter it held. Its record
+    /// stays: the caller has taken it, or it is due and will be skipped.
+    fn remove_entry(&mut self, caller: &EntityId, call_id: u64) {
         let Some(inner) = self.by_caller.get_mut(caller) else {
             return;
         };
-        let expired: Vec<ReplayEntry> = {
-            let mut drained = Vec::new();
-            inner.retain(|_, e| {
-                if e.expires_at > now {
-                    true
-                } else {
-                    drained.push(ReplayEntry {
-                        binding_digest: e.binding_digest,
-                        expires_at: e.expires_at,
-                        acting_org: e.acting_org,
-                        external: e.external,
-                    });
-                    false
-                }
-            });
-            drained
-        };
-        let empty = inner.is_empty();
-        for entry in &expired {
-            self.release(entry);
-        }
-        if empty {
+        let removed = inner.remove(&call_id);
+        if inner.is_empty() {
             self.by_caller.remove(caller);
+        }
+        if let Some(entry) = removed {
+            self.release(&entry);
         }
     }
 
-    /// Drop every expired entry across all callers, releasing each from every
-    /// counter it held. Returns the number reclaimed.
-    fn reclaim_all(&mut self, now: Instant) -> usize {
-        let mut released: Vec<ReplayEntry> = Vec::new();
-        self.by_caller.retain(|_, inner| {
-            inner.retain(|_, e| {
-                if e.expires_at > now {
-                    true
-                } else {
-                    released.push(ReplayEntry {
-                        binding_digest: e.binding_digest,
-                        expires_at: e.expires_at,
-                        acting_org: e.acting_org,
-                        external: e.external,
-                    });
-                    false
-                }
-            });
-            !inner.is_empty()
-        });
-        for entry in &released {
-            self.release(entry);
+    /// Take up to `max` records whose window has closed as of `now`, earliest
+    /// first. Returns how many entries went with them.
+    fn reclaim_expired(&mut self, now: Instant, max: usize) -> usize {
+        std::iter::from_fn(|| self.reclaim_one(now)).take(max).sum()
+    }
+
+    /// Whether `short` still holds once expired entries are out of the way.
+    /// Reclaims only until it does not, and at most `max` records. If more
+    /// than that have expired the answer is no: there is room to be had, and
+    /// the admissions that follow go on reclaiming it.
+    fn still(&mut self, now: Instant, max: usize, short: impl Fn(&Self) -> bool) -> bool {
+        for _ in 0..max {
+            if !short(self) {
+                return false;
+            }
+            if self.reclaim_one(now).is_none() {
+                return true;
+            }
         }
-        released.len()
+        short(self) && !self.has_expired(now)
+    }
+
+    /// Live entries of one caller.
+    fn caller_live(&self, caller: &EntityId) -> usize {
+        self.by_caller.get(caller).map_or(0, HashMap::len)
     }
 
     /// Live entries charged to `org`.
@@ -725,6 +805,23 @@ impl AdmissionReplayGuard {
         Self::from_validated(AdmissionReplayConfig::default())
     }
 
+    /// Whether the guard is full enough for the per-caller and per-org limits
+    /// to apply to a caller of this kind. See
+    /// [`AdmissionReplayConfig::fair_share_from_percent`].
+    fn shares_apply(&self, st: &ReplayState, external: bool) -> bool {
+        let percent = u128::from(self.config.fair_share_from_percent);
+        let reached = |used: usize, of: usize| used as u128 * 100 >= of as u128 * percent;
+        reached(st.total, self.config.max_entries)
+            || (external && reached(st.external_total, self.external_pool()))
+    }
+
+    /// What external callers may hold together.
+    fn external_pool(&self) -> usize {
+        self.config
+            .max_entries
+            .saturating_sub(self.config.owner_reserved_entries)
+    }
+
     /// Atomic insert-or-deny (the last step of §2.4). `now` is the
     /// monotonic clock (real callers pass `Instant::now()`;
     /// `expires_at` is `now + proof-remaining-ttl + skew`,
@@ -745,17 +842,17 @@ impl AdmissionReplayGuard {
         let caller = principal.caller;
         let external = !principal.is_owner_org();
         let mut st = self.entries.lock();
+        st.reclaim_expired(now, RECLAIM_PER_ADMISSION);
 
         // An existing entry for this exact `(caller, call_id)`:
-        // replay vs collision, UNLESS it has expired (then it is
-        // reusable — the window closed, so this is a legitimate new
-        // call reusing the id).
+        // replay vs collision, UNLESS it has expired (then the window
+        // closed, so this is a legitimate new call reusing the id).
         let existing = st
             .by_caller
             .get(caller)
             .and_then(|inner| inner.get(&call_id))
-            .map(|e| (e.expires_at, e.binding_digest, e.acting_org, e.external));
-        if let Some((expires, digest, old_org, old_external)) = existing {
+            .map(|e| (e.expires_at, e.binding_digest));
+        if let Some((expires, digest)) = existing {
             if expires > now {
                 return if digest == binding_digest {
                     ReplayOutcome::Replay
@@ -763,45 +860,27 @@ impl AdmissionReplayGuard {
                     ReplayOutcome::CallIdCollision
                 };
             }
-            if old_org == *principal.acting_org && old_external == external {
-                // Same trust-domain charge: overwrite in place. The key
-                // stays occupied, so no counter moves.
-                if let Some(inner) = st.by_caller.get_mut(caller) {
-                    inner.insert(
-                        call_id,
-                        ReplayEntry {
-                            binding_digest,
-                            expires_at,
-                            acting_org: *principal.acting_org,
-                            external,
-                        },
-                    );
-                }
-                return ReplayOutcome::Admitted;
-            }
-            // The charge would MOVE — the caller returned under a different
-            // verified acting org, or a re-adopt flipped `external` (the key
-            // excludes both, and this runs only after the window expired).
-            // For quota purposes that is a NEW admission: release the expired
-            // entry through the ordinary reclaim and admit it below, so the
-            // per-org and external-pool limits apply. Moving the charge in
-            // place (LEAF-2's first repair) skipped them and could overshoot a
-            // full pool by one entry per reused call id (§23 audit).
-            st.reclaim_caller(caller, now);
+            // Expired, behind a backlog the reclaim above did not get
+            // through. Release just it and admit this call as any other: the
+            // caller may have returned under a different verified acting org,
+            // or a re-adopt may have flipped `external`, and the per-org and
+            // external-pool limits must apply to the charge it takes now
+            // (§23 audit).
+            st.remove_entry(caller, call_id);
         }
 
         // New key for this caller. Per-caller ceiling FIRST (E1.5) so
         // a flooding caller hits its own limit before it can pressure
-        // the global cap. At capacity, reclaim only THIS caller's
-        // expired slots; if still full, deny only this caller.
-        let caller_live = st.by_caller.get(caller).map_or(0, HashMap::len);
-        if caller_live >= self.config.max_entries_per_caller {
-            st.reclaim_caller(caller, now);
-            let caller_live = st.by_caller.get(caller).map_or(0, HashMap::len);
-            if caller_live >= self.config.max_entries_per_caller {
-                self.per_caller_denials.fetch_add(1, Ordering::Relaxed);
-                return ReplayOutcome::PerCallerCapacityExhausted;
-            }
+        // the global cap. At capacity, reclaim expired slots;
+        // if still full, deny only this caller — unless the guard
+        // has room to spare, when its share is not what anyone is short of.
+        let over_share = |st: &ReplayState| {
+            st.caller_live(caller) >= self.config.max_entries_per_caller
+                && self.shares_apply(st, external)
+        };
+        if st.still(now, RECLAIM_PER_SHARE_CHECK, over_share) {
+            self.per_caller_denials.fetch_add(1, Ordering::Relaxed);
+            return ReplayOutcome::PerCallerCapacityExhausted;
         }
 
         // §5 — the TRUST-DOMAIN quotas, checked before the global cap so a
@@ -822,24 +901,21 @@ impl AdmissionReplayGuard {
         // evicted, and a new owner entry can only consume capacity that is
         // free right now.
         if external {
-            let org_live = st.org_live(principal.acting_org);
-            if org_live >= self.config.max_entries_per_external_org {
-                st.reclaim_all(now);
-                if st.org_live(principal.acting_org) >= self.config.max_entries_per_external_org {
-                    self.per_org_denials.fetch_add(1, Ordering::Relaxed);
-                    return ReplayOutcome::PerOrganizationCapacityExhausted;
-                }
+            let over_share = |st: &ReplayState| {
+                st.org_live(principal.acting_org) >= self.config.max_entries_per_external_org
+                    && self.shares_apply(st, external)
+            };
+            if st.still(now, RECLAIM_PER_SHARE_CHECK, over_share) {
+                self.per_org_denials.fetch_add(1, Ordering::Relaxed);
+                return ReplayOutcome::PerOrganizationCapacityExhausted;
             }
-            let external_pool = self
-                .config
-                .max_entries
-                .saturating_sub(self.config.owner_reserved_entries);
-            if st.external_total >= external_pool {
-                st.reclaim_all(now);
-                if st.external_total >= external_pool {
-                    self.external_pool_denials.fetch_add(1, Ordering::Relaxed);
-                    return ReplayOutcome::ExternalPoolCapacityExhausted;
-                }
+            // A bound, not a share, so it is settled however many it takes:
+            // the first expired external entry makes room.
+            let external_pool = self.external_pool();
+            let full = |st: &ReplayState| st.external_total >= external_pool;
+            if st.still(now, usize::MAX, full) {
+                self.external_pool_denials.fetch_add(1, Ordering::Relaxed);
+                return ReplayOutcome::ExternalPoolCapacityExhausted;
             }
         }
 
@@ -852,12 +928,10 @@ impl AdmissionReplayGuard {
         // legitimately fill the map, and denying fail-closed remains correct.
         // External traffic can no longer reach it: the pool bound above is
         // strictly tighter.
-        if st.total >= self.config.max_entries {
-            st.reclaim_all(now);
-            if st.total >= self.config.max_entries {
-                self.capacity_denials.fetch_add(1, Ordering::Relaxed);
-                return ReplayOutcome::CapacityExhausted;
-            }
+        let full = |st: &ReplayState| st.total >= self.config.max_entries;
+        if st.still(now, usize::MAX, full) {
+            self.capacity_denials.fetch_add(1, Ordering::Relaxed);
+            return ReplayOutcome::CapacityExhausted;
         }
 
         st.by_caller.entry(caller.clone()).or_default().insert(
@@ -869,6 +943,8 @@ impl AdmissionReplayGuard {
                 external,
             },
         );
+        st.by_expiry
+            .push(Reverse((expires_at, caller.clone(), call_id)));
         st.charge(external, principal.acting_org);
         ReplayOutcome::Admitted
     }
@@ -878,7 +954,7 @@ impl AdmissionReplayGuard {
     /// capacity — but a periodic sweep keeps steady-state memory
     /// low. Returns how many entries were reclaimed.
     pub fn evict_expired(&self, now: Instant) -> usize {
-        self.entries.lock().reclaim_all(now)
+        self.entries.lock().reclaim_expired(now, usize::MAX)
     }
 
     /// Current tracked-entry count across all callers (test/metric
@@ -1196,6 +1272,7 @@ mod tests {
             owner_reserved_entries: 10, // external pool = 30
             max_entries_per_external_org: 8,
             max_entries_per_caller: 4, // so one org needs 2 identities
+            fair_share_from_percent: 0,
         })
     }
 
@@ -1511,6 +1588,7 @@ mod tests {
             owner_reserved_entries: 100,
             max_entries_per_external_org: 10,
             max_entries_per_caller: 10,
+            fair_share_from_percent: 0,
         };
         assert!(matches!(
             reserve_too_big.validate(),
@@ -1522,6 +1600,7 @@ mod tests {
             owner_reserved_entries: 95, // external pool = 5
             max_entries_per_external_org: 10,
             max_entries_per_caller: 10,
+            fair_share_from_percent: 0,
         };
         assert!(matches!(
             org_quota_too_big.validate(),
@@ -1591,6 +1670,213 @@ mod tests {
         assert_eq!(guard.len(), 3);
     }
 
+    /// The defaults sustain their advertised rate for longer than an entry
+    /// lives, which is what a cap of N entries has to mean: the old per-caller
+    /// default refused a caller at 12 calls a second, 330 s in.
+    #[test]
+    fn the_default_caps_sustain_1500_calls_a_second_from_a_lone_caller() {
+        let guard = AdmissionReplayGuard::with_defaults();
+        let start = Instant::now();
+        let window = Duration::from_secs(330);
+        for i in 0..1_500u64 * 400 {
+            let now = start + Duration::from_micros(i * 1_000_000 / 1_500);
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(
+                admit_owner(&guard, &caller(1), i, digest, now + window, now),
+                ReplayOutcome::Admitted,
+                "call {i}"
+            );
+        }
+        // Reclaimed as it went: no more than one window's worth is held.
+        assert!(guard.len() <= 1_500 * 331, "{} held", guard.len());
+    }
+
+    fn roomy() -> AdmissionReplayConfig {
+        AdmissionReplayConfig {
+            max_entries: 1_000,
+            max_entries_per_caller: 50,
+            owner_reserved_entries: 200,
+            max_entries_per_external_org: 50,
+            fair_share_from_percent: 50,
+        }
+    }
+
+    /// Admit call ids from `from` up until one is refused.
+    fn fill(from: u64, mut admit: impl FnMut(u64) -> ReplayOutcome) -> (usize, ReplayOutcome) {
+        for id in from.. {
+            let outcome = admit(id);
+            if outcome != ReplayOutcome::Admitted {
+                return ((id - from) as usize, outcome);
+            }
+        }
+        unreachable!()
+    }
+
+    /// One caller on a quiet guard may hold half of it, and no more: what is
+    /// left is shared out under the limits, to callers of both kinds.
+    #[test]
+    fn a_lone_caller_may_use_half_the_guard_and_the_rest_is_shared() {
+        let guard = AdmissionReplayGuard::new(roomy());
+        let t = Instant::now();
+        let (soon, later) = (t + Duration::from_secs(10), t + Duration::from_secs(60));
+        let owner = |c: u8, until, now| {
+            let guard = &guard;
+            move |id| admit_owner(guard, &caller(c), id, [c; 32], until, now)
+        };
+        let full = ReplayOutcome::PerCallerCapacityExhausted;
+        assert_eq!(fill(0, owner(1, soon, t)), (500, full));
+
+        // It cannot take more, and it cannot keep the others from a share.
+        assert_eq!(fill(0, owner(2, later, t)), (50, full));
+        let org = external_org(0xE1);
+        let external = |id| admit_external(&guard, &org, &caller(id as u8), id, [9; 32], later, t);
+        let refused = ReplayOutcome::PerOrganizationCapacityExhausted;
+        assert_eq!(fill(10, external), (50, refused));
+
+        // Once its window closes the guard is quiet again, and so is free to
+        // the next busy caller. Nothing live was given up on the way.
+        let now = t + Duration::from_secs(11);
+        assert_eq!(fill(1_000, owner(2, later, now)), (400, full));
+        assert_eq!(guard.len(), 500);
+        assert_eq!(guard.caller_len(&caller(2)), 450);
+        assert_eq!(guard.org_len(&org), 50);
+    }
+
+    /// With a large owner reserve the external pool is small, and one external
+    /// org must not take it all because the guard as a whole looks empty.
+    #[test]
+    fn an_external_org_may_use_half_the_external_pool_not_all_of_it() {
+        let config = AdmissionReplayConfig {
+            owner_reserved_entries: 800,
+            ..roomy()
+        };
+        let guard = AdmissionReplayGuard::new(config);
+        let t = Instant::now();
+        let until = t + Duration::from_secs(60);
+        let one_identity = |org: u8| {
+            let guard = &guard;
+            let external = external_org(org);
+            move |id| admit_external(guard, &external, &caller(org), id, [1; 32], until, t)
+        };
+        let full = ReplayOutcome::PerCallerCapacityExhausted;
+        assert_eq!(fill(0, one_identity(0xE1)), (100, full), "half of 200");
+        assert_eq!(fill(0, one_identity(0xE2)), (50, full), "its share");
+        // More identities do not get an org more.
+        let org = external_org(0xE1);
+        let another = admit_external(&guard, &org, &caller(7), 1, [1; 32], until, t);
+        assert_eq!(another, ReplayOutcome::PerOrganizationCapacityExhausted);
+        // And the owner's own callers still have what is theirs.
+        let owner = |id| admit_owner(&guard, &caller(3), id, [1; 32], until, t);
+        assert_eq!(fill(0, owner), (350, full), "up to half the guard");
+    }
+
+    #[test]
+    fn a_fair_share_threshold_that_never_applies_is_refused() {
+        for (percent, ok) in [(0, true), (99, true), (100, false), (255, false)] {
+            let config = AdmissionReplayConfig {
+                fair_share_from_percent: percent,
+                ..roomy()
+            };
+            assert_eq!(config.validate().is_ok(), ok, "{percent}");
+        }
+    }
+
+    /// Reclamation is in expiry order, not arrival order; a live entry is
+    /// never dropped with the expired ones around it; and a re-used call id
+    /// leaves with its LATER window, not with the one it replaced.
+    #[test]
+    fn reclaiming_follows_expiry_and_never_touches_a_live_entry() {
+        let guard = AdmissionReplayGuard::with_defaults();
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let c = caller(2);
+        for (id, expires) in [(1, 30), (2, 10), (3, 20), (4, 40)] {
+            admit_owner(&guard, &c, id, [id as u8; 32], at(expires), t);
+        }
+        assert_eq!(guard.evict_expired(at(20)), 2, "2 and 3");
+        for id in [1, 4] {
+            let again = admit_owner(&guard, &c, id, [id as u8; 32], at(99), at(20));
+            assert_eq!(again, ReplayOutcome::Replay, "{id} is still live");
+        }
+        // Call id 2's window closed, so it may be used again, until 60.
+        let reused = admit_owner(&guard, &c, 2, [9; 32], at(60), at(20));
+        assert_eq!(reused, ReplayOutcome::Admitted);
+        assert_eq!(guard.evict_expired(at(50)), 2, "1 and 4");
+        let replayed = admit_owner(&guard, &c, 2, [9; 32], at(99), at(50));
+        assert_eq!(replayed, ReplayOutcome::Replay);
+        assert_eq!(guard.evict_expired(at(60)), 1);
+        assert!(guard.is_empty());
+        assert!(guard.entries.lock().by_expiry.is_empty());
+
+        // Behind a backlog longer than one admission reclaims, an expired id
+        // is still reusable at once.
+        for id in 0..50 {
+            admit_owner(&guard, &c, id, [1; 32], at(100 + id), at(60));
+        }
+        let reused = admit_owner(&guard, &c, 49, [2; 32], at(300), at(200));
+        assert_eq!(reused, ReplayOutcome::Admitted);
+        // The record it left behind does not take the new entry with it.
+        guard.evict_expired(at(200));
+        assert_eq!(guard.len(), 1);
+        let replayed = admit_owner(&guard, &c, 49, [2; 32], at(400), at(200));
+        assert_eq!(replayed, ReplayOutcome::Replay);
+        assert_eq!(guard.evict_expired(at(300)), 1);
+        assert!(guard.entries.lock().by_expiry.is_empty());
+    }
+
+    /// No single admission clears a large backlog: it runs under the lock
+    /// every other protected call needs. Not for the caller that left it, not
+    /// for one at its share, and not for a reused call id.
+    #[test]
+    fn no_admission_pays_for_a_large_backlog() {
+        let config = AdmissionReplayConfig {
+            max_entries: 20_000,
+            ..roomy()
+        };
+        let guard = AdmissionReplayGuard::new(config);
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let owner = |c: u8, until: Instant, now: Instant| {
+            let guard = &guard;
+            move |id| admit_owner(guard, &caller(c), id, [c; 32], until, now)
+        };
+        // One caller takes half the guard, and others their shares of 50.
+        let full = ReplayOutcome::PerCallerCapacityExhausted;
+        assert_eq!(fill(0, owner(1, at(10), t)), (10_000, full));
+        for c in 2..60 {
+            assert_eq!(fill(0, owner(c, at(10), t)), (50, full));
+        }
+        assert_eq!(fill(0, owner(60, at(99), t)), (50, full));
+        let org = external_org(0xE1);
+        let external = |id| admit_external(&guard, &org, &caller(id as u8), id, [9; 32], at(99), t);
+        let refused = ReplayOutcome::PerOrganizationCapacityExhausted;
+        assert_eq!(fill(70, external), (50, refused));
+
+        // All but the last two expire, and the guard is still over half full.
+        let now = at(11);
+        let reclaimed = |admitted: &dyn Fn() -> ReplayOutcome| {
+            let before = guard.len();
+            assert_eq!(admitted(), ReplayOutcome::Admitted);
+            before + 1 - guard.len()
+        };
+        let most = RECLAIM_PER_ADMISSION + RECLAIM_PER_SHARE_CHECK;
+        // At its share, with room behind the backlog: it is let through.
+        assert_eq!(reclaimed(&|| owner(60, at(99), now)(1_000)), most);
+        let external = || admit_external(&guard, &org, &caller(200), 1, [9; 32], at(99), now);
+        assert_eq!(reclaimed(&external), most);
+        // Its own entries, and a call id among them, which goes as well.
+        assert!(reclaimed(&|| owner(1, at(99), now)(50_000)) <= most);
+        assert!(reclaimed(&|| owner(1, at(99), now)(9_999)) <= most + 1);
+
+        // It is all reclaimed in the end, and then shares are shares.
+        guard.evict_expired(now);
+        assert_eq!(guard.len(), 50 + 50 + 4);
+        assert_eq!(guard.caller_len(&caller(1)), 2);
+        assert_eq!(guard.org_len(&org), 51);
+        assert_eq!(guard.external_len(), 51);
+    }
+
     #[test]
     fn expired_entry_permits_legitimate_call_id_reuse() {
         let guard = AdmissionReplayGuard::with_defaults();
@@ -1628,6 +1914,7 @@ mod tests {
             // unrelated reason to deny.
             owner_reserved_entries: 0,
             max_entries_per_external_org: 2,
+            fair_share_from_percent: 0,
         });
         let now = Instant::now();
         let expires = now + Duration::from_secs(30);
@@ -1666,6 +1953,7 @@ mod tests {
             // unrelated reason to deny.
             owner_reserved_entries: 0,
             max_entries_per_external_org: 2,
+            fair_share_from_percent: 0,
         });
         let t0 = Instant::now();
         let short = t0 + Duration::from_secs(10);
@@ -1783,6 +2071,7 @@ mod tests {
             // Pre-§5 shape: no owner reserve, non-binding org quota.
             owner_reserved_entries: 0,
             max_entries_per_external_org: 1_000,
+            fair_share_from_percent: 0,
         });
         let now = Instant::now();
         let expires = now + Duration::from_secs(30);
@@ -1844,6 +2133,7 @@ mod tests {
             // Pre-§5 shape: no owner reserve, non-binding org quota.
             owner_reserved_entries: 0,
             max_entries_per_external_org: 1_000,
+            fair_share_from_percent: 0,
         });
         let t0 = Instant::now();
         let short = t0 + Duration::from_secs(10);
@@ -1886,6 +2176,7 @@ mod tests {
             // unrelated reason to deny.
             owner_reserved_entries: 0,
             max_entries_per_external_org: 10,
+            fair_share_from_percent: 0,
         }
         .validate()
         .is_ok());
@@ -1898,6 +2189,7 @@ mod tests {
             // unrelated reason to deny.
             owner_reserved_entries: 0,
             max_entries_per_external_org: 10,
+            fair_share_from_percent: 0,
         })
         .is_ok());
         // Defaults are valid.
@@ -1914,6 +2206,7 @@ mod tests {
                 // unrelated reason to deny.
                 owner_reserved_entries: 0,
                 max_entries_per_external_org: 8,
+                fair_share_from_percent: 0,
             }
             .validate(),
             Err(ReplayConfigError::PerCallerNotBelowGlobal {
@@ -1932,6 +2225,7 @@ mod tests {
                 // unrelated reason to deny.
                 owner_reserved_entries: 0,
                 max_entries_per_external_org: 8,
+                fair_share_from_percent: 0,
             }
             .validate(),
             Err(ReplayConfigError::PerCallerNotBelowGlobal { .. }),
@@ -1947,6 +2241,7 @@ mod tests {
                 // unrelated reason to deny.
                 owner_reserved_entries: 0,
                 max_entries_per_external_org: 0,
+                fair_share_from_percent: 0,
             }
             .validate(),
             Err(ReplayConfigError::ZeroGlobalCeiling),
@@ -1961,6 +2256,7 @@ mod tests {
                 // unrelated reason to deny.
                 owner_reserved_entries: 0,
                 max_entries_per_external_org: 4,
+                fair_share_from_percent: 0,
             }
             .validate(),
             Err(ReplayConfigError::ZeroPerCallerCeiling),
@@ -1975,6 +2271,7 @@ mod tests {
             // unrelated reason to deny.
             owner_reserved_entries: 0,
             max_entries_per_external_org: 8,
+            fair_share_from_percent: 0,
         })
         .is_err());
     }
@@ -1992,6 +2289,7 @@ mod tests {
             // unrelated reason to deny.
             owner_reserved_entries: 0,
             max_entries_per_external_org: 4,
+            fair_share_from_percent: 0,
         });
     }
 
@@ -2137,6 +2435,8 @@ mod tests {
         let guard = partitioned();
         let t0 = Instant::now();
         let short = t0 + Duration::from_secs(5);
+        let later = t0 + Duration::from_secs(6);
+        let new_expires = later + Duration::from_secs(5);
         let org_a = external_org(0xA1);
         let org_b = external_org(0xB1);
         let org_c = external_org(0xC1);
@@ -2151,15 +2451,13 @@ mod tests {
             ReplayOutcome::Admitted,
         );
         assert_eq!(
-            admit_external(&guard, &org_c, &caller(3), 9, [3u8; 32], short, t0),
+            admit_external(&guard, &org_c, &caller(3), 9, [3u8; 32], new_expires, t0),
             ReplayOutcome::Admitted,
         );
 
         // Two expire and are overwritten with MOVED charges: an org
         // move (A→B) and an owner→external flip (owner→B). The third
-        // entry is untouched.
-        let later = t0 + Duration::from_secs(6);
-        let new_expires = later + Duration::from_secs(5);
+        // entry is still live and untouched.
         assert_eq!(
             admit_external(&guard, &org_b, &caller(1), 7, [4u8; 32], new_expires, later),
             ReplayOutcome::Admitted,

@@ -243,6 +243,15 @@ impl BandwidthBudget {
         grant as u64
     }
 
+    /// The most bytes of a byte range to send at once under `class`: what it
+    /// can ever be granted, and no more than the bucket holds. The oversize
+    /// escape is for one event that cannot be cut smaller. A range can be, and
+    /// through that escape a 20 KB/s channel sent 256 KiB a second.
+    pub fn max_range_grant(&self, class: BandwidthClass, background_fraction: f32) -> u64 {
+        self.max_class_grant(class, background_fraction)
+            .min(self.capacity_bytes as u64)
+    }
+
     /// Admit one sync response under `class`, preserving progress for a
     /// response that is a single, indivisible event (REPL-02).
     ///

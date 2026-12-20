@@ -202,6 +202,64 @@ pub enum ApplyError {
     },
 }
 
+/// The leader's first retained seq, for a response (R-5: disambiguate a
+/// retention trim from split-brain divergence) and for a NACK (R-40: drive the
+/// replica's one-shot `skip_to` recovery, so a below-retention replica doesn't
+/// BadRange-thrash by advancing one seq per round trip).
+///
+/// When nothing is retained, either the leader has no events yet or retention
+/// evicted every one. Either way the first seq it could serve is its
+/// allocation frontier, `next_seq` (0 for a fresh file). Mapping a fully
+/// evicted index to 0 sent the replica's BadRange recovery one seq per round
+/// trip across the whole evicted history (REPL-05).
+pub(super) fn leader_first_retained(file: &RedexFile) -> u64 {
+    file.lowest_retained_seq()
+        .unwrap_or_else(|| file.next_seq())
+}
+
+/// Leader-side: may the asking replica's log be extended from `since_seq`?
+/// Returns the NACK that refuses it: for the wrong channel, or a diverged log.
+///
+/// REPL-07: the replica's log must match ours below the join point, or every
+/// event we ship extends a history we never had. A replica holding entries
+/// past our tail has diverged whether or not it can vouch for its prefix: we
+/// will issue those sequences with our own payloads. Otherwise, without a
+/// digest (the replica cannot vouch for its prefix, or predates the field), or
+/// when we cannot vouch for ours, there is nothing to compare.
+pub(super) fn check_join(
+    file: &RedexFile,
+    channel_id: ChannelId,
+    since_seq: u64,
+    prefix_digest: Option<u64>,
+    expected_channel: ChannelId,
+) -> Option<SyncRequestOutcome> {
+    let (error_code, detail) = if channel_id != expected_channel {
+        (
+            SyncNackError::ChannelClosed,
+            format!("channel mismatch: request {channel_id:?} vs expected {expected_channel:?}"),
+        )
+    } else {
+        let local_next = file.next_seq();
+        let detail = if since_seq > local_next {
+            format!("replica's log reaches seq {since_seq} past the leader's tail {local_next}")
+        } else {
+            match (prefix_digest, file.chain_digest_before(since_seq)) {
+                (Some(theirs), Some(ours)) if ours != theirs => format!(
+                    "chain digest below seq {since_seq} differs: \
+                     leader {ours:#018x}, replica {theirs:#018x}"
+                ),
+                _ => return None,
+            }
+        };
+        (SyncNackError::Diverged, detail)
+    };
+    Some(SyncRequestOutcome::Nack {
+        error_code,
+        leader_first_retained_seq: leader_first_retained(file),
+        detail,
+    })
+}
+
 /// Leader-side: given an inbound `SyncRequest`, read the matching
 /// range from `file` and assemble a `SyncResponse` honoring the
 /// `chunk_max` byte budget. The caller has already confirmed this
@@ -236,65 +294,17 @@ pub fn handle_sync_request(
     request: &SyncRequest,
     expected_channel: ChannelId,
 ) -> SyncRequestOutcome {
-    // Capture leader's first retained seq for both the success
-    // path (R-5: disambiguate retention-trim from split-brain
-    // divergence) and the NACK path (R-40: drive the replica's
-    // one-shot `skip_to` recovery so a below-retention replica
-    // doesn't BadRange-thrash by advancing one seq per round trip).
-    // `None` means nothing is retained: either the leader has no events
-    // yet, or retention evicted every one. Either way the first seq it
-    // could serve is its allocation frontier, `next_seq` (0 for a fresh
-    // file). Mapping a fully evicted index to 0 sent the replica's
-    // BadRange recovery one seq per round trip across the whole evicted
-    // history (REPL-05).
-    let leader_first_retained_seq = file
-        .lowest_retained_seq()
-        .unwrap_or_else(|| file.next_seq());
-
-    if request.channel_id != expected_channel {
-        return SyncRequestOutcome::Nack {
-            error_code: SyncNackError::ChannelClosed,
-            leader_first_retained_seq,
-            detail: format!(
-                "channel mismatch: request {:?} vs expected {:?}",
-                request.channel_id, expected_channel,
-            ),
-        };
+    let leader_first_retained_seq = leader_first_retained(file);
+    if let Some(refused) = check_join(
+        file,
+        request.channel_id,
+        request.since_seq,
+        request.prefix_digest,
+        expected_channel,
+    ) {
+        return refused;
     }
-
     let local_next = file.next_seq();
-
-    // REPL-07: the replica's log must match ours below the join point,
-    // or every event we ship extends a history we never had. A replica
-    // holding entries past our tail has diverged whether or not it can
-    // vouch for its prefix: we will issue those sequences with our own
-    // payloads. Otherwise, without a digest (the replica cannot vouch
-    // for its prefix, or predates the field), or when we cannot vouch
-    // for ours, there is nothing to compare.
-    let diverged = if request.since_seq > local_next {
-        Some(format!(
-            "replica's log reaches seq {} past the leader's tail {}",
-            request.since_seq, local_next
-        ))
-    } else {
-        match (
-            request.prefix_digest,
-            file.chain_digest_before(request.since_seq),
-        ) {
-            (Some(replica_digest), Some(ours)) if ours != replica_digest => Some(format!(
-                "chain digest below seq {} differs: leader {ours:#018x}, replica {replica_digest:#018x}",
-                request.since_seq
-            )),
-            _ => None,
-        }
-    };
-    if let Some(detail) = diverged {
-        return SyncRequestOutcome::Nack {
-            error_code: SyncNackError::Diverged,
-            leader_first_retained_seq,
-            detail,
-        };
-    }
 
     if request.since_seq >= local_next {
         // Replica is caught up. Empty chunk is the signal.
@@ -423,39 +433,25 @@ pub fn handle_sync_request(
     })
 }
 
-/// Async wrapper around [`apply_sync_response`] that offloads the
-/// blocking body (`append_batch` writes + `file.sync()` fsync, both
-/// of which block the calling task for ms-class durations on disk-
-/// backed channels) to the tokio blocking pool.
+/// Append one response's events off the async runtime, **without** making them
+/// durable. Returns the new tail, which the caller must not advertise for a
+/// disk-backed file until a [`RedexFile::sync`] that started after this
+/// returned has succeeded.
 ///
-/// **PERF_AUDIT §5.5** — the replication runtime's per-channel
-/// `select!` loop calls this on every accepted `SyncResponse`. Pre-
-/// fix the sync `apply_sync_response` ran inline on that task,
-/// pinning a tokio worker thread for the duration of every fsync —
-/// starving every OTHER task scheduled on that worker (other
-/// channels' loops, timers) and degrading runtime scheduler health.
-/// The per-channel loop itself still awaits this wrapper inline —
-/// deliberately, so the advertised tail only advances after the
-/// fsync completes and a subsequent chunk can never be processed
-/// while a prior apply is in flight. The win is confined to the
-/// runtime: blocking work moves to the blocking pool, worker
-/// threads stay available.
-///
-/// `RedexFile` is internally `Arc<RedexFileInner>` so `clone()` is
-/// a refcount bump; `SyncResponse` clones the `Vec<SyncEvent>` once
-/// (each event's `payload: Bytes` is itself a refcount bump after
-/// PERF_AUDIT §5.2 / §5.4). The cloning cost is dominated by the
-/// fsync the wrapper exists to offload.
-pub async fn apply_sync_response_async(
+/// The append can block on disk I/O, so it runs on the blocking pool and the
+/// per-channel loop stays responsive to heartbeats and other messages. The
+/// clone is cheap: `RedexFile` is an `Arc`, and each event's payload is a
+/// refcount bump.
+pub async fn append_sync_response_async(
     file: RedexFile,
     response: SyncResponse,
     expected_channel: ChannelId,
 ) -> Result<u64, ApplyError> {
-    tokio::task::spawn_blocking(move || apply_sync_response(&file, &response, expected_channel))
+    tokio::task::spawn_blocking(move || append_sync_response(&file, &response, expected_channel))
         .await
         .unwrap_or_else(|join_err| {
             Err(ApplyError::AppendFailed(format!(
-                "apply_sync_response_async: spawn_blocking panicked: {join_err}"
+                "append_sync_response_async: spawn_blocking panicked: {join_err}"
             )))
         })
 }
@@ -519,7 +515,36 @@ fn check_or_adopt_prefix(
 ///
 /// On success, applies via [`RedexFile::append_batch`] and returns
 /// the new `next_seq`.
+///
+/// The new tail is durable on return: an fsync follows the append, so it may
+/// be advertised at once. Advertising a tail that is only buffered would let
+/// the leader relax retention past events a crash then loses here, and the
+/// rejoin could not be served. The replication runtime applies many chunks
+/// between heartbeats and syncs once for all of them instead
+/// (`append_sync_response_async`).
+///
+/// A no-op sync for heap-only files. It runs whatever the file's
+/// `FsyncPolicy`: the policy governs the background sync, not this barrier.
 pub fn apply_sync_response(
+    file: &RedexFile,
+    response: &SyncResponse,
+    expected_channel: ChannelId,
+) -> Result<u64, ApplyError> {
+    let new_tail = append_sync_response(file, response, expected_channel)?;
+    #[cfg(feature = "redex-disk")]
+    if !response.events.is_empty() {
+        file.sync().map_err(|e| ApplyError::SyncFailed {
+            durable_next: response.first_seq,
+            detail: format!("{e:?}"),
+        })?;
+    }
+    Ok(new_tail)
+}
+
+/// [`apply_sync_response`] without the durability barrier: the events are in
+/// the file and readable, and the caller must sync before it advertises the
+/// returned tail.
+fn append_sync_response(
     file: &RedexFile,
     response: &SyncResponse,
     expected_channel: ChannelId,
@@ -629,30 +654,6 @@ pub fn apply_sync_response(
             },
             other => ApplyError::AppendFailed(format!("{other:?}")),
         })?;
-    // Force a disk sync before returning the new tail so the
-    // replica's next heartbeat advertises a durable seq. Without
-    // this, the runtime broadcasts `tail_seq = post-append` while
-    // the underlying file is still buffered; a crash before the
-    // background `FsyncPolicy::Interval`/`EveryN` fires leaves the
-    // replica returning with a lower tail. The leader, having
-    // already relaxed retention based on the advertised tail,
-    // can't re-supply the gap and the replica hits
-    // `GapBeforeChunk{divergence_suspected}` on rejoin — `skip_to`
-    // then silently overwrites the gap.
-    //
-    // `RedexFile::sync()` is a no-op for heap-only files (no disk
-    // segment) and for the `FsyncPolicy::Never` policy, so the
-    // perf cost is paid only on disk-backed channels that already
-    // opted into durability. The runtime task blocks on this
-    // fsync, which is acceptable: the alternative is the silent
-    // divergence path above.
-    #[cfg(feature = "redex-disk")]
-    {
-        file.sync().map_err(|e| ApplyError::SyncFailed {
-            durable_next: response.first_seq,
-            detail: format!("{e:?}"),
-        })?;
-    }
     // Compute the new tail from the snapshot we already took
     // rather than re-locking via `file.next_seq()`. Pre-fix
     // [perf #72 in `docs/internal/performance/net-perf-analysis.md`] this
@@ -1729,17 +1730,17 @@ mod tests {
     }
 
     // ────────────────────────────────────────────────────────────────
-    // apply_sync_response_async — PERF_AUDIT §5.5
+    // append_sync_response_async — PERF_AUDIT §5.5
     // ────────────────────────────────────────────────────────────────
 
     /// PERF_AUDIT §5.5 — ordering contract of the spawn_blocking
-    /// offload: when `apply_sync_response_async` resolves `Ok`, the
+    /// offload: when `append_sync_response_async` resolves `Ok`, the
     /// apply (append_batch + sync) has COMPLETED — the returned tail
     /// is immediately readable from the file. The runtime advances
     /// the advertised tail (`record_tail_seq`) only after this await
     /// resolves, so "durable before advertise" is preserved.
     #[tokio::test]
-    async fn apply_sync_response_async_resolves_only_after_apply_is_visible() {
+    async fn append_sync_response_async_resolves_only_after_apply_is_visible() {
         let replica = build_file("redex/async_apply");
         let cid = channel_id_for("redex/async_apply");
         let response = SyncResponse {
@@ -1760,7 +1761,7 @@ mod tests {
             prev_digest: None,
         };
 
-        let new_tail = apply_sync_response_async(replica.clone(), response, cid)
+        let new_tail = append_sync_response_async(replica.clone(), response, cid)
             .await
             .unwrap();
         assert_eq!(new_tail, 2);
@@ -1778,7 +1779,7 @@ mod tests {
     /// dropped). A channel mismatch surfaces as the same
     /// `ApplyError` the sync form returns, and nothing is applied.
     #[tokio::test]
-    async fn apply_sync_response_async_propagates_apply_errors() {
+    async fn append_sync_response_async_propagates_apply_errors() {
         let replica = build_file("redex/async_apply_err");
         let expected = channel_id_for("redex/async_apply_err");
         let wrong = channel_id_for("redex/async_apply_err_other");
@@ -1794,7 +1795,7 @@ mod tests {
             prev_digest: None,
         };
 
-        let err = apply_sync_response_async(replica.clone(), response, expected)
+        let err = append_sync_response_async(replica.clone(), response, expected)
             .await
             .expect_err("channel mismatch must propagate");
         assert!(matches!(err, ApplyError::ChannelMismatch { .. }));

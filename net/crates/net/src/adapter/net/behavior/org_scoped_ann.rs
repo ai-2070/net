@@ -568,6 +568,18 @@ pub struct ScopedCapabilityAnnouncement {
     signature: [u8; 64],
 }
 
+/// The outer identity an envelope's bytes CLAIM, read without verifying
+/// anything. It may only be used to recognise an envelope already handled,
+/// and never to admit, remember or forward one.
+pub(crate) struct ClaimedIdentity {
+    pub(crate) provider: EntityId,
+    pub(crate) grant_id: [u8; 32],
+    pub(crate) audience_handle: [u8; 32],
+    pub(crate) generation: u64,
+    /// Whether it is a parts envelope (version 2).
+    pub(crate) parts: bool,
+}
+
 impl ScopedCapabilityAnnouncement {
     /// Build, seal, and sign an **owner-audience** envelope: `grant_id` is fixed
     /// to the reserved zero sentinel ([`OWNER_AUDIENCE_GRANT_SENTINEL`]), both in
@@ -907,6 +919,32 @@ impl ScopedCapabilityAnnouncement {
         let mut buf = self.encode_unsigned();
         buf.extend_from_slice(&self.signature);
         buf
+    }
+
+    /// The outer identity `data` claims. `None` when the framing is too short
+    /// or of an unknown version.
+    pub(crate) fn claimed_identity(data: &[u8]) -> Option<ClaimedIdentity> {
+        const PROVIDER: usize = 1;
+        const HANDLE: usize = PROVIDER + 32 + 32 + OrgMembershipCert::WIRE_SIZE;
+        const GRANT: usize = HANDLE + 32;
+        const GENERATION: usize = GRANT + 32;
+        if data.len() < SCOPED_ANN_PREFIX_LEN + 64 {
+            return None;
+        }
+        let parts = match data[0] {
+            SCOPED_ANN_WIRE_VERSION => false,
+            SCOPED_ANN_PARTS_WIRE_VERSION => true,
+            _ => return None,
+        };
+        let field = |at: usize| <[u8; 32]>::try_from(data.get(at..at + 32)?).ok();
+        let generation = data.get(GENERATION..GENERATION + 8)?;
+        Some(ClaimedIdentity {
+            provider: EntityId::from_bytes(field(PROVIDER)?),
+            grant_id: field(GRANT)?,
+            audience_handle: field(HANDLE)?,
+            generation: u64::from_le_bytes(generation.try_into().ok()?),
+            parts,
+        })
     }
 
     /// Decode and AUTHENTICATE an envelope from wire bytes. Order (per §3.1 and

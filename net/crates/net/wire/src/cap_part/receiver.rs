@@ -718,6 +718,8 @@ pub struct CapPartReceiver {
     next_seq: u64,
     events: Vec<ReceiverEvent>,
     counters: ReceiverCounters,
+    /// The unix second [`Self::tick`] last swept the streams for.
+    swept_secs: Option<u64>,
 }
 
 impl CapPartReceiver {
@@ -734,6 +736,7 @@ impl CapPartReceiver {
             next_seq: 0,
             events: Vec::new(),
             counters: ReceiverCounters::default(),
+            swept_secs: None,
         }
     }
 
@@ -1396,7 +1399,8 @@ impl CapPartReceiver {
         self.update_completeness(id.stream);
     }
 
-    fn expire_partials(&mut self, now: Now) {
+    /// Returns how many partials were dropped.
+    fn expire_partials(&mut self, now: Now) -> usize {
         let window = self.profile.multipart_window_ms;
         let mut expired: Vec<(u64, PartialId)> = self
             .partials
@@ -1405,10 +1409,12 @@ impl CapPartReceiver {
             .map(|(id, p)| (p.seq, *id))
             .collect();
         expired.sort_by_key(|(seq, _)| *seq);
+        let dropped = expired.len();
         for (_, id) in expired {
             self.drop_partial(id, true);
             self.counters.partials_expired += 1;
         }
+        dropped
     }
 
     fn update_completeness(&mut self, stream: StreamId) {
@@ -1458,9 +1464,19 @@ impl CapPartReceiver {
     /// Housekeeping at `now`: partials past their window are dropped
     /// without a trace (rule 10), entries and tombstones past their
     /// expiry leave, and a stream with nothing left is forgotten.
+    ///
+    /// Partials age in milliseconds, so they are checked on every call. An
+    /// entry, tombstone or refusal expires on a whole unix second, so the
+    /// walk over every stream runs once per second (a clock step either way
+    /// included), and when a dropped partial may have emptied a stream.
+    /// Walking it on every 50 ms tick cost 15 ms at 20,000 origins.
     pub fn tick(&mut self, now: Now) {
-        self.expire_partials(now);
+        let dropped = self.expire_partials(now);
         let secs = now.unix_secs();
+        if dropped == 0 && self.swept_secs == Some(secs) {
+            return;
+        }
+        self.swept_secs = Some(secs);
         let mut ids: Vec<StreamId> = self.streams.keys().copied().collect();
         ids.sort();
         for stream in ids {
@@ -1502,6 +1518,17 @@ impl CapPartReceiver {
                 if refusals_lapsed {
                     self.update_completeness(stream);
                 }
+            }
+        }
+    }
+
+    /// Expire everything held without telling [`Self::tick`], so a test can
+    /// see which ticks walk the streams.
+    #[cfg(test)]
+    pub(super) fn age_entries_for_test(&mut self) {
+        for state in self.streams.values_mut() {
+            for entry in state.entries.values_mut() {
+                entry.expiry = 1;
             }
         }
     }

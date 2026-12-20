@@ -542,6 +542,31 @@ impl ScopedAnnRelayGate {
         RelayAdmission::Fresh
     }
 
+    /// Whether `key` is held within its horizon and a copy at `hop_count`
+    /// would be dropped as a duplicate. Read-only, so it may be asked about an
+    /// identity nobody has verified: a forged frame can only learn that it is
+    /// dropped, which verifying it would have done too. A copy on a strictly
+    /// shorter path is NOT one of these: it changes the entry, so it has to
+    /// verify first.
+    fn would_drop_duplicate(
+        &self,
+        key: &RelayDedupKey,
+        parts: bool,
+        hop_count: u8,
+        now_secs: u64,
+    ) -> bool {
+        let inner = self.inner.lock();
+        let held = if parts {
+            inner
+                .parts
+                .get(&PartsShareKey::of(key))
+                .and_then(|share| share.seen.get(&key.generation))
+        } else {
+            inner.seen.get(key)
+        };
+        held.is_some_and(|entry| now_secs < entry.deadline && hop_count >= entry.min_hop)
+    }
+
     /// [`Self::admit`] for a PARTS envelope (slice 11): the same global dedup
     /// and §8 hop rule, charged to its provider's share instead of a slot of
     /// its own (module docs, decision 2B).
@@ -799,14 +824,17 @@ pub struct ScopedRelayAdmit {
 ///
 /// 1. rejects the unresolved `from_node == 0` sentinel;
 /// 2. strictly decodes the outer relay frame;
-/// 3. structurally decodes + OUTER-VERIFIES the envelope (`from_bytes` is
+/// 3. drops a duplicate of an identity already held, by a READ-ONLY lookup on
+///    the claimed identity, before paying for a signature check: in a flood
+///    every neighbour delivers its own copy, and this runs on the ingress task;
+/// 4. structurally decodes + OUTER-VERIFIES the envelope (`from_bytes` is
 ///    verified-by-construction) — a malformed / unsigned / forged envelope never
 ///    reaches the dedup gate;
-/// 4. binds the DIRECT origin when `hop_count == 0` (the session peer must be the
+/// 5. binds the DIRECT origin when `hop_count == 0` (the session peer must be the
 ///    provider); for `hop_count > 0` the session identifies only the relay and
 ///    the envelope signature identifies the provider;
-/// 5. drops an already-expired envelope (coarse, local-skew bound);
-/// 6. dedups on the OUTER identity through `gate` — a re-flood is dropped before
+/// 6. drops an already-expired envelope (coarse, local-skew bound);
+/// 7. dedups on the OUTER identity through `gate` — a re-flood is dropped before
 ///    any forward or AEAD work, and the gate is fail-closed when full. A parts
 ///    envelope is charged to its provider's share ([`ScopedAnnRelayGate::admit_part`]).
 ///
@@ -825,6 +853,20 @@ pub fn decide_scoped_relay(
         return None;
     }
     let frame = ScopedCapabilityRelayFrame::decode(frame_bytes)?;
+    // A copy of what the gate already holds needs no signature check to be
+    // dropped. Nothing here is remembered, so an unverified frame still
+    // cannot prime the gate.
+    let claimed = ScopedCapabilityAnnouncement::claimed_identity(frame.envelope)?;
+    let parts = claimed.parts;
+    let claimed = RelayDedupKey {
+        provider: claimed.provider,
+        grant_id: claimed.grant_id,
+        audience_handle: claimed.audience_handle,
+        generation: claimed.generation,
+    };
+    if gate.would_drop_duplicate(&claimed, parts, frame.hop_count, now_secs) {
+        return None;
+    }
     // Structural + bounds + the provider's outer signature. A decode/verify
     // failure returns before the gate, so a malformed frame never primes dedup.
     let envelope = ScopedCapabilityAnnouncement::from_bytes(frame.envelope).ok()?;
@@ -1326,6 +1368,54 @@ mod tests {
             decide_scoped_relay(&frame, 0xABCD, &gate, 1_000).is_none(),
             "a duplicate frame does not re-forward"
         );
+    }
+
+    /// A duplicate is recognised from its claimed identity alone, and only a
+    /// duplicate is: anything that would change the gate still verifies.
+    #[test]
+    fn a_duplicate_is_dropped_before_its_signature_is_checked() {
+        let gate = ScopedAnnRelayGate::new();
+        let (frame, _) = build_owner_frame(2, 0x24, 7, 1_000_000);
+        let decoded = ScopedCapabilityRelayFrame::decode(&frame).unwrap();
+        let envelope = ScopedCapabilityAnnouncement::from_bytes(decoded.envelope).unwrap();
+        let claimed = ScopedCapabilityAnnouncement::claimed_identity(decoded.envelope).unwrap();
+        assert_eq!(&claimed.provider, envelope.provider());
+        assert_eq!(&claimed.grant_id, envelope.grant_id());
+        assert_eq!(&claimed.audience_handle, envelope.audience_handle());
+        assert_eq!(claimed.generation, envelope.generation());
+        assert_eq!(claimed.parts, envelope.is_parts());
+        let parts = claimed.parts;
+        let key = RelayDedupKey {
+            provider: claimed.provider,
+            grant_id: claimed.grant_id,
+            audience_handle: claimed.audience_handle,
+            generation: claimed.generation,
+        };
+
+        assert!(!gate.would_drop_duplicate(&key, parts, 2, 1_000), "unseen");
+        // A forged first copy must not make the real one look like a duplicate.
+        let mut forged = frame.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        assert!(decide_scoped_relay(&forged, 0xABCD, &gate, 1_000).is_none());
+        assert_eq!(gate.len(), 0);
+        assert!(decide_scoped_relay(&frame, 0xABCD, &gate, 1_000).is_some());
+
+        assert!(gate.would_drop_duplicate(&key, parts, 2, 1_000));
+        assert!(gate.would_drop_duplicate(&key, parts, 3, 1_000));
+        assert!(
+            !gate.would_drop_duplicate(&key, parts, 1, 1_000),
+            "a shorter path updates the entry, so it must verify"
+        );
+        let horizon = 1_000 + ScopedAnnRelayGate::RETENTION_SECS;
+        assert!(!gate.would_drop_duplicate(&key, parts, 2, horizon));
+
+        // So a forged copy claiming a shorter path changes nothing.
+        let mut shorter = forged.clone();
+        shorter[1] = 1;
+        assert!(decide_scoped_relay(&shorter, 0xABCD, &gate, 1_000).is_none());
+        assert!(!gate.would_drop_duplicate(&key, parts, 1, 1_000));
+        let honest = ScopedCapabilityRelayFrame::encode(1, decoded.envelope);
+        assert!(decide_scoped_relay(&honest, 0xABCD, &gate, 1_000).is_some());
     }
 
     // ------------------------------------------------------------------

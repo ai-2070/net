@@ -3767,7 +3767,7 @@ impl LeafNode {
             self.counters.drop_for(DropReason::NoSession);
             return;
         };
-        let opened = match session.open_packet(&inner) {
+        let opened = match session.open_owned_packet(inner) {
             Ok(opened) => opened,
             Err(LeafError::Replay) => {
                 self.counters.drop_for(DropReason::Replay);
@@ -9104,6 +9104,30 @@ mod tests {
             !node.peer_rtc_addr.contains_key(&ANCHOR),
             "the published socket was that establishment's; a reconnect must not re-report it"
         );
+    }
+
+    /// A packet nobody else holds is decrypted where it arrived: its events
+    /// are slices of the buffer the transport delivered, not of a copy.
+    #[test]
+    fn an_owned_packet_is_opened_without_copying_it() {
+        let (node, anchor) = connected();
+        let session = node.sessions.get(ANCHOR).expect("session");
+        // As `rtc.rs` delivers one.
+        let arrive =
+            |seq| Bytes::from(anchor_packet(&anchor, 7, seq, seq, true, b"hello").to_vec());
+
+        let packet = arrive(0);
+        let arrived = packet.as_ptr_range();
+        let opened = session.open_owned_packet(packet).expect("opens");
+        assert_eq!(&opened.events[0][..], b"hello");
+        assert!(arrived.contains(&opened.events[0].as_ptr()));
+
+        // One somebody else still holds is left as it was.
+        let packet = arrive(1);
+        let held = packet.to_vec();
+        let opened = session.open_owned_packet(packet.clone()).expect("opens");
+        assert_eq!(&opened.events[0][..], b"hello");
+        assert_eq!(packet, held);
     }
 
     /// **#111.** A duplicate AEAD counter is refused by the TYPED

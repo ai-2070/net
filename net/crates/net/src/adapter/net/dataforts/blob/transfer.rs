@@ -641,26 +641,37 @@ impl BlobTransferEngine {
 
     /// Remove the pending entry, verify the assembled bytes against the
     /// expected hash, and fire its oneshot.
+    ///
+    /// This is called on the node's one ingress task, where hashing a 16 MiB
+    /// chunk held up every peer's packets for about 3 ms. A chunk over the
+    /// offload threshold is hashed on the blocking pool; the requester waits on the oneshot
+    /// either way, and reads a settled transfer as "reply on its way".
     fn finish_verified(&self, stream_id: u64) {
         let Some((_, mut pending)) = self.pending.remove(&stream_id) else {
             return;
         };
         let bytes = std::mem::take(&mut pending.buf);
-        let result = {
-            let computed: [u8; 32] = blake3::hash(&bytes).into();
-            if computed == pending.expected_hash {
+        let expected = pending.expected_hash;
+        let done = pending.done.take();
+        self.close_receive_stream(pending.holder, stream_id);
+        let large = bytes.len() >= super::mesh::BLAKE3_OFFLOAD_THRESHOLD_BYTES;
+        let verify = move || {
+            let actual: [u8; 32] = blake3::hash(&bytes).into();
+            let result = if actual == expected {
                 Ok(Bytes::from(bytes))
             } else {
-                Err(BlobError::HashMismatch {
-                    expected: pending.expected_hash,
-                    actual: computed,
-                })
+                Err(BlobError::HashMismatch { expected, actual })
+            };
+            if let Some(tx) = done {
+                let _ = tx.send(result);
             }
         };
-        if let Some(tx) = pending.done.take() {
-            let _ = tx.send(result);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) if large => {
+                runtime.spawn_blocking(verify);
+            }
+            _ => verify(),
         }
-        self.close_receive_stream(pending.holder, stream_id);
     }
 
     /// Tear down the receive-side stream once a transfer settles. The
@@ -949,6 +960,65 @@ mod tests {
             transfer_stream_id_between(1, a, b),
             transfer_stream_id_between(1, b, a)
         );
+    }
+
+    /// A large chunk is verified off the caller's thread (the ingress task),
+    /// and verified all the same.
+    #[test]
+    fn a_large_chunk_is_verified_off_the_ingress_task() {
+        // One blocking thread, so that the test can hold the hash back.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(large_chunk_is_verified_off_the_caller());
+    }
+
+    async fn large_chunk_is_verified_off_the_caller() {
+        use crate::adapter::net::identity::EntityKeypair;
+        use crate::adapter::net::redex::Redex;
+        use crate::adapter::net::MeshNodeConfig;
+
+        let addr = "127.0.0.1:0".parse().expect("addr");
+        let config = MeshNodeConfig::new(addr, [0x19u8; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), config);
+        let node = Arc::new(node.await.expect("node"));
+        let adapter = Arc::new(MeshBlobAdapter::new("t", Arc::new(Redex::new())));
+        let engine = BlobTransferEngine::new(&node, adapter);
+
+        let chunk = vec![7u8; 8 << 20];
+        let hash: [u8; 32] = blake3::hash(&chunk).into();
+        let header = postcard::to_allocvec(&TransferHeader::Found {
+            total_len: chunk.len() as u64,
+        })
+        .expect("header");
+        for (n, expected) in [(1, hash), (2, [0u8; 32])] {
+            let sid = transfer_stream_id(n);
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            // Keeps the blocking thread busy until dropped.
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
+            engine.register_pending(sid, 7, expected, tx);
+            engine.on_data(7, sid, 0, vec![Bytes::from(header.clone())]);
+            engine.on_data(7, sid, 1, vec![Bytes::from(chunk.clone())]);
+            assert!(
+                matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ),
+                "the last packet must not wait for the hash"
+            );
+            drop(hold);
+            assert!(engine.idle_for(sid).is_none(), "settled, not idle");
+            match rx.await.expect("a verdict") {
+                Ok(bytes) => assert_eq!((expected, bytes.len()), (hash, chunk.len())),
+                Err(BlobError::HashMismatch { actual, .. }) => {
+                    assert_eq!((expected, actual), ([0u8; 32], hash));
+                }
+                Err(e) => panic!("unexpected {e}"),
+            }
+        }
     }
 
     // BLOB-01: only the holder a transfer was requested from feeds it.

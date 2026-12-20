@@ -957,3 +957,93 @@ async fn capacity_counts_only_in_flight_admissions() {
         "capacity is per service"
     );
 }
+
+/// Operations work from the state the owner last published. Every one used to
+/// parse the whole history, so a paid prepare cost more the longer a provider
+/// had been running.
+#[tokio::test]
+async fn an_open_journal_does_not_read_its_file_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("reads.json");
+    let journal = A2aAdmissionJournal::open(&path).await.expect("open");
+    let offer = offer(true);
+    for i in 0..20 {
+        let id = format!("t-{i}");
+        let record = reservation(&id, &offer, NOW);
+        journal.insert_reserved(record).await.expect("insert");
+        let held = journal.lookup(owner(), &id).await.expect("lookup");
+        assert_eq!(held.expect("present").task_id, id);
+        let count = journal.in_flight(SERVICE, NOW).await.expect("count");
+        assert_eq!(count, i + 1);
+        // A refusal changes nothing, in memory either.
+        let from = [StateTag::Launched];
+        let refused = journal.transition(owner(), &id, &from, paid_state(), NOW);
+        assert!(refused.await.is_err());
+    }
+    assert_eq!(journal.file_reads(), 1, "the one at open");
+
+    // And what it worked from is what a restart finds.
+    let kept = journal.lookup(owner(), "t-7").await.expect("lookup");
+    drop(journal);
+    let reopened = A2aAdmissionJournal::open(&path).await.expect("reopen");
+    assert_eq!(reopened.lookup(owner(), "t-7").await.expect("lookup"), kept);
+    assert_eq!(reopened.in_flight(SERVICE, NOW).await.expect("count"), 20);
+}
+
+/// The state in memory stands in for the file only while the file is the one
+/// it came from: one damaged, replaced or removed behind the owner's back is
+/// read, and refused if it has to be, and never overwritten from memory.
+#[tokio::test]
+async fn a_file_changed_behind_the_owner_is_read_not_papered_over() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("damaged.json");
+    let journal = A2aAdmissionJournal::open(&path).await.expect("open");
+    let insert = |id: &str| journal.insert_reserved(reservation(id, &offer(true), NOW));
+    insert("t-1").await.expect("insert");
+    let backup = std::fs::read(&path).expect("read");
+    insert("t-2").await.expect("insert");
+
+    std::fs::write(&path, b"{ not a journal").expect("damage");
+    let read = journal.lookup(owner(), "t-1").await;
+    assert!(
+        matches!(read, Err(A2aJournalError::Corrupt { .. })),
+        "{read:?}"
+    );
+    let written = insert("t-3").await;
+    assert!(matches!(written, Err(A2aJournalError::Corrupt { .. })));
+    let left = std::fs::read(&path).expect("read");
+    assert_eq!(left, b"{ not a journal", "a write must not hide the damage");
+
+    // An operator restores a backup.
+    std::fs::write(&path, backup).expect("restore");
+    assert!(journal.lookup(owner(), "t-1").await.expect("ok").is_some());
+    assert!(journal.lookup(owner(), "t-2").await.expect("ok").is_none());
+    insert("t-3").await.expect("insert");
+    assert_eq!(journal.in_flight(SERVICE, NOW).await.expect("count"), 2);
+}
+
+/// After a write that failed, or may have, the next operation asks the file.
+#[tokio::test]
+async fn a_failed_or_ambiguous_write_is_settled_by_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let journal = A2aAdmissionJournal::open(dir.path().join("failed.json"))
+        .await
+        .expect("open");
+    let insert = |id: &str| journal.insert_reserved(reservation(id, &offer(true), NOW));
+    insert("t-1").await.expect("insert");
+
+    journal.fail_next_write();
+    assert!(matches!(
+        insert("t-2").await,
+        Err(A2aJournalError::Io { .. })
+    ));
+    assert!(journal.lookup(owner(), "t-2").await.expect("ok").is_none());
+
+    // The rename landed, so the record is there whatever the barrier said.
+    journal.fail_next_barrier();
+    let ambiguous = insert("t-3").await;
+    assert!(matches!(ambiguous, Err(A2aJournalError::Ambiguous { .. })));
+    assert!(journal.lookup(owner(), "t-3").await.expect("ok").is_some());
+    insert("t-4").await.expect("insert");
+    assert_eq!(journal.in_flight(SERVICE, NOW).await.expect("count"), 3);
+}

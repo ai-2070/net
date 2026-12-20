@@ -224,10 +224,7 @@ impl<T: MeshDbTransport + 'static> MeshQueryExecutor for FederatedMeshQueryExecu
                     .get(&key)
                     .filter(|c| c.is_fresh_for(options.cache_policy))
                 {
-                    let rows = stream_results_cancellable(
-                        cached.rows.into_iter().map(Ok).collect(),
-                        handle.clone(),
-                    );
+                    let rows = super::executor::stream_from_shared(cached.rows, handle.clone());
                     return Ok(RunningQuery { handle, rows });
                 }
                 // Miss. Run the actual federated path with
@@ -237,22 +234,19 @@ impl<T: MeshDbTransport + 'static> MeshQueryExecutor for FederatedMeshQueryExecu
                 let drained = self
                     .execute_uncached_with_handle(plan.clone(), handle.clone(), options)
                     .await?;
-                let collected = drain_rows(drained.rows).await?;
+                let collected: Arc<[ResultRow]> = drain_rows(drained.rows).await?.into();
                 if handle.is_cancelled() {
                     return Err(MeshError::QueryCancelled);
                 }
                 cache.insert(
                     key,
                     super::cache::CachedResult::new(
-                        collected.clone(),
+                        Arc::clone(&collected),
                         std::time::Instant::now(),
                         options.cache_policy,
                     ),
                 );
-                let rows = stream_results_cancellable(
-                    collected.into_iter().map(Ok).collect(),
-                    handle.clone(),
-                );
+                let rows = super::executor::stream_from_shared(collected, handle.clone());
                 return Ok(RunningQuery { handle, rows });
             }
             // Encode bypass — fall through.

@@ -467,6 +467,37 @@ impl ChannelConfig {
             chain,
             revocation,
             skew_secs,
+            false,
+        )
+    }
+
+    /// [`Self::can_publish`] for a chain whose link signatures the caller has
+    /// already seen verify, bit for bit. Skips only those signatures: the
+    /// capability filter, time bounds, revocation floors, root anchoring,
+    /// presenter binding, continuity and scope are all checked again, so an
+    /// expiry, a revocation or a changed root still refuses.
+    pub(crate) fn can_publish_presigned(
+        &self,
+        node_caps: &CapabilitySet,
+        entity_id: &EntityId,
+        channel_hash: ChannelHash,
+        chain: &TokenChain,
+        revocation: &RevocationRegistry,
+        skew_secs: u64,
+    ) -> bool {
+        if let Some(ref filter) = self.publish_caps {
+            if !filter.matches(node_caps) {
+                return false;
+            }
+        }
+        self.token_gate(
+            TokenScope::PUBLISH,
+            entity_id,
+            channel_hash,
+            Some(chain),
+            revocation,
+            skew_secs,
+            true,
         )
     }
 
@@ -513,6 +544,7 @@ impl ChannelConfig {
             chain,
             revocation,
             skew_secs,
+            false,
         )
     }
 
@@ -522,6 +554,10 @@ impl ChannelConfig {
     /// chain roots at one of `token_roots` and authorizes
     /// `channel_hash`. Fails closed when tokens are required but no
     /// roots are configured or no chain is presented.
+    ///
+    /// `presigned`: the caller has already seen this exact chain's signatures
+    /// verify, so only they are skipped.
+    #[allow(clippy::too_many_arguments)]
     fn token_gate(
         &self,
         action: TokenScope,
@@ -530,6 +566,7 @@ impl ChannelConfig {
         chain: Option<&TokenChain>,
         revocation: &RevocationRegistry,
         skew_secs: u64,
+        presigned: bool,
     ) -> bool {
         if !self.token_required() {
             return true;
@@ -543,16 +580,21 @@ impl ChannelConfig {
         let Some(chain) = chain else {
             return false;
         };
-        chain
-            .verify_authorizes(
-                action,
-                channel_hash,
-                entity_id,
-                &self.token_roots,
-                revocation,
-                skew_secs,
-            )
-            .is_ok()
+        let verify = if presigned {
+            TokenChain::verify_authorizes_presigned
+        } else {
+            TokenChain::verify_authorizes
+        };
+        verify(
+            chain,
+            action,
+            channel_hash,
+            entity_id,
+            &self.token_roots,
+            revocation,
+            skew_secs,
+        )
+        .is_ok()
     }
 
     /// Re-verify a previously-presented `SUBSCRIBE` chain for

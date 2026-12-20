@@ -426,6 +426,12 @@ impl MeshOsSnapshotReader {
         self.snapshot.load()
     }
 
+    /// The latest snapshot itself, shared. Unlike [`Self::load`]'s guard it
+    /// can be held for as long as the caller likes.
+    pub(crate) fn shared(&self) -> Arc<MeshOsSnapshot> {
+        self.snapshot.load_full()
+    }
+
     /// A persistent subscription to the snapshot change-generation
     /// (E-8/E-10). Hold the returned [`watch::Receiver`] and
     /// `await rx.changed()` to wake on the next *structural* change —

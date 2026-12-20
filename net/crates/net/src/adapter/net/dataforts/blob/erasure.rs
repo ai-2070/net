@@ -39,6 +39,8 @@
 //! the GC stripe-membership index, and the operator-driven repair
 //! sweep.
 
+use std::sync::Arc;
+
 use reed_solomon_erasure::galois_8;
 use reed_solomon_erasure::ReedSolomon;
 
@@ -420,6 +422,101 @@ pub struct ClosedStripe {
     pub parity_bytes: Vec<Vec<u8>>,
 }
 
+/// The smallest stripe [`RsStriper::push_chunk_offloaded`] hands to the
+/// blocking pool. Below it the encode takes about as long as the hand-off.
+const OFFLOAD_STRIPE_MIN_BYTES: u64 = 128 * 1024;
+
+/// RS-encode one stripe: pad each data shard to the longest, compute the
+/// parity shards and hash them. Pure CPU, and the expensive half of a store:
+/// about 44 ms for ten 4 MiB chunks.
+fn encode_stripe(
+    encoder: &RsEncoder,
+    in_flight: &[(bytes::Bytes, ChunkRefV3)],
+) -> Result<ClosedStripe, BlobError> {
+    let params = encoder.params();
+    let k = params.k as usize;
+    let m = params.m as usize;
+    if in_flight.len() != k {
+        return Err(BlobError::Backend(format!(
+            "RS striper: stripe close expected exactly {} data shards, got {}",
+            k,
+            in_flight.len()
+        )));
+    }
+
+    let max_len = in_flight
+        .iter()
+        .map(|(b, _)| b.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    // PERF_AUDIT §6.5 — short shards get padded into owned
+    // scratch Vecs (storage for the resize-to-max_len); shards
+    // that are already at max_len pass through as borrowed
+    // slices into the `Bytes` we already hold. The encoder
+    // doesn't need ownership of the input — it only reads.
+    // Pre-fix every shard was unconditionally materialized
+    // into an owned Vec, paying a full-shard memcpy per CDC
+    // chunk for the (~always) full-length data shards.
+    let mut padded_owned: Vec<Vec<u8>> = Vec::new();
+    let mut data_refs: Vec<ChunkRefV3> = Vec::with_capacity(k);
+    // Track each in-flight entry's source so we can later
+    // build a `Vec<&[u8]>` referencing either the original
+    // `Bytes` or the padded scratch buffer.
+    enum ShardSrc {
+        /// Index into the original `in_flight[i].0: Bytes`.
+        Original(usize),
+        /// Index into `padded_owned`.
+        Padded(usize),
+    }
+    let mut sources: Vec<ShardSrc> = Vec::with_capacity(k);
+    for (i, (bytes, chunk_ref)) in in_flight.iter().enumerate() {
+        if bytes.len() == max_len {
+            sources.push(ShardSrc::Original(i));
+        } else {
+            let mut padded = Vec::with_capacity(max_len);
+            padded.extend_from_slice(bytes);
+            padded.resize(max_len, 0);
+            let idx = padded_owned.len();
+            padded_owned.push(padded);
+            sources.push(ShardSrc::Padded(idx));
+        }
+        data_refs.push(*chunk_ref);
+    }
+
+    // Build the borrowed slice view the encoder consumes. The
+    // `in_flight` Bytes and `padded_owned` Vecs both live for
+    // the entire encode call, so the &[u8] borrows are sound.
+    let data_views: Vec<&[u8]> = sources
+        .iter()
+        .map(|src| match src {
+            ShardSrc::Original(i) => in_flight[*i].0.as_ref(),
+            ShardSrc::Padded(i) => padded_owned[*i].as_slice(),
+        })
+        .collect();
+    let parity_bytes = encoder.encode_slices(&data_views)?;
+    let mut parity_refs: Vec<ChunkRefV3> = Vec::with_capacity(m);
+    for (i, pbytes) in parity_bytes.iter().enumerate() {
+        let phash: [u8; 32] = blake3::hash(pbytes).into();
+        parity_refs.push(ChunkRefV3::parity(phash, pbytes.len() as u32, i as u8));
+    }
+
+    let mut chunks: Vec<ChunkRefV3> = data_refs;
+    chunks.extend(parity_refs);
+    let block = StripeBlock {
+        encoding: Encoding::ReedSolomon {
+            k: params.k,
+            m: params.m,
+        },
+        chunks,
+    };
+    block.validate()?;
+    Ok(ClosedStripe {
+        block,
+        parity_bytes,
+    })
+}
+
 /// Reed-Solomon striper: byte-bounded stripe accumulation +
 /// parity generation.
 ///
@@ -453,8 +550,8 @@ pub struct ClosedStripe {
 /// stripe; closed stripes are emitted immediately and drop out
 /// of the striper's working set.
 pub struct RsStriper {
-    rs_params: RsParams,
-    encoder: RsEncoder,
+    /// Shared with the blocking pool while a stripe encodes there.
+    encoder: Arc<RsEncoder>,
     /// Chunks accumulated for the in-flight stripe. Each entry
     /// is `(bytes, chunk_ref)` — the bytes are kept around so
     /// `encode` can produce parity over them (since data chunks
@@ -480,9 +577,8 @@ impl RsStriper {
     /// Validates and constructs the underlying encoder once;
     /// per-stripe `close` calls are encode-only.
     pub fn new(rs_params: RsParams) -> Result<Self, BlobError> {
-        let encoder = RsEncoder::new(rs_params)?;
+        let encoder = Arc::new(RsEncoder::new(rs_params)?);
         Ok(Self {
-            rs_params,
             encoder,
             in_flight: Vec::new(),
             in_flight_data_bytes: 0,
@@ -513,18 +609,11 @@ impl RsStriper {
         bytes: bytes::Bytes,
         chunk_ref: ChunkRefV3,
     ) -> Result<Option<ClosedStripe>, BlobError> {
-        if !chunk_ref.is_data() {
-            return Err(BlobError::Backend(
-                "RsStriper::push_chunk received a non-data chunk; striper only \
-                 accepts Data role chunks (parity is computed internally)"
-                    .to_owned(),
-            ));
-        }
-        let chunk_bytes = chunk_ref.size as u64;
-        self.in_flight_data_bytes = self.in_flight_data_bytes.saturating_add(chunk_bytes);
-        self.in_flight.push((bytes, chunk_ref));
-        if self.in_flight.len() >= self.rs_params.k as usize {
-            let closed = self.close_stripe_with_rs()?;
+        self.accept(bytes, chunk_ref)?;
+        if self.in_flight.len() >= self.encoder.params().k as usize {
+            let in_flight = self.take_in_flight();
+            let closed = encode_stripe(&self.encoder, &in_flight)?;
+            self.closed_count = self.closed_count.saturating_add(1);
             return Ok(Some(closed));
         }
         Ok(None)
@@ -548,103 +637,64 @@ impl RsStriper {
         self.closed_count
     }
 
-    /// Internal: close the in-flight stripe as an RS-encoded
-    /// stripe. Always called with exactly `k` data chunks (the
-    /// push-side close trigger); pads each data shard to the
-    /// max length and computes `m` parity shards.
-    fn close_stripe_with_rs(&mut self) -> Result<ClosedStripe, BlobError> {
-        let k = self.rs_params.k as usize;
-        let m = self.rs_params.m as usize;
-        let in_flight = std::mem::take(&mut self.in_flight);
-        self.in_flight_data_bytes = 0;
-        if in_flight.len() != k {
-            return Err(BlobError::Backend(format!(
-                "RS striper: stripe close expected exactly {} data shards, got {}",
-                k,
-                in_flight.len()
-            )));
+    /// [`Self::push_chunk`] for an async caller: a stripe that this push
+    /// closes is encoded on the blocking pool, so the runtime worker is free
+    /// for the ~44 ms a production-sized stripe takes. A stripe too small to
+    /// be worth the hand-off is encoded in place.
+    ///
+    /// Dropping the future mid-encode drops the striper's stripe with it; the
+    /// store it belongs to is abandoned either way.
+    pub async fn push_chunk_offloaded(
+        &mut self,
+        bytes: bytes::Bytes,
+        chunk_ref: ChunkRefV3,
+    ) -> Result<Option<ClosedStripe>, BlobError> {
+        self.accept(bytes, chunk_ref)?;
+        if self.in_flight.len() < self.encoder.params().k as usize {
+            return Ok(None);
         }
-
-        let max_len = in_flight
-            .iter()
-            .map(|(b, _)| b.len())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        // PERF_AUDIT §6.5 — short shards get padded into owned
-        // scratch Vecs (storage for the resize-to-max_len); shards
-        // that are already at max_len pass through as borrowed
-        // slices into the `Bytes` we already hold. The encoder
-        // doesn't need ownership of the input — it only reads.
-        // Pre-fix every shard was unconditionally materialized
-        // into an owned Vec, paying a full-shard memcpy per CDC
-        // chunk for the (~always) full-length data shards.
-        let mut padded_owned: Vec<Vec<u8>> = Vec::new();
-        let mut data_refs: Vec<ChunkRefV3> = Vec::with_capacity(k);
-        // Track each in-flight entry's source so we can later
-        // build a `Vec<&[u8]>` referencing either the original
-        // `Bytes` or the padded scratch buffer.
-        enum ShardSrc {
-            /// Index into the original `in_flight[i].0: Bytes`.
-            Original(usize),
-            /// Index into `padded_owned`.
-            Padded(usize),
-        }
-        let mut sources: Vec<ShardSrc> = Vec::with_capacity(k);
-        for (i, (bytes, chunk_ref)) in in_flight.iter().enumerate() {
-            if bytes.len() == max_len {
-                sources.push(ShardSrc::Original(i));
-            } else {
-                let mut padded = Vec::with_capacity(max_len);
-                padded.extend_from_slice(bytes);
-                padded.resize(max_len, 0);
-                let idx = padded_owned.len();
-                padded_owned.push(padded);
-                sources.push(ShardSrc::Padded(idx));
-            }
-            data_refs.push(*chunk_ref);
-        }
-
-        // Build the borrowed slice view the encoder consumes. The
-        // `in_flight` Bytes and `padded_owned` Vecs both live for
-        // the entire encode call, so the &[u8] borrows are sound.
-        let data_views: Vec<&[u8]> = sources
-            .iter()
-            .map(|src| match src {
-                ShardSrc::Original(i) => in_flight[*i].0.as_ref(),
-                ShardSrc::Padded(i) => padded_owned[*i].as_slice(),
-            })
-            .collect();
-        let parity_bytes = self.encoder.encode_slices(&data_views)?;
-        let mut parity_refs: Vec<ChunkRefV3> = Vec::with_capacity(m);
-        for (i, pbytes) in parity_bytes.iter().enumerate() {
-            let phash: [u8; 32] = blake3::hash(pbytes).into();
-            parity_refs.push(ChunkRefV3::parity(phash, pbytes.len() as u32, i as u8));
-        }
-
-        let mut chunks: Vec<ChunkRefV3> = data_refs;
-        chunks.extend(parity_refs);
-        let block = StripeBlock {
-            encoding: Encoding::ReedSolomon {
-                k: self.rs_params.k,
-                m: self.rs_params.m,
-            },
-            chunks,
+        let stripe_bytes = self.in_flight_data_bytes;
+        let in_flight = self.take_in_flight();
+        let closed = if stripe_bytes < OFFLOAD_STRIPE_MIN_BYTES {
+            encode_stripe(&self.encoder, &in_flight)?
+        } else {
+            let encoder = Arc::clone(&self.encoder);
+            tokio::task::spawn_blocking(move || encode_stripe(&encoder, &in_flight))
+                .await
+                .map_err(|e| {
+                    BlobError::Backend(format!("RS striper: encode worker failed: {e}"))
+                })??
         };
-        block.validate()?;
         self.closed_count = self.closed_count.saturating_add(1);
-        Ok(ClosedStripe {
-            block,
-            parity_bytes,
-        })
+        Ok(Some(closed))
+    }
+
+    /// Validate one data chunk and add it to the in-flight stripe.
+    fn accept(&mut self, bytes: bytes::Bytes, chunk_ref: ChunkRefV3) -> Result<(), BlobError> {
+        if !chunk_ref.is_data() {
+            return Err(BlobError::Backend(
+                "RsStriper::push_chunk received a non-data chunk; striper only \
+                 accepts Data role chunks (parity is computed internally)"
+                    .to_owned(),
+            ));
+        }
+        self.in_flight_data_bytes = self
+            .in_flight_data_bytes
+            .saturating_add(chunk_ref.size as u64);
+        self.in_flight.push((bytes, chunk_ref));
+        Ok(())
+    }
+
+    fn take_in_flight(&mut self) -> Vec<(bytes::Bytes, ChunkRefV3)> {
+        self.in_flight_data_bytes = 0;
+        std::mem::take(&mut self.in_flight)
     }
 
     /// Internal: close the in-flight stripe as the Replicated
     /// fallback (small-stripe case). No parity is computed; the
     /// stripe's `chunks` is just the accumulated data refs.
     fn close_stripe_as_replicated(&mut self) -> ClosedStripe {
-        let in_flight = std::mem::take(&mut self.in_flight);
-        self.in_flight_data_bytes = 0;
+        let in_flight = self.take_in_flight();
         let chunks: Vec<ChunkRefV3> = in_flight.into_iter().map(|(_, r)| r).collect();
         let block = StripeBlock {
             encoding: Encoding::Replicated,
@@ -955,6 +1005,52 @@ mod tests {
     }
 
     /// Striper rejects parity-role chunks (only Data accepted).
+    /// The offloaded push must produce the same stripe as the inline one,
+    /// and must give the runtime its worker back while it encodes.
+    #[tokio::test]
+    async fn offloaded_push_matches_inline_and_yields_while_encoding() {
+        use futures::FutureExt;
+
+        let params = RsParams { k: 4, m: 2 };
+        // Unequal lengths, so the padded shards are covered too.
+        let chunks: Vec<(bytes::Bytes, ChunkRefV3)> = (0..4u8)
+            .map(|i| {
+                let bytes = bytes::Bytes::from(vec![i + 1; (1 << 20) + usize::from(i) * 100]);
+                let hash: [u8; 32] = blake3::hash(&bytes).into();
+                let cref = ChunkRefV3::data(hash, bytes.len() as u32);
+                (bytes, cref)
+            })
+            .collect();
+
+        let mut inline = RsStriper::new(params).unwrap();
+        let mut expected = None;
+        for (bytes, cref) in &chunks {
+            expected = inline.push_chunk(bytes.clone(), *cref).unwrap();
+        }
+        let expected = expected.expect("the k-th chunk closes the stripe");
+
+        let mut offloaded = RsStriper::new(params).unwrap();
+        for (bytes, cref) in &chunks[..3] {
+            let pushed = offloaded.push_chunk_offloaded(bytes.clone(), *cref);
+            assert!(pushed.await.unwrap().is_none());
+        }
+        let closed = {
+            let (bytes, cref) = chunks[3].clone();
+            let mut push = Box::pin(offloaded.push_chunk_offloaded(bytes, cref));
+            assert!(
+                push.as_mut().now_or_never().is_none(),
+                "the encode must not run inside the poll"
+            );
+            push.await
+                .unwrap()
+                .expect("the k-th chunk closes the stripe")
+        };
+        assert_eq!(closed.parity_bytes, expected.parity_bytes);
+        assert_eq!(closed.block.chunks, expected.block.chunks);
+        assert_eq!(offloaded.closed_stripe_count(), 1);
+        assert!(offloaded.finalize().unwrap().is_none());
+    }
+
     #[test]
     fn striper_rejects_parity_role_inputs() {
         let mut striper = RsStriper::new(RsParams { k: 3, m: 2 }).unwrap();

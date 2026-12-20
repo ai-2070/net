@@ -20,9 +20,10 @@
 //! Owner-scope denials and other application errors are **not** retried — they
 //! are deterministic answers, not transient failures.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -44,6 +45,9 @@ use crate::bridge::{
     BridgedToolInfo, DescribeRequest, DescribeResponse, BRIDGE_PROVIDER_TAG, DESCRIBE_SERVICE,
 };
 use crate::spec::CallToolResult;
+use crate::wrap::descriptor::{
+    credential_status_key, schema_hash, schema_hash_key, substitutability_key,
+};
 use crate::wrap::invoke::{
     ERR_BAD_REQUEST, ERR_DELEGATION, ERR_OWNER_SCOPE, ERR_PAYMENT, ERR_POLICY, ERR_TOOL,
     ERR_UPSTREAM,
@@ -72,6 +76,44 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(120);
 /// fan-out so a large mesh doesn't open one describe call per provider at once.
 const MAX_CONCURRENT_FETCHES: usize = 8;
 
+/// How long a described tool may be reused without describing it again, even
+/// if its provider keeps announcing the same. A bound on trusting this node's
+/// view of the announcement, which may itself have stopped being updated.
+const DESCRIBED_TTL: Duration = Duration::from_secs(60);
+/// How recently a provider must have been heard from for an invoke to go out
+/// without a describe first. The describe is also what finds a dead provider:
+/// it fails in [`DESCRIBE_TIMEOUT`] and runs nothing, where an invoke waits
+/// [`DEFAULT_INVOKE_TIMEOUT`] and cannot say whether the tool ran. Shorter
+/// than a heartbeat interval, so calls in quick succession save the describe
+/// and one after a pause pays for it.
+const HEARD_WITHIN: Duration = Duration::from_secs(2);
+/// The most described tools remembered.
+const MAX_DESCRIBED: usize = 1_024;
+
+/// A tool as its provider last described it.
+struct Described {
+    info: BridgedToolInfo,
+    /// [`schema_hash`] of `info.input_schema`, computed here rather than
+    /// taken from the provider's answer.
+    schema_hash: String,
+    at: Instant,
+}
+
+impl Described {
+    /// Whether a provider announcing `metadata` still offers this tool on the
+    /// terms the invoke gate reads: the input schema, the credential status,
+    /// substitutability, and no price. An announcement that does not say is
+    /// not a yes.
+    fn still_announced(&self, metadata: &BTreeMap<String, String>) -> bool {
+        let id = &self.info.tool_id;
+        let says = |key: String, value: &str| metadata.get(&key).is_some_and(|v| v == value);
+        says(schema_hash_key(id), &self.schema_hash)
+            && says(credential_status_key(id), &self.info.credential_status)
+            && says(substitutability_key(id), &self.info.substitutability)
+            && !metadata.contains_key(&net_sdk::tool::pricing_terms_metadata_key(id))
+    }
+}
+
 /// A [`CapabilityGateway`] backed by a joined mesh node.
 pub struct MeshGateway {
     mesh: Arc<Mesh>,
@@ -81,6 +123,12 @@ pub struct MeshGateway {
     /// — the same equivalence `group_capabilities` proved at search time — even
     /// after the primary is down and can't be re-described.
     fingerprints: Mutex<HashMap<(String, u64), u64>>,
+    /// `(capability, provider node) -> descriptor`, so that an invoke does not
+    /// cost a describe round trip first. See
+    /// [`CapabilityGateway::describe_for_invoke`] on this type.
+    described: parking_lot::Mutex<HashMap<(String, u64), Described>>,
+    /// Catalog requests sent ([`Self::catalog_requests`]).
+    catalog_requests: AtomicU64,
     /// Per-attempt deadline for an invoke (default [`DEFAULT_INVOKE_TIMEOUT`]).
     invoke_timeout: Duration,
     /// Whether to collapse equivalent providers into one logical capability and
@@ -106,6 +154,8 @@ impl MeshGateway {
         Self {
             mesh,
             fingerprints: Mutex::new(HashMap::new()),
+            described: parking_lot::Mutex::new(HashMap::new()),
+            catalog_requests: AtomicU64::new(0),
             invoke_timeout: DEFAULT_INVOKE_TIMEOUT,
             trust_equivalent_providers: false,
             delegation: None,
@@ -142,6 +192,62 @@ impl MeshGateway {
     pub fn trust_equivalent_providers(mut self, trust: bool) -> Self {
         self.trust_equivalent_providers = trust;
         self
+    }
+
+    /// How many catalog requests (search and describe) this gateway has sent
+    /// to providers, for operators and tests.
+    pub fn catalog_requests(&self) -> u64 {
+        self.catalog_requests.load(Ordering::Relaxed)
+    }
+
+    /// Remember what `node` said of a tool, for its next invoke. A priced
+    /// tool is not remembered: what a caller agrees to pay is asked each time.
+    fn remember_described(&self, node: u64, info: &BridgedToolInfo) {
+        let key = (info.tool_id.clone(), node);
+        let mut described = self.described.lock();
+        if info.pricing_terms.is_some() {
+            described.remove(&key);
+            return;
+        }
+        if described.len() >= MAX_DESCRIBED && !described.contains_key(&key) {
+            described.clear();
+        }
+        let entry = Described {
+            info: info.clone(),
+            schema_hash: schema_hash(&info.input_schema),
+            at: Instant::now(),
+        };
+        described.insert(key, entry);
+    }
+
+    /// The remembered descriptor of `capability` on `node`, if it is recent,
+    /// the provider was just heard from, and its current announcement still
+    /// bears the descriptor out.
+    fn recall_described(&self, node: u64, capability: &str) -> Option<BridgedToolInfo> {
+        if !self.mesh.peer_heard_within(node, HEARD_WITHIN) {
+            return None;
+        }
+        let key = (capability.to_string(), node);
+        {
+            let mut described = self.described.lock();
+            let entry = described.get(&key)?;
+            if entry.at.elapsed() >= DESCRIBED_TTL {
+                described.remove(&key);
+                return None;
+            }
+        }
+        let announced = self.mesh.capabilities_of(node)?;
+        // In an announcement still arriving, a price not seen yet is not "free".
+        if !announced.complete {
+            return None;
+        }
+        let mut described = self.described.lock();
+        let entry = described.get(&key)?;
+        if entry.still_announced(&announced.capabilities.metadata) {
+            return Some(entry.info.clone());
+        }
+        described.remove(&key);
+        None
     }
 
     /// Record a provider's descriptor fingerprint for later failover matching.
@@ -263,6 +369,7 @@ impl MeshGateway {
             serde_json::to_vec(req)
                 .map_err(|e| GatewayError::Other(format!("encode describe request: {e}")))?,
         );
+        self.catalog_requests.fetch_add(1, Ordering::Relaxed);
         match self
             .call_retry(
                 node,
@@ -302,6 +409,7 @@ impl MeshGateway {
             .ok_or_else(|| GatewayError::NotFound(id.display()))?;
         // Learn this provider's contract for later failover matching.
         self.remember_fingerprint(&id.capability, node, &info).await;
+        self.remember_described(node, &info);
         Ok(detail_from(id, info))
     }
 
@@ -616,6 +724,48 @@ impl CapabilityGateway for MeshGateway {
         }
     }
 
+    /// The primary's descriptor without a round trip, while its announcement
+    /// still carries the same input-schema hash, credential status and
+    /// substitutability, and no price, and it was heard from a moment ago
+    /// (`HEARD_WITHIN`). Every invoke used to describe first,
+    /// which doubled the latency of a fast tool.
+    ///
+    /// An announcement can trail a change at the provider by its announce
+    /// interval (10 s by default), so the gate may decide on a descriptor that
+    /// old. That is not new in kind, since the tool could always change
+    /// between the describe and the invoke, and the provider enforces its own
+    /// rules on the call either way. Any invoke that does not simply succeed
+    /// drops the descriptor, so the next one describes.
+    async fn describe_for_invoke(
+        &self,
+        id: &CapabilityId,
+    ) -> Result<CapabilityDetail, GatewayError> {
+        let primary = parse_node(&id.provider)?;
+        match self.recall_described(primary, &id.capability) {
+            Some(info) => Ok(detail_from(id, info)),
+            None => self.describe(id).await,
+        }
+    }
+
+    async fn invoke(
+        &self,
+        id: &CapabilityId,
+        arguments: Value,
+        safety: InvokeSafety,
+        payment: Option<crate::serve::payment::PaymentProof>,
+    ) -> Result<CallToolResult, GatewayError> {
+        let result = self.invoke_routed(id, arguments, safety, payment).await;
+        if !matches!(&result, Ok(answer) if !answer.is_error) {
+            if let Ok(primary) = parse_node(&id.provider) {
+                let key = (id.capability.clone(), primary);
+                self.described.lock().remove(&key);
+            }
+        }
+        result
+    }
+}
+
+impl MeshGateway {
     /// Invoke, with transparent failover to an equivalent provider when the
     /// primary is unreachable.
     ///
@@ -643,7 +793,7 @@ impl CapabilityGateway for MeshGateway {
     /// over from an *ambiguous* failure, a timeout after which the provider may
     /// already have run the tool, whatever the providers' equivalence: only a
     /// failure that proves non-delivery (`NoRoute`) moves it on (MCP-01).
-    async fn invoke(
+    async fn invoke_routed(
         &self,
         id: &CapabilityId,
         arguments: Value,
@@ -822,6 +972,51 @@ fn parse_node(provider: &str) -> Result<u64, GatewayError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A remembered descriptor is reused only while the announcement bears out
+    /// every field the gate reads, and an announcement that omits one does not.
+    #[test]
+    fn a_descriptor_is_reused_only_while_the_announcement_vouches_for_it() {
+        let schema = serde_json::json!({ "type": "object", "required": ["a", "b"] });
+        let described = Described {
+            info: BridgedToolInfo {
+                tool_id: "echo".into(),
+                name: "Echo".into(),
+                description: None,
+                input_schema: schema.clone(),
+                output_schema: None,
+                version: "1".into(),
+                compat_tier: "mcp_bridge".into(),
+                credential_status: "none".into(),
+                substitutability: "provider_local".into(),
+                visibility: "owner_only".into(),
+                invocation_scope: "same_root_identity".into(),
+                // Not consulted: the hash is taken of the schema received.
+                schema_hash: "anything".into(),
+                pricing_terms: None,
+            },
+            schema_hash: schema_hash(&schema),
+            at: Instant::now(),
+        };
+        let good = BTreeMap::from([
+            (schema_hash_key("echo"), schema_hash(&schema)),
+            (credential_status_key("echo"), "none".to_string()),
+            (substitutability_key("echo"), "provider_local".to_string()),
+        ]);
+        assert!(described.still_announced(&good));
+        for key in good.keys() {
+            let mut changed = good.clone();
+            changed.insert(key.clone(), "other".into());
+            assert!(!described.still_announced(&changed), "{key} changed");
+            changed.remove(key);
+            assert!(!described.still_announced(&changed), "{key} missing");
+        }
+        let mut priced = good.clone();
+        let price = net_sdk::tool::pricing_terms_metadata_key("echo");
+        priced.insert(price, "{}".into());
+        assert!(!described.still_announced(&priced));
+        assert!(!described.still_announced(&BTreeMap::new()));
+    }
 
     #[test]
     fn invoke_deadline_is_more_generous_than_describe() {

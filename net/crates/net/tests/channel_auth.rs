@@ -46,6 +46,7 @@ struct Node {
     mesh: Arc<MeshNode>,
     keypair: EntityKeypair,
     registry: Arc<ChannelConfigRegistry>,
+    tokens: Arc<TokenCache>,
 }
 
 async fn build_node() -> Node {
@@ -59,11 +60,13 @@ async fn build_node_with_config(cfg: MeshNodeConfig) -> Node {
         .expect("MeshNode::new");
     let registry = Arc::new(ChannelConfigRegistry::new());
     node.set_channel_configs(registry.clone());
-    node.set_token_cache(Arc::new(TokenCache::new()));
+    let tokens = Arc::new(TokenCache::new());
+    node.set_token_cache(tokens.clone());
     Node {
         mesh: Arc::new(node),
         keypair,
         registry,
+        tokens,
     }
 }
 
@@ -587,6 +590,8 @@ async fn token_gated_subscribe_rejected_when_no_token_cache() {
             mesh: Arc::new(node),
             keypair,
             registry,
+            // Not installed: this node has no token cache.
+            tokens: Arc::new(TokenCache::new()),
         }
     };
     let b = build_node().await;
@@ -1186,4 +1191,84 @@ async fn cpol02_publish_fallback_skips_a_cached_token_from_an_untrusted_root() {
     mesh.publish(&fire_and_forget(&name), Bytes::from_static(b"x"))
         .await
         .expect("the cached current-root PUBLISH grant must authorize the publish");
+}
+
+/// A publisher's own chain has its signatures checked once, then only when
+/// the chain changes. Everything that can change under an unchanged chain —
+/// the clock, revocation floors, the channel's roots — and any other chain
+/// must still refuse after a first success.
+#[tokio::test]
+async fn a_chain_that_published_once_is_still_gated_on_every_publish() {
+    use net::adapter::net::identity::TokenChain;
+
+    let node = build_node().await;
+    let entity = node.keypair.entity_id().clone();
+    let name = ChannelName::new("lab/gated-publish").unwrap();
+    let roots =
+        |root| ChannelConfig::new(ChannelId::new(name.clone())).with_token_roots(vec![root]);
+    let issue = |ttl| {
+        TokenChain::single(PermissionToken::issue(
+            &node.keypair,
+            entity.clone(),
+            TokenScope::PUBLISH,
+            name.hash(),
+            ttl,
+            0,
+        ))
+    };
+    let publisher = ChannelPublisher::new(
+        name.clone(),
+        PublishConfig {
+            reliability: Reliability::FireAndForget,
+            on_failure: OnFailure::BestEffort,
+            max_inflight: 16,
+        },
+    );
+    let publishes = || async {
+        let sent = node.mesh.publish(&publisher, Bytes::from_static(b"x"));
+        sent.await.is_ok()
+    };
+
+    node.registry.insert(roots(entity.clone()));
+    let good = issue(300);
+    node.mesh.set_publish_chain(&name, good.clone());
+    for _ in 0..3 {
+        assert!(publishes().await);
+    }
+
+    // The same grant with one signature bit flipped is another chain.
+    let mut tampered = good.clone();
+    tampered.tokens[0].signature[0] ^= 1;
+    node.mesh.set_publish_chain(&name, tampered);
+    assert!(
+        !publishes().await,
+        "a bad signature must not ride a good one"
+    );
+    // So is one whose claims were widened under the old signature.
+    let mut widened = good.clone();
+    widened.tokens[0].not_after += 1;
+    node.mesh.set_publish_chain(&name, widened);
+    assert!(!publishes().await);
+
+    node.mesh.set_publish_chain(&name, good.clone());
+    assert!(publishes().await);
+
+    // The channel's root rotates away from the chain's, and back.
+    let other = EntityKeypair::generate().entity_id().clone();
+    node.registry.insert(roots(other));
+    assert!(!publishes().await, "a rotated root must refuse");
+    node.registry.insert(roots(entity.clone()));
+    assert!(publishes().await);
+
+    // It expires.
+    node.mesh.set_publish_chain(&name, issue(1));
+    assert!(publishes().await);
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    assert!(!publishes().await, "an expired chain must refuse");
+
+    // Its issuer is revoked.
+    node.mesh.set_publish_chain(&name, good);
+    assert!(publishes().await);
+    node.tokens.revocation().revoke_below(&entity, 1);
+    assert!(!publishes().await, "a revoked issuer must refuse");
 }

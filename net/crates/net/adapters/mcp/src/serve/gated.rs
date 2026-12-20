@@ -72,7 +72,9 @@ pub enum GatedOutcome {
 ///
 /// 1. **describe** — the single source of truth for the input schema (for
 ///    validation), the credential status (for consent), and the pricing
-///    terms (for the payment gate). A describe failure is
+///    terms (for the payment gate). The gateway may answer from an earlier
+///    describe while the provider still announces the same of all three
+///    ([`CapabilityGateway::describe_for_invoke`]). A describe failure is
 ///    [`GatedOutcome::Failed`] (never a silent bypass).
 /// 2. **validate** — pre-flight the arguments against the schema so a bad arg is
 ///    never round-tripped to the provider.
@@ -114,7 +116,7 @@ pub async fn gated_invoke<G: CapabilityGateway + ?Sized>(
 
     // [0] Describe first — schema (for validation) + credential status (for
     //     consent). One source of truth for both.
-    let detail = match gateway.describe(id).await {
+    let detail = match gateway.describe_for_invoke(id).await {
         Ok(d) => d,
         Err(e) => return GatedOutcome::Failed(e),
     };

@@ -50,6 +50,7 @@ use net::adapter::Adapter;
 
 /// Per-stream inbound types: one event with its authenticated sender,
 /// and the pull queue [`Mesh::open_stream_inbox`] returns.
+pub use net::adapter::net::behavior::org_admission_replay::AdmissionReplayConfig;
 pub use net::adapter::net::{StreamInboundEvent, StreamInbox, StreamTerminal, StreamTerminalCause};
 
 /// A registration made by [`Mesh::on_stream_terminal`]. Dropping it
@@ -266,6 +267,8 @@ pub struct MeshBuilder {
     capability_parts: Option<bool>,
     #[cfg(feature = "nat-traversal")]
     auto_direct_upgrade: bool,
+    /// `None` keeps the core's default.
+    admission_replay: Option<AdmissionReplayConfig>,
 }
 
 impl MeshBuilder {
@@ -302,6 +305,7 @@ impl MeshBuilder {
             capability_parts: None,
             #[cfg(feature = "nat-traversal")]
             auto_direct_upgrade: true,
+            admission_replay: None,
         })
     }
 
@@ -592,6 +596,21 @@ impl MeshBuilder {
         self
     }
 
+    /// Size the replay guard that protected (org-admitted) calls to this node
+    /// pass through. It remembers each call for about 330 s, so a cap of N
+    /// admits about N / 330 calls a second, sustained.
+    ///
+    /// The defaults allow ~3,100 a second to the node, for up to ~300 MiB.
+    /// One caller on a quiet node may use half of that (an external
+    /// organization, ~1,200 a second); once the guard is that full, each
+    /// caller and each external organization is held to ~200. Set
+    /// `fair_share_from_percent` to 0 to hold them to it always. An invalid
+    /// config fails [`Self::build`].
+    pub fn admission_replay(mut self, config: AdmissionReplayConfig) -> Self {
+        self.admission_replay = Some(config);
+        self
+    }
+
     /// Build the mesh node.
     pub async fn build(self) -> Result<Mesh> {
         // Use the caller's identity if one was set, otherwise mint an
@@ -691,6 +710,10 @@ impl MeshBuilder {
         #[cfg(feature = "nat-traversal")]
         {
             config = config.with_auto_direct_upgrade(self.auto_direct_upgrade);
+        }
+
+        if let Some(replay) = self.admission_replay {
+            config = config.with_admission_replay_config(replay);
         }
 
         let mut node = MeshNode::new(keypair, config).await?;
@@ -1086,6 +1109,17 @@ impl Mesh {
     /// Number of connected peers.
     pub fn peer_count(&self) -> usize {
         self.node.peer_count()
+    }
+
+    /// Whether `peer_node_id` has sent this node anything authenticated
+    /// within `window`, heartbeats included. `false` when there is no session
+    /// with it.
+    ///
+    /// Cheap, and sends nothing. A peer that just died still counts as heard
+    /// until `window` has passed, and an idle one is heard only once per
+    /// heartbeat interval (5 s by default).
+    pub fn peer_heard_within(&self, peer_node_id: u64, window: Duration) -> bool {
+        self.node.peer_session_heard_within(peer_node_id, window)
     }
 
     // ---- Sending ----

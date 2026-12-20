@@ -237,30 +237,37 @@ function consumeRejection(value: unknown): void {
  * Node 20 has no reviver source-text access, hence a small parser.
  */
 export function parseJsonLossless(text: string): unknown {
+  // Any integer of up to 15 digits is exact as a `number`, so without a
+  // longer run of digits there is nothing to lose.
+  if (!/\d{16}/.test(text)) return JSON.parse(text) as unknown;
+
+  // Character codes and slices, not one-character strings and a `JSON.parse`
+  // per string: a deck snapshot is parsed on every refresh.
+  const end = text.length;
   let i = 0;
   const fail = (what: string): never => {
     throw new SyntaxError(`parseJsonLossless: ${what} at position ${i}`);
   };
-  const ws = () => {
-    while (i < text.length && ' \t\n\r'.includes(text[i])) i += 1;
+  /** Skip whitespace; the code of the next character, `NaN` at the end. */
+  const next = (): number => {
+    let c = text.charCodeAt(i);
+    while (c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09) c = text.charCodeAt(++i);
+    return c;
   };
   const value = (): unknown => {
-    ws();
-    const c = text[i];
-    if (c === '{') {
+    const c = next();
+    if (c === QUOTE) return str();
+    if (c === OPEN_BRACE) {
       i += 1;
       const obj: Record<string, unknown> = {};
-      ws();
-      if (text[i] === '}') {
+      if (next() === CLOSE_BRACE) {
         i += 1;
         return obj;
       }
       for (;;) {
-        ws();
-        if (text[i] !== '"') fail('expected a string key');
+        if (next() !== QUOTE) fail('expected a string key');
         const key = str();
-        ws();
-        if (text[i] !== ':') fail("expected ':'");
+        if (next() !== COLON) fail("expected ':'");
         i += 1;
         const v = value();
         if (key === '__proto__') {
@@ -270,41 +277,28 @@ export function parseJsonLossless(text: string): unknown {
         } else {
           obj[key] = v;
         }
-        ws();
-        if (text[i] === ',') {
-          i += 1;
-          continue;
-        }
-        if (text[i] === '}') {
-          i += 1;
-          return obj;
-        }
-        fail("expected ',' or '}'");
+        const after = next();
+        if (after !== COMMA && after !== CLOSE_BRACE) fail("expected ',' or '}'");
+        i += 1;
+        if (after === CLOSE_BRACE) return obj;
       }
     }
-    if (c === '[') {
+    if (c === OPEN_BRACKET) {
       i += 1;
       const arr: unknown[] = [];
-      ws();
-      if (text[i] === ']') {
+      if (next() === CLOSE_BRACKET) {
         i += 1;
         return arr;
       }
       for (;;) {
         arr.push(value());
-        ws();
-        if (text[i] === ',') {
-          i += 1;
-          continue;
-        }
-        if (text[i] === ']') {
-          i += 1;
-          return arr;
-        }
-        fail("expected ',' or ']'");
+        const after = next();
+        if (after !== COMMA && after !== CLOSE_BRACKET) fail("expected ',' or ']'");
+        i += 1;
+        if (after === CLOSE_BRACKET) return arr;
       }
     }
-    if (c === '"') return str();
+    if (c === MINUS || isDigit(c)) return num();
     if (text.startsWith('true', i)) {
       i += 4;
       return true;
@@ -317,32 +311,74 @@ export function parseJsonLossless(text: string): unknown {
       i += 4;
       return null;
     }
-    return num();
+    return fail('unexpected token');
   };
   const str = (): string => {
-    // Find the closing quote, honouring escapes, then let JSON.parse
-    // decode the literal (escapes, \u sequences) exactly.
     const start = i;
+    let plain = true;
+    for (;;) {
+      const c = text.charCodeAt(++i);
+      if (c === QUOTE) break;
+      if (c === BACKSLASH) {
+        plain = false;
+        i += 1;
+      } else if (c < 0x20) {
+        plain = false;
+      }
+      if (i >= end) fail('unterminated string');
+    }
     i += 1;
-    while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
-    if (i >= text.length) fail('unterminated string');
-    i += 1;
-    return JSON.parse(text.slice(start, i)) as string;
+    // `JSON.parse` decodes the escapes, and refuses a bad one or a raw
+    // control character.
+    return plain ? text.slice(start + 1, i - 1) : (JSON.parse(text.slice(start, i)) as string);
+  };
+  const digits = (): void => {
+    if (!isDigit(text.charCodeAt(i))) fail('expected a digit');
+    while (isDigit(text.charCodeAt(i))) i += 1;
   };
   const num = (): number | bigint => {
-    const m = /^-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i));
-    if (!m) fail('unexpected token');
-    const literal = m![0];
-    i += literal.length;
-    if (m![1] === undefined && m![2] === undefined) {
-      const asNumber = Number(literal);
-      if (!Number.isSafeInteger(asNumber)) return BigInt(literal);
-      return asNumber;
+    const start = i;
+    if (text.charCodeAt(i) === MINUS) i += 1;
+    // A leading zero stands alone; a digit after it is left over, and fails.
+    if (text.charCodeAt(i) === ZERO) i += 1;
+    else digits();
+    let integer = true;
+    if (text.charCodeAt(i) === DOT) {
+      integer = false;
+      i += 1;
+      digits();
     }
-    return Number(literal);
+    if ((text.charCodeAt(i) | 0x20) === LOWER_E) {
+      integer = false;
+      i += 1;
+      const sign = text.charCodeAt(i);
+      if (sign === PLUS || sign === MINUS) i += 1;
+      digits();
+    }
+    const literal = text.slice(start, i);
+    const asNumber = Number(literal);
+    return integer && !Number.isSafeInteger(asNumber) ? BigInt(literal) : asNumber;
   };
   const out = value();
-  ws();
-  if (i !== text.length) fail('trailing characters');
+  next();
+  if (i !== end) fail('trailing characters');
   return out;
+}
+
+const QUOTE = 0x22;
+const PLUS = 0x2b;
+const COMMA = 0x2c;
+const MINUS = 0x2d;
+const DOT = 0x2e;
+const ZERO = 0x30;
+const COLON = 0x3a;
+const OPEN_BRACKET = 0x5b;
+const BACKSLASH = 0x5c;
+const CLOSE_BRACKET = 0x5d;
+const LOWER_E = 0x65;
+const OPEN_BRACE = 0x7b;
+const CLOSE_BRACE = 0x7d;
+
+function isDigit(code: number): boolean {
+  return code >= ZERO && code <= 0x39;
 }

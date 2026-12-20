@@ -240,6 +240,66 @@ async fn two_node_replication_catches_replica_up() {
     redex_b.close_file(&name).expect("close B");
 }
 
+/// Events of any size replicate, in order, among small ones, over the real
+/// transport. Before range sync an event over one packet (~8 KB) never
+/// arrived, and blocked everything behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_larger_than_a_packet_replicate() {
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_a, &node_b).await;
+    let redex_a = Arc::new(Redex::new());
+    let redex_b = Arc::new(Redex::new());
+    redex_a.enable_replication(node_a.clone());
+    redex_b.enable_replication(node_b.clone());
+
+    let name = cn("repl/large");
+    let (a_id, b_id) = (node_a.node_id(), node_b.node_id());
+    let cfg = RedexFileConfig::default().with_replication(Some(
+        ReplicationConfig::new()
+            .with_heartbeat_ms(150)
+            .with_placement(PlacementStrategy::Pinned(vec![a_id, b_id]))
+            .with_leader_pinned(Some(a_id)),
+    ));
+    let file_a = redex_a.open_file(&name, cfg.clone()).expect("open A");
+    let file_b = redex_b.open_file(&name, cfg).expect("open B");
+    let coord_a = redex_a.replication_coordinator_for(&name).expect("coord A");
+    let coord_b = redex_b.replication_coordinator_for(&name).expect("coord B");
+    await_roles(&coord_a, &[&coord_b]).await;
+
+    let payload =
+        |i: usize, len: usize| -> Vec<u8> { (0..len).map(|b| (b * 31 + i * 7) as u8).collect() };
+    // A large event first, so that nothing has shown the replica the way.
+    let mut sizes = vec![9_000, 10, 8_021, 8_022, 300_000, 0, 4 << 20, 5];
+    sizes.extend((0..3_000).map(|i| i % 500));
+    sizes.push(20_000);
+    // In two rounds: a backlog, and writes that arrive once it is caught up.
+    for round in sizes.chunks(sizes.len() - 1) {
+        for &len in round {
+            let seq = file_a.next_seq() as usize;
+            file_a.append(&payload(seq, len)).expect("append");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while file_b.next_seq() < file_a.next_seq() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stuck at {} of {}",
+                file_b.next_seq(),
+                file_a.next_seq()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let events = file_b.read_range(0, u64::MAX);
+    assert_eq!(events.len(), sizes.len());
+    for (i, (event, &len)) in events.iter().zip(&sizes).enumerate() {
+        assert_eq!(event.entry.seq, i as u64);
+        assert!(event.payload[..] == payload(i, len)[..], "event {i}");
+    }
+    redex_a.close_file(&name).expect("close A");
+    redex_b.close_file(&name).expect("close B");
+}
+
 /// Heartbeat round-trip — the leader's tick emits a heartbeat to
 /// the replica, the replica's tracker records it, the replica's
 /// believed_leader cell becomes Some(A). Pins the simplest

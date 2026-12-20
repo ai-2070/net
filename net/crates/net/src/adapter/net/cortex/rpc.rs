@@ -140,8 +140,9 @@ pub fn encode_rpc_route(buf: &mut Vec<u8>, canonical: crate::adapter::net::chann
 /// `EventMeta ‖ payload` frame, producing `EventMeta ‖ route ‖
 /// payload` (OA2-E0.2). Used at the centralized response publish
 /// choke point (`publish_response_to_caller`), where the frame is
-/// built before the reply-channel hash is threaded in — one small
-/// copy per response frame. Direct request-direction builders use
+/// built before the reply-channel hash is threaded in. A frame nobody
+/// else holds, with room to spare, is shifted in place; any other is
+/// copied once. Direct request-direction builders use
 /// [`encode_rpc_route`] inline instead (no copy). Frames shorter
 /// than `EVENT_META_SIZE` are returned unchanged (never a real
 /// nRPC frame).
@@ -152,7 +153,19 @@ pub fn insert_rpc_route(
     if frame.len() < EVENT_META_SIZE {
         return frame;
     }
-    let mut out = Vec::with_capacity(frame.len() + RPC_ROUTE_V1_SIZE);
+    let len = frame.len();
+    let frame = match frame.try_into_mut() {
+        Ok(mut own) if own.capacity() >= len + RPC_ROUTE_V1_SIZE => {
+            own.resize(len + RPC_ROUTE_V1_SIZE, 0);
+            let payload = EVENT_META_SIZE + RPC_ROUTE_V1_SIZE;
+            own.copy_within(EVENT_META_SIZE..len, payload);
+            own[EVENT_META_SIZE..payload].copy_from_slice(&canonical.to_le_bytes());
+            return own.freeze();
+        }
+        Ok(own) => own.freeze(),
+        Err(shared) => shared,
+    };
+    let mut out = Vec::with_capacity(len + RPC_ROUTE_V1_SIZE);
     out.extend_from_slice(&frame[..EVENT_META_SIZE]);
     out.extend_from_slice(&canonical.to_le_bytes());
     out.extend_from_slice(&frame[EVENT_META_SIZE..]);
@@ -1034,6 +1047,46 @@ fn encode_headers(headers: &[RpcHeader], buf: &mut Vec<u8>) {
         buf.put_u16_le(value.len() as u16);
         buf.extend_from_slice(value);
     }
+}
+
+/// Whether an encoded [`RpcRequestPayload`] names header `name`, walking its
+/// header section without allocating and never looking at the body.
+///
+/// A request too malformed to walk answers `true`: the caller then decodes it
+/// in full, and that refuses it.
+pub(crate) fn request_names_header(payload: &[u8], name: &str) -> bool {
+    let names = || {
+        let (&service_len, rest) = payload.split_first()?;
+        // service, deadline_ns (u64), flags (u16)
+        headers_name(rest.get(usize::from(service_len) + 8 + 2..)?, name)
+    };
+    names().unwrap_or(true)
+}
+
+/// [`request_names_header`] for an encoded [`RpcResponsePayload`], except that
+/// one too malformed to walk names nothing.
+pub(crate) fn response_names_header(payload: &[u8], name: &str) -> bool {
+    // status (u16)
+    let headers = payload.get(2..);
+    headers
+        .and_then(|headers| headers_name(headers, name))
+        .unwrap_or(false)
+}
+
+/// Whether the header section at the front of `section` names `name`. `None`
+/// when it ends before answering.
+fn headers_name(section: &[u8], name: &str) -> Option<bool> {
+    let (&count, mut rest) = section.split_first()?;
+    for _ in 0..count {
+        let (&name_len, after) = rest.split_first()?;
+        let (found, after) = after.split_at_checked(usize::from(name_len))?;
+        if found == name.as_bytes() {
+            return Some(true);
+        }
+        let (value_len, after) = after.split_first_chunk::<2>()?;
+        rest = after.get(usize::from(u16::from_le_bytes(*value_len))..)?;
+    }
+    Some(false)
 }
 
 fn decode_headers(
@@ -4854,6 +4907,9 @@ pub struct ProtectedCallRegistry {
     /// The grant-revocation feed, held beside the raise feed and replaced
     /// with it.
     grant_subscription: Mutex<Option<RaiseSubscription>>,
+    /// Test and fixture builds only: it keeps one entry per completed call
+    /// and is never pruned, so a production node must not carry it.
+    #[cfg(any(test, feature = "fixtures"))]
     removals: Mutex<HashMap<(ProtectedCallKey, u64), usize>>,
 }
 
@@ -4884,6 +4940,7 @@ impl ProtectedCallRegistry {
             bytes,
             subscription: Mutex::new(None),
             grant_subscription: Mutex::new(None),
+            #[cfg(any(test, feature = "fixtures"))]
             removals: Mutex::new(HashMap::new()),
         }))
     }
@@ -4973,6 +5030,9 @@ impl ProtectedCallRegistry {
     /// How many times `(key, incarnation)` has been removed. Exactly-once
     /// removal is the property; a ledger makes "exactly once" observable
     /// rather than inferred from a boolean.
+    ///
+    /// Only in test and fixture builds; see the field.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn removals(&self, key: &ProtectedCallKey, incarnation: u64) -> usize {
         self.removals
             .lock()
@@ -5766,11 +5826,14 @@ impl ProtectedCallRegistry {
             }
         }
         drop(inner);
-        *self
-            .removals
-            .lock()
-            .entry((key.clone(), incarnation))
-            .or_insert(0) += 1;
+        #[cfg(any(test, feature = "fixtures"))]
+        {
+            *self
+                .removals
+                .lock()
+                .entry((key.clone(), incarnation))
+                .or_insert(0) += 1;
+        }
         true
     }
 
@@ -10058,6 +10121,102 @@ impl RedexFold<()> for RpcClientFold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The allocation-free header check agrees with the decoder, looks only at
+    /// header NAMES, and hands anything it cannot walk to the decoder.
+    #[test]
+    fn request_names_header_agrees_with_the_decoder() {
+        let wanted = "net-org-admission";
+        let request = |headers: &[(&str, &[u8])], body: &[u8]| RpcRequestPayload {
+            service: "svc.echo".into(),
+            deadline_ns: 7,
+            flags: 0,
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_vec()))
+                .collect(),
+            body: Bytes::copy_from_slice(body),
+        };
+        let name = wanted.as_bytes();
+        let cases = [
+            (request(&[], b""), false),
+            (request(&[(wanted, b"proof")], b""), true),
+            (request(&[("a", b""), (wanted, b"")], b"x"), true),
+            // The name in a value, in the body, or as part of another name.
+            (request(&[("a", name)], b""), false),
+            (request(&[("a", b"1")], name), false),
+            (request(&[("net-org-admission-x", b"1")], b""), false),
+        ];
+        for (request, expected) in cases {
+            let bytes = request.encode();
+            assert_eq!(
+                request_names_header(&bytes, wanted),
+                expected,
+                "{request:?}"
+            );
+            // Cut anywhere, it either still answers from the headers it has or
+            // defers to the decoder, which refuses the frame.
+            for cut in 0..bytes.len() {
+                if !request_names_header(&bytes[..cut], wanted) {
+                    assert!(!expected, "missed a header present in the frame");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn response_names_header_agrees_with_the_decoder() {
+        let wanted = "net-rpc-large";
+        let name = wanted.as_bytes();
+        let cases = [
+            (vec![], b"".as_slice()),
+            (vec![header(wanted, b"1")], b""),
+            (vec![header("a", b""), header(wanted, b"")], b"x"),
+            (vec![header("a", name)], b""),
+            (vec![header("a", b"1")], name),
+            (vec![header("net-rpc-large-x", b"1")], b""),
+        ];
+        for (headers, body) in cases {
+            let expected = headers.iter().any(|(name, _)| name == wanted);
+            let response = RpcResponsePayload {
+                status: RpcStatus::Ok,
+                headers,
+                body: Bytes::copy_from_slice(body),
+            };
+            let bytes = response.encode();
+            assert_eq!(response_names_header(&bytes, wanted), expected);
+            for cut in 0..bytes.len() {
+                let named = response_names_header(&bytes[..cut], wanted);
+                assert!(expected || !named, "cut at {cut}");
+            }
+        }
+    }
+
+    /// The route goes in at the same place whether the frame is shifted in
+    /// place or copied, and a frame someone else holds is never changed.
+    #[test]
+    fn inserting_a_route_in_place_or_by_copy_gives_the_same_frame() {
+        let route = 0x1122_3344_5566_7788u64;
+        for body_len in [0usize, 1, 7, 8, 9, 5_000] {
+            let mut plain: Vec<u8> = (0..EVENT_META_SIZE + body_len).map(|i| i as u8).collect();
+            let mut want = plain[..EVENT_META_SIZE].to_vec();
+            want.extend_from_slice(&route.to_le_bytes());
+            want.extend_from_slice(&plain[EVENT_META_SIZE..]);
+
+            let held = Bytes::from(plain.clone());
+            assert_eq!(insert_rpc_route(held.clone(), route), want);
+            assert_eq!(held, plain, "the other holder's bytes are untouched");
+
+            let before = plain.clone();
+            plain.reserve_exact(RPC_ROUTE_V1_SIZE);
+            let at = plain.as_ptr();
+            let routed = insert_rpc_route(Bytes::from(plain), route);
+            assert_eq!(routed, want);
+            assert_eq!(routed.as_ptr(), at, "no allocation when there is room");
+            assert_eq!(decode_rpc_route(&routed), Some(route));
+            assert_eq!(before.len() + RPC_ROUTE_V1_SIZE, routed.len());
+        }
+    }
 
     fn header(name: &str, value: &[u8]) -> RpcHeader {
         (name.to_string(), value.to_vec())

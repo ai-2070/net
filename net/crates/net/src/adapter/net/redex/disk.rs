@@ -76,7 +76,7 @@
 //!    reference dat bytes that were never flushed.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
@@ -1589,19 +1589,7 @@ impl DiskSegment {
         for &t in surviving_timestamps {
             new_ts_bytes.extend_from_slice(&t.to_le_bytes());
         }
-        // Read the surviving dat tail from the current generation.
         let cur_dat_path = cur_dir.join("dat");
-        let old_dat = read_payload(&cur_dat_path)?;
-        let new_dat = if dat_base as usize >= old_dat.len() {
-            Vec::new()
-        } else {
-            old_dat[dat_base as usize..].to_vec()
-        };
-        // Snapshot the new dat's length before the variable gets
-        // shadowed by the append-mode `File` handle below, so the
-        // `dat_len` atomic reset at the manifest flip has a clean
-        // source.
-        let new_dat_len = new_dat.len() as u64;
 
         // Create the new generation directory and write its three
         // files. Until the manifest flip below, none of this is
@@ -1644,16 +1632,20 @@ impl DiskSegment {
             f.write_all(&new_idx_bytes).map_err(RedexError::io)?;
             f.sync_all().map_err(RedexError::io)?;
         }
-        {
+        // The surviving dat tail, copied from the current generation in
+        // pieces. It used to be read whole, evicted prefix included, and then
+        // copied again: up to twice the file in memory, under the file lock.
+        let new_dat_len = {
             let mut f = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&next_dat_path)
                 .map_err(RedexError::io)?;
-            f.write_all(&new_dat).map_err(RedexError::io)?;
+            let copied = copy_payload_from(&cur_dat_path, dat_base, &mut f)?;
             f.sync_all().map_err(RedexError::io)?;
-        }
+            copied
+        };
         {
             let mut f = OpenOptions::new()
                 .create(true)
@@ -2496,6 +2488,22 @@ fn read_timestamps(path: &Path, expected_entries: usize) -> Result<Option<Vec<u6
     Ok(Some(out))
 }
 
+/// Append to `out` what the dat file at `path` holds from byte `from` on.
+/// Returns how much that was: nothing for a missing file or one that ends
+/// before `from`.
+fn copy_payload_from(path: &Path, from: u64, out: &mut File) -> Result<u64, RedexError> {
+    let mut dat = match File::open(path) {
+        Ok(dat) => dat,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(RedexError::io(e)),
+    };
+    dat.seek(SeekFrom::Start(from)).map_err(RedexError::io)?;
+    // A buffer larger than `io::copy`'s own 8 KiB, which would make a large
+    // tail many small reads and writes.
+    let mut dat = std::io::BufReader::with_capacity(1 << 20, dat);
+    std::io::copy(&mut dat, out).map_err(RedexError::io)
+}
+
 /// Read the full dat file into a byte vector.
 fn read_payload(path: &Path) -> Result<Vec<u8>, RedexError> {
     if !path.exists() {
@@ -2511,6 +2519,26 @@ fn read_payload(path: &Path) -> Result<Vec<u8>, RedexError> {
 mod tests {
     use super::super::entry::payload_checksum;
     use super::*;
+
+    #[test]
+    fn copying_a_payload_tail_is_exact_at_every_boundary() {
+        let dir = tmpdir();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        let bytes: Vec<u8> = (0..2_500_000u32).map(|i| (i * 7) as u8).collect();
+        std::fs::write(&src, &bytes).unwrap();
+        let len = bytes.len();
+        for from in [0, 1, 1 << 20, len - 1, len, len + 10] {
+            let mut out = File::create(&dst).unwrap();
+            let copied = copy_payload_from(&src, from as u64, &mut out).unwrap();
+            let want = &bytes[from.min(len)..];
+            assert_eq!(copied, want.len() as u64, "from {from}");
+            assert!(std::fs::read(&dst).unwrap() == want, "from {from}");
+        }
+        let mut out = File::create(&dst).unwrap();
+        let missing = copy_payload_from(&dir.join("none"), 0, &mut out).unwrap();
+        assert_eq!(missing, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn tmpdir() -> PathBuf {
         let mut p = std::env::temp_dir();

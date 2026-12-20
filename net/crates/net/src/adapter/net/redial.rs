@@ -85,6 +85,9 @@ pub(super) struct Redial {
     wake: tokio::sync::Notify,
     /// Where dialed peers persist, if anywhere.
     store: Option<PathBuf>,
+    /// Held while the store is written, so that two writers cannot share the
+    /// temporary file and a rewrite cannot replace what an append just added.
+    writing: parking_lot::Mutex<()>,
 }
 
 impl Redial {
@@ -105,21 +108,26 @@ impl Redial {
             moved: parking_lot::Mutex::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
             store,
+            writing: parking_lot::Mutex::new(()),
         }
     }
 
     /// A session to `node_id` was initiated through `info`. With a peer
-    /// store, the peer is also kept attached and the store rewritten.
+    /// store, the peer is also kept attached and recorded there.
     pub(super) fn record_dial(&self, node_id: u64, info: DialInfo) {
         let changed = self.dialed.lock().insert(node_id, info) != Some(info);
         let mut kept = self.kept.lock();
+        let mut added = false;
         if let Some(entry) = kept.get_mut(&node_id) {
             entry.info = info;
         } else if self.store.is_some() {
             kept.insert(node_id, Kept::new(info));
+            added = true;
         }
         drop(kept);
-        if changed {
+        if added {
+            self.persist_added(node_id, info);
+        } else if changed {
             self.persist();
         }
     }
@@ -211,20 +219,32 @@ impl Redial {
         }
     }
 
+    /// Record a peer the store does not have yet by adding its line, so that
+    /// connecting to N peers writes N lines and not N²/2. A peer that moved
+    /// or was released still rewrites the store, which drops the old line.
+    fn persist_added(&self, node_id: u64, info: DialInfo) {
+        let Some(path) = &self.store else {
+            return;
+        };
+        let appended = {
+            let _writing = self.writing.lock();
+            append_store(path, &store_line(node_id, info))
+        };
+        // No store yet, or one that will not take an append: write it whole.
+        if appended.is_err() {
+            self.persist();
+        }
+    }
+
     fn persist(&self) {
         let Some(path) = &self.store else {
             return;
         };
+        let _writing = self.writing.lock();
         let kept = self.kept.lock();
         let mut lines: Vec<String> = kept
             .iter()
-            .map(|(node_id, kept)| {
-                format!(
-                    "{node_id:016x} {} {}",
-                    hex::encode(kept.info.pubkey),
-                    kept.info.via
-                )
-            })
+            .map(|(node_id, kept)| store_line(*node_id, kept.info))
             .collect();
         drop(kept);
         lines.sort();
@@ -300,6 +320,19 @@ fn load_store(path: &Path) -> Vec<(u64, DialInfo)> {
         }
     }
     out
+}
+
+fn store_line(node_id: u64, info: DialInfo) -> String {
+    format!("{node_id:016x} {} {}", hex::encode(info.pubkey), info.via)
+}
+
+/// Add one line to an existing store. It begins with a line break, so that a
+/// line cut short by a crash costs its own peer and not this one too; the
+/// blank line that usually leaves is skipped on load.
+fn append_store(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut store = std::fs::OpenOptions::new().append(true).open(path)?;
+    store.write_all(format!("\n{line}\n").as_bytes())
 }
 
 fn parse_store_line(line: &str) -> Option<(u64, DialInfo)> {
@@ -777,6 +810,63 @@ mod tests {
         assert_eq!(reloaded.kept_peers(), vec![0x1111, 0x2222]);
         assert_eq!(reloaded.dialed.lock().get(&0x1111), Some(&info(4003)));
         assert_eq!(reloaded.dialed.lock().get(&0x2222), Some(&info(4002)));
+    }
+
+    /// A new peer adds a line and leaves the others as they are; a moved or
+    /// released one rewrites the store. Whatever the mix, and after a line cut
+    /// short, a reload sees the last of it.
+    #[test]
+    fn a_new_peer_is_appended_and_every_other_change_rewrites() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers");
+        let redial = Redial::new(Some(path.clone()));
+        let read = || std::fs::read_to_string(&path).expect("store");
+        redial.record_dial(1, info(4001));
+        assert!(
+            read().starts_with(STORE_HEADER),
+            "the first writes it whole"
+        );
+        for node in 2..=50u64 {
+            let before = read();
+            redial.record_dial(node, info(4000 + node as u16));
+            let after = read();
+            assert!(after.starts_with(&before) && after.len() > before.len());
+        }
+        let reload = || Redial::new(Some(path.clone()));
+        assert_eq!(reload().kept_peers(), (1..=50).collect::<Vec<_>>());
+
+        redial.record_dial(7, info(5007));
+        assert!(redial.release(8));
+        assert_eq!(read().lines().count(), 1 + 49, "rewritten, one line each");
+        assert_eq!(reload().dialed.lock().get(&7), Some(&info(5007)));
+        assert!(!reload().kept_peers().contains(&8));
+
+        // A crash in the middle of a line, then another peer.
+        std::fs::write(&path, format!("{}{:016x} 00ff", read(), 99)).expect("tear");
+        redial.record_dial(51, info(4051));
+        let peers = reload().kept_peers();
+        assert!(peers.contains(&51) && !peers.contains(&99));
+        assert_eq!(peers.len(), 50);
+    }
+
+    #[test]
+    fn concurrent_dials_are_all_recorded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers");
+        let redial = Redial::new(Some(path.clone()));
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                let redial = &redial;
+                scope.spawn(move || {
+                    for i in 0..25u64 {
+                        redial.record_dial(t * 100 + i, info(4000));
+                        // And rewrites among the appends.
+                        redial.record_dial(t * 100, info(4001 + i as u16));
+                    }
+                });
+            }
+        });
+        assert_eq!(Redial::new(Some(path)).kept_peers().len(), 100);
     }
 
     #[test]

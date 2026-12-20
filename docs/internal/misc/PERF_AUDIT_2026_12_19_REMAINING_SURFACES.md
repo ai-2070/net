@@ -1,0 +1,513 @@
+# Performance audit: the surfaces the ranked plan did not reach (2026-12-19)
+
+Written at `LZL0/perf` `48babd4b4`. Line numbers refer to that commit. Paths are
+relative to `net/crates/net/` unless they start with `docs/`; `net/` stands for
+`src/adapter/net/`.
+
+[`PERF_ISSUES_RANKED_PLAN.md`](../plans/PERF_ISSUES_RANKED_PLAN.md) ranks issues
+1–51. This audit looked where that plan and the earlier audits looked least and
+found 62 more. **They are numbered 52–113 so the two lists can be merged.**
+Nothing here is fixed.
+
+- **Five are Critical.** Three of those were reproduced today (52, 53, 56).
+- **Three change what the ranked plan says about fixed issues** (5, 14 and 34);
+  see [Effect on the ranked plan](#effect-on-the-ranked-plan).
+- **Most costs are arithmetic, not timings.** Only the rows marked *Measured*
+  were run.
+
+## How this was done
+
+Nine read-only passes, one per area: the event bus; the mesh data plane; the
+mesh control plane; the wire crate and WebRTC; capabilities; organizations,
+identity and subnets; storage and RPC; compute, MeshOS and daemons; SDKs,
+bindings, payments and MCP. Each pass had to name a production call chain, the
+quantity that grows, and any cap on it, because earlier static audits reported
+test-only code and capped structures as hot paths.
+
+I then re-read the cited code for every Critical and High finding and for most
+of the rest. Rows marked † were read by one pass only. Four things were run;
+see [Measurements](#measurements).
+
+## How to read the tables
+
+Severity and difficulty mean what they mean in the ranked plan.
+
+| Severity | Meaning |
+|---|---|
+| Critical | A hard ceiling or an outright failure at ordinary load |
+| High | Limits throughput, stalls unrelated traffic, or grows without bound |
+| Medium | A clear cost at scale or in one feature |
+| Low | Real but small; fix it when already working in that code |
+
+| Difficulty | Meaning |
+|---|---|
+| Easy | Contained change, no contract or ordering question |
+| Medium | Touches concurrency, caching or a security check; needs new tests |
+| Hard | Changes a wire format, a storage format or a core structure |
+
+| Evidence | Meaning |
+|---|---|
+| **Measured** | Run for this document; see [Measurements](#measurements) |
+| **Read** | The mechanism is in the code at the cited lines; the cost follows from constants there |
+| **Estimate** | The mechanism is in the code; the cost uses an assumed per-item time or behaviour that was not traced. Measure before relying on it |
+
+"Ingress task" means the single task that receives and dispatches every packet
+(plan issue 12). Work done there delays every peer.
+
+## Critical
+
+| # | Issue | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 52 | Blob-transfer data leaves from a socket bound to 127.0.0.1, so between hosts every first transmission is lost | Medium | 617 KiB/s → the rate of the link (71,400 KiB/s over loopback on the same machine) | Measured |
+| 53 | A reliable stream never learns the round-trip time on a path slower than ~75 ms | Medium | At 100 ms: 2 sends per frame → 1, 326 → up to 640 KiB/s. At 200 ms: 3 → 1, 146 → up to 320 KiB/s | Measured; targets are arithmetic |
+| 54 | A daemon migration sends its snapshot as unacknowledged datagrams, and a snapshot over 64 MiB never arrives | Medium | 10 MiB at 0.1% loss: 22% → ~100% success. Over 64 MiB: 0 → works | Read |
+| 55 | A caller with more than 64 protected calls in flight is cut to roughly 64–72 calls/s, and the limit cannot be configured | Medium | Limit set by configuration; refusals for capacity no longer throttle the caller | Read; the collapse is an estimate |
+| 56 | An in-memory Redex file with retention stops accepting appends after 4 GiB of lifetime payload | Easy | 0 → works | Measured |
+
+### 52. Transfer data is sent from a loopback-bound socket
+
+- **Where:** `net/mesh.rs:16065` (the router is bound to `127.0.0.1:0`),
+  `net/router.rs:763`, `:1148` and `:1259–1265` (send, result discarded),
+  `net/mesh.rs:57234` (`deliver_stream_packet`),
+  `net/dataforts/blob/transfer.rs:704` (`with_scheduled(true)`).
+- **Why:** a scheduled stream hands its packets to the router's fair scheduler.
+  The router's send loop writes them on its own socket, not on the node's. A
+  socket bound to loopback cannot send to another host: Windows returns error
+  10051 and Linux returns `EINVAL`. The result is dropped (`let _ = …`), and
+  the enqueue had already returned `Ok`, so the stream counts the packet as
+  sent. Only the retransmit loop, which uses the node's own socket, delivers it.
+- **Who is affected:** `serve_chunk` is the only scheduled stream in the tree.
+  That is every blob and directory transfer (`net-mesh transfer`, the SDK's
+  `serve_blob_transfer`, the Node and Python bindings) between two hosts, and
+  any transfer to an IPv6 peer. `dataforts` is a default feature.
+- **Measured:** two nodes on one machine, bound to its LAN address instead of
+  loopback. A 4 MiB chunk took 6.64 s (617 KiB/s) against 0.057 s on loopback.
+  On a real link the 30 s `TRANSFER_TIMEOUT` is close: 4 MiB needs 137 KiB/s.
+- **Why nobody saw it:** every test and benchmark binds `127.0.0.1`, where the
+  router's socket works.
+- **Side effect on loopback:** the receiver sees data from a port that is not
+  the peer's, which reaches the peer-moved path (`net/mesh.rs:33877`). †
+- **Fix:** send what the scheduler picks through the node's `PeerSink`, and
+  count send errors instead of discarding them.
+
+### 53. The retransmit timeout never adapts above ~75 ms
+
+- **Where:** `wire/src/reliability.rs:756` (`DEFAULT_RTO` = 50 ms), `:935`
+  (per-packet backoff), `:1501` (the timeout test), `:1596` (a sample is taken
+  only when `retries == 0`), `:965` (a timeout sets the congestion window to
+  `MIN_CWND` = 2); `net/mesh.rs:117` (`RETRANSMIT_TICK` = 25 ms). `set_rto` has
+  no caller.
+- **Why:** a packet is resent 50–75 ms after it was sent. If its ack takes
+  longer, it has been resent before the ack arrives, so it gives no round-trip
+  sample. The backoff belongs to the packet, not the stream, so the next new
+  packet starts at 50 ms again. The stream therefore never leaves 50 ms.
+- **Measured:** a 1 MiB chunk through a UDP proxy that delays both directions.
+
+  | Nominal round trip | Rate | Data frames sent per frame needed |
+  |---|---|---|
+  | 0 ms | 2,046 KiB/s | 0.99 |
+  | 30 ms | 1,479 KiB/s | 0.99 |
+  | 50 ms | 948 KiB/s | 1.11 |
+  | 70 ms | 437 KiB/s | 1.97 |
+  | 100 ms | 326 KiB/s | 1.97 |
+  | 200 ms | 146 KiB/s | 2.95 |
+
+  The proxy ran on Windows, whose timers add 15–30 ms to each nominal figure.
+- **Also known in one place:** `leaf/src/wasm.rs:2176–2188` records the same
+  failure at a measured 62 ms round trip. It was fixed there by acking sooner,
+  not in the sender.
+- **Who is affected:** every reliable stream across continents, through relays,
+  or to a browser on a mobile link. Streams gated on the congestion window
+  (SDK and binding streams, blob transfer) also stay at 2–3 packets in flight.
+- **Fix:** seed the timeout from a session-level round trip (the handshake or a
+  heartbeat), and keep the backed-off timeout for new packets until a packet
+  that was never resent yields a sample.
+
+### 54. Migration snapshots are sent unreliably
+
+- **Where:** `net/compute/orchestrator.rs:779` (`MAX_SNAPSHOT_CHUNK_SIZE` =
+  7,000), `:808` (`MAX_PENDING_REASSEMBLY_BYTES` = 64 MiB), `:834`
+  (`chunk_snapshot`); `net/mesh.rs:35484–35504` (one `tokio::spawn` per chunk,
+  `PacketFlags::NONE`), `:51742` (`send_subprotocol`);
+  `sdk/src/compute.rs:2236` (`wait` has no timeout);
+  `net/subprotocol/migration_handler.rs:1159–1177`.
+- **Why:** each 7,000-byte chunk is one best-effort datagram. Nothing
+  retransmits it and nothing asks for a missing chunk. The source accepts
+  snapshots up to ~4 GiB, but the target's reassembler refuses bytes past
+  64 MiB; that error is logged on the target and no `MigrationFailed` goes
+  back. `MigrationHandle::wait` then waits for ever. Events buffered at cutover
+  are sent the same way.
+- **Cost:** success is (1 − loss)^chunks.
+
+  | Snapshot | Chunks | Success at 0.1% loss | Success at 1% loss |
+  |---|---|---|---|
+  | 1 MiB | 150 | 86% | 22% |
+  | 10 MiB | 1,498 | 22% | ~0 |
+  | 64 MiB | 9,587 | ~0 | ~0 |
+
+- **Not checked:** whether the unpaced burst overruns socket buffers on a clean
+  link.
+- **Fix:** send the snapshot and the cutover events over a reliable stream or
+  the blob transfer engine, and answer a reassembly refusal with
+  `MigrationFailed`.
+
+### 55. Protected calls: 64 in flight per caller, not configurable
+
+- **Where:** `net/cortex/rpc.rs:4183` (`CallLimits::q1_defaults`: 4,096 per
+  node, 64 per caller, 512 per organization), `:5960` (the registry is always
+  built from the defaults; the only setter is behind `test` or `fixtures`);
+  `net/behavior/org_admission_replay.rs:490–493` (failure limiter).
+- **Why:** a unary call holds a slot until its handler returns, so a caller is
+  bounded at 64 ÷ handler time. A refusal for capacity is then charged to the
+  failed-admission limiter as a forged proof would be (64 burst, 8 per second).
+  With no tokens left, every opening from that peer is refused, including ones
+  that would have found a free slot.
+- **Cost:** the cap alone gives 640 calls/s at a 100 ms handler. Past it, the
+  limiter drains within a second and admission settles near 64–72 calls/s
+  whatever the handler time: at 20 ms that is 3,200/s of capacity reduced
+  about 45 times. The steady state was derived from the control flow, not run.
+- **Related:** plan issue 3 raised the replay caps for the same callers. This
+  limit sits behind it and was not raised.
+- **Fix:** expose `CallLimits` on `MeshNodeConfig` and `MeshBuilder`, and do not
+  charge capacity refusals to the failure limiter.
+
+### 56. In-memory Redex files have a 4 GiB lifetime
+
+- **Where:** `net/redex/file.rs:644–648` (`offset_to_u32`), `:1705–1736` (the
+  retention sweep rebases offsets only `if self.inner.disk.is_some()`).
+- **Why:** an entry's offset is a `u32` over the bytes ever appended. The sweep
+  resets that base for a disk-backed file only. The default file is in memory
+  (`persistent: false`), so its base only grows. The comment above
+  `offset_to_u32` says the reverse.
+- **Measured:** 1 MiB appends with a 16 MiB retention limit, swept every 8
+  appends. Append 4,096 failed with `SegmentOffsetOverflow` at exactly
+  4.00 GiB, with 15 events live. Another sweep did not help.
+- **Cost:** 68 minutes at 1 MB/s; 12 hours at 100 KB/s; 5 days at 10 KB/s.
+- **Fix:** rebase in-memory files in the sweep as disk-backed ones are.
+
+## High
+
+### Streams and RPC
+
+| # | Issue | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 57 | A unary reply that meets a full reply window is dropped; replies over one packet are limited to 8 at a time per node | Medium | Removes reply loss: 16 calls with 8 KB replies finishing together lose about 8 today | Read |
+| 58 | A channel publish fails at once when the subscriber's 64 KiB window is full, even in reliable mode | Medium | Publish waits for credit. Today's ceiling before errors is 160 events/s of 8 KB per subscriber at 50 ms | Read |
+| 59 | Every stream is capped at one fixed 64 KiB window per round trip | Medium, Hard if the receiver must learn the sender's window | 640 KiB/s per stream at 100 ms → scales with the window | Read |
+| 60 | Blob transfer asks for a 256,000-byte window and never gets it | Medium | 8 → 31 packets in flight per chunk stream (~4×) | Read |
+| 73 | A federated MeshDB result over ~4,096 rows fails unless the consumer keeps up, and a lost datagram silently removes up to 64 rows | Hard | Large results: fail → work; silent row loss removed | Read |
+| 74 | A server-streaming call buffers without bound on the client by default | Medium | Bounds client memory to the window | Read |
+
+- **57:** `net/mesh_rpc.rs:6148–6171` (the drainer logs the failure and drops
+  the reply), `LARGE_RESPONSE_PUMP_SLOTS = 8`. The caller waits out its
+  deadline. Streamed chunks already wait for credit
+  (`publish_stream_chunk_to_caller`); unary replies do not.
+- **58:** `net/mesh.rs:51166` (the publish stream always uses
+  `DEFAULT_STREAM_WINDOW_BYTES`), `:51222`. Only fragmented events wait. The
+  rest appear in `PublishReport.errors`. `PublishConfig` has no window setting.
+- **59:** `wire/src/stream.rs:82`. Credit returns when a packet is received,
+  not when the application reads it, so the window only caps bytes in flight
+  and never grows. The receiver sizes its reorder hold from its own default, so
+  raising only the sender's window makes the receiver drop what lies past
+  64 KiB behind a lost packet (`net/mesh.rs:37280`). The probe for issue 53
+  agrees: 2,046 KiB/s at a real round trip near 31 ms is 64 KiB per round trip.
+- **60:** the fetch request arrives on the transfer stream id, and inbound
+  accounting creates that stream with the default window before `serve_chunk`
+  opens it. `open_stream_full` is first-open-wins (`wire/src/session.rs:2031`)
+  and logs "ignoring conflicting config". Fix both ends together, or issue 59's
+  hold mismatch applies.
+- **73:** `net/behavior/meshdb/transport.rs:86` and `:99` (64 frames of 64
+  rows), `:656`. Batches are unreliable datagrams with no sequence number and
+  no flow control. Needs `enable_meshdb_on_mesh`.
+- **74:** `net/cortex/rpc.rs:9507` (`unbounded_channel`);
+  `CallOptions::stream_window_initial` defaults to `None`
+  (`net/mesh_rpc.rs:228`) and no SDK sets it.
+
+### The ingress task and the control plane
+
+| # | Issue | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 61 | Every pingwave is re-sent to every other peer, inline on the ingress task | Medium | 200,000 sends/s at 1,000 direct peers → one batched datagram per peer per tick | Estimate |
+| 62 | The inbound event queue has no limit and gives no back-pressure | Medium | Stops growth of ~3.6 GB an hour per 1 MB/s that nobody reads | Read |
+| 63 | A peer can create stream state with any packet; the 4,096 cap is applied every 5 s by a quadratic pass | Easy | 25–50 s heartbeat stall at 100,000 streams → milliseconds | Estimate |
+| 64 | Inbound handshakes do Noise and Ed25519 on the ingress task, with no pacing | Medium | Removes ~150–200 µs of ingress per handshake, and 40–60 µs per forged one | Estimate |
+| 65 | Each peer install, identity pin or failure rebuilds the whole session table | Medium | ~2.5 ms per transition at 10,000 peers, ~25–30 s to form the mesh → constant per peer | Estimate |
+| 66 | A migration snapshot is captured, chunked and restored on the ingress task, and partial snapshots are never swept | Medium | Removes a ~40 ms stall per 64 MiB of state, and up to 64 MiB pinned per abandoned migration | Estimate |
+
+- **61:** `net/mesh.rs:33476–33515`. Each node originates one pingwave per 5 s
+  with a hop limit of 3 (`net/behavior/proximity.rs:524`). A node forwards each
+  novel one to all its peers with one `try_send` each. For a hub or a full mesh
+  of P peers that is P² sends per 5 s. A hub saturates the ingress task near
+  1,600–2,000 direct peers at an assumed 1.2–3 µs per send.
+- **62:** `net/mesh.rs:1096` (`SegQueue`), push at `:37121`, the only pop at
+  `:60046`. The comment at `:37162` names "the shard queue depth" as the
+  backstop; no such limit exists. A node that never calls `recv` (an RPC-only
+  service) keeps everything a peer sends. Two passes found this independently.
+- **63:** creation at `wire/src/session.rs:865`; eviction at `:2480`, which
+  rescans every stream for each one it removes, on the heartbeat task and
+  before the failure detector runs. Enforce the cap at creation and evict the
+  oldest in one pass.
+- **64:** `net/mesh.rs:34152` (`handle_routed_handshake`). The only
+  `HandshakePacer` call is in `accept()` (`:58997`). Not confirmed: that a
+  started node has no other inbound handshake path.
+- **65:** `net/mesh.rs:12825` (`commit_peer_transition`), `:12152`
+  (`build_session_rows`). A failure of many peers in one tick repeats it per
+  peer inside the heartbeat loop.
+- **66:** `net/mesh.rs:35417` says "Handler work is synchronous and cheap"; for
+  a snapshot it runs the user's `snapshot()` and three copies of the state. The
+  reassembler map (`net/subprotocol/migration_handler.rs:1160`) gets an entry
+  before any check, and its 5-minute sweep runs only when that same entry is
+  fed again. †
+
+### Capabilities
+
+| # | Issue | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 67 | Parts housekeeping still walks every origin on every pass, and every keep-alive triggers a pass | Medium | ~11% of a core at 5,000 origins, ~35% at 10,000 → proportional to work due | Estimate |
+| 68 | Finding who delivered a revision scans the whole deliverer map, once per revision | Easy | ~45 ms per attaching session at 3,000 origins, ~0.5 s at 10,000 → under 1 ms | Estimate |
+| 69 | `watch_tools` rescans the whole fold on every fold change, once per watcher | Medium | 2.3% of a core per watcher at 1,000 origins, a full core at ~6,500 → proportional to changes | Estimate |
+| 70 | The older whole-set announcement store has no size limit and replays everything, unpaced, to each new session | Medium | Bounds memory; removes 2 × origins datagrams per attaching session | Read |
+
+- **67:** `net/capability_parts.rs:1714` (`housekeeping`), `:2173` (`plan`
+  collects and sorts every stream), `:2077` (`prune`). Plan issue 14 moved only
+  the whole-second expiries. The loop also runs on every `wake`
+  (`:2764`), and `ingest` wakes it for every part that changes the store,
+  refreshes included (`:2468`). All of it holds the lock the ingress task takes
+  for each inbound part.
+- **68:** `net/capability_parts.rs:2127` and `:2251`. `deliverers` is keyed
+  (stream, era, revision) and both sites filter the whole map. Index it by
+  stream.
+- **69:** `net/mesh.rs:39861`. There is no debounce, and each keep-alive from
+  each origin is a change. The scan holds the fold's read lock, so applies
+  wait. `tool` is a default feature of the SDK and bindings, and `serve_tool`
+  installs `tool.watch`.
+- **70:** `net/mesh.rs:48156` (`relay_announcements`), `:48523` (replay).
+  Retention is the announcement's own signed lifetime. 500 sessions
+  reconnecting to a hub that holds 10,000 origins is 10 million datagrams.
+
+### Storage
+
+| # | Issue | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 71 | Every blob chunk is a Redex file that is never closed | Medium | Memory equal to all chunk bytes touched since start → bounded; six file handles per chunk → bounded | Read |
+| 72 | Asking a holder for a chunk it does not have creates a permanent chunk file there | Easy | Removes a file, three fsyncs and six handles per unknown hash | Read |
+
+- **71:** `net/dataforts/blob/mesh.rs:2634`; `net/redex/manager.rs:194`. A
+  Redex file keeps its whole payload in memory. The adapter's 64-entry handle
+  cache drops only its own reference, and nothing in the blob adapter calls
+  `close_file`. Storing 20 GiB holds about 20 GiB. With a 1,024 handle limit
+  the store stops near 170 chunks. `docs/cli/TRANSFER.md` §7 says peak memory
+  is about one chunk.
+- **72:** `net/dataforts/blob/transfer.rs:504–520`, `net/dataforts/blob/mesh.rs:2922`
+  and `:4179`. Serving and `chunk_exists` probe by opening the file, and
+  opening creates it. Any connected peer can ask for arbitrary hashes, and
+  `on_request` spawns without a limit. With replication on, the open also
+  starts a replication runtime for the hash.
+
+### Authorization
+
+| # | Issue | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 75 | Token-gated publish still verifies a signature per publish when the grant is in the token cache | Medium | 24.6 µs → ~0.3 µs per publish, per cached token | Read; the times are the ranked plan's |
+| 76 | Every `org.call` re-verifies the caller's own credentials: two signatures plus one per cross-org candidate | Medium | 49 µs per call in one organization; 541 µs with 20 candidate providers → ~0 | Read |
+
+- **75:** `net/mesh.rs:50523`; `net/identity/token.rs:1575–1598`. The filter in
+  `candidates_for_action` calls `is_valid_with_skew`, which verifies the
+  signature first (`:385`), for every token in the slot, before it tests scope.
+  `TokenCache::insert` already verified it. See
+  [Effect on the ranked plan](#effect-on-the-ranked-plan).
+- **76:** `sdk/src/org/client.rs:1148–1161`, `sdk/src/org/call.rs:2004–2016`.
+  The credential-cache plan covers the provider's side only. Verify each held
+  credential once and check only its time bounds per call.
+
+### Bindings and the MCP shim
+
+| # | Issue | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 77 | The MCP serve shim handles one request at a time | Medium | N parallel tool calls: N × d → d; one hung tool no longer blocks the rest for up to 120 s | Read |
+| 78 | A Go nRPC handler gets a new OS thread for every inbound call, without limit | Medium | Removes ~25–60 µs per call and bounds the thread count | Estimate |
+| 79 | Python handlers take the GIL on the node's own tokio workers | Medium | Removes worker stalls of ~5 ms each while the GIL is contended | Estimate |
+
+- **77:** `adapters/mcp/src/serve/shim.rs:187–196` awaits `handle_line` inside
+  the read loop. Cancellation notices cannot be read during a call either.
+- **78:** `bindings/go/rpc-ffi/src/handles.rs:255–273`. The comment explains
+  why the blocking pool cannot be used; a bounded pool of plain threads keeps
+  that property.
+- **79:** `bindings/python/src/mesh_rpc.rs:622`. `Python::attach` runs on the
+  async worker before `spawn_blocking`. Those workers also run ingress,
+  heartbeats and retransmits.
+
+### Bus and compute
+
+| # | Issue | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 80 | Default queue sizes: 48 MiB of ring per shard, and back-pressure only after ~2 million queued events per shard | Easy | 768 MiB → ~48 MiB resident on 16 cores; backlog before the first drop 2 million → tens of thousands of events per shard | Read |
+| 81 | MeshOS never forgets a daemon, so every 500 ms tick scans all daemons ever seen | Medium | Stops the growth; ~35 ms per tick at 100,000 accumulated daemons → proportional to live ones | Estimate |
+| 82 | A daemon's observed horizon grows for ever and is re-hashed in full on every event that produces output | Easy | ~50 µs per event at 10,000 origins → ~0 | Estimate |
+
+- **80:** `src/config.rs:67–68` (`ring_buffer_capacity: 1 << 20`),
+  `src/bus.rs:457` (a channel of 1,024 batches of 1,000). A slot is 48 bytes
+  and the ring touches every slot after a million pushes. Back-pressure counts
+  events, not bytes: at 1 KiB events the backlog is ~36 GiB on 16 cores.
+- **81:** `net/behavior/meshos/state.rs:392`; the only removal is the
+  placeholder merge at `:386`. Unregistering sets `Stopped`. Each registration
+  also deep-clones the whole snapshot to read its peers. †
+- **82:** `net/state/horizon.rs:62` (`observe` never removes), `:206`
+  (`encode` hashes every entry), called from `net/compute/host.rs:253`. The
+  result is a 64-bit filter that only gains bits, so it can be kept as a field.
+
+## Medium
+
+| # | Issue and place | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 83 | A poll fetches 2–3× its limit across all shards, discards the excess and fetches it again (`src/consumer/merge.rs:665`) | Medium | 240 events fetched for 100 returned at 16 shards → ~100 | Read |
+| 84 | Each shard's drain task polls on a "100 µs" sleep that really takes 1.2 ms on Linux and 15 ms on Windows (`src/bus.rs:2946`) | Medium | ~830 idle wakeups/s per shard on Linux → 0; first event after idle 1.2 ms sooner (15 ms on Windows) | Measured (the timer) |
+| 85 | Two more unconditional 1 ms timers on every node (`net/mesh.rs:110`, `net/router.rs:1309`) | Easy | ~950 idle wakeups/s per node on Linux → 0 | Measured (the timer) |
+| 86 | Every SDK subscribe is a sleep poll that backs off to 100 ms (`sdk/src/stream.rs:33`, `sdk-ts/src/stream.ts:15`, `sdk-py/src/net_sdk/stream.py:22`) | Medium | Up to 100 ms less on the first event after idle | Read |
+| 87 | The RTC driver waits up to 5 ms with outbound packets queued (`net/rtc/driver.rs:1616`) | Medium | Up to 5 ms less per native → browser packet on a quiet session | Read |
+| 88 | A peer failure scans every subscription on the node (`net/mesh.rs:16753`, `:5744`) | Easy | ~6 s → milliseconds when 10,000 peers with 10 channels each fail | Estimate |
+| 89 | Publish fan-out runs on the caller's task; `max_inflight` adds no parallelism (`net/mesh.rs:50979`) | Medium | 100–200 publishes/s at 1,000 subscribers on one core → scales with cores | Estimate |
+| 90 | The token sweep re-verifies every retained chain every 30 s in one pass (`net/mesh.rs:6160`) | Medium | A 246 ms block per sweep at 10,000 subscriptions → none | Read |
+| 91 | `TokenCache` is never evicted and silently drops inserts at 65,536 slots (`net/identity/token.rs:1097`) | Easy | `install_token` stops being a silent no-op once the cache is full | Read |
+| 92 | Caller reply subscriptions stop at 1,024 (target, service) pairs with no eviction (`net/mesh_rpc.rs:10015`) | Medium | `NoRoute` for every new pair past the cap → idle entries evicted | Read |
+| 93 | Each `org.call` scans the whole scoped store per DISCOVER grant under two node-wide locks (`net/mesh.rs:27552`, `net/behavior/org_scoped_store.rs:1552`) † | Medium | 0.25–0.5 ms per grant per call at a full store → microseconds | Estimate |
+| 94 | Subnet control facts are verified and persisted on the ingress task (`net/mesh.rs:36736`, `net/subnet/floor_store.rs:214`) † | Medium | Removes 2–4 ms of ingress per accepted floor, and a log rewrite that grows with every floor | Estimate |
+| 95 | Blind relay: default socket buffers, a full sweep inline every 5 s, a signature check before the nonce check (`net/traversal/blind_relay.rs:955`, `:850`, `:641`) | Easy | Removes a loss burst every 5 s near the caps; a stale `REGISTER` costs no verify | Estimate |
+| 96 | A replicated blob sends heartbeats per chunk for ever (`net/redex/replication_step.rs:205`) | Medium | ~1,000 packets/s each way per GiB at factor 3 → ~0 once replicated | Read |
+| 97 | The greedy cache's per-channel limit is never applied (`net/dataforts/greedy/runtime.rs:951`) | Easy | A channel holds up to 3 GB instead of 100 MiB | Read |
+| 98 | The retransmit tick costs per peer × map shard, not per stream (`wire/src/session.rs:318`) | Easy | ~19 µs per peer per 25 ms tick on 32 threads, ~77% of a core at 1,000 peers → small | Estimate |
+| 99 | TS and Python typed channels parse every bus event once per subscriber (`sdk-ts/src/channel.ts:174`, `src/consumer/merge.rs:572`) † | Medium | Subscribers × events parses → one per event | Estimate |
+| 100 | MCP search fetches every provider's full catalog on every call (`adapters/mcp/src/serve/mesh_gateway.rs:636`) | Medium | One round trip per provider per search → cached by schema hash | Read |
+| 101 | The adaptive batch size follows the worker's own drain rate (`src/shard/batch.rs:172`) | Medium | Batches stay at 1,000 when a sink takes over 5 ms per batch; up to 5–8× on a slow Redis | Estimate |
+| 102 | `TaskRegistry::reserve` scans the whole table on every A2A submit (`sdk/src/a2a.rs:1268`) | Easy | 4–7 ms per submit at 100 tasks/s → microseconds | Estimate |
+| 103 | `open_stream` allocates a 1,024-slot scheduler queue for every stream, scheduled or not (`net/router.rs:393`) † | Easy | ~115 KiB of churn per stream opened | Estimate |
+
+Notes on these:
+
+- **83:** on JetStream each shard also costs one `info` call, so a poll for 100
+  events at 16 shards is 256 round trips where plan issue 10 counts 101. The
+  cut always falls on the high shards, which starve during catch-up.
+- **84–85:** tokio rounds a sleep up to its 1 ms tick; Windows timers are
+  coarser. The comment at `src/bus.rs:2939` assumes 100 µs. Both loops in 85
+  already wait on a `Notify`.
+- **88:** `roster.remove_peer` has just returned that peer's channels; remove
+  by key.
+- **90, 75:** the signatures of a stored chain cannot go stale; only time and
+  revocation can.
+- **91:** `evict_expired` has no production caller. `insert` returns `Ok(())`
+  when it drops the token.
+- **92:** found by two passes. Entries leave only when the peer fails.
+- **94, 96, 97:** opt-in features (`with_subnet_control_channel`,
+  `with_replication`, `enable_greedy_dataforts`).
+- **98:** each session owns maps with 4 × CPUs shards; `DashMap::iter` locks
+  every shard. The `compact-buffers` build already uses 4. The ranked plan
+  sized issue 34 from a model of the loop that does not include this.
+- **101:** velocity is sampled once per receive, and the worker does not
+  receive while a batch is in flight.
+
+## Low
+
+| # | Issue | Difficulty | Uplift | Evidence |
+|---|---|---|---|---|
+| 104 | Dynamic scaling is on by default, but nothing outside tests starts its monitor (`src/config.rs:72`, `src/bus.rs:531`) | Easy | A few ns per event; the metrics are never read | Read |
+| 105 | Every C ABI call does two `SeqCst` writes on one shared counter (`src/ffi/mod.rs:384`) † | Easy | ~10–20 ns per call; multi-threaded ingest from C stops sharing a cache line | Estimate |
+| 106 | A keep-alive re-signs the origin's whole era and rebuilds its union on every receiver (`wire/src/cap_part/emit.rs:408`) † | Medium | 7–9 ms under the parts lock per keep-alive for an 8,192-entry origin | Estimate |
+| 107 | Per-origin leftovers in the parts plane: a dedup `retain` per failed peer, two sets never pruned (`net/capability_parts.rs:499`, `:1485`) † | Easy | ~0.5 ms per failed peer; tens of bytes leaked per departed peer | Estimate |
+| 108 | A range pull re-hashes the whole event for each 256 KiB window (`net/redex/replication_range.rs:107`) † | Easy | A 4 MiB chunk hashes 64 MiB in total; a 64 MiB event 16 GiB | Read |
+| 109 | Fsync-policy workers call `sync_all` on async workers (`net/redex/file.rs:305`) † | Easy | One worker blocked per busy file under `EveryN`; the default is `Never` | Read |
+| 110 | The Cortex fold reads and folds its whole backlog without yielding (`net/cortex/adapter.rs:959`) † | Easy | A stall the length of the backlog at open | Read |
+| 111 | `open_file` reads and hashes the file while holding a map shard lock (`net/redex/manager.rs:749`) † | Medium | Other opens on that shard wait for the read | Read |
+| 112 | Small migration leaks: one record per migrated-in daemon, one sequence per origin (`net/subprotocol/migration_handler.rs`) † | Easy | Bytes per migration | Read |
+| 113 | Python Deck parses a JSON snapshot every 100 ms; Go nRPC and stream inbox copy each payload twice each way † | Easy | ~0.5 ms per 69 KiB snapshot; under 1 µs per packet | Estimate |
+
+## Effect on the ranked plan
+
+| Plan issue | What this audit found |
+|---|---|
+| 5 (publish authorization, fixed) | The fix covers a chain installed with `set_publish_chain`. A grant held in the `TokenCache`, which is what `Identity::install_token` produces, is still verified on every publish (75). The plan's 0.33 µs was measured on the first path. Not timed here |
+| 14 (parts housekeeping, fixed) | Only the whole-second expiries moved. The repair planner and the prune still walk every origin per pass (67), so "~1.5% of a core at 20,000 origins" is not reached. Not timed here |
+| 34 (retransmit tick) | The cost is per peer × shard as well as per stream (98) |
+| 10 (JetStream fetch per event) | A poll also costs one `info` call per shard and fetches twice what it returns (83) |
+| 43 (MeshOS and Deck snapshots) | The snapshots grow with every daemon ever registered (81) |
+| 3 (replay guard caps, fixed) | A second limit, 64 calls in flight per caller, sits behind it (55) |
+| "Not re-checked" list | Python Deck parsing, Go nRPC and inbox copies, and MCP catalog fingerprints all hold and are small (113, 100). Go dedup is negligible. Deck `BlobsTail` is still unchecked |
+
+## Checked and found fine
+
+So that these are not looked at again without new evidence:
+
+- **Bus:** ring push and pop, shard selection, the striped in-flight counter,
+  batch retries, the flush and shutdown loops, the Redis `MULTI/EXEC` per
+  batch, the JetStream publish window.
+- **Mesh data plane:** the subscriber roster and its per-peer index, the
+  `AuthGuard` probe per subscriber, payload sharing across subscribers, the
+  inbound subprotocol dispatch, stream inboxes (bounded, drop and count).
+- **Control plane:** heartbeat sends, the failure detector's own pass, route and
+  edge sweeps, route withdrawal, the redial supervisor.
+- **Wire:** the replay window (a forward jump over 1,024 resets it and does not
+  kill the session), ack and NACK processing, packet build (one copy, sealed in
+  place), RTC reassembly bounds. There is no in-session rekey.
+- **Capabilities:** the fold's apply, expiry wheel and tag index; `call_service`
+  resolution; the announce side's rate limits; part dedup before verification.
+- **Organizations:** the replay guard after its fix; the revocation store's read
+  path; the scoped relay gate's bounds; `org_stream_registry.rs` and
+  `org_stream_lifecycle.rs` are test models, not production.
+- **Storage and RPC:** Redex reads (binary searches), the new piece-list
+  segment, the replication runtime's bounds, the server's in-flight tables in
+  `cortex/rpc.rs`, the client's pending table.
+- **Compute:** the daemon registry, standby groups (replay log capped at 65,536
+  entries and 64 MiB), migration event buffers, MeshOS rings and queues, the
+  aggregator.
+- **Payments outside issues 4 and 29:** HTTP clients are built once per object;
+  the billing log appends through one cached handle.
+- **No production caller in the tree:** `LoadBalancer`, `MetadataStore`,
+  `ApiRegistry`, `SafetyEnforcer`, `DiffEngine`, `NetRouter::route_packet`, the
+  reconcile loop's pull and start actions.
+
+## Not examined
+
+`net/mod.rs` (the older point-to-point adapter), sensing sweeps (off by
+default), `capability_parts_org.rs`, `mesh_rpc_resilience.rs` (retries and
+hedging), most of the MeshDB executor, `blob_tree.rs`, `cdc.rs`,
+`meshos/ice.rs`, the compute group files, the authority ceremony code in
+`org_authority.rs`, the leaf beyond its timers, Deck rendering and `BlobsTail`.
+
+Two things outside performance were noticed and not verified:
+
+- `net_poll`'s buffer-too-small path (`src/ffi/mod.rs:1325`) assumes the
+  adapter can be read again; a consume-once adapter would lose the page.
+- The default shard count is the local CPU count, so a consumer host with fewer
+  cores than the producer would not poll the upper shards.
+
+## Measurements
+
+Taken 2026-12-19 on a Windows 11 workstation, **dev profile** (no
+optimization), with temporary integration tests that were deleted afterwards.
+Each row is one run. The rates say which path a packet took, not how fast an
+optimized build is.
+
+| Measured | Result |
+|---|---|
+| A UDP socket bound to 127.0.0.1 sending to a non-loopback address | Windows: error 10051. Linux: `EINVAL` |
+| 4 MiB chunk transfer, both nodes bound to 127.0.0.1 | 0.057 s, 71,400 KiB/s |
+| The same, both nodes bound to the machine's LAN address | 6.64 s, 617 KiB/s |
+| 1 MiB chunk transfer, the same pair | 0.014 s against 1.60 s |
+| 1 MiB chunk through a delaying proxy | See the table under issue 53 |
+| In-memory Redex file, 16 MiB retention, 1 MiB appends | Append 4,096 fails at 4.00 GiB and stays failed |
+| `tokio::time::sleep(100 µs)`, mean of 200–500 | Windows 14.9 ms; Linux 1.21 ms |
+| `tokio::time::sleep(1 ms)` | Windows 15.1 ms; Linux 2.11 ms |
+| `tokio::time::sleep(25 ms)` | Windows 31.6 ms; Linux 26.1 ms |
+
+Linux figures are from a `rust:1` container on Docker Desktop (WSL2 kernel
+6.6), release build of a ten-line program.
+
+**Limits.**
+
+- The LAN-address run is one machine with no real latency or loss, so 617 KiB/s
+  is an upper bound for issue 52 on a real link.
+- The proxy for issue 53 inherits Windows timer granularity, so each nominal
+  round trip is 15–30 ms longer than stated. The count of frames sent per frame
+  needed does not depend on that.
+- Every other cost in this document is arithmetic or an estimate. In
+  particular 61, 63, 65, 67–69 and 98 rest on an assumed time per item and
+  should be timed before they are scheduled.

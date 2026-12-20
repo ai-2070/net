@@ -137,7 +137,7 @@ pub struct ScopedToken {
 /// because [`TokenChain`]'s verification checks every link against the
 /// floor for that link's own issuer: revoking the root breaks the
 /// root-issued link, which is the one the root actually signed.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PermissionToken {
     /// Who issued this token.
     pub issuer: EntityId,
@@ -794,7 +794,7 @@ pub const MAX_CHAIN_DEPTH: usize = 8;
 /// is only honored when its root link is signed by an issuer the
 /// channel config names as authoritative (see
 /// `ChannelConfig::token_roots`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenChain {
     /// Root-to-leaf delegation links. Invariant (enforced by
     /// [`Self::verify_authorizes`], not by construction): adjacent

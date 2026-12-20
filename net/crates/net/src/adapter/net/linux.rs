@@ -363,6 +363,29 @@ impl BatchedTransport {
         self.collect_recv_slots(received as usize)
     }
 
+    /// Wait until the socket has something to receive (or an error to report),
+    /// for at most `timeout`. Returns whether it has.
+    ///
+    /// `poll(2)`, so the wait is this call's alone: a blocking receive or
+    /// `SO_RCVTIMEO` would put a mode on a socket that others share.
+    pub fn wait_readable(&self, timeout: std::time::Duration) -> io::Result<bool> {
+        let mut fd = libc::pollfd {
+            fd: self.socket_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `fd` is one valid, exclusively borrowed `pollfd`, and the
+        // count passed is one.
+        let ready = unsafe { libc::poll(&mut fd, 1, millis) };
+        match ready {
+            -1 => Err(io::Error::last_os_error()),
+            0 => Ok(false),
+            _ if fd.revents & libc::POLLNVAL != 0 => Err(io::Error::from_raw_os_error(libc::EBADF)),
+            _ => Ok(true),
+        }
+    }
+
     /// Receive multiple packets, blocking until at least one is available.
     #[allow(dead_code)]
     pub fn recv_batch_blocking(
@@ -947,5 +970,27 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         enable_timestamps(socket.as_raw_fd())
             .expect("SO_TIMESTAMPNS must accept on a fresh DGRAM socket");
+    }
+
+    #[test]
+    fn wait_readable_reports_data_timeouts_and_a_closed_socket() {
+        use std::time::{Duration, Instant};
+        let recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let transport = BatchedTransport::new(recv.as_raw_fd());
+
+        let started = Instant::now();
+        let quiet = transport.wait_readable(Duration::from_millis(30)).unwrap();
+        assert!(!quiet);
+        assert!(started.elapsed() >= Duration::from_millis(25));
+
+        let send = UdpSocket::bind("127.0.0.1:0").unwrap();
+        send.send_to(b"x", recv.local_addr().unwrap()).unwrap();
+        assert!(transport.wait_readable(Duration::from_secs(5)).unwrap());
+
+        // Not an fd any process has open. (Closing a real one would race
+        // other tests for its number.)
+        let closed = BatchedTransport::new(i32::MAX);
+        let error = closed.wait_readable(Duration::from_secs(5)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
     }
 }

@@ -2688,6 +2688,51 @@ impl UnresolvableEndpointRefusals {
     }
 }
 
+/// The most (source, destination) pairs [`ForwardedAppPackets`] counts.
+#[cfg(feature = "webrtc")]
+const MAX_FORWARDED_PAIRS: usize = 16_384;
+
+/// §10 part 2: application packets forwarded per `(src_id, dest_id)`.
+///
+/// `src_id` is read off a routing header the sender wrote, so the number of
+/// distinct pairs is the sender's to choose. Past [`MAX_FORWARDED_PAIRS`] a
+/// new pair is not counted; pairs already held go on counting.
+#[cfg(feature = "webrtc")]
+#[derive(Default)]
+struct ForwardedAppPackets {
+    pairs: DashMap<(u32, u64), u64>,
+    /// `pairs.len()`, which would otherwise lock every shard to ask.
+    held: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "webrtc")]
+impl ForwardedAppPackets {
+    fn count(&self, src_id: u32, dest_id: u64) {
+        let pair = (src_id, dest_id);
+        if let Some(mut forwarded) = self.pairs.get_mut(&pair) {
+            *forwarded += 1;
+            return;
+        }
+        if self.held.load(Ordering::Relaxed) >= MAX_FORWARDED_PAIRS {
+            return;
+        }
+        match self.pairs.entry(pair) {
+            dashmap::mapref::entry::Entry::Occupied(mut held) => *held.get_mut() += 1,
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(1);
+                self.held.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn get(&self, src_id: u32, dest_id: u64) -> u64 {
+        self.pairs
+            .get(&(src_id, dest_id))
+            .map(|forwarded| *forwarded)
+            .unwrap_or(0)
+    }
+}
+
 /// outlives the dispatch call that scheduled it, so it cannot
 /// borrow.
 #[derive(Clone)]
@@ -2728,7 +2773,7 @@ struct DispatchCtx {
     #[cfg(feature = "webrtc")]
     endpoint_unresolvable_refusals: Arc<UnresolvableEndpointRefusals>,
     #[cfg(feature = "webrtc")]
-    forwarded_app_packets: Arc<DashMap<(u32, u64), u64>>,
+    forwarded_app_packets: Arc<ForwardedAppPackets>,
     #[cfg(feature = "webrtc")]
     rtc_reassembly: Arc<super::rtc::RtcReassembly>,
     #[cfg(feature = "webrtc")]
@@ -13984,7 +14029,7 @@ pub struct MeshNode {
     /// blind to `0x0D02`, which it can separate because
     /// `subprotocol_id` is cleartext AAD-authenticated header.
     #[cfg(feature = "webrtc")]
-    forwarded_app_packets: Arc<DashMap<(u32, u64), u64>>,
+    forwarded_app_packets: Arc<ForwardedAppPackets>,
     /// Leaf-fragment reassembly for the RTC ingress (Stage 5 R4).
     ///
     /// A browser leaf fragments anything over one packet and stamps
@@ -15665,6 +15710,12 @@ pub struct MeshNode {
     /// `TokenCache`, so a delegated publisher isn't fail-closed.
     /// Local to the publish path; not threaded into `DispatchCtx`.
     published_chains: Arc<DashMap<ChannelHash, TokenChain>>,
+    /// Per channel, the chain that last passed the FULL publish gate, its
+    /// signatures included. Publishing with exactly that chain again skips
+    /// the signatures and nothing else. It is compared, never presented: the
+    /// candidates still come from `published_chains` and the token cache, so
+    /// removing a chain from those still stops it.
+    publish_verified: DashMap<ChannelHash, TokenChain>,
     /// This node's publish-rate buckets, one per concrete channel whose
     /// config sets [`ChannelConfig::max_rate_pps`](crate::adapter::net::ChannelConfig::max_rate_pps): `(last refill, tokens)`.
     /// Debited by [`MeshNode::publish_many`] (CPOL-03).
@@ -16973,7 +17024,7 @@ impl MeshNode {
             #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
             rtc_restore_pause: Arc::new(super::rtc::RtcInstallPause::default()),
             #[cfg(feature = "webrtc")]
-            forwarded_app_packets: Arc::new(DashMap::new()),
+            forwarded_app_packets: Arc::new(ForwardedAppPackets::default()),
             #[cfg(feature = "webrtc")]
             rtc_reassembly: Arc::new(super::rtc::RtcReassembly::new()),
             #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
@@ -17395,6 +17446,7 @@ impl MeshNode {
             subscriber_chains,
             subscription_generations,
             published_chains: Arc::new(DashMap::new()),
+            publish_verified: DashMap::new(),
             channel_publish_rate: DashMap::new(),
             auth_guard: Arc::new(AuthGuard::new()),
             unregistered_warned: Arc::new(AtomicBool::new(false)),
@@ -33621,9 +33673,8 @@ impl MeshNode {
                             .and_then(protocol::NetHeader::from_bytes)
                             .map(|h| h.subprotocol_id);
                         if inner_sub != Some(super::rtc::SUBPROTOCOL_RTC_SIGNAL) {
-                            *ctx.forwarded_app_packets
-                                .entry((routing_header.src_id, routing_header.dest_id))
-                                .or_insert(0) += 1;
+                            ctx.forwarded_app_packets
+                                .count(routing_header.src_id, routing_header.dest_id);
                         } else if let Some(stats) = ctx.rtc_stats.as_ref() {
                             stats.note_signal_forwarded();
                         }
@@ -40246,6 +40297,17 @@ impl MeshNode {
         self.published_chains.insert(channel.hash(), chain);
     }
 
+    /// Remember that `chain` passed the full publish gate for a channel.
+    /// Bounded by starting over: a node publishing on more token-gated
+    /// channels than this pays a signature check more often, nothing else.
+    fn note_publish_verified(&self, channel: ChannelHash, chain: &TokenChain) {
+        const MAX_VERIFIED_CHANNELS: usize = 4_096;
+        if self.publish_verified.len() >= MAX_VERIFIED_CHANNELS {
+            self.publish_verified.clear();
+        }
+        self.publish_verified.insert(channel, chain.clone());
+    }
+
     /// Install a MANAGED publish chain for `channel`: one per channel.
     /// Installing the identical chain again is a no-op; a DIFFERENT chain
     /// already installed is refused (never silently overwritten), so a
@@ -41894,8 +41956,9 @@ impl MeshNode {
         router: &dyn super::redex::ReplicationInboundRouter,
     ) {
         use super::redex::{
-            Inbound, SyncHeartbeat, SyncNack, SyncRequest, SyncResponse, DISPATCH_SYNC_HEARTBEAT,
-            DISPATCH_SYNC_NACK, DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE,
+            Inbound, SyncHeartbeat, SyncNack, SyncRangePart, SyncRangeRequest, SyncRequest,
+            SyncResponse, DISPATCH_SYNC_HEARTBEAT, DISPATCH_SYNC_NACK, DISPATCH_SYNC_RANGE_PART,
+            DISPATCH_SYNC_RANGE_REQUEST, DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE,
         };
         if payload.len() < 3 {
             return;
@@ -41945,7 +42008,27 @@ impl MeshNode {
                 ),
                 Err(_) => return,
             },
-            // Reserved range `0x24..0x2F` lands here when a future
+            DISPATCH_SYNC_RANGE_REQUEST => match SyncRangeRequest::from_bytes(payload) {
+                Ok(msg) => (
+                    msg.channel_id,
+                    Inbound::SyncRangeRequest {
+                        from: from_node,
+                        msg,
+                    },
+                ),
+                Err(_) => return,
+            },
+            DISPATCH_SYNC_RANGE_PART => match SyncRangePart::from_bytes(payload) {
+                Ok(msg) => (
+                    msg.channel_id,
+                    Inbound::SyncRangePart {
+                        from: from_node,
+                        msg,
+                    },
+                ),
+                Err(_) => return,
+            },
+            // Reserved range `0x26..0x2F` lands here when a future
             // peer uses a code we haven't taught yet — silently
             // drop per the opaque-forwarding contract from
             // `SUBPROTOCOLS.md`.
@@ -45980,10 +46063,7 @@ impl MeshNode {
     /// construction.
     #[cfg(feature = "webrtc")]
     pub fn forwarded_app_packets(&self, src_id: u32, dest_id: u64) -> u64 {
-        self.forwarded_app_packets
-            .get(&(src_id, dest_id))
-            .map(|e| *e.value())
-            .unwrap_or(0)
+        self.forwarded_app_packets.get(src_id, dest_id)
     }
 
     /// Test-only: send a routed envelope addressed to
@@ -50469,14 +50549,36 @@ impl MeshNode {
                     }
                 };
                 let gate = |chain: Option<&TokenChain>| {
-                    cfg.can_publish(
+                    if let Some(chain) = chain {
+                        let seen = self
+                            .publish_verified
+                            .get(&publish_hash)
+                            .is_some_and(|verified| verified.value() == chain);
+                        if seen {
+                            return cfg.can_publish_presigned(
+                                &self_caps,
+                                &self_entity,
+                                publish_hash,
+                                chain,
+                                revocation,
+                                skew,
+                            );
+                        }
+                    }
+                    let permitted = cfg.can_publish(
                         &self_caps,
                         &self_entity,
                         publish_hash,
                         chain,
                         revocation,
                         skew,
-                    )
+                    );
+                    if permitted && cfg.token_required() {
+                        if let Some(chain) = chain {
+                            self.note_publish_verified(publish_hash, chain);
+                        }
+                    }
+                    permitted
                 };
                 // No candidate at all still runs the gate once with
                 // `None`: an untokened channel with only `publish_caps`
@@ -53696,17 +53798,10 @@ impl MeshNode {
     /// by ascending NodeId. Reads the capability fold; no broadcast.
     pub fn find_replica_candidates(&self, channel_id: &[u8; 32]) -> Vec<u64> {
         let tag = Self::replica_candidate_tag(channel_id);
-        let mut nodes: Vec<u64> = self.capability_fold.with_state(|state| {
-            let mut seen = std::collections::BTreeSet::new();
-            for entry in state.entries.values() {
-                if entry.payload.tags.iter().any(|t| *t == tag) {
-                    seen.insert(entry.node_id);
-                }
-            }
-            seen.into_iter().collect()
-        });
-        nodes.sort_unstable();
-        nodes
+        let nodes: std::collections::BTreeSet<u64> = self
+            .capability_fold
+            .with_state_and_index(|_, index| index.nodes_with_tag(&tag).collect());
+        nodes.into_iter().collect()
     }
 
     /// Annotate the local capability set with a `heat:<hex>=<rate>`
@@ -65156,6 +65251,7 @@ mod replication_dispatch_tests {
             tail_seq: 42,
             role: ReplicaRole::Leader,
             wall_clock_ms: 0,
+            features: 0,
         };
         let payload = hb.to_bytes();
         let router = RecorderRouter::default();
@@ -65271,6 +65367,7 @@ mod replication_dispatch_tests {
             tail_seq: 0,
             role: ReplicaRole::Leader,
             wall_clock_ms: 0,
+            features: 0,
         };
         let mut payload = hb.to_bytes();
         payload[0] = 0x00;
@@ -65291,6 +65388,7 @@ mod replication_dispatch_tests {
             tail_seq: 0,
             role: ReplicaRole::Leader,
             wall_clock_ms: 0,
+            features: 0,
         };
         let payload = hb.to_bytes();
         let router = RecorderRouter::default();

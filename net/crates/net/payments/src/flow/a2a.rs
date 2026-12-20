@@ -902,6 +902,20 @@ impl A2aPurchaseStore {
             .collect())
     }
 
+    /// The live attempts and the retained evidence of superseded
+    /// incarnations, from **one** load, each still in its own class. The
+    /// class is the map the record was read out of, so neither a concurrent
+    /// write nor two equal records can blur it.
+    pub async fn attempts_by_class(
+        &self,
+    ) -> Result<(Vec<PurchaseAttempt>, Vec<PurchaseAttempt>), StoreError> {
+        let file: A2aPurchaseFile = load_json(&self.path).await?;
+        Ok((
+            file.attempts.into_values().collect(),
+            file.superseded.into_values().collect(),
+        ))
+    }
+
     /// Only the retained evidence of superseded incarnations — which
     /// rows close through [`Self::transition_superseded`] rather than
     /// [`Self::transition`]. A key can hold both classes at once, and
@@ -1902,6 +1916,14 @@ impl A2aCallerFlow {
     /// operator (or a binding) reads back to name one exactly.
     pub async fn attempts(&self) -> Result<Vec<PurchaseAttempt>, StoreError> {
         self.store.attempts().await
+    }
+
+    /// [`Self::attempts`] and [`Self::retained_attempts`] from one read of
+    /// the store: `(live, retained)`.
+    pub async fn attempts_by_class(
+        &self,
+    ) -> Result<(Vec<PurchaseAttempt>, Vec<PurchaseAttempt>), StoreError> {
+        self.store.attempts_by_class().await
     }
 
     /// Only the retained evidence of superseded incarnations — the rows

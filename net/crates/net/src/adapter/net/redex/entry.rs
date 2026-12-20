@@ -141,6 +141,17 @@ impl RedexEntry {
         Some(out)
     }
 
+    /// How many payload bytes this entry stands for. Not `payload_len`, which
+    /// in an inline entry holds the payload's last four bytes.
+    #[inline]
+    pub fn payload_size(&self) -> u32 {
+        if self.is_inline() {
+            INLINE_PAYLOAD_SIZE as u32
+        } else {
+            self.payload_len
+        }
+    }
+
     /// Encode to the 20-byte little-endian wire format.
     ///
     /// `#[inline(always)]` per perf #70 — called in the inner loop

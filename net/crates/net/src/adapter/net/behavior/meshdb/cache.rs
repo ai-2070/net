@@ -56,6 +56,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::planner::ExecutionPlan;
@@ -128,8 +129,9 @@ impl CacheKey {
 /// One cached query result.
 #[derive(Clone, Debug)]
 pub struct CachedResult {
-    /// Materialized rows in stream order.
-    pub rows: Vec<ResultRow>,
+    /// Materialized rows in stream order. Shared: a hit clones this entry
+    /// under the cache's lock, which must not copy the rows there.
+    pub rows: Arc<[ResultRow]>,
     /// When the entry was inserted. Combined with the policy's
     /// `ttl` to decide expiry.
     pub inserted_at: Instant,
@@ -159,7 +161,12 @@ impl CachedResult {
     /// bookkeeping calls to `approx_bytes()` are cheap. See the
     /// `approx_bytes` field doc for the rationale.
     #[inline]
-    pub fn new(rows: Vec<ResultRow>, inserted_at: Instant, policy: CachePolicy) -> Self {
+    pub fn new(
+        rows: impl Into<Arc<[ResultRow]>>,
+        inserted_at: Instant,
+        policy: CachePolicy,
+    ) -> Self {
+        let rows = rows.into();
         let approx_bytes = compute_approx_bytes(&rows);
         Self {
             rows,
@@ -474,7 +481,7 @@ impl LruInner {
         // reused or the cache cleared, so an evicted or expired
         // result stayed resident outside the byte accounting
         // (BUG_AUDIT_2026_11_14 MDB-08).
-        self.nodes[idx].value.rows = Vec::new();
+        self.nodes[idx].value.rows = Arc::from([]);
         self.nodes[idx].bytes = 0;
         self.free.push(idx);
     }
@@ -528,6 +535,20 @@ mod tests {
             plan_hash: plan,
             capability_version: version,
         }
+    }
+
+    /// A hit runs under the cache's one lock, so it must hand out the rows
+    /// it holds rather than copy them there.
+    #[test]
+    fn a_hit_shares_the_stored_rows() {
+        let cache = LruResultCache::new(4, 1 << 20);
+        let stored = make_result(make_rows(100), CachePolicy::Permanent);
+        let rows = Arc::clone(&stored.rows);
+        cache.insert(key(1, 1), stored);
+        let first = cache.get(&key(1, 1)).expect("hit");
+        let second = cache.get(&key(1, 1)).expect("hit");
+        assert!(Arc::ptr_eq(&first.rows, &rows));
+        assert!(Arc::ptr_eq(&second.rows, &rows));
     }
 
     #[test]
@@ -632,7 +653,7 @@ mod tests {
         let g = cache.inner.lock();
         g.free
             .iter()
-            .map(|&idx| g.nodes[idx].value.rows.capacity())
+            .map(|&idx| g.nodes[idx].value.rows.len())
             .sum()
     }
 

@@ -184,11 +184,11 @@ async fn handshake_and_start(server: &Mesh, caller: &Mesh) {
 /// cannot reopen a used proof (`behavior/org_admission.rs:605-614`).
 /// Nothing an in-process bench admits ever expires during the run, so the
 /// guard grows monotonically with the call count and the SHIPPED per-caller
-/// ceiling (`DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER` = 4096) denies call
-/// 4097 with `AdmissionDenied`.
+/// ceiling (`DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER` = 65,536) denies the
+/// next call with `AdmissionDenied`.
 ///
 /// That bound is real production behavior, not a bench artifact — one
-/// caller identity gets 4096 protected calls per ~5 min against one
+/// caller identity gets 65,536 protected calls per ~5 min against one
 /// provider — but it is a hard stop for a Criterion loop that issues tens
 /// of thousands. Raising it here keeps the measurement on the admission
 /// path instead of on the guard filling up. Entries are allocated on
@@ -211,10 +211,9 @@ fn bench_replay_config() -> AdmissionReplayConfig {
 
 /// One `Mesh` around a hand-built `MeshNodeConfig`.
 ///
-/// `MeshBuilder` exposes no seam for the admission-replay ceilings (see
-/// [`BENCH_REPLAY_ENTRIES_PER_CALLER`]) and none for pinning a known
-/// `EntityKeypair`, both of which [`Pair::protected`] needs — the caller's
-/// node identity must BE the proof subject. So the protected pair goes
+/// `MeshBuilder` exposes no seam for pinning a known `EntityKeypair`, which
+/// [`Pair::protected`] needs — the caller's node identity must BE the proof
+/// subject. So the protected pair goes
 /// through `MeshNode::new` + `Mesh::from_node_arc`, the same public seam
 /// the SDK's own live org tests use (`sdk/src/org/tests_live.rs:176-222`).
 /// Every other knob is copied from `MeshBuilder::build`

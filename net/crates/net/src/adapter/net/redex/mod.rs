@@ -39,6 +39,7 @@ mod replication_election;
 mod replication_heartbeat;
 mod replication_metrics;
 mod replication_placement;
+mod replication_range;
 mod replication_router;
 mod replication_runtime;
 mod replication_state;
@@ -59,10 +60,12 @@ pub use index::{IndexOp, IndexStart, RedexIndex};
 pub use manager::{Redex, ReplicationChannelStatus};
 pub use ordered::OrderedAppender;
 pub use replication::{
-    ChannelId, ReplicaRole, SyncEvent, SyncHeartbeat, SyncNack, SyncNackError, SyncRequest,
-    SyncResponse, WireError as ReplicationWireError, DISPATCH_REPLICA_SYNC_RESERVED_END,
-    DISPATCH_SYNC_HEARTBEAT, DISPATCH_SYNC_NACK, DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE,
-    SUBPROTOCOL_REDEX, SYNC_HEARTBEAT_SIZE, SYNC_NACK_DETAIL_MAX, SYNC_REQUEST_SIZE,
+    ChannelId, ReplicaRole, SyncEvent, SyncHeartbeat, SyncNack, SyncNackError, SyncRangePart,
+    SyncRangeRequest, SyncRequest, SyncResponse, WireError as ReplicationWireError,
+    DISPATCH_REPLICA_SYNC_RESERVED_END, DISPATCH_SYNC_HEARTBEAT, DISPATCH_SYNC_NACK,
+    DISPATCH_SYNC_RANGE_PART, DISPATCH_SYNC_RANGE_REQUEST, DISPATCH_SYNC_REQUEST,
+    DISPATCH_SYNC_RESPONSE, SUBPROTOCOL_REDEX, SYNC_FEATURE_RANGES, SYNC_HEARTBEAT_SIZE,
+    SYNC_NACK_DETAIL_MAX, SYNC_RANGE_PART_MAX_BYTES, SYNC_RANGE_REQUEST_SIZE, SYNC_REQUEST_SIZE,
     SYNC_REQUEST_SIZE_V2_CLASS, SYNC_REQUEST_SIZE_V3_DIGEST,
 };
 pub use replication_budget::{BandwidthBudget, BACKGROUND_STARVE_WINDOW_DEFAULT};

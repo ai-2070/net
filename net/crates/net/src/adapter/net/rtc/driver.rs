@@ -1465,6 +1465,7 @@ async fn driver_loop(
     let Some(sockets) = table.sockets.as_ref() else {
         return;
     };
+    let mut claims = Claims::default();
     let mut buf = vec![0u8; RECV_BUF];
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1651,6 +1652,7 @@ async fn driver_loop(
                 receive(
                     &config,
                     sessions,
+                    &mut claims,
                     arrived,
                     sockets,
                     &transport,
@@ -2145,6 +2147,58 @@ async fn answer_binding_request(socket: &UdpSocket, datagram: &[u8], source: Soc
     true
 }
 
+/// Which session last claimed traffic from each address.
+///
+/// Asking every session about every datagram made an anchor's receive cost
+/// grow with its sessions. Once a connection is up its data comes from one
+/// address, so the session that claimed the last datagram from there is asked
+/// first. It IS asked: a stale entry costs one question, never a misroute.
+///
+/// STUN always asks every session. A connectivity check names its session by
+/// its credentials, and a check for a new session may come from an address an
+/// old one still claims.
+#[derive(Default)]
+struct Claims {
+    by_source: HashMap<SocketAddr, u32>,
+}
+
+impl Claims {
+    /// Entries kept before starting over. Only a claimed address gets one.
+    const MAX: usize = 4_096;
+
+    /// The session among `slots` that `accepts` this datagram.
+    fn claimant(
+        &mut self,
+        source: SocketAddr,
+        datagram: &[u8],
+        mut slots: impl Iterator<Item = u32>,
+        accepts: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
+        // RFC 7983: a first byte of 0 to 3 is STUN.
+        let stun = datagram.first().is_none_or(|b| *b < 4);
+        if !stun {
+            if let Some(slot) = self.by_source.get(&source).copied() {
+                if accepts(slot) {
+                    return Some(slot);
+                }
+            }
+        }
+        let found = slots.find(|slot| accepts(*slot));
+        match found {
+            Some(slot) => {
+                if self.by_source.len() >= Self::MAX {
+                    self.by_source.clear();
+                }
+                self.by_source.insert(source, slot);
+            }
+            None => {
+                self.by_source.remove(&source);
+            }
+        }
+        found
+    }
+}
+
 /// Route one datagram: STUN first (it is not str0m's), then the
 /// session that claims it.
 #[expect(
@@ -2154,6 +2208,7 @@ async fn answer_binding_request(socket: &UdpSocket, datagram: &[u8], source: Soc
 async fn receive(
     config: &RtcConfig,
     sessions: &mut HashMap<u32, Session>,
+    claims: &mut Claims,
     arrived: &RtcSocket,
     sockets: &RtcSockets,
     transport: &Arc<RtcTransport>,
@@ -2223,10 +2278,9 @@ async fn receive(
         None
     };
 
-    let target = sessions
-        .iter()
-        .find(|(_, s)| s.rtc.accepts(&input))
-        .map(|(slot, _)| *slot);
+    let target = claims.claimant(source, datagram, sessions.keys().copied(), |slot| {
+        sessions.get(&slot).is_some_and(|s| s.rtc.accepts(&input))
+    });
     let Some(slot) = target else {
         if config.serve_stun && stun::is_binding_request(datagram) {
             // A binding request carrying USERNAME that NO session
@@ -2621,6 +2675,50 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    /// Data from a known address asks one session, STUN asks them all, and a
+    /// remembered session that no longer claims the address is replaced.
+    #[test]
+    fn a_known_address_asks_only_the_session_that_claimed_it() {
+        use std::cell::{Cell, RefCell};
+        let from: SocketAddr = ANCHOR.parse().expect("addr");
+        let (data, stun) = ([23u8, 0, 0], [0u8, 1, 0]);
+        let mut claims = Claims::default();
+        let owners = RefCell::new(vec![7u32]);
+        let asked = Cell::new(0);
+        let accepts = |slot: u32| {
+            asked.set(asked.get() + 1);
+            owners.borrow().contains(&slot)
+        };
+        let mut ask = |bytes: &[u8]| {
+            asked.set(0);
+            let found = claims.claimant(from, bytes, 0..10, accepts);
+            (found, asked.get())
+        };
+        assert_eq!(ask(&data), (Some(7), 8), "first seen: in order");
+        assert_eq!(ask(&data), (Some(7), 1), "then at once");
+
+        // A new session's check arrives from the same address.
+        *owners.borrow_mut() = vec![3, 7];
+        assert_eq!(ask(&stun), (Some(3), 4), "STUN never takes the shortcut");
+        assert_eq!(ask(&data), (Some(3), 1));
+
+        *owners.borrow_mut() = vec![9];
+        assert_eq!(ask(&data), (Some(9), 11), "the old claimant, then all");
+        owners.borrow_mut().clear();
+        assert_eq!(ask(&data), (None, 11));
+        assert_eq!(ask(&data), (None, 10), "and nobody is remembered");
+    }
+
+    #[test]
+    fn remembered_addresses_are_bounded() {
+        let mut claims = Claims::default();
+        for port in 0..=Claims::MAX as u16 {
+            let from = SocketAddr::from(([10, 0, 0, 1], port));
+            assert_eq!(claims.claimant(from, &[23], 0..1, |_| true), Some(0));
+            assert!(claims.by_source.len() <= Claims::MAX);
+        }
+    }
 
     const ANCHOR: &str = "10.99.0.2:7101";
     const CLIENT: &str = "10.99.0.12:40000";

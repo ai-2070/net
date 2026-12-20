@@ -1283,6 +1283,10 @@ impl MeshBlobAdapter {
             drop(lifecycle_guard);
             self.release_hash_lifecycle(&hash, lifecycle);
             swept = swept.saturating_add(1);
+            // Deleting is blocking file I/O and the loop need not wait for
+            // anything else, so a long sweep would keep this worker from its
+            // other tasks. No lock is held here.
+            tokio::task::yield_now().await;
         }
         self.metrics.record_gc_swept(swept);
         Ok(swept)
@@ -1742,8 +1746,9 @@ impl MeshBlobAdapter {
                             // PERF_AUDIT §6.5 — striper now holds
                             // Bytes; `Bytes::from(Vec<u8>)` is O(1)
                             // (takes ownership of the Vec's buffer).
-                            if let Some(closed) =
-                                striper.push_chunk(bytes::Bytes::from(chunk_bytes), cref)?
+                            if let Some(closed) = striper
+                                .push_chunk_offloaded(bytes::Bytes::from(chunk_bytes), cref)
+                                .await?
                             {
                                 flush_stripe(self, closed, &mut builder, &mut data_chunk_count)
                                     .await?;
@@ -1759,8 +1764,9 @@ impl MeshBlobAdapter {
                     self.store_chunk_prehashed(&chunk_hash, &chunk_bytes)
                         .await?;
                     let cref = ChunkRefV3::data(chunk_hash, chunk_bytes.len() as u32);
-                    if let Some(closed) =
-                        striper.push_chunk(bytes::Bytes::from(chunk_bytes), cref)?
+                    if let Some(closed) = striper
+                        .push_chunk_offloaded(bytes::Bytes::from(chunk_bytes), cref)
+                        .await?
                     {
                         flush_stripe(self, closed, &mut builder, &mut data_chunk_count).await?;
                     }
@@ -1783,7 +1789,10 @@ impl MeshBlobAdapter {
                         // refcount-shared with us; the pre-fix
                         // `.to_vec()` was a full ~1-16 MiB memcpy per
                         // CDC chunk. `chunk_bytes.clone()` is O(1).
-                        if let Some(closed) = striper.push_chunk(chunk_bytes.clone(), cref)? {
+                        if let Some(closed) = striper
+                            .push_chunk_offloaded(chunk_bytes.clone(), cref)
+                            .await?
+                        {
                             flush_stripe(self, closed, &mut builder, &mut data_chunk_count).await?;
                         }
                     }
@@ -1796,7 +1805,10 @@ impl MeshBlobAdapter {
                         .await?;
                     let cref = ChunkRefV3::data(chunk_hash, chunk_bytes.len() as u32);
                     // PERF_AUDIT §6.5 — refcount bump, no memcpy.
-                    if let Some(closed) = striper.push_chunk(chunk_bytes.clone(), cref)? {
+                    if let Some(closed) = striper
+                        .push_chunk_offloaded(chunk_bytes.clone(), cref)
+                        .await?
+                    {
                         flush_stripe(self, closed, &mut builder, &mut data_chunk_count).await?;
                     }
                 }
@@ -2745,6 +2757,72 @@ impl MeshBlobAdapter {
         result
     }
 
+    /// [`BlobAdapter::store`] for a `blob` the caller has just computed from
+    /// exactly these `bytes` ([`chunk_payload`]), so that they are not hashed
+    /// a second time. In-crate only, for the reason given on
+    /// [`Self::store_chunk_prehashed`].
+    pub(crate) async fn store_prehashed(
+        &self,
+        blob: &BlobRef,
+        bytes: &Bytes,
+    ) -> Result<(), BlobError> {
+        match blob {
+            BlobRef::Small { hash, .. } => self.store_chunk_prehashed(hash, bytes).await?,
+            BlobRef::Manifest { chunks, .. } => self.store_manifest_chunks(chunks, bytes).await?,
+            BlobRef::Tree { .. } => return self.store(blob, bytes).await,
+        }
+        self.metrics.record_store(bytes.len() as u64);
+        Ok(())
+    }
+
+    /// Store the chunks `bytes` consists of, in `chunks`' order. The caller
+    /// has verified each hash and size against `bytes`.
+    ///
+    /// Chunks are content-addressed so order doesn't matter;
+    /// `buffer_unordered(N)` drives up to N writes in flight.
+    async fn store_manifest_chunks(
+        &self,
+        chunks: &[ChunkRef],
+        bytes: &Bytes,
+    ) -> Result<(), BlobError> {
+        use futures::StreamExt;
+        const MANIFEST_STORE_CONCURRENCY: usize = 16;
+        let mut offset = 0usize;
+        let mut items: Vec<([u8; 32], Bytes)> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let end = offset.saturating_add(chunk.size as usize);
+            if end > bytes.len() {
+                return Err(BlobError::Backend(
+                    "mesh blob: manifest chunks overrun the payload".to_owned(),
+                ));
+            }
+            items.push((chunk.hash, bytes.slice(offset..end)));
+            offset = end;
+        }
+        let mut futs = futures::stream::iter(items.into_iter().map(
+            |(hash, chunk): ([u8; 32], Bytes)| async move {
+                self.store_chunk_prehashed(&hash, &chunk).await
+            },
+        ))
+        .buffer_unordered(MANIFEST_STORE_CONCURRENCY);
+        // Drain the stream fully — don't short-circuit on the first error.
+        // Per cubic-dev-ai code review: `store_chunk` registers a per-hash
+        // entry in `in_flight_stores` on entry and removes it after the inner
+        // store_chunk_locked completes (success or error). Dropping a
+        // buffered future mid-flight skips that cleanup and leaks the entry
+        // until a subsequent `store_chunk` for the same hash happens to evict
+        // it. The fix is to await every started future and surface only the
+        // first error; in-flight stores then run their own cleanup paths
+        // normally.
+        let mut first_err: Option<BlobError> = None;
+        while let Some(result) = futs.next().await {
+            if let Err(e) = result {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     /// The per-hash lifecycle lock: stores, the GC sweep's deletion and
     /// `delete_chunk` hold it (BLOB-04). Created lazily.
     fn hash_lifecycle(&self, hash: &[u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
@@ -3488,74 +3566,13 @@ impl BlobAdapter for MeshBlobAdapter {
                         )));
                     }
                 }
-                // Parallel chunk store with bounded concurrency. Chunks
-                // are content-addressed so order doesn't matter;
-                // `buffer_unordered(N)` drives up to N writes in flight,
-                // and the surrounding loop drains the stream fully (it
-                // does NOT short-circuit on first `Err` — see drain
-                // comment below). Closure captures owned `Bytes` slices
-                // refcounted from one `Bytes::copy_from_slice(bytes)`
-                // upload-side copy, because a borrowed `&[u8]` shape
-                // can't unify across `buffer_unordered`'s closure HRTB.
-                use bytes::Bytes;
-                use futures::StreamExt;
-                const MANIFEST_STORE_CONCURRENCY: usize = 16;
-                let bytes_arc = Bytes::copy_from_slice(bytes);
-                let bytes_origin = bytes.as_ptr() as usize;
-                let store_items: Vec<([u8; 32], Bytes)> = recomputed_chunks
-                    .iter()
-                    .map(|(rc, chunk_bytes)| {
-                        // SAFETY-style invariant (sound under the
-                        // public chunk_payload contract): every
-                        // `chunk_bytes` slice points into `bytes`
-                        // because `chunk_payload(bytes)` produces
-                        // borrows into its own input. The offset
-                        // is therefore a valid index into
-                        // `bytes_arc`.
-                        let offset = chunk_bytes.as_ptr() as usize - bytes_origin;
-                        let end = offset + chunk_bytes.len();
-                        (rc.hash, bytes_arc.slice(offset..end))
-                    })
-                    .collect();
                 // Trusted: `chunk_payload` produces (hash, &bytes)
                 // pairs where hash = blake3(bytes), and the verify
                 // loop above already asserted hash equality between
                 // the recomputed chunks and the declared manifest
                 // entries. Skip the per-chunk verify pass. (§6.2)
-                let mut futs = futures::stream::iter(store_items.into_iter().map(
-                    |(hash, chunk): ([u8; 32], Bytes)| async move {
-                        self.store_chunk_prehashed(&hash, &chunk).await
-                    },
-                ))
-                .buffer_unordered(MANIFEST_STORE_CONCURRENCY);
-                // Drain the stream fully — don't short-circuit on
-                // the first error. Per cubic-dev-ai code review:
-                // `store_chunk` registers a per-hash entry in
-                // `in_flight_stores` on entry and removes it after
-                // the inner store_chunk_locked completes (success
-                // or error). Dropping a buffered future mid-flight
-                // skips that cleanup and leaks the entry until a
-                // subsequent `store_chunk` for the same hash
-                // happens to evict it. The fix is to await every
-                // started future and surface only the first error;
-                // in-flight stores then run their own cleanup
-                // paths normally. We still preserve "first error
-                // wins" so the caller observes the same failure
-                // they would have under the legacy `result?;`
-                // shape — just without the leaked entries.
-                let mut first_err: Option<BlobError> = None;
-                while let Some(result) = futs.next().await {
-                    if let Err(e) = result {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-                if let Some(e) = first_err {
-                    Err(e)
-                } else {
-                    Ok(())
-                }
+                self.store_manifest_chunks(chunks, &Bytes::copy_from_slice(bytes))
+                    .await
             }
             BlobRef::Tree { .. } => {
                 // Tree-shaped publish lands in Phase A3
@@ -4179,8 +4196,8 @@ impl MeshBlobAdapter {
     ///
     /// Iterates `BlobRef::Small` as a single chunk; iterates
     /// `BlobRef::Manifest` over every `ChunkRef`. Each chunk's
-    /// underlying `RedexFile::sync` runs sequentially — the call
-    /// order is stable but partial-progress on error means some
+    /// underlying `RedexFile::sync` runs on the blocking pool, several
+    /// at a time, so partial progress on error means some
     /// chunks may have been flushed before the failure point.
     /// Surface as `BlobError::Backend` for the operator to
     /// retry / inspect.
@@ -4201,21 +4218,35 @@ impl MeshBlobAdapter {
                 ));
             }
         };
-        for hash in hashes {
-            let channel = Self::chunk_channel(&hash);
-            // `get_file` returns `None` if no file is registered;
-            // a sync of a not-yet-stored chunk is a layering bug,
-            // surface a typed error.
-            let file = self.redex.get_file(&channel).ok_or_else(|| {
-                BlobError::NotFound(format!(
-                    "mesh blob: chunk {} not stored locally — sync_blob \
-                     requires prior store",
-                    hex32(&hash)
-                ))
-            })?;
-            file.sync()
-                .map_err(|e| BlobError::Backend(format!("mesh blob: chunk sync: {}", e)))?;
-        }
+        // `get_file` returns `None` if no file is registered; a sync of a
+        // not-yet-stored chunk is a layering bug, surfaced as a typed error
+        // before anything is synced.
+        let files = hashes
+            .iter()
+            .map(|hash| {
+                self.redex
+                    .get_file(&Self::chunk_channel(hash))
+                    .ok_or_else(|| {
+                        BlobError::NotFound(format!(
+                            "mesh blob: chunk {} not stored locally — sync_blob \
+                             requires prior store",
+                            hex32(hash)
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Each sync is three fsyncs, ~2 ms a chunk: on the blocking pool, and
+        // several at once, since the files are independent.
+        use futures::TryStreamExt;
+        const CONCURRENT_SYNCS: usize = 8;
+        futures::stream::iter(files.into_iter().map(Ok))
+            .try_for_each_concurrent(CONCURRENT_SYNCS, |file| async move {
+                tokio::task::spawn_blocking(move || file.sync())
+                    .await
+                    .map_err(|e| BlobError::Backend(format!("mesh blob: chunk sync task: {e}")))?
+                    .map_err(|e| BlobError::Backend(format!("mesh blob: chunk sync: {e}")))
+            })
+            .await?;
         Ok(())
     }
 }
@@ -8352,5 +8383,52 @@ mod tests {
             1,
             "the deferred stripe is registered once the deletion is over"
         );
+    }
+
+    /// Chunks sync several at a time; one that cannot still fails the whole
+    /// call, whichever one it is, and a retry covers them all.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn sync_blob_fails_when_any_one_chunk_cannot_sync() {
+        use super::super::blob_ref::{ChunkRef, Encoding};
+
+        let dir = std::env::temp_dir().join(format!(
+            "net-sync-blob-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let redex = Arc::new(Redex::new().with_persistent_dir(&dir));
+        let adapter = MeshBlobAdapter::new("sync-blob", redex).with_persistent(true);
+        let full = BLOB_CHUNK_SIZE_BYTES as usize;
+        let chunks = [vec![1u8; full], vec![2u8; full], vec![3u8; 100]];
+        let mut refs = Vec::new();
+        for chunk in &chunks {
+            let hash: [u8; 32] = blake3::hash(chunk).into();
+            let one = BlobRef::small("mesh://chunk", hash, chunk.len() as u64);
+            adapter.store(&one, chunk).await.unwrap();
+            refs.push(ChunkRef {
+                hash,
+                size: chunk.len() as u32,
+            });
+        }
+        let file = |n: usize| {
+            let channel = MeshBlobAdapter::chunk_channel(&refs[n].hash);
+            adapter.redex.get_file(&channel).expect("stored")
+        };
+        let blob = BlobRef::manifest("mesh://all", Encoding::Replicated, refs.clone()).unwrap();
+        adapter.sync_blob(&blob).await.unwrap();
+        for n in 0..refs.len() {
+            file(n).fail_next_syncs_for_test(1);
+            let failed = adapter.sync_blob(&blob).await;
+            assert!(
+                matches!(failed, Err(BlobError::Backend(_))),
+                "chunk {n}: {failed:?}"
+            );
+            adapter.sync_blob(&blob).await.expect("the retry");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

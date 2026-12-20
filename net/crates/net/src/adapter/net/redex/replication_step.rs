@@ -33,7 +33,7 @@
 
 use std::time::Instant;
 
-use super::replication::{ChannelId, ReplicaRole, SyncHeartbeat, SyncRequest};
+use super::replication::{ChannelId, ReplicaRole, SyncHeartbeat, SyncRequest, SYNC_FEATURE_RANGES};
 
 /// Default `chunk_max` carried on every replica-issued
 /// [`SyncRequest`] — 256 KiB. Sized so a healthy replica stays
@@ -217,6 +217,7 @@ pub fn tick(inputs: TickInputs<'_>) -> StepOutcome {
                 tail_seq: inputs.tail_seq,
                 role: inputs.current_role,
                 wall_clock_ms: inputs.wall_clock_ms,
+                features: SYNC_FEATURE_RANGES,
             },
         });
     }
@@ -242,12 +243,10 @@ pub fn tick(inputs: TickInputs<'_>) -> StepOutcome {
     // tail_seq exceeds our local tail, issue a SyncRequest so the
     // catch-up helper can advance us. REPL-07: also when the log has
     // not been verified against this leader yet, whatever the tails. One request per lagging
-    // tick; if a response is already in flight the replica's
-    // `apply_sync_response` will advance the tail and the next
-    // tick re-evaluates. Repeated requests within a flight window
-    // are bounded by the heartbeat cadence — typically 500 ms —
-    // and the leader's bandwidth budget rejects with
-    // `Backpressure` if it can't keep up.
+    // tick, and the runtime drops it while one it sent moments ago is
+    // still in flight: from there on each chunk that lands asks for the
+    // next (`continue_catchup`). The leader's bandwidth budget rejects
+    // with `Backpressure` if it can't keep up.
     if inputs.current_role == ReplicaRole::Replica {
         // R-15: filter out a misrouted self-as-leader heartbeat
         // before emitting a SyncRequest. The tracker normally

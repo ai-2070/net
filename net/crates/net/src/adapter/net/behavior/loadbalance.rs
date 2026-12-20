@@ -6,7 +6,7 @@
 //! - Load metrics collection and aggregation
 //! - Adaptive load balancing based on real-time conditions
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -322,6 +322,11 @@ impl EndpointState {
     /// `ArcSwap::load + score` — no lock, no clone.
     fn load_score(&self) -> f64 {
         self.metrics.load().load_score()
+    }
+
+    /// One metric off the current snapshot, without cloning it.
+    fn avg_response_time_ms(&self) -> f64 {
+        self.metrics.load().avg_response_time_ms
     }
 
     fn is_enabled(&self) -> bool {
@@ -800,6 +805,10 @@ pub struct LoadBalancer {
     failed_selections: AtomicU64,
     /// Consistent hash ring (node_id -> virtual nodes)
     hash_ring: DashMap<u64, NodeId>,
+    /// `hash_ring` sorted by position, built by the first consistent-hash
+    /// selection after a membership change and shared until the next one.
+    /// `None` is "rebuild". Written only under `membership_lock`.
+    sorted_ring: ArcSwapOption<Vec<(u64, NodeId)>>,
     /// Virtual nodes per endpoint for consistent hashing
     virtual_nodes: u32,
 }
@@ -816,6 +825,7 @@ impl LoadBalancer {
             total_selections: AtomicU64::new(0),
             failed_selections: AtomicU64::new(0),
             hash_ring: DashMap::with_shard_amount(HASH_RING_SHARDS),
+            sorted_ring: ArcSwapOption::empty(),
             virtual_nodes: 150,
         }
     }
@@ -848,6 +858,7 @@ impl LoadBalancer {
         // (endpoint absent => no prior vnodes, under `membership_lock`)
         // lets a fresh add skip the full-ring stale-vnode sweep.
         self.add_to_hash_ring(node_id, was_present);
+        self.sorted_ring.store(None);
         self.rebuild_endpoint_list();
     }
 
@@ -855,6 +866,7 @@ impl LoadBalancer {
     pub fn remove_endpoint(&self, node_id: &NodeId) {
         let _guard = self.membership_lock.lock();
         self.remove_from_hash_ring(node_id);
+        self.sorted_ring.store(None);
         if let Some((_, state)) = self.endpoints.remove(node_id) {
             // Flag the shared EndpointState so an in-flight selector reading a
             // pre-rebuild snapshot treats it as unavailable (see field doc).
@@ -875,6 +887,31 @@ impl LoadBalancer {
             .map(|e| Arc::clone(e.value()))
             .collect();
         self.endpoint_list.store(Arc::new(list));
+    }
+
+    /// The ring sorted by position. DashMap iteration order is arbitrary,
+    /// and consistent hashing needs the smallest key >= hash. Sorting it per
+    /// selection cost 239 µs at 50 endpoints, so it is sorted once per
+    /// membership change, and only if this strategy asks.
+    fn sorted_ring(&self) -> Arc<Vec<(u64, NodeId)>> {
+        if let Some(ring) = self.sorted_ring.load_full() {
+            return ring;
+        }
+        // Under the membership lock no add/remove can change the ring between
+        // the walk and the store, so a stale ring is never left behind.
+        let _guard = self.membership_lock.lock();
+        if let Some(ring) = self.sorted_ring.load_full() {
+            return ring;
+        }
+        let mut ring: Vec<(u64, NodeId)> = self
+            .hash_ring
+            .iter()
+            .map(|entry| (*entry.key(), *entry.value()))
+            .collect();
+        ring.sort_unstable_by_key(|&(k, _)| k);
+        let ring = Arc::new(ring);
+        self.sorted_ring.store(Some(Arc::clone(&ring)));
+        ring
     }
 
     /// Update endpoint health
@@ -1385,15 +1422,7 @@ impl LoadBalancer {
         if let Some(key) = key {
             let hash = self.hash_key(key);
 
-            // Collect and sort hash ring entries — DashMap iteration order is
-            // arbitrary, but consistent hashing requires finding the smallest
-            // key >= hash.
-            let mut ring: Vec<(u64, NodeId)> = self
-                .hash_ring
-                .iter()
-                .map(|entry| (*entry.key(), *entry.value()))
-                .collect();
-            ring.sort_unstable_by_key(|&(k, _)| k);
+            let ring = self.sorted_ring();
 
             // Binary search for the first key >= hash
             let idx = ring.partition_point(|&(k, _)| k < hash);
@@ -1424,9 +1453,8 @@ impl LoadBalancer {
         let state = endpoints
             .iter()
             .min_by(|a, b| {
-                a.metrics()
-                    .avg_response_time_ms
-                    .total_cmp(&b.metrics().avg_response_time_ms)
+                a.avg_response_time_ms()
+                    .total_cmp(&b.avg_response_time_ms())
             })
             .unwrap();
 
@@ -3156,6 +3184,50 @@ mod tests {
     /// leak its previous hash-ring vnodes. Pre-fix `add_endpoint`
     /// inserted a fresh ~`virtual_nodes` set without removing the
     /// node's existing vnodes, leaking ~150 ring entries per re-add.
+    /// The sorted ring is built once per membership change, and a selection
+    /// after a change never reads the ring from before it.
+    #[test]
+    fn consistent_hash_shares_one_sorted_ring_per_membership() {
+        let lb = LoadBalancer::with_strategy(Strategy::ConsistentHash);
+        let node = |n: u8| {
+            let mut id = [0u8; 32];
+            id[0] = n;
+            id
+        };
+        for n in 1..=4 {
+            lb.add_endpoint(Endpoint::new(node(n)));
+        }
+        assert!(lb.sorted_ring.load().is_none(), "built on first use");
+
+        // Against the definition: the first position >= the key's hash.
+        let expect = |lb: &LoadBalancer, key: &str| {
+            let hash = lb.hash_key(key);
+            let at_or_after = lb.hash_ring.iter().filter(|e| *e.key() >= hash);
+            let slot = at_or_after.map(|e| *e.key()).min();
+            let slot = slot.unwrap_or_else(|| lb.hash_ring.iter().map(|e| *e.key()).min().unwrap());
+            *lb.hash_ring.get(&slot).unwrap().value()
+        };
+        let check = |lb: &LoadBalancer| {
+            for i in 0..200 {
+                let key = format!("key-{i}");
+                let ctx = RequestContext::new().with_routing_key(key.clone());
+                assert_eq!(lb.select(&ctx).unwrap().node_id, expect(lb, &key));
+            }
+        };
+        check(&lb);
+        let ring = lb.sorted_ring();
+        check(&lb);
+        assert!(Arc::ptr_eq(&ring, &lb.sorted_ring()), "shared, not rebuilt");
+
+        lb.remove_endpoint(&node(2));
+        check(&lb);
+        lb.add_endpoint(Endpoint::new(node(9)));
+        check(&lb);
+        assert!(!Arc::ptr_eq(&ring, &lb.sorted_ring()));
+        assert!(lb.sorted_ring().iter().any(|(_, n)| *n == node(9)));
+        assert!(lb.sorted_ring().iter().all(|(_, n)| *n != node(2)));
+    }
+
     #[test]
     fn cr15_readd_endpoint_does_not_leak_hash_ring_vnodes() {
         let lb = LoadBalancer::with_strategy(Strategy::ConsistentHash);

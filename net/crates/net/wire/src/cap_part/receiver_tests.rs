@@ -1696,3 +1696,73 @@ fn a_missing_revision_is_overdue_at_the_pace_it_flowed_holes_first() {
     };
     assert_eq!(lone.overdue(500, 500, 5_000), Some(lone.clone()));
 }
+
+/// Entries expire on whole unix seconds, so the walk over every stream runs
+/// on the first tick of a second and not again until the next. Walking it on
+/// every 50 ms tick cost 15 ms a pass at 20,000 origins.
+#[test]
+fn the_stream_sweep_runs_once_per_unix_second() {
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    let t = now();
+    let node = body("node", 100);
+    for part in emit(
+        ERA,
+        0,
+        &[EntryRecord::upsert(EntryKind::NODE, "", &node)],
+        EXPIRY,
+    ) {
+        assert_eq!(deliver(&mut rx, &part, t), PartVerdict::Accepted);
+    }
+    rx.tick(t);
+    rx.take_events();
+
+    // Age the entry behind the receiver's back: only a walk can notice.
+    rx.age_entries_for_test();
+    for ms in [50, 500, 950] {
+        rx.tick(later(t, ms));
+        assert_eq!(held_ids(&rx), vec![""], "no walk within the second");
+    }
+    rx.tick(later(t, 1_000));
+    assert!(held_ids(&rx).is_empty(), "the next second walks");
+    assert_eq!(
+        removed(&rx.take_events()),
+        vec![(String::new(), RemovalReason::Expired)]
+    );
+
+    // A clock stepped back is another second, so it walks too.
+    for part in emit(
+        ERA,
+        0,
+        &[EntryRecord::upsert(EntryKind::NODE, "", &node)],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, t);
+    }
+    rx.age_entries_for_test();
+    rx.tick(t);
+    assert!(held_ids(&rx).is_empty(), "a backward step walks");
+}
+
+/// The real deadline still holds to the tick: the first tick at or after an
+/// entry's expiry removes it.
+#[test]
+fn an_entry_leaves_on_the_first_tick_of_its_expiry_second() {
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    let t = now();
+    let node = body("node", 100);
+    for part in emit(
+        ERA,
+        0,
+        &[EntryRecord::upsert(EntryKind::NODE, "", &node)],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, t);
+    }
+    let deadline = u64::from(EXPIRY) * 1_000 - t.unix_ms;
+    for ms in [deadline - 1_000, deadline - 50, deadline - 1] {
+        rx.tick(later(t, ms));
+        assert_eq!(held_ids(&rx), vec![""]);
+    }
+    rx.tick(later(t, deadline));
+    assert!(held_ids(&rx).is_empty());
+}

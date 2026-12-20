@@ -1123,12 +1123,10 @@ fn emit_admission_denial(
 /// actually removed; `None` (the overwhelming common case) means "dispatch the
 /// original inbound" with zero decode or re-encode.
 ///
-/// The raw-bytes prefilter keeps this off the hot path: the header NAME appears
-/// verbatim in the postcard-encoded request iff some header carries it, so the
-/// absence of those bytes is a definitive skip. A rare coincidental match inside
-/// a request body only triggers a wasted decode that finds no such HEADER and
-/// returns `None` — never an incorrect rewrite (the removal is header-name
-/// scoped). Only genuinely admission-bearing frames pay the decode/re-encode.
+/// The prefilter keeps this off the hot path: it walks the header names in
+/// place and never looks at the body, so it costs the same for an 8 KB request
+/// as for an empty one. Only genuinely admission-bearing frames pay the
+/// decode/re-encode, and the removal is header-name scoped.
 fn strip_public_admission_header(inbound: &RpcInboundEvent) -> Option<RpcInboundEvent> {
     // REQUEST-only (Kyra #47 final): only the initial REQUEST carries request
     // headers. A CANCEL / control frame for an already-dispatched call has no
@@ -1141,10 +1139,8 @@ fn strip_public_admission_header(inbound: &RpcInboundEvent) -> Option<RpcInbound
         Some(meta) if meta.dispatch == DISPATCH_RPC_REQUEST => {}
         _ => return None,
     }
-    let needle = ORG_ADMISSION_HEADER.as_bytes();
-    if inbound.payload.len() < RPC_FRAME_BODY_OFFSET
-        || !inbound.payload.windows(needle.len()).any(|w| w == needle)
-    {
+    let request = inbound.payload.get(RPC_FRAME_BODY_OFFSET..)?;
+    if !crate::adapter::net::cortex::rpc::request_names_header(request, ORG_ADMISSION_HEADER) {
         return None;
     }
     let mut req = RpcRequestPayload::decode(inbound.payload.slice(RPC_FRAME_BODY_OFFSET..)).ok()?;
@@ -1193,10 +1189,10 @@ async fn ingest_relayed_org_revocations(mesh: &Arc<MeshNode>, inbound: &RpcInbou
     use crate::adapter::net::behavior::org_revocation_relay::{
         decode_relay_header, ORG_REVOCATIONS_HEADER,
     };
-    let needle = ORG_REVOCATIONS_HEADER.as_bytes();
-    if inbound.payload.len() < RPC_FRAME_BODY_OFFSET
-        || !inbound.payload.windows(needle.len()).any(|w| w == needle)
-    {
+    let Some(request) = inbound.payload.get(RPC_FRAME_BODY_OFFSET..) else {
+        return;
+    };
+    if !crate::adapter::net::cortex::rpc::request_names_header(request, ORG_REVOCATIONS_HEADER) {
         return;
     }
     let Ok(req) = RpcRequestPayload::decode(inbound.payload.slice(RPC_FRAME_BODY_OFFSET..)) else {
@@ -2333,6 +2329,69 @@ struct CachedReplyChannel {
     name: ChannelName,
     hash: ChannelHash,
     stream_id: u64,
+}
+
+/// The reply channel of each caller of one served service: a response, or
+/// each chunk of one, looks it up instead of formatting, validating and
+/// hashing the name again.
+struct ReplyChannels {
+    service: String,
+    /// The serve verb, for the log.
+    verb: &'static str,
+    /// Keyed by the wire-claimed `caller_origin`, so bounded: a flood of
+    /// crafted origins must not grow memory, and a miss only rebuilds.
+    by_caller: BoundedLru<u64, CachedReplyChannel>,
+}
+
+impl ReplyChannels {
+    fn new(service: &str, verb: &'static str) -> Self {
+        Self {
+            service: service.to_string(),
+            verb,
+            by_caller: BoundedLru::new(),
+        }
+    }
+
+    /// `None`, and a warning, when the service's name makes no valid channel.
+    fn get(&self, caller_origin: u64) -> Option<CachedReplyChannel> {
+        if let Some(cached) = self.by_caller.get(caller_origin) {
+            return Some(cached);
+        }
+        let name = format!("{}.replies.{caller_origin:016x}", self.service);
+        let name = match ChannelName::new(&name) {
+            Ok(name) => name,
+            Err(e) => {
+                tracing::warn!(error = %e, channel = %name, verb = self.verb,
+                    "rpc: invalid reply channel name");
+                return None;
+            }
+        };
+        let id = ChannelId::new(name.clone());
+        let reply = CachedReplyChannel {
+            hash: id.hash(),
+            stream_id: MeshNode::publish_stream_id(&id),
+            name,
+        };
+        self.by_caller.insert(caller_origin, reply.clone());
+        Some(reply)
+    }
+}
+
+/// `EventMeta ‖ response`, with room for [`prepare_response_to_caller`] to
+/// insert the route without allocating again.
+fn response_frame(server_origin: u64, call_id: u64, response: &RpcResponsePayload) -> Bytes {
+    let meta = EventMeta::new(
+        crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE,
+        0,
+        server_origin,
+        call_id,
+        0,
+    );
+    let len = EVENT_META_SIZE + response.encoded_len();
+    let mut frame = Vec::with_capacity(len + RPC_ROUTE_V1_SIZE);
+    frame.extend_from_slice(&meta.to_bytes());
+    response.encode_into(&mut frame);
+    Bytes::from(frame)
 }
 
 // ============================================================================
@@ -4786,12 +4845,10 @@ fn prepare_response_to_caller(
     #[cfg_attr(not(feature = "webrtc"), allow(unused_mut))]
     let mut fragmented = EventMeta::from_bytes(&payload)
         .is_some_and(|meta| meta.dispatch == crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE)
-        && RpcResponsePayload::decode(payload.slice(EVENT_META_SIZE..)).is_ok_and(|response| {
-            response
-                .headers
-                .iter()
-                .any(|(name, _)| name == crate::adapter::net::cortex::rpc::large_response::HEADER)
-        });
+        && crate::adapter::net::cortex::rpc::response_names_header(
+            &payload[EVENT_META_SIZE..],
+            crate::adapter::net::cortex::rpc::large_response::HEADER,
+        );
     // OA2-E0.2: every server→caller frame (RESPONSE / DEADLINE /
     // REQUEST_GRANT / STREAM_GRANT built for the reply channel)
     // funnels through here, so insert the RpcRouteV1 discriminator —
@@ -5768,25 +5825,10 @@ impl MeshNode {
         // does the `.await` publish. A `tokio::spawn` per response cost
         // ~1–2 µs of scheduling on a wake-bound path; a channel send is a
         // fraction of that, and the drainer amortizes the wakeup.
-        let service_for_emit = service.to_string();
         let server_origin = self.identity_origin_hash();
         let origin_node_cache_for_emit = Arc::clone(&origin_node_cache);
-        // §8b reply-channel cache: the reply channel name is
-        // `<service>.replies.<caller_origin:016x>` — deterministic from
-        // `(service, caller_origin)`, and `service` is fixed for this
-        // `serve_rpc`, so it varies only by `caller_origin`. `ChannelName` is
-        // `Arc<str>`, so a cache hit is an Arc bump; this removes the per-
-        // response `format!` String + `ChannelName::new` (`Arc<str>`) allocation
-        // (and the per-call `service.clone()`) the emit closure used to pay on
-        // every response. Keyed by the wire-claimed `caller_origin` and so
-        // bounded the same way as `origin_node_cache` above — an
-        // `BoundedLru`, not an unbounded map, so a crafted-origin flood
-        // can't amplify server memory (a miss just rebuilds the name).
-        // PERF_AUDIT §3.10 — cache the triple (name, hash, stream_id)
-        // per caller_origin so the per-response drainer doesn't
-        // recompute xxh3 + publish_stream_id on every send.
-        let reply_channel_cache: Arc<BoundedLru<u64, CachedReplyChannel>> =
-            Arc::new(BoundedLru::new());
+        // §8b reply-channel cache: see [`ReplyChannels`].
+        let reply_channels = ReplyChannels::new(service, "serve_rpc");
         // §8a response drainer channel. Bounded like the inbound channel; a
         // full channel means the drainer can't keep up, so we drop (the
         // caller times out) rather than block the fold.
@@ -5809,56 +5851,19 @@ impl MeshNode {
                         .get((from_node, caller_origin, call_id))
                         .map(|(node, _session)| node)
                 };
-                // Resolve the reply channel from cache (Arc bump on hit; one
-                // `format!` + `ChannelName::new` the first time we see a caller).
-                let cached = match reply_channel_cache.get(caller_origin) {
-                    Some(c) => c,
-                    None => {
-                        let name = format!("{service_for_emit}.replies.{caller_origin:016x}");
-                        match ChannelName::new(&name) {
-                            Ok(channel_name) => {
-                                // Compute hash + stream_id ONCE per caller_origin
-                                // and stash them alongside the name.
-                                let channel_id = ChannelId::new(channel_name.clone());
-                                let triple = CachedReplyChannel {
-                                    hash: channel_id.hash(),
-                                    stream_id: MeshNode::publish_stream_id(&channel_id),
-                                    name: channel_name,
-                                };
-                                reply_channel_cache.insert(caller_origin, triple.clone());
-                                triple
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, channel = %name,
-                                "rpc serve_rpc: invalid reply channel name");
-                                return;
-                            }
-                        }
-                    }
+                let Some(reply) = reply_channels.get(caller_origin) else {
+                    return;
                 };
-                // Build the RESPONSE event envelope (24-byte meta + encoded
-                // payload) synchronously — pure CPU, no await — then hand it to
-                // the drainer.
-                let meta = EventMeta::new(
-                    crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE,
-                    0,
-                    server_origin,
-                    call_id,
-                    0,
-                );
-                let mut buf = Vec::with_capacity(EVENT_META_SIZE + 64);
-                buf.extend_from_slice(&meta.to_bytes());
-                resp.encode_into(&mut buf);
                 if resp_tx
                     .try_send(RpcResponseJob {
                         caller_origin,
                         call_id,
                         session_id,
                         target_hint,
-                        reply_channel: cached.name,
-                        reply_channel_hash: cached.hash,
-                        reply_stream_id: cached.stream_id,
-                        payload: Bytes::from(buf),
+                        reply_channel: reply.name,
+                        reply_channel_hash: reply.hash,
+                        reply_stream_id: reply.stream_id,
+                        payload: response_frame(server_origin, call_id, &resp),
                     })
                     .is_err()
                 {
@@ -6382,15 +6387,15 @@ impl MeshNode {
         let origin_node_cache: RpcOriginNodeCache = Arc::new(BoundedLru::new());
 
         let mesh_for_emit = Arc::clone(self);
-        let service_for_emit = service.to_string();
         let server_origin = self.identity_origin_hash();
         let origin_node_cache_for_emit = Arc::clone(&origin_node_cache);
+        let reply_channels = ReplyChannels::new(service, "serve_rpc_streaming");
         // Async emit so the streaming fold's pump can `.await` each
         // publish — guarantees per-call chunk ordering on the wire.
         let emit: RpcAsyncResponseEmitter =
             Arc::new(move |from_node, caller_origin, call_id, resp| {
                 let mesh = Arc::clone(&mesh_for_emit);
-                let service = service_for_emit.clone();
+                let reply = reply_channels.get(caller_origin);
                 let cached = origin_node_cache_for_emit.get((from_node, caller_origin, call_id));
                 // The record's real receiving incarnation (R2-A); `0` only
                 // when the bounded route cache already evicted the entry
@@ -6414,34 +6419,15 @@ impl MeshNode {
                 }
                 let terminal_jobs = terminal_jobs_for_emit.clone();
                 Box::pin(async move {
-                    let reply_channel_name = format!("{service}.replies.{caller_origin:016x}");
-                    let reply_channel = match ChannelName::new(&reply_channel_name) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::warn!(error = %e, channel = %reply_channel_name,
-                                "rpc serve_rpc_streaming: invalid reply channel name");
-                            return false;
-                        }
+                    let Some(CachedReplyChannel {
+                        name: reply_channel,
+                        hash: reply_channel_hash,
+                        stream_id: reply_stream_id,
+                    }) = reply
+                    else {
+                        return false;
                     };
-                    let meta = EventMeta::new(
-                        crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE,
-                        0,
-                        server_origin,
-                        call_id,
-                        0,
-                    );
-                    let mut buf = Vec::with_capacity(EVENT_META_SIZE + 64);
-                    buf.extend_from_slice(&meta.to_bytes());
-                    resp.encode_into(&mut buf);
-                    // PERF_AUDIT §3.10: compute hash + stream_id at the
-                    // call site. These legacy streaming paths don't yet
-                    // cache the triple via `BoundedLru<u64, CachedReplyChannel>`;
-                    // wiring them up is a follow-up — for now the
-                    // compute happens here per response, same as the
-                    // pre-fix in-function shape.
-                    let reply_channel_id = ChannelId::new(reply_channel.clone());
-                    let reply_channel_hash = reply_channel_id.hash();
-                    let reply_stream_id = MeshNode::publish_stream_id(&reply_channel_id);
+                    let frame = response_frame(server_origin, call_id, &resp);
                     // §2.8 / contract 5: a PROTECTED terminal rides the
                     // bounded `RpcResponseJob` drainer (the seam that makes
                     // `Sent` / `Refused` / `Unreachable` separately
@@ -6463,7 +6449,7 @@ impl MeshNode {
                                 reply_channel,
                                 reply_channel_hash,
                                 reply_stream_id,
-                                payload: Bytes::from(buf),
+                                payload: frame,
                             };
                             if jobs.try_send(job).is_err() {
                                 tracing::warn!(
@@ -6488,7 +6474,7 @@ impl MeshNode {
                         &reply_channel,
                         reply_channel_hash,
                         reply_stream_id,
-                        Bytes::from(buf),
+                        frame,
                         response_fallback,
                     )
                     .await
@@ -6936,13 +6922,13 @@ impl MeshNode {
         // one RESPONSE per call (no per-call ordering concern that
         // would require an async-await between chunks).
         let emit_resp_mesh = Arc::clone(&mesh_for_emit);
-        let emit_resp_service = service_for_emit.clone();
+        let reply_channels = ReplyChannels::new(service, "serve_rpc_client_stream");
         let origin_node_cache_for_emit = Arc::clone(&origin_node_cache);
         let emit_resp: RpcResponseEmitter =
             Arc::new(move |from_node, session_id, caller_origin, call_id, resp| {
                 let _ = session_id;
                 let mesh = Arc::clone(&emit_resp_mesh);
-                let service = emit_resp_service.clone();
+                let reply = reply_channels.get(caller_origin);
                 let cached = origin_node_cache_for_emit.get((from_node, caller_origin, call_id));
                 // The record's real receiving incarnation (R2-A); `0` only
                 // when the bounded route cache already evicted the entry
@@ -6963,34 +6949,15 @@ impl MeshNode {
                 origin_node_cache_for_emit.remove((from_node, caller_origin, call_id));
                 let terminal_jobs = terminal_jobs_for_emit.clone();
                 tokio::spawn(async move {
-                    let reply_channel_name = format!("{service}.replies.{caller_origin:016x}");
-                    let reply_channel = match ChannelName::new(&reply_channel_name) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::warn!(error = %e, channel = %reply_channel_name,
-                                "rpc serve_rpc_client_stream: invalid reply channel name");
-                            return;
-                        }
+                    let Some(CachedReplyChannel {
+                        name: reply_channel,
+                        hash: reply_channel_hash,
+                        stream_id: reply_stream_id,
+                    }) = reply
+                    else {
+                        return;
                     };
-                    let meta = EventMeta::new(
-                        crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE,
-                        0,
-                        server_origin,
-                        call_id,
-                        0,
-                    );
-                    let mut buf = Vec::with_capacity(EVENT_META_SIZE + 64);
-                    buf.extend_from_slice(&meta.to_bytes());
-                    resp.encode_into(&mut buf);
-                    // PERF_AUDIT §3.10: compute hash + stream_id at the
-                    // call site. These legacy streaming paths don't yet
-                    // cache the triple via `BoundedLru<u64, CachedReplyChannel>`;
-                    // wiring them up is a follow-up — for now the
-                    // compute happens here per response, same as the
-                    // pre-fix in-function shape.
-                    let reply_channel_id = ChannelId::new(reply_channel.clone());
-                    let reply_channel_hash = reply_channel_id.hash();
-                    let reply_stream_id = MeshNode::publish_stream_id(&reply_channel_id);
+                    let frame = response_frame(server_origin, call_id, &resp);
                     // §2.8 / contract 5: a PROTECTED call's single response
                     // IS its terminal — it rides the bounded `RpcResponseJob`
                     // drainer with the record's REAL `session_id` and the
@@ -7006,7 +6973,7 @@ impl MeshNode {
                             reply_channel,
                             reply_channel_hash,
                             reply_stream_id,
-                            payload: Bytes::from(buf),
+                            payload: frame,
                         };
                         if jobs.try_send(job).is_err() {
                             tracing::warn!(
@@ -7029,7 +6996,7 @@ impl MeshNode {
                         &reply_channel,
                         reply_channel_hash,
                         reply_stream_id,
-                        Bytes::from(buf),
+                        frame,
                         response_fallback,
                     )
                     .await
@@ -7593,12 +7560,12 @@ impl MeshNode {
         // because the response side is multi-fire (same rationale
         // as serve_rpc_streaming).
         let emit_resp_mesh = Arc::clone(&mesh_for_emit);
-        let emit_resp_service = service_for_emit.clone();
+        let reply_channels = ReplyChannels::new(service, "serve_rpc_duplex");
         let origin_node_cache_for_emit = Arc::clone(&origin_node_cache);
         let emit_resp: RpcAsyncResponseEmitter =
             Arc::new(move |from_node, caller_origin, call_id, resp| {
                 let mesh = Arc::clone(&emit_resp_mesh);
-                let service = emit_resp_service.clone();
+                let reply = reply_channels.get(caller_origin);
                 let cached = origin_node_cache_for_emit.get((from_node, caller_origin, call_id));
                 // The record's real receiving incarnation (R2-A); `0` only
                 // when the bounded route cache already evicted the entry
@@ -7622,34 +7589,15 @@ impl MeshNode {
                 }
                 let terminal_jobs = terminal_jobs_for_emit.clone();
                 Box::pin(async move {
-                    let reply_channel_name = format!("{service}.replies.{caller_origin:016x}");
-                    let reply_channel = match ChannelName::new(&reply_channel_name) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::warn!(error = %e, channel = %reply_channel_name,
-                                "rpc serve_rpc_duplex: invalid reply channel name");
-                            return false;
-                        }
+                    let Some(CachedReplyChannel {
+                        name: reply_channel,
+                        hash: reply_channel_hash,
+                        stream_id: reply_stream_id,
+                    }) = reply
+                    else {
+                        return false;
                     };
-                    let meta = EventMeta::new(
-                        crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE,
-                        0,
-                        server_origin,
-                        call_id,
-                        0,
-                    );
-                    let mut buf = Vec::with_capacity(EVENT_META_SIZE + 64);
-                    buf.extend_from_slice(&meta.to_bytes());
-                    resp.encode_into(&mut buf);
-                    // PERF_AUDIT §3.10: compute hash + stream_id at the
-                    // call site. These legacy streaming paths don't yet
-                    // cache the triple via `BoundedLru<u64, CachedReplyChannel>`;
-                    // wiring them up is a follow-up — for now the
-                    // compute happens here per response, same as the
-                    // pre-fix in-function shape.
-                    let reply_channel_id = ChannelId::new(reply_channel.clone());
-                    let reply_channel_hash = reply_channel_id.hash();
-                    let reply_stream_id = MeshNode::publish_stream_id(&reply_channel_id);
+                    let frame = response_frame(server_origin, call_id, &resp);
                     // §2.8 / contract 5: a PROTECTED terminal rides the
                     // bounded `RpcResponseJob` drainer (the SS terminal
                     // path's verbatim disposition semantics) with the
@@ -7664,7 +7612,7 @@ impl MeshNode {
                                 reply_channel,
                                 reply_channel_hash,
                                 reply_stream_id,
-                                payload: Bytes::from(buf),
+                                payload: frame,
                             };
                             if jobs.try_send(job).is_err() {
                                 tracing::warn!(
@@ -7689,7 +7637,7 @@ impl MeshNode {
                         &reply_channel,
                         reply_channel_hash,
                         reply_stream_id,
-                        Bytes::from(buf),
+                        frame,
                         response_fallback,
                     )
                     .await
@@ -8549,8 +8497,28 @@ impl MeshNode {
         service: &str,
         request_headers: &[(String, Vec<u8>)],
     ) -> Result<Vec<u64>, RpcError> {
-        let mut candidates = self.find_service_nodes(service);
-        if candidates.is_empty() {
+        let candidates = self.service_candidates(service, request_headers, None)?;
+        Ok(candidates.into_iter().map(|(node, _)| node).collect())
+    }
+
+    /// [`Self::service_nodes_for_call`], each node with whether its
+    /// announcement lets `caller` execute the service, read together.
+    fn service_candidates(
+        &self,
+        service: &str,
+        request_headers: &[(String, Vec<u8>)],
+        caller: Option<u64>,
+    ) -> Result<Vec<(u64, bool)>, RpcError> {
+        // A call that names no selector is narrowed by none.
+        let selectors = ServiceSelector::from_headers(request_headers);
+        let selector_tags: Vec<String> = selectors.iter().map(|s| s.tag(service)).collect();
+        let found = crate::adapter::net::behavior::fold::capability_bridge::service_candidates(
+            self.capability_fold(),
+            &format!("nrpc:{service}"),
+            &selector_tags,
+            caller,
+        );
+        if found.serving == 0 {
             return Err(RpcError::NoRoute {
                 target: 0,
                 reason: format!(
@@ -8559,26 +8527,19 @@ impl MeshNode {
                 ),
             });
         }
-        // A call that names no selector skips this and is routed exactly
-        // as before.
-        let selectors = ServiceSelector::from_headers(request_headers);
-        if !selectors.is_empty() {
-            let serving = candidates.len();
-            let matching = self.find_service_nodes_matching(service, &selectors);
-            candidates.retain(|node_id| matching.contains(node_id));
-            if candidates.is_empty() {
-                let wanted: Vec<String> = selectors.iter().map(ToString::to_string).collect();
-                return Err(RpcError::NoRoute {
-                    target: 0,
-                    reason: format!(
-                        "{SELECTOR_MISMATCH_REASON}: {serving} node(s) advertise \
-                         `nrpc:{service}`, none with {}",
-                        wanted.join(" and "),
-                    ),
-                });
-            }
+        if found.nodes.is_empty() {
+            let wanted: Vec<String> = selectors.iter().map(ToString::to_string).collect();
+            return Err(RpcError::NoRoute {
+                target: 0,
+                reason: format!(
+                    "{SELECTOR_MISMATCH_REASON}: {} node(s) advertise \
+                     `nrpc:{service}`, none with {}",
+                    found.serving,
+                    wanted.join(" and "),
+                ),
+            });
         }
-        Ok(candidates)
+        Ok(found.nodes)
     }
 
     /// The candidate set every service-name call routes over (S2a): the
@@ -8594,7 +8555,9 @@ impl MeshNode {
         service: &str,
         opts: &CallOptions,
     ) -> Result<Vec<u64>, RpcError> {
-        let mut candidates = self.service_nodes_for_call(service, &opts.request_headers)?;
+        // A protected call is not judged by the announcement (see below).
+        let caller = opts.org_proof_intent.is_none().then(|| self.node_id());
+        let mut candidates = self.service_candidates(service, &opts.request_headers, caller)?;
 
         // Health filtering. Skip candidates the proximity graph
         // marks unhealthy (`!is_available()`). Candidates with no
@@ -8611,12 +8574,12 @@ impl MeshNode {
         // the smallest id instead of measured latency).
         if opts.filter_unhealthy {
             let proximity = self.proximity_graph();
-            candidates.retain(
-                |node_id| match proximity.get_node(&Self::proximity_key(*node_id)) {
+            candidates.retain(|(node_id, _)| {
+                match proximity.get_node(&Self::proximity_key(*node_id)) {
                     Some(node) => node.is_available(),
                     None => true, // no proximity data → keep
-                },
-            );
+                }
+            });
             if candidates.is_empty() {
                 return Err(RpcError::NoRoute {
                     target: 0,
@@ -8628,13 +8591,9 @@ impl MeshNode {
             }
         }
 
-        // Sort once so consistent-hash policies (Sticky) produce
-        // a stable ordering across calls regardless of how the
-        // capability index returned the candidates, and so the
-        // LowestLatency-with-no-proximity-data fallback is
-        // deterministic. Cheap — the candidate set is typically
-        // small.
-        candidates.sort_unstable();
+        // In id order, which `service_candidates` promises: consistent-hash
+        // policies (Sticky) and the LowestLatency fallback need an order
+        // that does not change from call to call.
 
         // OA-2 authority split (Kyra #47 final): the caller's authorization for a
         // PROTECTED call is the org proof the PROVIDER's live admission gate
@@ -8660,7 +8619,7 @@ impl MeshNode {
         // reject afterward.
         if let Some(intent) = opts.org_proof_intent.as_ref() {
             candidates
-                .retain(|node_id| self.peer_entity_id(*node_id).as_ref() == Some(&intent.provider));
+                .retain(|(node, _)| self.peer_entity_id(*node).as_ref() == Some(&intent.provider));
             if candidates.is_empty() {
                 return Err(RpcError::Codec {
                     direction: CodecDirection::Encode,
@@ -8671,17 +8630,8 @@ impl MeshNode {
                 });
             }
         } else {
-            let tag = format!("nrpc:{service}");
-            use crate::adapter::net::behavior::fold::capability_bridge;
-            let self_id = self.node_id();
-            let any_candidate = candidates[0];
-            let fold = self.capability_fold();
-            // PERF_AUDIT §4.2 — batch the per-candidate gate so the fold read
-            // lock is taken once and the caller's subnet + groups are parsed
-            // once, not N times.
-            let verdicts = capability_bridge::may_execute_batch(fold, &candidates, &tag, self_id);
-            let mut iter = verdicts.into_iter();
-            candidates.retain(|_| iter.next().unwrap_or(false));
+            let any_candidate = candidates[0].0;
+            candidates.retain(|(_, admitted)| *admitted);
             if candidates.is_empty() {
                 return Err(RpcError::CapabilityDenied {
                     // No authorized target; surface one of the originally-
@@ -8693,7 +8643,7 @@ impl MeshNode {
             }
         }
 
-        Ok(candidates)
+        Ok(candidates.into_iter().map(|(node, _)| node).collect())
     }
 
     /// Capability-routed server-streaming call. Same routing as
@@ -15363,6 +15313,23 @@ mod roster_fallback_tests {
         );
         node.set_channel_configs(Arc::new(registry));
         Arc::new(node)
+    }
+
+    /// The remembered reply channel is the one its name gives, per caller.
+    #[test]
+    fn reply_channels_are_remembered_per_caller() {
+        let replies = ReplyChannels::new("svc", "test");
+        for caller in [1u64, u64::MAX, 1] {
+            let reply = replies.get(caller).expect("valid");
+            let name = ChannelName::new(&format!("svc.replies.{caller:016x}")).unwrap();
+            let id = ChannelId::new(name.clone());
+            assert_eq!(reply.name.as_str(), name.as_str());
+            assert_eq!(reply.hash, id.hash());
+            assert_eq!(reply.stream_id, MeshNode::publish_stream_id(&id));
+        }
+        let (first, again) = (replies.get(1).unwrap(), replies.get(1).unwrap());
+        assert!(std::ptr::eq(first.name.as_str(), again.name.as_str()));
+        assert!(ReplyChannels::new("not a name\n", "test").get(1).is_none());
     }
 
     /// R2-6: the atomic pre-send outcome. A never-connected peer must
