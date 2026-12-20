@@ -2585,7 +2585,7 @@ fn accumulate_auto_grant(pending: &mut u32, window: u32) -> Option<u32> {
 /// deadline. A refusal sends nothing, so the retried grant credits once;
 /// grants are additive, so their order does not matter. The wait ends when
 /// the call ends (its pending entry is gone: terminal, cancel or handle
-/// drop), at its deadline, or after [`STREAM_CHUNK_WINDOW_WAIT`] — and
+/// drop), at its deadline, or after [`RESPONSE_WINDOW_WAIT`] — and
 /// nothing is sent after it ends.
 fn spawn_grant_publish(grant: RpcStreamGrant, amount: u32) {
     tokio::spawn(async move {
@@ -2603,7 +2603,7 @@ fn spawn_grant_publish(grant: RpcStreamGrant, amount: u32) {
         buf.extend_from_slice(&encode_stream_grant(amount));
         let payload = Bytes::from(buf);
         let pending = grant.mesh.rpc_client_pending_arc();
-        let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
+        let give_up = tokio::time::Instant::now() + RESPONSE_WINDOW_WAIT;
         let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
         loop {
             match grant
@@ -2856,14 +2856,14 @@ fn time_to_unix_deadline(deadline_ns: u64) -> Option<std::time::Duration> {
 /// evict the oldest unacknowledged packet instead. The refusal sends
 /// nothing, and the window refills as the server acknowledges, so the frame
 /// is retried with the reply path's backoff
-/// ([`publish_stream_chunk_to_caller`]) rather than handed to the caller as
+/// ([`publish_response_waiting`]) rather than handed to the caller as
 /// a transport error mid-upload. Without the wait, an upload that outran the
 /// server's acknowledgements — a thousand chunks on a loaded host — failed
 /// on a window that was about to refill.
 ///
 /// The wait ends when the frame is sent; when the call gets its terminal
 /// ([`UploadPublish::CallEnded`], nothing sent); at the call's deadline
-/// (`RpcError::Timeout`); or after [`STREAM_CHUNK_WINDOW_WAIT`], when the
+/// (`RpcError::Timeout`); or after [`RESPONSE_WINDOW_WAIT`], when the
 /// backpressure is returned as it was. Any other failure is returned at
 /// once. Nothing is held across the wait but the frame itself, so dropping
 /// the future mid-wait sends nothing — the caller's credit permit, if any,
@@ -2877,7 +2877,7 @@ async fn publish_upload_frame(
     call: UploadCall<'_>,
 ) -> Result<UploadPublish, RpcError> {
     const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
-    let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
+    let give_up = tokio::time::Instant::now() + RESPONSE_WINDOW_WAIT;
     let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
     loop {
         let refused = match mesh
@@ -4265,16 +4265,16 @@ impl RefusedRequestGrant {
 
     /// Retry a refused grant with the reply path's backoff until it is
     /// sent, the call ends (nothing is sent after that), or
-    /// [`STREAM_CHUNK_WINDOW_WAIT`] passes.
+    /// [`RESPONSE_WINDOW_WAIT`] passes.
     async fn wait_out_window(self, prepared: PreparedResponse) {
         const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
-        let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
+        let give_up = tokio::time::Instant::now() + RESPONSE_WINDOW_WAIT;
         let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
         loop {
             let now = tokio::time::Instant::now();
             if now >= give_up {
                 self.report_unsent(&AdapterError::Connection(format!(
-                    "reply-stream window still full after {STREAM_CHUNK_WINDOW_WAIT:?}"
+                    "reply-stream window still full after {RESPONSE_WINDOW_WAIT:?}"
                 )));
                 return;
             }
@@ -4661,17 +4661,17 @@ fn take_lp(bytes: &[u8]) -> Option<&[u8]> {
     rest.get(len..)
 }
 
-/// How long a streamed chunk waits for a full reply-stream send window
-/// to drain before it is given up on. Generous: a caller that stops
-/// reading is already paced by flow-control credit. Giving up ends the
-/// call: the emitter reports the chunk unsent, the pump stops, and the
+/// How long a response waits for a full reply-stream send window to drain
+/// before it is given up on. Generous: a caller that stops reading is
+/// already paced by flow-control credit. Giving up on a streamed chunk ends
+/// the call: the emitter reports the chunk unsent, the pump stops, and the
 /// caller gets a `PumpFailed` terminal instead of a stream with a hole
 /// (CODE_REVIEW_2026_10_28 AIB-3).
-const STREAM_CHUNK_WINDOW_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const RESPONSE_WINDOW_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// [`publish_response_to_caller`] for one non-terminal streamed chunk:
-/// when the reply stream's send window is full, wait for it to refill
-/// and retry, instead of dropping the chunk.
+/// [`publish_response_to_caller`] that waits: when the reply stream's send
+/// window is full, wait for it to refill and retry, instead of dropping the
+/// frame.
 ///
 /// The window is 64 KiB of bytes in flight, and it refills only as the
 /// caller receives. A handler that out-produces the caller (or sends
@@ -4683,10 +4683,9 @@ const STREAM_CHUNK_WINDOW_WAIT: std::time::Duration = std::time::Duration::from_
 ///
 /// The frame is prepared once ([`prepare_response_to_caller`]: bounding,
 /// the route discriminator, enrollment bookkeeping) and only the send is
-/// retried, re-resolving the route each time so a session replaced
-/// mid-wait is picked up (CODE_REVIEW_2026_10_28 AIB-10).
+/// retried.
 #[allow(clippy::too_many_arguments)]
-async fn publish_stream_chunk_to_caller(
+async fn publish_response_waiting(
     mesh: &MeshNode,
     caller_origin: u64,
     call_id: u64,
@@ -4698,7 +4697,6 @@ async fn publish_stream_chunk_to_caller(
     payload: Bytes,
     fallback: ResponseRouteFallback,
 ) -> Result<(), AdapterError> {
-    const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
     let prepared = prepare_response_to_caller(
         mesh,
         caller_origin,
@@ -4710,7 +4708,38 @@ async fn publish_stream_chunk_to_caller(
         payload,
         fallback,
     )?;
-    let deadline = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
+    send_prepared_waiting(
+        mesh,
+        caller_origin,
+        receiving_session_id,
+        target_hint,
+        reply_channel,
+        reply_channel_hash,
+        reply_stream_id,
+        &prepared,
+        fallback,
+        tokio::time::Instant::now() + RESPONSE_WINDOW_WAIT,
+    )
+    .await
+}
+
+/// [`send_prepared_response`], retried while the reply stream's window is
+/// full, until `deadline`. The route is resolved again each time, so a
+/// session replaced mid-wait is picked up (CODE_REVIEW_2026_10_28 AIB-10).
+#[allow(clippy::too_many_arguments)]
+async fn send_prepared_waiting(
+    mesh: &MeshNode,
+    caller_origin: u64,
+    receiving_session_id: u64,
+    target_hint: Option<u64>,
+    reply_channel: &ChannelName,
+    reply_channel_hash: ChannelHash,
+    reply_stream_id: u64,
+    prepared: &PreparedResponse,
+    fallback: ResponseRouteFallback,
+    deadline: tokio::time::Instant,
+) -> Result<(), AdapterError> {
+    const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
     let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
     loop {
         match send_prepared_response(
@@ -4721,14 +4750,15 @@ async fn publish_stream_chunk_to_caller(
             reply_channel,
             reply_channel_hash,
             reply_stream_id,
-            &prepared,
+            prepared,
             fallback,
         )
         .await
         {
             Err(e)
                 if super::mesh::is_publish_backpressure(&e)
-                    && tokio::time::Instant::now() < deadline =>
+                    && tokio::time::Instant::now() < deadline
+                    && !mesh.is_shutdown() =>
             {
                 pacer
                     .pause(
@@ -4738,6 +4768,212 @@ async fn publish_stream_chunk_to_caller(
                     .await;
             }
             result => return result,
+        }
+    }
+}
+
+/// The most responses of one service that may wait for a full reply window,
+/// in total and for one caller. Each is at most one packet, so this is up to
+/// about 32 MiB and 8 MiB.
+const MAX_WAITING_RESPONSES: usize = 4096;
+const MAX_WAITING_RESPONSES_PER_CALLER: usize = 1024;
+
+/// Responses waiting for their reply stream's window, oldest first. One per
+/// stream is being sent; the rest of that stream waits behind it, since one
+/// window serves them all.
+struct WaitingResponses<K, T> {
+    queues: std::collections::HashMap<K, std::collections::VecDeque<T>>,
+    waiting: usize,
+}
+
+impl<K: Eq + std::hash::Hash, T> WaitingResponses<K, T> {
+    fn new() -> Self {
+        Self {
+            queues: std::collections::HashMap::new(),
+            waiting: 0,
+        }
+    }
+
+    /// Whether a response on `stream` is being sent, so that another has to
+    /// wait its turn.
+    fn is_busy(&self, stream: &K) -> bool {
+        self.queues.contains_key(stream)
+    }
+
+    /// Add a response that met a full window on `stream`. `Ok(Some(_))`
+    /// hands it back to be sent: nothing on this stream was. `Err` hands it
+    /// back because too many wait already.
+    fn push(&mut self, stream: K, response: T) -> Result<Option<T>, T> {
+        use std::collections::hash_map::Entry;
+        if self.waiting >= MAX_WAITING_RESPONSES {
+            return Err(response);
+        }
+        match self.queues.entry(stream) {
+            Entry::Vacant(entry) => {
+                entry.insert(std::collections::VecDeque::new());
+                self.waiting += 1;
+                Ok(Some(response))
+            }
+            Entry::Occupied(mut entry) => {
+                // The one being sent is not in the queue.
+                if entry.get().len() + 1 >= MAX_WAITING_RESPONSES_PER_CALLER {
+                    return Err(response);
+                }
+                entry.get_mut().push_back(response);
+                self.waiting += 1;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The response being sent on `stream` is done with: the next one.
+    fn next(&mut self, stream: &K) -> Option<T> {
+        self.waiting = self.waiting.saturating_sub(1);
+        let next = self.queues.get_mut(stream)?.pop_front();
+        if next.is_none() {
+            self.queues.remove(stream);
+        }
+        next
+    }
+}
+
+/// A response that met a full window.
+struct WaitingResponse {
+    job: RpcResponseJob,
+    prepared: PreparedResponse,
+    deadline: tokio::time::Instant,
+}
+
+/// The per-service response drainer (§8a): publish each job of `jobs` to its
+/// caller, until every sender is gone and nothing waits. `shape` names the
+/// registration in logs.
+///
+/// A response that meets a full reply window waits for it
+/// ([`RESPONSE_WINDOW_WAIT`]) and does not hold up the others: it used to be
+/// dropped with a warning, and the caller found out at its deadline. The
+/// window is 64 KiB, so nine full-packet replies finishing together were
+/// enough.
+///
+/// Every outcome but `Ok` is logged here and nowhere else. `Ok` is `Sent` at
+/// the transport seam, not endpoint receipt; it also covers a `DirectOnly`
+/// frame whose peer session was gone, which the route layer logs. A failed
+/// send is never retried on the roster.
+async fn drain_responses(
+    mesh: Arc<MeshNode>,
+    mut jobs: mpsc::Receiver<RpcResponseJob>,
+    fallback: ResponseRouteFallback,
+    shape: &'static str,
+) {
+    use futures::stream::{FuturesUnordered, StreamExt};
+    let failed = |job: &RpcResponseJob, error: &dyn std::fmt::Display| {
+        tracing::warn!(
+            %error,
+            caller_origin = format!("{:#x}", job.caller_origin),
+            call_id = job.call_id,
+            session_id = job.session_id,
+            shape,
+            "rpc response drainer: response publish failed"
+        );
+    };
+    let send_waiting = |response: WaitingResponse| {
+        let mesh = &mesh;
+        async move {
+            let WaitingResponse {
+                job,
+                prepared,
+                deadline,
+            } = &response;
+            let result = send_prepared_waiting(
+                mesh,
+                job.caller_origin,
+                job.session_id,
+                job.target_hint,
+                &job.reply_channel,
+                job.reply_channel_hash,
+                job.reply_stream_id,
+                prepared,
+                fallback,
+                *deadline,
+            )
+            .await;
+            (response.job, result)
+        }
+    };
+    // The same origin can be on two sessions, each with its own window.
+    let stream_of = |job: &RpcResponseJob| (job.target_hint, job.reply_stream_id);
+
+    let mut waiting = WaitingResponses::new();
+    let mut sending = FuturesUnordered::new();
+    let mut open = true;
+    while open || !sending.is_empty() {
+        tokio::select! {
+            job = jobs.recv(), if open => {
+                let Some(mut job) = job else {
+                    open = false;
+                    continue;
+                };
+                let prepared = match prepare_response_to_caller(
+                    &mesh,
+                    job.caller_origin,
+                    job.call_id,
+                    job.session_id,
+                    job.target_hint,
+                    &job.reply_channel,
+                    job.reply_channel_hash,
+                    std::mem::take(&mut job.payload),
+                    fallback,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        failed(&job, &e);
+                        continue;
+                    }
+                };
+                let stream = stream_of(&job);
+                if !waiting.is_busy(&stream) {
+                    match send_prepared_response(
+                        &mesh,
+                        job.caller_origin,
+                        job.session_id,
+                        job.target_hint,
+                        &job.reply_channel,
+                        job.reply_channel_hash,
+                        job.reply_stream_id,
+                        &prepared,
+                        fallback,
+                    )
+                    .await
+                    {
+                        Ok(()) => continue,
+                        Err(e) if super::mesh::is_publish_backpressure(&e) => {}
+                        Err(e) => {
+                            failed(&job, &e);
+                            continue;
+                        }
+                    }
+                }
+                let response = WaitingResponse {
+                    job,
+                    prepared,
+                    deadline: tokio::time::Instant::now() + RESPONSE_WINDOW_WAIT,
+                };
+                match waiting.push(stream, response) {
+                    Ok(Some(response)) => sending.push(send_waiting(response)),
+                    Ok(None) => {}
+                    Err(response) => failed(
+                        &response.job,
+                        &"too many responses wait for a full reply window",
+                    ),
+                }
+            }
+            Some((job, result)) = sending.next(), if !sending.is_empty() => {
+                if let Err(e) = result {
+                    failed(&job, &e);
+                }
+                if let Some(response) = waiting.next(&stream_of(&job)) {
+                    sending.push(send_waiting(response));
+                }
+            }
         }
     }
 }
@@ -5832,7 +6068,7 @@ impl MeshNode {
         // §8a response drainer channel. Bounded like the inbound channel; a
         // full channel means the drainer can't keep up, so we drop (the
         // caller times out) rather than block the fold.
-        let (resp_tx, mut resp_rx) = mpsc::channel::<RpcResponseJob>(1024);
+        let (resp_tx, resp_rx) = mpsc::channel::<RpcResponseJob>(1024);
         // §7 — a second handle for the protected bridge's DENIAL path, so a
         // denial is enqueued on the same bounded drainer as any other response
         // instead of being published inline. Mirrors `master`'s
@@ -6153,32 +6389,12 @@ impl MeshNode {
         // Exits on its own when `resp_tx` (held only by the emit closure,
         // which the fold owns) is dropped — i.e. when the bridge task ends
         // and the fold drops, the same teardown that stops `_bridge`.
-        let response_drain_mesh = Arc::clone(self);
-        let response_drain = tokio::spawn(async move {
-            while let Some(job) = resp_rx.recv().await {
-                if let Err(e) = publish_response_to_caller(
-                    &response_drain_mesh,
-                    job.caller_origin,
-                    job.call_id,
-                    job.session_id,
-                    job.target_hint,
-                    &job.reply_channel,
-                    job.reply_channel_hash,
-                    job.reply_stream_id,
-                    job.payload,
-                    response_fallback,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        error = %e,
-                        caller_origin = format!("{:#x}", job.caller_origin),
-                        call_id = job.call_id,
-                        "rpc serve_rpc: response publish failed"
-                    );
-                }
-            }
-        });
+        let response_drain = tokio::spawn(drain_responses(
+            Arc::clone(self),
+            resp_rx,
+            response_fallback,
+            "serve_rpc",
+        ));
 
         // Spawn an async re-announce so peers also learn about
         // the new service without the operator having to call
@@ -6367,7 +6583,7 @@ impl MeshNode {
         // through the emit closure as before: the pump awaits each publish,
         // which keeps per-call wire ordering and releases each item's §2.7
         // byte permit at the actual publish (never at a queue handoff).
-        let (resp_tx, mut resp_rx) = mpsc::channel::<RpcResponseJob>(1024);
+        let (resp_tx, resp_rx) = mpsc::channel::<RpcResponseJob>(1024);
         // §7 — a second handle for the protected admission's DENIAL path, so
         // a denial is enqueued on the same bounded drainer as any other
         // response instead of being published inline (the §7 head-of-line
@@ -6465,7 +6681,7 @@ impl MeshNode {
                             return true;
                         }
                     }
-                    if let Err(e) = publish_stream_chunk_to_caller(
+                    if let Err(e) = publish_response_waiting(
                         &mesh,
                         caller_origin,
                         call_id,
@@ -6491,43 +6707,12 @@ impl MeshNode {
 
         // The drainer task (see the §8a note above). Exits when `resp_tx`
         // (held by the emit closure and the bridge's denial path) is gone.
-        let response_drain_mesh = Arc::clone(self);
-        let response_drain = tokio::spawn(async move {
-            while let Some(job) = resp_rx.recv().await {
-                match publish_response_to_caller(
-                    &response_drain_mesh,
-                    job.caller_origin,
-                    job.call_id,
-                    job.session_id,
-                    job.target_hint,
-                    &job.reply_channel,
-                    job.reply_channel_hash,
-                    job.reply_stream_id,
-                    job.payload,
-                    response_fallback,
-                )
-                .await
-                {
-                    // `Sent` at the transport seam (still not endpoint
-                    // receipt). `publish_response_to_caller`'s `Ok` also
-                    // covers the `Unreachable` DirectOnly drop, which the
-                    // route layer logs distinctly ("peer session gone at
-                    // send time; dropping"); a `SendFailed` is never
-                    // roster-retried and is logged here as `Refused`.
-                    Ok(()) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            caller_origin = format!("{:#x}", job.caller_origin),
-                            call_id = job.call_id,
-                            session_id = job.session_id,
-                            "rpc serve_rpc_streaming: terminal publish failed at the transport \
-                             seam (not retried on the roster)"
-                        );
-                    }
-                }
-            }
-        });
+        let response_drain = tokio::spawn(drain_responses(
+            Arc::clone(self),
+            resp_rx,
+            response_fallback,
+            "serve_rpc_streaming",
+        ));
 
         // Attach per-service metrics so the spawned handler tasks
         // + pump task bump server-side counters (including the
@@ -6903,7 +7088,7 @@ impl MeshNode {
         // terminal) — the bounded `RpcResponseJob` drainer / route layer
         // where `Sent` / `Refused` / `Unreachable` become separately
         // distinguishable (§2.8).
-        let (resp_tx, mut resp_rx) = mpsc::channel::<RpcResponseJob>(1024);
+        let (resp_tx, resp_rx) = mpsc::channel::<RpcResponseJob>(1024);
         let resp_tx_for_denials = resp_tx.clone();
         let terminal_jobs_for_emit: Option<mpsc::Sender<RpcResponseJob>> =
             (response_fallback == ResponseRouteFallback::DirectOnly).then(|| resp_tx.clone());
@@ -6987,7 +7172,7 @@ impl MeshNode {
                         }
                         return;
                     }
-                    if let Err(e) = publish_response_to_caller(
+                    if let Err(e) = publish_response_waiting(
                         &mesh,
                         caller_origin,
                         call_id,
@@ -7047,34 +7232,12 @@ impl MeshNode {
         });
         // The §8a drainer task (see the note above). Exits when `resp_tx`
         // (held by the emit closure and the bridge's denial path) is gone.
-        let response_drain_mesh = Arc::clone(self);
-        let response_drain = tokio::spawn(async move {
-            while let Some(job) = resp_rx.recv().await {
-                if let Err(e) = publish_response_to_caller(
-                    &response_drain_mesh,
-                    job.caller_origin,
-                    job.call_id,
-                    job.session_id,
-                    job.target_hint,
-                    &job.reply_channel,
-                    job.reply_channel_hash,
-                    job.reply_stream_id,
-                    job.payload,
-                    response_fallback,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        error = %e,
-                        caller_origin = format!("{:#x}", job.caller_origin),
-                        call_id = job.call_id,
-                        session_id = job.session_id,
-                        "rpc serve_rpc_client_stream: terminal publish failed at the transport \
-                         seam (not retried on the roster)"
-                    );
-                }
-            }
-        });
+        let response_drain = tokio::spawn(drain_responses(
+            Arc::clone(self),
+            resp_rx,
+            response_fallback,
+            "serve_rpc_client_stream",
+        ));
         // OA2-E0.1: vacant-only register; a duplicate fails without
         // disturbing the incumbent registration.
         let Some(registration_id) = self.register_rpc_inbound(channel_hash, dispatcher) else {
@@ -7541,7 +7704,7 @@ impl MeshNode {
         // slice 2.2): denials + the protected call's TERMINAL ride the
         // bounded `RpcResponseJob` drainer (§2.8's disposition seam);
         // chunks publish inline as before.
-        let (resp_tx, mut resp_rx) = mpsc::channel::<RpcResponseJob>(1024);
+        let (resp_tx, resp_rx) = mpsc::channel::<RpcResponseJob>(1024);
         let resp_tx_for_denials = resp_tx.clone();
         let terminal_jobs_for_emit: Option<mpsc::Sender<RpcResponseJob>> =
             (response_fallback == ResponseRouteFallback::DirectOnly).then(|| resp_tx.clone());
@@ -7628,7 +7791,7 @@ impl MeshNode {
                             return true;
                         }
                     }
-                    if let Err(e) = publish_stream_chunk_to_caller(
+                    if let Err(e) = publish_response_waiting(
                         &mesh,
                         caller_origin,
                         call_id,
@@ -7688,34 +7851,12 @@ impl MeshNode {
         });
         // The §8a drainer task (see the note above). Exits when `resp_tx`
         // (held by the emit closure and the bridge's denial path) is gone.
-        let response_drain_mesh = Arc::clone(self);
-        let response_drain = tokio::spawn(async move {
-            while let Some(job) = resp_rx.recv().await {
-                if let Err(e) = publish_response_to_caller(
-                    &response_drain_mesh,
-                    job.caller_origin,
-                    job.call_id,
-                    job.session_id,
-                    job.target_hint,
-                    &job.reply_channel,
-                    job.reply_channel_hash,
-                    job.reply_stream_id,
-                    job.payload,
-                    response_fallback,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        error = %e,
-                        caller_origin = format!("{:#x}", job.caller_origin),
-                        call_id = job.call_id,
-                        session_id = job.session_id,
-                        "rpc serve_rpc_duplex: terminal publish failed at the transport \
-                         seam (not retried on the roster)"
-                    );
-                }
-            }
-        });
+        let response_drain = tokio::spawn(drain_responses(
+            Arc::clone(self),
+            resp_rx,
+            response_fallback,
+            "serve_rpc_duplex",
+        ));
         // OA2-E0.1: vacant-only register; a duplicate fails without
         // disturbing the incumbent registration.
         let Some(registration_id) = self.register_rpc_inbound(channel_hash, dispatcher) else {
@@ -15313,6 +15454,37 @@ mod roster_fallback_tests {
         );
         node.set_channel_configs(Arc::new(registry));
         Arc::new(node)
+    }
+
+    /// Waiting responses go one at a time per stream, oldest first, and one
+    /// caller's backlog leaves room for others.
+    #[test]
+    fn waiting_responses_take_turns_and_are_bounded() {
+        let mut waiting = WaitingResponses::new();
+        assert!(!waiting.is_busy(&'a'));
+        assert_eq!(waiting.push('a', 1), Ok(Some(1)), "nothing is being sent");
+        assert_eq!(waiting.push('a', 2), Ok(None));
+        assert_eq!(waiting.push('a', 3), Ok(None));
+        assert_eq!(waiting.push('b', 9), Ok(Some(9)), "another stream");
+        assert_eq!(waiting.next(&'a'), Some(2));
+        assert_eq!(waiting.next(&'a'), Some(3));
+        assert!(waiting.is_busy(&'a'), "3 is being sent");
+        assert_eq!(waiting.next(&'a'), None);
+        assert!(!waiting.is_busy(&'a'));
+        assert_eq!(waiting.next(&'b'), None);
+        assert_eq!(waiting.waiting, 0);
+
+        let mut stream = 0;
+        while waiting.waiting < MAX_WAITING_RESPONSES {
+            for n in 0..MAX_WAITING_RESPONSES_PER_CALLER {
+                assert!(waiting.push(stream as char, n).is_ok());
+            }
+            assert_eq!(waiting.push(stream as char, 77), Err(77), "its share");
+            stream += 1u8;
+        }
+        assert_eq!(waiting.push('z', 77), Err(77), "the total");
+        waiting.next(&'\0');
+        assert_eq!(waiting.push('z', 77), Ok(Some(77)));
     }
 
     /// The remembered reply channel is the one its name gives, per caller.

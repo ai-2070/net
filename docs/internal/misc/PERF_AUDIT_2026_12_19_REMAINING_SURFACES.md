@@ -41,6 +41,7 @@ Newest last. The tables below keep the state as audited.
 | 112 | 2026-12-20 | Retry records last an hour. Reassemblers with no chunk for 5 minutes go when another migration starts, which is also the sweep missing in 66 | `completed_records_expire`, `a_stale_reassembler_is_dropped_and_a_live_one_kept` |
 | 80 | 2026-12-20 | The default ring is 65,536 slots per shard and the queue behind it 32 batches. A producer that relied on the old default for longer bursts sets `ring_buffer_capacity` | `a_stalled_adapter_pushes_back_at_the_default_sizes` |
 | 98 | 2026-12-20 | A session's maps have 16 shards. On a 32-thread host with no streams open: 7.6 → 0.95 µs per peer and tick | Timed in a release build, 100,000 ticks |
+| 57, the window | 2026-12-20 | A reply that meets a full reply window waits for it, up to 30 s, without holding up other callers; the final messages of streaming calls do too. Before, 56 of 64 full-packet replies that finished together were lost. Replies over one packet are still limited to 8 at a time per node, and the ninth caller is told so | `replies_that_finish_together_all_arrive`, `a_full_reply_window_holds_up_only_its_own_caller`, `waiting_responses_take_turns_and_are_bounded` |
 
 Two issues marked Easy were left alone:
 
