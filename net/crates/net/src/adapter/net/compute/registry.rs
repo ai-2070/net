@@ -395,7 +395,7 @@ impl DaemonRegistry {
         &self,
         origin_hash: u64,
         replays: bool,
-    ) -> Result<(Vec<CausalEvent>, u64), String> {
+    ) -> Result<(Vec<super::bindings::MoveEntry>, u64), String> {
         let gone = || "the daemon was removed during the move".to_string();
         let arc = self.get_arc(origin_hash).ok_or_else(gone)?;
         let mut host = arc.lock();

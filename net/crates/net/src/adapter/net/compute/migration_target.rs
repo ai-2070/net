@@ -1,7 +1,7 @@
 //! Target-side migration handler.
 //!
 //! Manages the target node's role in migration: restoring from snapshot,
-//! replaying buffered events in causal order, and activating the daemon
+//! replaying what the source's copy did since, and activating the daemon
 //! as the authoritative copy after cutover.
 
 use std::collections::BTreeMap;
@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
-use super::daemon::{DaemonHostConfig, MeshDaemon};
+use super::bindings::{MoveEntry, SubscriptionBinding};
+use super::daemon::{DaemonError, DaemonHostConfig, MeshDaemon};
 use super::daemon_factory::DaemonFactoryRegistry;
 use super::host::DaemonHost;
 use super::migration::{MigrationError, MigrationPhase};
 use super::registry::DaemonRegistry;
+use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::causal::{CausalEvent, CausalLink};
 use crate::adapter::net::state::snapshot::StateSnapshot;
@@ -32,7 +34,10 @@ struct TargetMigrationState {
     /// Sequence number through which events have been replayed.
     replayed_through: u64,
     /// Events pending replay, keyed by sequence for ordered replay.
-    pending_events: BTreeMap<u64, CausalEvent>,
+    pending_events: BTreeMap<u64, MoveEntry>,
+    /// Subscriptions that replayed entries changed, until
+    /// [`MigrationTargetHandler::take_changed_subscriptions`].
+    changed_subscriptions: Vec<(u64, ChannelName)>,
     /// An `ActivateTarget` that arrived before the source's final events:
     /// the frontier it named. Activation runs once `replayed_through` (the
     /// contiguous frontier actually applied) reaches it.
@@ -65,9 +70,9 @@ impl TargetMigrationState {
     fn try_insert_pending(
         &mut self,
         position: u64,
-        event: CausalEvent,
+        event: MoveEntry,
     ) -> Result<(), MigrationError> {
-        let event_bytes = event.payload.len();
+        let event_bytes = event.size();
         if self.pending_events.len() >= MAX_PENDING_EVENTS
             || self.pending_bytes.saturating_add(event_bytes) > MAX_PENDING_BUFFER_BYTES
         {
@@ -80,7 +85,7 @@ impl TargetMigrationState {
             // Same-seq overwrite — net byte delta is (new - old).
             // Subtract the old size; the new size was already
             // pre-checked against the cap above.
-            self.pending_bytes = self.pending_bytes.saturating_sub(prev.payload.len());
+            self.pending_bytes = self.pending_bytes.saturating_sub(prev.size());
         }
         self.pending_bytes = self.pending_bytes.saturating_add(event_bytes);
         Ok(())
@@ -88,9 +93,9 @@ impl TargetMigrationState {
 
     /// Remove a pending event by sequence and decrement the byte
     /// counter. Idempotent on a miss. Used by drain_pending.
-    fn remove_pending(&mut self, seq: u64) -> Option<CausalEvent> {
+    fn remove_pending(&mut self, seq: u64) -> Option<MoveEntry> {
         let removed = self.pending_events.remove(&seq)?;
-        self.pending_bytes = self.pending_bytes.saturating_sub(removed.payload.len());
+        self.pending_bytes = self.pending_bytes.saturating_sub(removed.size());
         Some(removed)
     }
 
@@ -98,8 +103,8 @@ impl TargetMigrationState {
     /// — used by drain_pending's restore-tail path, where the
     /// events were already counted before being drained for the
     /// delivery attempt that failed mid-batch.
-    fn reinsert_pending(&mut self, position: u64, event: CausalEvent) {
-        let bytes = event.payload.len();
+    fn reinsert_pending(&mut self, position: u64, event: MoveEntry) {
+        let bytes = event.size();
         if self.pending_events.insert(position, event).is_none() {
             self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         }
@@ -279,6 +284,7 @@ impl MigrationTargetHandler {
                 replayed_through,
                 deferred_activation: None,
                 pending_events: BTreeMap::new(),
+                changed_subscriptions: Vec::new(),
                 pending_bytes: 0,
                 started_at: Instant::now(),
             }),
@@ -298,20 +304,20 @@ impl MigrationTargetHandler {
             .map(|e| e.orchestrator_node)
     }
 
-    /// Phase 3: Replay events the source's copy has processed since the
-    /// snapshot. `first` is the position of the first; the snapshot ends at
-    /// its `through_seq`, and the events count on from there. Each is replayed
+    /// Phase 3: Replay what happened to the source's copy since the snapshot.
+    /// `first` is the position of the first entry; the snapshot ends at its
+    /// `through_seq`, and the entries count on from there. Each is replayed
     /// once, in order. Returns the position replayed through.
     ///
-    /// Their outputs are dropped: the source has sent them.
+    /// The outputs of events are dropped: the source has sent them.
     pub fn replay_from(
         &self,
         daemon_origin: u64,
         first: u64,
-        events: Vec<CausalEvent>,
+        entries: Vec<MoveEntry>,
     ) -> Result<u64, MigrationError> {
-        let events = events.into_iter().enumerate();
-        let events = events.map(|(i, event)| (first.saturating_add(i as u64), event));
+        let events = entries.into_iter().enumerate();
+        let events = events.map(|(i, entry)| (first.saturating_add(i as u64), entry));
         self.replay(daemon_origin, events)
     }
 
@@ -321,14 +327,15 @@ impl MigrationTargetHandler {
         daemon_origin: u64,
         events: Vec<CausalEvent>,
     ) -> Result<u64, MigrationError> {
-        let events = events.into_iter().map(|event| (event.link.sequence, event));
+        let events = events.into_iter();
+        let events = events.map(|event| (event.link.sequence, MoveEntry::Event(event)));
         self.replay(daemon_origin, events)
     }
 
     fn replay(
         &self,
         daemon_origin: u64,
-        events: impl Iterator<Item = (u64, CausalEvent)>,
+        events: impl Iterator<Item = (u64, MoveEntry)>,
     ) -> Result<u64, MigrationError> {
         let entry = self
             .migrations
@@ -399,7 +406,7 @@ impl MigrationTargetHandler {
         if state.phase == MigrationPhase::Cutover {
             return Ok(false);
         }
-        state.try_insert_pending(event.link.sequence, event)?;
+        state.try_insert_pending(event.link.sequence, MoveEntry::Event(event))?;
 
         // Try to drain any contiguous events
         self.drain_pending(&mut state)?;
@@ -613,6 +620,47 @@ impl MigrationTargetHandler {
         self.migrations.len()
     }
 
+    /// Do one entry again on this node's copy. Returns the subscription it
+    /// changed.
+    fn redo(
+        &self,
+        daemon_origin: u64,
+        entry: &MoveEntry,
+    ) -> Result<Option<(u64, ChannelName)>, DaemonError> {
+        match entry {
+            MoveEntry::Event(event) => {
+                self.daemon_registry.deliver(daemon_origin, event)?;
+                Ok(None)
+            }
+            MoveEntry::Subscription(change) => {
+                let SubscriptionBinding {
+                    publisher,
+                    channel,
+                    token_bytes,
+                } = change.binding.clone();
+                let key = (publisher, channel.clone());
+                self.daemon_registry.with_host(daemon_origin, |host| {
+                    if change.held {
+                        host.record_subscription(publisher, channel, token_bytes);
+                    } else {
+                        host.forget_subscription(publisher, &channel);
+                    }
+                })?;
+                Ok(Some(key))
+            }
+        }
+    }
+
+    /// The `(publisher, channel)` pairs whose subscription has changed since
+    /// the snapshot, once. The daemon's ledger says what each is now; the
+    /// publisher has not heard of it yet.
+    pub fn take_changed_subscriptions(&self, daemon_origin: u64) -> Vec<(u64, ChannelName)> {
+        let entry = self.migrations.get(&daemon_origin);
+        entry.map_or_else(Vec::new, |entry| {
+            std::mem::take(&mut entry.lock().changed_subscriptions)
+        })
+    }
+
     /// Drain pending events in sequence order, delivering to the daemon.
     ///
     /// On a mid-batch delivery failure, advances `replayed_through` past
@@ -660,9 +708,12 @@ impl MigrationTargetHandler {
         // landed; on failure we persist the prefix and restore the tail.
         let mut delivered = 0usize;
         let mut failure: Option<MigrationError> = None;
-        for (_, event) in &to_replay {
-            match self.daemon_registry.deliver(state.daemon_origin, event) {
-                Ok(_) => delivered += 1,
+        for (_, entry) in &to_replay {
+            match self.redo(state.daemon_origin, entry) {
+                Ok(changed) => {
+                    state.changed_subscriptions.extend(changed);
+                    delivered += 1;
+                }
                 Err(e) => {
                     failure = Some(MigrationError::StateFailed(e.to_string()));
                     break;

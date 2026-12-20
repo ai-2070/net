@@ -27,7 +27,7 @@ Outbound publishes survive migration on their own — the publisher side already
 
 - **Cross-node `ChannelConfig` transfer.** Publishing a channel with `publish_caps` / `require_token` still requires the app to register the config on every node the daemon might land on. That's a policy surface the app owns.
 - **Zero-drop delivery.** A small duplicate-delivery window at cutover is accepted. Daemons dedupe by causal `seq` (which is already the `MeshDaemon` contract). Zero-duplicate is a harder concurrency problem this plan does not solve.
-- **Subscriptions the daemon initiates during migration.** The binding set is frozen at snapshot time. A subscribe that races the migration is user error.
+- ~~**Subscriptions the daemon initiates during migration.** The binding set is frozen at snapshot time. A subscribe that races the migration is user error.~~ Covered since 2026-12-20: the source logs what changes after the snapshot and hands it over at the cutover, with the events. The target joins such a channel only then, so what is published to it between the cutover and the join is missed.
 - **Non-daemon callers of `subscribe_channel`.** A plain `Mesh` user that happens to migrate its process between machines is out of scope; daemons have a well-defined identity + lifecycle, arbitrary user code does not.
 
 ## Design invariants

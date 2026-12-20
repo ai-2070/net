@@ -90,6 +90,8 @@ Phase transitions are validated -- calling `set_snapshot()` in the wrong phase r
 
 The daemon goes on working at its source until the cutover, and callers get its outputs from there as before. Its host logs the events it processes after the snapshot. At the cutover the source stops it, and the target replays the logged events onto the restored state; their outputs are dropped, since the source has sent them. So `process()` has to lead to the same state when it gets the same events again. Events are placed by their position after the snapshot, not by their own sequence, which counts one sender's events.
 
+Channels that the daemon subscribes to or leaves through `DaemonRuntime` during the move are logged with the events, and the target brings the publishers in line when it goes live.
+
 If the target could not reach the daemon's state that way, the source refuses the cutover: the migration fails and the daemon stays where it was. That happens when an event over 7,000 bytes or more than 64 MiB of events arrived during the move, when a standby group replaced the daemon's state meanwhile, or when events arrived and the target runs a version that cannot replay them.
 
 ### Migration Orchestrator

@@ -25,7 +25,7 @@ pub use descriptor::{SubprotocolDescriptor, SubprotocolVersion, MANIFEST_ENTRY_S
 pub use migration_handler::{
     EnvelopeUnsealFn, FailureCallback, MigrationHandlerHooks, MigrationIdentityContext,
     MigrationOrchestratorPolicy, MigrationSubprotocolHandler, OutboundMigrationMessage,
-    PostRestoreCallback, PreCleanupCallback, ReadinessCallback,
+    PostRestoreCallback, PreCleanupCallback, ReadinessCallback, SubscriptionsChangedCallback,
 };
 pub use negotiation::{negotiate, ManifestEntry, NegotiatedSet, SubprotocolManifest};
 pub use registry::SubprotocolRegistry;
