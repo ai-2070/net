@@ -72,7 +72,7 @@ keeping one event in `rate`. TypeScript and Python spell the modes
 Pick based on whether your data is more valuable at the head or the tail of the
 stream — and whether losing it silently is acceptable. If it isn't, move off
 `DropOldest` and handle the refusal at the call site; monitoring
-`events_dropped` after the fact is not the same thing.
+`events_evicted` after the fact is not the same thing.
 
 ## Shutdown is a contract, not a nicety
 
@@ -95,9 +95,12 @@ bindings expose neither signal.
 The bus's `stats()` counters are cheap to read. In Rust they are atomic and
 lock-free. At minimum:
 
-- **`events_dropped`** — the backpressure signal. Any sustained non-zero value
-  means you're losing data. It is `eventsDropped` in TypeScript and
-  `EventsDropped` in Go.
+- **`events_evicted`** — the loss under `DropOldest`, the default mode: events
+  accepted and then given up for newer ones. Nothing else reports it. It is
+  `eventsEvicted` in TypeScript and `EventsEvicted` in Go.
+- **`events_dropped`** — events refused in the other modes, where the producer
+  was told. It is `eventsDropped` in TypeScript and `EventsDropped` in Go. Any
+  sustained non-zero value of either means you're losing data.
 - **`events_ingested` vs `events_dispatched`** — a widening gap means the
   adapter isn't keeping up. Only Rust carries `events_dispatched`.
 - **`shutdown_was_lossy`** — should never be true. Rust only.
@@ -156,7 +159,7 @@ continuity in your own payloads.
       next packet.
 - [ ] Backpressure mode matches how much you care about silent loss.
 - [ ] Shutdown is on every termination path, panics included.
-- [ ] `events_dropped`, the ingested/dispatched gap (Rust), and `failed_shards`
+- [ ] `events_evicted`, `events_dropped`, the ingested/dispatched gap (Rust), and `failed_shards`
       (Rust) are alerting.
 - [ ] Package versions match across every Net package you install — the
       `net-mesh` and `net-mesh-sdk` crates, `@net-mesh/core` and `@net-mesh/sdk`

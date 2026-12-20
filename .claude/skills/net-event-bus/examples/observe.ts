@@ -7,25 +7,21 @@
 // The usual advice — "backpressure is silent, so watch eventsDropped" — is
 // wrong for the one mode where it matters most, and that mode is the default.
 //
-// Both counters sit at the **producer boundary**: they record what the bus
-// accepted or refused from you, not what survived to an adapter.
+// `eventsDropped` sits at the **producer boundary**: it counts what the bus
+// refused from you, not what was lost after it was accepted.
 //
 //   - drop_oldest (the default) evicts to make room, so publish always
-//     succeeds and eventsDropped never moves. Events are lost and nothing
-//     in-process says so.
+//     succeeds and eventsDropped never moves. The loss shows only in
+//     eventsEvicted.
 //   - drop_newest and fail_producer refuse the producer instead, so the
 //     publish call and eventsDropped both see it.
 //
 // The exact counts vary between runs and between bindings — the drain worker
 // races the producer. The shape is what matters, not the numbers.
 //
-// TWO TYPESCRIPT-SPECIFIC TRAPS ALONG THE WAY:
-//
-//   - Counters are `bigint`, not `number`. Compare against `0n`;
-//     `stats.eventsDropped + 1` is a TypeError and `JSON.stringify(stats)`
-//     throws.
-//   - There is no batch counter here. Rust, Go and C expose one; this binding
-//     does not.
+// A TYPESCRIPT-SPECIFIC TRAP ALONG THE WAY: counters are `bigint`, not
+// `number`. Compare against `0n`; `stats.eventsDropped + 1` is a TypeError and
+// `JSON.stringify(stats)` throws.
 
 import { NetNode } from '@net-mesh/sdk';
 
@@ -49,7 +45,7 @@ async function measure(mode: Mode): Promise<void> {
 
   const stats = node.stats();
   console.log(
-    `${mode.padEnd(14)} ingested=${stats.eventsIngested} dropped=${stats.eventsDropped} rejected=${rejected}`,
+    `${mode.padEnd(14)} ingested=${stats.eventsIngested} dropped=${stats.eventsDropped} evicted=${stats.eventsEvicted} rejected=${rejected}`,
   );
 
   await node.shutdown();
@@ -60,8 +56,8 @@ async function main(): Promise<void> {
   await measure('drop_oldest');
   await measure('drop_newest');
   await measure('fail_producer');
-  console.log('\ndrop_oldest loses events silently — and it is the default.');
-  console.log('The other two refuse the producer, so publish() and the counter agree.');
+  console.log('\ndrop_oldest tells the producer nothing — and it is the default.');
+  console.log('Watch evicted. The other two refuse, so publish() and dropped agree.');
 }
 
 main().catch((err) => {

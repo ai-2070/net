@@ -7,12 +7,12 @@
 // The usual advice — "backpressure is silent, so watch EventsDropped" — is
 // wrong for the one mode where it matters most, and that mode is the default.
 //
-// Both counters sit at the producer boundary: they record what the bus
-// accepted or refused from you, not what survived to an adapter.
+// EventsDropped sits at the producer boundary: it counts what the bus refused
+// from you, not what was lost after it was accepted.
 //
 //   - DropOldest (the default) evicts to make room, so IngestRaw always
-//     succeeds and EventsDropped never moves. Events are lost and nothing
-//     in-process says so.
+//     succeeds and EventsDropped never moves. The loss shows only in
+//     EventsEvicted.
 //   - DropNewest and FailProducer refuse the producer instead, so the ingest
 //     call and EventsDropped both see it.
 //
@@ -63,8 +63,8 @@ func measure(mode string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%-14s ingested=%-6d dropped=%-6d batches=%-6d ingest_errors=%d\n",
-		mode, stats.EventsIngested, stats.EventsDropped,
+	fmt.Printf("%-14s ingested=%-6d dropped=%-6d evicted=%-6d batches=%-6d ingest_errors=%d\n",
+		mode, stats.EventsIngested, stats.EventsDropped, stats.EventsEvicted,
 		stats.BatchesDispatched,
 		refused)
 }
@@ -78,6 +78,6 @@ func main() {
 		measure(mode)
 	}
 	fmt.Println()
-	fmt.Println("DropOldest loses events silently — and it is the default.")
-	fmt.Println("The other two refuse the producer, so ingest and the counter agree.")
+	fmt.Println("DropOldest tells the producer nothing — and it is the default.")
+	fmt.Println("Watch evicted. The other two refuse, so ingest and dropped agree.")
 }

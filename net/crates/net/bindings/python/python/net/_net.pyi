@@ -73,18 +73,22 @@ class Stats:
 
     @property
     def events_dropped(self) -> int:
-        """Events dropped due to backpressure."""
+        """Events refused due to backpressure; the producer was told."""
+        ...
+
+    @property
+    def events_evicted(self) -> int:
+        """Events accepted and then evicted to make room for newer ones.
+
+        The loss under the default ``drop_oldest`` mode, where the
+        producer always succeeds and ``events_dropped`` never
+        increments.
+        """
         ...
 
     @property
     def batches_dispatched(self) -> int:
-        """Batches handed to the adapter.
-
-        The direct observer for dispatch progress, and the only counter
-        that moves under the default ``drop_oldest`` mode — there the
-        producer always succeeds and ``events_dropped`` never
-        increments.
-        """
+        """Batches handed to the adapter: the counter of dispatch progress."""
         ...
 
 class Net:

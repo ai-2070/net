@@ -141,12 +141,15 @@ export interface PollResponseData {
 export interface Stats {
   /** Total events ingested. */
   eventsIngested: bigint;
-  /** Events dropped due to backpressure. */
+  /** Events refused due to backpressure; the producer was told. */
   eventsDropped: bigint;
+  /** Events accepted and then evicted from a full buffer to make room for
+   *  newer ones. This is the loss under `drop_oldest`, the default mode,
+   *  where the producer is told nothing. */
+  eventsEvicted: bigint;
   /** Batches handed to the adapter: the only counter of dispatch
    *  progress. `eventsIngested` counts what the bus accepted, not what
-   *  reached the adapter, and under the default `drop_oldest` mode
-   *  `eventsDropped` does not see evictions. */
+   *  reached the adapter. */
   batchesDispatched: bigint;
 }
 

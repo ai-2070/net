@@ -44,10 +44,10 @@ where they differ most:
 | Binding | The trap it pins |
 |---|---|
 | `observe.rs` | `FailProducer` is the one mode that returns a structured error instead of dropping quietly |
-| `observe.ts` | counters are `bigint` — compare against `0n`; no batch counter exists |
-| `observe.py` | `events_ingested` / `events_dropped` only; no batch counter |
+| `observe.ts` | counters are `bigint` — compare against `0n` |
+| `observe.py` | `events_evicted` is where the default mode's loss shows |
 | `observe.go` | Go-cased fields; `BatchesDispatched`, whose misspelled predecessor `BatchesDispathed` is a deprecated alias |
-| `observe.c` | `net_stats_ex`, and why `net.h` cannot be combined with `net.go.h` |
+| `observe.c` | `net_stats_ex`, `events_evicted` from the JSON of `net_stats`, and why `net.h` cannot be combined with `net.go.h` |
 
 **`a2a_paid.*` — prepare · unpaid submit refused · purchase · submit.** Not an
 install check, and the one example here that is not memory-transport: it

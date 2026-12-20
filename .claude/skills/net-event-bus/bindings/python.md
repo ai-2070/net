@@ -145,8 +145,8 @@ cell; import it from `net`. Compute and groups are `net_sdk.compute` and
   `channel.py`, `stream.py` — over `net/crates/net/bindings/python/`, where the
   PyO3 surface is declared in Rust.
 - **Checked examples:** `../examples/hello.py` and `../examples/observe.py` — the
-  second reads `events_ingested` / `events_dropped`, the two stats fields this
-  binding surfaces. Type-checked with mypy in CI; nothing proves they run.
+  second reads `events_ingested`, `events_dropped` and `events_evicted` from the
+  node's stats. Type-checked with mypy in CI; nothing proves they run.
 
 ## Never infer from another binding
 

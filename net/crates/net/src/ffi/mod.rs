@@ -1410,6 +1410,7 @@ pub unsafe extern "C" fn net_stats(
     let stats_json = match serde_json::to_string(&serde_json::json!({
         "events_ingested": stats.events_ingested.load(std::sync::atomic::Ordering::Relaxed),
         "events_dropped": stats.events_dropped.load(std::sync::atomic::Ordering::Relaxed),
+        "events_evicted": stats.events_evicted.load(std::sync::atomic::Ordering::Relaxed),
         "batches_dispatched": stats.batches_dispatched.load(std::sync::atomic::Ordering::Relaxed),
         "shard_events_ingested": shard_stats.events_ingested,
         "shard_events_dropped": shard_stats.events_dropped,
@@ -1847,11 +1848,16 @@ pub struct NetPollResult {
 }
 
 /// Stats for C consumers.
+///
+/// The caller allocates it, so it cannot gain a field: a program built
+/// against the old size would be written past. Counters added since are in
+/// the JSON of [`net_stats`].
 #[repr(C)]
 pub struct NetStats {
     /// Total events ingested.
     pub events_ingested: u64,
-    /// Events dropped due to backpressure.
+    /// Events refused due to backpressure. Not evictions: see
+    /// `events_evicted` in [`net_stats`].
     pub events_dropped: u64,
     /// Batches dispatched to the adapter.
     pub batches_dispatched: u64,

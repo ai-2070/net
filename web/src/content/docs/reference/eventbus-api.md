@@ -165,8 +165,10 @@ pub enum Ordering {
 pub struct EventBusStats {
     pub events_ingested: AtomicU64,
     pub events_dropped: AtomicU64,
+    pub events_evicted: Arc<AtomicU64>,
     pub batches_dispatched: AtomicU64,
     pub events_dispatched: AtomicU64,
+    pub events_lost_after_ingest: AtomicU64,
     pub shutdown_was_lossy: AtomicBool,
     // ...
 }
@@ -174,7 +176,7 @@ pub struct EventBusStats {
 
 Counters are atomic; reads are lock-free.
 
-The invariant after `shutdown()` completes: `events_dispatched + events_dropped == events_ingested`. Any drift indicates a bug; the stats are useful for catching one.
+The invariant after `shutdown()` completes: `events_dispatched + events_lost_after_ingest + events_evicted == events_ingested`. `events_dropped` is not part of it: a refused event was never ingested. Any drift indicates a bug; the stats are useful for catching one.
 
 ## Errors
 
