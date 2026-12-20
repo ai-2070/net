@@ -283,6 +283,7 @@ async fn binding_an_open_prefix_withdraws_another_peers_subscription() {
                     reliability: Reliability::FireAndForget,
                     on_failure: OnFailure::BestEffort,
                     max_inflight: 16,
+                    ..PublishConfig::default()
                 },
             ),
             Bytes::from_static(b"alice's reply"),

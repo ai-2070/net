@@ -33,5 +33,7 @@ pub use name::{
     channel_hash, queue_group_hash, wire_channel_hash, ChannelError, ChannelHash, ChannelId,
     ChannelName, ChannelRegistry,
 };
-pub use publisher::{ChannelPublisher, OnFailure, PublishConfig, PublishReport};
+pub use publisher::{
+    ChannelPublisher, OnFailure, PublishConfig, PublishReport, DEFAULT_RELIABLE_MAX_WAIT,
+};
 pub use roster::{QueueGroupName, SubscriberRoster, SubscriptionMode};

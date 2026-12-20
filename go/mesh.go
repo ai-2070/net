@@ -497,6 +497,12 @@ type PublishConfig struct {
 	Reliability string `json:"reliability,omitempty"` // "reliable" | "fire_and_forget"
 	OnFailure   string `json:"on_failure,omitempty"`  // "best_effort" | "fail_fast" | "collect"
 	MaxInflight uint32 `json:"max_inflight,omitempty"`
+
+	// MaxWaitMs is how long to wait for a subscriber whose send window is
+	// full, before it counts as failed. A pointer to 0 never waits. Nil, the
+	// default, waits up to 5 seconds in reliable mode and not at all in
+	// fire-and-forget.
+	MaxWaitMs *uint64 `json:"max_wait_ms,omitempty"`
 }
 
 // PublishFailure carries one per-peer error from a Publish call.

@@ -1605,6 +1605,10 @@ mod mesh_bindings {
         pub on_failure: Option<String>,
         /// Max concurrent per-peer sends. Default 32.
         pub max_inflight: Option<u32>,
+        /// How long to wait for a subscriber whose send window is full,
+        /// before it counts as failed; 0 never waits. Default: 5000 when
+        /// reliable, 0 when fire-and-forget.
+        pub max_wait_ms: Option<u32>,
     }
 
     impl PublishConfigJs {
@@ -1614,6 +1618,9 @@ mod mesh_bindings {
                 reliability: Reliability::FireAndForget,
                 on_failure: OnFailure::BestEffort,
                 max_inflight: 32,
+                max_wait: self
+                    .max_wait_ms
+                    .map(|ms| std::time::Duration::from_millis(ms.into())),
             };
             if let Some(r) = self.reliability {
                 cfg.reliability = match r.as_str() {
@@ -2679,7 +2686,8 @@ mod mesh_bindings {
         /// {
         ///   "reliability": "reliable",          // or "fire_and_forget"
         ///   "onFailure":   "best_effort",       // or "fail_fast" | "collect"
-        ///   "maxInflight": 32
+        ///   "maxInflight": 32,
+        ///   "maxWaitMs":   5000                 // 0 never waits
         /// }
         /// ```
         #[napi]

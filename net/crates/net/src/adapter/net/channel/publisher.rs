@@ -20,6 +20,8 @@
 //! The design plan this was built from was removed in `a6beba551`; the
 //! module docs above are the surviving statement of intent.
 
+use std::time::Duration;
+
 use super::name::{ChannelId, ChannelName};
 use crate::adapter::net::stream::Reliability;
 use crate::error::AdapterError;
@@ -47,8 +49,21 @@ pub struct PublishConfig {
     pub on_failure: OnFailure,
     /// Maximum concurrent per-peer sends. Defaults to 32. Larger rosters
     /// can bump this; smaller numbers are safer under socket contention.
+    /// A send that waits for a full window does not count.
     pub max_inflight: usize,
+    /// How long a publish waits for a subscriber whose send window (64 KiB
+    /// in flight) is full, before it reports that subscriber as failed.
+    ///
+    /// `None`, the default, waits up to [`DEFAULT_RELIABLE_MAX_WAIT`] in
+    /// reliable mode and not at all in fire-and-forget. The others get the
+    /// payload meanwhile, but the publish returns only when the last one is
+    /// settled, so a slow subscriber slows the publisher down. One that took
+    /// nothing for a whole wait is not waited for again until it does.
+    pub max_wait: Option<Duration>,
 }
+
+/// [`PublishConfig::max_wait`] of a reliable publish that does not say.
+pub const DEFAULT_RELIABLE_MAX_WAIT: Duration = Duration::from_secs(5);
 
 impl Default for PublishConfig {
     fn default() -> Self {
@@ -56,6 +71,7 @@ impl Default for PublishConfig {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 32,
+            max_wait: None,
         }
     }
 }
@@ -82,6 +98,21 @@ impl PublishConfig {
     pub fn with_max_inflight(mut self, n: usize) -> Self {
         self.max_inflight = n.max(1);
         self
+    }
+
+    /// Set how long to wait for a subscriber whose window is full
+    /// ([`Self::max_wait`]). [`Duration::ZERO`] never waits.
+    pub fn with_max_wait(mut self, wait: Duration) -> Self {
+        self.max_wait = Some(wait);
+        self
+    }
+
+    /// [`Self::max_wait`], with the default for the mode applied.
+    pub(crate) fn effective_max_wait(&self) -> Duration {
+        self.max_wait.unwrap_or(match self.reliability {
+            Reliability::Reliable => DEFAULT_RELIABLE_MAX_WAIT,
+            Reliability::FireAndForget => Duration::ZERO,
+        })
     }
 }
 
