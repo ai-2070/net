@@ -4221,8 +4221,8 @@ impl LeafNode {
     /// * `ack_seq` is the **cumulative acknowledgement**, and it is
     ///   not a volume. The peer's retransmit window prunes against
     ///   it and its congestion window is capped by what is still
-    ///   unacked: a native sender collapses that window to
-    ///   `MIN_CWND` the first time a packet's RTO elapses unacked
+    ///   unacked: a native sender cuts that window, which all
+    ///   its streams share, when a packet's RTO elapses unacked
     ///   and retires the packet after `DEFAULT_MAX_RETRIES`
     ///   elapses, resetting the stream. nRPC bodies are ~100 bytes,
     ///   so a leaf that only spoke every half window (32 KiB) never

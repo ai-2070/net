@@ -191,26 +191,15 @@ const DATA_FRAME_BYTES: usize = 8000;
 const TRANSFER_STREAM_WINDOW_BYTES: u32 =
     crate::adapter::net::ReliableStream::DEFAULT_MAX_PENDING as u32 * DATA_FRAME_BYTES as u32;
 
-/// What all transfers to one node may have in flight together, where that is
-/// more than the default window for each.
-///
-/// Nothing else limits it: each stream has a congestion window of its own. On
-/// a narrow link, such as a home upload, eight full windows at once lost more
-/// than they delivered, until holders gave up. Temporary, until a session has
-/// one congestion window (`STREAM_WINDOW_AND_CONGESTION_PLAN.md`, step 2).
-const MAX_TRANSFER_BYTES_IN_FLIGHT: usize = 512 * 1024;
-
 /// The window for one of `transfers` now running to a node whose socket has
-/// `recv_buffer` bytes: its share of them, and of
-/// [`MAX_TRANSFER_BYTES_IN_FLIGHT`].
+/// `recv_buffer` bytes: its share of them.
 ///
 /// The holders send their windows in bursts, and on a fast link several
 /// arrive before the receiver has read one. What does not fit its buffer is
 /// lost and sent again, which costs more than a larger window gains. Never
 /// below the default of a stream, which is what transfers had before.
 pub(crate) fn transfer_window(recv_buffer: usize, transfers: usize) -> u32 {
-    let shared = recv_buffer.min(MAX_TRANSFER_BYTES_IN_FLIGHT);
-    u32::try_from(shared / transfers.max(1))
+    u32::try_from(recv_buffer / transfers.max(1))
         .unwrap_or(u32::MAX)
         .clamp(DEFAULT_STREAM_WINDOW_BYTES, TRANSFER_STREAM_WINDOW_BYTES)
 }
@@ -909,9 +898,8 @@ mod tests {
         const MIB: usize = 1024 * 1024;
         let most = TRANSFER_STREAM_WINDOW_BYTES;
         assert_eq!(transfer_window(4 * MIB, 1), most);
-        assert_eq!(transfer_window(4 * MIB, 2), most);
-        assert_eq!(transfer_window(4 * MIB, 4), 131_072);
-        assert_eq!(transfer_window(4 * MIB, 8), DEFAULT_STREAM_WINDOW_BYTES);
+        assert_eq!(transfer_window(4 * MIB, 16), most);
+        assert_eq!(transfer_window(4 * MIB, 32), 131_072);
         assert_eq!(transfer_window(4 * MIB, 1_000), DEFAULT_STREAM_WINDOW_BYTES);
         assert_eq!(transfer_window(212_992, 1), 212_992);
         assert_eq!(transfer_window(212_992, 8), DEFAULT_STREAM_WINDOW_BYTES);

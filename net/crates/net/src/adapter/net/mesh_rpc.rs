@@ -2802,8 +2802,9 @@ async fn publish_request_chunk(
 /// request-stream window needs it: what ends the wait.
 #[derive(Clone, Copy)]
 struct UploadCall<'a> {
-    /// The call's terminal, as the upload half sees it.
-    terminal: &'a StreamSendTerminal,
+    /// The call's terminal, as the upload half sees it. `None` for a call
+    /// whose REQUEST is all it sends: it has none before that is sent.
+    terminal: Option<&'a StreamSendTerminal>,
     /// The call's deadline in Unix nanoseconds; 0 when it has none.
     deadline_ns: u64,
     /// When the call started, for `RpcError::Timeout::elapsed_ms`.
@@ -2836,9 +2837,9 @@ fn time_to_unix_deadline(deadline_ns: u64) -> Option<std::time::Duration> {
     ))
 }
 
-/// Publish one caller-to-server upload frame of a client-streaming or duplex
-/// call — the initial REQUEST, a REQUEST_CHUNK, or the REQUEST_END — waiting
-/// out a full request-stream window instead of failing on it.
+/// Publish one caller-to-server frame — the REQUEST of any call, or a
+/// REQUEST_CHUNK or the REQUEST_END of a client-streaming or duplex one —
+/// waiting out a full request-stream window instead of failing on it.
 ///
 /// A reliable publish is refused as backpressure when the stream's
 /// retransmit window or send credit is full (RPC-06, #1511): it used to
@@ -2883,7 +2884,7 @@ async fn publish_upload_frame(
             Err(e) if super::mesh::is_publish_backpressure(&e) => e,
             Err(e) => return Err(RpcError::Transport(e)),
         };
-        if call.terminal.get().is_some() {
+        if call.terminal.is_some_and(|t| t.get().is_some()) {
             return Ok(UploadPublish::CallEnded);
         }
         let mut limit = BACKOFF_CAP;
@@ -2928,7 +2929,7 @@ fn send_after_terminal_error(resp: &RpcResponsePayload, elapsed_ms: u64) -> RpcE
 /// [`acquire_send_credit`] refuses a send that arrives after it.
 fn upload_call_ended(call: UploadCall<'_>) -> RpcError {
     let elapsed_ms = call.started.elapsed().as_millis() as u64;
-    match call.terminal.get() {
+    match call.terminal.and_then(|t| t.get()) {
         Some(resp) => send_after_terminal_error(resp, elapsed_ms),
         // `CallEnded` is reported only once the terminal is latched, and a
         // latch is never cleared.
@@ -3390,7 +3391,7 @@ impl ClientStreamCallRaw {
     /// What ends this call's upload-frame window wait.
     fn upload_call(&self) -> UploadCall<'_> {
         UploadCall {
-            terminal: &self.send_terminal,
+            terminal: Some(&self.send_terminal),
             deadline_ns: self.deadline_ns,
             started: self.started,
         }
@@ -3737,7 +3738,7 @@ impl DuplexSink {
     /// What ends this call's upload-frame window wait.
     fn upload_call(&self) -> UploadCall<'_> {
         UploadCall {
-            terminal: &self.inner.send_terminal,
+            terminal: Some(&self.inner.send_terminal),
             deadline_ns: self.deadline_ns,
             started: self.inner.observer.started,
         }
@@ -8331,17 +8332,22 @@ impl MeshNode {
         req.encode_into(&mut buf);
 
         let payload_bytes = Bytes::from(buf);
-        let published = until_cancelled(self, &opts, async {
-            self.publish_to_peer(
+        let published = until_cancelled(
+            self,
+            &opts,
+            publish_upload_frame(
+                self,
                 target_node_id,
                 route.request_channel_hash,
                 route.request_stream_id,
-                /* reliable */ true,
-                std::slice::from_ref(&payload_bytes),
-            )
-            .await
-            .map_err(RpcError::Transport)
-        })
+                &payload_bytes,
+                UploadCall {
+                    terminal: None,
+                    deadline_ns: req.deadline_ns,
+                    started: Instant::now(),
+                },
+            ),
+        )
         .await;
         if let Err(e) = published {
             pending.cancel(call_id);
@@ -9222,12 +9228,17 @@ impl MeshNode {
                     request_bytes_len,
                 ));
             }
-            r = self.publish_to_peer(
+            r = publish_upload_frame(
+                self,
                 target_node_id,
                 route.request_channel_hash,
                 route.request_stream_id,
-                /* reliable */ true,
-                std::slice::from_ref(&payload_bytes),
+                &payload_bytes,
+                UploadCall {
+                    terminal: None,
+                    deadline_ns: req.deadline_ns,
+                    started: started_total,
+                },
             ) => r,
         };
         if let Err(e) = published {
@@ -9241,15 +9252,22 @@ impl MeshNode {
             // routing layer's job, retry won't help). Other
             // transport errors stay as Transport so retry is
             // applicable.
-            let err = if classify_publish_no_session(&e) {
-                metrics_guard.record(CallOutcome::NoRoute);
-                RpcError::NoRoute {
-                    target: target_node_id,
-                    reason: e.to_string(),
+            let err = match e {
+                RpcError::Transport(e) if classify_publish_no_session(&e) => {
+                    metrics_guard.record(CallOutcome::NoRoute);
+                    RpcError::NoRoute {
+                        target: target_node_id,
+                        reason: e.to_string(),
+                    }
                 }
-            } else {
-                metrics_guard.record(CallOutcome::Transport);
-                RpcError::Transport(e)
+                RpcError::Timeout { .. } => {
+                    metrics_guard.record(CallOutcome::Timeout);
+                    e
+                }
+                e => {
+                    metrics_guard.record(CallOutcome::Transport);
+                    e
+                }
             };
             self.fire_rpc_observer_outbound(
                 target_node_id,

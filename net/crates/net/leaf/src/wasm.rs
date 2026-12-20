@@ -2182,7 +2182,7 @@ impl LeafNode {
         // initial RTO is `ReliableStream::DEFAULT_RTO` — 50 ms, the
         // same order. Every reply then timed out before its ack
         // could physically arrive: the sender took each spurious
-        // timeout as congestion, collapsed its window to `MIN_CWND`,
+        // timeout as congestion, collapsed its window to the least,
         // burned `DEFAULT_MAX_RETRIES` on packets the leaf already
         // held, and stalled the stream. Measured round trip was
         // ~62 ms against a 50 ms RTO. Arrival is the only moment at

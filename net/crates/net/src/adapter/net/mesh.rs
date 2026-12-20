@@ -385,7 +385,8 @@ fn batch_packets_within(
 /// datagram was a hole nothing could fill. Now every packet has a reserved
 /// retransmit slot, the stream's effective mode and the boundary. Their bytes
 /// are debited without refusal — they never had byte backpressure — and
-/// they are not congestion-gated, but a reliable batch the descriptor window
+/// they are not held to the session's congestion window, only counted in it,
+/// as a batch is refused or sent as a whole. But a reliable batch the descriptor window
 /// cannot own is refused before anything is sent.
 pub(super) fn admit_batch(
     session: &Arc<NetSession>,
@@ -35744,7 +35745,7 @@ impl MeshNode {
         // retransmit window so the RTO backstop resends only the
         // genuinely missing ones — pre-R-3 a single lost head packet
         // RTO-flooded every tracked packet behind it and collapsed
-        // cwnd. Accepted unconditionally: the capability gate applies
+        // the window. Accepted unconditionally: the capability gate applies
         // to EMISSION only (negotiation, not authority).
         if parsed.header.subprotocol_id == SUBPROTOCOL_STREAM_ACK {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
@@ -51276,8 +51277,8 @@ impl MeshNode {
         // with no statement of where reliability began (WIRE-03). Its
         // retransmit slot is reserved, so the window can no longer evict
         // an unacknowledged publish to make room (RPC-06): a full window
-        // refuses as backpressure. Publish was never congestion-gated and
-        // has no retry contract, so it stays ungated.
+        // refuses as backpressure, and so does the session's congestion
+        // window.
         let needed = wire_bytes_for_payload(payload_bytes);
         let credit_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         // Bounded exponential backoff between credit attempts (review
@@ -51307,11 +51308,13 @@ impl MeshNode {
                 requested_reliable: reliable,
                 lossy: false,
                 credit: CreditMode::Windowed,
-                congestion: false,
+                congestion: true,
                 reservation: None,
             }) {
                 TxAdmission::Admitted(ticket) => break ticket,
-                TxAdmission::WindowFull | TxAdmission::DescriptorsFull
+                TxAdmission::WindowFull
+                | TxAdmission::DescriptorsFull
+                | TxAdmission::CongestionFull
                     if fragment_session.is_some()
                         && tokio::time::Instant::now() < credit_deadline =>
                 {
@@ -56830,7 +56833,7 @@ impl MeshNode {
         // Refuses a stream that isn't open, or whose live state is a
         // different lifetime than the handle's (a close + reopen under the
         // same id must not silently reroute the send), and a reliable call
-        // the descriptor or congestion window cannot own — retryable,
+        // the descriptor window cannot own — retryable,
         // because an acknowledgement frees a slot, and refused before the
         // first commit, so `send_with_retry` may replay the whole slice.
         // A one-packet call's admission is all of that by itself.
@@ -57278,6 +57281,14 @@ impl MeshNode {
             let batch = std::slice::from_ref(&piece);
             let piece_bytes = wire_bytes_for_payload(EventFrame::LEN_SIZE + piece.len());
             loop {
+                // Each piece waits for its own room in the congestion
+                // window: a group is admitted whole, but eight packets at
+                // once are too much for a narrow link.
+                if !ticket.try_clear(piece_bytes) {
+                    await_credit_or_stall(&mut pacer, || self.watch_stream(stream), stall_deadline)
+                        .await?;
+                    continue;
+                }
                 // The stamp is one-shot: `build` consumes it, so it
                 // is set on every attempt.
                 builder.set_fragment(stamp.fragment_id, stamp.fragment_offset, stamp.frag_flags);
