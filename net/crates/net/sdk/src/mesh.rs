@@ -51,6 +51,8 @@ use net::adapter::Adapter;
 /// Per-stream inbound types: one event with its authenticated sender,
 /// and the pull queue [`Mesh::open_stream_inbox`] returns.
 pub use net::adapter::net::behavior::org_admission_replay::AdmissionReplayConfig;
+#[cfg(feature = "cortex")]
+pub use net::adapter::net::cortex::rpc::CallLimits as ProtectedCallLimits;
 pub use net::adapter::net::{StreamInboundEvent, StreamInbox, StreamTerminal, StreamTerminalCause};
 
 /// A registration made by [`Mesh::on_stream_terminal`]. Dropping it
@@ -269,6 +271,9 @@ pub struct MeshBuilder {
     auto_direct_upgrade: bool,
     /// `None` keeps the core's default.
     admission_replay: Option<AdmissionReplayConfig>,
+    /// `None` keeps the core's default.
+    #[cfg(feature = "cortex")]
+    protected_call_limits: Option<ProtectedCallLimits>,
 }
 
 impl MeshBuilder {
@@ -306,6 +311,8 @@ impl MeshBuilder {
             #[cfg(feature = "nat-traversal")]
             auto_direct_upgrade: true,
             admission_replay: None,
+            #[cfg(feature = "cortex")]
+            protected_call_limits: None,
         })
     }
 
@@ -611,6 +618,20 @@ impl MeshBuilder {
         self
     }
 
+    /// Set how many protected (org-admitted) calls to this node may be active
+    /// at once: 4,096 in all, 64 per caller and 512 per external organization
+    /// by default ([`ProtectedCallLimits::q1_defaults`]).
+    ///
+    /// A call holds its slot until its handler returns, so a caller with N
+    /// slots is served at most N / handler time calls a second: at 64 slots
+    /// and a 100 ms handler, 640. A call over the limit is refused as
+    /// unavailable and may be retried. Invalid limits fail [`Self::build`].
+    #[cfg(feature = "cortex")]
+    pub fn protected_call_limits(mut self, limits: ProtectedCallLimits) -> Self {
+        self.protected_call_limits = Some(limits);
+        self
+    }
+
     /// Build the mesh node.
     pub async fn build(self) -> Result<Mesh> {
         // Use the caller's identity if one was set, otherwise mint an
@@ -714,6 +735,10 @@ impl MeshBuilder {
 
         if let Some(replay) = self.admission_replay {
             config = config.with_admission_replay_config(replay);
+        }
+        #[cfg(feature = "cortex")]
+        if let Some(limits) = self.protected_call_limits {
+            config = config.with_protected_call_limits(limits);
         }
 
         let mut node = MeshNode::new(keypair, config).await?;

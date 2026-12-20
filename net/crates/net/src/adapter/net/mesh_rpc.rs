@@ -1385,7 +1385,8 @@ pub enum ProtectedOpeningOutcome {
 #[derive(Debug)]
 pub enum OpeningRefusal {
     /// A caller-facing admission denial. The bridge charges the §6
-    /// failure budget for these (except `AuthorityChanged`, D7).
+    /// failure budget for these where
+    /// `AdmissionDenied::counts_as_failed_admission` says so.
     Denied(crate::adapter::net::behavior::org_admission::AdmissionDenied),
     /// The §6 failed-admission throttle refused this peer — already
     /// charged by the limiter itself, so the bridge emits `Unavailable`
@@ -1830,17 +1831,9 @@ async fn admit_and_dispatch_protected(
             // §6 — charge the failure. A denial is what an attacker produces;
             // a legitimate caller's admissions succeed and cost nothing.
             //
-            // EXCEPT `AuthorityChanged` (D7): the §9.5 stability recheck
-            // failing means the PROVIDER's security view moved mid-
-            // verification — an org authority/floor swap, or a subnet
-            // gateway/boundary republication under a subnet-exported
-            // registration. That is provider-side state movement, not
-            // malformed caller behavior, and charging it would let the
-            // provider's own churn exhaust an honest caller's budget.
-            if !matches!(
-                denied,
-                crate::adapter::net::behavior::org_admission::AdmissionDenied::AuthorityChanged
-            ) {
+            // EXCEPT where the refusal is no fault of the caller's; see
+            // `counts_as_failed_admission`.
+            if denied.counts_as_failed_admission() {
                 mesh.admission_rate_limiter()
                     .on_failure(from_node, clock.monotonic);
             }
@@ -2179,12 +2172,8 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
             );
         }
         Err(OpeningRefusal::Denied(denied)) => {
-            // §6 — charge the failure (the unary bridge's verbatim
-            // disposition, incl. the D7 `AuthorityChanged` exception).
-            if !matches!(
-                denied,
-                crate::adapter::net::behavior::org_admission::AdmissionDenied::AuthorityChanged
-            ) {
+            // §6 — charge the failure, as the unary bridge does.
+            if denied.counts_as_failed_admission() {
                 mesh.admission_rate_limiter()
                     .on_failure(from_node, clock.monotonic);
             }

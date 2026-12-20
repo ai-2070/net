@@ -5974,9 +5974,19 @@ pub(crate) fn next_protected_call_registry_key() -> u64 {
     NEXT_PROTECTED_CALL_REGISTRY_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The node's protected-call registry, created on first use with the Q1
-/// defaults (validated at construction). `node_key` is the node's
-/// `MeshNode::protected_call_registry_key`.
+/// mesh.rs hook — node construction: give the node its registry, with the
+/// configured active-call ceilings. Returns the registry's key.
+pub(crate) fn org_registry_node_created(limits: CallLimits) -> Result<u64, LimitsError> {
+    let registry = ProtectedCallRegistry::with_limits(limits, ByteLimits::q1_defaults())?;
+    let node_key = next_protected_call_registry_key();
+    PROTECTED_CALL_REGISTRIES.insert(node_key, registry);
+    Ok(node_key)
+}
+
+/// The node's protected-call registry. `node_key` is the node's
+/// `MeshNode::protected_call_registry_key`. A node has one from its
+/// construction; one that is gone gets a fresh one with the Q1 defaults
+/// (validated at construction).
 #[expect(
     clippy::expect_used,
     reason = "the Q1 limits validate by construction (startup validation per Q1); a panic here is a constant defect, not a runtime contingency"
@@ -5997,8 +6007,8 @@ pub fn protected_call_registry_for(node_key: u64) -> Arc<ProtectedCallRegistry> 
 /// Test/fixture seam: install a registry with explicit limits as THE
 /// registry for `node_key` (replacing any current one — the replacement is
 /// dropped, which drops its raise subscription). Used to drive the §2.7
-/// byte witnesses with small budgets; production always uses the Q1
-/// defaults.
+/// byte witnesses with small budgets; production sets the call ceilings
+/// through `MeshNodeConfig` and always uses the Q1 byte budgets.
 #[cfg(any(test, feature = "fixtures"))]
 pub fn set_protected_call_registry_for_node(
     node_key: u64,

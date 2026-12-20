@@ -301,6 +301,24 @@ impl CoarseAdmissionReason {
 }
 
 impl AdmissionDenied {
+    /// Whether the refusal is charged to the peer's failed-admission budget.
+    /// Two say nothing about what the caller sent:
+    ///
+    /// - `AuthorityChanged` (D7): the §9.5 stability recheck failed because
+    ///   the provider's own security view moved mid-verification, an org
+    ///   authority/floor swap or a subnet gateway/boundary republication.
+    /// - `ActiveStreamCapacity`: an honest caller has as many calls in flight
+    ///   as it may. Charged, a caller over the limit soon had no budget left
+    ///   and was refused where a slot was free. Refusing it is cheap: the
+    ///   node and caller limits are checked before any signature, and a call
+    ///   over the organization's limit has used up a replay slot.
+    pub fn counts_as_failed_admission(&self) -> bool {
+        !matches!(
+            self,
+            AdmissionDenied::AuthorityChanged | AdmissionDenied::ActiveStreamCapacity
+        )
+    }
+
     /// Map this detailed reason to the COARSE wire reason (E2.2). The match is
     /// EXHAUSTIVE (no wildcard) BY DESIGN: a newly added [`AdmissionDenied`]
     /// variant forces a compile error here, so it can never silently fall into a

@@ -458,6 +458,119 @@ async fn live_two_node_owner_delegated_admit() {
     );
 }
 
+/// A handler that holds its call until the gate opens.
+struct HoldHandler {
+    running: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl RpcHandler for HoldHandler {
+    async fn call(&self, _ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let _ = self.gate.acquire().await;
+        Ok(RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: vec![],
+            body: Bytes::from_static(b"held"),
+        })
+    }
+}
+
+/// The active-call limit is the configured one, and calls over it cost the
+/// caller nothing but a refusal: once a slot is free, its next call is served.
+/// Each used to be charged as a forged proof would be, so that a caller that
+/// had gone over was refused with every slot free.
+#[tokio::test]
+async fn calls_over_the_active_limit_do_not_throttle_the_caller() {
+    use net::adapter::net::behavior::org_admission_replay::AdmissionRateLimitConfig;
+    use net::adapter::net::cortex::rpc::CallLimits;
+    const CALLER_SEED: [u8; 32] = [0x0Bu8; 32];
+    const SLOTS: usize = 3;
+    let config = test_config()
+        .with_protected_call_limits(CallLimits {
+            max_active_per_caller: SLOTS,
+            ..CallLimits::q1_defaults()
+        })
+        .with_admission_rate_limit(AdmissionRateLimitConfig {
+            max_failed_per_peer: 2,
+            refill_per_sec: 1,
+            ..Default::default()
+        });
+    let server = MeshNode::new(EntityKeypair::generate(), config).await;
+    let server = Arc::new(server.expect("server"));
+    let caller = build_node_with(EntityKeypair::from_bytes(CALLER_SEED)).await;
+    bring_up(&caller, &server).await;
+    let (org_b, _dir) = install_authority(&server, "active-limit");
+    let provider = server.entity_id().clone();
+    let running = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let handler = HoldHandler {
+        running: running.clone(),
+        gate: gate.clone(),
+    };
+    let _serve = server
+        .serve_rpc_protected(
+            "hold",
+            Arc::new(handler),
+            OrgAdmission::OwnerDelegated,
+            Arc::new(|_| true),
+        )
+        .expect("serve protected");
+    let server_id = server.node_id();
+    let call = || {
+        let caller = caller.clone();
+        let keypair = EntityKeypair::from_bytes(CALLER_SEED);
+        let intent = owner_delegated_intent(keypair, &org_b, provider.clone(), "hold");
+        let opts = CallOptions {
+            org_proof_intent: Some(intent),
+            deadline: Some(Instant::now() + Duration::from_secs(20)),
+            ..Default::default()
+        };
+        async move { caller.call(server_id, "hold", Bytes::new(), opts).await }
+    };
+
+    let held: Vec<_> = (0..SLOTS).map(|_| tokio::spawn(call())).collect();
+    assert!(
+        wait_until(Duration::from_secs(5), || running.load(Ordering::SeqCst)
+            == SLOTS)
+        .await
+    );
+    for n in 0..10 {
+        let refused = call().await;
+        assert!(
+            matches!(&refused, Err(RpcError::ServerError { status, .. })
+                if *status == RpcStatus::AdmissionDenied.to_wire()),
+            "call {n} over the limit: {refused:?}"
+        );
+    }
+    assert_eq!(running.load(Ordering::SeqCst), SLOTS);
+
+    gate.add_permits(100);
+    for reply in held {
+        assert_eq!(
+            reply.await.unwrap().expect("held call").body.as_ref(),
+            b"held"
+        );
+    }
+    for _ in 0..5 {
+        call().await.expect("a slot is free");
+    }
+}
+
+/// Limits that could never admit a call fail the node's construction.
+#[tokio::test]
+async fn impossible_active_call_limits_are_refused() {
+    use net::adapter::net::cortex::rpc::CallLimits;
+    let config = test_config().with_protected_call_limits(CallLimits {
+        max_active_per_caller: 0,
+        ..CallLimits::q1_defaults()
+    });
+    let node = MeshNode::new(EntityKeypair::generate(), config).await;
+    let error = node.err().expect("refused").to_string();
+    assert!(error.contains("protected-call limits"), "{error}");
+}
+
 /// LIVE deny over the real transport: a public call (no proof) to a PROTECTED
 /// service is denied at the gate — the handler stays dark and the caller
 /// receives `RpcStatus::AdmissionDenied` (0x0009) carrying exactly one coarse
