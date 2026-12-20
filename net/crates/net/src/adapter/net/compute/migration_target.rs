@@ -306,6 +306,14 @@ impl MigrationTargetHandler {
             .map(|e| e.orchestrator_node)
     }
 
+    /// The orchestrator of an active migration to this node, not of one that
+    /// has completed ([`Self::orchestrator_node`]).
+    pub fn active_orchestrator_node(&self, daemon_origin: u64) -> Option<u64> {
+        let entry = self.migrations.get(&daemon_origin)?;
+        let orchestrator_node = entry.lock().orchestrator_node;
+        Some(orchestrator_node)
+    }
+
     /// The source of an active migration to this node.
     pub fn source_node(&self, daemon_origin: u64) -> Option<u64> {
         let entry = self.migrations.get(&daemon_origin)?;

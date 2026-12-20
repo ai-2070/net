@@ -22,7 +22,7 @@ use net::adapter::net::compute::{
     chunk_snapshot, DaemonError, DaemonHost, DaemonHostConfig, DaemonRegistry, ForkGroup,
     ForkGroupConfig, GroupCoordinator, GroupError, GroupHealth, MemberInfo, MemberRole, MeshDaemon,
     MigrationMessage, MigrationOrchestrator, MigrationPhase, MigrationSourceHandler,
-    MigrationTargetHandler, MoveEntry, ReplicaGroup, ReplicaGroupConfig, Scheduler,
+    MigrationTargetHandler, MoveEntry, ReplicaGroup, ReplicaGroupConfig, Scheduler, SnapshotProof,
     SnapshotReassembler, StandbyGroup, StandbyGroupConfig, MAX_SNAPSHOT_CHUNK_SIZE,
 };
 use net::adapter::net::continuity::discontinuity::fork_sentinel;
@@ -809,6 +809,7 @@ fn snapshot_ready_rejects_unexpected_orchestrator_when_bound() {
         seq_through: snapshot.through_seq,
         chunk_index: 0,
         total_chunks: 1,
+        proof: None,
     };
 
     // Attacker SnapshotReady is rejected with WrongPeer.
@@ -863,6 +864,7 @@ fn test_reassembler_out_of_order_chunks() {
             seq_through,
             chunk_index,
             total_chunks,
+            ..
         } = chunk
         {
             let result = reassembler.feed(
@@ -884,6 +886,7 @@ fn test_reassembler_out_of_order_chunks() {
         seq_through,
         chunk_index,
         total_chunks,
+        ..
     } = last
     {
         let result = reassembler
@@ -919,6 +922,7 @@ fn test_reassembler_duplicate_chunks_handled() {
         seq_through,
         chunk_index,
         total_chunks,
+        ..
     } = &chunks[0]
     {
         let _ = reassembler.feed(
@@ -945,6 +949,7 @@ fn test_reassembler_duplicate_chunks_handled() {
             seq_through,
             chunk_index,
             total_chunks,
+            ..
         } = chunk
         {
             let result = reassembler.feed(
@@ -1123,6 +1128,7 @@ fn test_wire_roundtrip_all_message_types() {
             seq_through: 42,
             chunk_index: 0,
             total_chunks: 1,
+            proof: None,
         },
         MigrationMessage::SnapshotReady {
             daemon_origin: 0x3333,
@@ -1130,6 +1136,7 @@ fn test_wire_roundtrip_all_message_types() {
             seq_through: 42,
             chunk_index: 2,
             total_chunks: 5,
+            proof: None,
         },
         MigrationMessage::RestoreComplete {
             daemon_origin: 0x4444,
@@ -1349,6 +1356,7 @@ fn test_regression_snapshot_forwarded_to_actual_target() {
         seq_through: real_snapshot.through_seq,
         chunk_index: 0,
         total_chunks: 1,
+        proof: None,
     };
     let outbound = handler
         .handle_message(&wire::encode(&snapshot_msg).unwrap(), source_node)
@@ -2987,7 +2995,8 @@ fn test_migration_full_lifecycle_over_subprotocol_multi_chunk() {
     let snapshot = source.reg.snapshot(origin).unwrap().unwrap();
     assert!(snapshot.state.len() >= blob_size);
     let snapshot_bytes = snapshot.to_bytes();
-    let chunks = chunk_snapshot(origin, snapshot_bytes, snapshot.through_seq).unwrap();
+    let mut chunks = chunk_snapshot(origin, snapshot_bytes, snapshot.through_seq).unwrap();
+    SnapshotProof::sign(&mut chunks, &kp, target.node_id, source.node_id).unwrap();
     assert!(chunks.len() >= 2, "expected multi-chunk snapshot");
 
     // Seed orchestrator record manually (start_migration won't chunk for
@@ -3079,12 +3088,18 @@ fn test_migration_fails_on_corrupted_snapshot() {
         })
         .unwrap();
 
+    let named = target
+        .factories
+        .bind_expected_orchestrator(origin, source.node_id);
+    assert!(named, "so the snapshot needs no signature");
+
     let junk = MigrationMessage::SnapshotReady {
         daemon_origin: origin,
         snapshot_bytes: vec![0xFFu8; 32], // too short to be a valid StateSnapshot
         seq_through: 0,
         chunk_index: 0,
         total_chunks: 1,
+        proof: None,
     };
     let payload = net::adapter::net::compute::orchestrator::wire::encode(&junk).unwrap();
     let outbound = target
@@ -3157,6 +3172,11 @@ fn test_regression_factory_preserved_for_retry_after_restore_failure() {
         })
         .unwrap();
 
+    let named = target
+        .factories
+        .bind_expected_orchestrator(origin, source.node_id);
+    assert!(named, "so the snapshot needs no signature");
+
     // First attempt: corrupt bytes. Restore must fail, factory preserved.
     let corrupt = MigrationMessage::SnapshotReady {
         daemon_origin: origin,
@@ -3164,6 +3184,7 @@ fn test_regression_factory_preserved_for_retry_after_restore_failure() {
         seq_through: 0,
         chunk_index: 0,
         total_chunks: 1,
+        proof: None,
     };
     let payload = net::adapter::net::compute::orchestrator::wire::encode(&corrupt).unwrap();
     let outbound = target
@@ -3192,6 +3213,7 @@ fn test_regression_factory_preserved_for_retry_after_restore_failure() {
         seq_through: snapshot.through_seq,
         chunk_index: 0,
         total_chunks: 1,
+        proof: None,
     };
     let payload = net::adapter::net::compute::orchestrator::wire::encode(&good).unwrap();
     let outbound = target
@@ -3260,12 +3282,18 @@ fn test_regression_snapshot_ready_retry_after_successful_restore_is_idempotent()
         })
         .unwrap();
 
+    let named = target
+        .factories
+        .bind_expected_orchestrator(origin, source.node_id);
+    assert!(named, "so the snapshot needs no signature");
+
     let snapshot_ready = MigrationMessage::SnapshotReady {
         daemon_origin: origin,
         snapshot_bytes,
         seq_through: snapshot.through_seq,
         chunk_index: 0,
         total_chunks: 1,
+        proof: None,
     };
     let payload = net::adapter::net::compute::orchestrator::wire::encode(&snapshot_ready).unwrap();
 
