@@ -3,6 +3,7 @@
 //! Tracks all daemons running on this node, routes events to the
 //! correct daemon by origin_hash, and provides snapshot/lifecycle APIs.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -374,6 +375,40 @@ impl DaemonRegistry {
         let host = arc.lock();
         self.guard_identity(origin_hash, &arc)?;
         Ok(host.take_snapshot())
+    }
+
+    /// `DaemonHost::begin_move` for a registered daemon.
+    pub(super) fn begin_move(
+        &self,
+        origin_hash: u64,
+    ) -> Result<Option<(StateSnapshot, Arc<AtomicUsize>)>, DaemonError> {
+        let arc = self
+            .get_arc(origin_hash)
+            .ok_or(DaemonError::NotFound(origin_hash))?;
+        let mut host = arc.lock();
+        self.guard_identity(origin_hash, &arc)?;
+        Ok(host.begin_move())
+    }
+
+    /// `DaemonHost::hand_over` for a registered daemon.
+    pub(super) fn hand_over(
+        &self,
+        origin_hash: u64,
+        replays: bool,
+    ) -> Result<(Vec<CausalEvent>, u64), String> {
+        let gone = || "the daemon was removed during the move".to_string();
+        let arc = self.get_arc(origin_hash).ok_or_else(gone)?;
+        let mut host = arc.lock();
+        self.guard_identity(origin_hash, &arc)
+            .map_err(|e| e.to_string())?;
+        host.hand_over(replays)
+    }
+
+    /// `DaemonHost::end_move` for a daemon, if it is registered.
+    pub(super) fn end_move(&self, origin_hash: u64) {
+        if let Some(arc) = self.get_arc(origin_hash) {
+            arc.lock().end_move();
+        }
     }
 
     /// Restore a daemon's state from a snapshot taken on another

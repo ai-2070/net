@@ -882,6 +882,56 @@ async fn a_slow_restore_does_not_stop_the_node_from_receiving() {
     assert_eq!(target_rt.daemon_count(), 1);
 }
 
+/// Events keep arriving from two senders while the daemon moves. Each one that
+/// was accepted counts where the daemon ends up, and those that were not say
+/// so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_delivered_during_a_move_are_not_lost() {
+    let slow = || Box::new(SlowToRestore(CounterDaemon { count: 0 })) as Box<dyn MeshDaemon>;
+    let (source_rt, target_rt) = fast_pair(counter_factory(), slow).await;
+    let identity = Identity::generate();
+    let daemon = source_rt
+        .spawn("counter", identity.clone(), DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .register_migration_target_identity("counter", identity, DaemonHostConfig::default())
+        .expect("target identity");
+    let source = source_rt.mesh().inner().node_id();
+    let target = target_rt.mesh().inner().node_id();
+    let origin = daemon.origin_hash;
+
+    let senders = [0xA, 0xB].map(|from| {
+        let rt = source_rt.clone();
+        std::thread::spawn(move || {
+            let mut accepted = 0;
+            loop {
+                match rt.deliver(origin, &make_event(from, 500 + accepted, b"tick")) {
+                    Ok(outputs) => assert_eq!(outputs.len(), 1, "answered as ever"),
+                    Err(_) => return accepted,
+                }
+                accepted += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+    });
+    sleep(Duration::from_millis(50)).await;
+    let migration = source_rt.start_migration(origin, source, target).await;
+    tokio::time::timeout(Duration::from_secs(30), migration.expect("start").wait())
+        .await
+        .expect("wait returns")
+        .expect("migrates");
+    let accepted: u64 = senders.map(|s| s.join().unwrap()).iter().sum();
+    assert!(accepted > 200, "precondition: {accepted} events");
+
+    let outputs = target_rt.deliver(origin, &make_event(0xC, 1, b"tick"));
+    let count = outputs.expect("deliver on the target")[0].payload.clone();
+    assert_eq!(
+        u64::from_le_bytes(count[..].try_into().unwrap()),
+        accepted + 1
+    );
+}
+
 /// `MigrationOpts { retry_not_ready: None }` is the one-shot
 /// variant: any failure (retriable or not) surfaces verbatim; the
 /// SDK doesn't reinitiate. This test exercises the terminal branch

@@ -43,12 +43,11 @@ would move that by milliseconds. Having the target repeat it would let a
 `restore()` that hangs keep `wait` waiting for ever. A daemon that needs longer
 sets `progress_timeout`.
 
-**Found on the way, not fixed.** Events delivered to the source after its
-snapshot change only the source's copy, which then goes away. Their effect is
-lost, though the caller got their outputs. `MigrationSourceHandler::buffer_event`
-exists to send them on at the cutover, but nothing outside the tests calls it.
-Checked with three events delivered during a slow restore: the target did not
-have them.
+**Found on the way, fixed since.** Events delivered to the source after its
+snapshot changed only the source's copy, which then went away. Their effect was
+lost, though the caller got their outputs. The daemon's host now logs them, and
+the target replays them (`events_delivered_during_a_move_are_not_lost`: before,
+the target had 77 of 2,067).
 
 **Changed from the plan as agreed.** The receive path already does what
 slice 2 was to add. It records, acknowledges and orders packets of the
