@@ -26,6 +26,8 @@ use crate::adapter::net::state::snapshot::StateSnapshot;
 #[allow(dead_code)]
 struct TargetMigrationState {
     daemon_origin: u64,
+    /// The only node whose events are replayed. Whoever sent the snapshot,
+    /// until the orchestrator names the source.
     source_node: u64,
     /// Node that initiated the migration. Replies
     /// (RestoreComplete / ReplayComplete / ActivateAck) are routed here.
@@ -302,6 +304,20 @@ impl MigrationTargetHandler {
         self.completed
             .get(&daemon_origin)
             .map(|e| e.orchestrator_node)
+    }
+
+    /// The source of an active migration to this node.
+    pub fn source_node(&self, daemon_origin: u64) -> Option<u64> {
+        let entry = self.migrations.get(&daemon_origin)?;
+        let source_node = entry.lock().source_node;
+        Some(source_node)
+    }
+
+    /// The orchestrator has named the source.
+    pub fn set_source_node(&self, daemon_origin: u64, source_node: u64) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            entry.lock().source_node = source_node;
+        }
     }
 
     /// Phase 3: Replay what happened to the source's copy since the snapshot.

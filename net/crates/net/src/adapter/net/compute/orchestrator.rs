@@ -192,6 +192,10 @@ pub enum MigrationMessage {
         /// snapshot's `through_seq`. `None` from a source that predates it
         /// (trailing on the wire), which never had events to send.
         first: Option<u64>,
+        /// The daemon's source, named by the orchestrator in the message
+        /// without events that follows a restore. The target takes entries to
+        /// replay from that node only. Trailing on the wire, after `first`.
+        source: Option<u64>,
     },
 
     /// A subscription that the daemon took or left at its source after the
@@ -338,6 +342,7 @@ pub mod wire {
                     daemon_origin,
                     events: std::mem::take(events),
                     first: Some(first),
+                    source: None,
                 });
             }
             out.extend(change);
@@ -497,6 +502,7 @@ pub mod wire {
                 daemon_origin,
                 events,
                 first,
+                source,
             } => {
                 let event_count = len_u32("events", events.len())?;
                 buf.put_u8(MSG_BUFFERED_EVENTS);
@@ -510,8 +516,12 @@ pub mod wire {
                     buf.extend_from_slice(&event.payload);
                     buf.put_u64_le(event.received_at);
                 }
-                if let Some(first) = first {
-                    buf.put_u64_le(*first);
+                // `source` comes after `first`, so it cannot go without.
+                if let Some(first) = first.or(source.map(|_| 0)) {
+                    buf.put_u64_le(first);
+                }
+                if let Some(source) = source {
+                    buf.put_u64_le(*source);
                 }
             }
             MigrationMessage::ActivateTarget {
@@ -776,11 +786,12 @@ pub mod wire {
                         received_at,
                     });
                 }
-                let first = (cur.remaining() >= 8).then(|| cur.get_u64_le());
+                let mut trailing = || (cur.remaining() >= 8).then(|| cur.get_u64_le());
                 Ok(MigrationMessage::BufferedEvents {
                     daemon_origin,
                     events,
-                    first,
+                    first: trailing(),
+                    source: trailing(),
                 })
             }
             MSG_ACTIVATE_TARGET => {
@@ -2878,6 +2889,7 @@ mod tests {
                 daemon_origin,
                 events: vec![],
                 first: None,
+                source: None,
             },
             MigrationMessage::ActivateTarget {
                 daemon_origin,
@@ -3602,6 +3614,7 @@ mod tests {
             daemon_origin: 0xAAAA,
             events,
             first: Some(41),
+            source: None,
         };
         let encoded = wire::encode(&msg).unwrap();
         // A source that predates `first` sends the rest of it.
@@ -3616,8 +3629,9 @@ mod tests {
                 daemon_origin,
                 events,
                 first,
+                source,
             } => {
-                assert_eq!(first, Some(41));
+                assert_eq!((first, source), (Some(41), None));
                 assert_eq!(daemon_origin, 0xAAAA);
                 assert_eq!(events.len(), 2);
                 assert_eq!(events[0].payload, Bytes::from_static(b"event1"));
@@ -3628,6 +3642,27 @@ mod tests {
                 assert_eq!(events[1].received_at, 200);
             }
             _ => panic!("expected BufferedEvents"),
+        }
+    }
+
+    /// The source is named after `first`, and is left out by those who do not
+    /// know it.
+    #[test]
+    fn the_source_is_named_at_the_end() {
+        let named = MigrationMessage::BufferedEvents {
+            daemon_origin: 1,
+            events: vec![],
+            first: None,
+            source: Some(7),
+        };
+        let encoded = wire::encode(&named).unwrap();
+        let source = |bytes: &[u8]| match wire::decode(bytes).unwrap() {
+            MigrationMessage::BufferedEvents { source, events, .. } if events.is_empty() => source,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(source(&encoded), Some(7));
+        for left_out in [8, 16] {
+            assert_eq!(source(&encoded[..encoded.len() - left_out]), None);
         }
     }
 

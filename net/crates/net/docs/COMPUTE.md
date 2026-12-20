@@ -100,7 +100,7 @@ If the target could not reach the daemon's state that way, the source refuses th
 
 #### Who may orchestrate
 
-`TakeSnapshot` is the message that *establishes* the orchestrator binding for a daemon. Every later message is checked against a principal recorded earlier in the migration (`SnapshotReady`, `CleanupComplete` and `ActivateTarget` all reject a sender that isn't the recorded one), but the first message has nothing to check against — so the source decides by policy.
+`TakeSnapshot` is the message that *establishes* the orchestrator binding for a daemon. Every later message is accepted only from the one participant that sends it, as recorded earlier in the migration. The target learns who the source is from the orchestrator, once it has restored the daemon, and replays events from that node only. But the first message has nothing to check against — so the source decides by policy. The target's first message is a `SnapshotReady`: it takes whoever sends that for the orchestrator, unless `DaemonFactoryRegistry::bind_expected_orchestrator` has named one.
 
 Handling `TakeSnapshot` is a privileged operation: the source snapshots the named daemon, returns the chunks to the sender, and — when identity transport is enabled — seals the daemon's private Ed25519 seed to whatever `target_node` the *sender* named. Mesh admission is not a sufficient boundary for that, so `MigrationOrchestratorPolicy` gates it:
 

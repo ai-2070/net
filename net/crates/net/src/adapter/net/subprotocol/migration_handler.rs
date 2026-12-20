@@ -778,11 +778,14 @@ impl MigrationSubprotocolHandler {
                     let _ = self.target_handler.abort(daemon_origin);
                     return Ok(outbound);
                 }
-                // Target has restored — orchestrator may send buffered events.
-                // If there are no buffered events, send an empty BufferedEvents
-                // anyway: the target's reply (ReplayComplete) is what drives
-                // the chain forward into Cutover. Dropping the message here
-                // would stall any migration whose source never buffered.
+                // Peer-auth gate: target→orchestrator.
+                let source = self.orchestrator.source_node(daemon_origin);
+                let target = self.orchestrator.target_node(daemon_origin);
+                require_peer(daemon_origin, from_node, target)?;
+                // Target has restored. Send it an empty BufferedEvents: its
+                // reply (ReplayComplete) is what drives the chain forward into
+                // Cutover, and the message names the source, whose events the
+                // target is to accept after that.
                 let buffered_msg = self
                     .orchestrator
                     .on_restore_complete(daemon_origin, restored_seq)?
@@ -790,6 +793,7 @@ impl MigrationSubprotocolHandler {
                         daemon_origin,
                         events: Vec::new(),
                         first: None,
+                        source,
                     });
                 outbound.push(OutboundMigrationMessage {
                     dest_node: from_node, // send back to target
@@ -803,6 +807,11 @@ impl MigrationSubprotocolHandler {
                 target_head,
                 replays,
             } => {
+                // Peer-auth gate: target→orchestrator. The source hands its
+                // daemon over on this, so a forged one could leave the daemon
+                // nowhere.
+                let target = self.orchestrator.target_node(daemon_origin);
+                require_peer(daemon_origin, from_node, target)?;
                 // Once is enough. The target also says this after the source's
                 // final events, which follow the cutover; answering with
                 // another made the source confirm again, and the target go
@@ -841,9 +850,17 @@ impl MigrationSubprotocolHandler {
                 target_node,
                 replays,
             } => {
+                // Peer-auth gate: orchestrator→source. It ends this node's
+                // copy of the daemon, and says where its events go.
+                let done = self.source_handler.handed_over(daemon_origin);
+                let orchestrator = self
+                    .source_handler
+                    .orchestrator_node(daemon_origin)
+                    .or(done.as_ref().map(|done| done.orchestrator_node));
+                require_peer(daemon_origin, from_node, orchestrator)?;
                 if !self.source_handler.is_migrating(daemon_origin) {
                     // A repeat: our answer, or the events, did not arrive.
-                    if let Some(done) = self.source_handler.handed_over(daemon_origin) {
+                    if let Some(done) = done {
                         self.hand_over(daemon_origin, done, &mut outbound)?;
                         return Ok(outbound);
                     }
@@ -1045,6 +1062,10 @@ impl MigrationSubprotocolHandler {
                 daemon_origin,
                 replayed_seq,
             } => {
+                // Peer-auth gate: target→orchestrator. It is what a caller
+                // sees as success.
+                let target = self.orchestrator.target_node(daemon_origin);
+                require_peer(daemon_origin, from_node, target)?;
                 // Target acknowledged — migration terminus on the
                 // orchestrator.
                 self.orchestrator
@@ -1103,8 +1124,10 @@ impl MigrationSubprotocolHandler {
                 // observer sees the structured reason while the
                 // migration record is still alive — the SDK uses
                 // this to surface NotReady vs terminal to the
-                // caller of `MigrationHandle::wait`.
-                if let Some(cb) = &self.failure_callback {
+                // caller of `MigrationHandle::wait`. Not for a migration this
+                // node knows nothing of: nobody waits for it, and any peer
+                // could make up as many as it likes.
+                if let Some(cb) = self.failure_callback.as_ref().filter(|_| known) {
                     cb(daemon_origin, reason.clone());
                 }
                 // Abort on all local handlers. This is correct for
@@ -1165,9 +1188,21 @@ impl MigrationSubprotocolHandler {
                 daemon_origin,
                 events,
                 first,
+                source,
             } => {
-                // We are the target — replay events
+                // Peer-auth gate. Without events it is from the orchestrator,
+                // which names the source; with events, from the source.
                 let target = &self.target_handler;
+                if events.is_empty() {
+                    let orchestrator = target.orchestrator_node(daemon_origin);
+                    require_peer(daemon_origin, from_node, orchestrator)?;
+                    if let Some(source) = source {
+                        target.set_source_node(daemon_origin, source);
+                    }
+                } else {
+                    require_peer(daemon_origin, from_node, target.source_node(daemon_origin))?;
+                }
+                // We are the target — replay events
                 let replayed_seq = match first {
                     Some(first) => {
                         let events = events.into_iter().map(MoveEntry::Event).collect();
@@ -1211,8 +1246,10 @@ impl MigrationSubprotocolHandler {
                 position,
                 change,
             } => {
-                let entry = MoveEntry::Subscription(change);
+                // Peer-auth gate: source→target.
                 let target = &self.target_handler;
+                require_peer(daemon_origin, from_node, target.source_node(daemon_origin))?;
+                let entry = MoveEntry::Subscription(change);
                 target.replay_from(daemon_origin, position, vec![entry])?;
                 // It may be what an earlier ActivateTarget waited for.
                 let dest = target.orchestrator_node(daemon_origin).unwrap_or(from_node);
@@ -1754,6 +1791,25 @@ impl std::fmt::Debug for MigrationSubprotocolHandler {
     }
 }
 
+/// Refuse a message that did not come from the one node that sends its type.
+///
+/// `expected` is `None` when this node has no record of the migration; the
+/// handlers then find nothing to act on.
+fn require_peer(
+    daemon_origin: u64,
+    from: u64,
+    expected: Option<u64>,
+) -> Result<(), MigrationError> {
+    match expected {
+        Some(expected) if expected != from => Err(MigrationError::WrongPeer {
+            daemon_origin,
+            from,
+            expected,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// The position of the first of `count` events that end at `through`.
 fn first_position(through: Option<u64>, count: usize) -> u64 {
     let next = through.unwrap_or(0).saturating_add(1);
@@ -1877,6 +1933,8 @@ mod tests {
         lose: Box<dyn FnMut(u8, u64) -> bool>,
         /// The target is of a version that does not say it can replay.
         old_target: bool,
+        /// Before each message, its receiver gets these from an outsider.
+        forged: Vec<MigrationMessage>,
         dead: Vec<u64>,
     }
 
@@ -1933,6 +1991,7 @@ mod tests {
                 origin,
                 lose: Box::new(lose),
                 old_target: false,
+                forged: Vec::new(),
                 dead: Vec::new(),
             }
         }
@@ -1971,6 +2030,29 @@ mod tests {
                 let gone = self.dead.contains(&from) || self.dead.contains(&to);
                 if gone || (remote && (self.lose)(message.payload[0], from)) {
                     continue;
+                }
+                for forged in &self.forged {
+                    let forged = wire::encode(forged).unwrap();
+                    let drives = self.orchestrator(to).is_migrating(self.origin);
+                    let answers = self.nodes[&to].0.handle_message(&forged, 0x6666);
+                    // The migration may well recover from these; refused they
+                    // must be all the same.
+                    let for_the_orchestrator = [
+                        wire::MSG_RESTORE_COMPLETE,
+                        wire::MSG_REPLAY_COMPLETE,
+                        wire::MSG_CLEANUP_COMPLETE,
+                        wire::MSG_ACTIVATE_ACK,
+                    ];
+                    if drives && for_the_orchestrator.contains(&forged[0]) {
+                        assert!(matches!(answers, Err(MigrationError::WrongPeer { .. })));
+                    }
+                    for answer in answers.unwrap_or_default() {
+                        if answer.dest_node == 0x6666 {
+                            assert_ne!(answer.payload[0], wire::MSG_BUFFERED_EVENTS);
+                        } else {
+                            queue.push_back((to, answer));
+                        }
+                    }
                 }
                 let answers = self.nodes[&to].0.handle_message(&message.payload, from);
                 for answer in answers.unwrap_or_default() {
@@ -2072,6 +2154,105 @@ mod tests {
     fn value(net: &Net, on: u64) -> u64 {
         let snapshot = net.nodes[&on].1.snapshot(net.origin).unwrap().unwrap();
         u64::from_le_bytes(snapshot.state[..8].try_into().unwrap())
+    }
+
+    /// An admitted peer that has no part in a migration forges every message
+    /// of one, to each participant at every step, and changes nothing.
+    ///
+    /// `TakeSnapshot` is not among them: who may begin a migration is for
+    /// [`MigrationOrchestratorPolicy`] to say.
+    #[test]
+    fn an_outsider_cannot_take_part_in_a_migration() {
+        use crate::adapter::net::compute::{
+            MigrationFailureReason, SubscriptionBinding, SubscriptionChange,
+        };
+        let channel = |name| crate::adapter::net::channel::ChannelName::new(name).unwrap();
+        for orchestrator in [SOURCE, TARGET, 0x3333] {
+            let mut net = Net::new(orchestrator, |_, _| false);
+            let daemon_origin = net.origin;
+            let source = net.nodes[&SOURCE].1.clone();
+            let mut sent = false;
+            net.lose = Box::new(move |kind, _| {
+                if kind == wire::MSG_SNAPSHOT_READY && !std::mem::replace(&mut sent, true) {
+                    source.deliver(daemon_origin, &event(0xA)).unwrap();
+                }
+                false
+            });
+            let binding = SubscriptionBinding {
+                publisher: 0x6666,
+                channel: channel("forged"),
+                token_bytes: None,
+            };
+            net.forged = vec![
+                MigrationMessage::SnapshotReady {
+                    daemon_origin,
+                    snapshot_bytes: vec![0; 100],
+                    seq_through: 0,
+                    chunk_index: 0,
+                    total_chunks: 1,
+                },
+                MigrationMessage::RestoreComplete {
+                    daemon_origin,
+                    restored_seq: 0,
+                },
+                MigrationMessage::ReplayComplete {
+                    daemon_origin,
+                    replayed_seq: 0,
+                    target_head: CausalLink::genesis(daemon_origin, 0),
+                    replays: true,
+                },
+                MigrationMessage::CutoverNotify {
+                    daemon_origin,
+                    target_node: 0x6666,
+                    replays: true,
+                },
+                MigrationMessage::CleanupComplete {
+                    daemon_origin,
+                    final_through: None,
+                },
+                MigrationMessage::MigrationFailed {
+                    daemon_origin,
+                    reason: MigrationFailureReason::StateFailed("forged".into()),
+                },
+                MigrationMessage::BufferedEvents {
+                    daemon_origin,
+                    events: vec![],
+                    first: None,
+                    source: Some(0x6666),
+                },
+                MigrationMessage::BufferedEvents {
+                    daemon_origin,
+                    events: vec![event(0xB), event(0xB), event(0xB)],
+                    first: Some(1),
+                    source: None,
+                },
+                MigrationMessage::SubscriptionChanged {
+                    daemon_origin,
+                    position: 1,
+                    change: SubscriptionChange {
+                        binding,
+                        held: true,
+                    },
+                },
+                MigrationMessage::ActivateTarget {
+                    daemon_origin,
+                    final_through: None,
+                },
+                MigrationMessage::ActivateAck {
+                    daemon_origin,
+                    replayed_seq: 0,
+                },
+            ];
+            net.start(orchestrator);
+            net.run_until_over(orchestrator);
+            let case = format!("from {orchestrator:#x}");
+            assert_eq!(*net.failures.lock(), [], "{case}");
+            assert_eq!(net.live_on(), [TARGET], "{case}");
+            assert_eq!(value(&net, TARGET), 101, "{case}: the real event only");
+            let host = |host: &DaemonHost| host.subscription_count();
+            let subscriptions = net.nodes[&TARGET].1.with_host(daemon_origin, host);
+            assert_eq!(subscriptions.unwrap(), 0, "{case}: no forged subscription");
+        }
     }
 
     /// A target that cannot replay events takes over a daemon that had none,
