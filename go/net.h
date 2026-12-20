@@ -565,6 +565,16 @@ int      net_mesh_stream_stats(net_meshnode_t* handle,
 int      net_mesh_recv_shard(net_meshnode_t* handle,
                              uint16_t shard_id, uint32_t limit,
                              char** out_json, size_t* out_len);
+/* The same events with the payloads as bytes, not base64 inside JSON. One
+ * buffer of records; free it with net_free_bytes(*out_buf, *out_len). No
+ * events writes NULL and 0. A record is
+ *   u64 insertion_ts, u16 shard_id, u16 id_len, u32 payload_len,
+ *   then id_len bytes of UTF-8 and payload_len bytes,
+ * little-endian, with no padding: read the fields with memcpy.
+ */
+int      net_mesh_recv_shard_bytes(net_meshnode_t* handle,
+                                   uint16_t shard_id, uint32_t limit,
+                                   uint8_t** out_buf, size_t* out_len);
 
 /* ---- Channels ----
  *

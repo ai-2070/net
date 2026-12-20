@@ -17,7 +17,6 @@ package net
 import "C"
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1287,13 +1286,6 @@ func (m *MeshNode) StreamStats(peerNodeID, streamID uint64) (*StreamStats, error
 // Recv
 // ---------------------------------------------------------------------------
 
-type recvEventWire struct {
-	ID          string `json:"id"`
-	PayloadB64  string `json:"payload_b64"`
-	InsertionTs uint64 `json:"insertion_ts"`
-	ShardID     uint16 `json:"shard_id"`
-}
-
 // RecvShard drains up to `limit` events from a specific inbound shard.
 func (m *MeshNode) RecvShard(shardID uint16, limit uint32) ([]RecvdEvent, error) {
 	m.mu.RLock()
@@ -1301,33 +1293,20 @@ func (m *MeshNode) RecvShard(shardID uint16, limit uint32) ([]RecvdEvent, error)
 	if m.handle == nil {
 		return nil, ErrShuttingDown
 	}
-	var out *C.char
+	var out *C.uint8_t
 	var outLen C.size_t
-	code := C.net_mesh_recv_shard(m.handle, C.uint16_t(shardID), C.uint32_t(limit), &out, &outLen)
+	code := C.net_mesh_recv_shard_bytes(m.handle, C.uint16_t(shardID), C.uint32_t(limit), &out, &outLen)
 	if err := meshErrorFromCode(code); err != nil {
 		return nil, err
 	}
-	defer C.net_free_string(out)
-	js, err := copyCString(unsafe.Pointer(out), uint64(outLen))
+	defer C.net_free_bytes(out, outLen)
+	buf, err := viewCBuf(unsafe.Pointer(out), uint64(outLen))
 	if err != nil {
 		return nil, err
 	}
-	var wire []recvEventWire
-	if err := json.Unmarshal([]byte(js), &wire); err != nil {
+	events, err := decodeShardRecords(buf)
+	if err != nil {
 		return nil, fmt.Errorf("decode recv_shard: %w", err)
-	}
-	events := make([]RecvdEvent, 0, len(wire))
-	for _, w := range wire {
-		payload, err := base64.StdEncoding.DecodeString(w.PayloadB64)
-		if err != nil {
-			return nil, fmt.Errorf("decode payload: %w", err)
-		}
-		events = append(events, RecvdEvent{
-			ID:          w.ID,
-			Payload:     payload,
-			InsertionTs: w.InsertionTs,
-			ShardID:     w.ShardID,
-		})
 	}
 	return events, nil
 }

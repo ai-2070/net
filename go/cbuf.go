@@ -54,6 +54,19 @@ func copyCBuf(p unsafe.Pointer, n uint64) ([]byte, error) {
 	return out, nil
 }
 
+// viewCBuf is copyCBuf without the copy: the slice IS the C buffer, so it
+// must not be used, or kept in anything returned, once p is freed.
+func viewCBuf(p unsafe.Pointer, n uint64) ([]byte, error) {
+	l, err := checkedLen(n)
+	if err != nil || l == 0 {
+		return nil, err
+	}
+	if p == nil {
+		return nil, fmt.Errorf("%w: null pointer with length %d", errCBuf, l)
+	}
+	return unsafe.Slice((*byte)(p), l), nil
+}
+
 // copyCString is copyCBuf for text: the same length rule, returned as a Go
 // string (one copy). It replaces `C.GoStringN(p, C.int(n))`, which narrows
 // the length exactly as `C.GoBytes` does.

@@ -30,7 +30,6 @@ import "C"
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,27 +179,6 @@ type RedexEvent struct {
 	IsInline bool   `json:"is_inline"`
 }
 
-// Intermediate for JSON (hex payload).
-type redexEventWire struct {
-	Seq        uint64 `json:"seq"`
-	PayloadHex string `json:"payload_hex"`
-	Checksum   uint32 `json:"checksum"`
-	IsInline   bool   `json:"is_inline"`
-}
-
-func (e *redexEventWire) toEvent() (RedexEvent, error) {
-	payload, err := hex.DecodeString(e.PayloadHex)
-	if err != nil {
-		return RedexEvent{}, fmt.Errorf("invalid payload hex: %w", err)
-	}
-	return RedexEvent{
-		Seq:      e.Seq,
-		Payload:  payload,
-		Checksum: e.Checksum,
-		IsInline: e.IsInline,
-	}, nil
-}
-
 // RedexFile is a raw append-only log bound to a channel name.
 type RedexFile struct {
 	mu     sync.RWMutex
@@ -315,32 +293,20 @@ func (f *RedexFile) ReadRange(start, end uint64) ([]RedexEvent, error) {
 	if f.handle == nil {
 		return nil, ErrShuttingDown
 	}
-	var out *C.char
+	var out *C.uint8_t
 	var outLen C.size_t
-	code := C.net_redex_file_read_range(f.handle, C.uint64_t(start), C.uint64_t(end), &out, &outLen)
+	code := C.net_redex_file_read_range_bytes(f.handle, C.uint64_t(start), C.uint64_t(end), &out, &outLen)
 	if err := cortexErrorFromCode(code); err != nil {
 		return nil, err
 	}
-	defer C.net_free_string(out)
-	// `C.GoBytes` copies the C buffer once into a Go-managed byte
-	// slice. Previous form (`C.GoStringN` + `[]byte(js)`) copied
-	// the payload twice — once into a Go string, then again into a
-	// fresh byte slice for `json.Unmarshal`.
-	payload, err := copyCBuf(unsafe.Pointer(out), uint64(outLen))
+	defer C.net_free_bytes(out, outLen)
+	buf, err := viewCBuf(unsafe.Pointer(out), uint64(outLen))
 	if err != nil {
 		return nil, fmt.Errorf("read_range: %w", err)
 	}
-	var wire []redexEventWire
-	if err := json.Unmarshal(payload, &wire); err != nil {
+	events, err := decodeRedexRecords(buf)
+	if err != nil {
 		return nil, fmt.Errorf("decode read_range: %w", err)
-	}
-	events := make([]RedexEvent, 0, len(wire))
-	for i := range wire {
-		ev, err := wire[i].toEvent()
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, ev)
 	}
 	return events, nil
 }
@@ -411,33 +377,29 @@ func (f *RedexFile) Tail(ctx context.Context, fromSeq uint64) (<-chan RedexEvent
 			if ctx.Err() != nil {
 				return
 			}
-			var out *C.char
+			var out *C.uint8_t
 			var outLen C.size_t
 			// 50ms poll so ctx.Done() is observed even when the
 			// underlying stream is idle.
-			code := C.net_redex_tail_next(cursor, 50, &out, &outLen)
+			code := C.net_redex_tail_next_bytes(cursor, 50, &out, &outLen)
 			switch code {
 			case 0:
-				payload, perr := copyCBuf(unsafe.Pointer(out), uint64(outLen))
-				C.net_free_string(out)
-				if perr != nil {
-					errs <- perr
-					return
+				var next []RedexEvent
+				buf, err := viewCBuf(unsafe.Pointer(out), uint64(outLen))
+				if err == nil {
+					next, err = decodeRedexRecords(buf)
 				}
-				var wire redexEventWire
-				if err := json.Unmarshal(payload, &wire); err != nil {
+				C.net_free_bytes(out, outLen)
+				if err != nil {
 					errs <- fmt.Errorf("decode tail event: %w", err)
 					return
 				}
-				ev, err := wire.toEvent()
-				if err != nil {
-					errs <- err
-					return
-				}
-				select {
-				case events <- ev:
-				case <-ctx.Done():
-					return
+				for _, ev := range next {
+					select {
+					case events <- ev:
+					case <-ctx.Done():
+						return
+					}
 				}
 			case C.NET_STREAM_TIMEOUT:
 				// Keep polling.

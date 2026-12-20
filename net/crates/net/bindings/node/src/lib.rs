@@ -744,7 +744,8 @@ impl Net {
             .into_iter()
             .map(|e| {
                 let raw = e.raw_str().unwrap_or("").to_string();
-                let raw_bytes = Buffer::from(e.raw.to_vec());
+                // Moves the payload when this event is its only holder.
+                let raw_bytes = Buffer::from(Vec::from(e.raw));
                 StoredEvent {
                     id: e.id,
                     raw,
@@ -2260,7 +2261,8 @@ mod mesh_bindings {
                     // substitution) when the payload isn't valid UTF-8 —
                     // callers that need fidelity must use `raw_bytes`.
                     let raw = e.raw_str().unwrap_or("").to_string();
-                    let raw_bytes = Buffer::from(e.raw.to_vec());
+                    // Moves the payload when this event is its only holder.
+                    let raw_bytes = Buffer::from(Vec::from(e.raw));
                     StoredEvent {
                         id: e.id,
                         raw,

@@ -113,6 +113,15 @@ uint64_t net_redex_file_len(net_redex_file_t* handle);
 int  net_redex_file_read_range(net_redex_file_t* handle,
                                uint64_t start, uint64_t end,
                                char** out_json, size_t* out_len);
+/* The same events with the payloads as bytes, not hex inside JSON. One
+ * buffer of records, oldest first; free it with net_free_bytes(*out_buf,
+ * *out_len) from net.h. An empty range writes NULL and 0. A record is
+ *   u64 seq, u32 checksum, u32 flags (bit 0: stored inline),
+ *   u64 payload_len, then payload_len bytes,
+ * little-endian, with no padding: read the fields with memcpy. */
+int  net_redex_file_read_range_bytes(net_redex_file_t* handle,
+                                     uint64_t start, uint64_t end,
+                                     uint8_t** out_buf, size_t* out_len);
 int  net_redex_file_sync(net_redex_file_t* handle);
 /* Apply the file's retention caps now (and compact a persistent file).
  * Retention does NOT run on append: a configured cap is not enforced until
@@ -132,6 +141,11 @@ int  net_redex_file_tail(net_redex_file_t* handle, uint64_t from_seq,
                          net_redex_tail_t** out_cursor);
 int  net_redex_tail_next(net_redex_tail_t* cursor, uint32_t timeout_ms,
                          char** out_json, size_t* out_len);
+/* The same, with the event as one net_redex_file_read_range_bytes record;
+ * free it with net_free_bytes(*out_buf, *out_len). Any return but 0 writes
+ * NULL and 0. */
+int  net_redex_tail_next_bytes(net_redex_tail_t* cursor, uint32_t timeout_ms,
+                               uint8_t** out_buf, size_t* out_len);
 void net_redex_tail_free(net_redex_tail_t* cursor);
 
 /* ---- Tasks adapter ---- */
