@@ -99,7 +99,8 @@ mixing them up is the standard TypeScript bug here.
   detect partial drops.
 - Under the default `drop_oldest` / `drop_newest` modes the throwing methods
   **do not throw on backpressure either** — drops are silent and visible only
-  through `node.stats().eventsDropped`.
+  through `node.stats()`: `eventsEvicted` under `drop_oldest`, `eventsDropped`
+  under `drop_newest`.
 - `BackpressureError` and `NotConnectedError`, and the `sendWithRetry` helper,
   are **mesh-stream APIs** on `MeshNode` — peer-to-peer streams, not the bus.
   The bus emit path never raises them. See `runtime.md`.

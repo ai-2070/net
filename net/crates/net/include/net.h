@@ -264,6 +264,10 @@ void net_free_poll_result(net_poll_result_t* result);
 /*
  * Get statistics (JSON interface).
  *
+ * The object holds events_ingested, events_dropped (refused; the producer was
+ * told), events_evicted (accepted, then evicted to make room for newer events:
+ * the loss under the default DropOldest mode) and batches_dispatched.
+ *
  * @param out_buffer  Output buffer for JSON.
  * @param buffer_len  Size of output buffer.
  * @return  Bytes written on success, negative error code on failure.
@@ -271,7 +275,8 @@ void net_free_poll_result(net_poll_result_t* result);
 int net_stats(net_handle_t handle, char* out_buffer, size_t buffer_len);
 
 /*
- * Get statistics (structured, no JSON overhead).
+ * Get statistics (structured, no JSON overhead). net_stats_t is fixed, so it
+ * has no events_evicted: use net_stats for that.
  *
  * @param out  Stats output.
  * @return  0 on success, negative error code on failure.

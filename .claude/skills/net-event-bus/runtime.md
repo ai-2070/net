@@ -92,14 +92,14 @@ once those causes get their own variants.
 
 ### TypeScript
 
-Bus-level (`NetNode`) error shapes differ by method and mixing them up is the standard bug. `emit` / `emitRaw` return a `Receipt` and **throw** on ingestion failure — they never return `null`, despite an older `Receipt | null` declaration that no branch could produce. `publish` / `emitBuffer` / `fire*` return `false` or a short count. **Check return values on the second group, catch on the first.** Note that under the default `drop_oldest` mode neither reports: the producer always succeeds and `eventsDropped` stays at zero, so compare against what the adapter received. Construction and other unrecoverable problems arrive as plain `Error`. `bindings/typescript.md` has the per-method table.
+Bus-level (`NetNode`) error shapes differ by method and mixing them up is the standard bug. `emit` / `emitRaw` return a `Receipt` and **throw** on ingestion failure — they never return `null`, despite an older `Receipt | null` declaration that no branch could produce. `publish` / `emitBuffer` / `fire*` return `false` or a short count. **Check return values on the second group, catch on the first.** Note that under the default `drop_oldest` mode neither reports: the producer always succeeds and `eventsDropped` stays at zero, so watch `eventsEvicted`. Construction and other unrecoverable problems arrive as plain `Error`. `bindings/typescript.md` has the per-method table.
 
 `BackpressureError` and `NotConnectedError` (with `instanceof` support) are **mesh-stream-only** — they're thrown by `MeshNode.send(...)` / `MeshStream.send(...)` when a per-stream credit window is full or the peer session is gone. The `sendWithRetry` helper on `MeshNode` retries `BackpressureError` (5–200 ms exponential). None of this applies to bus emit.
 
 ### Python
 
 Same shape as TS:
-- Bus emit is silent on ring-buffer drops, and `node.stats().events_dropped` only sees the ones where the *producer* was refused — under the default `drop_oldest` it stays at zero while events are evicted. With `backpressure='fail_producer'`, the underlying PyO3 binding raises an exception — handle it at the call site.
+- Bus emit is silent on ring-buffer drops, and `node.stats().events_dropped` only sees the ones where the *producer* was refused — under the default `drop_oldest` it stays at zero while events are evicted, which `events_evicted` counts. With `backpressure='fail_producer'`, the underlying PyO3 binding raises an exception — handle it at the call site.
 - `BackpressureError` / `NotConnectedError` are **mesh-stream exceptions** raised by `MeshNode.send(...)`. The `send_with_retry` helper (5–200 ms exponential) and `send_blocking` (releases the GIL) live on `MeshNode`, not on `NetNode`.
 
 ### Go
@@ -208,10 +208,11 @@ Read `node.stats()` on the publisher. The fields:
 | Rust | TS | Meaning |
 |---|---|---|
 | `events_ingested` | `eventsIngested` | Total events the bus accepted |
-| `events_dropped` | `eventsDropped` | Events dropped due to backpressure |
-| `batches_dispatched` | (not exposed) | Batches sent to the transport |
+| `events_dropped` | `eventsDropped` | Events refused due to backpressure |
+| `events_evicted` | `eventsEvicted` | Accepted events evicted to make room, under the default `DropOldest` |
+| `batches_dispatched` | `batchesDispatched` | Batches sent to the transport |
 
-If `events_dropped > 0`, you're hitting backpressure. Either:
+If `events_dropped > 0` or `events_evicted > 0`, you're hitting backpressure. Either:
 - Tune the producer down (rate-limit at source).
 - Increase `buffer_capacity` / `ring_buffer_capacity`.
 - Add more shards (`shards: N`).
@@ -219,7 +220,7 @@ If `events_dropped > 0`, you're hitting backpressure. Either:
 
 ### 5. Is the subscriber falling behind?
 
-If `events_dropped == 0` on the publisher but the subscriber sees gaps, the subscriber's local ring buffer is dropping. The subscriber side has the same `stats()` surface — check it on both ends.
+If both are 0 on the publisher but the subscriber sees gaps, the subscriber's local ring buffer is dropping. The subscriber side has the same `stats()` surface — check it on both ends.
 
 ### 6. Mesh transport: is the peer actually connected?
 
@@ -330,20 +331,20 @@ a fact observed at one layer is not an end-to-end truth.
 
 ```rust
 let s = node.stats();
-println!("ingested={} dropped={} batches={}", s.events_ingested, s.events_dropped, s.batches_dispatched);
+println!("ingested={} dropped={} evicted={} batches={}", s.events_ingested, s.events_dropped, s.events_evicted, s.batches_dispatched);
 ```
 
 ```typescript
 const s = node.stats();
-console.log(`ingested=${s.eventsIngested} dropped=${s.eventsDropped}`);
+console.log(`ingested=${s.eventsIngested} dropped=${s.eventsDropped} evicted=${s.eventsEvicted}`);
 ```
 
 ```python
 s = node.stats()
-print(f"ingested={s.events_ingested} dropped={s.events_dropped}")
+print(f"ingested={s.events_ingested} dropped={s.events_dropped} evicted={s.events_evicted}")
 ```
 
-Pull these on a timer (every 1–10s) into your metrics system. `events_dropped` should normally be 0; sustained non-zero means the producer is out-running the consumer or transport.
+Pull these on a timer (every 1–10s) into your metrics system. `events_dropped` and `events_evicted` should normally be 0; sustained non-zero means the producer is out-running the consumer or transport.
 
 ## Further reading
 

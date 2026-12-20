@@ -26,8 +26,12 @@ pub struct Receipt {
 pub struct Stats {
     /// Total events ingested.
     pub events_ingested: u64,
-    /// Events dropped due to backpressure.
+    /// Events refused due to backpressure; the producer was told.
     pub events_dropped: u64,
+    /// Events accepted and then evicted from a full buffer to make room for
+    /// newer ones. This is the loss under `Backpressure::DropOldest`, the
+    /// default, where the producer is told nothing.
+    pub events_evicted: u64,
     /// Batches dispatched to the adapter.
     pub batches_dispatched: u64,
 }
@@ -216,6 +220,7 @@ impl Net {
         Stats {
             events_ingested: s.events_ingested.load(std::sync::atomic::Ordering::Relaxed),
             events_dropped: s.events_dropped.load(std::sync::atomic::Ordering::Relaxed),
+            events_evicted: s.events_evicted.load(std::sync::atomic::Ordering::Relaxed),
             batches_dispatched: s
                 .batches_dispatched
                 .load(std::sync::atomic::Ordering::Relaxed),

@@ -473,12 +473,15 @@ pub struct IngestResult {
 pub struct Stats {
     /// Total events ingested
     pub events_ingested: BigInt,
-    /// Events dropped due to backpressure
+    /// Events refused due to backpressure; the producer was told
     pub events_dropped: BigInt,
+    /// Events accepted and then evicted from a full buffer to make room
+    /// for newer ones. This is the loss under `drop_oldest`, the default
+    /// mode, where the producer is told nothing.
+    pub events_evicted: BigInt,
     /// Batches handed to the adapter: the only counter of dispatch
     /// progress. `eventsIngested` counts what the bus accepted, not
-    /// what reached the adapter, and under the default `drop_oldest`
-    /// mode `eventsDropped` does not see evictions.
+    /// what reached the adapter.
     pub batches_dispatched: BigInt,
 }
 
@@ -792,6 +795,11 @@ impl Net {
             events_dropped: BigInt::from(
                 stats
                     .events_dropped
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            events_evicted: BigInt::from(
+                stats
+                    .events_evicted
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
             batches_dispatched: BigInt::from(

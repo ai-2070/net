@@ -307,8 +307,17 @@ impl StripedInFlight {
 pub struct EventBusStats {
     /// Total events ingested.
     pub events_ingested: CachePadded<AtomicU64>,
-    /// Events dropped due to backpressure.
+    /// Events refused due to backpressure, which the producer was told, and
+    /// events lost in a shutdown or a shard removal. An eviction is not one:
+    /// see [`Self::events_evicted`].
     pub events_dropped: CachePadded<AtomicU64>,
+    /// Events that were accepted (counted in `events_ingested`) and then
+    /// evicted from a full ring to make room for a newer one. This is the
+    /// loss under `BackpressureMode::DropOldest`, the default mode, where
+    /// the producer is told nothing. Always 0 in the other modes.
+    ///
+    /// Shared with the `ShardManager`, which does the evicting.
+    pub events_evicted: Arc<CachePadded<AtomicU64>>,
     /// Batches dispatched to adapter.
     ///
     /// Pre-fix this field was declared but never incremented anywhere
@@ -324,8 +333,8 @@ pub struct EventBusStats {
     /// Total events dispatched to the adapter (sum of batch lengths
     /// from successful `on_batch` calls). Companion to
     /// `batches_dispatched` — at quiescence (e.g. once `flush()` has
-    /// returned with no concurrent ingest),
-    /// `events_dispatched + events_lost_after_ingest == events_ingested`.
+    /// returned with no concurrent ingest), `events_dispatched +
+    /// events_lost_after_ingest + events_evicted == events_ingested`.
     /// `events_dropped` is not part of that equality: it also counts
     /// ingests refused at admission, which never entered
     /// `events_ingested`. FFI consumers can also use this to monitor
@@ -334,9 +343,9 @@ pub struct EventBusStats {
     /// Events that were ACCEPTED (counted in `events_ingested`) and then
     /// never reached the adapter: stranded by a shard removal or a lossy
     /// shutdown, dropped because a shard's batch worker went away, or
-    /// refused by the adapter after its retries. At
-    /// quiescence `events_dispatched + events_lost_after_ingest ==
-    /// events_ingested`.
+    /// refused by the adapter after its retries. Evictions are counted
+    /// apart, in `events_evicted`. At quiescence `events_dispatched +
+    /// events_lost_after_ingest + events_evicted == events_ingested`.
     ///
     /// Kept apart from `events_dropped`, which also counts ingests REFUSED
     /// at admission (backpressure), events that were never in
@@ -440,7 +449,10 @@ impl EventBus {
         // Stats are shared with every BatchWorker spawn so successful
         // dispatches increment `batches_dispatched` / `events_dispatched`
         // — `flush()`'s Phase 2 progress probe gates on those.
-        let stats = Arc::new(EventBusStats::default());
+        let stats = Arc::new(EventBusStats {
+            events_evicted: shard_manager.events_evicted(),
+            ..EventBusStats::default()
+        });
 
         // Producer nonce. Persistent path → load-or-create
         // the durable u64 so cross-process retries dedup against the
@@ -1418,7 +1430,10 @@ impl EventBus {
         // that's our target. We then poll `events_dispatched` (sum
         // of batch lengths from successful adapter dispatches) plus
         // `events_lost_after_ingest` (accepted events the adapter
-        // refused after retries, or that were stranded). The barrier
+        // refused after retries, or that were stranded) plus
+        // `events_evicted` (accepted events a full ring gave up for
+        // newer ones; without them one eviction left every later flush
+        // waiting out its deadline). The barrier
         // is met when their sum reaches the target: every pre-flush
         // ingest is accounted for in one bucket or the other.
         // Admission rejections are NOT counted: they were never
@@ -1475,11 +1490,13 @@ impl EventBus {
                 .stats
                 .events_lost_after_ingest
                 .load(AtomicOrdering::Acquire);
+            let evicted = self.stats.events_evicted.load(AtomicOrdering::Acquire);
             // The barrier: every event ingested pre-flush has been
-            // either dispatched or lost after admission. The bus's
+            // dispatched, lost after admission, or evicted. The bus's
             // invariant `events_ingested = events_dispatched +
-            // events_lost_after_ingest` holds at quiescence; we wait
-            // until `dispatched + lost >= target_ingested`.
+            // events_lost_after_ingest + events_evicted` holds at
+            // quiescence; we wait until their sum reaches
+            // `target_ingested`.
             //
             // Pre-fix this used `dispatched + (dropped -
             // dropped_at_start) >= target_ingested`, which under-
@@ -1502,7 +1519,7 @@ impl EventBus {
                                          // The barrier counts only ACCEPTED events' outcomes
                                          // (ING-01): `events_dropped` also counts admission
                                          // rejections, which were never in `target_ingested`.
-            if dispatched.saturating_add(lost) >= target_ingested
+            if dispatched.saturating_add(lost).saturating_add(evicted) >= target_ingested
                 && self.shard_manager.all_shards_empty()
             {
                 break;
@@ -1512,6 +1529,7 @@ impl EventBus {
                     target = target_ingested,
                     dispatched,
                     lost,
+                    evicted,
                     dropped = dropped.saturating_sub(dropped_at_start),
                     "flush: Phase 2 deadline reached before all ingested events were dispatched",
                 );
@@ -3526,6 +3544,58 @@ mod tests {
         }
         assert!(accepted >= ring, "only {accepted} of a {ring}-event ring");
         assert!(accepted < 2 * ring, "took {accepted} events first");
+    }
+
+    /// The default mode loses events without telling the producer, so the
+    /// loss has to show in the statistics, and `flush` has to count the
+    /// evicted events as settled: it waited for them until its deadline,
+    /// on every call after the first eviction.
+    #[tokio::test]
+    async fn evictions_are_counted_and_do_not_hold_up_a_flush() {
+        const EVENTS: u64 = 5_000;
+        let config = EventBusConfig::builder()
+            .num_shards(1)
+            .ring_buffer_capacity(1024)
+            .batch(BatchConfig {
+                // Makes `flush`'s deadline its 2 s cap.
+                max_delay: Duration::from_secs(2),
+                // A batch is never partial, so never waits that long.
+                min_size: 1,
+                max_size: 1,
+                adaptive: false,
+                ..BatchConfig::default()
+            })
+            .build()
+            .unwrap();
+        let bus = EventBus::new(config).await.unwrap();
+        // No await between these, so on this one thread nothing drains the
+        // ring: all but its capacity is evicted.
+        let event = RawEvent::from_bytes(&b"{}"[..]);
+        for _ in 0..EVENTS / 2 {
+            bus.ingest_raw(event.clone()).unwrap();
+        }
+        let batch = vec![event; EVENTS as usize / 2];
+        assert_eq!(bus.ingest_raw_batch(batch) as u64, EVENTS / 2);
+
+        let stat = |counter: &AtomicU64| counter.load(AtomicOrdering::Acquire);
+        let stats = bus.stats();
+        let evicted = stat(&stats.events_evicted);
+        assert!(evicted >= EVENTS - 1024, "evicted only {evicted}");
+        assert_eq!(stat(&stats.events_ingested), EVENTS);
+        assert_eq!(stat(&stats.events_dropped), 0, "no producer was refused");
+
+        let start = std::time::Instant::now();
+        bus.flush().await.unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "flush took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            stat(&stats.events_dispatched) + stat(&stats.events_evicted),
+            EVENTS
+        );
+        bus.shutdown().await.unwrap();
     }
 
     /// BUG_AUDIT_2026_11_14 ING-03: an accepted batch feeds the shard's

@@ -28,6 +28,7 @@ pub(crate) use ring_buffer::RingBuffer;
 pub use crate::config::ScalingPolicy;
 
 use bytes::Bytes;
+use crossbeam_utils::CachePadded;
 
 use crate::config::BackpressureMode;
 use crate::error::IngestionError;
@@ -531,6 +532,10 @@ pub struct ShardManager {
     /// time, e.g. due to a concurrent scale-down. Surfaced via
     /// `stats().events_unrouted`.
     events_unrouted: AtomicU64,
+    /// Accepted events evicted by `DropOldest` to make room for newer ones.
+    /// One counter for all shards, so it keeps what a removed shard
+    /// evicted; the bus publishes it as `EventBusStats::events_evicted`.
+    events_evicted: Arc<CachePadded<AtomicU64>>,
 }
 
 impl ShardManager {
@@ -552,6 +557,7 @@ impl ShardManager {
             mapper: None,
             rebuild_lock: parking_lot::Mutex::new(()),
             events_unrouted: AtomicU64::new(0),
+            events_evicted: Arc::default(),
         }
     }
 
@@ -581,6 +587,7 @@ impl ShardManager {
             mapper: Some(mapper),
             rebuild_lock: parking_lot::Mutex::new(()),
             events_unrouted: AtomicU64::new(0),
+            events_evicted: Arc::default(),
         })
     }
 
@@ -593,6 +600,11 @@ impl ShardManager {
     #[inline]
     pub fn num_shards(&self) -> u16 {
         self.num_shards.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The counter of evicted events, shared with the bus's statistics.
+    pub(crate) fn events_evicted(&self) -> Arc<CachePadded<AtomicU64>> {
+        self.events_evicted.clone()
     }
 
     /// Get the backpressure mode.
@@ -714,7 +726,9 @@ impl ShardManager {
                         .counters
                         .events_dropped
                         .fetch_sub(1, AtomicOrdering::Relaxed);
-                    let _ = shard.evict_oldest();
+                    if shard.evict_oldest().is_some() {
+                        self.events_evicted.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
                     shard
                         .counters
                         .events_dropped

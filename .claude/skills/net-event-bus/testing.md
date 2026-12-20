@@ -140,9 +140,8 @@ is rejected at construction, not silently rounded.
 
 **`drop_oldest` never increments `events_dropped`.** It evicts to make room, so
 the producer always succeeds and the counter stays at zero however far past
-capacity you push — and it is the default. Both counters sit at the *producer*
-boundary: they record what the bus accepted or refused from you, not what
-survived to an adapter. Assert against a mode that refuses the producer.
+capacity you push — and it is the default. Assert on `events_evicted` there, or
+against a mode that refuses the producer.
 
 ```python
 node = NetNode(shards=1, buffer_capacity=1024, backpressure='fail_producer')

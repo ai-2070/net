@@ -208,8 +208,17 @@ type PollResponse struct {
 
 // Stats contains event bus statistics.
 type Stats struct {
-	EventsIngested    uint64 `json:"events_ingested"`
-	EventsDropped     uint64 `json:"events_dropped"`
+	EventsIngested uint64 `json:"events_ingested"`
+
+	// EventsDropped counts events refused due to backpressure; the producer
+	// was told.
+	EventsDropped uint64 `json:"events_dropped"`
+
+	// EventsEvicted counts events accepted and then evicted from a full
+	// buffer to make room for newer ones. This is the loss under
+	// DropOldest, the default mode, where the producer is told nothing.
+	EventsEvicted uint64 `json:"events_evicted"`
+
 	BatchesDispatched uint64 `json:"batches_dispatched"`
 
 	// BatchesDispathed is the original, misspelled name of
