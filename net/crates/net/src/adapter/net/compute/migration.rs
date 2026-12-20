@@ -72,6 +72,12 @@ pub enum MigrationFailureReason {
         /// giving up. ≥ 1 because the first attempt always counts.
         attempts: u8,
     },
+    /// The source was told to hand over and nobody has confirmed the result
+    /// since. The daemon may be live on the target, or nowhere; the source's
+    /// copy is not revived, because that could run it twice. **Terminal**;
+    /// the detail names both nodes. The orchestrator reaches this on its own
+    /// and never sends it.
+    OutcomeUnknown(String),
 }
 
 impl MigrationFailureReason {
@@ -94,6 +100,7 @@ impl MigrationFailureReason {
             MigrationFailureReason::AlreadyMigrating => 4,
             MigrationFailureReason::IdentityTransportFailed(_) => 5,
             MigrationFailureReason::NotReadyTimeout { .. } => 6,
+            MigrationFailureReason::OutcomeUnknown(_) => 7,
         }
     }
 }
@@ -116,6 +123,7 @@ impl std::fmt::Display for MigrationFailureReason {
             Self::NotReadyTimeout { attempts } => {
                 write!(f, "source gave up after {attempts} NotReady retries")
             }
+            Self::OutcomeUnknown(msg) => write!(f, "outcome unknown: {msg}"),
         }
     }
 }
@@ -544,6 +552,7 @@ mod tests {
                 5,
             ),
             (MigrationFailureReason::NotReadyTimeout { attempts: 1 }, 6),
+            (MigrationFailureReason::OutcomeUnknown("z".into()), 7),
         ];
         for (reason, expected_code) in &variants {
             assert_eq!(

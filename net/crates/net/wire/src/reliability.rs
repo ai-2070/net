@@ -143,6 +143,9 @@ pub struct HeaderStamp {
     pub channel_hash: u16,
     /// Wire `origin_hash`.
     pub origin_hash: u64,
+    /// Wire `subprotocol_id`: which handler the packet is for. Zero for
+    /// stream data. Without it a rebuilt packet would be delivered as data.
+    pub subprotocol_id: u16,
 }
 
 /// Trait for reliability mode implementations.

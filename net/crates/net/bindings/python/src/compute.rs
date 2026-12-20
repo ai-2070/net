@@ -82,7 +82,7 @@ pyo3::create_exception!(
      one of `not-ready` | `factory-not-found` | \
      `compute-not-supported` | `state-failed` | \
      `already-migrating` | `identity-transport-failed` | \
-     `not-ready-timeout` | `daemon-not-found` | \
+     `not-ready-timeout` | `outcome-unknown` | `daemon-not-found` | \
      `target-unavailable` | `wrong-phase` | `snapshot-too-large`. \
      Use the `net.migration_error_kind` helper to extract the \
      kind from a caught exception programmatically."
@@ -128,6 +128,7 @@ fn format_migration_failure_reason(reason: &MigrationFailureReason) -> String {
         MigrationFailureReason::NotReadyTimeout { attempts } => {
             format!("not-ready-timeout: {attempts}")
         }
+        MigrationFailureReason::OutcomeUnknown(msg) => format!("outcome-unknown: {msg}"),
     }
 }
 

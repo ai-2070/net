@@ -118,6 +118,11 @@ pub struct StreamConfig {
     /// ([`crate::carrier`]) — for state where only the newest value
     /// matters. Ignored while the stream is reliable. Default `false`.
     pub lossy: bool,
+    /// Address this stream's packets to a subprotocol's handler on the peer
+    /// instead of to the stream's reader. Zero, the default, is stream data.
+    /// For the node's own protocols: the peer must dispatch the subprotocol.
+    #[doc(hidden)]
+    pub subprotocol_id: u16,
 }
 
 impl Default for StreamConfig {
@@ -129,6 +134,7 @@ impl Default for StreamConfig {
             scheduled: false,
             close_behavior: CloseBehavior::DropAndClose,
             lossy: false,
+            subprotocol_id: 0,
         }
     }
 }

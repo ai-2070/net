@@ -233,6 +233,24 @@ pub mod wire {
     /// Wire type: target acknowledges activation.
     pub const MSG_ACTIVATE_ACK: u8 = 9;
 
+    /// Whether an encoded message makes the ones sent before it for the same
+    /// daemon pointless: it begins an attempt, or it ends one.
+    pub fn starts_over(message: &[u8]) -> bool {
+        match message.first() {
+            Some(&MSG_TAKE_SNAPSHOT | &MSG_FAILED) => true,
+            // Origin and `seq_through` come before the chunk's index.
+            Some(&MSG_SNAPSHOT_READY) => message.get(17..21) == Some(&[0; 4]),
+            _ => false,
+        }
+    }
+
+    /// The daemon an encoded message is about: every message has it right
+    /// after its type.
+    pub fn daemon_origin(message: &[u8]) -> Option<u64> {
+        let origin = message.get(1..9)?;
+        origin.try_into().ok().map(u64::from_le_bytes)
+    }
+
     /// The largest encoded migration message one subprotocol event can
     /// carry. Every migration message rides one unfragmented packet.
     pub const MAX_MIGRATION_MESSAGE_BYTES: usize = net_wire::protocol::MAX_EVENT_SIZE;
@@ -400,7 +418,8 @@ pub mod wire {
                     | MigrationFailureReason::ComputeNotSupported
                     | MigrationFailureReason::AlreadyMigrating => {}
                     MigrationFailureReason::StateFailed(msg)
-                    | MigrationFailureReason::IdentityTransportFailed(msg) => {
+                    | MigrationFailureReason::IdentityTransportFailed(msg)
+                    | MigrationFailureReason::OutcomeUnknown(msg) => {
                         let len = u16::try_from(msg.len()).map_err(|_| {
                             MigrationError::StateFailed(format!(
                                 "failure reason message length {} exceeds u16::MAX",
@@ -747,6 +766,10 @@ fn decode_failure_reason(
             Ok(MigrationFailureReason::NotReadyTimeout {
                 attempts: cur.get_u8(),
             })
+        }
+        7 => {
+            let msg = read_u16_string(cur, "OutcomeUnknown message")?;
+            Ok(MigrationFailureReason::OutcomeUnknown(msg))
         }
         other => Err(MigrationError::StateFailed(format!(
             "unknown MigrationFailureReason code {other}",
@@ -1247,6 +1270,52 @@ struct MigrationRecord {
     state: MigrationState,
     superposition: SuperpositionState,
     started_at: Instant,
+    /// When the migration last got further.
+    progress_at: Instant,
+    progress_timeout: Duration,
+    /// When the pending message was last sent, once handed over.
+    sent_at: Instant,
+    /// Whether a cutover was sent more than once.
+    repeated: bool,
+    /// The source's final sequence, once it has reported it.
+    final_through: Option<u64>,
+    /// Ended by [`MigrationOrchestrator::check_progress`]: no message moves
+    /// it on any more, so that the reason reported stays the true one.
+    ended: bool,
+}
+
+impl MigrationRecord {
+    fn new(state: MigrationState, superposition: SuperpositionState) -> Self {
+        let now = Instant::now();
+        Self {
+            state,
+            superposition,
+            started_at: now,
+            progress_at: now,
+            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
+            sent_at: now,
+            repeated: false,
+            final_through: None,
+            ended: false,
+        }
+    }
+
+    /// Whether the source has been told to hand over.
+    fn handed_over(&self) -> bool {
+        matches!(
+            self.state.phase(),
+            MigrationPhase::Cutover | MigrationPhase::Complete
+        )
+    }
+
+    /// Take a message from a participant, unless the migration has ended.
+    fn advance(&mut self) -> Result<(), MigrationError> {
+        if self.ended {
+            return Err(MigrationError::DaemonNotFound(self.state.daemon_origin()));
+        }
+        self.progress_at = Instant::now();
+        Ok(())
+    }
 }
 
 /// One row of [`MigrationOrchestrator::list_migrations`]. Used
@@ -1277,6 +1346,41 @@ pub struct MigrationListItem {
     pub snapshot_bytes: Option<u64>,
     /// Retry attempts accumulated by orchestrator-driven retries.
     pub retries: u32,
+}
+
+/// How long a migration may go without progress before it fails, unless
+/// [`MigrationOrchestrator::set_progress_timeout`] says otherwise.
+pub const DEFAULT_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often the message a handed-over migration waits on is repeated.
+const REPEAT_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(2)
+};
+
+/// What [`MigrationOrchestrator::check_progress`] found to do.
+#[derive(Debug)]
+pub enum MigrationCheck {
+    /// The migration has ended with `reason`, and its record refuses every
+    /// later message. Report it, then
+    /// [`MigrationOrchestrator::abort_migration_with_reason`].
+    Failed {
+        /// Origin hash of the daemon.
+        daemon_origin: u64,
+        /// Why.
+        reason: MigrationFailureReason,
+        /// The nodes to tell, so that they undo their part. Empty once the
+        /// source has been told to hand over: the target may be live.
+        tell: Vec<u64>,
+    },
+    /// Nothing has come of `message` yet: send it to `dest_node` again.
+    Repeat {
+        /// The node to send to.
+        dest_node: u64,
+        /// What to send.
+        message: MigrationMessage,
+    },
 }
 
 /// Coordinates all 6 phases of daemon migration.
@@ -1453,22 +1557,14 @@ impl MigrationOrchestrator {
 
             let superposition = SuperpositionState::new(daemon_origin, source_head);
 
-            entry.insert(Mutex::new(MigrationRecord {
-                state,
-                superposition,
-                started_at: Instant::now(),
-            }));
+            entry.insert(Mutex::new(MigrationRecord::new(state, superposition)));
 
             Ok(messages)
         } else {
             let source_head = CausalLink::genesis(daemon_origin, 0);
             let superposition = SuperpositionState::new(daemon_origin, source_head);
 
-            entry.insert(Mutex::new(MigrationRecord {
-                state,
-                superposition,
-                started_at: Instant::now(),
-            }));
+            entry.insert(Mutex::new(MigrationRecord::new(state, superposition)));
 
             Ok(vec![MigrationMessage::TakeSnapshot {
                 daemon_origin,
@@ -1533,6 +1629,7 @@ impl MigrationOrchestrator {
             .ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
 
         let mut record = entry.lock();
+        record.advance()?;
 
         // Per-chunk envelope validation. Runs on chunk_index == 0
         // for both single-chunk and multi-chunk paths so the
@@ -1609,6 +1706,7 @@ impl MigrationOrchestrator {
             .ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
 
         let mut record = entry.lock();
+        record.advance()?;
 
         // Advance: Transfer → Restore → Replay
         if record.state.phase() == MigrationPhase::Transfer {
@@ -1650,6 +1748,8 @@ impl MigrationOrchestrator {
             .ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
 
         let mut record = entry.lock();
+        record.advance()?;
+        record.sent_at = Instant::now();
 
         // Sanity-check the wire-shipped head against the wire-shipped
         // replayed_seq. A mismatch signals either a buggy target or a
@@ -1693,6 +1793,7 @@ impl MigrationOrchestrator {
             .ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
 
         let mut record = entry.lock();
+        record.advance()?;
 
         if record.state.phase() == MigrationPhase::Cutover {
             record.state.cutover_complete()?;
@@ -1736,9 +1837,23 @@ impl MigrationOrchestrator {
             .get(&daemon_origin)
             .ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
         let mut record = entry.lock();
-        if record.state.phase() == MigrationPhase::Cutover {
-            record.state.cutover_complete()?;
+        let final_through = final_through.or(record.final_through);
+        if final_through.is_none() && record.repeated {
+            // A source from before `HandedOver` answers a repeat without the
+            // sequence its first answer carried. Activating on that could
+            // leave events behind, with nothing to show for it.
+            return Err(MigrationError::StateFailed(
+                "the source confirmed a repeated cutover without its final sequence".into(),
+            ));
         }
+        if record.state.phase() == MigrationPhase::Cutover {
+            record.advance()?;
+            record.state.cutover_complete()?;
+        } else if record.ended {
+            return Err(MigrationError::DaemonNotFound(daemon_origin));
+        }
+        record.final_through = final_through;
+        record.sent_at = Instant::now();
         // Also resolve `SuperpositionState` here, mirroring
         // `on_cutover_acknowledged`. On a remote orchestrator
         // `on_cutover_acknowledged` is a no-op (operates on the
@@ -1773,6 +1888,107 @@ impl MigrationOrchestrator {
             .remove(&daemon_origin)
             .ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
         Ok(())
+    }
+
+    /// Set how long `daemon_origin`'s migration may go without progress
+    /// before it fails ([`DEFAULT_PROGRESS_TIMEOUT`]).
+    pub fn set_progress_timeout(&self, daemon_origin: u64, timeout: Duration) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            entry.lock().progress_timeout = timeout;
+        }
+    }
+
+    /// Note that a piece of `daemon_origin`'s snapshot has been sent. A large
+    /// one on a slow link takes longer than the progress timeout.
+    pub fn snapshot_piece_sent(&self, daemon_origin: u64) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            let mut record = entry.lock();
+            if !record.handed_over() {
+                let _ = record.advance();
+            }
+        }
+    }
+
+    /// Look for migrations that have stopped, to be called now and then.
+    ///
+    /// Until the source has been told to hand over, a participant that has
+    /// `failed` or a timeout ends the migration and the source keeps its
+    /// daemon. After that the target may be live and the source may have
+    /// stopped, so nothing is undone: the pending message is repeated, which
+    /// source and target answer the same way each time, and a timeout ends
+    /// the migration as [`MigrationFailureReason::OutcomeUnknown`].
+    pub fn check_progress(&self, failed: &dyn Fn(u64) -> bool) -> Vec<MigrationCheck> {
+        let mut found = Vec::new();
+        for entry in self.migrations.iter() {
+            let daemon_origin = *entry.key();
+            let mut record = entry.lock();
+            if record.ended {
+                continue;
+            }
+            let (source, target) = (record.state.source_node(), record.state.target_node());
+            let phase = record.state.phase();
+            let timeout = record.progress_timeout;
+            let stopped = record.progress_at.elapsed() > timeout;
+            let secs = timeout.as_secs_f32();
+
+            if record.handed_over() {
+                if stopped {
+                    record.ended = true;
+                    let reason = MigrationFailureReason::OutcomeUnknown(format!(
+                        "no answer for {secs} s in phase {phase:?}; daemon {daemon_origin:#x} \
+                         may be live on target {target:#x}, or nowhere; source was {source:#x}"
+                    ));
+                    found.push(MigrationCheck::Failed {
+                        daemon_origin,
+                        reason,
+                        tell: Vec::new(),
+                    });
+                    continue;
+                }
+                if record.sent_at.elapsed() < REPEAT_INTERVAL {
+                    continue;
+                }
+                record.sent_at = Instant::now();
+                record.repeated = true;
+                // Covers everything that can be missing: the source answers
+                // with its final events and its confirmation, and that leads
+                // to a new `ActivateTarget`.
+                found.push(MigrationCheck::Repeat {
+                    dest_node: source,
+                    message: MigrationMessage::CutoverNotify {
+                        daemon_origin,
+                        target_node: target,
+                    },
+                });
+                // And if the source is gone by now, this alone can finish it.
+                if phase == MigrationPhase::Complete {
+                    found.push(MigrationCheck::Repeat {
+                        dest_node: target,
+                        message: MigrationMessage::ActivateTarget {
+                            daemon_origin,
+                            final_through: record.final_through,
+                        },
+                    });
+                }
+                continue;
+            }
+
+            let gone = [(source, "source"), (target, "target")]
+                .into_iter()
+                .find(|(node, _)| *node != self.local_node_id && failed(*node));
+            let detail = match gone {
+                Some((node, role)) => format!("{role} {node:#x} failed in phase {phase:?}"),
+                None if stopped => format!("no progress for {secs} s in phase {phase:?}"),
+                None => continue,
+            };
+            record.ended = true;
+            found.push(MigrationCheck::Failed {
+                daemon_origin,
+                reason: MigrationFailureReason::StateFailed(detail),
+                tell: vec![source, target],
+            });
+        }
+        found
     }
 
     /// Abort a migration at any phase.
@@ -2506,6 +2722,95 @@ mod tests {
             }
             _ => panic!("expected SnapshotReady"),
         }
+    }
+
+    /// Every message names its daemon in the same place, which is how the node
+    /// keeps each daemon's messages in order without decoding them.
+    #[test]
+    fn every_message_names_its_daemon_after_its_type() {
+        let daemon_origin = 0x1122_3344_5566_7788;
+        let messages = [
+            MigrationMessage::TakeSnapshot {
+                daemon_origin,
+                target_node: 1,
+            },
+            MigrationMessage::SnapshotReady {
+                daemon_origin,
+                snapshot_bytes: vec![1],
+                seq_through: 1,
+                chunk_index: 0,
+                total_chunks: 1,
+            },
+            MigrationMessage::RestoreComplete {
+                daemon_origin,
+                restored_seq: 1,
+            },
+            MigrationMessage::ReplayComplete {
+                daemon_origin,
+                replayed_seq: 1,
+                target_head: CausalLink::genesis(1, 0),
+            },
+            MigrationMessage::CutoverNotify {
+                daemon_origin,
+                target_node: 1,
+            },
+            MigrationMessage::CleanupComplete {
+                daemon_origin,
+                final_through: Some(1),
+            },
+            MigrationMessage::MigrationFailed {
+                daemon_origin,
+                reason: MigrationFailureReason::NotReady,
+            },
+            MigrationMessage::BufferedEvents {
+                daemon_origin,
+                events: vec![],
+            },
+            MigrationMessage::ActivateTarget {
+                daemon_origin,
+                final_through: None,
+            },
+            MigrationMessage::ActivateAck {
+                daemon_origin,
+                replayed_seq: 1,
+            },
+        ];
+        let types: Vec<u8> = messages
+            .iter()
+            .map(|message| {
+                let encoded = wire::encode(message).unwrap();
+                assert_eq!(wire::daemon_origin(&encoded), Some(daemon_origin));
+                encoded[0]
+            })
+            .collect();
+        let all: Vec<u8> = (wire::MSG_TAKE_SNAPSHOT..=wire::MSG_ACTIVATE_ACK).collect();
+        assert_eq!(types, all, "every type is covered");
+        assert_eq!(wire::daemon_origin(&[0; 8]), None);
+    }
+
+    #[test]
+    fn the_first_chunk_and_the_last_word_start_over() {
+        let chunk = |chunk_index| MigrationMessage::SnapshotReady {
+            daemon_origin: u64::MAX,
+            snapshot_bytes: vec![1],
+            seq_through: u64::MAX,
+            chunk_index,
+            total_chunks: 1 << 20,
+        };
+        let starts_over = |message| wire::starts_over(&wire::encode(&message).unwrap());
+        assert!(starts_over(chunk(0)));
+        assert!([1, 256, 1 << 16]
+            .into_iter()
+            .all(|i| !starts_over(chunk(i))));
+        assert!(starts_over(MigrationMessage::MigrationFailed {
+            daemon_origin: 1,
+            reason: MigrationFailureReason::NotReady,
+        }));
+        assert!(!starts_over(MigrationMessage::CutoverNotify {
+            daemon_origin: 1,
+            target_node: 0,
+        }));
+        assert!(!wire::starts_over(&[]));
     }
 
     /// The largest snapshot that is sent is the largest a target accepts.

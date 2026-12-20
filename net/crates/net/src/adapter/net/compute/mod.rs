@@ -32,11 +32,11 @@ pub use host::DaemonHost;
 pub use migration::{
     MigrationError, MigrationFailureReason, MigrationPhase, MigrationState, SUBPROTOCOL_MIGRATION,
 };
-pub use migration_source::MigrationSourceHandler;
+pub use migration_source::{Handover, MigrationSourceHandler};
 pub use migration_target::MigrationTargetHandler;
 pub use orchestrator::{
-    chunk_snapshot, MigrationMessage, MigrationOrchestrator, SnapshotReassembler,
-    MAX_SNAPSHOT_CHUNK_SIZE, MAX_SNAPSHOT_SIZE,
+    chunk_snapshot, MigrationCheck, MigrationMessage, MigrationOrchestrator, SnapshotReassembler,
+    DEFAULT_PROGRESS_TIMEOUT, MAX_SNAPSHOT_CHUNK_SIZE, MAX_SNAPSHOT_SIZE,
 };
 pub use registry::DaemonRegistry;
 pub use replica_group::{ReplicaGroup, ReplicaGroupConfig, SUBPROTOCOL_REPLICA_GROUP};

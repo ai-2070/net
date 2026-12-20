@@ -64,6 +64,7 @@ MigrationErrorKind = Literal[
     "already-migrating",
     "identity-transport-failed",
     "not-ready-timeout",
+    "outcome-unknown",
     # An orchestrator error (`MigrationError`).
     "daemon-not-found",
     "target-unavailable",

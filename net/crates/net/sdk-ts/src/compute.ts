@@ -74,6 +74,10 @@ export class DaemonError extends Error {
  *   failure. Terminal. `detail` carries the underlying message.
  * - `not-ready-timeout` — source exhausted its NotReady-retry
  *   budget. Terminal. `attempts` is the retry count.
+ * - `outcome-unknown` — the source was told to hand over and nobody has
+ *   confirmed the result since. The daemon may be live on the target, or
+ *   nowhere; it is not started again on the source. Terminal. `detail`
+ *   names both nodes.
  * - `daemon-not-found` — orchestrator couldn't locate the daemon
  *   on the source node. Carries `originHash`.
  * - `target-unavailable` — target node ID isn't in the source's
@@ -99,6 +103,7 @@ export type MigrationErrorKind =
   | 'already-migrating'
   | 'identity-transport-failed'
   | 'not-ready-timeout'
+  | 'outcome-unknown'
   | 'daemon-not-found'
   | 'target-unavailable'
   | 'no-target-available'
@@ -212,6 +217,7 @@ export function parseMigrationError(body: string, fullMessage: string): Migratio
     }
     case 'state-failed':
     case 'identity-transport-failed':
+    case 'outcome-unknown':
       return new MigrationError(kind, fullMessage, { detail: rest });
     case 'not-ready-timeout':
       return new MigrationError(kind, fullMessage, {

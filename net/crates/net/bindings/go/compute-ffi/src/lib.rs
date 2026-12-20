@@ -106,6 +106,7 @@ fn format_migration_failure_reason(reason: &MigrationFailureReason) -> String {
         MigrationFailureReason::NotReadyTimeout { attempts } => {
             format!("not-ready-timeout: {attempts}")
         }
+        MigrationFailureReason::OutcomeUnknown(msg) => format!("outcome-unknown: {msg}"),
     }
 }
 
@@ -1911,6 +1912,7 @@ pub extern "C" fn net_compute_start_migration(
             } else {
                 Some(std::time::Duration::from_millis(retry_not_ready_ms))
             },
+            ..Default::default()
         };
 
         let inner = h.inner.clone();

@@ -447,6 +447,7 @@ fn retransmit_descriptor(
     events: &[Bytes],
     flags: PacketFlags,
     fragment: Option<net_wire::reliability::FragmentStamp>,
+    header: Option<net_wire::reliability::HeaderStamp>,
 ) -> Arc<super::RetransmitDescriptor> {
     Arc::new(super::RetransmitDescriptor {
         seq,
@@ -454,8 +455,30 @@ fn retransmit_descriptor(
         events: events.to_vec(),
         flags,
         fragment,
-        header: None,
+        header,
     })
+}
+
+/// Build a packet again from its descriptor, under a fresh counter.
+///
+/// Everything its header carried is stamped again. A piece without its
+/// fragment stamp, which is one-shot, would be handed to the peer's
+/// application as a whole event. The channel hash is sticky on a pooled
+/// builder, so it is cleared when absent. And without its subprotocol a
+/// control message would arrive as stream data.
+fn rebuild_packet(
+    builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
+    d: &super::RetransmitDescriptor,
+) -> Bytes {
+    if let Some(f) = d.fragment {
+        builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
+    }
+    builder.set_channel_hash(d.header.map_or(0, |h| h.channel_hash));
+    if let Some(h) = d.header {
+        builder.set_origin_hash(h.origin_hash);
+    }
+    let subprotocol_id = d.header.map_or(0, |h| h.subprotocol_id);
+    builder.build_subprotocol(d.stream_id, d.seq, &d.events, d.flags, subprotocol_id)
 }
 
 /// One entry in the per-mesh pending-grant queue. Captures the
@@ -1044,6 +1067,8 @@ fn stream_stats_of(state: &StreamState) -> StreamStats {
 }
 #[path = "capability_parts.rs"]
 mod capability_parts;
+#[path = "mesh_migration.rs"]
+mod migration;
 #[path = "msg2_copies.rs"]
 mod msg2_copies;
 #[path = "redial.rs"]
@@ -2861,6 +2886,8 @@ struct DispatchCtx {
     /// before user migration traffic lands, which is otherwise
     /// awkward because a started `Mesh` is shared by `Arc`.
     migration_handler: Arc<ArcSwapOption<MigrationSubprotocolHandler>>,
+    /// Messages waiting for it.
+    migration_inbox: Arc<migration::MigrationInbox>,
     /// OA-1: node-local persisted org revocation maxima, installed
     /// by the authority-adoption wiring
     /// ([`MeshNode::install_org_revocation_store`]). Absent on
@@ -14320,6 +14347,10 @@ pub struct MeshNode {
     /// surface as on `MeshNode`, propagated into the dispatch
     /// context so the packet-receive loop stays lock-free.
     migration_handler: Arc<ArcSwapOption<MigrationSubprotocolHandler>>,
+    /// Messages waiting for it.
+    migration_inbox: Arc<migration::MigrationInbox>,
+    /// Messages of migrations on their way to peers.
+    migration_outbox: Arc<migration::MigrationOutbox>,
     /// OA-1: node-local persisted org revocation maxima. Shared
     /// with [`DispatchCtx`] so announcement ingest floor-checks
     /// owner certs; installed via
@@ -17158,6 +17189,8 @@ impl MeshNode {
             #[cfg(feature = "cortex")]
             cancel_registry: Arc::new(crate::adapter::net::cancel_registry::CancelRegistry::new()),
             migration_handler: Arc::new(ArcSwapOption::empty()),
+            migration_inbox: Arc::default(),
+            migration_outbox: Arc::default(),
             org_revocation,
             node_authority: Arc::new(ArcSwapOption::empty()),
             scoped_discovery,
@@ -31411,6 +31444,7 @@ impl MeshNode {
             stream_inbound: self.stream_inbound.clone(),
             num_shards: self.config.num_shards,
             migration_handler: self.migration_handler.clone(),
+            migration_inbox: self.migration_inbox.clone(),
             org_revocation: self.org_revocation.clone(),
             node_authority: self.node_authority.clone(),
             scoped_discovery: self.scoped_discovery.clone(),
@@ -35430,157 +35464,17 @@ impl MeshNode {
             if !Self::admission_gate_deliver_source(&parsed.source, ctx) {
                 return;
             }
-            // `ArcSwapOption::load` — lock-free on the hot path.
-            let handler_guard = ctx.migration_handler.load();
-            if let Some(handler) = handler_guard.as_ref() {
-                // Extract the payload(s) from the event frame wrapper.
-                //
-                // Iterate every event in the frame and log a
-                // warning for the (anomalous) multi-event case.
-                // The protocol design is single-event-per-frame,
-                // but the wire format permits multi-event — a
-                // hostile (or buggy) peer batching multiple
-                // migration messages into one frame must not
-                // silently lose every message past the first;
-                // operators need to see the protocol violation
-                // rather than a silent stall.
-                let events = EventFrame::read_events(decrypted, parsed.header.event_count);
-                if events.is_empty() {
-                    return;
+            if let Some(node) = ctx
+                .self_weak
+                .get()
+                .filter(|_| ctx.migration_handler.load().is_some())
+            {
+                // One message per frame is the design; the format allows
+                // more, and none of them may be lost.
+                for payload in EventFrame::read_events(decrypted, parsed.header.event_count) {
+                    migration::receive(node, &ctx.migration_inbox, payload, from_node);
                 }
-                if events.len() > 1 {
-                    tracing::warn!(
-                        n = events.len(),
-                        from_node = from_node,
-                        "migration subprotocol received multi-event frame \
-                         (protocol design is single-event per frame); \
-                         processing each message in order"
-                    );
-                }
-
-                for payload in events {
-                    match handler.handle_message(&payload, from_node) {
-                        Ok(outbound) => {
-                            // BFS queue: self-destined messages loop back
-                            // through the dispatcher in-place; any output
-                            // the loopback produces joins the same queue
-                            // so remote-bound follow-ups reach the socket.
-                            //
-                            // The 2-node case where orchestrator and
-                            // source/target share a node uses this path —
-                            // `peers.get(&local_node_id)` is None, so the
-                            // loopback short-circuit is the only way a
-                            // self-destined wire message gets dispatched.
-                            //
-                            // The in-place queue preserves all
-                            // downstream messages. A
-                            // `tokio::spawn`ed fire-and-forget
-                            // loopback would discard
-                            // `handle_message`'s return value,
-                            // and any outbound it produced —
-                            // including remote-bound messages
-                            // that should have ridden the wire —
-                            // would disappear, wedging state
-                            // transitions whenever a self-bounce
-                            // chained into a further reply.
-                            //
-                            // Handler work is synchronous and cheap; doing
-                            // it on the receive-loop task is fine.
-                            //
-                            // Depth-cap the self-bounce drain so a buggy
-                            // handler (or attacker-influenced state inside
-                            // a "trusted" handler) that always emits a
-                            // self-bound follow-up cannot spin this loop
-                            // synchronously on the dispatch task and
-                            // starve every other peer's packets. A
-                            // correct migration handler converges in a
-                            // small, bounded number of self-bounces.
-                            const MAX_MIGRATION_LOOPBACK_DEPTH: usize = 32;
-                            let mut pending: std::collections::VecDeque<_> = outbound.into();
-                            let mut loopback_count: usize = 0;
-                            while let Some(msg) = pending.pop_front() {
-                                if msg.dest_node == ctx.local_node_id {
-                                    loopback_count += 1;
-                                    if loopback_count > MAX_MIGRATION_LOOPBACK_DEPTH {
-                                        tracing::warn!(
-                                            depth = loopback_count,
-                                            from_node = from_node,
-                                            cap = MAX_MIGRATION_LOOPBACK_DEPTH,
-                                            "migration handler loopback exceeded \
-                                             MAX_MIGRATION_LOOPBACK_DEPTH; dropping \
-                                             remaining queue to keep the dispatch \
-                                             task responsive to other peers. A \
-                                             correct handler should converge in a \
-                                             small bounded number of self-bounces.",
-                                        );
-                                        break;
-                                    }
-                                    match handler.handle_message(&msg.payload, ctx.local_node_id) {
-                                        Ok(more) => pending.extend(more),
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                error = %e,
-                                                "migration handler loopback error",
-                                            );
-                                        }
-                                    }
-                                    continue;
-                                }
-                                let dest_session = ctx
-                                    .peers
-                                    .get(&msg.dest_node)
-                                    .map(|e| (e.value().addr(), e.value().session.clone()));
-
-                                if let Some((dest_addr, dest_sess)) = dest_session {
-                                    // Respect partition filter on outbound path
-                                    if ctx.partition_filter.contains(&dest_addr) {
-                                        continue;
-                                    }
-                                    // E0 backstop (SUBP-04): a message no
-                                    // packet can carry is dropped loudly,
-                                    // never built into an over-cap packet.
-                                    // The handler chunks to this bound.
-                                    if msg.payload.len() > protocol::MAX_EVENT_SIZE {
-                                        tracing::error!(
-                                            dest_node = msg.dest_node,
-                                            len = msg.payload.len(),
-                                            limit = protocol::MAX_EVENT_SIZE,
-                                            "migration message exceeds the single-packet event limit; not sent",
-                                        );
-                                        continue;
-                                    }
-                                    let sink = ctx.sink.clone();
-                                    let payload = Bytes::from(msg.payload);
-                                    tokio::spawn(async move {
-                                        let pool = dest_sess.thread_local_pool();
-                                        let mut builder = pool.get();
-                                        let events = vec![payload];
-                                        let debit = outbound_subprotocol_tx_seq(
-                                            &dest_sess,
-                                            SUBPROTOCOL_MIGRATION as u64,
-                                            SUBPROTOCOL_MIGRATION,
-                                            &events,
-                                        );
-                                        let packet = builder.build_subprotocol(
-                                            SUBPROTOCOL_MIGRATION as u64,
-                                            debit.seq(),
-                                            &events,
-                                            PacketFlags::NONE,
-                                            SUBPROTOCOL_MIGRATION,
-                                        );
-                                        if sink.send(&packet, dest_addr).await.is_ok() {
-                                            debit.commit();
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "migration handler error");
-                        }
-                    }
-                } // end multi-event payload loop
-                return; // handler processed it
+                return;
             }
             // No handler set — synthesize a `ComputeNotSupported`
             // reply so the source doesn't silently time out. Parses
@@ -35756,24 +35650,7 @@ impl MeshNode {
                     // allocation + full-packet memcpy per
                     // retransmit. Loss-path only, but the burst
                     // fires exactly when the link is stressed.
-                    // A rebuild is a second build, and the fragment
-                    // stamp is one-shot: restamp it from the
-                    // descriptor or the recovered piece arrives with
-                    // `frag_flags == 0` and is delivered as a whole
-                    // event — a partial payload handed to the peer's
-                    // application, which is precisely the failure
-                    // reassembly exists to prevent.
-                    if let Some(f) = d.fragment {
-                        builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
-                    }
-                    // Restamp the routing header (channel hash is sticky
-                    // on a pooled builder, so clear it when absent).
-                    builder.set_channel_hash(d.header.map_or(0, |h| h.channel_hash));
-                    if let Some(h) = d.header {
-                        builder.set_origin_hash(h.origin_hash);
-                    }
-                    let p = builder.build(d.stream_id, d.seq, &d.events, d.flags);
-                    packets.push(p);
+                    packets.push(rebuild_packet(&mut builder, d));
                 }
             }
             if !packets.is_empty() {
@@ -37822,18 +37699,7 @@ impl MeshNode {
                     let pool = session.thread_local_pool();
                     let mut builder = pool.get();
                     for d in due {
-                        // Same one-shot restamp as the NACK path:
-                        // a rebuilt piece without its fragment
-                        // header is a partial payload at the peer.
-                        if let Some(f) = d.fragment {
-                            builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
-                        }
-                        // Restamp the routing header (see the NACK path).
-                        builder.set_channel_hash(d.header.map_or(0, |h| h.channel_hash));
-                        if let Some(h) = d.header {
-                            builder.set_origin_hash(h.origin_hash);
-                        }
-                        let packet = builder.build(d.stream_id, d.seq, &d.events, d.flags);
+                        let packet = rebuild_packet(&mut builder, &d);
                         if sink.send(&addr.frame(&packet), addr.addr).await.is_ok() {
                             control_stats
                                 .retransmit_packets_sent
@@ -38085,6 +37951,8 @@ impl MeshNode {
         let sensing_leader = self.sensing_leader.clone();
         let local_node_id = self.node_id;
         let interval = self.config.heartbeat_interval;
+        let migration_handler = self.migration_handler.clone();
+        let self_weak = self.self_weak.clone();
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
         let partition_filter = self.partition_filter.clone();
@@ -38205,6 +38073,18 @@ impl MeshNode {
                             }
                             // Pingwave (raw UDP — not encrypted, topology is public)
                             let _ = sink.send(&pw_bytes, peer_addr).await;
+                        }
+
+                        // A migration nobody answers ends here, or has its
+                        // pending message repeated.
+                        if let Some(handler) = migration_handler.load_full() {
+                            let outbound = handler.check_progress(&|node| {
+                                failure_detector.status(node) == NodeStatus::Failed
+                            });
+                            let node = self_weak.get().and_then(std::sync::Weak::upgrade);
+                            if let Some(node) = node {
+                                node.queue_migration(outbound, 0);
+                            }
                         }
 
                         // Drop routes whose `updated_at` is past the age
@@ -39062,7 +38942,7 @@ impl MeshNode {
                 send_datagram(&self.sink, &route.frame(&packet), peer_addr).await?;
             }
             ticket.commit(*bytes, || {
-                retransmit_descriptor(stream_id, seq, events, flags, None)
+                retransmit_descriptor(stream_id, seq, events, flags, None, None)
             });
         }
 
@@ -39128,7 +39008,7 @@ impl MeshNode {
             // Retransmits are rebuilt for the session's own route, which
             // is how every registered packet to this peer is recovered.
             ticket.commit(*bytes, || {
-                retransmit_descriptor(stream_id, seq, events, flags, None)
+                retransmit_descriptor(stream_id, seq, events, flags, None, None)
             });
         }
 
@@ -51403,6 +51283,7 @@ impl MeshNode {
                 header: Some(net_wire::reliability::HeaderStamp {
                     channel_hash: channel_hash as u16,
                     origin_hash: self.identity.origin_hash(),
+                    subprotocol_id: 0,
                 }),
             })
         });
@@ -51439,14 +51320,7 @@ impl MeshNode {
             let pool = session.thread_local_pool();
             let mut builder = pool.get();
             for d in &due {
-                if let Some(f) = d.fragment {
-                    builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
-                }
-                builder.set_channel_hash(d.header.map_or(0, |h| h.channel_hash));
-                if let Some(h) = d.header {
-                    builder.set_origin_hash(h.origin_hash);
-                }
-                packets.push(builder.build(d.stream_id, d.seq, &d.events, d.flags));
+                packets.push(rebuild_packet(&mut builder, d));
             }
         }
         for packet in packets {
@@ -52274,6 +52148,7 @@ impl MeshNode {
         } else {
             caps
         };
+        let caps = caps.add_tag(migration::MIGRATION_STREAM_TAG.to_string());
 
         // Stage 5 ruling 4: advertise that this node's stream
         // receive path reassembles leaf fragment groups, so a
@@ -57071,7 +56946,13 @@ impl MeshNode {
             };
             let seq = ticket.seq();
             let flags = ticket.flags();
-            let packet = builder.build(stream_id, seq, batch, flags);
+            let subprotocol_id = stream.config().subprotocol_id;
+            let header = (subprotocol_id != 0).then(|| net_wire::reliability::HeaderStamp {
+                channel_hash: 0,
+                origin_hash: self.identity.origin_hash(),
+                subprotocol_id,
+            });
+            let packet = builder.build_subprotocol(stream_id, seq, batch, flags, subprotocol_id);
             match self
                 .deliver_stream_packet(scheduled, &packet, peer_addr, stream_id)
                 .await
@@ -57082,7 +56963,7 @@ impl MeshNode {
                     // rides with the flags it was sent with, so a lost
                     // boundary re-announces itself on rebuild.
                     ticket.commit(needed, || {
-                        retransmit_descriptor(stream_id, seq, batch, flags, None)
+                        retransmit_descriptor(stream_id, seq, batch, flags, None, header)
                     });
                     *committed_any = true;
                     return Ok(());
@@ -57238,7 +57119,7 @@ impl MeshNode {
                 {
                     Ok(()) => {
                         ticket.commit(piece_bytes, || {
-                            retransmit_descriptor(stream_id, seq, batch, flags, Some(stamp))
+                            retransmit_descriptor(stream_id, seq, batch, flags, Some(stamp), None)
                         });
                         *committed_any = true;
                         break;

@@ -1,11 +1,55 @@
 # Daemon migration over a reliable stream: plan
 
-**Status: proposed (2026-12-20). Not started.** Closes audit issue 54 of
+**Status: built (2026-12-20)** on `LZL0/migration-reliable`. The
+[decisions](#decisions) were agreed and the build authorized the same day;
+[Progress](#progress) says which slices have landed. Closes audit issue 54 of
 [`PERF_AUDIT_2026_12_19_REMAINING_SURFACES.md`](../misc/PERF_AUDIT_2026_12_19_REMAINING_SURFACES.md)
 and the part of issue 66 that restores a snapshot on the ingress task. Written
 on `LZL0/perf-critical` `f2011722c`; line numbers refer to that commit. Paths
-are relative to `net/crates/net/`; `net/` stands for `src/adapter/net/`. The
-[decisions at the end](#decisions-needed) should be settled before slice 1.
+are relative to `net/crates/net/`; `net/` stands for `src/adapter/net/`.
+
+## Progress
+
+| Slice | Date | What changed | Proof |
+|---|---|---|---|
+| 1 | 2026-12-20 | A migration whose peer fails or that makes no progress ends with an error. After the handover the pending message is repeated, and a source answers each repeat with the same final events. A source that gave up refuses a late cutover. New failure kind `outcome-unknown`, and `MigrationOpts::progress_timeout` | `a_migration_that_loses_a_message_still_ends` (every message type, lost once and always, with two and three nodes), `a_repeated_cutover_carries_the_final_events_again`, `a_failed_peer_ends_a_migration_and_never_leaves_two_daemons`, `a_source_that_gave_up_refuses_a_late_cutover`, `wait_returns_when_the_target_stops_answering` |
+| 2 | 2026-12-20 | Migration messages are handled on a task for each daemon, in order, and not on the ingress task. What waits is limited to 128 MiB for the node | `a_slow_restore_does_not_stop_the_node_from_receiving`, `a_daemon_has_one_task_while_it_has_messages`, `what_waits_is_bounded` |
+| 3 | 2026-12-20 | To a peer that announces the tag, every migration message goes on a reliable stream, with one queue for each peer and daemon. A new attempt drops what waits of the last one. A resent packet carries its subprotocol id | `a_large_snapshot_survives_one_percent_loss` (10 MiB), `a_migration_driven_by_a_third_node_survives_heavy_loss` (every other packet lost on each hop), `a_peer_without_the_tag_gets_datagrams`, `a_new_attempt_drops_what_waits_of_the_last_one` |
+
+Time to move a snapshot between two nodes on one machine, debug build
+(`measure_migration` in `net/mesh_migration.rs`):
+
+| Snapshot | Datagrams | Stream | Stream, 1% of packets lost |
+|---|---|---|---|
+| 1 MiB | 14 ms | 66 ms | 68 ms |
+| 10 MiB | 87 ms | 103 ms | 147 ms |
+| 60 MiB | never arrives | 542 ms | 571 ms |
+
+The datagrams of the last row met no injected loss: the unpaced burst overruns
+the receiver's socket buffer.
+
+**Slice 4 was not built.** It was to have the target say that it has begun to
+restore, so that a slow `restore()` would not be taken for a stall. Since each
+piece of the snapshot that is sent counts as progress, the 60 s already start
+when the last piece is sent, which is when the restore begins. The message
+would move that by milliseconds. Having the target repeat it would let a
+`restore()` that hangs keep `wait` waiting for ever. A daemon that needs longer
+sets `progress_timeout`.
+
+**Found on the way, not fixed.** Events delivered to the source after its
+snapshot change only the source's copy, which then goes away. Their effect is
+lost, though the caller got their outputs. `MigrationSourceHandler::buffer_event`
+exists to send them on at the cutover, but nothing outside the tests calls it.
+Checked with three events delivered during a slow restore: the target did not
+have them.
+
+**Changed from the plan as agreed.** The receive path already does what
+slice 2 was to add. It records, acknowledges and orders packets of the
+migration subprotocol by their stream, as it does for application streams
+(`accounts_inbound_subprotocol`, `net/mesh.rs`). So a migration message only
+has to be *sent* reliably, as today's subprotocol packet. No range of stream
+ids is reserved, nothing is diverted on receive, and the question of
+applications using those ids falls away. The design below says it that way.
 
 ## The gap
 
@@ -94,15 +138,13 @@ encoding, one message per event.
 
 ### Stream ids
 
-A migration stream needs an id the receiver recognises, as transfer streams
-have bit 61 set and bit 48 clear. Proposed: bit 60 set, bits 61, 49 and 48
-clear, and a 48-bit random nonce. Streams are matched to a migration by the
-`daemon_origin` in each message, never by the id.
+Migration packets keep their subprotocol id, which is what routes them, so the
+stream id only has to be unused in the session: the subprotocol id in the top
+16 bits and a random 48-bit nonce below. Messages are matched to a migration by
+the `daemon_origin` they carry, never by the id.
 
-Application code can open a stream with any id. To check in slice 1: whether
-anything reserves these ranges today. If nothing does, such a stream would
-reach the migration handler, which must refuse what it cannot decode, and the
-range should be refused to callers of `open_stream`.
+A resent packet must carry the subprotocol id again, so the descriptor it is
+rebuilt from has it too.
 
 ### Sending
 
@@ -115,21 +157,27 @@ bounded already. When the migration ends, its streams close after they drain.
 
 ### Receiving
 
-Messages from a migration stream are put in order, then handled on a task for
-that migration, not on the ingress task. Restoring a 64 MiB snapshot stalls
-every peer for an estimated 40 ms today.
+Nothing new is needed for order or acknowledgement. What changes is where the
+work runs: a migration's messages are handled on a task of its own, not on the
+ingress task. Restoring a 64 MiB snapshot stalls every peer for an estimated
+40 ms today.
 
 This changes an assumption. Handlers run one at a time now because ingress is
-one task. With one task per migration, two migrations run at once, and one
-migration's messages from two peers can too. Slice 2 has to show that the
-orchestrator, source and target each lock per daemon, or serialise by daemon.
+one task. One queue per daemon keeps that true for each migration; two
+migrations then run at once, so the handlers may share no state across daemons
+that is not locked.
 
 ### Falling back
 
 A node announces `net.compute.migration_stream@1` when it can receive these
 streams. A sender uses a stream only to a peer that announces it, and sends
-datagrams as today otherwise. The choice is made once per migration and hop and
-kept, so the messages of one hop are never split.
+datagrams as today otherwise. The choice is made when a hop's queue starts and
+kept until it has been empty for five seconds, so the messages of one hop are
+never split.
+
+A node announces when the application calls `announce_capabilities`, and every
+150 s otherwise. Until the first announcement arrives its peers send it
+datagrams.
 
 The old path stays for as long as such nodes are supported. The receiver
 accepts either.
@@ -138,9 +186,9 @@ accepts either.
 
 | What happens | What the orchestrator does |
 |---|---|
-| A stream gives up, before cutover | Fails the migration. The source keeps the daemon |
-| A peer is declared failed, before cutover | The same |
-| Either, after cutover has been sent | Does not revive the source. Reports that the outcome is unknown, with the phase it reached |
+| A peer is declared failed, before cutover | Fails the migration. The source keeps the daemon |
+| A stream gives up, before cutover | The same, once the time without progress runs out |
+| Either, after cutover has been sent | Does not revive the source. Repeats the pending message until it is answered or the time runs out, then reports that the outcome is unknown, with the phase it reached |
 | No progress for a set time | The same as a failure in that phase |
 
 After cutover the source may already have stopped, and the target may already
@@ -152,16 +200,13 @@ nodes.
 
 Each is one commit or PR, and leaves migration working.
 
-1. **Fail instead of hanging.** The last table, on today's datagrams: peer
-   failure and lack of progress end a migration. No wire change, and worth
-   having alone. Includes the check on stream ids.
-2. **Receive.** Recognise migration streams, order them, and handle each
-   migration on its own task. Announce the tag. Nothing sends on them yet.
-3. **Send.** The queue, the choice of path, and the SDK's initial messages.
-4. **Three nodes.** Forwarding through an orchestrator on its own streams,
-   including a path with one old node on either side.
-5. **Remove the workarounds that are now dead** on the stream path, and record
-   the results in the audit.
+1. **Fail instead of hanging.** The last table, on today's datagrams. Done.
+2. **Handle messages off the ingress task**, in order for each daemon. Done.
+3. **Send reliably** to peers that announce the tag: the queue, the resend
+   descriptor, the SDK's initial messages, and forwarding through an
+   orchestrator. A send counts as progress. Done.
+4. **Say that a restore has begun.** Not built, see Progress.
+5. **Measure**, and record the results here and in the audit. Done.
 
 ## Tests
 
@@ -198,16 +243,18 @@ when none is lost. If it matters, issue 59 is the fix, not a special case here.
 - **Send everything twice.** Raises the odds without changing them in kind, at
   twice the traffic.
 
-## Decisions needed
+## Decisions
 
-1. **Is "outcome unknown" right after cutover?** The alternative is to retry
-   `ActivateTarget` until the target answers or is declared failed, and only
-   then report. Recommended: retry first, then report.
-2. **How long without progress is a failure?** Recommended: 60 s, and settable
-   in `MigrationOpts`. `restore()` is user code and may be slow, so the target
-   should report that it has begun. That is a new message, sent only to peers
-   with the tag.
-3. **Should `wait` keep having no deadline of its own?** Recommended: yes. With
-   slice 1 it always returns.
-4. **May slice 1 ship alone?** Recommended: yes. It turns the hang into an
-   error on the current wire format.
+Agreed 2026-12-20.
+
+1. **Contact lost after cutover:** repeat the activation until the target
+   answers or is given up on, then report "outcome unknown". The source is not
+   revived.
+2. **No progress for 60 s is a failure**, settable in `MigrationOpts`.
+   `restore()` is user code and may be slow, so the target reports that it has
+   begun. That is a new message, sent only to peers that announce the tag.
+   (The message turned out not to be needed, see [Progress](#progress).)
+3. **`wait` keeps having no deadline of its own.** With slice 1 it always
+   returns.
+4. **Slice 1 may ship alone.** It turns the hang into an error on the current
+   wire format.

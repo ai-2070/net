@@ -42,6 +42,7 @@ const MIGRATION_KINDS = [
   'already-migrating',
   'identity-transport-failed',
   'not-ready-timeout',
+  'outcome-unknown',
   'daemon-not-found',
   'target-unavailable',
   'wrong-phase',

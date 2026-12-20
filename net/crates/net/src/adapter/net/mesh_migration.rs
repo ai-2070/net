@@ -1,0 +1,764 @@
+//! The node's side of daemon migration: carrying the messages of the
+//! migration handler (`docs/internal/plans/MIGRATION_RELIABLE_TRANSPORT_PLAN.md`).
+//!
+//! The handler takes a message and returns the messages to send. It runs user
+//! code (`snapshot()`, `restore()`) over up to 64 MiB of state, so it must not
+//! run on the ingress task, where it would hold up every peer. Each daemon
+//! that is migrating has a queue and one task working through it, so one
+//! migration's messages are handled in the order they came, one at a time,
+//! and another migration's do not wait for them.
+//!
+//! What goes to a peer has a queue for each daemon too, and a reliable stream
+//! of its own: one lost packet used to end a migration, and a snapshot is
+//! thousands of them.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+
+use super::MeshNode;
+use crate::adapter::net::behavior::fold::capability::capability_tags_for;
+use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_BYTES};
+use crate::adapter::net::compute::{MigrationError, MigrationMessage, SUBPROTOCOL_MIGRATION};
+use crate::adapter::net::stream::{Reliability, StreamConfig, StreamError};
+use crate::adapter::net::stream_handle::Stream;
+use crate::adapter::net::subprotocol::OutboundMigrationMessage;
+
+/// Announced by a node that acknowledges and orders the packets of the
+/// migration subprotocol. A peer that does not announce it gets datagrams.
+pub(super) const MIGRATION_STREAM_TAG: &str = "net.compute.migration_stream@1";
+
+/// How much of a snapshot may be on its way to one peer.
+const STREAM_WINDOW_BYTES: u32 = 512 * 1024;
+
+/// How long a stream stays open for the next message of its migration.
+const STREAM_LINGER: Duration = Duration::from_secs(5);
+
+/// How long to wait, after that, for the peer to acknowledge the last one.
+const STREAM_DRAIN: Duration = Duration::from_secs(30);
+
+/// The most bytes to hold for handlers that have not got to them, and for one
+/// daemon on its way to one peer. Two whole
+/// snapshots; a peer that sends more than that faster than it is handled is
+/// not migrating anything.
+const MAX_QUEUED_BYTES: usize = 2 * MAX_PENDING_REASSEMBLY_BYTES;
+
+/// How many answers to its own answers a node may give. A correct handler
+/// converges in a few; one that does not must not run for ever.
+const MAX_LOOPBACK_HOPS: u8 = 32;
+
+/// One message waiting for the handler.
+struct Queued {
+    payload: Bytes,
+    from_node: u64,
+    /// How many times a message led to another to this node itself.
+    hops: u8,
+}
+
+#[derive(Default)]
+struct Queues {
+    /// By daemon. A daemon has an entry exactly while a task works on it.
+    by_daemon: HashMap<u64, VecDeque<Queued>>,
+    bytes: usize,
+}
+
+/// Messages waiting for the migration handler.
+#[derive(Default)]
+pub(super) struct MigrationInbox {
+    queues: Mutex<Queues>,
+}
+
+impl MigrationInbox {
+    /// Queue a message for `daemon_origin`. Returns whether the caller has to
+    /// start the daemon's task.
+    fn push(&self, daemon_origin: u64, message: Queued) -> bool {
+        let mut queues = self.queues.lock();
+        let bytes = queues.bytes.saturating_add(message.payload.len());
+        if bytes > MAX_QUEUED_BYTES {
+            drop(queues);
+            tracing::warn!(
+                origin = format!("{daemon_origin:#x}"),
+                from = format!("{:#x}", message.from_node),
+                "migration message dropped: {MAX_QUEUED_BYTES} bytes are waiting already",
+            );
+            return false;
+        }
+        queues.bytes = bytes;
+        let mut start = false;
+        let queue = queues.by_daemon.entry(daemon_origin).or_insert_with(|| {
+            start = true;
+            VecDeque::new()
+        });
+        queue.push_back(message);
+        start
+    }
+
+    /// The daemon's next message. `None` ends its task.
+    fn next(&self, daemon_origin: u64) -> Option<Queued> {
+        let mut queues = self.queues.lock();
+        let next = queues.by_daemon.get_mut(&daemon_origin)?.pop_front();
+        match &next {
+            Some(message) => queues.bytes -= message.payload.len(),
+            None => {
+                queues.by_daemon.remove(&daemon_origin);
+            }
+        }
+        next
+    }
+}
+
+/// The peer and the daemon a queue of outgoing messages is for.
+type Route = (u64, u64);
+
+#[derive(Default)]
+struct OutQueue {
+    waiting: VecDeque<Bytes>,
+    bytes: usize,
+    /// How many times what was waiting was dropped for a new beginning.
+    attempt: u64,
+    added: Arc<Notify>,
+}
+
+/// Messages on their way to peers.
+#[derive(Default)]
+pub(super) struct MigrationOutbox {
+    /// A route has an entry exactly while a task works on it.
+    queues: Mutex<HashMap<Route, OutQueue>>,
+}
+
+impl MigrationOutbox {
+    /// Queue a message. Returns whether the caller has to start the route's
+    /// task.
+    fn push(&self, route: Route, message: Bytes) -> bool {
+        let mut queues = self.queues.lock();
+        let start = !queues.contains_key(&route);
+        let queue = queues.entry(route).or_default();
+        if wire::starts_over(&message) {
+            queue.waiting.clear();
+            queue.bytes = 0;
+            queue.attempt += 1;
+        }
+        let bytes = queue.bytes.saturating_add(message.len());
+        if bytes > MAX_QUEUED_BYTES {
+            tracing::warn!(
+                to = format!("{:#x}", route.0),
+                origin = format!("{:#x}", route.1),
+                "migration message not sent: {MAX_QUEUED_BYTES} bytes are waiting already",
+            );
+        } else {
+            queue.bytes = bytes;
+            queue.waiting.push_back(message);
+            queue.added.notify_one();
+        }
+        start
+    }
+
+    /// The route's next message and its attempt, waiting up to `linger`.
+    async fn next(&self, route: Route, linger: Duration) -> Option<(Bytes, u64)> {
+        let until = tokio::time::Instant::now() + linger;
+        loop {
+            let added = {
+                let mut queues = self.queues.lock();
+                let queue = queues.get_mut(&route)?;
+                if let Some(message) = queue.waiting.pop_front() {
+                    queue.bytes -= message.len();
+                    return Some((message, queue.attempt));
+                }
+                queue.added.clone()
+            };
+            tokio::time::timeout_at(until, added.notified())
+                .await
+                .ok()?;
+        }
+    }
+
+    /// Whether `attempt` has been given up for another.
+    fn is_over(&self, route: Route, attempt: u64) -> bool {
+        let queues = self.queues.lock();
+        queues.get(&route).is_none_or(|q| q.attempt != attempt)
+    }
+
+    /// End the route's task if nothing is waiting.
+    fn finish(&self, route: Route) -> bool {
+        let mut queues = self.queues.lock();
+        let done = queues.get(&route).is_none_or(|q| q.waiting.is_empty());
+        if done {
+            queues.remove(&route);
+        }
+        done
+    }
+}
+
+/// Send the messages of one route, in order, until there are none.
+async fn send_route(node: Weak<MeshNode>, outbox: Arc<MigrationOutbox>, route: Route) {
+    loop {
+        // Chosen once for all that follow closely, so that a message sent one
+        // way cannot overtake one sent the other.
+        let mut reliable = None;
+        let mut stream = None;
+        while let Some((message, attempt)) = outbox.next(route, STREAM_LINGER).await {
+            let Some(mesh) = node.upgrade() else {
+                return;
+            };
+            let reliable = *reliable.get_or_insert_with(|| mesh.takes_migration_streams(route.0));
+            if !reliable {
+                mesh.send_migration_datagram(route.0, &message).await;
+                continue;
+            }
+            drop(mesh);
+            send_reliably(&node, &outbox, route, &mut stream, message, attempt).await;
+        }
+        // A new stream must not overtake this one, so messages that come
+        // while it drains wait for it.
+        if let Some(stream) = stream {
+            let _ = MeshNode::close_stream_graceful_handle_weak(&node, &stream, STREAM_DRAIN).await;
+        }
+        if outbox.finish(route) {
+            return;
+        }
+    }
+}
+
+/// Send one message on `stream`, which is opened if there is none and again
+/// if it has ended.
+async fn send_reliably(
+    node: &Weak<MeshNode>,
+    outbox: &MigrationOutbox,
+    route: Route,
+    stream: &mut Option<Stream>,
+    message: Bytes,
+    attempt: u64,
+) {
+    let (to, daemon_origin) = route;
+    let mut reopened = false;
+    let events = [message];
+    // The node is held for one round of retries at a time.
+    while let Some(mesh) = node.upgrade() {
+        if mesh.shutdown.load(Ordering::Acquire) || outbox.is_over(route, attempt) {
+            return;
+        }
+        let open = match stream {
+            Some(open) => open,
+            None => match mesh.open_migration_stream(to) {
+                Ok(opened) => stream.insert(opened),
+                Err(e) => {
+                    tracing::debug!(to = format!("{to:#x}"), error = %e, "migration message not sent");
+                    return;
+                }
+            },
+        };
+        match mesh.send_with_retry(open, &events, 8).await {
+            Ok(()) => {
+                if events[0].first() == Some(&wire::MSG_SNAPSHOT_READY) {
+                    if let Some(handler) = mesh.migration_handler.load_full() {
+                        handler.orchestrator().snapshot_piece_sent(daemon_origin);
+                    }
+                }
+                return;
+            }
+            Err(StreamError::Backpressure) => {}
+            // The session was replaced, or the peer stopped answering.
+            Err(e) if reopened => {
+                tracing::debug!(to = format!("{to:#x}"), error = %e, "migration message not sent");
+                *stream = None;
+                return;
+            }
+            Err(_) => {
+                *stream = None;
+                reopened = true;
+            }
+        }
+    }
+}
+
+/// Give a message to the migration handler of `node`, after those that are
+/// waiting for the same daemon.
+pub(super) fn receive(
+    node: &Weak<MeshNode>,
+    inbox: &Arc<MigrationInbox>,
+    payload: Bytes,
+    from_node: u64,
+) {
+    queue(node, inbox, payload, from_node, 0);
+}
+
+fn queue(
+    node: &Weak<MeshNode>,
+    inbox: &Arc<MigrationInbox>,
+    payload: Bytes,
+    from_node: u64,
+    hops: u8,
+) {
+    if hops > MAX_LOOPBACK_HOPS {
+        tracing::warn!("migration handler keeps answering itself; message dropped");
+        return;
+    }
+    // Too short to name a daemon: the handler will say what is wrong with it.
+    let daemon_origin = wire::daemon_origin(&payload).unwrap_or(0);
+    let message = Queued {
+        payload,
+        from_node,
+        hops,
+    };
+    if inbox.push(daemon_origin, message) {
+        tokio::spawn(work(node.clone(), Arc::clone(inbox), daemon_origin));
+    }
+}
+
+/// Handle the messages of one daemon until there are none.
+async fn work(node: Weak<MeshNode>, inbox: Arc<MigrationInbox>, daemon_origin: u64) {
+    while let Some(message) = inbox.next(daemon_origin) {
+        // Held for one message at a time, so that the queue does not keep a
+        // node alive that everybody else has dropped.
+        let Some(mesh) = node.upgrade() else {
+            continue;
+        };
+        let Some(handler) = mesh.migration_handler.load_full() else {
+            continue;
+        };
+        let hops = message.hops;
+        let handled = tokio::task::spawn_blocking(move || {
+            handler.handle_message(&message.payload, message.from_node)
+        });
+        match handled.await {
+            Ok(Ok(answers)) => mesh.queue_migration(answers, hops + 1),
+            Ok(Err(e)) => tracing::warn!(error = %e, "migration handler error"),
+            Err(e) => tracing::warn!(error = %e, "migration handler did not return"),
+        }
+    }
+}
+
+impl MeshNode {
+    /// Queue what the migration handler returned: for the peers it names, or
+    /// for the handler itself.
+    pub(super) fn queue_migration(&self, messages: Vec<OutboundMigrationMessage>, hops: u8) {
+        // Nothing is received, so no handler answers, before the node starts.
+        let Some(node) = self.self_weak.get() else {
+            return;
+        };
+        for message in messages {
+            let payload = Bytes::from(message.payload);
+            if message.dest_node == self.node_id {
+                queue(node, &self.migration_inbox, payload, self.node_id, hops);
+            } else {
+                self.queue_for_peer(node, message.dest_node, payload);
+            }
+        }
+    }
+
+    fn queue_for_peer(&self, node: &Weak<MeshNode>, to: u64, payload: Bytes) {
+        let route = (to, wire::daemon_origin(&payload).unwrap_or(0));
+        if self.migration_outbox.push(route, payload) {
+            let outbox = Arc::clone(&self.migration_outbox);
+            tokio::spawn(send_route(node.clone(), outbox, route));
+        }
+    }
+
+    /// Send a migration message to a peer, after those already on their way
+    /// to it for the same daemon.
+    ///
+    /// Returns once the message is queued. It travels on a reliable stream if
+    /// the peer announces that it takes one, and as a datagram otherwise.
+    /// Either way the migration ends by its progress timeout when the peer
+    /// does not answer.
+    pub async fn send_migration_message(
+        &self,
+        to: u64,
+        message: &MigrationMessage,
+    ) -> Result<(), MigrationError> {
+        if !self.peers.contains_key(&to) {
+            return Err(MigrationError::TargetUnavailable(to));
+        }
+        let payload = Bytes::from(wire::encode(message)?);
+        match self.self_weak.get() {
+            Some(node) => self.queue_for_peer(node, to, payload),
+            None => self.send_migration_datagram(to, &payload).await,
+        }
+        Ok(())
+    }
+
+    async fn send_migration_datagram(&self, to: u64, message: &[u8]) {
+        let sent = self.send_subprotocol_to_node(to, SUBPROTOCOL_MIGRATION, message);
+        if let Err(e) = sent.await {
+            tracing::debug!(to = format!("{to:#x}"), error = %e, "migration message not sent");
+        }
+    }
+
+    fn takes_migration_streams(&self, peer: u64) -> bool {
+        let tags = capability_tags_for(&self.capability_fold, peer);
+        tags.iter().any(|tag| tag == MIGRATION_STREAM_TAG)
+    }
+
+    /// Open a stream that nothing in the session has used. The id of one
+    /// whose peer stopped answering stays refused, so every stream has a new
+    /// one.
+    fn open_migration_stream(&self, to: u64) -> Result<Stream, crate::error::AdapterError> {
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| crate::error::AdapterError::Fatal(format!("no random bytes: {e}")))?;
+        let nonce = u64::from_le_bytes(nonce) >> 16;
+        let mut config = StreamConfig::new()
+            .with_reliability(Reliability::Reliable)
+            .with_window_bytes(STREAM_WINDOW_BYTES)
+            .with_scheduled(true);
+        config.subprotocol_id = SUBPROTOCOL_MIGRATION;
+        self.open_stream(to, u64::from(SUBPROTOCOL_MIGRATION) << 48 | nonce, config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(payload: &'static [u8], from_node: u64) -> Queued {
+        Queued {
+            payload: Bytes::from_static(payload),
+            from_node,
+            hops: 0,
+        }
+    }
+
+    #[test]
+    fn a_daemon_has_one_task_while_it_has_messages() {
+        let inbox = MigrationInbox::default();
+        assert!(inbox.push(1, message(b"a", 10)));
+        assert!(!inbox.push(1, message(b"b", 11)), "its task runs already");
+        assert!(
+            inbox.push(2, message(b"c", 12)),
+            "another daemon's does not"
+        );
+        let next = |daemon| inbox.next(daemon).map(|m| (m.payload, m.from_node));
+        assert_eq!(next(1), Some((Bytes::from_static(b"a"), 10)));
+        assert_eq!(next(1), Some((Bytes::from_static(b"b"), 11)));
+        // The task has not ended yet, so it will see this one.
+        assert!(!inbox.push(1, message(b"d", 13)));
+        assert_eq!(next(1), Some((Bytes::from_static(b"d"), 13)));
+        assert_eq!(next(1), None);
+        assert!(inbox.push(1, message(b"e", 14)), "and now it has ended");
+        assert_eq!(inbox.queues.lock().bytes, 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_attempt_drops_what_waits_of_the_last_one() {
+        let chunk = |chunk_index| {
+            let message = MigrationMessage::SnapshotReady {
+                daemon_origin: 1,
+                snapshot_bytes: vec![1],
+                seq_through: 0,
+                chunk_index,
+                total_chunks: 3,
+            };
+            Bytes::from(wire::encode(&message).unwrap())
+        };
+        let outbox = MigrationOutbox::default();
+        let (route, other) = ((9, 1), (9, 2));
+        let next = |route| outbox.next(route, Duration::ZERO);
+        assert!(outbox.push(route, chunk(0)));
+        assert!(!outbox.push(route, chunk(1)) && !outbox.push(route, chunk(2)));
+        assert!(outbox.push(other, chunk(1)), "another daemon's route");
+        let (first, attempt) = next(route).await.unwrap();
+        assert_eq!(first, chunk(0));
+        assert!(!outbox.is_over(route, attempt));
+
+        outbox.push(route, chunk(0));
+        assert!(outbox.is_over(route, attempt), "so it is not retried");
+        assert_eq!(next(route).await.unwrap().0, chunk(0), "not chunk 1");
+        assert!(next(route).await.is_none());
+        assert!(!outbox.finish(other), "a message waits");
+        assert!(next(other).await.is_some() && outbox.finish(other));
+        assert!(outbox.push(other, chunk(1)), "its task has ended");
+    }
+
+    #[test]
+    fn what_waits_is_bounded() {
+        let inbox = MigrationInbox::default();
+        let big = |from_node| Queued {
+            payload: Bytes::from(vec![0; MAX_QUEUED_BYTES / 2]),
+            from_node,
+            hops: 0,
+        };
+        assert!(inbox.push(1, big(1)));
+        assert!(inbox.push(2, big(2)));
+        assert!(!inbox.push(3, message(b"x", 3)), "dropped");
+        assert!(inbox.next(3).is_none());
+        assert!(inbox.next(1).is_some());
+        assert!(inbox.push(3, message(b"x", 3)));
+    }
+}
+
+/// Migrations between real nodes over loopback UDP.
+#[cfg(test)]
+mod network_tests {
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    use super::super::{MeshNodeConfig, StreamDeliverHook, StreamDeliverVerdict};
+    use super::*;
+    use crate::adapter::net::behavior::capability::{CapabilityFilter, CapabilitySet};
+    use crate::adapter::net::compute::{
+        DaemonError, DaemonFactoryRegistry, DaemonHost, DaemonHostConfig, DaemonRegistry,
+        MeshDaemon, MigrationOrchestrator, MigrationSourceHandler, MigrationTargetHandler,
+    };
+    use crate::adapter::net::identity::EntityKeypair;
+    use crate::adapter::net::state::causal::CausalEvent;
+    use crate::adapter::net::subprotocol::{
+        MigrationHandlerHooks, MigrationOrchestratorPolicy, MigrationSubprotocolHandler,
+    };
+
+    struct Blob(Bytes);
+
+    impl MeshDaemon for Blob {
+        fn name(&self) -> &str {
+            "blob"
+        }
+        fn requirements(&self) -> CapabilityFilter {
+            CapabilityFilter::default()
+        }
+        fn process(&mut self, _event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+            Ok(vec![])
+        }
+        fn snapshot(&self) -> Option<Bytes> {
+            Some(self.0.clone())
+        }
+        fn restore(&mut self, state: Bytes) -> Result<(), DaemonError> {
+            self.0 = state;
+            Ok(())
+        }
+    }
+
+    struct Peer {
+        mesh: Arc<MeshNode>,
+        daemons: Arc<DaemonRegistry>,
+        orchestrator: Arc<MigrationOrchestrator>,
+    }
+
+    fn state(len: usize) -> Bytes {
+        (0..len).map(|i| (i / 7 + i) as u8).collect()
+    }
+
+    /// `N` connected nodes. The first has a daemon with `len` bytes of state
+    /// and every other can restore it.
+    async fn peers<const N: usize>(len: usize, announce: bool) -> ([Peer; N], u64) {
+        let keypair = EntityKeypair::generate();
+        let origin = keypair.origin_hash();
+        let mut peers = Vec::new();
+        for i in 0..N {
+            let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32])
+                .with_heartbeat_interval(Duration::from_millis(100))
+                .with_session_timeout(Duration::from_secs(10));
+            let mesh = MeshNode::new(EntityKeypair::generate(), config).await;
+            let mesh = Arc::new(mesh.unwrap());
+            let daemons = Arc::new(DaemonRegistry::new());
+            let factories = DaemonFactoryRegistry::empty();
+            let config = DaemonHostConfig::default();
+            if i == 0 {
+                let host = DaemonHost::new(Box::new(Blob(state(len))), keypair.clone(), config);
+                daemons.register(host).unwrap();
+            } else {
+                let new = || Box::new(Blob(Bytes::new())) as Box<dyn MeshDaemon>;
+                factories.register(keypair.clone(), config, new).unwrap();
+            }
+            let source = Arc::new(MigrationSourceHandler::new(daemons.clone()));
+            let orchestrator = MigrationOrchestrator::new(daemons.clone(), mesh.node_id());
+            let orchestrator = Arc::new(orchestrator.with_source_handler(source.clone()));
+            let target = MigrationTargetHandler::new_with_factories(daemons.clone(), factories);
+            let hooks = MigrationHandlerHooks {
+                orchestrator_policy: MigrationOrchestratorPolicy::AnyAdmittedPeer,
+                ..Default::default()
+            };
+            mesh.set_migration_handler(Arc::new(MigrationSubprotocolHandler::with_hooks(
+                orchestrator.clone(),
+                source,
+                Arc::new(target),
+                mesh.node_id(),
+                hooks,
+            )));
+            peers.push(Peer {
+                mesh,
+                daemons,
+                orchestrator,
+            });
+        }
+        for (i, a) in peers.iter().enumerate() {
+            for b in &peers[i + 1..] {
+                let (a, b) = (&a.mesh, &b.mesh);
+                let (accepted, connected) = tokio::join!(
+                    b.accept(a.node_id()),
+                    a.connect(b.local_addr(), b.public_key(), b.node_id())
+                );
+                accepted.unwrap();
+                connected.unwrap();
+            }
+        }
+        for peer in &peers {
+            peer.mesh.start();
+        }
+        if announce {
+            for peer in &peers {
+                let caps = CapabilitySet::new();
+                peer.mesh.announce_capabilities(caps).await.unwrap();
+            }
+            until("the tag to arrive", || {
+                peers.iter().all(|a| {
+                    let mut others = peers.iter().map(|b| b.mesh.node_id());
+                    others.all(|b| b == a.mesh.node_id() || a.mesh.takes_migration_streams(b))
+                })
+            })
+            .await;
+        }
+        (peers.try_into().ok().unwrap(), origin)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "waited for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    impl Peer {
+        async fn migrate(&self, origin: u64, source: &Peer, target: &Peer) {
+            let (source, target) = (source.mesh.node_id(), target.mesh.node_id());
+            let first = self.orchestrator.start_migration(origin, source, target);
+            let to = if source == self.mesh.node_id() {
+                target
+            } else {
+                source
+            };
+            for message in first.unwrap() {
+                self.mesh
+                    .send_migration_message(to, &message)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        fn state(&self, origin: u64) -> Option<Bytes> {
+            let snapshot = self.daemons.snapshot(origin).ok()??;
+            Some(snapshot.state.clone())
+        }
+
+        /// Lose every `n`th packet of a reliable stream, resends apart, and
+        /// count them.
+        fn lose_every(&self, n: u64) -> Arc<AtomicU64> {
+            let lost = Arc::new(AtomicU64::new(0));
+            let (counter, sent) = (lost.clone(), AtomicU64::new(0));
+            let hook: StreamDeliverHook = Arc::new(move |stream, _, _| {
+                let migration = stream >> 48 == u64::from(SUBPROTOCOL_MIGRATION);
+                let lose = migration && sent.fetch_add(1, Ordering::Relaxed) % n == n - 1;
+                counter.fetch_add(u64::from(lose), Ordering::Relaxed);
+                let verdict = if lose {
+                    StreamDeliverVerdict::Lose
+                } else {
+                    StreamDeliverVerdict::Deliver
+                };
+                Box::pin(async move { verdict })
+            });
+            self.mesh.set_stream_deliver_hook_for_test(Some(hook));
+            lost
+        }
+    }
+
+    /// Losing one packet of a snapshot used to end the migration. 10 MiB is
+    /// some 1 500 of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_large_snapshot_survives_one_percent_loss() {
+        let len = 10 << 20;
+        let ([a, b], origin) = peers::<2>(len, true).await;
+        let lost = a.lose_every(100);
+        a.migrate(origin, &a, &b).await;
+        until("the migration", || !a.orchestrator.is_migrating(origin)).await;
+        assert!(lost.load(Ordering::Relaxed) >= 10, "precondition: loss");
+        assert!(
+            b.state(origin) == Some(state(len)),
+            "the state arrived whole"
+        );
+        assert!(!a.daemons.contains(origin));
+    }
+
+    /// The same with every message crossing a third node, each hop losing
+    /// every other message, which takes in each of the short ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_migration_driven_by_a_third_node_survives_heavy_loss() {
+        let len = 100_000;
+        let ([a, b, c], origin) = peers::<3>(len, true).await;
+        let lost = [&a, &b, &c].map(|peer| peer.lose_every(2));
+        c.migrate(origin, &a, &b).await;
+        until("the migration", || !c.orchestrator.is_migrating(origin)).await;
+        assert!(lost.iter().all(|lost| lost.load(Ordering::Relaxed) > 0));
+        assert!(
+            b.state(origin) == Some(state(len)),
+            "the state arrived whole"
+        );
+        assert!(!a.daemons.contains(origin));
+    }
+
+    /// A peer that announces nothing gets datagrams, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_without_the_tag_gets_datagrams() {
+        let ([a, b], origin) = peers::<2>(20_000, false).await;
+        // Would lose every packet of a stream.
+        let lost = a.lose_every(1);
+        a.migrate(origin, &a, &b).await;
+        until("the migration", || !a.orchestrator.is_migrating(origin)).await;
+        assert_eq!(b.state(origin), Some(state(20_000)));
+        assert_eq!(lost.load(Ordering::Relaxed), 0);
+    }
+
+    /// The queues of a migration end soon after it, and each node closes the
+    /// stream it opened. The one its peer opened goes when it has been idle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_finished_migration_closes_its_streams() {
+        let ([a, b], origin) = peers::<2>(20_000, true).await;
+        let (to_b, to_a) = (b.mesh.node_id(), a.mesh.node_id());
+        let open = |peer: &Peer, to| {
+            let streams = peer.mesh.all_stream_stats(to).into_iter();
+            streams
+                .filter(|(id, _)| id >> 48 == u64::from(SUBPROTOCOL_MIGRATION))
+                .count()
+        };
+        a.migrate(origin, &a, &b).await;
+        until("the migration", || !a.orchestrator.is_migrating(origin)).await;
+        assert_eq!(open(&a, to_b), 2, "precondition: one each way");
+        until("the queues to end", || {
+            let idle = |peer: &Peer| peer.mesh.migration_outbox.queues.lock().is_empty();
+            idle(&a) && idle(&b)
+        })
+        .await;
+        assert_eq!((open(&a, to_b), open(&b, to_a)), (1, 1));
+    }
+
+    /// How long a snapshot takes, for the plan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a measurement"]
+    async fn measure_migration() {
+        for (announce, loss) in [(false, 0), (true, 0), (true, 100)] {
+            for mib in [1, 10, 60] {
+                let len = mib << 20;
+                let ([a, b], origin) = peers::<2>(len, announce).await;
+                if loss > 0 {
+                    a.lose_every(loss);
+                }
+                let timeout = Duration::from_secs(5);
+                let started = Instant::now();
+                a.migrate(origin, &a, &b).await;
+                a.orchestrator.set_progress_timeout(origin, timeout);
+                until("it", || !a.orchestrator.is_migrating(origin)).await;
+                println!(
+                    "streams {announce} loss 1/{loss} {mib} MiB: {:?}, arrived: {}",
+                    started.elapsed(),
+                    b.state(origin) == Some(state(len)),
+                );
+            }
+        }
+    }
+}
