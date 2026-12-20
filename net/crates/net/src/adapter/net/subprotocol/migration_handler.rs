@@ -571,14 +571,26 @@ impl MigrationSubprotocolHandler {
                 // a panic in the dispatch task. The orchestrator
                 // consumes the reply and retry semantics kick in,
                 // the same shape as `maybe_seal_envelope` failure
-                // above.
-                let snapshot_bytes = match snapshot.try_to_bytes() {
-                    Ok(b) => b,
-                    Err(e) => {
+                // above. So does a snapshot larger than any target accepts.
+                let through_seq = snapshot.through_seq;
+                let chunks = snapshot
+                    .try_to_bytes()
+                    .map_err(|e| format!("snapshot serialization failed: {e}"))
+                    .and_then(|bytes| {
+                        crate::adapter::net::compute::orchestrator::chunk_snapshot(
+                            daemon_origin,
+                            bytes,
+                            through_seq,
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                let chunks = match chunks {
+                    Ok(chunks) => chunks,
+                    Err(detail) => {
                         let _ = self.source_handler.abort(daemon_origin);
                         let reason =
                             crate::adapter::net::compute::MigrationFailureReason::StateFailed(
-                                format!("snapshot serialization failed: {e}"),
+                                detail,
                             );
                         outbound.push(OutboundMigrationMessage {
                             dest_node: from_node,
@@ -590,11 +602,6 @@ impl MigrationSubprotocolHandler {
                         return Ok(outbound);
                     }
                 };
-                let chunks = crate::adapter::net::compute::orchestrator::chunk_snapshot(
-                    daemon_origin,
-                    snapshot_bytes,
-                    snapshot.through_seq,
-                )?;
                 let orch = self
                     .source_handler
                     .orchestrator_node(daemon_origin)
@@ -1655,6 +1662,65 @@ mod tests {
         handler.drop_stale_reassemblers(Duration::from_millis(50));
         assert!(!handler.reassemblers.contains_key(&1));
         assert!(handler.reassemblers.contains_key(&2));
+    }
+
+    /// A daemon whose state no target would accept.
+    struct HugeDaemon;
+
+    impl MeshDaemon for HugeDaemon {
+        fn name(&self) -> &str {
+            "huge"
+        }
+        fn requirements(&self) -> CapabilityFilter {
+            CapabilityFilter::default()
+        }
+        fn process(&mut self, _event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+            Ok(vec![])
+        }
+        fn snapshot(&self) -> Option<Bytes> {
+            let max = crate::adapter::net::compute::MAX_SNAPSHOT_SIZE;
+            Some(Bytes::from(vec![1; max]))
+        }
+        fn restore(&mut self, _state: Bytes) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    /// A snapshot too large to migrate fails the migration where it starts,
+    /// on a local source and on a remote one, and leaves the daemon free. It
+    /// used to be sent, and the migration waited for an answer for ever.
+    #[test]
+    fn a_snapshot_too_large_to_migrate_fails_at_once() {
+        let reg = Arc::new(DaemonRegistry::new());
+        let kp = EntityKeypair::generate();
+        let origin = kp.origin_hash();
+        let host = DaemonHost::new(Box::new(HugeDaemon), kp, DaemonHostConfig::default());
+        reg.register(host).unwrap();
+        let source = Arc::new(MigrationSourceHandler::new(reg.clone()));
+        let orch = MigrationOrchestrator::new(reg.clone(), 0x1111);
+        let orch = Arc::new(orch.with_source_handler(source.clone()));
+        let target = Arc::new(MigrationTargetHandler::new(reg.clone()));
+
+        let refused = orch.start_migration(origin, 0x1111, 0x2222);
+        assert!(
+            matches!(refused, Err(MigrationError::SnapshotTooLarge { .. })),
+            "{refused:?}"
+        );
+        assert!(!orch.is_migrating(origin) && !source.is_migrating(origin));
+
+        let handler = MigrationSubprotocolHandler::new(orch, source.clone(), target, 0x1111);
+        let take = wire::encode(&MigrationMessage::TakeSnapshot {
+            daemon_origin: origin,
+            target_node: 0x2222,
+        });
+        let outbound = handler.handle_message(&take.unwrap(), 0x1111).unwrap();
+        assert_eq!(outbound.len(), 1);
+        let reply = wire::decode(&outbound[0].payload).unwrap();
+        let MigrationMessage::MigrationFailed { reason, .. } = reply else {
+            panic!("expected MigrationFailed");
+        };
+        assert!(reason.to_string().contains("too large"), "{reason}");
+        assert!(!source.is_migrating(origin));
     }
 
     #[test]

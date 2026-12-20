@@ -778,12 +778,13 @@ fn read_u16_string(cur: &mut std::io::Cursor<&[u8]>, ctx: &str) -> Result<String
 /// and leaving headroom for the outer transport framing.
 pub const MAX_SNAPSHOT_CHUNK_SIZE: usize = 7000;
 
-/// Maximum transferable snapshot size: `u32::MAX` chunks * 7,000 bytes per chunk.
+/// Maximum transferable snapshot size: what a target will buffer of one
+/// ([`MAX_PENDING_REASSEMBLY_BYTES`]).
 ///
-/// This is ~28 TB — effectively unlimited for daemon state. The `StateSnapshot`
-/// wire format itself caps at ~4 GB (`state_len: u32`), so in practice the
-/// snapshot serialization limit is reached first.
-pub const MAX_SNAPSHOT_SIZE: usize = u32::MAX as usize * MAX_SNAPSHOT_CHUNK_SIZE;
+/// It was ~28 TB, the chunk counter's limit. A snapshot between the two was
+/// sent in full, the target refused its last part with a line in its own log,
+/// and the migration then waited for ever.
+pub const MAX_SNAPSHOT_SIZE: usize = MAX_PENDING_REASSEMBLY_BYTES;
 
 /// Maximum `total_chunks` the reassembler will accept per reassembly.
 ///
@@ -830,12 +831,19 @@ pub const MAX_PENDING_REASSEMBLY_AGE: Duration = Duration::from_secs(300);
 /// into multiple messages that the receiver must reassemble.
 ///
 /// Returns `MigrationError::SnapshotTooLarge` if the snapshot exceeds
-/// `MAX_SNAPSHOT_SIZE` (~28 TB).
+/// `MAX_SNAPSHOT_SIZE` (64 MiB).
 pub fn chunk_snapshot(
     daemon_origin: u64,
     snapshot_bytes: Vec<u8>,
     seq_through: u64,
 ) -> Result<Vec<MigrationMessage>, MigrationError> {
+    let too_large = MigrationError::SnapshotTooLarge {
+        size: snapshot_bytes.len(),
+        max: MAX_SNAPSHOT_SIZE,
+    };
+    if snapshot_bytes.len() > MAX_SNAPSHOT_SIZE {
+        return Err(too_large);
+    }
     if snapshot_bytes.len() <= MAX_SNAPSHOT_CHUNK_SIZE {
         return Ok(vec![MigrationMessage::SnapshotReady {
             daemon_origin,
@@ -847,11 +855,7 @@ pub fn chunk_snapshot(
     }
 
     let total_chunks = snapshot_bytes.len().div_ceil(MAX_SNAPSHOT_CHUNK_SIZE);
-    let total_chunks =
-        u32::try_from(total_chunks).map_err(|_| MigrationError::SnapshotTooLarge {
-            size: snapshot_bytes.len(),
-            max: MAX_SNAPSHOT_SIZE,
-        })?;
+    let total_chunks = u32::try_from(total_chunks).map_err(|_| too_large)?;
 
     Ok(snapshot_bytes
         .chunks(MAX_SNAPSHOT_CHUNK_SIZE)
@@ -1413,13 +1417,32 @@ impl MigrationOrchestrator {
                 }
             };
 
-            // Surface oversized-snapshot errors as a
-            // MigrationError instead of a panic that would crash the
-            // dispatch task without releasing locks.
-            let snapshot_bytes = snapshot
+            // Pre-fix this returned a single `SnapshotReady`
+            // with `chunk_index: 0, total_chunks: 1` regardless
+            // of `snapshot_bytes.len()`. Any snapshot larger
+            // than `MAX_SNAPSHOT_CHUNK_SIZE` (7 KB) was
+            // rejected at the wire encoder
+            // (`migration_handler.rs:336`) and the receiver
+            // dropped it as `ChunkTooLarge`. Locally-initiated
+            // migration of any stateful daemon with a
+            // non-trivial state vector (cached models, large
+            // bindings, behaviour history) thus could not be
+            // sent at all. Route through `chunk_snapshot` so a
+            // multi-chunk snapshot returns multiple messages
+            // for the caller to dispatch in order.
+            //
+            // Before the migration is recorded, so that a snapshot that
+            // cannot be sent leaves the daemon free to run on and to
+            // migrate later.
+            let messages = snapshot
                 .try_to_bytes()
-                .map_err(|e| MigrationError::StateFailed(e.to_string()))?;
-            let seq_through = snapshot.through_seq;
+                .map_err(|e| MigrationError::StateFailed(e.to_string()))
+                .and_then(|bytes| chunk_snapshot(daemon_origin, bytes, snapshot.through_seq))
+                .inspect_err(|_| {
+                    if let Some(handler) = &self.source_handler {
+                        let _ = handler.abort(daemon_origin);
+                    }
+                })?;
 
             state.set_snapshot(snapshot)?;
 
@@ -1436,20 +1459,7 @@ impl MigrationOrchestrator {
                 started_at: Instant::now(),
             }));
 
-            // Pre-fix this returned a single `SnapshotReady`
-            // with `chunk_index: 0, total_chunks: 1` regardless
-            // of `snapshot_bytes.len()`. Any snapshot larger
-            // than `MAX_SNAPSHOT_CHUNK_SIZE` (7 KB) was
-            // rejected at the wire encoder
-            // (`migration_handler.rs:336`) and the receiver
-            // dropped it as `ChunkTooLarge`. Locally-initiated
-            // migration of any stateful daemon with a
-            // non-trivial state vector (cached models, large
-            // bindings, behaviour history) thus could not be
-            // sent at all. Route through `chunk_snapshot` so a
-            // multi-chunk snapshot returns multiple messages
-            // for the caller to dispatch in order.
-            chunk_snapshot(daemon_origin, snapshot_bytes, seq_through)
+            Ok(messages)
         } else {
             let source_head = CausalLink::genesis(daemon_origin, 0);
             let superposition = SuperpositionState::new(daemon_origin, source_head);
@@ -2496,6 +2506,42 @@ mod tests {
             }
             _ => panic!("expected SnapshotReady"),
         }
+    }
+
+    /// The largest snapshot that is sent is the largest a target accepts.
+    #[test]
+    fn a_snapshot_no_target_would_accept_is_not_sent() {
+        let chunks = chunk_snapshot(1, vec![7; MAX_SNAPSHOT_SIZE], 42).unwrap();
+        let mut target = SnapshotReassembler::new();
+        let mut whole = None;
+        for chunk in chunks {
+            let MigrationMessage::SnapshotReady {
+                daemon_origin,
+                snapshot_bytes,
+                seq_through,
+                chunk_index,
+                total_chunks,
+            } = chunk
+            else {
+                panic!("expected SnapshotReady");
+            };
+            whole = target
+                .feed(
+                    daemon_origin,
+                    snapshot_bytes,
+                    seq_through,
+                    chunk_index,
+                    total_chunks,
+                )
+                .unwrap();
+        }
+        assert_eq!(whole.map(|bytes| bytes.len()), Some(MAX_SNAPSHOT_SIZE));
+
+        let refused = chunk_snapshot(1, vec![7; MAX_SNAPSHOT_SIZE + 1], 42);
+        assert!(
+            matches!(refused, Err(MigrationError::SnapshotTooLarge { .. })),
+            "{refused:?}"
+        );
     }
 
     #[test]
