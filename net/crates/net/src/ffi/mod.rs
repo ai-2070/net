@@ -2215,8 +2215,9 @@ mod tests {
             .map(|i| {
                 let (entered, ended) = (entered.clone(), ended.clone());
                 std::thread::spawn(move || {
-                    let op = enter_ffi_op(node).ok().expect("not shutting down");
+                    let op = enter_ffi_op(node).expect("not shutting down");
                     entered.wait();
+                    entered.wait(); // counted
                     std::thread::sleep(std::time::Duration::from_millis(20 * i as u64));
                     ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     drop(op);
@@ -2225,6 +2226,7 @@ mod tests {
             .collect();
         entered.wait();
         assert_eq!(node.active_ops.sum(), THREADS as u64);
+        entered.wait();
 
         let code = unsafe { net_shutdown(handle) };
         assert_eq!(code, c_int::from(NetError::Success));
