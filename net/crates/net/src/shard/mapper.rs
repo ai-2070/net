@@ -2413,7 +2413,9 @@ mod tests {
             metrics.flush_busy_ratio
         );
 
-        // A flush longer than the window clamps to 1.0.
+        // A flush longer than the window clamps to 1.0. The window is measured
+        // in whole microseconds, and one of none has no ratio.
+        std::thread::sleep(Duration::from_millis(2));
         collector.record_flush(10_000_000);
         assert_eq!(collector.collect_and_reset().flush_busy_ratio, 1.0);
 
