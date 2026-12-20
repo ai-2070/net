@@ -534,7 +534,7 @@ fn test_subprotocol_handler_cutover_notify_dispatch() {
         replays: true,
     };
     let outbound = handler
-        .handle_message(&wire::encode(&cutover_msg).unwrap(), 0x3333)
+        .handle_message(&wire::encode(&cutover_msg).unwrap(), 0x1111)
         .unwrap();
 
     // Should have: BufferedEvents (final events) + CleanupComplete
@@ -593,7 +593,7 @@ fn cutover_final_events_are_chunked_to_fit_one_packet() {
         replays: true,
     };
     let outbound = handler
-        .handle_message(&wire::encode(&cutover).unwrap(), 0x3333)
+        .handle_message(&wire::encode(&cutover).unwrap(), 0x1111)
         .unwrap();
 
     let mut seqs = Vec::new();
@@ -1169,6 +1169,7 @@ fn test_wire_roundtrip_all_message_types() {
             daemon_origin: 0xAAAA,
             events: vec![make_event(0xBBBB, 1), make_event(0xBBBB, 2)],
             first: None,
+            source: None,
         },
     ];
 
@@ -1622,16 +1623,11 @@ fn test_regression_on_replay_complete_third_party_orchestrator_no_local_daemon()
     assert_eq!(orch.status(origin), Some(MigrationPhase::Cutover));
 }
 
-/// Regression: CutoverNotify handler used to call `source_handler.cleanup()`
-/// BEFORE reading `source_handler.orchestrator_node()`. Once cleaned up,
-/// the lookup returned `None` and the reply silently fell back to
-/// `from_node`. In any topology where the wire hop differs from the
-/// orchestrator, this would route `CleanupComplete` to the wrong node.
+/// The source answers the orchestrator it recorded, and nobody else can have
+/// it hand its daemon over.
 ///
-/// Fix: the orchestrator is captured BEFORE `cleanup()`. This regression
-/// test drives a scenario where `from_node` differs from the recorded
-/// orchestrator so that a naive re-introduction of the bug would produce
-/// the wrong `CleanupComplete.dest_node`.
+/// The answer once went to whoever sent `CutoverNotify`, because the record
+/// was read after `cleanup()` had cleared it.
 #[test]
 fn test_regression_cleanup_complete_prefers_recorded_orchestrator() {
     use net::adapter::net::compute::orchestrator::wire;
@@ -1641,12 +1637,11 @@ fn test_regression_cleanup_complete_prefers_recorded_orchestrator() {
     let (_, origin) = register_counter_daemon(&reg, 7);
 
     // Orchestrator lives on 0xAAAA. Source handler lives on this test node.
-    // CutoverNotify will arrive with `from_node = 0xBBBB` (a hypothetical
-    // relay), distinct from the orchestrator.
+    // 0xBBBB has no part in the migration.
     let local_node: u64 = 0x1234;
     let target_node: u64 = 0xCAFE;
     let orchestrator_node: u64 = 0xAAAA;
-    let relay_node: u64 = 0xBBBB;
+    let other_node: u64 = 0xBBBB;
 
     let orch = Arc::new(MigrationOrchestrator::new(reg.clone(), local_node));
     let source = Arc::new(MigrationSourceHandler::new(reg.clone()));
@@ -1659,18 +1654,16 @@ fn test_regression_cleanup_complete_prefers_recorded_orchestrator() {
         .start_snapshot(origin, target_node, orchestrator_node)
         .unwrap();
 
-    // CutoverNotify arrives from a hypothetical relay — NOT the
-    // orchestrator. If the handler reads `orchestrator_node()` after
-    // calling `cleanup()`, it'll get None and fall back to this
-    // relay_node, breaking the reply.
     let cutover = MigrationMessage::CutoverNotify {
         daemon_origin: origin,
         target_node,
         replays: true,
     };
-    let outbound = handler
-        .handle_message(&wire::encode(&cutover).unwrap(), relay_node)
-        .unwrap();
+    let cutover = wire::encode(&cutover).unwrap();
+    let refused = handler.handle_message(&cutover, other_node);
+    assert!(matches!(refused, Err(MigrationError::WrongPeer { .. })));
+    assert!(reg.contains(origin), "the daemon goes on");
+    let outbound = handler.handle_message(&cutover, orchestrator_node).unwrap();
 
     let cleanup = outbound
         .iter()
@@ -1681,12 +1674,7 @@ fn test_regression_cleanup_complete_prefers_recorded_orchestrator() {
             )
         })
         .expect("expected CleanupComplete outbound");
-    assert_eq!(
-        cleanup.dest_node, orchestrator_node,
-        "CleanupComplete must go to the recorded orchestrator ({:#x}), not to the \
-         wire hop {:#x}",
-        orchestrator_node, relay_node
-    );
+    assert_eq!(cleanup.dest_node, orchestrator_node);
 }
 
 /// Regression: SnapshotReassembler was keyed only by daemon_origin, so chunks

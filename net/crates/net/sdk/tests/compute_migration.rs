@@ -19,6 +19,7 @@ use tokio::time::sleep;
 
 use net::adapter::net::compute::DaemonError as CoreDaemonError;
 use net::adapter::net::state::causal::CausalEvent;
+use net::adapter::net::MigrationOrchestratorPolicy;
 use net_sdk::capabilities::CapabilityFilter;
 use net_sdk::compute::{
     DaemonError, DaemonHostConfig, DaemonRuntime, MeshDaemon, MigrationFailureReason, MigrationOpts,
@@ -930,6 +931,53 @@ async fn events_delivered_during_a_move_are_not_lost() {
         u64::from_le_bytes(count[..].try_into().unwrap()),
         accepted + 1
     );
+}
+
+/// The target can fetch a daemon itself, if the source allows it to. It
+/// reported its progress to the source, which was not waiting for it, and the
+/// migration never got past the restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_can_drive_the_migration() {
+    let node = || async {
+        let mesh = MeshBuilder::new("127.0.0.1:0", &PSK).unwrap();
+        mesh.heartbeat_ms(100).build().await.expect("build")
+    };
+    let (a, b) = (node().await, node().await);
+    handshake(&a, &b).await;
+    let (source, target) = (a.inner().node_id(), b.inner().node_id());
+    let source_rt = DaemonRuntime::new(Arc::new(a));
+    let target_rt = DaemonRuntime::new(Arc::new(b));
+    source_rt
+        .set_migration_orchestrator_policy(MigrationOrchestratorPolicy::allowlist([target]))
+        .expect("policy");
+    for rt in [&source_rt, &target_rt] {
+        rt.register_factory("counter", counter_factory()).unwrap();
+        rt.start().await.unwrap();
+        rt.mesh().start().expect("mesh start");
+    }
+    let identity = Identity::generate();
+    let origin = source_rt
+        .spawn("counter", identity.clone(), DaemonHostConfig::default())
+        .await
+        .expect("spawn")
+        .origin_hash;
+    source_rt
+        .deliver(origin, &make_event(0xA, 1, b"tick"))
+        .expect("deliver");
+    target_rt
+        .register_migration_target_identity("counter", identity, DaemonHostConfig::default())
+        .expect("target identity");
+
+    let migration = target_rt.start_migration(origin, source, target).await;
+    tokio::time::timeout(Duration::from_secs(10), migration.expect("start").wait())
+        .await
+        .expect("wait returns")
+        .expect("migrates");
+    assert_eq!((source_rt.daemon_count(), target_rt.daemon_count()), (0, 1));
+    let outputs = target_rt
+        .deliver(origin, &make_event(0xA, 2, b"tick"))
+        .expect("deliver on the target");
+    assert_eq!(outputs[0].payload[..], 2u64.to_le_bytes());
 }
 
 /// `MigrationOpts { retry_not_ready: None }` is the one-shot
