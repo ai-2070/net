@@ -7,13 +7,48 @@ relative to `net/crates/net/` unless they start with `docs/`; `net/` stands for
 [`PERF_ISSUES_RANKED_PLAN.md`](../plans/PERF_ISSUES_RANKED_PLAN.md) ranks issues
 1–51. This audit looked where that plan and the earlier audits looked least and
 found 62 more. **They are numbered 52–113 so the two lists can be merged.**
-Nothing here is fixed.
+What has been fixed since is under [Progress](#progress).
 
 - **Five are Critical.** Three of those were reproduced today (52, 53, 56).
 - **Three change what the ranked plan says about fixed issues** (5, 14 and 34);
   see [Effect on the ranked plan](#effect-on-the-ranked-plan).
 - **Most costs are arithmetic, not timings.** Only the rows marked *Measured*
   were run.
+
+## Progress
+
+Newest last. The tables below keep the state as audited.
+
+| Issue | Date | What changed | Proof |
+|---|---|---|---|
+| 56 | 2026-12-20 | The retention sweep and `skip_to` move an in-memory file's survivors back to offset 0, as they did for a file on disk | `retention_rebases_an_in_memory_file`, `skip_to_rebases_the_segment` |
+| 63 | 2026-12-20 | The receive path enforces `max_streams` as packets create streams, at most 1/16 over it. An eviction pass picks all its victims in one walk and logs one warning | `streams_created_by_arriving_packets_stay_near_the_cap`, `cap_eviction_takes_the_oldest_streams_in_one_pass`. Not timed |
+| 68 | 2026-12-20 | Deliverers are kept by stream, then by (era, revision) | `the_sources_of_a_revision_are_its_own_streams_and_eras`. Not timed |
+| 107 | 2026-12-20 | The part dedup is kept by origin. A departed origin leaves the two sets that were never pruned | `the_dedup_forgets_one_origin_and_keeps_its_bound`, `a_departed_origin_leaves_the_per_origin_sets` |
+| 72 | 2026-12-20 | Reads and existence checks look for a chunk's file before opening it. With replication on, `exists` and `fetch` no longer start pulling an absent chunk; `prefetch` still does. Requests are still served without a limit on tasks | `probing_for_an_absent_chunk_creates_no_file` |
+| 82 | 2026-12-20 | The 64-bit filter is a field each new origin adds its bits to. The exact map still grows with every origin | `the_kept_filter_matches_one_built_from_every_origin` |
+| 103 | 2026-12-20 | A stream's scheduler queue is created by its first packet, not when the stream opens | `an_idle_cleanup_keeps_the_configured_stream_weight` |
+| 85 | 2026-12-20 | The router's send loop waits for a packet or a stop, and wakes once a second to drop idle queues. The grant drainer's fallback is 250 ms | `an_idle_send_loop_waits_for_a_packet_or_a_stop` |
+| 88 | 2026-12-20 | Subscribe chains and subscription generations are kept by peer | `peer_failure_cleanup_evicts_only_the_failed_peers_state`. Not timed |
+| 91 | 2026-12-20 | A full cache reclaims expired slots before it refuses a token. With every slot live, `insert` still returns `Ok`, now with a warning in the log: an error would be a new `TokenError` in every binding | `a_full_cache_reclaims_expired_slots_for_a_new_token` |
+| 105 | 2026-12-20 | Operations are counted in the striped counter the bus already had | `shutdown_waits_for_operations_on_every_thread`. Not timed |
+| 102 | 2026-12-20 | A submit judges only the entry it names. The table is walked at most every 10 s | `a_retired_id_can_be_submitted_again_before_the_table_is_walked` |
+| 95 | 2026-12-20 | The nonce is checked before the signature. The sweep compares timestamps and looks up only what expired. Socket buffers are 8 MiB where the OS allows. The sweep is still inline | `a_sweep_drops_only_idle_channels`, and a count of signatures checked. Not timed |
+| 109 | 2026-12-20 | On a multi-threaded runtime the worker's other tasks move to another thread before the fsync | `a_background_fsync_does_not_hold_an_async_worker` |
+| 108 | 2026-12-20 | An event is checked against its checksum for the window it begins in, not again for each window it spans | `a_large_event_is_checked_once`, `a_corrupt_large_event_is_refused` |
+| 97 | 2026-12-20 | The cache sweeps a file it opened once the file is an eighth past the per-channel limit. A file it shares with the application is left to the application's retention | `a_channel_is_held_to_its_own_cap`, `a_shared_file_is_not_trimmed` |
+| 110 | 2026-12-20 | The fold yields every 64 events of a backlog. The backlog is still read at once, so that a sweep cannot take the rest of it | `catch_up_lets_other_tasks_run` |
+| 112 | 2026-12-20 | Retry records last an hour. Reassemblers with no chunk for 5 minutes go when another migration starts, which is also the sweep missing in 66 | `completed_records_expire`, `a_stale_reassembler_is_dropped_and_a_live_one_kept` |
+| 80 | 2026-12-20 | The default ring is 65,536 slots per shard and the queue behind it 32 batches. A producer that relied on the old default for longer bursts sets `ring_buffer_capacity` | `a_stalled_adapter_pushes_back_at_the_default_sizes` |
+| 98 | 2026-12-20 | A session's maps have 16 shards. On a 32-thread host with no streams open: 7.6 → 0.95 µs per peer and tick | Timed in a release build, 100,000 ticks |
+
+Two issues marked Easy were left alone:
+
+- **104:** turning dynamic scaling off by default would make `manual_scale_up`
+  and `manual_scale_down` fail on a default bus, to save a few nanoseconds per
+  event.
+- **113:** the copies cost under 1 µs per packet, and removing them changes who
+  owns a buffer across the C ABI.
 
 ## How this was done
 
