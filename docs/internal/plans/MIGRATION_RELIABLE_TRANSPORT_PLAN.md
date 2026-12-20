@@ -1,6 +1,6 @@
 # Daemon migration over a reliable stream: plan
 
-**Status: being built (2026-12-20)** on `LZL0/migration-reliable`. The
+**Status: built (2026-12-20)** on `LZL0/migration-reliable`. The
 [decisions](#decisions) were agreed and the build authorized the same day;
 [Progress](#progress) says which slices have landed. Closes audit issue 54 of
 [`PERF_AUDIT_2026_12_19_REMAINING_SURFACES.md`](../misc/PERF_AUDIT_2026_12_19_REMAINING_SURFACES.md)
@@ -15,6 +15,33 @@ are relative to `net/crates/net/`; `net/` stands for `src/adapter/net/`.
 | 1 | 2026-12-20 | A migration whose peer fails or that makes no progress ends with an error. After the handover the pending message is repeated, and a source answers each repeat with the same final events. A source that gave up refuses a late cutover. New failure kind `outcome-unknown`, and `MigrationOpts::progress_timeout` | `a_migration_that_loses_a_message_still_ends` (every message type, lost once and always, with two and three nodes), `a_repeated_cutover_carries_the_final_events_again`, `a_failed_peer_ends_a_migration_and_never_leaves_two_daemons`, `a_source_that_gave_up_refuses_a_late_cutover`, `wait_returns_when_the_target_stops_answering` |
 | 2 | 2026-12-20 | Migration messages are handled on a task for each daemon, in order, and not on the ingress task. What waits is limited to 128 MiB for the node | `a_slow_restore_does_not_stop_the_node_from_receiving`, `a_daemon_has_one_task_while_it_has_messages`, `what_waits_is_bounded` |
 | 3 | 2026-12-20 | To a peer that announces the tag, every migration message goes on a reliable stream, with one queue for each peer and daemon. A new attempt drops what waits of the last one. A resent packet carries its subprotocol id | `a_large_snapshot_survives_one_percent_loss` (10 MiB), `a_migration_driven_by_a_third_node_survives_heavy_loss` (every other packet lost on each hop), `a_peer_without_the_tag_gets_datagrams`, `a_new_attempt_drops_what_waits_of_the_last_one` |
+
+Time to move a snapshot between two nodes on one machine, debug build
+(`measure_migration` in `net/mesh_migration.rs`):
+
+| Snapshot | Datagrams | Stream | Stream, 1% of packets lost |
+|---|---|---|---|
+| 1 MiB | 14 ms | 66 ms | 68 ms |
+| 10 MiB | 87 ms | 103 ms | 147 ms |
+| 60 MiB | never arrives | 542 ms | 571 ms |
+
+The datagrams of the last row met no injected loss: the unpaced burst overruns
+the receiver's socket buffer.
+
+**Slice 4 was not built.** It was to have the target say that it has begun to
+restore, so that a slow `restore()` would not be taken for a stall. Since each
+piece of the snapshot that is sent counts as progress, the 60 s already start
+when the last piece is sent, which is when the restore begins. The message
+would move that by milliseconds. Having the target repeat it would let a
+`restore()` that hangs keep `wait` waiting for ever. A daemon that needs longer
+sets `progress_timeout`.
+
+**Found on the way, not fixed.** Events delivered to the source after its
+snapshot change only the source's copy, which then goes away. Their effect is
+lost, though the caller got their outputs. `MigrationSourceHandler::buffer_event`
+exists to send them on at the cutover, but nothing outside the tests calls it.
+Checked with three events delivered during a slow restore: the target did not
+have them.
 
 **Changed from the plan as agreed.** The receive path already does what
 slice 2 was to add. It records, acknowledges and orders packets of the
@@ -159,8 +186,8 @@ accepts either.
 
 | What happens | What the orchestrator does |
 |---|---|
-| A stream gives up, before cutover | Fails the migration. The source keeps the daemon |
-| A peer is declared failed, before cutover | The same |
+| A peer is declared failed, before cutover | Fails the migration. The source keeps the daemon |
+| A stream gives up, before cutover | The same, once the time without progress runs out |
 | Either, after cutover has been sent | Does not revive the source. Repeats the pending message until it is answered or the time runs out, then reports that the outcome is unknown, with the phase it reached |
 | No progress for a set time | The same as a failure in that phase |
 
@@ -178,9 +205,8 @@ Each is one commit or PR, and leaves migration working.
 3. **Send reliably** to peers that announce the tag: the queue, the resend
    descriptor, the SDK's initial messages, and forwarding through an
    orchestrator. A send counts as progress. Done.
-4. **Say that a restore has begun**, so that a slow `restore()` is not taken
-   for a stall.
-5. **Measure**, and record the results here and in the audit.
+4. **Say that a restore has begun.** Not built, see Progress.
+5. **Measure**, and record the results here and in the audit. Done.
 
 ## Tests
 
@@ -227,6 +253,7 @@ Agreed 2026-12-20.
 2. **No progress for 60 s is a failure**, settable in `MigrationOpts`.
    `restore()` is user code and may be slow, so the target reports that it has
    begun. That is a new message, sent only to peers that announce the tag.
+   (The message turned out not to be needed, see [Progress](#progress).)
 3. **`wait` keeps having no deadline of its own.** With slice 1 it always
    returns.
 4. **Slice 1 may ship alone.** It turns the hang into an error on the current
