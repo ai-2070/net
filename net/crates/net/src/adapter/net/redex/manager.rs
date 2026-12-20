@@ -987,15 +987,20 @@ impl Redex {
     /// [`Self::open_file`] would create. A directory that cannot be read
     /// counts as present, so that the open reports why.
     pub fn has_file(&self, name: &ChannelName) -> bool {
-        if self.files.contains_key(name) {
-            return true;
-        }
-        #[cfg(feature = "redex-disk")]
-        if let Some(base) = self.persistent_dir.as_ref() {
-            return super::disk::channel_dir(base, name)
+        self.files.contains_key(name) || self.has_directory(name)
+    }
+
+    #[cfg(feature = "redex-disk")]
+    fn has_directory(&self, name: &ChannelName) -> bool {
+        self.persistent_dir.as_ref().is_some_and(|base| {
+            super::disk::channel_dir(base, name)
                 .try_exists()
-                .unwrap_or(true);
-        }
+                .unwrap_or(true)
+        })
+    }
+
+    #[cfg(not(feature = "redex-disk"))]
+    fn has_directory(&self, _name: &ChannelName) -> bool {
         false
     }
 
