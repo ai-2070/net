@@ -37503,7 +37503,8 @@ impl MeshNode {
     }
 
     /// The window for a stream that the arriving packet creates: the
-    /// default, unless the packet requests a blob transfer, which says.
+    /// default, unless the packet requests a blob transfer, which says, or
+    /// belongs to a migration, whose streams all have the same.
     /// [`MeshNode::open_stream`] comes too late to ask for another.
     fn window_for_new_stream(parsed: &ParsedPacket, decrypted: &Bytes) -> u32 {
         #[cfg(feature = "dataforts")]
@@ -37517,7 +37518,12 @@ impl MeshNode {
                 return window;
             }
         }
-        let _ = (parsed, decrypted);
+        if parsed.header.subprotocol_id == SUBPROTOCOL_MIGRATION
+            && parsed.header.flags.contains(PacketFlags::RELIABLE)
+        {
+            return migration::STREAM_WINDOW_BYTES;
+        }
+        let _ = decrypted;
         super::DEFAULT_STREAM_WINDOW_BYTES
     }
 

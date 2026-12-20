@@ -617,11 +617,15 @@ struct UnackedPacket {
     descriptor: Arc<RetransmitDescriptor>,
     /// Time when packet was sent
     sent_at: Instant,
-    /// Number of retransmission attempts
+    /// Whether the packet was sent more than once, so that its
+    /// acknowledgement says nothing about the round trip (Karn).
+    resent: bool,
+    /// How many times it timed out. A resend that a NACK asked for is not
+    /// counted: the peer is there, and the count decides when it is not.
     retries: u8,
     /// How many times the RTO is doubled for the current wait: what the
     /// stream had backed off to when the packet was sent, and one more for
-    /// each attempt since.
+    /// each timeout since.
     backoff: u8,
 }
 
@@ -1335,6 +1339,7 @@ impl ReliabilityMode for ReliableStream {
         self.pending.push_back(UnackedPacket {
             descriptor,
             sent_at: SystemClock::now(),
+            resent: false,
             retries: 0,
             backoff: self.backoff,
         });
@@ -1449,6 +1454,13 @@ impl ReliabilityMode for ReliableStream {
         self.recover = Some(nack.next_expected);
 
         let mut retransmits = Vec::new();
+        // A resend younger than a round trip may still be on its way. Every
+        // NACK lists up to 64 packets behind the first gap, and while that
+        // gap moves forward each NACK is a new loss: without this, all those
+        // packets were sent again for each one.
+        let now = SystemClock::now();
+        let round_trip = self.srtt.unwrap_or(self.rto);
+        let backoff = self.backoff.saturating_add(1);
 
         // Find packets to retransmit based on NACK. Return the
         // pre-encryption descriptors so the caller can rebuild
@@ -1479,13 +1491,16 @@ impl ReliabilityMode for ReliableStream {
                 continue;
             }
             for unacked in &mut self.pending {
-                if unacked.seq() == missing_seq && unacked.retries < self.max_retries {
-                    retransmits.push(Arc::clone(&unacked.descriptor));
-                    unacked.retries += 1;
-                    unacked.backoff = unacked.backoff.saturating_add(1);
-                    unacked.sent_at = SystemClock::now();
-                    break;
+                if unacked.seq() != missing_seq {
+                    continue;
                 }
+                if !unacked.resent || now.duration_since(unacked.sent_at) >= round_trip {
+                    retransmits.push(Arc::clone(&unacked.descriptor));
+                    unacked.resent = true;
+                    unacked.backoff = unacked.backoff.max(backoff);
+                    unacked.sent_at = now;
+                }
+                break;
             }
         }
 
@@ -1553,6 +1568,7 @@ impl ReliabilityMode for ReliableStream {
             {
                 if unacked.retries < max_retries {
                     retransmits.push(Arc::clone(&unacked.descriptor));
+                    unacked.resent = true;
                     unacked.retries += 1;
                     unacked.backoff = unacked.backoff.saturating_add(1);
                     unacked.sent_at = now;
@@ -1627,7 +1643,7 @@ impl ReliabilityMode for ReliableStream {
         // and the scan dominated CPU.
         //
         // Karn semantics preserved: only non-retransmitted
-        // packets (retries == 0) contribute RTT samples, and the
+        // packets contribute RTT samples, and the
         // freshest such sample wins because we walk front-to-
         // back — same direction `retain` did pre-fix.
         let now = SystemClock::now();
@@ -1646,7 +1662,7 @@ impl ReliabilityMode for ReliableStream {
             if front.seq() >= ack_seq {
                 break;
             }
-            if front.retries == 0 {
+            if !front.resent {
                 sample = Some(now.duration_since(front.sent_at));
             } else {
                 resent_backoff = resent_backoff.max(front.backoff);
@@ -1675,7 +1691,7 @@ impl ReliabilityMode for ReliableStream {
                     // than panic if it ever ceases to hold.
                     break;
                 };
-                if u.retries == 0 {
+                if !u.resent {
                     sample = Some(now.duration_since(u.sent_at));
                 } else {
                     resent_backoff = resent_backoff.max(u.backoff);
@@ -1742,7 +1758,7 @@ impl ReliabilityMode for ReliableStream {
                 // Karn: only never-retransmitted packets sample RTT.
                 // Front-to-back walk ⇒ the newest such packet's
                 // sample wins (same convention as `on_ack`).
-                if unacked.retries == 0 {
+                if !unacked.resent {
                     sample = Some(now.duration_since(unacked.sent_at));
                 } else {
                     resent_backoff = resent_backoff.max(unacked.backoff);
@@ -1824,6 +1840,7 @@ impl ReliabilityMode for ReliableStream {
         self.pending.push_back(UnackedPacket {
             descriptor,
             sent_at: SystemClock::now(),
+            resent: false,
             retries: 0,
             backoff: self.backoff,
         });
@@ -2375,6 +2392,56 @@ mod tests {
         };
         assert_eq!(s.on_nack(&nack2).len(), 1, "a new gap reacts");
         assert!(s.cwnd < cwnd2, "a new loss episode cuts cwnd again");
+    }
+
+    /// The receiver catches up packet by packet, and each NACK on the way
+    /// still lists the last packet, whose resend is under way. Each used to
+    /// cost it one of its retries: they were gone within milliseconds, and
+    /// the stream failed at the next timeout without trying again.
+    #[test]
+    fn nacks_on_the_way_to_a_packet_do_not_use_up_its_retries() {
+        let rto = Duration::from_millis(40);
+        let mut s = ReliableStream::with_settings(rto, 1000, 3);
+        for seq in 0..20u64 {
+            s.on_send(descriptor(seq, Bytes::from_static(b"x")));
+        }
+        let resent: usize = (1..15)
+            .map(|next_expected| {
+                let nack = NackPayload {
+                    next_expected,
+                    missing_bitmap: 1 << (19 - next_expected - 1),
+                };
+                let resent = s.on_nack(&nack);
+                resent.iter().filter(|d| d.seq == 19).count()
+            })
+            .sum();
+        assert_eq!(resent, 1, "its resend was still on its way");
+
+        s.on_ack(19);
+        for attempt in 1..=3 {
+            let pause = ReliableStream::retransmit_timeout(rto, s.pending[0].backoff);
+            std::thread::sleep(pause + Duration::from_millis(5));
+            assert_eq!(s.get_timed_out().len(), 1, "timeout {attempt} tries again");
+            assert!(!s.take_failed());
+        }
+    }
+
+    /// A resend that got lost is asked for again a round trip later.
+    #[test]
+    fn a_nack_resends_again_after_a_round_trip() {
+        let rto = Duration::from_millis(20);
+        let mut s = ReliableStream::with_settings(rto, 1000, 3);
+        for seq in 0..10u64 {
+            s.on_send(descriptor(seq, Bytes::from_static(b"x")));
+        }
+        for next_expected in 1..9 {
+            let nack = NackPayload {
+                next_expected,
+                missing_bitmap: 1 << (9 - next_expected - 1),
+            };
+            assert!(s.on_nack(&nack).iter().any(|d| d.seq == 9));
+            std::thread::sleep(rto);
+        }
     }
 
     #[test]

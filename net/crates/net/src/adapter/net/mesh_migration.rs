@@ -33,8 +33,9 @@ use crate::adapter::net::subprotocol::OutboundMigrationMessage;
 /// migration subprotocol. A peer that does not announce it gets datagrams.
 pub(super) const MIGRATION_STREAM_TAG: &str = "net.compute.migration_stream@1";
 
-/// How much of a snapshot may be on its way to one peer.
-const STREAM_WINDOW_BYTES: u32 = 512 * 1024;
+/// How much of a snapshot may be on its way to one peer. The receiver opens
+/// its half with the same, to have room for what arrives behind a lost packet.
+pub(super) const STREAM_WINDOW_BYTES: u32 = 512 * 1024;
 
 /// How long a stream stays open for the next message of its migration.
 const STREAM_LINGER: Duration = Duration::from_secs(5);
@@ -712,6 +713,24 @@ mod network_tests {
         until("the migration", || !a.orchestrator.is_migrating(origin)).await;
         assert_eq!(b.state(origin), Some(state(20_000)));
         assert_eq!(lost.load(Ordering::Relaxed), 0);
+    }
+
+    /// The receiver has room for all that the sender may have on its way. With
+    /// less, one lost packet cost everything behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn both_ends_of_a_migration_stream_have_the_same_window() {
+        let ([a, b], origin) = peers::<2>(20_000, true).await;
+        a.migrate(origin, &a, &b).await;
+        until("the migration", || !a.orchestrator.is_migrating(origin)).await;
+        let windows = |peer: &Peer, to: &Peer| -> Vec<u32> {
+            let streams = peer.mesh.all_stream_stats(to.mesh.node_id()).into_iter();
+            streams
+                .filter(|(id, _)| id >> 48 == u64::from(SUBPROTOCOL_MIGRATION))
+                .map(|(_, stats)| stats.tx_window)
+                .collect()
+        };
+        assert_eq!(windows(&a, &b), [STREAM_WINDOW_BYTES; 2]);
+        assert_eq!(windows(&b, &a), [STREAM_WINDOW_BYTES; 2]);
     }
 
     /// The queues of a migration end soon after it, and each node closes the
