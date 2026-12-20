@@ -75,7 +75,12 @@ def test_publish_forwards_and_returns_the_native_report(node) -> None:
     mesh, native = node
     native.publish.return_value = {"attempted": 2, "delivered": 2, "errors": []}
     report = mesh.publish(
-        "a/b", b"payload", reliability="reliable", on_failure="collect", max_inflight=8
+        "a/b",
+        b"payload",
+        reliability="reliable",
+        on_failure="collect",
+        max_inflight=8,
+        max_wait_ms=250,
     )
     native.publish.assert_called_once_with(
         "a/b",
@@ -83,6 +88,7 @@ def test_publish_forwards_and_returns_the_native_report(node) -> None:
         reliability="reliable",
         on_failure="collect",
         max_inflight=8,
+        max_wait_ms=250,
     )
     assert report == {"attempted": 2, "delivered": 2, "errors": []}
 

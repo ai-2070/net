@@ -10,8 +10,8 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 221 | 105 | 120 |
-| `net.h` | 43 | 28 | 32 |
+| `net.go.h` | 221 | 105 | 121 |
+| `net.h` | 43 | 28 | 33 |
 | `net_cortex.h` | 117 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
 | `net_mcp.h` | 22 | 20 | 20 |
@@ -239,7 +239,7 @@ both.
 | `net_redis_dedup_new` | redis_dedup | – | – |
 | `net_serve_blob_transfer` | transfer | double_free_fetch_blob, leak_fetch_blob | objectstore |
 | `net_shutdown` | – | – | hello, observe |
-| `net_stats` | – | – | – |
+| `net_stats` | – | – | observe |
 | `net_store_dir` | transfer | – | – |
 | `net_stream_id_from_label` | streams | – | – |
 | `net_token_is_expired` | – | – | – |
@@ -293,7 +293,7 @@ both.
 | `net_registry_client_unregister` | aggregator | – | – |
 | `net_registry_last_error_detail` | aggregator | – | – |
 | `net_shutdown` | – | – | hello, observe |
-| `net_stats` | – | – | – |
+| `net_stats` | – | – | observe |
 | `net_stats_ex` | – | – | hello, observe |
 | `net_version` | smoke | debugcrt_leak, debugcrt_overrun | – |
 
