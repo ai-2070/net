@@ -146,15 +146,18 @@ pub struct CallOptions {
     /// in-flight count.
     pub max_in_flight_per_target: u32,
     /// **Streaming responses only.** Initial credit window for
-    /// per-streaming-response flow control. When `Some(n)`, the
-    /// caller emits `nrpc-stream-window-initial: n` on the
-    /// REQUEST and the server's pump task awaits one credit per
-    /// emitted chunk. The returned [`RpcStream`] auto-grants 1
-    /// credit per consumed chunk so the in-flight credit holds
-    /// near `n` (or use [`RpcStream::grant`] for batched / custom
-    /// cadence). `None` (the default) → unbounded: server pumps
-    /// chunks as fast as the publish path can take them
-    /// (back-compat / pre-flow-control behavior). Ignored by
+    /// per-streaming-response flow control: the server may send `n`
+    /// chunks the caller has not consumed yet. The caller emits
+    /// `nrpc-stream-window-initial: n` on the REQUEST and the server's
+    /// pump task awaits one credit per emitted chunk. The returned
+    /// [`RpcStream`] auto-grants 1 credit per consumed chunk so the
+    /// in-flight credit holds near `n` (or use [`RpcStream::grant`] for
+    /// batched / custom cadence).
+    ///
+    /// `None` (the default) is [`DEFAULT_STREAM_WINDOW_CHUNKS`]. It used
+    /// to mean no limit, so a caller that read slowly buffered whatever
+    /// the server sent. `Some(u32::MAX)` is as good as no limit. A server
+    /// from before flow control ignores the window. Ignored by
     /// non-streaming `call` / `call_service`.
     pub stream_window_initial: Option<u32>,
     /// **Client-streaming / duplex only.** Initial credit window
@@ -215,6 +218,20 @@ pub struct CallOptions {
     /// intent set here — they REJECT it with a local [`RpcError::Codec`] error
     /// (fail-loud), so a credential can never be dropped on the floor.
     pub org_proof_intent: Option<OrgProofIntent>,
+}
+
+/// The response window of a streaming call that sets none
+/// ([`CallOptions::stream_window_initial`]), in chunks. It bounds what an
+/// unread stream holds; a chunk is at most one packet unless it is
+/// fragmented. 64 chunks of 8 KiB are 10 MB/s at a 50 ms round trip.
+pub const DEFAULT_STREAM_WINDOW_CHUNKS: u32 = 64;
+
+impl CallOptions {
+    /// The response window to use ([`Self::stream_window_initial`]).
+    fn stream_window(&self) -> u32 {
+        self.stream_window_initial
+            .unwrap_or(DEFAULT_STREAM_WINDOW_CHUNKS)
+    }
 }
 
 impl Default for CallOptions {
@@ -8149,12 +8166,11 @@ impl MeshNode {
                 window.to_string().into_bytes(),
             ));
         }
-        if let Some(window) = opts.stream_window_initial {
-            initial_headers.push((
-                HEADER_NRPC_STREAM_WINDOW_INITIAL.to_string(),
-                window.to_string().into_bytes(),
-            ));
-        }
+        let stream_window = opts.stream_window();
+        initial_headers.push((
+            HEADER_NRPC_STREAM_WINDOW_INITIAL.to_string(),
+            stream_window.to_string().into_bytes(),
+        ));
         initial_headers.extend(opts.request_headers.iter().cloned());
 
         let credit_sem = opts
@@ -8207,7 +8223,7 @@ impl MeshNode {
             inner,
             chunks_rx,
             done: false,
-            stream_window: opts.stream_window_initial,
+            stream_window: Some(stream_window),
             grant_pending: 0,
         };
         Ok(DuplexCallRaw { sink, stream })
@@ -8278,20 +8294,18 @@ impl MeshNode {
         // Build the REQUEST: STREAMING_RESPONSE flag plus optional
         // trace-context headers / propagate-trace flag, same as
         // unary `call`. Plus the optional flow-control header
-        // (`nrpc-stream-window-initial`) when the caller opted in
-        // via `CallOptions::stream_window_initial`.
+        // (`nrpc-stream-window-initial`), from
+        // `CallOptions::stream_window_initial` or the default.
         let mut flags = FLAG_RPC_STREAMING_RESPONSE;
         let mut headers = Vec::new();
         if let Some(tc) = opts.trace_context.as_ref() {
             flags |= FLAG_RPC_PROPAGATE_TRACE;
             headers.extend(build_trace_headers(tc));
         }
-        if let Some(window) = opts.stream_window_initial {
-            headers.push((
-                HEADER_NRPC_STREAM_WINDOW_INITIAL.to_string(),
-                window.to_string().into_bytes(),
-            ));
-        }
+        headers.push((
+            HEADER_NRPC_STREAM_WINDOW_INITIAL.to_string(),
+            opts.stream_window().to_string().into_bytes(),
+        ));
         // Append caller-supplied request headers (Phase 9b — same
         // semantics as the unary `call` path).
         headers.extend(opts.request_headers.iter().cloned());
@@ -8377,7 +8391,7 @@ impl MeshNode {
             deadline_ns: opts.deadline.map(instant_to_unix_nanos).unwrap_or(0),
             inner: rx,
             done: false,
-            stream_window: opts.stream_window_initial,
+            stream_window: Some(opts.stream_window()),
             grant_pending: 0,
             _cancel_keep_alive: cancel_keep_alive,
             observer: StreamingObserverState::new(

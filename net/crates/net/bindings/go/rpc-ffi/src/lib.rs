@@ -1909,7 +1909,7 @@ pub extern "C" fn net_rpc_serve_handle_free(handle: *mut ServeHandleC) {
 /// an opaque handle. Per-chunk delivery is via
 /// [`net_rpc_stream_next`].
 ///
-/// `stream_window` of `0` disables flow control (auto-grant only).
+/// `stream_window` of `0` is the default window of 64 chunks.
 /// Non-zero installs an initial credit window equal to the value
 /// (matches `CallOptions::stream_window_initial`).
 #[allow(clippy::too_many_arguments)]
@@ -2550,9 +2550,9 @@ pub extern "C" fn net_rpc_client_stream_free(handle: *mut ClientStreamCallHandle
 /// REQUEST flies yet — lazy publish as with client-streaming).
 ///
 /// Initial REQUEST carries BOTH `FLAG_RPC_CLIENT_STREAMING_REQUEST`
-/// AND `FLAG_RPC_STREAMING_RESPONSE`. Both request_window and
-/// stream_window are independently opt-in: 0 disables flow
-/// control for that direction.
+/// AND `FLAG_RPC_STREAMING_RESPONSE`. A request_window of 0
+/// disables upload flow control; a stream_window of 0 is the
+/// default response window of 64 chunks.
 ///
 /// Returns: same shape as [`net_rpc_call_client_stream`].
 #[allow(clippy::too_many_arguments)]

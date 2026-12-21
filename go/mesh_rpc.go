@@ -1056,14 +1056,13 @@ func parseStreamError(orgErrors bool, msg string) error {
 }
 
 // StreamOptions configures a streaming call's flow control. The
-// zero value disables explicit flow control (server runs free,
-// client auto-grants on each chunk delivery).
+// zero value uses the default window of 64 chunks.
 type StreamOptions struct {
 	// Window installs `nrpc-stream-window-initial=<window>` on the
 	// REQUEST. Server pumps up to `window` chunks ahead before
 	// pausing for credit. Auto-grant from
 	// `(*RpcStream).Recv` keeps the credit at roughly `window`.
-	// Zero == no flow control.
+	// Zero == the default of 64 chunks.
 	Window uint32
 }
 
