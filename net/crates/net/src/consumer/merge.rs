@@ -602,7 +602,25 @@ pub struct PollMerger {
     /// `ArcSwap` whenever topology changes (`add_shard`,
     /// `remove_shard_internal`).
     shard_ids: Vec<u16>,
+    /// Where the next exact-split poll starts in `shard_ids`, so the
+    /// shards that get the rounding's extra events, and those a cut
+    /// falls on, change from poll to poll.
+    rotation: std::sync::atomic::AtomicUsize,
 }
+
+/// Rounds an exact-split poll makes at most: the first, and top-ups
+/// for shards that filled their share and have more.
+const MAX_FETCH_ROUNDS: usize = 3;
+
+/// `total` in `parts` shares that differ by at most one, the larger
+/// first, each at least one.
+fn split_evenly(total: usize, parts: usize) -> impl Iterator<Item = usize> {
+    let (base, extra) = (total / parts, total % parts);
+    (0..parts).map(move |i| (base + usize::from(i < extra)).max(1))
+}
+
+/// One shard's fetch outcome, as `poll` merges it.
+type ShardFetch = (u16, Result<ShardPollResult, AdapterError>);
 
 impl PollMerger {
     /// Create a new poll merger.
@@ -612,7 +630,121 @@ impl PollMerger {
     /// only correct when ids are guaranteed dense from 0 — i.e. the
     /// static-shards path with no scaling.
     pub fn new(adapter: Arc<dyn Adapter>, shard_ids: Vec<u16>) -> Self {
-        Self { adapter, shard_ids }
+        Self {
+            adapter,
+            shard_ids,
+            rotation: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// The fetch for an unfiltered, unordered poll: `limit` split
+    /// across the shards, not over-fetched.
+    ///
+    /// Such a poll returns the first `limit` events in the order the
+    /// shards are listed, so anything fetched past that is cut and
+    /// fetched again by the next poll, and a fixed order always cuts
+    /// the same shards. Here the shards are asked for shares that sum
+    /// to `limit` (each at least one), listed from a starting shard
+    /// that moves each poll. A shard that filled its share and has
+    /// more is asked for what the others left unused, for up to
+    /// [`MAX_FETCH_ROUNDS`] rounds, so one busy shard still fills the
+    /// page.
+    ///
+    /// Returns the outcomes in the order the page takes them, and
+    /// whether a share was over [`PER_SHARD_FETCH_CAP`].
+    async fn fetch_split(
+        &self,
+        shards: &[u16],
+        cursor: &CompositeCursor,
+        limit: usize,
+    ) -> (Vec<ShardFetch>, bool) {
+        let start = self
+            .rotation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % shards.len();
+        let order: Vec<u16> = shards[start..]
+            .iter()
+            .chain(&shards[..start])
+            .copied()
+            .collect();
+        let truncated = limit.div_ceil(order.len()) > PER_SHARD_FETCH_CAP;
+        let adapter = &self.adapter;
+        let mut results: Vec<ShardFetch> =
+            futures::future::join_all(order.iter().zip(split_evenly(limit, order.len())).map(
+                |(&shard_id, share)| async move {
+                    let from = cursor.get(shard_id);
+                    let share = share.min(PER_SHARD_FETCH_CAP);
+                    (shard_id, adapter.poll_shard(shard_id, from, share).await)
+                },
+            ))
+            .await;
+
+        // Shards a top-up may still ask: not failed, and not failed
+        // in a top-up either.
+        let mut askable = vec![true; results.len()];
+        for _ in 1..MAX_FETCH_ROUNDS {
+            let fetched: usize = results
+                .iter()
+                .filter_map(|(_, r)| r.as_ref().ok())
+                .map(|r| r.events.len())
+                .sum();
+            if fetched >= limit {
+                break;
+            }
+            let open: Vec<(usize, String)> = results
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| askable[*i])
+                .filter_map(|(i, (_, r))| {
+                    let r = r.as_ref().ok()?;
+                    // A shard that says more with nothing fetched is
+                    // the stall `poll` reports; asking again would
+                    // only repeat it.
+                    if !r.has_more || r.events.is_empty() {
+                        return None;
+                    }
+                    Some((i, r.next_id.clone()?))
+                })
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            let more = futures::future::join_all(
+                open.iter()
+                    .zip(split_evenly(limit - fetched, open.len()))
+                    .map(|((i, from), share)| {
+                        let shard_id = results[*i].0;
+                        let share = share.min(PER_SHARD_FETCH_CAP);
+                        async move { adapter.poll_shard(shard_id, Some(from), share).await }
+                    }),
+            )
+            .await;
+            for ((i, _), outcome) in open.iter().zip(more) {
+                let (shard_id, Ok(sofar)) = &mut results[*i] else {
+                    continue;
+                };
+                match outcome {
+                    Ok(next) => {
+                        sofar.events.extend(next.events);
+                        if next.next_id.is_some() {
+                            sofar.next_id = next.next_id;
+                        }
+                        sofar.has_more = next.has_more;
+                    }
+                    Err(e) => {
+                        // What the shard gave before stands, and it
+                        // still has more, so the response says so.
+                        tracing::warn!(
+                            shard_id = *shard_id,
+                            error = %e,
+                            "Failed to top up a shard's poll, keeping what it returned"
+                        );
+                        askable[*i] = false;
+                    }
+                }
+            }
+        }
+        (results, truncated)
     }
 
     /// Poll events according to the request.
@@ -669,31 +801,42 @@ impl PollMerger {
         } else {
             2
         };
-        let unclamped_per_shard = request
-            .limit
-            .div_ceil(shards.len())
-            .max(1)
-            .saturating_mul(over_fetch_factor);
-        let per_shard_limit = unclamped_per_shard.min(PER_SHARD_FETCH_CAP);
-        let truncated_at_per_shard_cap = unclamped_per_shard > PER_SHARD_FETCH_CAP;
+        //
+        // An unfiltered, unordered poll is not over-fetched either: see
+        // `fetch_split`. Filtering needs the margin for the events it
+        // drops, and timestamp order for the events past the merge
+        // horizon.
+        let split = request.filter.is_none() && request.ordering == Ordering::None && !consume_once;
+        let (shard_results, truncated_at_per_shard_cap): (Vec<ShardFetch>, bool) = if split {
+            self.fetch_split(&shards, &cursor, request.limit).await
+        } else {
+            let unclamped_per_shard = request
+                .limit
+                .div_ceil(shards.len())
+                .max(1)
+                .saturating_mul(over_fetch_factor);
+            let per_shard_limit = unclamped_per_shard.min(PER_SHARD_FETCH_CAP);
 
-        // Poll all shards in parallel. Each future borrows its start
-        // position directly from `cursor` (which outlives `join_all` below),
-        // avoiding a per-shard `String` allocation on every poll.
-        let poll_futures: Vec<_> = shards
-            .iter()
-            .map(|&shard_id| {
-                let adapter = self.adapter.clone();
-                let from: Option<&str> = cursor.get(shard_id);
-                async move {
-                    let result = adapter.poll_shard(shard_id, from, per_shard_limit).await;
-                    (shard_id, result)
-                }
-            })
-            .collect();
-
-        let shard_results: Vec<(u16, Result<ShardPollResult, AdapterError>)> =
-            futures::future::join_all(poll_futures).await;
+            // Poll all shards in parallel. Each future borrows its start
+            // position directly from `cursor` (which outlives `join_all`
+            // below), avoiding a per-shard `String` allocation on every
+            // poll.
+            let poll_futures: Vec<_> = shards
+                .iter()
+                .map(|&shard_id| {
+                    let adapter = self.adapter.clone();
+                    let from: Option<&str> = cursor.get(shard_id);
+                    async move {
+                        let result = adapter.poll_shard(shard_id, from, per_shard_limit).await;
+                        (shard_id, result)
+                    }
+                })
+                .collect();
+            (
+                futures::future::join_all(poll_futures).await,
+                unclamped_per_shard > PER_SHARD_FETCH_CAP,
+            )
+        };
 
         // Collect results, tracking errors. Pre-allocate to the exact total
         // event count so extend() below never reallocates.
@@ -1757,6 +1900,145 @@ mod tests {
         fn name(&self) -> &'static str {
             "mock"
         }
+    }
+
+    /// [`MockAdapter`] that counts what it is asked for and returns.
+    struct CountingAdapter {
+        inner: MockAdapter,
+        /// `(shard, limit asked, events returned)` per call.
+        calls: std::sync::Mutex<Vec<(u16, usize, usize)>>,
+    }
+
+    impl CountingAdapter {
+        /// `shards` shards, shard `s` holding `per_shard(s)` events.
+        fn new(shards: u16, per_shard: impl Fn(u16) -> usize) -> Self {
+            let inner = MockAdapter::new();
+            for s in 0..shards {
+                let events = (0..per_shard(s))
+                    .map(|i| {
+                        StoredEvent::from_value(format!("{s}-{i:05}"), json!({"i": i}), i as u64, s)
+                    })
+                    .collect();
+                inner.add_events(s, events);
+            }
+            Self {
+                inner,
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn fetched(&self) -> usize {
+            self.calls.lock().unwrap().iter().map(|c| c.2).sum()
+        }
+
+        fn take_calls(&self) -> Vec<(u16, usize, usize)> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl Adapter for CountingAdapter {
+        async fn init(&mut self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn on_batch(&self, _batch: Arc<Batch>) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn flush(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn poll_shard(
+            &self,
+            shard_id: u16,
+            from_id: Option<&str>,
+            limit: usize,
+        ) -> Result<ShardPollResult, AdapterError> {
+            let result = self.inner.poll_shard(shard_id, from_id, limit).await?;
+            self.calls
+                .lock()
+                .unwrap()
+                .push((shard_id, limit, result.events.len()));
+            Ok(result)
+        }
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+    }
+
+    /// Page through `merger` `polls` times, checking that each shard's
+    /// events arrive once each and in order. Returns the events seen
+    /// per shard.
+    async fn page_through(merger: &PollMerger, limit: usize, polls: usize) -> HashMap<u16, usize> {
+        let mut cursor = None;
+        let mut seen: HashMap<u16, usize> = HashMap::new();
+        for _ in 0..polls {
+            let mut request = ConsumeRequest::new(limit);
+            request.from_id = cursor.clone();
+            let page = merger.poll(request).await.unwrap();
+            assert!(page.events.len() <= limit);
+            for event in &page.events {
+                let next = seen.entry(event.shard_id).or_insert(0);
+                assert_eq!(
+                    event.id,
+                    format!("{}-{:05}", event.shard_id, *next),
+                    "each shard's events once each, in order"
+                );
+                *next += 1;
+            }
+            cursor = page.next_id;
+        }
+        seen
+    }
+
+    /// An unordered poll over shards that all have a backlog fetches
+    /// what it returns, not twice that (audit issue 83).
+    ///
+    /// Inverse: route these polls through the over-fetching path and
+    /// 224 events are fetched for 100.
+    #[tokio::test]
+    async fn an_unordered_poll_fetches_its_limit() {
+        let adapter = Arc::new(CountingAdapter::new(16, |_| 50));
+        let merger = PollMerger::new(adapter.clone(), (0..16).collect());
+        let page = merger.poll(ConsumeRequest::new(100)).await.unwrap();
+        assert_eq!(page.events.len(), 100);
+        assert!(page.has_more);
+        assert_eq!(adapter.fetched(), 100, "fetched exactly what was returned");
+        assert_eq!(adapter.take_calls().len(), 16, "one call per shard");
+    }
+
+    /// With a limit below the shard count, every shard still gets its
+    /// turn: the cut moves from poll to poll instead of always falling
+    /// on the highest shards.
+    ///
+    /// Inverse: start every poll at the first shard and shards 10 to
+    /// 15 never return an event.
+    #[tokio::test]
+    async fn an_unordered_poll_reaches_every_shard() {
+        let adapter = Arc::new(CountingAdapter::new(16, |_| 50));
+        let merger = PollMerger::new(adapter.clone(), (0..16).collect());
+        let seen = page_through(&merger, 10, 16).await;
+        assert_eq!(seen.len(), 16, "every shard returned events: {seen:?}");
+        assert_eq!(seen.values().sum::<usize>(), 160);
+    }
+
+    /// One shard with a backlog fills an unordered page, in a top-up
+    /// round, rather than returning its share of it.
+    #[tokio::test]
+    async fn one_busy_shard_fills_an_unordered_page() {
+        let adapter = Arc::new(CountingAdapter::new(16, |s| if s == 3 { 500 } else { 0 }));
+        let merger = PollMerger::new(adapter.clone(), (0..16).collect());
+        let seen = page_through(&merger, 100, 3).await;
+        assert_eq!(seen.get(&3), Some(&300), "three full pages");
+        let calls = adapter.take_calls();
+        assert!(
+            calls.iter().filter(|c| c.0 == 3).count() <= 3 * MAX_FETCH_ROUNDS,
+            "bounded rounds per poll: {calls:?}"
+        );
+        let fetched: usize = calls.iter().map(|c| c.2).sum();
+        assert_eq!(fetched, 300, "and fetched no more than it returned");
     }
 
     #[tokio::test]
