@@ -109,6 +109,12 @@ type RedexReplicationConfig struct {
 	// PlacementMetadata carries placement hints: "colocate-with",
 	// "colocate-with-strict" (a chain's 16-hex origin hash), "intent".
 	PlacementMetadata map[string]string `json:"placement_metadata,omitempty"`
+	// QuietWhenIdle heartbeats every 20 intervals instead of every one
+	// while every replica holds the leader's log and nothing changes. A
+	// replica that fails meanwhile is noticed after 20 times the usual
+	// silence, so it is for channels written once or rarely. Blob chunk
+	// channels always have it on.
+	QuietWhenIdle bool `json:"quiet_when_idle,omitempty"`
 }
 
 // GreedyConfig configures greedy Dataforts. Zero fields keep the substrate

@@ -692,6 +692,12 @@ pub struct ReplicationConfigJs {
     /// `"colocation-strict"`), each a chain's 16-hex origin hash, and
     /// `intent`. Ignored by `"pinned"`.
     pub placement_metadata: Option<std::collections::HashMap<String, String>>,
+    /// Heartbeat every 20 intervals instead of every one while every
+    /// replica holds the leader's log and nothing changes. A replica
+    /// that fails meanwhile is noticed after 20 times the usual
+    /// silence, so this is for channels written once or rarely.
+    /// Defaults to `false`; blob chunk channels always have it on.
+    pub quiet_when_idle: Option<bool>,
 }
 
 /// JS-side config for `Redex.enableGravityForGreedy`. Locked
@@ -874,6 +880,9 @@ fn resolve_replication_config(cfg: ReplicationConfigJs) -> Result<InnerReplicati
     }
     for (key, value) in cfg.placement_metadata.unwrap_or_default() {
         out = out.with_placement_metadata(key, value);
+    }
+    if let Some(quiet) = cfg.quiet_when_idle {
+        out = out.with_quiet_when_idle(quiet);
     }
     // Validate fail-fast so a malformed config can't reach
     // `open_file`. The core revalidates there too, but the

@@ -347,6 +347,29 @@ def test_disable_replication_stops_every_channel_runtime():
         mesh.shutdown()
 
 
+def test_quiet_when_idle_reaches_the_channel_config():
+    """A reopen must bring the config the channel was opened with, so a
+    dropped switch would make the two configs the same."""
+    mesh = net.NetMesh("127.0.0.1:0", "7a" * 32)
+    r = Redex()
+    try:
+        r.enable_replication(mesh)
+        kwargs = dict(
+            replication=True,
+            replication_placement="pinned",
+            replication_pinned_nodes=[mesh.node_id],
+        )
+        r.open_file("py/quiet", replication_quiet_when_idle=True, **kwargs)
+        r.open_file("py/quiet", replication_quiet_when_idle=True, **kwargs)
+        with pytest.raises(net.RedexError, match="different"):
+            r.open_file("py/quiet", **kwargs)
+        with pytest.raises(net.RedexError, match="replication_quiet_when_idle"):
+            r.open_file("py/quiet-stray", replication_quiet_when_idle=True)
+    finally:
+        r.disable_replication()
+        mesh.shutdown()
+
+
 def test_interval_fsync_open_file_without_a_mesh(tmp_path):
     """``open_file`` spawns the interval fsync timer; with no mesh adopted
     that ran on the Python thread and raised ``PanicException: there is

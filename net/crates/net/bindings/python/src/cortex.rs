@@ -366,6 +366,7 @@ impl PyRedex {
         replication_on_under_capacity = None,
         replication_budget_fraction = None,
         replication_placement_metadata = None,
+        replication_quiet_when_idle = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn open_file(
@@ -386,6 +387,7 @@ impl PyRedex {
         replication_on_under_capacity: Option<String>,
         replication_budget_fraction: Option<f64>,
         replication_placement_metadata: Option<std::collections::HashMap<String, String>>,
+        replication_quiet_when_idle: Option<bool>,
     ) -> PyResult<PyRedexFile> {
         let channel = ChannelName::new(name).map_err(|e| RedexError::new_err(format!("{}", e)))?;
         let mut cfg = RedexFileConfig {
@@ -450,6 +452,10 @@ impl PyRedex {
                     "replication_placement_metadata",
                     replication_placement_metadata.is_some(),
                 ),
+                (
+                    "replication_quiet_when_idle",
+                    replication_quiet_when_idle.is_some(),
+                ),
             ];
             let first_set = stray.iter().find(|(_, set)| *set).map(|(n, _)| *n);
             if let Some(name) = first_set {
@@ -469,6 +475,7 @@ impl PyRedex {
                 replication_on_under_capacity,
                 replication_budget_fraction,
                 replication_placement_metadata,
+                replication_quiet_when_idle,
             )?);
         }
         // Opening can spawn: a replicated channel's runtime, or an
@@ -863,6 +870,7 @@ fn build_replication_config(
     on_under_capacity: Option<String>,
     budget_fraction: Option<f64>,
     placement_metadata: Option<std::collections::HashMap<String, String>>,
+    quiet_when_idle: Option<bool>,
 ) -> PyResult<InnerReplicationConfig> {
     let mut out = InnerReplicationConfig::new();
     if let Some(f) = factor {
@@ -933,6 +941,9 @@ fn build_replication_config(
     // strict key.
     for (key, value) in placement_metadata.unwrap_or_default() {
         out = out.with_placement_metadata(key, value);
+    }
+    if let Some(quiet) = quiet_when_idle {
+        out = out.with_quiet_when_idle(quiet);
     }
     out.validate()
         .map_err(|e| RedexError::new_err(format!("replication config invalid: {e}")))?;
