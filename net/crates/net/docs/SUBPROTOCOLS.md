@@ -149,11 +149,13 @@ The replication subprotocol partitions its payload via a single `dispatch_code: 
 |------|-----------|---------|------|
 | `0x20` `SYNC_REQUEST` | replica → leader | Replica asks for events `[since_seq, since_seq + chunk_max)` | 55 B (v0.2), 56 B (with class byte), 64 B (with prefix digest, REPL-07) |
 | `0x21` `SYNC_RESPONSE` | leader → replica | Bounded chunk of in-order events, optionally followed by an 8-byte prev digest (REPL-07) | variable |
-| `0x22` `SYNC_HEARTBEAT` | bidirectional | Liveness + tail-seq exchange | 52 B, or 53 B with a feature byte (bit 0: answers `0x24`) |
+| `0x22` `SYNC_HEARTBEAT` | bidirectional | Liveness + tail-seq exchange | 52 B, or 53 B with a feature byte (bit 0: answers `0x24`; bit 1: understands bit 7; bit 7: the sender is quiet, its next heartbeat up to `QUIET_HEARTBEAT_FACTOR` = 20 intervals away) |
 | `0x23` `SYNC_NACK` | leader → replica | Structured rejection (typed `error_code`) | variable |
 | `0x24` `SYNC_RANGE_REQUEST` | replica → leader | Replica asks for a byte range of the log from `since_seq`. Sent only to a leader whose heartbeat has feature bit 0 | 73 B |
 | `0x25` `SYNC_RANGE_PART` | leader → replica | One packet of that range. Carries events larger than a packet, and several packets per round trip | variable |
 | `0x26..0x2F` | reserved | Future variants | — |
+
+**Quiet heartbeats.** A channel opened with `ReplicationConfig::quiet_when_idle` (blob chunk channels always are) heartbeats every 20 intervals while nothing changes: every peer reports this node's tail, nothing is being synced, and every peer sets bit 1. Its heartbeats then carry bit 7, and a receiver allows that sender 20 times the usual silence before it counts it as failed. The next heartbeat without bit 7 ends that, and one goes out on the first tick that is not calm. A peer that does not set bit 1 keeps the channel at every interval, since it would take a quiet sender for a failed one.
 
 **No `LEADER_ELECTION` code** — election is a pure deterministic function over each node's locally-known state (proximity-graph RTT + replica-set membership + NodeId ordering). The per-channel `ReplicationCoordinator` runtime task runs `elect()` directly when entering `Candidate`; the result drives a `transition_to(Leader | Replica)` call that emits the capability tag via `Mesh::announce_chain` / withdraws via `Mesh::withdraw_chain`. The capability-tag layer is what peers observe; no RedEX-specific election message rides on the wire.
 

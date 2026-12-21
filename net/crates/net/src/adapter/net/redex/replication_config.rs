@@ -200,6 +200,19 @@ pub struct ReplicationConfig {
     ///
     /// Ignored by `Pinned`. Empty by default.
     pub placement_metadata: std::collections::BTreeMap<String, String>,
+    /// Let the channel's heartbeats go quiet while nothing changes:
+    /// every peer reports this node's tail, nothing is being synced,
+    /// and every peer understands quiet heartbeats. A quiet node
+    /// heartbeats every
+    /// [`QUIET_HEARTBEAT_FACTOR`](super::replication::QUIET_HEARTBEAT_FACTOR)
+    /// intervals instead of every one, and goes back to every
+    /// interval as soon as anything changes.
+    ///
+    /// The cost is detection: a quiet peer that fails is noticed after
+    /// that many times the usual silence. Meant for channels written
+    /// once, such as blob chunks; a channel with live writers wants
+    /// its leader's failure noticed promptly. Default `false`.
+    pub quiet_when_idle: bool,
 }
 
 impl Default for ReplicationConfig {
@@ -223,7 +236,14 @@ impl ReplicationConfig {
             default_bandwidth_class: super::bandwidth::BandwidthClass::Foreground,
             background_fraction: BACKGROUND_FRACTION_DEFAULT,
             placement_metadata: std::collections::BTreeMap::new(),
+            quiet_when_idle: false,
         }
+    }
+
+    /// Set [`Self::quiet_when_idle`].
+    pub fn with_quiet_when_idle(mut self, quiet: bool) -> Self {
+        self.quiet_when_idle = quiet;
+        self
     }
 
     /// Set one placement hint (see [`Self::placement_metadata`]).
