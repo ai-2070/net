@@ -95,7 +95,7 @@ One wire, one typed surface, four shapes. The skill's examples below are unary; 
 | **Client-streaming** | handler receives a `RequestStreamTyped<Req>` and returns one terminal `Resp` once the stream closes | `call_client_stream_typed::<Req, Resp>` → `call.send(&chunk).await?` × N, then `call.finish().await?` | uploads, batch submit. |
 | **Duplex** | both directions stream independently | `call_duplex_typed::<Req, Resp>` → `call.into_split()` gives `(sink, stream)`; `sink.finish_sending().await` closes the request direction | interactive sessions, long-running coordination. |
 
-A request chunk that fails to decode terminates a client-streaming/duplex stream with an `RpcError::Codec` item — it does not silently skip. `stream_window_initial` on `CallOptions` bounds the response direction; its request-direction mirror bounds the upload direction. Without a window, the server pumps as fast as the publish path takes it.
+A request chunk that fails to decode terminates a client-streaming/duplex stream with an `RpcError::Codec` item — it does not silently skip. `stream_window_initial` on `CallOptions` bounds the response direction: the server sends at most that many chunks the caller has not read, 64 (`DEFAULT_STREAM_WINDOW_CHUNKS`) when it is not set. Its request-direction mirror bounds the upload direction; without it, the caller sends as fast as the publish path takes it.
 
 ## Picking a target — `RoutingPolicy`
 

@@ -32,6 +32,7 @@ pub use net::adapter::net::cortex::{
 pub use net::adapter::net::mesh_rpc::{
     CallOptions, ClientStreamCallRaw, CodecDirection, DuplexCallRaw, DuplexSink, DuplexStream,
     OrgProofIntent, RoutingPolicy, RpcError, RpcReply, RpcStream, ServeError, ServeHandle,
+    DEFAULT_STREAM_WINDOW_CHUNKS,
 };
 pub use net::adapter::net::mesh_rpc_metrics::{
     RpcMetricsSnapshot, ServiceMetrics, DEFAULT_LATENCY_BUCKETS_SECS,

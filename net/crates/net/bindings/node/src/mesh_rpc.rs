@@ -226,7 +226,7 @@ pub struct CallOptions {
     /// Streaming-only: initial credit window for per-streaming-
     /// response flow control. `Some(n)` means "the server pump
     /// awaits one credit per emitted chunk; refill via
-    /// `RpcStream::grant`." `None` (the default) → unbounded.
+    /// `RpcStream::grant`." `None` (the default) → 64 chunks.
     /// Ignored by non-streaming `call` / `callService`.
     pub stream_window_initial: Option<u32>,
     /// Client-streaming / duplex only: initial credit window for
@@ -1142,8 +1142,8 @@ impl RpcStream {
     }
 
     /// Grant `n` additional flow-control credits to the server's
-    /// pump. Only meaningful if the call set
-    /// `streamWindowInitial`; otherwise a no-op. Use this to
+    /// pump. Every stream has a window: `streamWindowInitial`, or 64
+    /// chunks when that is not set. Use this to
     /// implement custom drain cadence (e.g. grant a half-window
     /// every half-window chunks consumed).
     ///
