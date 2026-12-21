@@ -69,6 +69,30 @@ pub struct ArrivalMark {
     adapter: Option<u64>,
 }
 
+impl ArrivalMark {
+    /// This mark as opaque text, for a language binding to hand to its host
+    /// language and take back with [`Self::from_token`]. Its form is not a
+    /// contract.
+    pub fn to_token(&self) -> String {
+        match self.adapter {
+            Some(adapter) => format!("{}:{adapter}", self.dispatched),
+            None => self.dispatched.to_string(),
+        }
+    }
+
+    /// The mark [`Self::to_token`] wrote, or `None` for any other text.
+    pub fn from_token(token: &str) -> Option<Self> {
+        let (dispatched, adapter) = match token.split_once(':') {
+            Some((dispatched, adapter)) => (dispatched, Some(adapter.parse().ok()?)),
+            None => (token, None),
+        };
+        Some(Self {
+            dispatched: dispatched.parse().ok()?,
+            adapter,
+        })
+    }
+}
+
 /// The main event bus.
 ///
 /// # Example
@@ -5098,6 +5122,31 @@ mod tests {
             "Drop must release `drain_finalize_ready` so detached drain \
              workers exit promptly"
         );
+    }
+
+    /// Perf audit 86: a mark survives the trip through its token, which is
+    /// how the language bindings carry it, and nothing else reads as one.
+    #[test]
+    fn an_arrival_mark_round_trips_through_its_token() {
+        for mark in [
+            ArrivalMark {
+                dispatched: 0,
+                adapter: None,
+            },
+            ArrivalMark {
+                dispatched: 7,
+                adapter: Some(0),
+            },
+            ArrivalMark {
+                dispatched: u64::MAX,
+                adapter: Some(u64::MAX),
+            },
+        ] {
+            assert_eq!(ArrivalMark::from_token(&mark.to_token()), Some(mark));
+        }
+        for bad in ["", ":", "1:", ":1", "x", "1:x", "1:2:3", "-1"] {
+            assert_eq!(ArrivalMark::from_token(bad), None, "{bad:?}");
+        }
     }
 
     /// The lossy-shutdown reconciliation at L1615-L1635 has TWO

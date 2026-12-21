@@ -43,7 +43,9 @@ class EventStream:
     Polls the bus with adaptive backoff — tight loop when events flow
     in saturated batches, exponential backoff when idle, and a small
     inter-poll sleep on partial-batch (drained) responses to avoid
-    spamming FFI calls on trickle workloads.
+    spamming FFI calls on trickle workloads. An idle wait ends as soon as
+    events arrive, so the first event after a quiet spell is not held back
+    by the backoff.
 
     Sync example:
         >>> for event in node.subscribe(limit=100):
@@ -84,6 +86,23 @@ class EventStream:
         if response.next_id is not None:
             self._cursor = response.next_id
 
+    def _arrival_mark(self) -> Optional[str]:
+        # ``None`` for a binding without ``wait_for_arrivals`` (an older
+        # native module, or a test double): the stream then sleeps its
+        # backoff as before.
+        mark = getattr(self._bus, "arrival_mark", None)
+        if mark is None or not hasattr(self._bus, "wait_for_arrivals"):
+            return None
+        return mark()
+
+    def _idle(self, mark: Optional[str], seconds: float) -> None:
+        # Wait ``seconds``, or less if events arrive since ``mark``
+        # (perf audit 86). The binding releases the GIL while it waits.
+        if mark is None:
+            time.sleep(seconds)
+        else:
+            self._bus.wait_for_arrivals(mark, seconds)
+
     def _poll(self):
         return self._bus.poll(
             limit=self._opts.limit,
@@ -109,6 +128,9 @@ class EventStream:
                 if elapsed >= self._opts.timeout:
                     return
 
+            # Read before the poll, so events that arrive while it is in
+            # flight end the idle wait after it at once.
+            mark = self._arrival_mark()
             response = self._poll()
             # A stop that landed during the poll drops its response
             # (bug audit 2026-11-14 SDK-02).
@@ -148,7 +170,8 @@ class EventStream:
                 # All fetched events were filtered out; keep paging forward.
                 backoff = poll_interval
             else:
-                time.sleep(backoff)
+                # Exponential backoff when idle, cut short by any arrival.
+                self._idle(mark, backoff)
                 backoff = min(backoff * 2, max_backoff)
 
     async def __aiter__(self) -> AsyncIterator[StoredEvent]:
@@ -169,6 +192,7 @@ class EventStream:
             # network round trip on Redis / JetStream), and running it on
             # the loop stalled every other task for its duration (SDK
             # audit 2026-10-11).
+            mark = self._arrival_mark()
             response = await asyncio.to_thread(self._poll)
             # A stop that landed during the poll drops its response
             # (bug audit 2026-11-14 SDK-02).
@@ -204,7 +228,12 @@ class EventStream:
                 backoff = poll_interval
                 await asyncio.sleep(0)
             else:
-                await asyncio.sleep(backoff)
+                # Exponential backoff when idle, cut short by any arrival;
+                # the wait runs off the event loop, like the poll.
+                if mark is None:
+                    await asyncio.sleep(backoff)
+                else:
+                    await asyncio.to_thread(self._idle, mark, backoff)
                 backoff = min(backoff * 2, max_backoff)
 
 
