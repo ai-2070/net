@@ -1987,7 +1987,12 @@ impl OrgClient {
     /// candidate: grantee org, issuer org, capability, INVOKE, target scope, and
     /// a current window — evaluated with the provider's OWN predicates
     /// (`permits_invoke`, `GrantTargetScope::covers`,
-    /// `is_valid_at_with_skew`), never a reimplementation.
+    /// `window_is_current_at_with_skew`), never a reimplementation.
+    ///
+    /// The window only, not the signature: `OrgCredentials::new` verified
+    /// every held grant, and they never change after the client is bound.
+    /// Verifying again cost one signature check per grant per candidate
+    /// (perf audit 76).
     ///
     /// The window is evaluated at the plan's captured instant rather than at a
     /// fresh sample per grant per candidate, which is what let one plan mix
@@ -2011,7 +2016,8 @@ impl OrgClient {
                     && g.permits_invoke()
                     && g.target_scope
                         .covers(&candidate.provider, Some(&candidate.owner_org))
-                    && g.is_valid_at_with_skew(now_secs, self.skew_secs).is_ok()
+                    && g.window_is_current_at_with_skew(now_secs, self.skew_secs)
+                        .is_ok()
             })
             .collect();
 

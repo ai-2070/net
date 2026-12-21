@@ -622,6 +622,26 @@ impl OrgMembershipCert {
         self.check_time_bounds_at(now_secs, skew_secs)
     }
 
+    /// The window half of [`Self::is_valid_at_with_skew`], for a certificate whose
+    /// signature the caller has already verified: the skew ceiling and the
+    /// validity window at `now_secs`, and nothing else.
+    ///
+    /// A signature cannot change once it has verified, but the window has to
+    /// be checked again at every instant the certificate is relied on. The SDK's
+    /// org client verifies its credentials when they are assembled and calls
+    /// this on each call (perf audit 76). Anything that has not verified the
+    /// certificate itself must use [`Self::is_valid_at_with_skew`].
+    pub fn window_is_current_at_with_skew(
+        &self,
+        now_secs: u64,
+        skew_secs: u64,
+    ) -> Result<(), OrgError> {
+        if skew_secs > MAX_TOKEN_CLOCK_SKEW_SECS {
+            return Err(OrgError::ClockSkewTooLarge);
+        }
+        self.check_time_bounds_at(now_secs, skew_secs)
+    }
+
     /// Wall-clock window check at an explicit `now` (unix seconds),
     /// without signature verification — same split as the token
     /// module: signatures are immutable, expiry must be re-evaluated
