@@ -107,6 +107,24 @@ describe('Redex replication', () => {
     await n.shutdown();
   });
 
+  it('quietWhenIdle reaches the channel config', async () => {
+    const n = await node();
+    const redex = new Redex();
+    redex.enableReplication(n);
+    try {
+      const replication = { placement: 'pinned', pinnedNodes: [n.nodeId()] };
+      const quiet = { replication: { ...replication, quietWhenIdle: true } };
+      redex.openFile('sdk/repl-quiet', quiet);
+      // A reopen must bring the config the channel was opened with, so a
+      // dropped switch would make these two the same.
+      redex.openFile('sdk/repl-quiet', quiet);
+      expect(() => redex.openFile('sdk/repl-quiet', { replication })).toThrow(/different/);
+    } finally {
+      await redex.disableReplication();
+      await n.shutdown();
+    }
+  });
+
   it(
     'a channel written on one node is replicated to the other',
     () =>

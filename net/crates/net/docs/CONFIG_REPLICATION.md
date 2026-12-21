@@ -248,6 +248,25 @@ The denominator is currently a 1 Gbps placeholder; the
 proximity-graph throughput probe wires the measured peak in a
 follow-up.
 
+### `quiet_when_idle: bool`
+
+Let the channel's heartbeats go quiet while nothing changes. Default `false`.
+
+A node goes quiet once every replica reports its tail, nothing is being
+synced, and every replica understands quiet heartbeats. It then
+heartbeats every 20 intervals instead of every one, and goes back to
+every interval at the next heartbeat tick after anything changes, a
+write included.
+
+The cost is failure detection: a replica that fails while quiet is
+noticed after `20 × 3 × heartbeat_ms` (30 seconds at the default) instead
+of `3 × heartbeat_ms`. Use it for channels written once or rarely, and
+leave it off where a leader's failure must be noticed promptly. Blob
+chunk channels always have it on.
+
+Bindings: `quietWhenIdle` (Node), `replication_quiet_when_idle`
+(Python), `QuietWhenIdle` (Go), `quiet_when_idle` (C JSON).
+
 ## Lifecycle
 
 ```text

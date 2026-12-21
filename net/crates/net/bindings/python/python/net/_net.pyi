@@ -314,6 +314,7 @@ class Redex:
         replication_on_under_capacity: Optional[str] = None,
         replication_budget_fraction: Optional[float] = None,
         replication_placement_metadata: Optional[Dict[str, str]] = None,
+        replication_quiet_when_idle: Optional[bool] = None,
     ) -> "RedexFile":
         """Open (or get) a raw RedEX file for domain-agnostic persistent
         logging. Bypasses the CortEX fold layer — use when you want an
@@ -337,6 +338,12 @@ class Redex:
         chain) and `colocate-with-strict` (require it; mandatory for
         `"colocation_strict"`), each a chain's 16 lowercase hex digit
         origin hash, and `intent` (an intent from the default registry).
+
+        `replication_quiet_when_idle=True` heartbeats every 20 intervals
+        instead of every one while every replica holds the leader's log
+        and nothing changes. A replica that fails meanwhile is noticed
+        after 20 times the usual silence, so it is for channels written
+        once or rarely. Blob chunk channels always have it on.
         """
         ...
     def enable_replication(self, mesh: "NetMesh") -> None:

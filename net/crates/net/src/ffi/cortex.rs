@@ -1143,6 +1143,9 @@ struct RedexReplicationConfigJson {
     /// `colocate-with`, `colocate-with-strict` (required by
     /// `"colocation_strict"`; a chain's 16-hex origin hash), `intent`.
     placement_metadata: Option<std::collections::BTreeMap<String, String>>,
+    /// Heartbeat every 20 intervals while nothing changes
+    /// (`ReplicationConfig::quiet_when_idle`). Default `false`.
+    quiet_when_idle: Option<bool>,
 }
 
 impl RedexReplicationConfigJson {
@@ -1186,6 +1189,9 @@ impl RedexReplicationConfigJson {
         }
         for (key, value) in self.placement_metadata.unwrap_or_default() {
             cfg = cfg.with_placement_metadata(key, value);
+        }
+        if let Some(quiet) = self.quiet_when_idle {
+            cfg = cfg.with_quiet_when_idle(quiet);
         }
         cfg.validate().map_err(|_| "replication config invalid")?;
         Ok(cfg)

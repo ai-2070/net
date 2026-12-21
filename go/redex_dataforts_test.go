@@ -103,6 +103,38 @@ func TestRedexReplicationRuntimeCountFollowsChannels(t *testing.T) {
 	}
 }
 
+// QuietWhenIdle reaches the channel's config: a reopen must bring the config
+// the channel was opened with, so a dropped switch would make the two the same.
+func TestRedexReplicationQuietWhenIdleReachesTheConfig(t *testing.T) {
+	a, _, cleanup := meshHandshakePair(t)
+	defer cleanup()
+	r := NewRedex("")
+	defer r.Free()
+	if err := r.EnableReplication(a); err != nil {
+		t.Fatalf("EnableReplication: %v", err)
+	}
+	defer r.DisableReplication()
+
+	open := func(quiet bool) error {
+		f, err := r.OpenFile("go/repl/quiet", &RedexFileConfig{
+			Replication: &RedexReplicationConfig{Factor: 1, QuietWhenIdle: quiet},
+		})
+		if err == nil {
+			t.Cleanup(func() { f.Close() })
+		}
+		return err
+	}
+	if err := open(true); err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	if err := open(true); err != nil {
+		t.Fatalf("reopen with the same config: %v", err)
+	}
+	if err := open(false); err == nil {
+		t.Fatal("a reopen without QuietWhenIdle was accepted: the switch was dropped")
+	}
+}
+
 // The data-arrival witness: written on A, read back on B.
 func TestRedexReplicationCarriesDataBetweenNodes(t *testing.T) {
 	a, b, cleanup := meshHandshakePair(t)
