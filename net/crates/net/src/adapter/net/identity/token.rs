@@ -1175,6 +1175,47 @@ pub const MAX_TOKEN_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 /// into a rubber stamp.
 pub const MAX_TOKEN_CLOCK_SKEW_SECS: u64 = 5 * 60;
 
+/// A cached token, and whether its signature verifies.
+///
+/// A token's signature cannot change, so the cache decides it once per cached
+/// token instead of on every lookup: 24.6 µs per publish with a cached grant
+/// (perf audit 75). The time window still has to be checked against the clock
+/// on every use, and is.
+///
+/// A token stored by [`TokenCache::insert`] was verified on the way in. One
+/// stored by [`TokenCache::insert_unchecked`] is verified the first time a
+/// lookup reaches it, and the answer is kept, either way.
+#[derive(Debug)]
+struct CachedToken {
+    token: PermissionToken,
+    signature_ok: std::sync::OnceLock<bool>,
+}
+
+impl CachedToken {
+    fn verified(token: PermissionToken) -> Self {
+        Self {
+            token,
+            signature_ok: std::sync::OnceLock::from(true),
+        }
+    }
+
+    fn unverified(token: PermissionToken) -> Self {
+        Self {
+            token,
+            signature_ok: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// [`PermissionToken::is_valid_with_skew`], with the signature half
+    /// decided once.
+    fn is_valid_with_skew(&self, skew_secs: u64) -> bool {
+        *self
+            .signature_ok
+            .get_or_init(|| self.token.verify().is_ok())
+            && self.token.check_time_bounds(skew_secs).is_ok()
+    }
+}
+
 /// Fast permission lookup cache.
 ///
 /// Keyed by `(subject EntityId, channel_hash)`. Each slot holds a
@@ -1193,7 +1234,7 @@ pub const MAX_TOKEN_CLOCK_SKEW_SECS: u64 = 5 * 60;
 /// Capacity is bounded by [`MAX_TOKEN_SLOTS`] (slot count) and
 /// [`MAX_TOKENS_PER_SLOT`] (tokens-with-distinct-scope per slot).
 pub struct TokenCache {
-    tokens: DashMap<([u8; 32], ChannelHash), Vec<PermissionToken>>,
+    tokens: DashMap<([u8; 32], ChannelHash), Vec<CachedToken>>,
     /// Per-issuer revocation floor. A token whose
     /// `issuer_generation` is strictly below the floor stored here
     /// for its issuer is rejected by [`Self::check`]. None = the
@@ -1374,7 +1415,7 @@ impl TokenCache {
     /// refreshing via re-issue doesn't leak growth.
     pub fn insert(&self, token: PermissionToken) -> Result<(), TokenError> {
         token.verify()?;
-        self.insert_unchecked(token);
+        self.insert_cached(CachedToken::verified(token));
         Ok(())
     }
 
@@ -1395,7 +1436,15 @@ impl TokenCache {
     /// refresh). When the within-slot cap is hit, novel scope
     /// bitfields are silently dropped (existing-scope refresh still
     /// wins).
+    ///
+    /// Lookups still verify the signature, once, the first time they reach
+    /// the token.
     pub fn insert_unchecked(&self, token: PermissionToken) {
+        self.insert_cached(CachedToken::unverified(token));
+    }
+
+    fn insert_cached(&self, cached: CachedToken) {
+        let token = &cached.token;
         let is_wildcard = token.scope.contains(TokenScope::WILDCARD);
         let slot_channel = if is_wildcard { 0 } else { token.channel_hash };
         let key = (*token.subject.as_bytes(), slot_channel);
@@ -1424,14 +1473,17 @@ impl TokenCache {
             let was_empty = entry.is_empty();
             // Replace any existing token with exactly the same scope;
             // otherwise push so distinct-scope tokens coexist.
-            if let Some(slot) = entry.iter_mut().find(|t| t.scope == token.scope) {
-                *slot = token;
+            if let Some(slot) = entry
+                .iter_mut()
+                .find(|t| t.token.scope == cached.token.scope)
+            {
+                *slot = cached;
             } else if entry.len() < MAX_TOKENS_PER_SLOT {
                 // Within-slot cap: drop novel-scope tokens when the
                 // slot is already at capacity. Refresh of an existing
                 // scope still hits the branch above, so this only
                 // fires on attempts to stack a new scope.
-                entry.push(token);
+                entry.push(cached);
             }
             was_empty
         };
@@ -1483,8 +1535,9 @@ impl TokenCache {
     ) -> Result<(), TokenError> {
         // Try exact channel match first
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), channel_hash)) {
-            if slot.value().iter().any(|t| {
-                t.is_valid_with_skew(self.clock_skew_secs).is_ok()
+            if slot.value().iter().any(|cached| {
+                let t = &cached.token;
+                cached.is_valid_with_skew(self.clock_skew_secs)
                         && !self.revocation.is_revoked(t)
                         // Defence-in-depth: cross-check the token's
                         // signed `subject` field matches the lookup
@@ -1510,8 +1563,9 @@ impl TokenCache {
         }
         // Try wildcard (channel_hash = 0)
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), 0)) {
-            if slot.value().iter().any(|t| {
-                t.is_valid_with_skew(self.clock_skew_secs).is_ok()
+            if slot.value().iter().any(|cached| {
+                let t = &cached.token;
+                cached.is_valid_with_skew(self.clock_skew_secs)
                     && !self.revocation.is_revoked(t)
                     && t.subject.as_bytes() == subject.as_bytes()
                     && t.authorizes(action, channel_hash)
@@ -1536,9 +1590,9 @@ impl TokenCache {
         // can still inspect it.
         tokens
             .iter()
-            .find(|t| t.is_valid().is_ok())
+            .find(|t| t.is_valid_with_skew(0))
             .or_else(|| tokens.first())
-            .cloned()
+            .map(|t| t.token.clone())
     }
 
     /// Fetch a cached token for `(subject, channel_hash)` that
@@ -1562,15 +1616,16 @@ impl TokenCache {
         action: TokenScope,
         channel_hash: ChannelHash,
     ) -> Option<PermissionToken> {
-        let authorizes = |t: &PermissionToken| {
-            t.is_valid_with_skew(self.clock_skew_secs).is_ok()
+        let authorizes = |cached: &CachedToken| {
+            let t = &cached.token;
+            cached.is_valid_with_skew(self.clock_skew_secs)
                 && !self.revocation.is_revoked(t)
                 && t.subject.as_bytes() == subject.as_bytes()
                 && t.authorizes(action, channel_hash)
         };
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), channel_hash)) {
             if let Some(t) = slot.value().iter().find(|t| authorizes(t)) {
-                return Some(t.clone());
+                return Some(t.token.clone());
             }
         }
         // Wildcard fast path: skip the second probe when no wildcard
@@ -1580,7 +1635,7 @@ impl TokenCache {
         }
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), 0)) {
             if let Some(t) = slot.value().iter().find(|t| authorizes(t)) {
-                return Some(t.clone());
+                return Some(t.token.clone());
             }
         }
         None
@@ -1608,20 +1663,31 @@ impl TokenCache {
         action: TokenScope,
         channel_hash: ChannelHash,
     ) -> Vec<PermissionToken> {
-        let authorizes = |t: &&PermissionToken| {
-            t.is_valid_with_skew(self.clock_skew_secs).is_ok()
+        let authorizes = |cached: &&CachedToken| {
+            let t = &cached.token;
+            cached.is_valid_with_skew(self.clock_skew_secs)
                 && !self.revocation.is_revoked(t)
                 && t.subject.as_bytes() == subject.as_bytes()
                 && t.authorizes(action, channel_hash)
         };
         let mut out = Vec::new();
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), channel_hash)) {
-            out.extend(slot.value().iter().filter(authorizes).cloned());
+            out.extend(
+                slot.value()
+                    .iter()
+                    .filter(authorizes)
+                    .map(|t| t.token.clone()),
+            );
         }
         // `channel_hash == 0` IS the wildcard slot; don't walk it twice.
         if channel_hash != 0 && self.wildcard_inserted.load(AtomicOrdering::Relaxed) {
             if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), 0)) {
-                out.extend(slot.value().iter().filter(authorizes).cloned());
+                out.extend(
+                    slot.value()
+                        .iter()
+                        .filter(authorizes)
+                        .map(|t| t.token.clone()),
+                );
             }
         }
         out
@@ -1641,7 +1707,7 @@ impl TokenCache {
         let mut removed = false;
         if let Some(mut slot) = self.tokens.get_mut(&key) {
             let before = slot.len();
-            slot.retain(|t| t.to_bytes() != wanted);
+            slot.retain(|t| t.token.to_bytes() != wanted);
             removed = slot.len() != before;
         }
         self.tokens.remove_if(&key, |_, slot| slot.is_empty());
@@ -1656,9 +1722,9 @@ impl TokenCache {
             .store(u64::MAX, AtomicOrdering::Release);
         let mut earliest = u64::MAX;
         self.tokens.retain(|_, slot| {
-            slot.retain(|t| !self.is_past(t.not_after, now));
+            slot.retain(|t| !self.is_past(t.token.not_after, now));
             for t in slot.iter() {
-                earliest = earliest.min(t.not_after);
+                earliest = earliest.min(t.token.not_after);
             }
             !slot.is_empty()
         });
@@ -2573,7 +2639,7 @@ mod tests {
             .tokens
             .entry((*foreign_subject.entity_id().as_bytes(), channel))
             .or_default()
-            .push(token);
+            .push(CachedToken::unverified(token));
 
         // The cache slot exists for foreign_subject, but the inner
         // token's signed `subject` is real_subject. Check must
@@ -3935,7 +4001,11 @@ mod tests {
             .get(&(*subject.entity_id().as_bytes(), 42 as ChannelHash))
             .unwrap();
         assert_eq!(slot.value().len(), 1, "still one token in slot");
-        assert_eq!(slot.value()[0].nonce, 9999, "refresh replaced the token");
+        assert_eq!(
+            slot.value()[0].token.nonce,
+            9999,
+            "refresh replaced the token"
+        );
     }
 
     /// Within a single slot, novel scope bitfields stack up to
@@ -4004,7 +4074,7 @@ mod tests {
             slot_after
                 .value()
                 .iter()
-                .all(|t| t.scope.bits() != novel_scope_bits),
+                .all(|t| t.token.scope.bits() != novel_scope_bits),
             "the dropped scope must not be present in the slot",
         );
 
@@ -4023,10 +4093,10 @@ mod tests {
         let refreshed = slot_after_refresh
             .value()
             .iter()
-            .find(|t| t.scope.bits() == 0x10_0000)
+            .find(|t| t.token.scope.bits() == 0x10_0000)
             .expect("scope 0x10_0000 must still be present");
         assert_eq!(
-            refreshed.nonce, 1111,
+            refreshed.token.nonce, 1111,
             "refresh-of-existing-scope must succeed at cap"
         );
     }
@@ -4045,7 +4115,9 @@ mod tests {
             let mut t = template.clone();
             t.channel_hash = ch;
             t.not_after = not_after;
-            cache.tokens.insert((*subject.as_bytes(), ch), vec![t]);
+            cache
+                .tokens
+                .insert((*subject.as_bytes(), ch), vec![CachedToken::unverified(t)]);
         };
         let cap = MAX_TOKEN_SLOTS as ChannelHash;
         fill(0, now - 30); // past, but within the skew
@@ -4128,7 +4200,7 @@ mod tests {
             t.channel_hash = ch as ChannelHash;
             cache.tokens.insert(
                 (*subject.entity_id().as_bytes(), ch as ChannelHash),
-                vec![t],
+                vec![CachedToken::unverified(t)],
             );
         }
         assert_eq!(cache.tokens.len(), prefill);
@@ -4367,5 +4439,69 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    /// (perf audit 75) The cache decides a cached token's signature once, and
+    /// still checks its window on every lookup.
+    #[test]
+    fn a_cached_tokens_signature_is_decided_once_and_its_window_every_time() {
+        let issuer = EntityKeypair::generate();
+        let subject = EntityKeypair::generate();
+        let who = subject.entity_id();
+        let decided = |cache: &TokenCache, channel: ChannelHash| {
+            cache.tokens.get(&(*who.as_bytes(), channel)).expect("slot")[0]
+                .signature_ok
+                .get()
+                .copied()
+        };
+        let token =
+            PermissionToken::issue(&issuer, who.clone(), TokenScope::PUBLISH, 0xAB, 3600, 0);
+
+        // Stored unverified: the first lookup decides, and keeps the answer.
+        let cache = TokenCache::new();
+        cache.insert_unchecked(token.clone());
+        assert_eq!(decided(&cache, 0xAB), None);
+        assert_eq!(
+            cache
+                .candidates_for_action(who, TokenScope::PUBLISH, 0xAB)
+                .len(),
+            1
+        );
+        assert_eq!(decided(&cache, 0xAB), Some(true));
+        assert!(cache.check(who, TokenScope::PUBLISH, 0xAB).is_ok());
+
+        // Stored through `insert`, which verified it: already decided.
+        let verified = TokenCache::new();
+        verified.insert(token).expect("valid");
+        assert_eq!(decided(&verified, 0xAB), Some(true));
+
+        // A forged token is refused by the first lookup and every later one.
+        let mut forged =
+            PermissionToken::issue(&issuer, who.clone(), TokenScope::PUBLISH, 0xCD, 3600, 0);
+        forged.signature[0] ^= 1;
+        cache.insert_unchecked(forged);
+        for _ in 0..2 {
+            assert!(cache.check(who, TokenScope::PUBLISH, 0xCD).is_err());
+            assert!(cache
+                .candidates_for_action(who, TokenScope::PUBLISH, 0xCD)
+                .is_empty());
+            assert!(cache
+                .get_for_action(who, TokenScope::PUBLISH, 0xCD)
+                .is_none());
+        }
+        assert_eq!(decided(&cache, 0xCD), Some(false));
+
+        // A correctly signed token past its window is refused although its
+        // signature was decided at insert.
+        let mut expired =
+            PermissionToken::issue(&issuer, who.clone(), TokenScope::PUBLISH, 0xEF, 1, 0);
+        expired.not_after = 0;
+        expired.signature = issuer.sign(&expired.signed_payload()).to_bytes();
+        cache.insert(expired).expect("the signature verifies");
+        assert_eq!(decided(&cache, 0xEF), Some(true));
+        assert!(cache.check(who, TokenScope::PUBLISH, 0xEF).is_err());
+        assert!(cache
+            .candidates_for_action(who, TokenScope::PUBLISH, 0xEF)
+            .is_empty());
     }
 }
