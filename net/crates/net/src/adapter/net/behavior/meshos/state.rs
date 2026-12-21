@@ -562,6 +562,47 @@ impl MeshOsState {
         }
     }
 
+    /// Forget daemons that stopped at least `retention` ago. Without this
+    /// every daemon ever registered here stayed, and each tick scanned
+    /// and published all of them.
+    ///
+    /// Kept regardless of age:
+    /// - a daemon this node is meant to run: reconcile restarts it, and
+    ///   its crash history paces that;
+    /// - one whose restart gate is still closed;
+    /// - one with no exit or crash on record, which may be running with
+    ///   its `Started` signal lost;
+    /// - everything during a maintenance window, whose exit waits for
+    ///   the daemons the drain stopped.
+    pub(crate) fn forget_stopped_daemons(
+        &mut self,
+        desired: &DesiredState,
+        this_node: NodeId,
+        now: Instant,
+        retention: Duration,
+    ) {
+        if !matches!(
+            self.local_maintenance,
+            MaintenanceState::Active | MaintenanceState::Recovery { .. }
+        ) {
+            return;
+        }
+        let applied_backoffs = &mut self.applied_backoffs;
+        self.daemons.retain(|daemon, status| {
+            let expired = status.lifecycle == DaemonLifecycle::Stopped
+                && status
+                    .last_exit
+                    .max(status.last_crash)
+                    .is_some_and(|at| now.saturating_duration_since(at) >= retention)
+                && status.backoff.state().is_admissible(now)
+                && desired.effective_daemon_intent(daemon, this_node) != Some(DaemonIntent::Run);
+            if expired {
+                applied_backoffs.remove(daemon);
+            }
+            !expired
+        });
+    }
+
     /// Clear an expired cluster-wide freeze. Idempotent — does
     /// nothing if no freeze is in effect or the freeze still has
     /// time remaining.
@@ -1472,6 +1513,77 @@ mod tests {
         ));
         // Applied-backoffs record should be cleared too.
         assert!(!state.applied_backoffs.contains_key(&d));
+    }
+
+    /// Audit issue 81: a stopped daemon is forgotten once its retention
+    /// passes, and only then, and only when nothing still needs it.
+    #[test]
+    fn a_stopped_daemon_is_forgotten_after_its_retention() {
+        const THIS_NODE: NodeId = 42;
+        const RETENTION: Duration = Duration::from_secs(300);
+        let named = |id: u64| DaemonRef {
+            id,
+            name: format!("d{id}"),
+        };
+        let base = Instant::now();
+        let mut state = MeshOsState::default();
+        let mut desired = DesiredState::default();
+        let started = DaemonLifecycleSignal::Started { at: base };
+        let exited = DaemonLifecycleSignal::ExitedCleanly { at: base };
+        let crashed = DaemonLifecycleSignal::Crashed {
+            at: base,
+            reason: "boom".into(),
+        };
+        let sick = DaemonLifecycleSignal::HealthChanged {
+            at: base,
+            health: DaemonHealth::Unhealthy,
+        };
+        let mut signal = |id: u64, signals: &[&DaemonLifecycleSignal]| {
+            for s in signals {
+                state.apply_daemon(&named(id), s);
+            }
+        };
+        signal(1, &[&started, &exited]);
+        signal(2, &[&started, &crashed]);
+        signal(3, &[&started]); // running
+        signal(4, &[&started, &exited]); // meant to run here
+        signal(5, &[&started, &exited]); // meant to run on another node
+        signal(6, &[&sick]); // no exit on record
+        signal(7, &[&crashed; 5]); // crash-looping
+        for (id, node) in [(4, None), (5, Some(THIS_NODE + 1))] {
+            desired.apply_daemon_intent(&DaemonIntentUpdate {
+                daemon: named(id),
+                intent: DaemonIntent::Run,
+                node,
+            });
+        }
+        state.applied_backoffs.insert(named(2), base);
+        let ids = |state: &MeshOsState| {
+            let mut ids: Vec<u64> = state.daemons.keys().map(|d| d.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        let early = base + RETENTION - Duration::from_millis(1);
+        state.forget_stopped_daemons(&desired, THIS_NODE, early, RETENTION);
+        assert_eq!(ids(&state), [1, 2, 3, 4, 5, 6, 7], "inside the retention");
+
+        // A retention shorter than the crash-loop cooldown leaves 7's
+        // gate closed when the others expire.
+        let retention = Duration::from_secs(120);
+        let due = base + retention;
+        state.local_maintenance = MaintenanceState::ExitingMaintenance { since: base };
+        state.forget_stopped_daemons(&desired, THIS_NODE, due, retention);
+        assert_eq!(ids(&state).len(), 7, "a maintenance window keeps all");
+
+        state.local_maintenance = MaintenanceState::Active;
+        state.forget_stopped_daemons(&desired, THIS_NODE, due, retention);
+        assert_eq!(ids(&state), [3, 4, 6, 7]);
+        assert!(state.applied_backoffs.is_empty());
+
+        let cooled = base + RETENTION;
+        state.forget_stopped_daemons(&desired, THIS_NODE, cooled, retention);
+        assert_eq!(ids(&state), [3, 4, 6], "7 goes once its cooldown ends");
     }
 
     #[test]

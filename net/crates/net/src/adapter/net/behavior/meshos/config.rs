@@ -54,6 +54,12 @@ pub struct MeshOsConfig {
 
     /// Phase D-1 — continuous-rebalance scoring tunables.
     pub scheduler: super::scheduler::SchedulerConfig,
+
+    /// How long a stopped daemon stays in the snapshot after its last
+    /// exit or crash. Default 5 min. Past it the loop forgets the
+    /// daemon, unless this node is meant to run it, it is still held
+    /// back by a restart backoff, or a maintenance window is open.
+    pub stopped_daemon_retention: Duration,
 }
 
 impl Default for MeshOsConfig {
@@ -67,6 +73,7 @@ impl Default for MeshOsConfig {
             locality: LocalityConfig::default(),
             maintenance: MaintenanceConfig::default(),
             scheduler: super::scheduler::SchedulerConfig::default(),
+            stopped_daemon_retention: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -117,6 +124,12 @@ impl MeshOsConfig {
     /// Override the scheduler tunables.
     pub fn with_scheduler(mut self, scheduler: super::scheduler::SchedulerConfig) -> Self {
         self.scheduler = scheduler;
+        self
+    }
+
+    /// Override how long a stopped daemon stays in the snapshot.
+    pub fn with_stopped_daemon_retention(mut self, retention: Duration) -> Self {
+        self.stopped_daemon_retention = retention;
         self
     }
 }

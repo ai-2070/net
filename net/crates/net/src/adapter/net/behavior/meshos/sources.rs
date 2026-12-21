@@ -241,6 +241,7 @@ mod tests {
             locality: Default::default(),
             maintenance: Default::default(),
             scheduler: Default::default(),
+            ..Default::default()
         }
     }
 
