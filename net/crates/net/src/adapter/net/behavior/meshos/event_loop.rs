@@ -949,6 +949,14 @@ impl MeshOsLoop {
                     // it through the same `apply` path so the
                     // `last_tick` fold field updates uniformly.
                     self.apply(&MeshOsEvent::Tick);
+                    if let Some(now) = self.actual.last_tick {
+                        self.actual.forget_stopped_daemons(
+                            &self.desired,
+                            self.config.this_node,
+                            now,
+                            self.config.stopped_daemon_retention,
+                        );
+                    }
                     // Pull-via-tick probes — folded BEFORE
                     // reconcile so the reconcile pass sees the
                     // latest samples in this tick window.
@@ -2011,6 +2019,7 @@ pub(crate) fn fast_test_config() -> MeshOsConfig {
         locality: Default::default(),
         maintenance: Default::default(),
         scheduler: Default::default(),
+        ..Default::default()
     }
 }
 

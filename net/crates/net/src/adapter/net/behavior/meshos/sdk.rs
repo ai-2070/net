@@ -491,11 +491,11 @@ impl MeshOsDaemonHandle {
     }
 
     /// Rebuild the metadata view from the runtime's latest
-    /// snapshot. Cheap — one `ArcSwap::load_full` plus a `BTreeMap`
-    /// clone of the peer entries.
+    /// snapshot. Cheap — one `ArcSwap` load plus a `BTreeMap` clone of
+    /// the peer entries; the snapshot's daemons are not copied.
     pub fn refresh_metadata(&mut self) -> &MetadataView {
-        let snap = self.runtime_snapshot_reader.read();
-        let maint = match snap.local_maintenance {
+        let snap = self.runtime_snapshot_reader.load();
+        let maint = match snap.local_maintenance.clone() {
             super::snapshot::MaintenanceStateSnapshot::Active => MaintenanceStateView::Active,
             super::snapshot::MaintenanceStateSnapshot::EnteringMaintenance {
                 since_ms,
@@ -522,7 +522,7 @@ impl MeshOsDaemonHandle {
             daemon_id: self.daemon_id,
             daemon_name: self.daemon_name.clone(),
             maintenance_state: maint,
-            peers: snap.peers,
+            peers: snap.peers.clone(),
         };
         &self.metadata
     }
@@ -812,13 +812,14 @@ impl MeshOsDaemonSdk {
             .register(host)
             .map_err(SdkError::from)?;
         let control_rx = self.router.register(daemon_id, self.control_capacity);
-        let snap = self.runtime.snapshot();
+        // Only the peers: a full clone copies every daemon on the node.
+        let peers = self.runtime.snapshot_reader().load().peers.clone();
         let metadata = MetadataView {
             node_id: self.runtime_this_node(),
             daemon_id,
             daemon_name: daemon_name.clone(),
             maintenance_state: MaintenanceStateView::Active,
-            peers: snap.peers,
+            peers,
         };
         Ok(MeshOsDaemonHandle {
             daemon_id,
@@ -1251,6 +1252,37 @@ mod tests {
             registry.unregister(daemon_id),
             Err(DaemonError::NotFound(_))
         ));
+        let _ = sdk.shutdown().await;
+    }
+
+    /// Audit issue 81: the loop forgets a daemon once its retention
+    /// passes, so the snapshot stops growing with every registration.
+    #[tokio::test]
+    async fn an_unregistered_daemon_leaves_the_snapshot() {
+        async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+            for _ in 0..500 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out: {what}");
+        }
+        let config = fast_config().with_stopped_daemon_retention(Duration::from_millis(50));
+        let sdk = MeshOsDaemonSdk::start(config, Arc::new(LoggingDispatcher::new()));
+        let register = |name| {
+            let (daemon, _) = NoopDaemon::new(name);
+            let kp = EntityKeypair::generate();
+            let id = kp.origin_hash();
+            (id, sdk.register_daemon(Box::new(daemon), kp).unwrap())
+        };
+        let (kept_id, _kept) = register("kept");
+        let (gone_id, gone) = register("gone");
+        let seen = |id: u64| sdk.runtime().snapshot().daemons.contains_key(&id);
+        wait_for("both appear", || seen(kept_id) && seen(gone_id)).await;
+        drop(gone);
+        wait_for("the stopped daemon is forgotten", || !seen(gone_id)).await;
+        assert!(seen(kept_id), "a running daemon stays");
         let _ = sdk.shutdown().await;
     }
 
