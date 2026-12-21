@@ -146,6 +146,15 @@ pub struct Shard {
     /// from a routing table taken before the removal still reaches this
     /// object, and must not push into a ring nobody drains again.
     retired: bool,
+    /// The drain worker found this shard empty and is waiting on
+    /// `drain_wake` (perf audit 84). Set and cleared under the shard
+    /// mutex, like every push, so a push cannot land between the worker's
+    /// empty pop and its wait without seeing the flag.
+    drain_parked: bool,
+    /// Wakes the parked drain worker. One permit: a push that lands after
+    /// the worker released the mutex but before it began to wait is not
+    /// lost.
+    drain_wake: Arc<tokio::sync::Notify>,
 }
 
 impl Shard {
@@ -160,6 +169,8 @@ impl Shard {
             capacity,
             metrics_sample_phase: 0,
             retired: false,
+            drain_parked: false,
+            drain_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -174,6 +185,8 @@ impl Shard {
             capacity,
             metrics_sample_phase: 0,
             retired: false,
+            drain_parked: false,
+            drain_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -236,6 +249,7 @@ impl Shard {
 
         match self.ring_buffer.try_push(event) {
             Ok(()) => {
+                self.wake_drain();
                 self.counters
                     .events_ingested
                     .fetch_add(1, AtomicOrdering::Relaxed);
@@ -294,6 +308,7 @@ impl Shard {
 
         match self.ring_buffer.try_push(event) {
             Ok(()) => {
+                self.wake_drain();
                 self.counters
                     .events_ingested
                     .fetch_add(1, AtomicOrdering::Relaxed);
@@ -332,6 +347,28 @@ impl Shard {
             collector.record_buffer_len(self.ring_buffer.len());
         }
         out
+    }
+
+    /// Drain side: record that the drain worker found this shard empty and
+    /// return what wakes it (perf audit 84). `None` for a retired shard,
+    /// which no push will ever wake: its worker polls until the shard is
+    /// unmapped.
+    pub fn park_drain(&mut self) -> Option<Arc<tokio::sync::Notify>> {
+        if self.retired {
+            return None;
+        }
+        self.drain_parked = true;
+        Some(self.drain_wake.clone())
+    }
+
+    /// Wake the drain worker if it is parked: after every successful push,
+    /// and on shutdown.
+    #[inline]
+    pub fn wake_drain(&mut self) {
+        if self.drain_parked {
+            self.drain_parked = false;
+            self.drain_wake.notify_one();
+        }
     }
 
     /// Pop a batch of events into a caller-owned buffer.
@@ -962,6 +999,15 @@ impl ShardManager {
         })
     }
 
+    /// Wake every parked drain worker (perf audit 84): shutdown raises
+    /// its flag and then calls this, so no worker sleeps through it.
+    pub fn wake_drains(&self) {
+        let table = self.table.load();
+        for shard in table.shards.iter() {
+            shard.lock().wake_drain();
+        }
+    }
+
     /// Returns true if every shard's ring buffer is empty.
     ///
     /// Cheaper than `shard_ids()` + repeated `with_shard`: loads the
@@ -1328,6 +1374,33 @@ pub fn rotating_shard(start: u16, offset: u16, shards: u16) -> u16 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Perf audit 84: a parked drain worker is woken by the next push, even
+    /// one that lands before it starts to wait, and a retired shard does not
+    /// park.
+    #[tokio::test]
+    async fn a_push_wakes_the_parked_drain_worker() {
+        let mut shard = Shard::new(0, 64);
+        let wake = shard.park_drain().expect("a live shard parks");
+        // The push lands after the park and before the wait begins.
+        shard.try_push(json!({"i": 1})).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified())
+            .await
+            .expect("the push woke the worker");
+
+        // A push with nobody parked stores no wake-up for later.
+        shard.try_push(json!({"i": 2})).unwrap();
+        let wake = shard.park_drain().unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), wake.notified())
+                .await
+                .is_err(),
+            "nothing to wake for"
+        );
+
+        shard.retired = true;
+        assert!(shard.park_drain().is_none());
+    }
 
     /// A sweep must visit every shard exactly once, from any start.
     /// That is the whole property the rotation buys: without it a busy
