@@ -538,9 +538,13 @@ type InboundQueues = Arc<DashMap<u16, SegQueue<StoredEvent>>>;
 /// Expired entries are garbage-collected on a periodic schedule rather
 /// than on every check, so a sustained flood from many distinct sources
 /// doesn't pay an O(n) sweep per packet.
-pub(crate) struct HandshakePacer {
+///
+/// A source is a [`transport::PeerAddr`] by default. The routed responder
+/// keys by the initiator's routing id instead: its datagrams all come from
+/// the relay that forwarded them.
+pub(crate) struct HandshakePacer<K = transport::PeerAddr> {
     /// Per-source `(count_in_window, window_start)`.
-    entries: std::collections::HashMap<transport::PeerAddr, (u32, std::time::Instant)>,
+    entries: std::collections::HashMap<K, (u32, std::time::Instant)>,
     /// Maximum attempts per source within `window`.
     max_per_window: u32,
     /// Maximum admissions per `window` across all sources that have
@@ -565,7 +569,7 @@ pub(crate) struct HandshakePacer {
     sweeps: u64,
 }
 
-impl HandshakePacer {
+impl<K: std::hash::Hash + Eq> HandshakePacer<K> {
     /// Datagrams one source may buy Noise work with per
     /// [`Self::DEFAULT_WINDOW`].
     ///
@@ -650,7 +654,7 @@ impl HandshakePacer {
     ///
     /// See the type doc for why an over-budget source is throttled
     /// against a shared reserve rather than dropped outright.
-    pub(crate) fn check_and_record(&mut self, source: transport::PeerAddr) -> bool {
+    pub(crate) fn check_and_record(&mut self, source: K) -> bool {
         let now = std::time::Instant::now();
         // Amortized GC: only run the O(n) `retain` sweep when one
         // of two thresholds trips:

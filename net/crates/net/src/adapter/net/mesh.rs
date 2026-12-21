@@ -3137,6 +3137,9 @@ struct DispatchCtx {
     /// In-flight initiator handshakes; dispatch completes them when a
     /// matching routed msg2 arrives.
     pending_handshakes: Arc<DashMap<u64, PendingHandshake>>,
+    /// See `MeshNode::routed_handshake_pacer`.
+    routed_handshake_pacer: Arc<parking_lot::Mutex<super::HandshakePacer<u64>>>,
+    routed_handshakes_paced: Arc<AtomicU64>,
     /// Unproven routed handshakes held while their incumbent is probed
     /// (NHS-02), keyed by the claimed peer id. See
     /// [`MeshNode::hold_for_probe`].
@@ -15121,6 +15124,11 @@ pub struct MeshNode {
     /// are only ever reached through `&self`, and the node already
     /// lives behind an `Arc`.
     responder_handshakes_paced: AtomicU64,
+    /// Paces the cryptography of routed handshakes, keyed by the
+    /// initiator's routing id (see [`MeshNode::routed_handshakes_paced`]).
+    routed_handshake_pacer: Arc<parking_lot::Mutex<super::HandshakePacer<u64>>>,
+    /// Routed handshake packets the pacer dropped.
+    routed_handshakes_paced: Arc<AtomicU64>,
     /// Rate limiter shared by every `accept()` on this node, matching
     /// `NetAdapter`'s process-lifetime pacer.
     ///
@@ -17531,6 +17539,10 @@ impl MeshNode {
             pending_direct_initiators,
             responder_handshakes_drained: AtomicU64::new(0),
             responder_handshakes_paced: AtomicU64::new(0),
+            routed_handshake_pacer: Arc::new(parking_lot::Mutex::new(
+                super::HandshakePacer::with_defaults(),
+            )),
+            routed_handshakes_paced: Arc::new(AtomicU64::new(0)),
             handshake_pacer: parking_lot::Mutex::new(super::HandshakePacer::with_defaults()),
             proximity_graph,
             peer_transitions: PeerTransitions::new(),
@@ -28429,6 +28441,14 @@ impl MeshNode {
         self.responder_handshakes_paced.load(Ordering::Relaxed)
     }
 
+    /// Routed handshake packets dropped before any Noise work, because
+    /// their initiator routing id had spent its budget and the shared
+    /// reserve was spent too, or the node-wide ceiling was. The same
+    /// budgets as [`Self::responder_handshakes_paced`], counted apart.
+    pub fn routed_handshakes_paced(&self) -> u64 {
+        self.routed_handshakes_paced.load(Ordering::Relaxed)
+    }
+
     /// Number of connected peers.
     pub fn peer_count(&self) -> usize {
         self.peers.len()
@@ -31641,6 +31661,8 @@ impl MeshNode {
             #[cfg(feature = "dataforts")]
             blob_transfer_engine: self.blob_transfer_engine.clone(),
             pending_handshakes: self.pending_handshakes.clone(),
+            routed_handshake_pacer: self.routed_handshake_pacer.clone(),
+            routed_handshakes_paced: self.routed_handshakes_paced.clone(),
             pending_replacements: self.pending_replacements.clone(),
             probe_rounds: self.probe_rounds.clone(),
             probe_window: SESSION_PROBE_WINDOW
@@ -33857,7 +33879,7 @@ impl MeshNode {
                     // Routed handshake arrival. Strip routing header and
                     // hand to the responder/msg2 dispatcher.
                     if parsed.header.flags.is_handshake() {
-                        Self::handle_routed_handshake(&parsed, &routing_header, source, ctx);
+                        Self::schedule_routed_handshake(parsed, routing_header, source, ctx);
                         return;
                     }
                     // PERF_AUDIT §2.4 — O(1) reverse-index lookup
@@ -34409,6 +34431,46 @@ impl MeshNode {
             } else {
                 ctx.protected_relay_stats.record_forwarded();
             }
+        });
+    }
+
+    /// Pace a routed handshake packet, then hand it to
+    /// [`Self::handle_routed_handshake`] on a task of its own.
+    ///
+    /// The receive task does neither the Noise work (two Diffie-Hellman
+    /// operations to read a msg1, more to answer it) nor the Ed25519
+    /// signature: some 150–200 µs a handshake, during which no other
+    /// packet was read. Nothing paced it either, so anyone with the PSK
+    /// could buy that much of every node's receive task per datagram, and
+    /// anyone without it 40–60 µs per forged one.
+    ///
+    /// Paced per initiator routing id: every routed packet comes from the
+    /// relay that forwarded it, so the source address would pace all of a
+    /// relay's initiators as one. The id is the sender's claim, so a flood
+    /// that varies it walks past the per-initiator budget, and only the
+    /// pacer's aggregate ceiling bounds it.
+    fn schedule_routed_handshake(
+        parsed: ParsedPacket,
+        routing_header: RoutingHeader,
+        source: PeerAddr,
+        ctx: &DispatchCtx,
+    ) {
+        let initiator = u64::from(routing_header.src_id);
+        if !ctx
+            .routed_handshake_pacer
+            .lock()
+            .check_and_record(initiator)
+        {
+            ctx.routed_handshakes_paced.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                initiator = format!("{initiator:#x}"),
+                "routed handshake: dropping a packet from a rate-limited initiator"
+            );
+            return;
+        }
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            Self::handle_routed_handshake(&parsed, &routing_header, source, &ctx);
         });
     }
 
@@ -59050,9 +59112,9 @@ impl MeshNode {
     /// Re-exported from the pacer rather than restated, so this,
     /// `NetAdapter`'s responder, and the tests that witness them all
     /// read one definition.
-    pub const RESPONDER_HANDSHAKE_BURST: u32 = super::HandshakePacer::DEFAULT_BURST;
+    pub const RESPONDER_HANDSHAKE_BURST: u32 = <super::HandshakePacer>::DEFAULT_BURST;
     /// Window for [`Self::RESPONDER_HANDSHAKE_BURST`].
-    pub const RESPONDER_HANDSHAKE_PACE_WINDOW: Duration = super::HandshakePacer::DEFAULT_WINDOW;
+    pub const RESPONDER_HANDSHAKE_PACE_WINDOW: Duration = <super::HandshakePacer>::DEFAULT_WINDOW;
 
     async fn handshake_responder(
         &self,
@@ -66752,6 +66814,55 @@ mod routed_replacement_tests {
 
     fn session_of(node: &MeshNode, peer: u64) -> Option<u64> {
         node.peers.get(&peer).map(|p| p.session.session_id())
+    }
+
+    /// A routed msg1 from `claimed`, as the receive task gets it.
+    fn routed_msg1(node: &MeshNode, claimed: u64) -> (ParsedPacket, RoutingHeader) {
+        let prologue = handshake_prologue(routing_id(claimed), routing_id(node.node_id));
+        let mut noise =
+            NoiseHandshake::initiator_with_prologue(&PSK, &node.static_keypair.public, &prologue)
+                .unwrap();
+        let msg1 = noise
+            .write_message(&encode_routed_msg1(claimed, None))
+            .unwrap();
+        let source = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        let inner = PacketBuilder::new(&[0u8; 32], 0).build_handshake(&msg1);
+        let parsed = ParsedPacket::parse(inner, source).expect("handshake packet parses");
+        let header = RoutingHeader::new(node.node_id, claimed as u32, DEFAULT_HANDSHAKE_TTL);
+        (parsed, header)
+    }
+
+    /// Issue 64: routed handshakes are paced per initiator before any Noise
+    /// work, and the work is done off the receive task. One initiator gets
+    /// its own budget and the shared reserve; past them it is dropped, and
+    /// another initiator still gets in.
+    #[tokio::test]
+    async fn routed_handshakes_are_paced_and_answered_off_the_receive_task() {
+        let node = responder(None).await;
+        let ctx = node.dispatch_ctx();
+        let source = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        let sent = 60;
+        for _ in 0..sent {
+            let (parsed, header) = routed_msg1(&node, PEER);
+            MeshNode::schedule_routed_handshake(parsed, header, source, &ctx);
+        }
+        let admitted = <crate::adapter::net::HandshakePacer>::DEFAULT_BURST
+            + <crate::adapter::net::HandshakePacer>::DEFAULT_OVER_BUDGET_RESERVE;
+        assert_eq!(node.routed_handshakes_paced(), u64::from(sent - admitted));
+        assert!(
+            session_of(&node, PEER).is_none(),
+            "the receive task installs nothing itself"
+        );
+
+        let other = 0x0A11_C000_0000_0002;
+        let (parsed, header) = routed_msg1(&node, other);
+        MeshNode::schedule_routed_handshake(parsed, header, source, &ctx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while session_of(&node, other).is_none() || session_of(&node, PEER).is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "not answered");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(node.routed_handshakes_paced(), u64::from(sent - admitted));
     }
 
     /// The proof the holder of `node`'s session with `peer` would send.
