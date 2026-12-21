@@ -60,7 +60,7 @@ export interface CallOptions {
   deadlineMs?: number
   /**
    * Streaming-only: initial credit window for per-streaming-
-   * response flow control. `undefined` → unbounded.
+   * response flow control. `undefined` → 64 chunks.
    */
   streamWindowInitial?: number
   /**

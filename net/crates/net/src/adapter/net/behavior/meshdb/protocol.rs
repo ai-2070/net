@@ -196,6 +196,16 @@ pub enum MeshDbRequest {
         /// is in flight.
         call_id: u64,
     },
+    /// The caller has read `batches` more result batches of the call,
+    /// so the server may send that many more. Only to a server that
+    /// announces `MESHDB_STREAM_TAG`: one from before it fails to
+    /// decode the frame.
+    Grant {
+        /// The call the batches were read from.
+        call_id: u64,
+        /// How many.
+        batches: u32,
+    },
 }
 
 /// Executor → caller streaming response.
@@ -467,6 +477,17 @@ mod tests {
     fn request_cancel_round_trips_with_no_extra_payload() {
         // Cancel mirrors nRPC: empty beyond the call_id.
         let req = MeshDbRequest::Cancel { call_id: 99 };
+        let bytes = postcard::to_allocvec(&req).expect("encode");
+        let decoded: MeshDbRequest = postcard::from_bytes(&bytes).expect("decode");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn request_grant_round_trips() {
+        let req = MeshDbRequest::Grant {
+            call_id: 5,
+            batches: 31,
+        };
         let bytes = postcard::to_allocvec(&req).expect("encode");
         let decoded: MeshDbRequest = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(decoded, req);
