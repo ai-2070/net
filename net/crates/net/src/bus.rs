@@ -1648,6 +1648,9 @@ impl EventBus {
     /// the gate holds nothing, and a later call resumes it against the
     /// same deadline.
     async fn start_teardown(&self) {
+        // The flag is up (both callers raise it first): wake the drain
+        // workers parked on an empty shard so they see it.
+        self.shard_manager.wake_drains();
         if self.teardown.is_started() {
             return;
         }
@@ -2165,6 +2168,7 @@ impl Drop for EventBus {
         // opened a path where `Drop` overlaps an in-flight
         // `try_enter_ingest`.
         self.shutdown.store(true, AtomicOrdering::SeqCst);
+        self.shard_manager.wake_drains();
         // Also release the drain-finalize gate so any drain worker
         // already parked waiting for it can proceed and exit. Without
         // this, drop-without-shutdown leaves drain workers blocked on
@@ -2823,6 +2827,10 @@ fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
 /// unreached.
 const DRAIN_FINALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Longest a parked drain worker waits without a push or a wake: a bound on
+/// anything that should have woken it and did not, not a poll interval.
+const DRAIN_PARK_FALLBACK: Duration = Duration::from_millis(250);
+
 /// Spawn a drain worker for a single shard.
 ///
 /// Uses a scratch `Vec` + `pop_batch_into` so the per-cycle
@@ -2959,20 +2967,30 @@ fn spawn_drain_worker_for_shard(
                 break;
             }
 
-            // Drain events from ring buffer.
+            // Drain events from ring buffer. An empty shard parks its
+            // worker in the same critical section as the pop, so the next
+            // push, which takes that lock too, is certain to see it.
             let popped = shard_manager.with_shard(shard_id, |shard| {
-                shard.pop_batch_into(&mut scratch, STEADY_BATCH)
+                let n = shard.pop_batch_into(&mut scratch, STEADY_BATCH);
+                (n, if n == 0 { shard.park_drain() } else { None })
             });
 
             match popped {
-                Some(0) => {
-                    // No events — yield briefly. The 100μs sleep is deliberate:
-                    // this is a latency-first system where the drain loop is the
-                    // hot path. Longer backoff would add milliseconds of latency
-                    // to the first event after a quiet period, violating the
-                    // sub-microsecond design target. The CPU cost of 100μs polling
-                    // is acceptable for a system that processes 10M+ events/sec.
-                    tokio::time::sleep(Duration::from_micros(100)).await;
+                Some((0, Some(wake))) => {
+                    // No events: wait for the next push (perf audit 84). This
+                    // used to be a "100 µs" sleep, which tokio rounds up to
+                    // its 1 ms tick and Windows timers to ~15 ms — so it cost
+                    // ~830 idle wakeups a second per shard on Linux and added
+                    // that much to the first event after a quiet period. A
+                    // push wakes the worker at once; shutdown wakes it through
+                    // `ShardManager::wake_drains`. The fallback only bounds a
+                    // wait that something else should already have ended.
+                    let _ = tokio::time::timeout(DRAIN_PARK_FALLBACK, wake.notified()).await;
+                }
+                Some((0, None)) => {
+                    // A retired shard: nothing will be pushed, and the worker
+                    // exits once it is unmapped.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 Some(_) => {
                     let batch = std::mem::replace(&mut scratch, Vec::with_capacity(STEADY_BATCH));
@@ -5066,10 +5084,24 @@ mod tests {
             .without_scaling()
             .build()
             .unwrap();
+        // The adapter's flush is the ordering point: teardown reads its
+        // reconciliation counters only after `flush` returns, and on the
+        // paused clock this flush's sleep cannot end until the test stops
+        // yielding and awaits the shutdown. So the stranded producer below
+        // always completes before the reconciliation reads. Without it the
+        // test depended on teardown not finishing within a handful of
+        // yields, which a drain worker woken at once by shutdown (perf
+        // audit 84) does not honour.
         let bus = Arc::new(
-            EventBus::new_with_adapter(config, Box::new(crate::adapter::NoopAdapter::new()))
-                .await
-                .unwrap(),
+            EventBus::new_with_adapter(
+                config,
+                Box::new(StagedAdapter::new(
+                    std::time::Duration::from_secs(1),
+                    std::time::Duration::ZERO,
+                )),
+            )
+            .await
+            .unwrap(),
         );
 
         // Stage one "stranded" in-flight ingest. Real producers
