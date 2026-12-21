@@ -20,7 +20,7 @@
 //! Owner-scope denials and other application errors are **not** retried — they
 //! are deterministic answers, not transient failures.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::{self, StreamExt};
-use net_sdk::capabilities::CapabilityFilter;
+use net_sdk::capabilities::{CapabilityFilter, CapabilitySet};
 use net_sdk::mesh::Mesh;
 use net_sdk::mesh_rpc::{CallOptions, RpcError};
 use serde_json::Value;
@@ -90,6 +90,25 @@ const HEARD_WITHIN: Duration = Duration::from_secs(2);
 /// The most described tools remembered.
 const MAX_DESCRIBED: usize = 1_024;
 
+/// How long `search` may reuse a provider's catalog while its announcement
+/// stays the same. It bounds what an announcement does not say: a tool's
+/// title, version and output schema, and which tools the provider shows us.
+const CATALOG_TTL: Duration = Duration::from_secs(5 * 60);
+/// How recently a provider must have been heard from for `search` to reuse
+/// its catalog: three heartbeats at the default interval, so an idle provider
+/// qualifies. A dead one is listed for at most this much longer; listing runs
+/// nothing, and an invoke has its own check ([`HEARD_WITHIN`]).
+const LISTED_WITHIN: Duration = Duration::from_secs(15);
+
+/// A provider's whole catalog, as `search` last fetched it.
+struct Catalog {
+    tools: Arc<Vec<BridgedToolInfo>>,
+    /// What the provider was announcing just before the fetch. Any difference
+    /// since means the catalog may have changed too.
+    announced: CapabilitySet,
+    at: Instant,
+}
+
 /// A tool as its provider last described it.
 struct Described {
     info: BridgedToolInfo,
@@ -127,6 +146,9 @@ pub struct MeshGateway {
     /// cost a describe round trip first. See
     /// [`CapabilityGateway::describe_for_invoke`] on this type.
     described: parking_lot::Mutex<HashMap<(String, u64), Described>>,
+    /// `provider node -> catalog`, so that a repeated `search` does not cost
+    /// a round trip per provider. Holds only providers the last search found.
+    catalogs: parking_lot::Mutex<HashMap<u64, Catalog>>,
     /// Catalog requests sent ([`Self::catalog_requests`]).
     catalog_requests: AtomicU64,
     /// Per-attempt deadline for an invoke (default [`DEFAULT_INVOKE_TIMEOUT`]).
@@ -155,6 +177,7 @@ impl MeshGateway {
             mesh,
             fingerprints: Mutex::new(HashMap::new()),
             described: parking_lot::Mutex::new(HashMap::new()),
+            catalogs: parking_lot::Mutex::new(HashMap::new()),
             catalog_requests: AtomicU64::new(0),
             invoke_timeout: DEFAULT_INVOKE_TIMEOUT,
             trust_equivalent_providers: false,
@@ -248,6 +271,46 @@ impl MeshGateway {
         }
         described.remove(&key);
         None
+    }
+
+    /// What `node` announces now, once all of it has arrived.
+    fn announced_by(&self, node: u64) -> Option<CapabilitySet> {
+        let announced = self.mesh.capabilities_of(node)?;
+        announced.complete.then_some(announced.capabilities)
+    }
+
+    /// `node`'s catalog for `search`: the remembered one while the provider
+    /// is being heard from and announces what it did when the catalog was
+    /// fetched, else a new one. The flag says whether it was fetched now.
+    async fn catalog_for_search(
+        &self,
+        node: u64,
+    ) -> Result<(Arc<Vec<BridgedToolInfo>>, bool), GatewayError> {
+        // Read before the fetch: a change that lands during it then shows up
+        // as a difference next time.
+        let announced = self.announced_by(node);
+        if self.mesh.peer_heard_within(node, LISTED_WITHIN) {
+            if let (Some(known), Some(now)) = (self.catalogs.lock().get(&node), &announced) {
+                if known.at.elapsed() < CATALOG_TTL && known.announced == *now {
+                    return Ok((Arc::clone(&known.tools), false));
+                }
+            }
+        }
+        let fetched = self.fetch_catalog(node, &DescribeRequest::default()).await;
+        let mut catalogs = self.catalogs.lock();
+        catalogs.remove(&node);
+        let tools = Arc::new(fetched?.tools);
+        // An empty catalog is asked for again: the provider announces tools,
+        // so it may only just be starting to serve them.
+        if let (Some(announced), false) = (announced, tools.is_empty()) {
+            let entry = Catalog {
+                tools: Arc::clone(&tools),
+                announced,
+                at: Instant::now(),
+            };
+            catalogs.insert(node, entry);
+        }
+        Ok((tools, true))
     }
 
     /// Record a provider's descriptor fingerprint for later failover matching.
@@ -394,6 +457,32 @@ impl MeshGateway {
         node: u64,
         id: &CapabilityId,
     ) -> Result<CapabilityDetail, GatewayError> {
+        let described = self.fetch_described(node, id).await;
+        // The provider just answered for this tool. A remembered catalog that
+        // says otherwise is out of date, whatever is announced.
+        {
+            let mut catalogs = self.catalogs.lock();
+            let agrees = catalogs.get(&node).is_none_or(|known| {
+                let listed = known.tools.iter().find(|t| t.tool_id == id.capability);
+                listed == described.as_ref().ok()
+            });
+            if !agrees {
+                catalogs.remove(&node);
+            }
+        }
+        let info = described?;
+        // Learn this provider's contract for later failover matching.
+        self.remember_fingerprint(&id.capability, node, &info).await;
+        self.remember_described(node, &info);
+        Ok(detail_from(id, info))
+    }
+
+    /// Ask `node` for its current descriptor of `id`'s tool.
+    async fn fetch_described(
+        &self,
+        node: u64,
+        id: &CapabilityId,
+    ) -> Result<BridgedToolInfo, GatewayError> {
         let catalog = self
             .fetch_catalog(
                 node,
@@ -402,15 +491,11 @@ impl MeshGateway {
                 },
             )
             .await?;
-        let info = catalog
+        catalog
             .tools
             .into_iter()
             .find(|t| t.tool_id == id.capability)
-            .ok_or_else(|| GatewayError::NotFound(id.display()))?;
-        // Learn this provider's contract for later failover matching.
-        self.remember_fingerprint(&id.capability, node, &info).await;
-        self.remember_described(node, &info);
-        Ok(detail_from(id, info))
+            .ok_or_else(|| GatewayError::NotFound(id.display()))
     }
 
     /// Reachable providers PROVABLY interchangeable with `id`'s primary,
@@ -649,6 +734,10 @@ impl CapabilityGateway for MeshGateway {
             .mesh
             .find_nodes(&CapabilityFilter::new().require_tag(BRIDGE_PROVIDER_TAG));
         let q = query.to_lowercase();
+        {
+            let found: HashSet<u64> = providers.iter().copied().collect();
+            self.catalogs.lock().retain(|node, _| found.contains(node));
+        }
 
         // Fetch provider catalogs concurrently with bounded fan-out, so search
         // completes in ~the slowest provider's time rather than the sum — a
@@ -657,13 +746,9 @@ impl CapabilityGateway for MeshGateway {
         // `buffer_unordered`) preserves the deterministic `find_nodes` order, so
         // results are stable across runs regardless of which provider answers
         // first.
-        let catalogs: Vec<(u64, Result<DescribeResponse, GatewayError>)> = stream::iter(providers)
-            .map(|node| async move {
-                (
-                    node,
-                    self.fetch_catalog(node, &DescribeRequest::default()).await,
-                )
-            })
+        // A provider whose catalog is still good is not asked at all.
+        let catalogs: Vec<_> = stream::iter(providers)
+            .map(|node| async move { (node, self.catalog_for_search(node).await) })
             .buffered(MAX_CONCURRENT_FETCHES)
             .collect()
             .await;
@@ -676,16 +761,19 @@ impl CapabilityGateway for MeshGateway {
         // hostile provider must not abort global discovery.
         let mut discovered: Vec<(u64, BridgedToolInfo)> = Vec::new();
         for (node, result) in catalogs {
-            let Ok(catalog) = result else { continue };
-            for t in catalog.tools {
-                discovered.push((node, t));
+            let Ok((tools, fetched)) = result else {
+                continue;
+            };
+            for t in tools.iter() {
+                // Remember each provider's contract fingerprint so a later
+                // invoke can fail over only within the same proven-equivalent
+                // group. A reused catalog has been through this already, and
+                // a describe since may have learned a newer one.
+                if fetched {
+                    self.remember_fingerprint(&t.tool_id, node, t).await;
+                }
+                discovered.push((node, t.clone()));
             }
-        }
-
-        // Remember each provider's contract fingerprint so a later invoke can
-        // fail over only within the same proven-equivalent group.
-        for (node, info) in &discovered {
-            self.remember_fingerprint(&info.tool_id, *node, info).await;
         }
 
         // Collapse interchangeable providers into one logical capability each
@@ -759,6 +847,10 @@ impl CapabilityGateway for MeshGateway {
             if let Ok(primary) = parse_node(&id.provider) {
                 let key = (id.capability.clone(), primary);
                 self.described.lock().remove(&key);
+                // A tool's own error says nothing about the catalog.
+                if result.is_err() {
+                    self.catalogs.lock().remove(&primary);
+                }
             }
         }
         result

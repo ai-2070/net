@@ -150,10 +150,7 @@ async fn a_repeated_invoke_does_not_describe_again_until_something_changes() {
         )
         .await
         .expect("publish");
-    let announced = || {
-        let tag = CapabilityFilter::new().require_tag("echo");
-        caller.find_nodes(&tag).contains(&host_id)
-    };
+    let announced = || fully_announced(&caller, host_id, "echo");
     assert!(wait_until(announced, Duration::from_secs(5)).await);
 
     let gateway = MeshGateway::new(Arc::clone(&caller));
@@ -219,6 +216,84 @@ async fn a_repeated_invoke_does_not_describe_again_until_something_changes() {
     assert!(gateway.catalog_requests() > 4);
 }
 
+/// A repeated search asks a provider for its catalog once, until what the
+/// provider announces changes, or it goes quiet, or a call to it fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_search_does_not_fetch_again_until_something_changes() {
+    use net_mcp::serve::{CapabilityGateway, CapabilityId, InvokeSafety, MeshGateway};
+
+    let caller = Arc::new(build_mesh(&[0x5Eu8; 32]).await);
+    let host = Arc::new(build_mesh(&[0x5Eu8; 32]).await);
+    handshake(&caller, &host).await;
+    let host_id = host.inner().node_id();
+    let mut publication = ServerPublisher::new(Arc::clone(&host))
+        .publish_tools(
+            &local_tools(),
+            Arc::new(LocalTools::default()),
+            ctx(),
+            WrapConfig::owner_only(hermes_impl(), caller.origin_hash()),
+        )
+        .await
+        .expect("publish");
+    let announced = |tag: &str| fully_announced(&caller, host_id, tag);
+    assert!(wait_until(|| announced("add"), Duration::from_secs(5)).await);
+
+    let gateway = MeshGateway::new(Arc::clone(&caller));
+    let search = |query: &'static str| {
+        let gateway = &gateway;
+        async move {
+            let found = gateway.search(query).await.expect("search");
+            let mut ids: Vec<_> = found.into_iter().map(|s| s.id.capability).collect();
+            ids.sort();
+            ids
+        }
+    };
+    assert_eq!(search("").await, ["add", "echo"]);
+    for _ in 0..5 {
+        assert_eq!(search("").await, ["add", "echo"]);
+        assert_eq!(search("echo").await, ["echo"], "the query still filters");
+    }
+    assert_eq!(gateway.catalog_requests(), 1, "one fetch for 11 searches");
+
+    // A call that fails drops the catalog along with the descriptor.
+    let echo = CapabilityId::new(host_id.to_string(), "echo".to_string());
+    let missing = CapabilityId::new(host_id.to_string(), "missing".to_string());
+    let failed = gateway
+        .invoke(&missing, json!({}), InvokeSafety::AtMostOnce, None)
+        .await;
+    assert!(!matches!(&failed, Ok(r) if !r.is_error), "{failed:?}");
+    search("").await;
+    assert_eq!(gateway.catalog_requests(), 2);
+    // A describe that agrees with the catalog leaves it alone.
+    gateway.describe(&echo).await.expect("describe");
+    search("").await;
+    assert_eq!(gateway.catalog_requests(), 3, "only the describe");
+
+    // A changed tool set shows once it is announced.
+    let one = [tool("ping", "Ping.", json!({ "type": "object" }))];
+    publication.refresh(&one).await.expect("refresh");
+    assert!(wait_until(|| announced("ping"), Duration::from_secs(20)).await);
+    assert_eq!(search("").await, ["ping"]);
+    assert_eq!(gateway.catalog_requests(), 4);
+    assert_eq!(search("").await, ["ping"]);
+    assert_eq!(gateway.catalog_requests(), 4);
+
+    // The host vanishes without a word. It is asked again, and so not found,
+    // rather than listed from memory for as long as its announcement lasts.
+    let addr = host.inner().local_addr().to_string();
+    caller.block_peer(&addr).expect("block");
+    let quiet = || !caller.peer_heard_within(host_id, Duration::from_secs(15));
+    assert!(wait_until(quiet, Duration::from_secs(25)).await);
+    let asked = tokio::time::timeout(Duration::from_secs(1), search("")).await;
+    assert!(
+        asked.is_err() || asked == Ok(vec![]),
+        "from memory: {asked:?}"
+    );
+    if announced("ping") {
+        assert_eq!(gateway.catalog_requests(), 5);
+    }
+}
+
 /// A provider that has gone quiet is described again before it is invoked. The
 /// describe is what finds it dead, quickly and without a call whose outcome
 /// nobody knows.
@@ -239,10 +314,7 @@ async fn a_provider_that_went_quiet_is_described_before_it_is_invoked() {
         )
         .await
         .expect("publish");
-    let announced = || {
-        let tag = CapabilityFilter::new().require_tag("echo");
-        caller.find_nodes(&tag).contains(&host_id)
-    };
+    let announced = || fully_announced(&caller, host_id, "echo");
     assert!(wait_until(announced, Duration::from_secs(5)).await);
 
     let gateway = MeshGateway::new(Arc::clone(&caller));
@@ -266,6 +338,15 @@ async fn a_provider_that_went_quiet_is_described_before_it_is_invoked() {
     // Back again, it answers as before.
     caller.unblock_peer(&addr).expect("unblock");
     gateway.describe_for_invoke(&echo).await.expect("describe");
+}
+
+/// Whether `mesh` has the whole of an announcement by `node` that carries
+/// `tag`. An announcement arrives in parts, so the tag alone can be there
+/// first, and the gateway remembers nothing on the strength of a partial one.
+fn fully_announced(mesh: &Mesh, node: u64, tag: &str) -> bool {
+    let tag = CapabilityFilter::new().require_tag(tag);
+    let found = mesh.find_capabilities(&tag);
+    found.iter().any(|c| c.node_id == node && c.complete)
 }
 
 async fn build_mesh(psk: &[u8; 32]) -> Mesh {
