@@ -95,10 +95,15 @@ type PollFuture = Pin<
     >,
 >;
 
+/// A stream's wait between polls.
+type WaitFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// An async stream of events from the event bus.
 ///
 /// Internally polls the bus with adaptive backoff — polls tightly when
-/// events are flowing, backs off when idle.
+/// events are flowing, backs off when idle. An idle wait also ends as soon
+/// as the bus dispatches a new batch, so the first event after a quiet
+/// period is not held back by the backoff (perf audit 86).
 pub struct EventStream {
     bus: Arc<EventBus>,
     opts: SubscribeOpts,
@@ -106,13 +111,17 @@ pub struct EventStream {
     buffer: Vec<StoredEvent>,
     buffer_idx: usize,
     current_interval: Duration,
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    sleep: Option<WaitFuture>,
     inflight: Option<PollFuture>,
+    /// [`EventBus::arrival_mark`] read before the in-flight poll was issued,
+    /// so an empty answer can wait for anything that arrived since.
+    poll_mark: net::ArrivalMark,
 }
 
 impl EventStream {
     pub(crate) fn new(bus: Arc<EventBus>, opts: SubscribeOpts) -> Self {
         let interval = opts.poll_interval;
+        let poll_mark = bus.arrival_mark();
         Self {
             bus,
             opts,
@@ -122,6 +131,7 @@ impl EventStream {
             current_interval: interval,
             sleep: None,
             inflight: None,
+            poll_mark,
         }
     }
 }
@@ -141,7 +151,7 @@ impl Stream for EventStream {
 
         // If we have a sleep pending, wait for it.
         if let Some(sleep) = &mut this.sleep {
-            match Pin::new(sleep).poll(cx) {
+            match sleep.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(()) => {
                     this.sleep = None;
@@ -161,6 +171,7 @@ impl Stream for EventStream {
             request = request.ordering(this.opts.ordering);
 
             let bus = this.bus.clone();
+            this.poll_mark = bus.arrival_mark();
             this.inflight = Some(Box::pin(async move { bus.poll(request).await }));
         }
 
@@ -218,7 +229,20 @@ impl Stream for EventStream {
                         .current_interval
                         .saturating_mul(2)
                         .min(this.opts.max_backoff);
-                    let mut sleep = Box::pin(tokio::time::sleep(this.current_interval));
+                    // The backoff, cut short by anything arriving since this
+                    // poll was issued (perf audit 86): a batch the bus
+                    // dispatched, or events its adapter received. Something
+                    // that arrived while the poll was in flight ends the
+                    // wait at once.
+                    let bus = this.bus.clone();
+                    let seen = this.poll_mark;
+                    let interval = this.current_interval;
+                    let mut sleep: WaitFuture = Box::pin(async move {
+                        tokio::select! {
+                            _ = tokio::time::sleep(interval) => {}
+                            _ = bus.arrived_since(seen) => {}
+                        }
+                    });
                     // Poll the sleep once now so the timer registers
                     // its waker with the executor. Returning Pending
                     // here parks the task on the timer directly,
@@ -366,5 +390,150 @@ mod tests {
         assert!(opts.poll_interval > Duration::ZERO);
         assert!(opts.max_backoff > Duration::ZERO);
         assert!(opts.poll_interval <= opts.max_backoff);
+    }
+}
+
+/// Perf audit 86: an idle subscriber's backoff ends as soon as events arrive,
+/// whether the bus dispatched them or its adapter received them itself.
+#[cfg(test)]
+mod arrival_tests {
+    use super::*;
+    use bytes::Bytes;
+    use net::adapter::{Adapter, ArrivalSignal, ShardPollResult};
+    use net::error::AdapterError;
+    use net::{Batch, EventBusConfig};
+
+    /// A consume-once, in-memory adapter. With `arrivals`, it reports what
+    /// it receives, as the mesh adapters do.
+    #[derive(Clone, Default)]
+    struct Inbox {
+        events: Arc<parking_lot::Mutex<Vec<StoredEvent>>>,
+        arrivals: Option<Arc<ArrivalSignal>>,
+    }
+
+    impl Inbox {
+        /// An event that reached the adapter without the bus dispatching it,
+        /// as one from a peer does.
+        fn receive(&self, raw: &'static str) {
+            let mut events = self.events.lock();
+            let id = events.len().to_string();
+            events.push(StoredEvent::new(
+                id,
+                Bytes::from_static(raw.as_bytes()),
+                0,
+                0,
+            ));
+            drop(events);
+            if let Some(arrivals) = &self.arrivals {
+                arrivals.signal();
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Adapter for Inbox {
+        async fn init(&mut self) -> std::result::Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn on_batch(&self, batch: Arc<Batch>) -> std::result::Result<(), AdapterError> {
+            let mut events = self.events.lock();
+            for event in &batch.events {
+                let id = events.len().to_string();
+                events.push(StoredEvent::new(id, event.raw.clone(), 0, 0));
+            }
+            Ok(())
+        }
+        async fn flush(&self) -> std::result::Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> std::result::Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn poll_shard(
+            &self,
+            shard_id: u16,
+            _from_id: Option<&str>,
+            _limit: usize,
+        ) -> std::result::Result<ShardPollResult, AdapterError> {
+            if shard_id != 0 {
+                return Ok(ShardPollResult::empty());
+            }
+            let events = std::mem::take(&mut *self.events.lock());
+            Ok(ShardPollResult {
+                next_id: None,
+                has_more: false,
+                events,
+            })
+        }
+        fn name(&self) -> &'static str {
+            "inbox"
+        }
+        fn consumes_on_poll(&self) -> bool {
+            true
+        }
+        fn arrivals(&self) -> Option<Arc<ArrivalSignal>> {
+            self.arrivals.clone()
+        }
+    }
+
+    async fn bus(inbox: Inbox) -> Arc<EventBus> {
+        let config = EventBusConfig::builder()
+            .num_shards(1)
+            .without_scaling()
+            .build()
+            .unwrap();
+        Arc::new(
+            EventBus::new_with_adapter(config, Box::new(inbox))
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// A subscriber whose backoff would hold it for five seconds.
+    fn idle_subscriber(bus: Arc<EventBus>) -> EventStream {
+        EventStream::new(
+            bus,
+            SubscribeOpts::default()
+                .poll_interval(Duration::from_secs(5))
+                .max_backoff(Duration::from_secs(5)),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_dispatched_batch_ends_an_idle_backoff() {
+        let bus = bus(Inbox::default()).await;
+        let mut stream = idle_subscriber(bus.clone());
+        let next = tokio::spawn(async move { stream.next().await });
+        // Let the first poll come back empty and the backoff start.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        bus.ingest_raw(net::RawEvent::from_bytes(Bytes::from_static(b"{\"n\":1}")))
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .expect("woken by the dispatch, not the 5 s backoff")
+            .unwrap()
+            .expect("an event")
+            .expect("no error");
+        assert_eq!(event.raw.as_ref(), b"{\"n\":1}");
+    }
+
+    #[tokio::test]
+    async fn an_adapters_own_arrival_ends_an_idle_backoff() {
+        let inbox = Inbox {
+            arrivals: Some(Arc::new(ArrivalSignal::new())),
+            ..Inbox::default()
+        };
+        let bus = bus(inbox.clone()).await;
+        let mut stream = idle_subscriber(bus);
+        let next = tokio::spawn(async move { stream.next().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        inbox.receive("{\"from\":\"peer\"}");
+        let event = tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .expect("woken by the adapter's arrival, not the 5 s backoff")
+            .unwrap()
+            .expect("an event")
+            .expect("no error");
+        assert_eq!(event.raw.as_ref(), b"{\"from\":\"peer\"}");
     }
 }

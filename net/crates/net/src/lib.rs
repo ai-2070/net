@@ -70,7 +70,7 @@ pub use timestamp::TimestampGenerator;
 pub mod ffi;
 
 // Re-exports for convenience
-pub use bus::{EventBus, EventBusStats};
+pub use bus::{ArrivalMark, EventBus, EventBusStats};
 #[cfg(feature = "jetstream")]
 pub use config::JetStreamAdapterConfig;
 #[cfg(feature = "redis")]
