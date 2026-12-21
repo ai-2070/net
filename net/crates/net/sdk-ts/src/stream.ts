@@ -20,7 +20,9 @@ const DEFAULT_LIMIT = 100;
  * An async iterable stream of events from the bus.
  *
  * Uses adaptive polling — tight loop when events flow, exponential
- * backoff when idle.
+ * backoff when idle. An idle wait ends as soon as events arrive, so the
+ * first event after a quiet spell is not held back by the backoff
+ * (perf audit 86).
  *
  * @example
  * ```typescript
@@ -74,6 +76,9 @@ export class EventStream implements AsyncIterable<StoredEvent> {
     let backoff = this.opts.pollIntervalMs;
 
     while (!this.aborted) {
+      // Read before the poll, so events that arrive while it is in flight
+      // end the idle wait after it at once.
+      const mark = this.arrivalMark();
       const response = await this.bus.poll({
         limit: this.opts.limit,
         cursor: this.position,
@@ -132,11 +137,34 @@ export class EventStream implements AsyncIterable<StoredEvent> {
         // it: keep paging forward without idling.
         backoff = this.opts.pollIntervalMs;
       } else {
-        // Exponential backoff when idle.
-        await sleep(backoff);
+        // Exponential backoff when idle, cut short by any arrival.
+        await this.idle(mark, backoff);
         backoff = Math.min(backoff * 2, this.opts.maxBackoffMs);
       }
     }
+  }
+
+  /**
+   * The bus's arrival mark, or `undefined` for a binding without
+   * `waitForArrivals` (an older native module, or a test double).
+   */
+  private arrivalMark(): string | undefined {
+    const bus = this.bus as Partial<Pick<NapiNet, 'arrivalMark' | 'waitForArrivals'>>;
+    if (typeof bus.arrivalMark !== 'function' || typeof bus.waitForArrivals !== 'function') {
+      return undefined;
+    }
+    return bus.arrivalMark.call(this.bus);
+  }
+
+  /** Wait `ms`, or less if events arrive since `mark`. */
+  private async idle(mark: string | undefined, ms: number): Promise<void> {
+    if (mark === undefined) {
+      await sleep(ms);
+      return;
+    }
+    // `waitForArrivals` takes a u32 of milliseconds.
+    const timeout = Math.min(Math.max(0, Math.round(ms)), 0xffff_ffff);
+    await this.bus.waitForArrivals(mark, timeout);
   }
 }
 

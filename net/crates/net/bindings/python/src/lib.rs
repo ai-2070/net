@@ -859,6 +859,40 @@ impl Net {
         })
     }
 
+    /// Where the bus's arrivals stand now, as an opaque token: take it
+    /// before a `poll` that may come back empty, then pass it to
+    /// `wait_for_arrivals` (perf audit 86).
+    fn arrival_mark(&self) -> PyResult<String> {
+        Ok(self.live_bus()?.arrival_mark().to_token())
+    }
+
+    /// Wait up to `timeout` seconds for events to arrive since `mark` (from
+    /// `arrival_mark`). Returns `True` as soon as the bus dispatches a batch
+    /// or its adapter receives events, and `False` when the timeout passes
+    /// first. The GIL is released while it waits. A subscriber uses it in
+    /// place of its idle sleep.
+    ///
+    /// An adapter that cannot see other writers (Redis, JetStream) only
+    /// ends the wait for batches this bus dispatched, so keep the timeout
+    /// to the poll interval you would have slept.
+    fn wait_for_arrivals(&self, py: Python<'_>, mark: &str, timeout: f64) -> PyResult<bool> {
+        let bus = self.live_bus()?;
+        let mark = net::ArrivalMark::from_token(mark)
+            .ok_or_else(|| PyValueError::new_err("not a mark from arrival_mark"))?;
+        // NaN, negative and infinite timeouts clamp rather than raise: the
+        // SDK passes its backoff straight through.
+        let wait = if timeout.is_finite() && timeout > 0.0 {
+            std::time::Duration::from_secs_f64(timeout.min(86_400.0))
+        } else {
+            std::time::Duration::ZERO
+        };
+        Ok(py.detach(|| {
+            self.runtime
+                .block_on(async { tokio::time::timeout(wait, bus.arrived_since(mark)).await })
+                .is_ok()
+        }))
+    }
+
     /// Get the number of active shards.
     fn num_shards(&self) -> PyResult<u16> {
         let bus_guard = self.bus.read();

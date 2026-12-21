@@ -240,6 +240,27 @@ class Net:
         """
         ...
 
+    def arrival_mark(self) -> str:
+        """
+        Where the bus's arrivals stand now, as an opaque token: take it
+        before a ``poll`` that may come back empty, then pass it to
+        ``wait_for_arrivals``.
+        """
+        ...
+
+    def wait_for_arrivals(self, mark: str, timeout: float) -> bool:
+        """
+        Wait up to ``timeout`` seconds for events to arrive since ``mark``
+        (from ``arrival_mark``). Returns ``True`` as soon as the bus
+        dispatches a batch or its adapter receives events, and ``False``
+        when the timeout passes first. The GIL is released while it waits.
+
+        An adapter that cannot see other writers (Redis, JetStream) only
+        ends the wait for batches this bus dispatched, so keep the timeout
+        to the poll interval you would have slept.
+        """
+        ...
+
     def num_shards(self) -> int:
         """Get the number of active shards."""
         ...
