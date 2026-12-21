@@ -182,6 +182,124 @@ pub const ACK_RANGES_CAPABILITY_TAG: &str = "net.reliable.stream_ack_ranges@1";
 /// again. Announced like [`ACK_RANGES_CAPABILITY_TAG`].
 pub const REORDER_POOL_CAPABILITY_TAG: &str = "net.reliable.reorder_pool@1";
 
+/// Capability tag: this node takes pingwave batch datagrams
+/// ([`PINGWAVE_BATCH_MAGIC`]). A node forwards batches only to peers that
+/// announce it; every other peer gets one pingwave per datagram, as before.
+pub const PINGWAVE_BATCH_CAPABILITY_TAG: &str = "net.pingwave.batch@1";
+
+/// First two bytes (little-endian) of a pingwave batch datagram: `magic`,
+/// a version byte (`1`), a count byte, then `count` 72-byte pingwaves.
+///
+/// Distinct from every other datagram prefix the dispatcher recognises
+/// (`MAGIC`, `ROUTING_MAGIC`, `ROUTE_HOP_MAGIC`, `KEEPALIVE_MAGIC`), and never
+/// 72 bytes long, so it cannot be read as a single pingwave either. A node
+/// from before batches drops it as an unrecognised prefix.
+pub const PINGWAVE_BATCH_MAGIC: u16 = 0x5750;
+
+/// Version byte of a pingwave batch.
+const PINGWAVE_BATCH_VERSION: u8 = 1;
+
+/// Pingwaves per batch datagram: 4 + 16 × 72 = 1,156 bytes, inside the
+/// datagram budget every transport here carries.
+const PINGWAVE_BATCH_MAX: usize = 16;
+
+/// How long the forwarder collects accepted pingwaves before sending them
+/// (perf audit 61).
+///
+/// Up to this much is added per hop, both to how fast a route is learned and
+/// to the end-to-end latency the route tie-break averages
+/// (`origin_timestamp_us`). Pingwaves are sent every few seconds, so the
+/// first is small; the second is noise of up to this per hop, which the
+/// tie-break's moving average narrows to a few milliseconds. Longer would
+/// batch more and blur the tie-break more.
+const PINGWAVE_FORWARD_DELAY: Duration = Duration::from_millis(50);
+
+/// Accepted pingwaves waiting for the forwarder. Past this, a newly accepted
+/// one is not forwarded: a pingwave is a periodic beacon, and its origin's
+/// next one carries the same information.
+const PINGWAVE_FORWARD_QUEUE_MAX: usize = 4096;
+
+/// How long the forwarder trusts what it read about a peer taking batches.
+const PINGWAVE_BATCH_TAKES_TTL: Duration = Duration::from_secs(5);
+
+/// An accepted pingwave waiting to be forwarded, with the two peers it must
+/// not go to: the one it came from, and the next hop towards its origin
+/// (split horizon).
+struct PendingPingwave {
+    bytes: [u8; EnhancedPingwave::SIZE],
+    source: PeerAddr,
+    next_hop: Option<PeerAddr>,
+}
+
+/// The pingwaves the receive task accepted for forwarding, handed to the
+/// forwarder task (perf audit 61).
+///
+/// The receive task used to send each accepted pingwave to every other peer
+/// itself: P sends per pingwave, so P² every few seconds on a hub or a full
+/// mesh, all on the task that reads every packet. Now it queues the
+/// pingwave; the forwarder sends what has gathered, and to a peer that takes
+/// batches it sends up to [`PINGWAVE_BATCH_MAX`] in one datagram.
+#[derive(Default)]
+struct PingwaveForwards {
+    pending: parking_lot::Mutex<Vec<PendingPingwave>>,
+    wake: tokio::sync::Notify,
+    /// Accepted pingwaves not forwarded because the queue was full.
+    dropped: AtomicU64,
+}
+
+impl PingwaveForwards {
+    fn push(&self, pingwave: PendingPingwave) {
+        let mut pending = self.pending.lock();
+        if pending.len() >= PINGWAVE_FORWARD_QUEUE_MAX {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let was_empty = pending.is_empty();
+        pending.push(pingwave);
+        drop(pending);
+        if was_empty {
+            self.wake.notify_one();
+        }
+    }
+
+    fn take(&self) -> Vec<PendingPingwave> {
+        std::mem::take(&mut *self.pending.lock())
+    }
+}
+
+/// The pingwaves in a batch datagram, or `None` if `data` is not one.
+fn pingwave_batch_records(
+    data: &[u8],
+) -> Option<std::slice::Iter<'_, [u8; EnhancedPingwave::SIZE]>> {
+    if data.len() < 4 || u16::from_le_bytes([data[0], data[1]]) != PINGWAVE_BATCH_MAGIC {
+        return None;
+    }
+    let count = usize::from(data[3]);
+    if data[2] != PINGWAVE_BATCH_VERSION
+        || count == 0
+        || count > PINGWAVE_BATCH_MAX
+        || data.len() != 4 + count * EnhancedPingwave::SIZE
+    {
+        return None;
+    }
+    let (records, rest) = data[4..].as_chunks::<{ EnhancedPingwave::SIZE }>();
+    debug_assert!(rest.is_empty());
+    Some(records.iter())
+}
+
+/// Encode `pingwaves` (at most [`PINGWAVE_BATCH_MAX`]) as one batch datagram
+/// into `out`.
+fn encode_pingwave_batch(pingwaves: &[&[u8; EnhancedPingwave::SIZE]], out: &mut Vec<u8>) {
+    debug_assert!(!pingwaves.is_empty() && pingwaves.len() <= PINGWAVE_BATCH_MAX);
+    out.clear();
+    out.extend_from_slice(&PINGWAVE_BATCH_MAGIC.to_le_bytes());
+    out.push(PINGWAVE_BATCH_VERSION);
+    out.push(pingwaves.len() as u8);
+    for pingwave in pingwaves {
+        out.extend_from_slice(&pingwave[..]);
+    }
+}
+
 /// TTL for the per-peer ack-ranges capability-gate cache. Capability
 /// entries change on announcement cadence (seconds to minutes); the
 /// drainer asks at up to 1 kHz per session, so gate lookups read
@@ -1550,6 +1668,12 @@ fn rtc_ingress_is_well_formed(data: &Bytes) -> bool {
     // 4. Headerless pingwave: fixed size, and explicitly NOT Net
     //    magic — the dispatcher's own discriminator, reproduced.
     if data.len() == EnhancedPingwave::SIZE && first2 != MAGIC {
+        return true;
+    }
+
+    // 4b. A pingwave batch (perf audit 61): its own magic and an exact
+    //     length for its count, as the dispatcher checks.
+    if pingwave_batch_records(data).is_some() {
         return true;
     }
 
@@ -3007,6 +3131,8 @@ impl ForwardedAppPackets {
 #[derive(Clone)]
 struct DispatchCtx {
     local_node_id: u64,
+    /// Accepted pingwaves for the forwarder task (perf audit 61).
+    pingwave_forwards: Arc<PingwaveForwards>,
     peers: Arc<DashMap<u64, PeerInfo>>,
     addr_to_node: Arc<DashMap<PeerAddr, u64>>,
     /// Node-id → addr map shared with the reroute policy. Must be kept in
@@ -14678,6 +14804,8 @@ pub struct MeshNode {
     failure_detector: Arc<FailureDetector>,
     /// Inbound event queues (shared with receive loop)
     inbound: InboundQueues,
+    /// Accepted pingwaves for the forwarder task (perf audit 61).
+    pingwave_forwards: Arc<PingwaveForwards>,
     /// Per-channel-hash dispatch hook for nRPC. When an inbound
     /// event's `channel_hash` matches a registered dispatcher,
     /// the event is routed there directly instead of landing in
@@ -17655,6 +17783,7 @@ impl MeshNode {
             router,
             failure_detector,
             inbound,
+            pingwave_forwards: Arc::new(PingwaveForwards::default()),
             #[cfg(feature = "cortex")]
             rpc_inbound_dispatchers: Arc::new(DashMap::new()),
             stream_inbound: Arc::new(DashMap::new()),
@@ -30287,6 +30416,7 @@ impl MeshNode {
         // no persisted incarnation — fail-closed, §4.6).
         let sensing_emitter_handle = self.spawn_sensing_emitter_loop();
         let token_sweep_handle = self.spawn_token_sweep_loop();
+        let pingwave_forward_handle = self.spawn_pingwave_forward_loop();
         // Port-mapping task is opt-in — only spawned when the
         // operator set `try_port_mapping(true)`. Real client is
         // the `SequentialMapper` (NAT-PMP first, UPnP fallback
@@ -30397,6 +30527,7 @@ impl MeshNode {
                 tasks.push(h);
             }
             tasks.push(token_sweep_handle);
+            tasks.push(pingwave_forward_handle);
             #[cfg(feature = "port-mapping")]
             if let Some(h) = port_mapping_handle {
                 tasks.push(h);
@@ -31958,6 +32089,7 @@ impl MeshNode {
     fn dispatch_ctx(&self) -> DispatchCtx {
         DispatchCtx {
             local_node_id: self.node_id,
+            pingwave_forwards: self.pingwave_forwards.clone(),
             shutdown: self.shutdown.clone(),
             peers: self.peers.clone(),
             addr_to_node: self.addr_to_node.clone(),
@@ -33887,6 +34019,252 @@ impl MeshNode {
         Self::pay_owed_push(peer_node_id, session_id, ctx);
     }
 
+    /// One received pingwave, alone or out of a batch: the loop-avoidance
+    /// rules, admission into the proximity graph, the learned route, and,
+    /// for an accepted live one, the queue to the forwarder.
+    fn handle_pingwave(pw: EnhancedPingwave, source: PeerAddr, ctx: &DispatchCtx) {
+        let origin_nid = graph_id_to_node_id(&pw.origin_id);
+
+        // DV loop-avoidance rule 1: origin self-check. Drop
+        // any pingwave claiming `origin_id == self_id`. This
+        // defends against (a) a buggy peer echoing our own
+        // origin back at us, and (b) a stale buffered
+        // pingwave from a partitioned-then-healed peer.
+        if origin_nid == ctx.local_node_id {
+            return;
+        }
+
+        // DV loop-avoidance rule 2: MAX_HOPS cap. TTL bounds
+        // forwarding; MAX_HOPS bounds install. A pingwave
+        // claiming an inflated hop_count can't populate a
+        // usable route or graph edge.
+        if pw.hop_count >= MAX_HOPS {
+            return;
+        }
+
+        // DV loop-avoidance rule 4: only accept pingwaves
+        // from registered direct peers. An unknown source
+        // addr means either (a) a stale packet from before
+        // a handshake was torn down, (b) a peer that never
+        // handshaked, or (c) an attacker injecting forged
+        // pingwaves. In all three cases we refuse to install
+        // route or graph state — otherwise an unauthenticated
+        // sender could poison our routing table by claiming
+        // to be a next-hop for arbitrary origins.
+        let from_node_id = match ctx.addr_to_node.get(&source) {
+            Some(e) => *e.value(),
+            None => return,
+        };
+
+        // Metric for the indirect route `(origin, via=source)`:
+        // `hop_count + 2`. The `+2` keeps direct routes
+        // (metric 1) strictly better than any pingwave route —
+        // `add_route_with_metric` preserves the better entry.
+        // Captured from the ORIGINAL hop_count before `pw` is
+        // moved into admission (which advances it on forward).
+        let metric = (pw.hop_count as u16).saturating_add(2);
+
+        // Hand to the proximity graph to dedup + update nodes +
+        // edges. `source` is guaranteed registered at this
+        // point, so `from_graph_id` faithfully attributes
+        // the edge to the forwarding peer's node_id.
+        //
+        // Admission MUST precede the route install: a duplicate
+        // / byte-identical replay is rejected here BEFORE any
+        // routing mutation, so it cannot resurrect a route (or
+        // edge) that a withdrawal just removed (RT-5 review). We
+        // install/refresh the route only for an ACCEPTED
+        // pingwave, and forward only an accepted-and-live one.
+        // A pingwave installs a LEGACY route, never an
+        // identity-bound one. Pingwaves are unauthenticated
+        // UDP datagrams: resolving `from_node_id` through the
+        // reverse index and even cross-checking the peer
+        // registry's current address is two ADDRESS registries
+        // agreeing — no authenticated session carried or
+        // verified this datagram. A spoofed packet using a
+        // registered peer's source tuple could otherwise
+        // install a better route identity-bound to that
+        // innocent peer, poisoning protected routing toward a
+        // hop that supplied no route evidence. D6 requires the
+        // bound identity to come from the authenticated
+        // adjacent sender; until pingwaves are themselves
+        // adjacent-session authenticated, the route they
+        // install stays address-only — usable by ordinary
+        // routing, unresolvable by protected forwarding.
+        //
+        // This writes the ORDINARY candidate, which is a
+        // separate slot from the protected one: a pingwave can
+        // neither mutate authenticated route state nor occupy
+        // the destination against it, whatever metric it
+        // claims. The authenticated learning path for the same
+        // edge is the capability announcement, whose sender is
+        // the AEAD-resolved session peer; it always has an
+        // empty protected slot to land in.
+        let install_learned_route = || {
+            ctx.router
+                .routing_table()
+                .add_route_with_metric(origin_nid, source, metric);
+        };
+        let from_graph_id = node_id_to_graph_id(from_node_id);
+        let admission = ctx
+            .proximity_graph
+            .admit_pingwave_from(pw, from_graph_id, source);
+        let fwd_pw = match admission {
+            PingwaveAdmission::RejectedDuplicate => return,
+            // SEC-02: the graph is at a cap, so this novel
+            // pingwave grew no state. Installing a learned
+            // route from it would put the origin in the
+            // routing table anyway — the same unbounded,
+            // attacker-chosen growth one map over — so the
+            // refusal has to cover the route too.
+            PingwaveAdmission::RejectedCapacity => return,
+            PingwaveAdmission::AcceptedNoForward => {
+                install_learned_route();
+                return;
+            }
+            PingwaveAdmission::AcceptedAndForward(fwd_pw) => {
+                install_learned_route();
+                fwd_pw
+            }
+        };
+        // Queued for the forwarder task rather than sent to every
+        // peer here (perf audit 61); `flush_pingwave_forwards` applies
+        // the per-peer rules. The split-horizon next hop is read now,
+        // against the route this very pingwave may just have
+        // installed.
+        let next_hop = ctx.router.routing_table().lookup(origin_nid);
+        ctx.pingwave_forwards.push(PendingPingwave {
+            bytes: fwd_pw.to_bytes(),
+            source,
+            next_hop,
+        });
+    }
+
+    /// Send the pingwaves accepted since the last flush (perf audit 61).
+    ///
+    /// The rules are the ones the receive task used to apply per send:
+    ///
+    /// - never back to the peer it came from;
+    /// - DV loop-avoidance rule 3, split horizon: not on the link we would
+    ///   use to reach its origin, so that peer cannot learn "we can reach
+    ///   origin in N+1 hops" and install a backward loop;
+    /// - not to a partitioned peer;
+    /// - §12 F4 / §7 / §11: never to a `leaf` peer or a provisional one.
+    ///
+    /// SEC-02 / SEC-07: every send is a `try_send`. A full egress socket means
+    /// that peer is already behind; a pingwave is a periodic liveness beacon,
+    /// so the next one carries the same information, and dropping one is
+    /// strictly better than queuing it.
+    ///
+    /// A peer that announces [`PINGWAVE_BATCH_CAPABILITY_TAG`] gets up to
+    /// [`PINGWAVE_BATCH_MAX`] pingwaves per datagram; any other peer gets one
+    /// per datagram. `takes_batches` is the forwarder's own cache of that
+    /// answer per node.
+    fn flush_pingwave_forwards(
+        ctx: &DispatchCtx,
+        takes_batches: &mut HashMap<u64, (bool, std::time::Instant)>,
+    ) {
+        let pending = ctx.pingwave_forwards.take();
+        if pending.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        takes_batches
+            .retain(|_, (_, read_at)| now.duration_since(*read_at) < PINGWAVE_BATCH_TAKES_TTL);
+        let mut chosen: Vec<&[u8; EnhancedPingwave::SIZE]> = Vec::with_capacity(pending.len());
+        let mut datagram = Vec::with_capacity(4 + PINGWAVE_BATCH_MAX * EnhancedPingwave::SIZE);
+        for peer in snapshot_peers(&ctx.peers, None) {
+            let addr = peer.addr;
+            chosen.clear();
+            chosen.extend(
+                pending
+                    .iter()
+                    .filter(|p| p.source != addr && p.next_hop != Some(addr))
+                    .map(|p| &p.bytes),
+            );
+            if chosen.is_empty() || ctx.partition_filter.contains(&addr) {
+                continue;
+            }
+            let node_id = ctx.addr_to_node.get(&addr).map(|n| *n.value());
+            #[cfg(feature = "webrtc")]
+            if node_id.is_some_and(|n| Self::peer_is_leaf(n, ctx)) {
+                continue;
+            }
+            #[cfg(feature = "webrtc")]
+            if Self::is_provisional(&addr, ctx) {
+                if let Some(stats) = ctx.rtc_stats.as_ref() {
+                    for _ in 0..chosen.len() {
+                        stats.note_admission_refused_forward();
+                    }
+                }
+                continue;
+            }
+            let batched = chosen.len() > 1
+                && node_id.is_some_and(|node_id| {
+                    takes_batches
+                        .entry(node_id)
+                        .or_insert_with(|| {
+                            let takes = super::behavior::fold::capability::capability_tags_for(
+                                &ctx.capability_fold,
+                                node_id,
+                            )
+                            .iter()
+                            .any(|tag| tag == PINGWAVE_BATCH_CAPABILITY_TAG);
+                            (takes, now)
+                        })
+                        .0
+                });
+            if batched {
+                for group in chosen.chunks(PINGWAVE_BATCH_MAX) {
+                    encode_pingwave_batch(group, &mut datagram);
+                    let _ = ctx.sink.try_send(&datagram, addr);
+                }
+            } else {
+                for pingwave in &chosen {
+                    let _ = ctx.sink.try_send(&pingwave[..], addr);
+                }
+            }
+        }
+    }
+
+    /// The pingwave forwarder (perf audit 61): wakes when the receive task
+    /// queues a pingwave, gathers for [`PINGWAVE_FORWARD_DELAY`], and sends.
+    /// Idle while nothing arrives.
+    fn spawn_pingwave_forward_loop(&self) -> JoinHandle<()> {
+        let ctx = self.dispatch_ctx();
+        let shutdown = self.shutdown.clone();
+        let shutdown_notify = self.shutdown_notify.clone();
+        tokio::spawn(async move {
+            // Registered BEFORE the flag is read: shutdown raises the flag and
+            // then calls `notify_waiters`, which only reaches a registered
+            // waiter, and this one stays registered across flushes.
+            let shutting_down = shutdown_notify.notified();
+            tokio::pin!(shutting_down);
+            shutting_down.as_mut().enable();
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let mut takes_batches = HashMap::new();
+            loop {
+                tokio::select! {
+                    _ = ctx.pingwave_forwards.wake.notified() => {}
+                    _ = &mut shutting_down => return,
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(PINGWAVE_FORWARD_DELAY) => {}
+                    _ = &mut shutting_down => return,
+                }
+                Self::flush_pingwave_forwards(&ctx, &mut takes_batches);
+            }
+        })
+    }
+
+    /// Accepted pingwaves not forwarded because the forwarder's queue was
+    /// full (perf audit 61).
+    pub fn pingwave_forwards_dropped(&self) -> u64 {
+        self.pingwave_forwards.dropped.load(Ordering::Relaxed)
+    }
+
     /// Dispatch a single received packet.
     ///
     /// This is the routing decision point:
@@ -33992,189 +34370,25 @@ impl MeshNode {
                 return;
             }
             if let Some(pw) = EnhancedPingwave::from_bytes(&data) {
-                let origin_nid = graph_id_to_node_id(&pw.origin_id);
-
-                // DV loop-avoidance rule 1: origin self-check. Drop
-                // any pingwave claiming `origin_id == self_id`. This
-                // defends against (a) a buggy peer echoing our own
-                // origin back at us, and (b) a stale buffered
-                // pingwave from a partitioned-then-healed peer.
-                if origin_nid == ctx.local_node_id {
-                    return;
-                }
-
-                // DV loop-avoidance rule 2: MAX_HOPS cap. TTL bounds
-                // forwarding; MAX_HOPS bounds install. A pingwave
-                // claiming an inflated hop_count can't populate a
-                // usable route or graph edge.
-                if pw.hop_count >= MAX_HOPS {
-                    return;
-                }
-
-                // DV loop-avoidance rule 4: only accept pingwaves
-                // from registered direct peers. An unknown source
-                // addr means either (a) a stale packet from before
-                // a handshake was torn down, (b) a peer that never
-                // handshaked, or (c) an attacker injecting forged
-                // pingwaves. In all three cases we refuse to install
-                // route or graph state — otherwise an unauthenticated
-                // sender could poison our routing table by claiming
-                // to be a next-hop for arbitrary origins.
-                let from_node_id = match ctx.addr_to_node.get(&source) {
-                    Some(e) => *e.value(),
-                    None => return,
-                };
-
-                // Metric for the indirect route `(origin, via=source)`:
-                // `hop_count + 2`. The `+2` keeps direct routes
-                // (metric 1) strictly better than any pingwave route —
-                // `add_route_with_metric` preserves the better entry.
-                // Captured from the ORIGINAL hop_count before `pw` is
-                // moved into admission (which advances it on forward).
-                let metric = (pw.hop_count as u16).saturating_add(2);
-
-                // Hand to the proximity graph to dedup + update nodes +
-                // edges. `source` is guaranteed registered at this
-                // point, so `from_graph_id` faithfully attributes
-                // the edge to the forwarding peer's node_id.
-                //
-                // Admission MUST precede the route install: a duplicate
-                // / byte-identical replay is rejected here BEFORE any
-                // routing mutation, so it cannot resurrect a route (or
-                // edge) that a withdrawal just removed (RT-5 review). We
-                // install/refresh the route only for an ACCEPTED
-                // pingwave, and forward only an accepted-and-live one.
-                // A pingwave installs a LEGACY route, never an
-                // identity-bound one. Pingwaves are unauthenticated
-                // UDP datagrams: resolving `from_node_id` through the
-                // reverse index and even cross-checking the peer
-                // registry's current address is two ADDRESS registries
-                // agreeing — no authenticated session carried or
-                // verified this datagram. A spoofed packet using a
-                // registered peer's source tuple could otherwise
-                // install a better route identity-bound to that
-                // innocent peer, poisoning protected routing toward a
-                // hop that supplied no route evidence. D6 requires the
-                // bound identity to come from the authenticated
-                // adjacent sender; until pingwaves are themselves
-                // adjacent-session authenticated, the route they
-                // install stays address-only — usable by ordinary
-                // routing, unresolvable by protected forwarding.
-                //
-                // This writes the ORDINARY candidate, which is a
-                // separate slot from the protected one: a pingwave can
-                // neither mutate authenticated route state nor occupy
-                // the destination against it, whatever metric it
-                // claims. The authenticated learning path for the same
-                // edge is the capability announcement, whose sender is
-                // the AEAD-resolved session peer; it always has an
-                // empty protected slot to land in.
-                let install_learned_route = || {
-                    ctx.router
-                        .routing_table()
-                        .add_route_with_metric(origin_nid, source, metric);
-                };
-                let from_graph_id = node_id_to_graph_id(from_node_id);
-                let admission = ctx
-                    .proximity_graph
-                    .admit_pingwave_from(pw, from_graph_id, source);
-                let fwd_pw = match admission {
-                    PingwaveAdmission::RejectedDuplicate => return,
-                    // SEC-02: the graph is at a cap, so this novel
-                    // pingwave grew no state. Installing a learned
-                    // route from it would put the origin in the
-                    // routing table anyway — the same unbounded,
-                    // attacker-chosen growth one map over — so the
-                    // refusal has to cover the route too.
-                    PingwaveAdmission::RejectedCapacity => return,
-                    PingwaveAdmission::AcceptedNoForward => {
-                        install_learned_route();
-                        return;
-                    }
-                    PingwaveAdmission::AcceptedAndForward(fwd_pw) => {
-                        install_learned_route();
-                        fwd_pw
-                    }
-                };
-                {
-                    let fwd_bytes = fwd_pw.to_bytes();
-                    // Borrowed, not cloned: the re-broadcast below runs
-                    // inline rather than in a spawned task, so nothing
-                    // needs to outlive this scope.
-                    let sink = &ctx.sink;
-                    let peers = &ctx.peers;
-                    let filter = &ctx.partition_filter;
-                    let router = &ctx.router;
-                    // DV loop-avoidance rule 3: split horizon on
-                    // re-broadcast. If we installed `(origin_nid,
-                    // next_hop=X)` — i.e. we'd use X to reach the
-                    // origin — don't re-advertise the origin on the
-                    // link to X. Prevents X from learning "we can
-                    // reach origin in N+1 hops" and installing a
-                    // backward loop.
-                    // SEC-02 / SEC-07. Re-broadcast synchronously with
-                    // load-shedding sends instead of spawning a task
-                    // per accepted pingwave.
-                    //
-                    // The spawn held `fwd_bytes` and a peer snapshot
-                    // alive for as long as every send took, and a
-                    // pingwave is admitted on nothing more than a
-                    // registered source address. Congested egress
-                    // therefore turned unauthenticated packet arrival
-                    // into accumulating tasks and retained buffers —
-                    // the same shape as the legacy relay path above,
-                    // and the reason the protected route-hop path
-                    // already sheds.
-                    //
-                    // Nothing here needs to await: the snapshot was
-                    // always taken before the first await (HOLD-2 item
-                    // 2), so no peer shard is held across a send, and
-                    // `try_send_to` never blocks. Dropping the spawn
-                    // also drops the four clones it required.
-                    let next_hop = router.routing_table().lookup(origin_nid);
-                    for peer in snapshot_peers(peers, None) {
-                        let addr = peer.addr;
-                        if addr == source {
-                            continue; // never send back to sender
-                        }
-                        if Some(addr) == next_hop {
-                            continue; // split horizon: that's our path to origin
-                        }
-                        if filter.contains(&addr) {
-                            continue;
-                        }
-                        // §12 F4, outbound half: an anchor does not
-                        // pingwave a provisional peer either. The
-                        // rule is symmetric because the beacon is.
-                        // §7/§11: a `leaf`-tagged peer is never a
-                        // forwarding next hop and is never
-                        // re-flooded to — a browser has no routing
-                        // table and nothing downstream of it.
-                        #[cfg(feature = "webrtc")]
-                        if ctx
-                            .addr_to_node
-                            .get(&addr)
-                            .is_some_and(|n| Self::peer_is_leaf(*n.value(), ctx))
-                        {
-                            continue;
-                        }
-                        #[cfg(feature = "webrtc")]
-                        if Self::is_provisional(&addr, ctx) {
-                            if let Some(stats) = ctx.rtc_stats.as_ref() {
-                                stats.note_admission_refused_forward();
-                            }
-                            continue;
-                        }
-                        // A full egress socket means that peer is
-                        // already behind; a pingwave is a periodic
-                        // liveness beacon, so the next one carries the
-                        // same information. Dropping one is strictly
-                        // better than queuing it.
-                        let _ = sink.try_send(&fwd_bytes, addr);
-                    }
-                }
+                Self::handle_pingwave(pw, source, ctx);
                 return;
             }
+        }
+        // A batch of pingwaves from a peer that takes batches (perf audit
+        // 61): each one is handled exactly as if it had arrived alone.
+        if let Some(records) = pingwave_batch_records(&data) {
+            // §12 F4, inbound half: a pingwave FROM a provisional
+            // peer is dropped and counted. It is a topology beacon —
+            // acting on one installs routes and graph edges for a
+            // peer that has not enrolled (S0e §3 row 11).
+            #[cfg(feature = "webrtc")]
+            if !Self::admission_gate_forward(&source, ctx) {
+                return;
+            }
+            for pw in records.filter_map(|record| EnhancedPingwave::from_bytes(record)) {
+                Self::handle_pingwave(pw, source, ctx);
+            }
+            return;
         }
 
         let local_node_id = ctx.local_node_id;
@@ -52888,7 +53102,8 @@ impl MeshNode {
         };
         let caps = caps
             .add_tag(migration::MIGRATION_STREAM_TAG.to_string())
-            .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string());
+            .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string())
+            .add_tag(PINGWAVE_BATCH_CAPABILITY_TAG.to_string());
         #[cfg(feature = "meshdb")]
         let caps = caps.add_tag(super::behavior::meshdb::transport::MESHDB_STREAM_TAG.to_string());
 
@@ -77397,6 +77612,185 @@ mod token_sweep_signature_tests {
         verified.signatures_verified.store(true, Ordering::Relaxed);
         let rotated = EntityKeypair::generate();
         assert_eq!(sweep_once(&subscriber, &rotated, verified), (false, None));
+    }
+}
+
+/// Perf audit 61: accepted pingwaves are forwarded by the forwarder task, in
+/// batches to peers that take them, under the per-peer rules the receive task
+/// used to apply.
+#[cfg(test)]
+mod pingwave_forward_tests {
+    use super::*;
+    use crate::adapter::net::crypto::SessionKeys;
+    use crate::adapter::net::identity::EntityKeypair;
+
+    async fn node() -> Arc<MeshNode> {
+        let cfg = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x61u8; 32]);
+        Arc::new(MeshNode::new(EntityKeypair::generate(), cfg).await.unwrap())
+    }
+
+    fn keys(seed: u8) -> SessionKeys {
+        SessionKeys {
+            tx_key: [seed; 32],
+            rx_key: [seed ^ 0x80; 32],
+            session_id: (u64::from(seed) << 8) | 1,
+            remote_static_pub: [seed; 32],
+            route_hop_tx_key: [0u8; 32],
+            route_hop_rx_key: [0u8; 32],
+        }
+    }
+
+    async fn socket() -> (tokio::net::UdpSocket, SocketAddr) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
+
+    fn pingwave(seed: u8) -> [u8; EnhancedPingwave::SIZE] {
+        EnhancedPingwave::new([seed; 32], 1, 3).to_bytes()
+    }
+
+    /// Every datagram that arrives within a short quiet period.
+    async fn received(socket: &tokio::net::UdpSocket) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buf)).await
+        {
+            out.push(buf[..n].to_vec());
+        }
+        out
+    }
+
+    #[test]
+    fn a_batch_round_trips_and_nothing_else_reads_as_one() {
+        let pingwaves: Vec<[u8; EnhancedPingwave::SIZE]> =
+            (0..PINGWAVE_BATCH_MAX as u8).map(pingwave).collect();
+        let refs: Vec<&[u8; EnhancedPingwave::SIZE]> = pingwaves.iter().collect();
+        let mut datagram = Vec::new();
+        encode_pingwave_batch(&refs, &mut datagram);
+        assert_eq!(
+            datagram.len(),
+            4 + PINGWAVE_BATCH_MAX * EnhancedPingwave::SIZE
+        );
+        let back: Vec<&[u8]> = pingwave_batch_records(&datagram)
+            .unwrap()
+            .map(|r| &r[..])
+            .collect();
+        assert_eq!(back.len(), PINGWAVE_BATCH_MAX);
+        assert!(
+            back.iter().zip(&pingwaves).all(|(a, b)| *a == &b[..]),
+            "byte for byte, in order"
+        );
+
+        // A count that disagrees with the length, a zero or oversized count,
+        // another version, another magic, and a single pingwave are not
+        // batches.
+        let mut short = datagram.clone();
+        short.pop();
+        assert!(pingwave_batch_records(&short).is_none());
+        let mut zero = datagram[..4].to_vec();
+        zero[3] = 0;
+        assert!(pingwave_batch_records(&zero).is_none());
+        let mut over = datagram.clone();
+        over[3] = PINGWAVE_BATCH_MAX as u8 + 1;
+        over.extend_from_slice(&pingwave(0xEE));
+        assert!(pingwave_batch_records(&over).is_none());
+        let mut version = datagram.clone();
+        version[2] = 2;
+        assert!(pingwave_batch_records(&version).is_none());
+        let mut magic = datagram.clone();
+        magic[..2].copy_from_slice(&MAGIC.to_le_bytes());
+        assert!(pingwave_batch_records(&magic).is_none());
+        assert!(pingwave_batch_records(&pingwave(1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_flush_batches_for_peers_that_take_batches_under_the_per_peer_rules() {
+        let node = node().await;
+        let (x, x_addr) = socket().await;
+        let (y, y_addr) = socket().await;
+        node.test_install_neighbour(0xA1, x_addr, keys(1), false);
+        node.test_install_neighbour(0xB2, y_addr, keys(2), false);
+        let ctx = node.dispatch_ctx();
+        let elsewhere = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        for seed in 0..20u8 {
+            ctx.pingwave_forwards.push(PendingPingwave {
+                bytes: pingwave(seed),
+                source: elsewhere,
+                next_hop: None,
+            });
+        }
+        // Never back to its sender, and never on the link towards its origin.
+        ctx.pingwave_forwards.push(PendingPingwave {
+            bytes: pingwave(100),
+            source: PeerAddr::Udp(x_addr),
+            next_hop: None,
+        });
+        ctx.pingwave_forwards.push(PendingPingwave {
+            bytes: pingwave(101),
+            source: elsewhere,
+            next_hop: Some(PeerAddr::Udp(y_addr)),
+        });
+
+        // `try_send` sheds while the reactor has not yet seen the node's
+        // socket writable; a running node's socket always has been.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // X takes batches; Y announces nothing, so it gets singles.
+        let mut takes = HashMap::from([(0xA1u64, (true, std::time::Instant::now()))]);
+        MeshNode::flush_pingwave_forwards(&ctx, &mut takes);
+        assert!(
+            ctx.pingwave_forwards.take().is_empty(),
+            "the flush took everything"
+        );
+
+        let to_x = received(&x).await;
+        assert_eq!(to_x.len(), 2, "21 pingwaves in batches of 16");
+        // A pingwave is named by its origin, whose bytes all equal the seed.
+        let at_x: Vec<u8> = to_x
+            .iter()
+            .flat_map(|d| pingwave_batch_records(d).expect("a batch").map(|r| r[0]))
+            .collect();
+        assert_eq!(at_x.len(), 21);
+        assert!(!at_x.contains(&100), "not back to its sender");
+        assert!(at_x.contains(&101));
+
+        let to_y = received(&y).await;
+        assert_eq!(to_y.len(), 21, "one pingwave per datagram");
+        assert!(to_y.iter().all(|d| d.len() == EnhancedPingwave::SIZE));
+        let at_y: Vec<u8> = to_y.iter().map(|d| d[0]).collect();
+        assert!(at_y.contains(&100));
+        assert!(!at_y.contains(&101), "split horizon");
+    }
+
+    #[tokio::test]
+    async fn a_received_batch_is_handled_like_its_pingwaves_one_by_one() {
+        let node = node().await;
+        let (_x, x_addr) = socket().await;
+        node.test_install_neighbour(0xA1, x_addr, keys(1), false);
+        let ctx = node.dispatch_ctx();
+        let pingwaves: Vec<[u8; EnhancedPingwave::SIZE]> = (1..=3u8).map(pingwave).collect();
+        let refs: Vec<&[u8; EnhancedPingwave::SIZE]> = pingwaves.iter().collect();
+        let mut datagram = Vec::new();
+        encode_pingwave_batch(&refs, &mut datagram);
+
+        // From an address that is no peer: nothing is learned.
+        let stranger = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        MeshNode::dispatch_packet(Bytes::from(datagram.clone()), stranger, &ctx);
+        assert!(ctx.pingwave_forwards.take().is_empty());
+
+        // From a peer: a route per origin through it, each queued to forward.
+        MeshNode::dispatch_packet(Bytes::from(datagram), PeerAddr::Udp(x_addr), &ctx);
+        for seed in 1..=3u8 {
+            assert_eq!(
+                node.router
+                    .routing_table()
+                    .lookup(graph_id_to_node_id(&[seed; 32])),
+                Some(PeerAddr::Udp(x_addr))
+            );
+        }
+        assert_eq!(ctx.pingwave_forwards.take().len(), 3);
     }
 }
 
