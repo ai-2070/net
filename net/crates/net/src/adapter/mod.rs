@@ -121,6 +121,70 @@ impl ShardPollResult {
     }
 }
 
+/// Counts the events an adapter has made available to
+/// [`Adapter::poll_shard`], and wakes whoever waits for the next ones
+/// (perf audit 86).
+///
+/// A subscriber reads [`Self::generation`] before a poll; if the poll comes
+/// back empty it waits on [`Self::changed_since`] with that value, alongside
+/// its own backoff. [`Self::signal`] takes the wake-up's lock only while
+/// someone is waiting, so a busy receive path pays one atomic increment.
+#[derive(Debug, Default)]
+pub struct ArrivalSignal {
+    generation: std::sync::atomic::AtomicU64,
+    waiting: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl ArrivalSignal {
+    /// A signal nothing has raised yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that new events are available to poll.
+    #[inline]
+    pub fn signal(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // SeqCst on both sides: either this sees the waiter, or the waiter
+        // sees the new generation.
+        self.generation.fetch_add(1, SeqCst);
+        if self.waiting.load(SeqCst) > 0 {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// How many times [`Self::signal`] has been raised.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Resolves once the generation is no longer `seen` — at once if it
+    /// already is not.
+    pub async fn changed_since(&self, seen: u64) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        self.waiting.fetch_add(1, SeqCst);
+        let _waiting = Waiting(&self.waiting);
+        loop {
+            // Registered before the generation is read, so a signal between
+            // the read and the wait still wakes it.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.generation() != seen {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Adapter trait for durable event storage.
 ///
 /// # Memory Allocation Constraint
@@ -213,6 +277,18 @@ pub trait Adapter: Send + Sync {
     fn consumes_on_poll(&self) -> bool {
         false
     }
+
+    /// The signal this adapter raises when new events become available to
+    /// [`poll_shard`](Adapter::poll_shard), if it has one (perf audit 86).
+    ///
+    /// An adapter that receives events itself, such as the in-memory
+    /// inbound queues of the mesh adapters, can wake a waiting subscriber
+    /// the moment they arrive. The default, `None`, is right for a backend
+    /// other writers also write to (Redis, JetStream): a subscriber there
+    /// keeps its poll interval.
+    fn arrivals(&self) -> Option<Arc<ArrivalSignal>> {
+        None
+    }
 }
 
 /// Wrapper to make `Box<dyn Adapter>` implement Adapter.
@@ -245,6 +321,10 @@ impl Adapter for Box<dyn Adapter> {
 
     fn name(&self) -> &'static str {
         (**self).name()
+    }
+
+    fn arrivals(&self) -> Option<Arc<ArrivalSignal>> {
+        (**self).arrivals()
     }
 
     async fn is_healthy(&self) -> bool {
@@ -431,6 +511,51 @@ mod tests {
         assert_eq!(
             redact_url("https://example.com/path/@handle"),
             "https://example.com/path/@handle"
+        );
+    }
+}
+
+#[cfg(test)]
+mod arrival_signal_tests {
+    use super::ArrivalSignal;
+    use std::time::Duration;
+
+    /// Perf audit 86: a signal raised before the wait, during it, or not at
+    /// all — and the waiter count back at zero after each.
+    #[tokio::test]
+    async fn a_wait_ends_on_the_next_signal_and_not_before() {
+        let signal = std::sync::Arc::new(ArrivalSignal::new());
+        let seen = signal.generation();
+
+        // Raised before the wait: it returns at once.
+        signal.signal();
+        tokio::time::timeout(Duration::from_secs(1), signal.changed_since(seen))
+            .await
+            .expect("already changed");
+
+        // Nothing raised: it waits.
+        let seen = signal.generation();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), signal.changed_since(seen))
+                .await
+                .is_err()
+        );
+
+        // Raised while it waits: it wakes.
+        let waiter = {
+            let signal = signal.clone();
+            tokio::spawn(async move { signal.changed_since(seen).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        signal.signal();
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("woken")
+            .unwrap();
+        assert_eq!(
+            signal.waiting.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "every waiter, finished or dropped, deregistered"
         );
     }
 }

@@ -1360,6 +1360,9 @@ pub(crate) struct InboundQueue {
     /// Events that found the queue full: fire-and-forget ones dropped, and
     /// reliable packets refused, which their senders keep and resend.
     refused: AtomicU64,
+    /// Raised on every push, so a bus subscriber waiting on this node's
+    /// [`Adapter::arrivals`] polls at once (perf audit 86).
+    arrivals: Arc<crate::adapter::ArrivalSignal>,
 }
 
 impl InboundQueue {
@@ -1377,6 +1380,7 @@ impl InboundQueue {
     fn push(&self, shard: u16, event: StoredEvent) {
         self.bytes.fetch_add(event.raw.len(), Ordering::Relaxed);
         self.shards.entry(shard).or_default().push(event);
+        self.arrivals.signal();
     }
 
     fn pop(&self, shard: u16) -> Option<StoredEvent> {
@@ -60988,6 +60992,12 @@ impl Adapter for MeshNode {
     }
 
     /// The inbound queues pop what they return.
+    /// Raised on every event the node queues for [`Self::poll_shard`]
+    /// (perf audit 86).
+    fn arrivals(&self) -> Option<Arc<crate::adapter::ArrivalSignal>> {
+        Some(self.inbound.arrivals.clone())
+    }
+
     fn consumes_on_poll(&self) -> bool {
         true
     }

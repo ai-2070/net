@@ -61,6 +61,14 @@ use crate::adapter::NetAdapter;
 #[cfg(feature = "redis")]
 use crate::adapter::RedisAdapter;
 
+/// A point in a bus's arrivals, from [`EventBus::arrival_mark`] (perf
+/// audit 86).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrivalMark {
+    dispatched: u64,
+    adapter: Option<u64>,
+}
+
 /// The main event bus.
 ///
 /// # Example
@@ -85,6 +93,11 @@ use crate::adapter::RedisAdapter;
 pub struct EventBus {
     /// Shard manager for parallel ingestion.
     shard_manager: Arc<ShardManager>,
+    /// Raised after every dispatched batch; see [`Self::arrived_since`].
+    dispatched: Arc<crate::adapter::ArrivalSignal>,
+    /// The adapter's own arrival signal, if it has one
+    /// ([`Adapter::arrivals`]).
+    adapter_arrivals: Option<Arc<crate::adapter::ArrivalSignal>>,
     /// Adapter for durable storage.
     adapter: Arc<dyn Adapter>,
     /// Poll merger for cross-shard consumption.
@@ -470,6 +483,9 @@ impl EventBus {
             None => crate::event::batch_process_nonce(),
         };
 
+        // Raised after every dispatched batch (perf audit 86).
+        let dispatched = Arc::new(crate::adapter::ArrivalSignal::new());
+
         // Create batch workers for each shard
         let mut batch_workers: std::collections::HashMap<u16, ShardWorkers> =
             std::collections::HashMap::with_capacity(config.num_shards as usize);
@@ -483,6 +499,7 @@ impl EventBus {
 
             let batch = spawn_batch_worker(BatchWorkerParams {
                 shard_id,
+                dispatched: dispatched.clone(),
                 rx,
                 adapter: adapter.clone(),
                 shard_manager: shard_manager.clone(),
@@ -515,6 +532,8 @@ impl EventBus {
         }
 
         let bus = Self {
+            adapter_arrivals: adapter.arrivals(),
+            dispatched,
             shard_manager,
             adapter,
             poll_merger,
@@ -626,6 +645,7 @@ impl EventBus {
 
         let batch = spawn_batch_worker(BatchWorkerParams {
             shard_id: new_id,
+            dispatched: self.dispatched.clone(),
             rx,
             adapter: self.adapter.clone(),
             shard_manager: self.shard_manager.clone(),
@@ -1301,6 +1321,36 @@ impl EventBus {
                 .fetch_add(dropped as u64, AtomicOrdering::Relaxed);
         }
         success
+    }
+
+    /// Where this bus's arrivals stand now: read it before a [`Self::poll`]
+    /// that may come back empty, then wait on [`Self::arrived_since`] with it
+    /// (perf audit 86).
+    pub fn arrival_mark(&self) -> ArrivalMark {
+        ArrivalMark {
+            dispatched: self.dispatched.generation(),
+            adapter: self.adapter_arrivals.as_ref().map(|a| a.generation()),
+        }
+    }
+
+    /// Resolves once events may have arrived since `mark`: this bus has
+    /// dispatched a batch to its adapter, or the adapter reports new events
+    /// of its own. At once if either already happened.
+    ///
+    /// An adapter without an arrival signal (Redis, JetStream) cannot report
+    /// events other writers put there, so a subscriber should race this
+    /// against its own poll interval rather than wait on it alone.
+    pub async fn arrived_since(&self, mark: ArrivalMark) {
+        let dispatched = self.dispatched.changed_since(mark.dispatched);
+        match (self.adapter_arrivals.as_ref(), mark.adapter) {
+            (Some(arrivals), Some(seen)) => {
+                tokio::select! {
+                    _ = dispatched => {}
+                    _ = arrivals.changed_since(seen) => {}
+                }
+            }
+            _ => dispatched.await,
+        }
     }
 
     /// Poll events from the bus.
@@ -2643,6 +2693,9 @@ async fn dispatch_batch_timed(
 
 struct BatchWorkerParams {
     shard_id: u16,
+    /// Raised after every batch this worker dispatches, for
+    /// [`EventBus::arrived_since`] (perf audit 86).
+    dispatched: Arc<crate::adapter::ArrivalSignal>,
     rx: mpsc::Receiver<Vec<crate::event::InternalEvent>>,
     adapter: Arc<dyn Adapter>,
     shard_manager: Arc<ShardManager>,
@@ -2673,6 +2726,7 @@ struct BatchWorkerParams {
 fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
     let BatchWorkerParams {
         shard_id,
+        dispatched,
         mut rx,
         adapter,
         shard_manager,
@@ -2730,6 +2784,7 @@ fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
                             // to bump an atomic, injecting periodic
                             // latency spikes into the ingest path.
                             shard_manager.record_batch_dispatch(shard_id);
+                            dispatched.signal();
                         } else {
                             // ING-01: accepted, refused after retries.
                             stats
@@ -2802,6 +2857,7 @@ fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
                             // to bump an atomic, injecting periodic
                             // latency spikes into the ingest path.
                             shard_manager.record_batch_dispatch(shard_id);
+                            dispatched.signal();
                         } else {
                             // ING-01: accepted, refused after retries.
                             stats

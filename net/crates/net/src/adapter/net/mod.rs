@@ -786,6 +786,9 @@ pub struct NetAdapter {
     session_manager: SessionMgr,
     /// Inbound events per shard (for poll_shard)
     inbound: InboundQueues,
+    /// Raised after every received packet is processed, so a bus subscriber
+    /// waiting on [`Adapter::arrivals`] polls at once (perf audit 86).
+    arrivals: Arc<crate::adapter::ArrivalSignal>,
     /// Background tasks
     tasks: TokioMutex<Vec<JoinHandle<()>>>,
     /// Shutdown signal (flag for polling, Notify for waking blocked tasks)
@@ -819,6 +822,7 @@ impl NetAdapter {
             socket: None,
             session: None,
             inbound: Arc::new(DashMap::new()),
+            arrivals: Arc::new(crate::adapter::ArrivalSignal::new()),
             tasks: TokioMutex::new(Vec::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
@@ -1337,6 +1341,7 @@ impl NetAdapter {
         socket: Arc<Socket>,
         session: Arc<NetSession>,
         inbound: InboundQueues,
+        arrivals: Arc<crate::adapter::ArrivalSignal>,
         num_shards: u16,
     ) -> JoinHandle<()> {
         let mut receiver = transport::BatchedPacketReceiver::new(socket.socket_arc());
@@ -1348,6 +1353,7 @@ impl NetAdapter {
                         match result {
                             Ok((data, source)) => {
                                 Self::process_packet(data, source, &session, &inbound, num_shards);
+                                arrivals.signal();
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
                                 tracing::warn!("batch receiver thread exited, stopping receiver");
@@ -1376,6 +1382,7 @@ impl NetAdapter {
         socket: Arc<Socket>,
         session: Arc<NetSession>,
         inbound: InboundQueues,
+        arrivals: Arc<crate::adapter::ArrivalSignal>,
         num_shards: u16,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
@@ -1390,6 +1397,7 @@ impl NetAdapter {
                         match result {
                             Ok((data, source)) => {
                                 Self::process_packet(data, source, &session, &inbound, num_shards);
+                                arrivals.signal();
                             }
                             Err(e) => {
                                 if !shutdown.load(Ordering::Acquire) {
@@ -1503,6 +1511,7 @@ impl Adapter for NetAdapter {
             socket.clone(),
             session.clone(),
             self.inbound.clone(),
+            self.arrivals.clone(),
             self.config.num_shards,
         );
 
@@ -1591,6 +1600,10 @@ impl Adapter for NetAdapter {
         session.touch();
 
         Ok(())
+    }
+
+    fn arrivals(&self) -> Option<Arc<crate::adapter::ArrivalSignal>> {
+        Some(self.arrivals.clone())
     }
 
     async fn poll_shard(
