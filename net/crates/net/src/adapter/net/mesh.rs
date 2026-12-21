@@ -2598,6 +2598,41 @@ impl RetainedChain {
             signatures_verified: AtomicBool::new(false),
         }
     }
+
+    /// Does this chain still admit `entity` under `cfg`, against the current
+    /// clock and revocation floors?
+    ///
+    /// Re-checked against [`Self::grant_hash`], the hash the subscribe gate
+    /// admitted the chain on — see the field. The per-link signatures are
+    /// verified until they first pass and then skipped: a retained chain
+    /// never changes, so they cannot stop verifying. Time bounds,
+    /// revocation, anchoring to the channel's current roots and scope are
+    /// re-checked on every call. The publish path and the periodic sweep
+    /// share this; the sweep re-verifying every signature cost 246 ms per
+    /// pass at 10,000 subscriptions (perf audit 90).
+    fn reverify(
+        &self,
+        cfg: &super::channel::ChannelConfig,
+        entity: &EntityId,
+        revocation: &RevocationRegistry,
+        skew_secs: u64,
+    ) -> bool {
+        if self.signatures_verified.load(Ordering::Relaxed) {
+            return cfg.reverify_subscribe_presigned(
+                &self.chain,
+                entity,
+                self.grant_hash,
+                revocation,
+                skew_secs,
+            );
+        }
+        if cfg.reverify_subscribe(&self.chain, entity, self.grant_hash, revocation, skew_secs) {
+            self.signatures_verified.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6520,9 +6555,12 @@ fn sweep_expired_subscribers(
             // subscriber. A missing stored chain (e.g. process restarted
             // and lost the in-memory map) also evicts: fail closed and
             // force a re-subscribe that re-presents.
-            // The periodic sweep is the cold authoritative re-check; it
-            // always re-verifies signatures (full `reverify_subscribe`)
-            // rather than trusting the publish path's cached flag.
+            // The signatures are verified once per retained chain, by
+            // whichever of this sweep and the publish path reaches it
+            // first: a retained chain never changes, so only its time
+            // bounds, the revocation floors and the channel's roots can
+            // stop it verifying, and those are re-checked on every pass
+            // (perf audit 90).
             //
             // Against `r.grant_hash`, the hash the subscribe gate
             // admitted this chain on — see `RetainedChain::grant_hash`.
@@ -6531,9 +6569,7 @@ fn sweep_expired_subscribers(
             // evict every worker on the first sweep.
             let authorized = subscriber_chains
                 .get(&(node_id, name.hash()))
-                .is_some_and(|r| {
-                    cfg.reverify_subscribe(&r.chain, &entity_id, r.grant_hash, revocation, skew)
-                });
+                .is_some_and(|r| r.reverify(cfg, &entity_id, revocation, skew));
             if !authorized && evict() {
                 tracing::debug!(
                     node_id = format!("{:#x}", node_id),
@@ -51471,44 +51507,26 @@ impl MeshNode {
             let chain_ok = match (entity, self.token_cache.as_ref(), cfg_snapshot.as_ref()) {
                 (Some(entity), Some(cache), Some(cfg)) => {
                     let retained = self.subscriber_chains.get(&(*peer_id, channel_hash));
+                    // Skips the per-link ed25519 verifies once they have
+                    // passed for this immutable chain — time bounds,
+                    // revocation, anchoring, and scope are still re-checked
+                    // every packet. Avoids N × up-to-8 signature verifies per
+                    // publish on a high-fanout channel.
+                    //
+                    // Re-verified against `r.grant_hash`, the hash the
+                    // subscribe gate admitted this chain on — not
+                    // `channel_hash`. They coincide for an ordinary
+                    // subscriber; for a `TokenBound` queue-group worker the
+                    // grant names the GROUP, and asking it about the channel
+                    // instead revoked every such worker on its first packet.
+                    // See `RetainedChain::grant_hash`.
                     retained.is_some_and(|r| {
-                        let revocation = cache.revocation().as_ref();
-                        let skew = cache.clock_skew_secs();
-                        // Skip the per-link ed25519 verifies once they've
-                        // verified for this immutable chain — time bounds,
-                        // revocation, anchoring, and scope are still
-                        // re-checked every packet. Avoids N × up-to-8
-                        // signature verifies per publish on a high-fanout
-                        // channel.
-                        //
-                        // Re-verified against `r.grant_hash`, the hash
-                        // the subscribe gate admitted this chain on —
-                        // not `channel_hash`. They coincide for an
-                        // ordinary subscriber; for a `TokenBound`
-                        // queue-group worker the grant names the GROUP,
-                        // and asking it about the channel instead
-                        // revoked every such worker on its first
-                        // packet. See `RetainedChain::grant_hash`.
-                        if r.signatures_verified.load(Ordering::Relaxed) {
-                            cfg.reverify_subscribe_presigned(
-                                &r.chain,
-                                &entity,
-                                r.grant_hash,
-                                revocation,
-                                skew,
-                            )
-                        } else if cfg.reverify_subscribe(
-                            &r.chain,
+                        r.reverify(
+                            cfg,
                             &entity,
-                            r.grant_hash,
-                            revocation,
-                            skew,
-                        ) {
-                            r.signatures_verified.store(true, Ordering::Relaxed);
-                            true
-                        } else {
-                            false
-                        }
+                            cache.revocation().as_ref(),
+                            cache.clock_skew_secs(),
+                        )
                     })
                 }
                 // Missing entity binding, no cache, or no channel
@@ -77281,6 +77299,104 @@ mod cpol01_sweep_tests {
             "the binding admits the owner — it stays"
         );
         assert!(guard.is_authorized_full(subscriber_principal(owner_node), &name));
+    }
+}
+
+/// Perf audit 90: the periodic sweep verifies a retained chain's signatures
+/// once, and re-checks everything else on every pass.
+#[cfg(test)]
+mod token_sweep_signature_tests {
+    use super::*;
+    use crate::adapter::net::channel::ChannelConfig;
+    use crate::adapter::net::identity::EntityKeypair;
+
+    /// One sweep over one retained chain, on a channel whose only trusted
+    /// root is `trusted`. Returns whether the subscriber survived, and the
+    /// chain's verified flag afterwards (`None` once it is evicted).
+    fn sweep_once(
+        subscriber: &EntityKeypair,
+        trusted: &EntityKeypair,
+        retained: RetainedChain,
+    ) -> (bool, Option<bool>) {
+        let name = ChannelName::new("svc.audit90.sweep").unwrap();
+        let channel = ChannelId::new(name.clone());
+        let hash = name.hash();
+        let node = 9u64;
+        let roster = SubscriberRoster::new();
+        let guard = AuthGuard::new();
+        let chains: SubscriptionMap<RetainedChain> = SubscriptionMap::new();
+        let gens: SubscriptionGenerations = SubscriptionMap::new();
+        let peers = DashMap::new();
+        peers.insert(node, subscriber.entity_id().clone());
+        let configs = Arc::new(ChannelConfigRegistry::new());
+        configs.insert(
+            ChannelConfig::new(channel.clone()).with_token_roots(vec![trusted.entity_id().clone()]),
+        );
+        let cache = Arc::new(TokenCache::new());
+        chains.insert((node, hash), retained);
+        roster.add(channel.clone(), node);
+        guard.allow_channel(subscriber_principal(node), &name);
+        gens.insert((node, hash), 1);
+
+        sweep_expired_subscribers(
+            &roster,
+            &guard,
+            Some(&cache),
+            &peers,
+            Some(&configs),
+            &chains,
+            &gens,
+            &DashMap::new(),
+        );
+        let flag = chains
+            .get(&(node, hash))
+            .map(|r| r.signatures_verified.load(Ordering::Relaxed));
+        (roster.is_subscribed(node, &channel), flag)
+    }
+
+    fn chain(issuer: &EntityKeypair, subscriber: &EntityKeypair) -> TokenChain {
+        TokenChain::single(PermissionToken::issue(
+            issuer,
+            subscriber.entity_id().clone(),
+            TokenScope::SUBSCRIBE,
+            ChannelName::new("svc.audit90.sweep").unwrap().hash(),
+            3600,
+            0,
+        ))
+    }
+
+    #[test]
+    fn the_sweep_verifies_signatures_once_and_the_rest_every_pass() {
+        let subscriber = EntityKeypair::generate();
+        let root = EntityKeypair::generate();
+        let hash = ChannelName::new("svc.audit90.sweep").unwrap().hash();
+
+        // A good chain not yet verified: the sweep verifies it in full,
+        // keeps the subscriber and remembers the verdict.
+        assert_eq!(
+            sweep_once(
+                &subscriber,
+                &root,
+                RetainedChain::new(chain(&root, &subscriber), hash)
+            ),
+            (true, Some(true))
+        );
+
+        // A forged chain not yet verified: the full check refuses it.
+        let mut forged = chain(&root, &subscriber);
+        forged.tokens[0].signature[0] ^= 1;
+        assert_eq!(
+            sweep_once(&subscriber, &root, RetainedChain::new(forged, hash)),
+            (false, None)
+        );
+
+        // A chain whose signatures already passed is still anchored to the
+        // channel's CURRENT roots on every pass: a root that is no longer
+        // trusted evicts it.
+        let verified = RetainedChain::new(chain(&root, &subscriber), hash);
+        verified.signatures_verified.store(true, Ordering::Relaxed);
+        let rotated = EntityKeypair::generate();
+        assert_eq!(sweep_once(&subscriber, &rotated, verified), (false, None));
     }
 }
 
