@@ -50,7 +50,8 @@ use tokio::task::JoinHandle;
 use super::file::RedexFile;
 use super::replication::{
     ChannelId, ReplicaRole, SyncHeartbeat, SyncNack, SyncNackError, SyncRangePart,
-    SyncRangeRequest, SyncRequest, SyncResponse, SYNC_FEATURE_RANGES,
+    SyncRangeRequest, SyncRequest, SyncResponse, QUIET_HEARTBEAT_FACTOR, SYNC_FEATURE_QUIET,
+    SYNC_FEATURE_RANGES, SYNC_FLAG_QUIET,
 };
 use super::replication_budget::BandwidthBudget;
 use super::replication_catchup::{
@@ -358,6 +359,8 @@ pub struct RuntimeInputs {
     /// (`Pinned`). With a resolver, `replica_set` is only the starting
     /// value.
     pub replica_resolver: Option<Arc<dyn super::replication_placement::ReplicaSetResolver>>,
+    /// [`ReplicationConfig::quiet_when_idle`](super::replication_config::ReplicationConfig::quiet_when_idle).
+    pub quiet_when_idle: bool,
 }
 
 /// Handle the spawned task produces. Holds the inbox sender so
@@ -768,6 +771,86 @@ struct RuntimeState {
     /// The range pull in progress, if any. While there is one, the tick sends
     /// no [`SyncRequest`] of its own.
     pull: Arc<Mutex<Option<RangePull>>>,
+    /// Whether this node's heartbeats are quiet, and since when.
+    quiet: Arc<Mutex<QuietState>>,
+}
+
+/// Ticks a channel must stay calm before its heartbeats go quiet
+/// ([`ReplicationConfig::quiet_when_idle`](super::replication_config::ReplicationConfig::quiet_when_idle)).
+const QUIET_AFTER_TICKS: u32 = 4;
+
+/// What a tick does with its heartbeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cadence {
+    /// Send them as they are: one every interval.
+    Every,
+    /// Send them flagged [`SYNC_FLAG_QUIET`].
+    QuietSend,
+    /// Send none: the last flagged ones cover this tick.
+    QuietSkip,
+}
+
+/// [`RuntimeState::quiet`]: how long the channel has been calm.
+#[derive(Debug, Default)]
+struct QuietState {
+    /// Consecutive calm ticks, up to [`QUIET_AFTER_TICKS`].
+    calm_ticks: u32,
+    /// Ticks since the last quiet heartbeats went out.
+    since_sent: u64,
+    /// The tail the last tick saw.
+    last_tail: Option<u64>,
+}
+
+impl QuietState {
+    /// One tick's cadence. `calm` is this tick's view; a tail that
+    /// moved since the last tick is not calm either.
+    fn step(&mut self, calm: bool, tail: u64) -> Cadence {
+        let calm = calm && self.last_tail == Some(tail);
+        self.last_tail = Some(tail);
+        if !calm {
+            self.calm_ticks = 0;
+            return Cadence::Every;
+        }
+        if self.calm_ticks < QUIET_AFTER_TICKS {
+            self.calm_ticks += 1;
+            if self.calm_ticks < QUIET_AFTER_TICKS {
+                return Cadence::Every;
+            }
+            // The first quiet tick says so at once.
+            self.since_sent = 0;
+            return Cadence::QuietSend;
+        }
+        self.since_sent += 1;
+        if self.since_sent >= QUIET_HEARTBEAT_FACTOR {
+            self.since_sent = 0;
+            Cadence::QuietSend
+        } else {
+            Cadence::QuietSkip
+        }
+    }
+}
+
+/// Whether every peer in `replica_set` other than this node is alive,
+/// understands quiet heartbeats, and last reported `tail`.
+fn peers_settled(
+    tracker: &HeartbeatTracker,
+    replica_set: &[NodeId],
+    self_node_id: NodeId,
+    tail: u64,
+    now: Instant,
+) -> bool {
+    let healthy = tracker.healthy_peers(now);
+    let mut peers = replica_set
+        .iter()
+        .filter(|&&p| p != self_node_id)
+        .peekable();
+    peers.peek().is_some()
+        && peers.all(|&p| {
+            healthy.contains(&p)
+                && tracker.peer_state(p).is_some_and(|state| {
+                    state.features & SYNC_FEATURE_QUIET != 0 && state.tail_seq == tail
+                })
+        })
 }
 
 /// [`RuntimeState::durable_floor`]'s "nothing waits for a sync".
@@ -920,6 +1003,7 @@ pub fn spawn_replication_runtime(
         durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
         verified: Arc::new(Mutex::new(None)),
         pull: Arc::new(Mutex::new(None)),
+        quiet: Default::default(),
         placement: inputs.replica_resolver.as_ref().map(|_| PlacementState {
             set: Mutex::new(inputs.replica_set.clone()),
             set_since: Mutex::new(tokio::time::Instant::now()),
@@ -1057,6 +1141,16 @@ enum LagObservation {
     None,
 }
 
+/// `peer`'s lag, or zero while it is quiet and within its window: a
+/// quiet peer's silence is the heartbeats it said it would skip, and
+/// its last one reported the tail it shares.
+fn quiet_aware_lag(tracker: &HeartbeatTracker, peer: NodeId, now: Instant) -> Option<Duration> {
+    if tracker.is_quiet(peer, now) {
+        return Some(Duration::ZERO);
+    }
+    tracker.peer_lag(peer, now)
+}
+
 /// Compute the lag observation for this tick. Pure read over the
 /// tracker; the caller updates the metric off the lock.
 fn observe_lag(
@@ -1075,7 +1169,7 @@ fn observe_lag(
                 .iter()
                 .copied()
                 .filter(|&p| p != self_node_id)
-                .filter_map(|p| tracker.peer_lag(p, now))
+                .filter_map(|p| quiet_aware_lag(tracker, p, now))
                 .max();
             match worst {
                 Some(d) => LagObservation::Leader(d),
@@ -1083,7 +1177,7 @@ fn observe_lag(
             }
         }
         ReplicaRole::Replica => match tracker.believed_leader() {
-            Some(leader) => match tracker.peer_lag(leader, now) {
+            Some(leader) => match quiet_aware_lag(tracker, leader, now) {
                 Some(d) => LagObservation::Replica(d),
                 None => LagObservation::None,
             },
@@ -1300,6 +1394,7 @@ async fn on_tick(
         durable_floor: floor,
         verified,
         pull,
+        quiet,
     } = state;
     // Source `now` from tokio's clock so the silence-detection
     // pass inside the tracker tick honors tokio::time::pause() in
@@ -1433,11 +1528,38 @@ async fn on_tick(
         LagObservation::Replica(d) => coordinator.metrics().record_replica_lag(d),
         LagObservation::None => {}
     }
+    // Quiet heartbeats: a channel where nothing changes, and every
+    // peer agrees, heartbeats every `QUIET_HEARTBEAT_FACTOR` intervals.
+    // Anything this tick has to do besides heartbeats ends it.
+    let cadence = if inputs.quiet_when_idle {
+        let calm = outcome.transition.is_none()
+            && outcome
+                .outbound
+                .iter()
+                .all(|m| matches!(m, OutboundMessage::Heartbeat { .. }))
+            && floor.is_none()
+            && pull.lock().is_none()
+            && peers_settled(
+                &tracker.lock(),
+                &replica_set,
+                inputs.self_node_id,
+                tail_seq,
+                now,
+            );
+        quiet.lock().step(calm, tail_seq)
+    } else {
+        Cadence::Every
+    };
     for msg in outcome.outbound {
         match msg {
             OutboundMessage::Heartbeat { target, mut msg } => {
                 if let Some(f) = floor {
                     msg.tail_seq = msg.tail_seq.min(f);
+                }
+                match cadence {
+                    Cadence::Every => {}
+                    Cadence::QuietSend => msg.features |= SYNC_FLAG_QUIET,
+                    Cadence::QuietSkip => continue,
                 }
                 if let Err(e) = dispatcher.send_heartbeat(target, msg).await {
                     tracing::trace!(target=?target, error=?e, "replication: heartbeat send failed");
@@ -1682,6 +1804,7 @@ async fn on_inbound(
         durable_floor: _,
         verified: _,
         pull,
+        quiet: _,
     } = state;
     // Peer-auth gate. Every inbound replication message must come
     // from a peer in the channel's configured replica_set; any
@@ -2987,6 +3110,33 @@ mod tests {
         );
     }
 
+    /// A channel goes quiet after `QUIET_AFTER_TICKS` calm ticks, says
+    /// so at once, then heartbeats every `QUIET_HEARTBEAT_FACTOR` ticks.
+    /// A tick that is not calm, or a tail that moved, ends it.
+    #[test]
+    fn quiet_cadence_steps() {
+        let mut q = QuietState::default();
+        let run = |q: &mut QuietState, n: u64, calm: bool, tail: u64| -> Vec<Cadence> {
+            (0..n).map(|_| q.step(calm, tail)).collect()
+        };
+        // The first tick has no tail to compare with.
+        assert_eq!(run(&mut q, 1, true, 5), [Cadence::Every]);
+        let warmup = run(&mut q, u64::from(QUIET_AFTER_TICKS), true, 5);
+        assert_eq!(warmup.last(), Some(&Cadence::QuietSend));
+        assert!(warmup[..warmup.len() - 1]
+            .iter()
+            .all(|c| *c == Cadence::Every));
+        let quiet = run(&mut q, QUIET_HEARTBEAT_FACTOR, true, 5);
+        assert_eq!(quiet.last(), Some(&Cadence::QuietSend));
+        assert!(quiet[..quiet.len() - 1]
+            .iter()
+            .all(|c| *c == Cadence::QuietSkip));
+        assert_eq!(q.step(true, 6), Cadence::Every, "the tail moved");
+        assert_eq!(q.step(true, 6), Cadence::Every);
+        run(&mut q, u64::from(QUIET_AFTER_TICKS), true, 6);
+        assert_eq!(q.step(false, 6), Cadence::Every, "not calm");
+    }
+
     /// Recorder dispatcher — captures every outbound wire
     /// message. Each variant pushes into a separate Vec so
     /// tests can assert on shape + ordering.
@@ -3071,6 +3221,7 @@ mod tests {
             bootstrap_replica: false,
             leader_pinned: None,
             replica_resolver: None,
+            quiet_when_idle: false,
         }
     }
 
@@ -3120,6 +3271,7 @@ mod tests {
             durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
             verified: Arc::new(Mutex::new(None)),
             pull: Arc::new(Mutex::new(None)),
+            quiet: Default::default(),
         }
     }
 
@@ -3627,6 +3779,7 @@ mod tests {
             bootstrap_replica: false,
             leader_pinned: None,
             replica_resolver: None,
+            quiet_when_idle: false,
         };
         let (coordinator, _registry) = build_coordinator(self_id, vec![self_id, peer_id]);
         // Promote to Leader via the state machine.
@@ -3703,6 +3856,7 @@ mod tests {
             bootstrap_replica: false,
             leader_pinned: None,
             replica_resolver: None,
+            quiet_when_idle: false,
         };
         let (coordinator, _registry) = build_coordinator(self_id, vec![self_id, peer_id]);
         for (role, signal) in [
@@ -3811,6 +3965,7 @@ mod tests {
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
                 verified: Arc::new(Mutex::new(None)),
                 pull: Arc::new(Mutex::new(None)),
+                quiet: Default::default(),
             },
             event,
         )
@@ -3854,6 +4009,7 @@ mod tests {
                     durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
                     verified: Arc::new(Mutex::new(None)),
                     pull: Arc::new(Mutex::new(None)),
+                    quiet: Default::default(),
                 },
                 event,
             )
@@ -4791,6 +4947,7 @@ mod tests {
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
                 verified: Arc::new(Mutex::new(None)),
                 pull: Arc::new(Mutex::new(None)),
+                quiet: Default::default(),
             },
             event,
         )
@@ -4870,6 +5027,7 @@ mod tests {
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
                 verified: Arc::new(Mutex::new(None)),
                 pull: Arc::new(Mutex::new(None)),
+                quiet: Default::default(),
             },
             event,
         )
@@ -5001,6 +5159,7 @@ mod tests {
             bootstrap_replica: false,
             leader_pinned: None,
             replica_resolver: None,
+            quiet_when_idle: false,
         };
         let (coordinator, _registry) = build_coordinator(self_id, vec![self_id, leader_id]);
         coordinator
@@ -5079,6 +5238,7 @@ mod tests {
             bootstrap_replica: false,
             leader_pinned: None,
             replica_resolver: None,
+            quiet_when_idle: false,
         };
         let cid = inputs.channel_id;
         let (coordinator, _registry) = build_coordinator(0x10, vec![0x10, 0x20]);
@@ -5175,6 +5335,7 @@ mod tests {
             bootstrap_replica: false,
             leader_pinned: None,
             replica_resolver: None,
+            quiet_when_idle: false,
         };
         let cid = inputs.channel_id;
         let (coordinator, _registry) = build_coordinator(0x10, vec![0x10, 0x20]);
@@ -5335,6 +5496,13 @@ mod tests {
         /// Behave as a node that predates range sync.
         old: bool,
         range_messages: std::sync::atomic::AtomicUsize,
+        /// Run the runtime with `quiet_when_idle`.
+        quiet: bool,
+        /// Heartbeats sent.
+        heartbeats: std::sync::atomic::AtomicUsize,
+        /// Heartbeats sent claiming a role other than the one this
+        /// side starts in: an election happened.
+        role_changes: std::sync::atomic::AtomicUsize,
     }
 
     impl LossyLink {
@@ -5360,6 +5528,15 @@ mod tests {
             _: NodeId,
             mut msg: SyncHeartbeat,
         ) -> Result<(), AdapterError> {
+            self.heartbeats.fetch_add(1, AtomicOrdering::Relaxed);
+            let starts_as = if self.me == 0x20 {
+                ReplicaRole::Leader
+            } else {
+                ReplicaRole::Replica
+            };
+            if msg.role != starts_as {
+                self.role_changes.fetch_add(1, AtomicOrdering::Relaxed);
+            }
             if self.old {
                 msg.features = 0;
             }
@@ -5411,6 +5588,7 @@ mod tests {
             inputs.leader_pinned = Some(0x20);
             let (coordinator, _registry) = build_coordinator(me, vec![0x10, 0x20]);
             let link = Arc::new(LossyLink { me, ..link() });
+            inputs.quiet_when_idle = link.quiet;
             let handle =
                 spawn_replication_runtime(inputs, coordinator, link.clone(), build_budget());
             (link, Arc::new(handle))
@@ -5430,6 +5608,75 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("stuck at {} of {tail}", file.next_seq());
+    }
+
+    /// Heartbeats sent by both sides of `links` over `window`, and how
+    /// many of them claimed a role their side did not start in.
+    async fn heartbeats_over(links: &[Arc<LossyLink>; 2], window: Duration) -> (usize, usize) {
+        let count = |f: fn(&LossyLink) -> usize| links.iter().map(|l| f(l)).sum::<usize>();
+        let sent = |l: &LossyLink| l.heartbeats.load(AtomicOrdering::Relaxed);
+        let changed = |l: &LossyLink| l.role_changes.load(AtomicOrdering::Relaxed);
+        let (sent_before, changed_before) = (count(sent), count(changed));
+        tokio::time::sleep(window).await;
+        (count(sent) - sent_before, count(changed) - changed_before)
+    }
+
+    /// A channel whose replica holds the leader's log goes quiet: over 3 s
+    /// at a 100 ms heartbeat, the pair sends a handful of heartbeats, not
+    /// 60, and neither side takes the other's silence for a failure. A
+    /// write ends it, and reaches the replica as promptly as before
+    /// (audit issue 96).
+    ///
+    /// Inverse: drop the `QuietSkip` arm in `on_tick` and the pair sends
+    /// 60.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settled_channel_goes_quiet_and_a_write_wakes_it() {
+        let leader_file = build_file_for_tests();
+        for i in 0..10u8 {
+            leader_file.append(&[i; 64]).unwrap();
+        }
+        let (file, links) = linked_pair(leader_file.clone(), || LossyLink {
+            quiet: true,
+            ..Default::default()
+        });
+        wait_for_tail(&file, 10).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (sent, elections) = heartbeats_over(&links, Duration::from_secs(3)).await;
+        assert!(sent <= 8, "{sent} heartbeats in 3 s once quiet");
+        assert_eq!(elections, 0, "a quiet peer is not a failed one");
+
+        let started = std::time::Instant::now();
+        leader_file.append(&[10; 64]).unwrap();
+        wait_for_tail(&file, 11).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a write reaches the replica promptly: {:?}",
+            started.elapsed()
+        );
+        let (sent, _) = heartbeats_over(&links, Duration::from_millis(300)).await;
+        assert!(sent >= 2, "and the channel heartbeats every interval again");
+    }
+
+    /// Without `quiet_when_idle`, or with a peer that predates quiet
+    /// heartbeats, a settled channel heartbeats every interval.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_channel_stays_loud_unless_both_sides_can_be_quiet() {
+        for (quiet, old) in [(false, false), (true, true)] {
+            let leader_file = build_file_for_tests();
+            leader_file.append(&[1; 64]).unwrap();
+            let (file, links) = linked_pair(leader_file.clone(), || LossyLink {
+                quiet,
+                old,
+                ..Default::default()
+            });
+            wait_for_tail(&file, 1).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (sent, _) = heartbeats_over(&links, Duration::from_secs(2)).await;
+            assert!(
+                sent >= 30,
+                "quiet={quiet} old={old}: {sent} heartbeats in 2 s"
+            );
+        }
     }
 
     /// Requests and parts are lost in every position, the end of a reply

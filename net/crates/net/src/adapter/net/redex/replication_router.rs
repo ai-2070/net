@@ -322,6 +322,7 @@ mod tests {
             bootstrap_replica: false,
             leader_pinned: None,
             replica_resolver: None,
+            quiet_when_idle: false,
         };
         let budget = Arc::new(Mutex::new(BandwidthBudget::new(
             0.5,

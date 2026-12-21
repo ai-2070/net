@@ -66,6 +66,23 @@ pub const DISPATCH_SYNC_RANGE_PART: u8 = 0x25;
 /// [`SyncHeartbeat::features`]: the sender answers [`SyncRangeRequest`]s.
 pub const SYNC_FEATURE_RANGES: u8 = 1;
 
+/// [`SyncHeartbeat::features`]: the sender understands [`SYNC_FLAG_QUIET`].
+/// A channel goes quiet only when every peer says so, because a peer
+/// that predates the flag would take a quiet sender for a failed one.
+pub const SYNC_FEATURE_QUIET: u8 = 2;
+
+/// [`SyncHeartbeat::features`]: not a capability but the sender's
+/// state. It is quiet: its next heartbeat may be up to
+/// [`QUIET_HEARTBEAT_FACTOR`] heartbeat intervals away, so its
+/// receivers stretch its silence threshold by that much. Its next
+/// heartbeat without the flag ends that.
+pub const SYNC_FLAG_QUIET: u8 = 0x80;
+
+/// How many heartbeat intervals apart a quiet sender's heartbeats are
+/// (see [`SYNC_FLAG_QUIET`]). Fixed by the protocol, because a
+/// receiver needs it to judge a sender's silence.
+pub const QUIET_HEARTBEAT_FACTOR: u64 = 20;
+
 /// Reserved range upper bound (exclusive) for future
 /// `DISPATCH_REPLICA_SYNC` variants. `0x26..0x2F` is unassigned;
 /// document each new code in `SUBPROTOCOLS.md` as it lands.

@@ -653,6 +653,10 @@ impl MeshBlobAdapter {
     /// chunk file. Requires `Redex::enable_replication(mesh)` to
     /// have been called on the underlying handle; the per-chunk
     /// open surfaces a typed `RedexError` if not.
+    ///
+    /// Chunk channels always get
+    /// [`ReplicationConfig::quiet_when_idle`]: a chunk is written once,
+    /// so once it has reached its replicas its heartbeats go quiet.
     pub fn with_replication(mut self, cfg: ReplicationConfig) -> Self {
         self.replication = Some(cfg);
         self
@@ -2768,7 +2772,10 @@ impl MeshBlobAdapter {
             .with_persistent(self.persistent)
             .with_max_memory_bytes(reservation);
         if let Some(rep) = self.replication.clone() {
-            cfg = cfg.with_replication(Some(rep));
+            // Written once, so a replicated chunk has nothing to say
+            // after it has reached its replicas: its heartbeats go
+            // quiet (`ReplicationConfig::quiet_when_idle`).
+            cfg = cfg.with_replication(Some(rep.with_quiet_when_idle(true)));
         }
         cfg
     }

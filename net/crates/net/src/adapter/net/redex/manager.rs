@@ -858,6 +858,7 @@ impl Redex {
             };
 
         let heartbeat_ms = cfg.heartbeat_ms;
+        let quiet_when_idle = cfg.quiet_when_idle;
         let leader_pinned = cfg.leader_pinned;
         let budget_fraction = cfg.replication_budget_fraction;
         // v0.3 Phase D2: snapshot the bandwidth-class config
@@ -938,6 +939,7 @@ impl Redex {
             bootstrap_replica: replica_set_has_self,
             leader_pinned,
             replica_resolver,
+            quiet_when_idle,
         };
 
         let handle = Arc::new(spawn_replication_runtime(

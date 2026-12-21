@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use super::replication::ReplicaRole;
+use super::replication::{ReplicaRole, QUIET_HEARTBEAT_FACTOR, SYNC_FLAG_QUIET};
 use crate::adapter::net::behavior::placement::NodeId;
 
 /// Default consecutive-miss threshold per plan §6: "3 missed
@@ -197,7 +197,8 @@ impl HeartbeatTracker {
 
     /// True iff the believed leader has been silent past the
     /// miss-threshold window — i.e. `(now - leader.last_seen) >=
-    /// miss_threshold × heartbeat_ms`.
+    /// miss_threshold × heartbeat_ms`, or [`QUIET_HEARTBEAT_FACTOR`]
+    /// times that when its last heartbeat said it was quiet.
     ///
     /// Returns `false` when:
     /// - No believed leader is known (a fresh tracker, or just
@@ -206,8 +207,7 @@ impl HeartbeatTracker {
     ///
     /// Caller drives this on every coordinator tick.
     pub fn is_leader_silent(&self, now: Instant) -> bool {
-        let threshold =
-            Duration::from_millis(self.heartbeat_ms.saturating_mul(self.miss_threshold as u64));
+        let threshold = self.silence_threshold();
         let Some(leader_id) = self.believed_leader else {
             // Never heard from a leader: silent only once an armed
             // wait has run past the threshold. Unarmed (a role set
@@ -223,7 +223,37 @@ impl HeartbeatTracker {
             // slate.
             return true;
         };
-        now.saturating_duration_since(leader.last_seen) >= threshold
+        now.saturating_duration_since(leader.last_seen) >= self.window(leader)
+    }
+
+    /// `miss_threshold × heartbeat_ms`: how long a peer may be silent.
+    fn silence_threshold(&self) -> Duration {
+        Duration::from_millis(self.heartbeat_ms.saturating_mul(self.miss_threshold as u64))
+    }
+
+    /// How long `peer` may be silent: [`Self::silence_threshold`], and
+    /// [`QUIET_HEARTBEAT_FACTOR`] times that while its last heartbeat
+    /// said it was quiet.
+    fn window(&self, peer: &PeerState) -> Duration {
+        let threshold = self.silence_threshold();
+        if Self::said_quiet(peer) {
+            threshold.saturating_mul(u32::try_from(QUIET_HEARTBEAT_FACTOR).unwrap_or(u32::MAX))
+        } else {
+            threshold
+        }
+    }
+
+    fn said_quiet(peer: &PeerState) -> bool {
+        peer.features & SYNC_FLAG_QUIET != 0
+    }
+
+    /// Whether `peer`'s last heartbeat said it was quiet, and that
+    /// heartbeat is still within its window.
+    pub fn is_quiet(&self, peer: NodeId, now: Instant) -> bool {
+        self.peers.get(&peer).is_some_and(|state| {
+            Self::said_quiet(state)
+                && now.saturating_duration_since(state.last_seen) < self.window(state)
+        })
     }
 
     /// Start waiting for a leader at `now` (see `leader_wait_since`).
@@ -273,18 +303,19 @@ impl HeartbeatTracker {
     }
 
     /// Set of peers considered alive in the local view —
-    /// last-seen within the miss-threshold window. Sorted by
+    /// last-seen within the miss-threshold window, stretched for a
+    /// peer that said it was quiet. Sorted by
     /// `NodeId` for stable iteration.
     ///
     /// Consumed by the [`elect`](super::replication_election::elect)
     /// selection function from `replication_election.rs` to filter
     /// the replica set down to the healthy subset.
     pub fn healthy_peers(&self, now: Instant) -> Vec<NodeId> {
-        let threshold =
-            Duration::from_millis(self.heartbeat_ms.saturating_mul(self.miss_threshold as u64));
         self.peers
             .iter()
-            .filter(|(_, state)| now.saturating_duration_since(state.last_seen) < threshold)
+            .filter(|(_, state)| {
+                now.saturating_duration_since(state.last_seen) < self.window(state)
+            })
             .map(|(id, _)| *id)
             .collect()
     }
@@ -316,6 +347,37 @@ mod tests {
 
     fn at(base: Instant, ms: u64) -> Instant {
         base + Duration::from_millis(ms)
+    }
+
+    /// A peer whose last heartbeat said it was quiet may be silent
+    /// `QUIET_HEARTBEAT_FACTOR` times as long, as leader and as an
+    /// election candidate. Its next unflagged heartbeat ends that.
+    #[test]
+    fn a_quiet_peer_may_be_silent_for_longer() {
+        let base = t0();
+        let mut t = HeartbeatTracker::new(100);
+        t.record_heartbeat(0x20, ReplicaRole::Leader, 7, base);
+        t.record_features(0x20, SYNC_FLAG_QUIET);
+        let quiet_window = 300 * QUIET_HEARTBEAT_FACTOR;
+        assert!(
+            !t.is_leader_silent(at(base, 301)),
+            "not at the usual threshold"
+        );
+        assert!(t.healthy_peers(at(base, 301)).contains(&0x20));
+        assert!(t.is_quiet(0x20, at(base, quiet_window - 1)));
+        assert!(!t.is_leader_silent(at(base, quiet_window - 1)));
+        assert!(
+            t.is_leader_silent(at(base, quiet_window)),
+            "but at the quiet one"
+        );
+        assert!(t.healthy_peers(at(base, quiet_window)).is_empty());
+        assert!(!t.is_quiet(0x20, at(base, quiet_window)));
+
+        // Back to every interval.
+        t.record_heartbeat(0x20, ReplicaRole::Leader, 8, at(base, 1_000));
+        t.record_features(0x20, 0);
+        assert!(!t.is_quiet(0x20, at(base, 1_001)));
+        assert!(t.is_leader_silent(at(base, 1_300)));
     }
 
     #[test]
