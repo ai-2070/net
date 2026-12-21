@@ -187,6 +187,12 @@ pub struct RtcTransport {
     /// handle is refused rather than admitting into a queue nobody
     /// will ever pop.
     terminal: AtomicBool,
+    /// Raised when a submit puts a packet into an empty queue, so a
+    /// driver waiting on its socket goes round to the pump at once.
+    /// A queue that already held packets has either a driver about to
+    /// pump it or a channel that refused a write, and neither needs
+    /// the wake.
+    outbound: tokio::sync::Notify,
     /// Test-only: a rendezvous run **between** the closed precheck and
     /// the queue lock, which is the exact window R3-A closed. Nothing
     /// else can produce that interleaving on demand.
@@ -206,6 +212,7 @@ impl RtcTransport {
             buffered_amount_advisory: config.buffered_amount_advisory,
             max_slots: config.max_peers,
             terminal: AtomicBool::new(false),
+            outbound: tokio::sync::Notify::new(),
             #[cfg(any(test, feature = "fixtures"))]
             submit_gate: Mutex::new(None),
         }
@@ -393,11 +400,23 @@ impl RtcTransport {
             self.stats.note_refused_bytes();
             return Err(RtcSubmitError::BytesFull);
         }
+        let was_empty = queue.is_empty();
         queue.push_back(Bytes::copy_from_slice(packet));
         *bytes += packet.len();
         drop(guard);
         self.stats.note_accepted();
+        if was_empty {
+            // A permit is kept if the driver is not waiting yet, so a
+            // submit between its pump and its wait is not lost.
+            self.outbound.notify_one();
+        }
         Ok(())
+    }
+
+    /// Driver side: resolves once a submit has put a packet into an
+    /// empty queue since the last time this resolved.
+    pub(super) async fn outbound_queued(&self) {
+        self.outbound.notified().await;
     }
 
     /// Driver side: take the next packet for `slot`, if any.
