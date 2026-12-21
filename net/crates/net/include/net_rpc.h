@@ -920,7 +920,7 @@ void net_rpc_serve_handle_free(ServeHandleC* handle);
  * `RpcStream` synchronously (block_on under the hood) and
  * writes an opaque handle to `*out_stream`.
  *
- * `stream_window` of 0 disables flow control (auto-grant only);
+ * `stream_window` of 0 is the default window of 64 chunks;
  * non-zero installs an initial credit window equal to that
  * value. */
 int net_rpc_call_streaming(
