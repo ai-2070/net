@@ -45,9 +45,10 @@ use super::stun;
 use super::transport::RtcTransport;
 use super::RtcPeerId;
 
-/// Longest the driver parks in `recv_from` before servicing queues and
-/// timeouts. S0b's value: short enough that the outbound pump stays
-/// responsive, long enough to not spin.
+/// Longest the driver parks in `recv_from` before servicing signals
+/// and timeouts. S0b's value, long enough to not spin. A submit into
+/// an empty queue ends the wait early, so outbound packets do not
+/// wait it out.
 const MAX_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Maximum datagram the RTC socket reads.
@@ -398,6 +399,14 @@ pub struct RtcTestHooks {
     /// A **synchronous** sleep, inside `Drop`, because that is what
     /// it has to model: teardown runs where nothing can await it.
     teardown_delay_ms: std::sync::atomic::AtomicU64,
+    /// Make every socket read wait this many milliseconds, ignoring
+    /// the sessions' timers and [`MAX_POLL_INTERVAL`]; `0` disables
+    /// it.
+    ///
+    /// A driver held in a long read sends a queued packet promptly
+    /// only if the submit woke it, so this is what makes that wake
+    /// observable without timing a 5 ms gap.
+    poll_wait_ms: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(any(test, feature = "fixtures"))]
@@ -555,6 +564,17 @@ impl RtcTestHooks {
     /// disables.
     pub fn set_teardown_delay_ms(&self, ms: u64) {
         self.teardown_delay_ms.store(ms, Ordering::Release);
+    }
+
+    /// Hold every socket read for `ms`, whatever the sessions'
+    /// timers say. `0` restores the normal wait.
+    pub fn set_poll_wait_ms(&self, ms: u64) {
+        self.poll_wait_ms.store(ms, Ordering::Release);
+    }
+
+    fn poll_wait(&self) -> Option<Duration> {
+        let ms = self.poll_wait_ms.load(Ordering::Acquire);
+        (ms > 0).then(|| Duration::from_millis(ms))
     }
 
     fn teardown_delay(&self) -> Option<Duration> {
@@ -1614,6 +1634,10 @@ async fn driver_loop(
         }
 
         // --- 6. one bounded socket read --------------------------------
+        //
+        // The read also ends when `submit` puts a packet into an
+        // empty queue, so a packet queued while the driver waits goes
+        // out at once rather than after the wait.
         let wait = sessions
             .values()
             .map(|s| s.timeout)
@@ -1622,6 +1646,8 @@ async fn driver_loop(
             .unwrap_or(MAX_POLL_INTERVAL)
             .min(MAX_POLL_INTERVAL)
             .max(Duration::from_micros(500));
+        #[cfg(any(test, feature = "fixtures"))]
+        let wait = hooks.poll_wait().unwrap_or(wait);
 
         // R6: the injected reset is fed to the **same** read-result
         // handler a real `recv_from` error goes through. The earlier
@@ -1632,23 +1658,29 @@ async fn driver_loop(
         let injected_reset = hooks.take_conn_reset();
         #[cfg(not(any(test, feature = "fixtures")))]
         let injected_reset = false;
+        // `None`: the wait ended, or a submit cut it short. Either way
+        // the loop goes round to the pump.
         let (read, arrived) = if injected_reset {
             (
-                Ok(Err(std::io::Error::new(
+                Some(Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionReset,
                     "injected ICMP port-unreachable",
                 ))),
                 &sockets.primary,
             )
         } else {
-            match tokio::time::timeout(wait, sockets.recv_from(&mut buf)).await {
-                Ok((read, arrived)) => (Ok(read), arrived),
-                Err(elapsed) => (Err(elapsed), &sockets.primary),
+            tokio::select! {
+                biased;
+                read = tokio::time::timeout(wait, sockets.recv_from(&mut buf)) => match read {
+                    Ok((read, arrived)) => (Some(read), arrived),
+                    Err(_) => (None, &sockets.primary),
+                },
+                () = transport.outbound_queued() => (None, &sockets.primary),
             }
         };
 
         match read {
-            Ok(Ok((n, source))) => {
+            Some(Ok((n, source))) => {
                 receive(
                     &config,
                     sessions,
@@ -1667,14 +1699,14 @@ async fn driver_loop(
             }
             // See rule 6: an ICMP port-unreachable about a peer that
             // went away says nothing about this socket's health.
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
                 stats.note_udp_conn_reset();
             }
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Ok(Err(e)) => {
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Some(Err(e)) => {
                 tracing::debug!(error = %e, "rtc socket read error");
             }
-            Err(_) => {} // read timeout: fall through to the pump
+            None => {} // timed out or woken: fall through to the pump
         }
     }
 

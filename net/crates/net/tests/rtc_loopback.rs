@@ -478,3 +478,55 @@ async fn a_native_lossy_stream_rides_the_lossy_channel_and_delivers() {
         .iter()
         .all(|(from, payload)| *from == a.node_id() && payload == b"snapshot"));
 }
+
+/// A packet queued while the driver waits on its socket goes out at
+/// once: the submit ends the wait. Only a submit into an empty queue
+/// wakes the driver, and a burst behind it still goes out whole.
+///
+/// Both drivers are held in 10 s reads, so nothing but the wake can
+/// get a packet written within the 2 s this allows.
+///
+/// Inverse: drop the `notify_one` in `RtcTransport::submit` and the
+/// first assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_packet_does_not_wait_out_the_drivers_read() {
+    use net::adapter::net::{PacketFlags, HEADER_SIZE};
+    use net_wire::protocol::MAGIC;
+    let (a, b, id_a, _id_b) = rtc_pair().await;
+    let sender = a.rtc_driver().expect("driver");
+    let receiver = b.rtc_driver().expect("driver");
+    let mut packet = vec![0u8; HEADER_SIZE];
+    packet[..2].copy_from_slice(&MAGIC.to_le_bytes());
+    packet[3] = PacketFlags::NONE.bits();
+
+    sender.hooks().set_poll_wait_ms(10_000);
+    receiver.hooks().set_poll_wait_ms(10_000);
+    // Let both loops finish the turn they are in and enter the long read.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let before = sender.stats().written();
+    sender.transport().submit(&packet, id_a).expect("submit");
+    assert!(
+        wait_for(|| sender.stats().written() > before, Duration::from_secs(2)).await,
+        "the submit must end the driver's wait"
+    );
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    const BURST: u64 = 40;
+    let before = sender.stats().written();
+    for _ in 0..BURST {
+        sender.transport().submit(&packet, id_a).expect("submit");
+    }
+    assert!(
+        wait_for(
+            || sender.stats().written() >= before + BURST,
+            Duration::from_secs(2)
+        )
+        .await,
+        "a burst behind one wake must go out whole: {} of {BURST} written",
+        sender.stats().written() - before
+    );
+
+    sender.hooks().set_poll_wait_ms(0);
+    receiver.hooks().set_poll_wait_ms(0);
+}
