@@ -10,14 +10,16 @@
 // EventsDropped sits at the producer boundary: it counts what the bus refused
 // from you, not what was lost after it was accepted.
 //
-//   - DropOldest (the default) evicts to make room, so IngestRaw always
+//   - DropOldest (the default) evicts to make room, so ingesting always
 //     succeeds and EventsDropped never moves. The loss shows only in
 //     EventsEvicted.
 //   - DropNewest and FailProducer refuse the producer instead, so the ingest
 //     call and EventsDropped both see it.
 //
-// The exact counts vary between runs and between bindings — the drain worker
-// races the producer. The shape is what matters, not the numbers.
+// The events go in as one batch, which the shard takes without letting its
+// drain worker in, so the buffer overflows every time. Ingested one by one,
+// they race the worker, which may keep up and lose nothing. The exact counts
+// still differ between bindings: the shape is what matters.
 //
 // TWO GO NAMING TRAPS:
 //
@@ -50,12 +52,12 @@ func measure(mode string) {
 	}
 	defer bus.Shutdown()
 
-	refused := 0
-	for i := 0; i < 20000; i++ {
-		if err := bus.IngestRaw(`{"seq":1}`); err != nil {
-			refused++
-		}
+	// IngestRawBatch returns how many the bus took; it has no error to check.
+	events := make([]string, 20000)
+	for i := range events {
+		events[i] = fmt.Sprintf(`{"seq":%d}`, i)
 	}
+	refused := len(events) - bus.IngestRawBatch(events)
 
 	// Stats returns (*Stats, error) in Go — the other bindings return the
 	// struct directly.
@@ -63,7 +65,7 @@ func measure(mode string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%-14s ingested=%-6d dropped=%-6d evicted=%-6d batches=%-6d ingest_errors=%d\n",
+	fmt.Printf("%-14s ingested=%-6d dropped=%-6d evicted=%-6d batches=%-6d refused=%d\n",
 		mode, stats.EventsIngested, stats.EventsDropped, stats.EventsEvicted,
 		stats.BatchesDispatched,
 		refused)

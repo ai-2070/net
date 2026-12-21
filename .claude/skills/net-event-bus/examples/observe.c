@@ -11,15 +11,15 @@
  * events_dropped sits at the producer boundary: it counts what the bus refused
  * from you, not what was lost after it was accepted.
  *
- *   - DropOldest (the default) evicts to make room, so net_ingest_raw always
+ *   - DropOldest (the default) evicts to make room, so ingesting always
  *     succeeds and events_dropped never moves. The loss shows only in
  *     events_evicted, which net_stats_t does not have (its layout is fixed):
  *     read it from net_stats, the JSON form.
  *   - DropNewest and FailProducer refuse the producer instead, so the ingest
  *     call and events_dropped both see it.
  *
- * The exact counts vary between runs and between bindings — the drain worker
- * races the producer. The shape is what matters, not the numbers.
+ * The exact counts differ between bindings. The shape is what matters, not the
+ * numbers.
  *
  * NOTE ON HEADERS: this uses net.h, the event-bus header. It cannot be combined
  * in one translation unit with net.go.h (mesh, capabilities, channels) — both
@@ -31,6 +31,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define EVENTS 20000
+
 static int measure(const char *mode, const char *config) {
     net_handle_t node = net_init(config);
     if (!node) {
@@ -39,11 +41,22 @@ static int measure(const char *mode, const char *config) {
     }
 
     const char *json = "{\"seq\":1}";
-    const size_t len = strlen(json);
-    long refused = 0;
-    for (int i = 0; i < 20000; i++) {
-        if (net_ingest_raw(node, json, len) < 0) refused++;
+    /* One batch, which the shard takes without letting its drain worker in,
+     * so the buffer overflows every time. Ingested one by one, the events
+     * race the worker, which may keep up and lose nothing. */
+    static const char *events[EVENTS];
+    static size_t lens[EVENTS];
+    for (int i = 0; i < EVENTS; i++) {
+        events[i] = json;
+        lens[i] = strlen(json);
     }
+    int taken = net_ingest_raw_batch(node, events, lens, EVENTS);
+    if (taken < 0) {
+        fprintf(stderr, "net_ingest_raw_batch failed: %d\n", taken);
+        net_shutdown(node);
+        return 1;
+    }
+    long refused = EVENTS - taken;
 
     char json_stats[1024];
     int written = net_stats(node, json_stats, sizeof json_stats - 1);
@@ -64,7 +77,7 @@ static int measure(const char *mode, const char *config) {
         return 1;
     }
 
-    printf("%-14s ingested=%-6llu dropped=%-6llu evicted=%-6llu batches=%-6llu ingest_errors=%ld\n",
+    printf("%-14s ingested=%-6llu dropped=%-6llu evicted=%-6llu batches=%-6llu refused=%ld\n",
            mode,
            (unsigned long long)stats.events_ingested,
            (unsigned long long)stats.events_dropped,
