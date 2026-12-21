@@ -216,6 +216,14 @@ pub struct Redex {
     /// leaking its `Interval` fsync task and dup file handles for
     /// the lifetime of the runtime.
     build_count: AtomicU64,
+    /// One gate per name that a first open or a delete is working on.
+    /// A first open builds its file under its name's gate rather than
+    /// under `files`' shard lock: building reads and checks the whole
+    /// file from disk, and the shard lock would hold up every other
+    /// name in the shard, its reopens and `get_file` included. The
+    /// gate holds up only the same name. An entry goes when its last
+    /// user is done.
+    name_gates: DashMap<ChannelName, Arc<Mutex<()>>>,
     /// Replication wiring installed by [`Redex::enable_replication`].
     /// `None` keeps the manager single-node — opens with
     /// `RedexFileConfig::replication == Some(_)` then surface a typed
@@ -240,6 +248,7 @@ impl Redex {
             #[cfg(feature = "redex-disk")]
             persistent_dir: None,
             build_count: AtomicU64::new(0),
+            name_gates: DashMap::new(),
             replication: parking_lot::RwLock::new(None),
             #[cfg(feature = "dataforts")]
             greedy: parking_lot::RwLock::new(None),
@@ -287,6 +296,7 @@ impl Redex {
             #[cfg(feature = "redex-disk")]
             persistent_dir: None,
             build_count: AtomicU64::new(0),
+            name_gates: DashMap::new(),
             replication: parking_lot::RwLock::new(None),
             #[cfg(feature = "dataforts")]
             greedy: parking_lot::RwLock::new(None),
@@ -743,51 +753,58 @@ impl Redex {
             return Ok((existing.clone(), false));
         }
 
-        // First-open path. Take the shard's write entry BEFORE running
-        // `build_file`. Holding the entry vacant across the build is
-        // what serializes concurrent first-openers for the same name:
-        // the loser blocks on the shard write lock and observes the
-        // winner's `Occupied` entry on retry. The previous code ran
-        // `build_file` outside any lock and resolved with
+        // First-open path. Take the name's gate BEFORE running
+        // `build_file`, and look again under it. The gate is what
+        // serializes concurrent first-openers for the same name: the
+        // loser waits on it and finds the winner's file. An earlier
+        // version ran `build_file` outside any lock and resolved with
         // `or_insert(file)`; under `persistent: true` +
         // `FsyncPolicy::Interval` both threads spawned an `Interval`
-        // fsync task and held independent file handles, and the
-        // loser of `or_insert` was dropped without `close()` — so
-        // its Notify never fired and the leaked task plus dup
-        // handles outlived the call.
-        use dashmap::mapref::entry::Entry;
+        // fsync task and held independent file handles, and the loser
+        // of `or_insert` was dropped without `close()` — so its Notify
+        // never fired and the leaked task plus dup handles outlived
+        // the call. The version after it held the shard's vacant entry
+        // across the build instead, which held up every name in the
+        // shard for as long as recovery read the file.
         let replication_cfg = config.replication.clone();
-        let file = match self.files.entry(name.clone()) {
-            Entry::Occupied(e) => {
+        let (file, created) = self.with_name_gate(name, || {
+            if let Some(existing) = self.files.get(name) {
                 ensure_reopen_replication_matches(self, name, replication_cfg.as_ref())?;
-                return Ok((e.get().clone(), false));
+                return Ok((existing.clone(), false));
             }
-            Entry::Vacant(e) => {
-                let file = self.build_file(name, config)?;
-                // Register the replication runtime BEFORE the file is
-                // published, still inside this entry's window
-                // (REPL-06). A concurrent identical first open that saw
-                // the file before its runtime used to read the missing
-                // registration as "opened without replication" and
-                // refuse. Holding the wiring's read lock through the
-                // registration keeps a racing `disable_replication`
-                // from taking the wiring between the check and the
-                // router insert (the runtime would register on a router
-                // nobody shuts down). Lock order is the reopen path's:
-                // this entry, then the wiring.
-                if let Some(rep_cfg) = replication_cfg {
-                    let guard = self.replication.read();
-                    let Some(wiring) = guard.as_ref() else {
-                        let _ = file.close();
-                        return Err(RedexError::Channel(
-                            "replication wiring removed between precheck and spawn".into(),
-                        ));
-                    };
-                    self.spawn_replication_for(name, &file, rep_cfg, wiring);
-                }
-                e.insert(file).clone()
+            #[cfg(test)]
+            if let Some(hook) = DURING_BUILD.with(|h| h.borrow_mut().take()) {
+                hook();
             }
-        };
+            let file = self.build_file(name, config)?;
+            // Register the replication runtime BEFORE the file is
+            // published (REPL-06). A concurrent identical first open
+            // that saw the file before its runtime used to read the
+            // missing registration as "opened without replication" and
+            // refuse. Holding the wiring's read lock through the
+            // registration keeps a racing `disable_replication` from
+            // taking the wiring between the check and the router
+            // insert (the runtime would register on a router nobody
+            // shuts down).
+            if let Some(rep_cfg) = replication_cfg {
+                let guard = self.replication.read();
+                let Some(wiring) = guard.as_ref() else {
+                    let _ = file.close();
+                    return Err(RedexError::Channel(
+                        "replication wiring removed between precheck and spawn".into(),
+                    ));
+                };
+                self.spawn_replication_for(name, &file, rep_cfg, wiring);
+            }
+            // Vacant: every insert into `files` is this one, under
+            // this name's gate, after the look above.
+            let previous = self.files.insert(name.clone(), file.clone());
+            debug_assert!(previous.is_none(), "a first open found its name taken");
+            Ok((file, true))
+        })?;
+        if !created {
+            return Ok((file, false));
+        }
 
         // The instant the file is visible to every other opener.
         #[cfg(test)]
@@ -945,6 +962,22 @@ impl Redex {
         if let Some(prev) = wiring.router.register(channel_id, handle) {
             let _ = prev.try_dispatch(super::replication_runtime::Inbound::Shutdown);
         }
+    }
+
+    /// Run `f` holding `name`'s gate (see `name_gates`), and drop the
+    /// gate's entry if nobody else is waiting on it.
+    fn with_name_gate<R>(&self, name: &ChannelName, f: impl FnOnce() -> R) -> R {
+        let gate = Arc::clone(&self.name_gates.entry(name.clone()).or_default());
+        let result = {
+            let _held = gate.lock();
+            f()
+        };
+        // Clones are taken under the shard lock this also holds, so a
+        // count of two (the map's and this one) means nobody else has
+        // one or can take one before the entry goes.
+        self.name_gates
+            .remove_if(name, |_, entry| Arc::strong_count(entry) == 2);
+        result
     }
 
     fn build_file(
@@ -1145,14 +1178,15 @@ impl Redex {
     /// chunk doesn't accumulate as an orphaned segment directory
     /// on `with_persistent(true)` deployments.
     ///
-    /// Holds the dashmap entry write guard for the channel name
-    /// across the close-then-unlink sequence. Pre-fix the entry
+    /// Holds the name's gate, and the dashmap entry write guard for
+    /// the channel name, across the close-then-unlink sequence. Pre-fix the entry
     /// was dropped between `close_file` (which removes from the
     /// map) and `remove_dir_all`; a concurrent `open_file` for the
     /// same name landed a fresh entry in the gap, then the unlink
     /// blew away the new segment dir and the next append hit
-    /// ENOENT. Holding the entry guard blocks any concurrent
-    /// `open_file` on the same name until both phases complete.
+    /// ENOENT. Holding the gate and the entry guard blocks any
+    /// concurrent `open_file` on the same name until both phases
+    /// complete.
     pub fn close_and_unlink_file(&self, name: &ChannelName) -> Result<(), RedexError> {
         // Shut the replication runtime down first — same as
         // `close_file`. This call doesn't touch the `files` map so
@@ -1163,63 +1197,68 @@ impl Redex {
                 shut_down_runtimes(vec![handle]);
             }
         }
-        // Hold the entry guard across close + unlink so a
-        // concurrent `open_file` for the same name blocks until
-        // both phases complete. The Entry holds the per-shard
+        // Hold the name's gate and the entry guard across close +
+        // unlink so a concurrent `open_file` for the same name blocks
+        // until both phases complete. The gate is what holds up a
+        // first open, which builds under it and not under the shard
+        // lock: without it, the vacant arm below could delete the
+        // directory a first open is reading. The Entry holds the per-shard
         // write lock; performing the disk unlink inside the
         // Occupied arm before the final `occ.remove()` keeps the
         // map slot locked across the entire sequence. A vacant
         // slot still acquires the lock (via `entry()`); we drop
         // the guard immediately so the no-op path doesn't block
         // longer than necessary.
-        match self.files.entry(name.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(occ) => {
-                let file = occ.get().clone();
-                // Not `close()`: that fsyncs the segment, and this runs
-                // under the map lock with the next line deleting it.
-                file.close_for_deletion();
-                #[cfg(feature = "redex-disk")]
-                if let Some(base) = self.persistent_dir.as_ref() {
-                    let dir = super::disk::channel_dir(base, name);
-                    match std::fs::remove_dir_all(&dir) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            // It stays after all, so it gets the barrier a
-                            // close promises. The deletion's error is the
-                            // one to report.
-                            if let Err(sync) = file.sync() {
-                                tracing::warn!(
-                                    channel = %name.as_str(),
-                                    error = %sync,
-                                    "redex: a file that could not be deleted \
-                                     could not be synced either"
-                                );
+        self.with_name_gate(name, || {
+            match self.files.entry(name.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(occ) => {
+                    let file = occ.get().clone();
+                    // Not `close()`: that fsyncs the segment, and this runs
+                    // under the map lock with the next line deleting it.
+                    file.close_for_deletion();
+                    #[cfg(feature = "redex-disk")]
+                    if let Some(base) = self.persistent_dir.as_ref() {
+                        let dir = super::disk::channel_dir(base, name);
+                        match std::fs::remove_dir_all(&dir) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                // It stays after all, so it gets the barrier a
+                                // close promises. The deletion's error is the
+                                // one to report.
+                                if let Err(sync) = file.sync() {
+                                    tracing::warn!(
+                                        channel = %name.as_str(),
+                                        error = %sync,
+                                        "redex: a file that could not be deleted \
+                                         could not be synced either"
+                                    );
+                                }
+                                return Err(RedexError::io(e));
                             }
-                            return Err(RedexError::io(e));
                         }
                     }
+                    occ.remove();
+                    Ok(())
                 }
-                occ.remove();
-                Ok(())
-            }
-            dashmap::mapref::entry::Entry::Vacant(_) => {
-                // No live heap entry; still attempt the disk
-                // unlink for the persistent-only case (an
-                // operator-restart cycle could have left the
-                // dir behind without an open file).
-                #[cfg(feature = "redex-disk")]
-                if let Some(base) = self.persistent_dir.as_ref() {
-                    let dir = super::disk::channel_dir(base, name);
-                    match std::fs::remove_dir_all(&dir) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(RedexError::io(e)),
+                dashmap::mapref::entry::Entry::Vacant(_) => {
+                    // No live heap entry; still attempt the disk
+                    // unlink for the persistent-only case (an
+                    // operator-restart cycle could have left the
+                    // dir behind without an open file).
+                    #[cfg(feature = "redex-disk")]
+                    if let Some(base) = self.persistent_dir.as_ref() {
+                        let dir = super::disk::channel_dir(base, name);
+                        match std::fs::remove_dir_all(&dir) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(RedexError::io(e)),
+                        }
                     }
+                    Ok(())
                 }
-                Ok(())
             }
-        }
+        })
     }
 
     /// Snapshot list of currently open files. Cheap clone.
@@ -1261,6 +1300,14 @@ impl Redex {
 /// The REPL-06 test seam's hook.
 #[cfg(test)]
 type AfterPublishHook = Box<dyn FnOnce(&Redex, &ChannelName)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: run once, on this thread, while a first open holds
+    /// its name's gate and is about to build the file.
+    static DURING_BUILD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1638,9 +1685,8 @@ mod tests {
         // the leaked task plus dup file handles outlived the call for
         // the lifetime of the runtime.
         //
-        // The fix takes the shard write entry BEFORE running
-        // `build_file` so the loser blocks on the shard lock and
-        // observes an `Occupied` entry on retry. We don't need a tokio
+        // The fix takes the name's gate BEFORE running `build_file` so
+        // the loser blocks on it and finds the winner's file. We don't need a tokio
         // runtime to exercise the race — `build_count` is incremented
         // unconditionally in `build_file`, so any code path that
         // triggers a double-build shows up here.
@@ -1672,6 +1718,50 @@ mod tests {
         );
         // And the public surface still resolves to a single file.
         assert!(r.get_file(&name).is_some());
+        assert!(
+            r.name_gates.is_empty(),
+            "every gate goes with its last user"
+        );
+    }
+
+    /// A first open builds its file without holding a `files` shard
+    /// lock, so the rest of the map stays usable while recovery reads
+    /// the file. `open_files` read-locks every shard in turn, so it
+    /// finishes during the build only if no shard is held.
+    ///
+    /// Inverse: build under the shard's vacant entry again and the
+    /// other thread's calls time out.
+    #[test]
+    fn a_first_open_builds_without_holding_the_map() {
+        let r = Arc::new(Redex::new());
+        r.open_file(&cn("already/open"), RedexFileConfig::default())
+            .expect("open");
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let r = Arc::clone(&r);
+            DURING_BUILD.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    let other = std::thread::spawn(move || {
+                        let listed = r.open_files().len();
+                        let opened = r
+                            .open_file(&cn("another/name"), RedexFileConfig::default())
+                            .is_ok();
+                        let _ =
+                            tx.send((listed, opened, r.get_file(&cn("already/open")).is_some()));
+                    });
+                    let result = rx.recv_timeout(std::time::Duration::from_secs(10));
+                    assert_eq!(
+                        result.expect("the map was held while the file was built"),
+                        (1, true, true)
+                    );
+                    other.join().expect("the other thread");
+                }));
+            });
+        }
+        r.open_file(&cn("being/built"), RedexFileConfig::default())
+            .expect("open");
+        assert_eq!(r.open_files().len(), 3);
+        assert!(r.name_gates.is_empty());
     }
 
     // ---- Replication integration tests ----
