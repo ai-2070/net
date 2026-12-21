@@ -379,6 +379,7 @@ impl CallToolResult {
 pub mod method {
     pub const INITIALIZE: &str = "initialize";
     pub const INITIALIZED: &str = "notifications/initialized";
+    pub const CANCELLED: &str = "notifications/cancelled";
     pub const TOOLS_LIST: &str = "tools/list";
     pub const TOOLS_CALL: &str = "tools/call";
     pub const TOOLS_LIST_CHANGED: &str = "notifications/tools/list_changed";
