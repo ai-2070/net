@@ -778,6 +778,16 @@ pub trait FoldIndex<K: FoldKind>: Send + Sync {
         false
     }
 
+    /// Whether a Replace of `old` by `new` leaves the stored payload as it
+    /// was, so that only the entry's generation and TTL move. Consulted
+    /// to keep such refreshes from waking
+    /// [`super::Fold::subscribe_content_changes`]. Must compare every
+    /// field a consumer can read, not only the indexed ones. Default
+    /// `false`: every Replace counts as a change.
+    fn payload_unchanged(_old: &K::Payload, _new: &K::Payload) -> bool {
+        false
+    }
+
     /// Admit an accepted mutation's payload into any receiver-local
     /// storage the index shares with entries (the capability fold's tag
     /// dictionary). Called after merge decided Insert (`outgoing` is
