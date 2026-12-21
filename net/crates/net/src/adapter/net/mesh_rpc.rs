@@ -24,7 +24,7 @@
 //! Phase 2 will add `call_service(name, ...)` over the existing
 //! capability-announcement registry.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9482,10 +9482,11 @@ impl MeshNode {
     ///
     /// **Bounded** at [`MAX_REPLY_SUBSCRIPTIONS`]: a caller talking
     /// to many short-lived (target, service) pairs would otherwise
-    /// grow the registry indefinitely. Past the cap we refuse the
-    /// new subscription with `NoRoute` rather than evict an
-    /// existing one (eviction could rip out a healthy in-flight
-    /// reply path).
+    /// grow the registry indefinitely. Past the cap a new pair
+    /// evicts the least recently used one. That cannot break a reply
+    /// already in flight: an entry only records that this caller
+    /// subscribed, and removing it unsubscribes nothing (see
+    /// `evict_least_recent_reply_subscription`).
     ///
     /// **Dispatcher reuse**: the reply-channel name embeds the
     /// CALLER's `self_origin`, NOT the target's, so a single
@@ -9657,18 +9658,10 @@ impl MeshNode {
         // concurrent churn (it sums shard counts under shard reads,
         // not a global lock), which is exactly the semantics we
         // want here — the cap is a soft guard against a runaway
-        // caller, not a precise invariant. Past the cap, new
-        // entries are refused.
+        // caller, not a precise invariant. Past the cap, the least
+        // recently used entry makes room (perf audit 92).
         if registry.len() >= MAX_REPLY_SUBSCRIPTIONS {
-            return Err(RpcError::NoRoute {
-                target: target_node_id,
-                reason: format!(
-                    "reply-subscription registry at cap ({} entries); refusing new \
-                     (target={target_node_id:#x}, service={service:?}). Caller should \
-                     reuse an existing target+service pair or shrink the active set.",
-                    MAX_REPLY_SUBSCRIPTIONS,
-                ),
-            });
+            evict_least_recent_reply_subscription(&registry);
         }
 
         // Subscribe to our own reply channel from the target so the
@@ -9875,6 +9868,7 @@ impl MeshNode {
             ReplySubscription {
                 service: Arc::from(service),
                 written_at_generation: gen_before,
+                last_used: AtomicU64::new(next_reply_subscription_use()),
             },
         );
 
@@ -10121,15 +10115,61 @@ fn reply_subscription_covers(
 ) -> bool {
     registry
         .get(&(target_node_id, service_hash))
-        .is_some_and(|entry| entry.value().service.as_ref() == service)
+        .is_some_and(|entry| {
+            let covers = entry.value().service.as_ref() == service;
+            if covers {
+                entry
+                    .value()
+                    .last_used
+                    .store(next_reply_subscription_use(), Ordering::Relaxed);
+            }
+            covers
+        })
 }
 
-/// Hard cap on the number of distinct (target_node_id, service)
-/// pairs the caller-side reply-subscription registry will hold.
-/// Past the cap, the lazy-subscribe path inside [`MeshNode::call`]
-/// refuses new entries with [`RpcError::NoRoute`]. 1024 is
-/// generous for any realistic deployment — a caller that needs
-/// more should reuse existing reply paths.
+/// The reply-subscription registry's use clock: every write or cache hit
+/// takes the next value, so a smaller `last_used` is a less recent use.
+fn next_reply_subscription_use() -> u64 {
+    static CLOCK: AtomicU64 = AtomicU64::new(1);
+    CLOCK.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Make room in a full reply-subscription registry by evicting its least
+/// recently used entry (perf audit 92). `false` if there was nothing to
+/// evict, or a concurrent use or removal got to that entry first.
+///
+/// An entry is only this caller's record that it has subscribed to its
+/// reply channel at that target. Removing it unsubscribes nothing: the
+/// target keeps us on its roster and the reply dispatcher stays, so a reply
+/// already on its way still arrives. The next call to that pair subscribes
+/// again, which the target takes as a repeat of a membership it holds.
+fn evict_least_recent_reply_subscription(
+    registry: &dashmap::DashMap<(u64, u64), ReplySubscription>,
+) -> bool {
+    let oldest = registry
+        .iter()
+        .map(|entry| {
+            (
+                *entry.key(),
+                entry.value().last_used.load(Ordering::Relaxed),
+            )
+        })
+        .min_by_key(|(_, used)| *used);
+    let Some((key, used)) = oldest else {
+        return false;
+    };
+    registry
+        .remove_if(&key, |_, entry| {
+            entry.last_used.load(Ordering::Relaxed) == used
+        })
+        .is_some()
+}
+
+/// The number of distinct (target_node_id, service) pairs the caller-side
+/// reply-subscription registry holds. When it is full, a new pair evicts
+/// the least recently used one ([`MeshNode::call`] used to refuse it with
+/// [`RpcError::NoRoute`] instead, for the life of the process, since
+/// entries leave otherwise only when their peer fails).
 pub const MAX_REPLY_SUBSCRIPTIONS: usize = 1024;
 
 /// How many times `ensure_reply_subscription` attempts the reply-channel
@@ -11212,6 +11252,38 @@ mod origin_cache_tests {
         );
     }
 
+    /// Perf audit 92: a full registry makes room by evicting its least
+    /// recently used entry, where a use is a write or a cache hit, instead
+    /// of refusing every new pair for the life of the process.
+    #[test]
+    fn a_full_registry_evicts_its_least_recently_used_entry() {
+        use dashmap::DashMap;
+        let registry: DashMap<(u64, u64), ReplySubscription> = DashMap::new();
+        let h = xxhash_rust::xxh3::xxh3_64(b"svc");
+        for target in 0..8u64 {
+            registry.insert(
+                (target, h),
+                ReplySubscription {
+                    service: Arc::from("svc"),
+                    written_at_generation: 0,
+                    last_used: AtomicU64::new(super::next_reply_subscription_use()),
+                },
+            );
+        }
+        // Target 0 was written first but is in use; target 1 is now the
+        // least recent.
+        assert!(super::reply_subscription_covers(&registry, 0, h, "svc"));
+        assert!(super::evict_least_recent_reply_subscription(&registry));
+        assert_eq!(registry.len(), 7);
+        assert!(registry.contains_key(&(0, h)), "a used entry stays");
+        assert!(!registry.contains_key(&(1, h)), "the least recent goes");
+        assert!(super::evict_least_recent_reply_subscription(&registry));
+        assert!(!registry.contains_key(&(2, h)));
+
+        let empty: DashMap<(u64, u64), ReplySubscription> = DashMap::new();
+        assert!(!super::evict_least_recent_reply_subscription(&empty));
+    }
+
     /// PERF_AUDIT §3.5 — the reply-subscription registry's hot
     /// path must be a `(target, xxh3(service))` lookup, not a
     /// `Mutex<Vec<(u64, String)>>` linear scan. Pin the contract
@@ -11240,6 +11312,7 @@ mod origin_cache_tests {
             ReplySubscription {
                 service: Arc::from("svc-a"),
                 written_at_generation: 0,
+                last_used: AtomicU64::new(0),
             },
         );
         registry.insert(
@@ -11247,6 +11320,7 @@ mod origin_cache_tests {
             ReplySubscription {
                 service: Arc::from("svc-b"),
                 written_at_generation: 0,
+                last_used: AtomicU64::new(0),
             },
         );
         assert!(super::reply_subscription_covers(
@@ -11264,6 +11338,7 @@ mod origin_cache_tests {
             ReplySubscription {
                 service: Arc::from("svc-a"),
                 written_at_generation: 0,
+                last_used: AtomicU64::new(0),
             },
         );
         assert!(super::reply_subscription_covers(
@@ -11276,6 +11351,7 @@ mod origin_cache_tests {
             ReplySubscription {
                 service: Arc::from("svc-a"),
                 written_at_generation: 0,
+                last_used: AtomicU64::new(0),
             },
         );
         assert!(super::reply_subscription_covers(
@@ -11301,6 +11377,7 @@ mod origin_cache_tests {
             ReplySubscription {
                 service: Arc::from("svc-evil"),
                 written_at_generation: 0,
+                last_used: AtomicU64::new(0),
             },
         );
         assert!(super::reply_subscription_covers(
@@ -11339,6 +11416,7 @@ mod origin_cache_tests {
             ReplySubscription {
                 service: Arc::from("svc"),
                 written_at_generation: 0,
+                last_used: AtomicU64::new(0),
             },
         );
         // Peer fails and recovers; call B re-subscribes at generation 1.
@@ -11347,6 +11425,7 @@ mod origin_cache_tests {
             ReplySubscription {
                 service: Arc::from("svc"),
                 written_at_generation: 1,
+                last_used: AtomicU64::new(0),
             },
         );
 

@@ -6242,7 +6242,7 @@ impl PeerReplyCache {
 /// which the newer caller believed it was cached and re-subscribed
 /// needlessly on its next RPC.
 #[cfg(feature = "cortex")]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct ReplySubscription {
     /// Full service name. xxh3 is not collision-free and the key holds
     /// only the hash, so the hot path verifies this.
@@ -6250,6 +6250,21 @@ pub(super) struct ReplySubscription {
     /// `peer_failure_generation(target)` as read immediately before the
     /// subscribe attempt that produced this entry.
     pub(super) written_at_generation: u64,
+    /// When this entry last answered a call, on the clock of
+    /// `next_reply_subscription_use`. The registry evicts the least recent
+    /// entry when it is full (perf audit 92).
+    pub(super) last_used: AtomicU64,
+}
+
+#[cfg(feature = "cortex")]
+impl Clone for ReplySubscription {
+    fn clone(&self) -> Self {
+        Self {
+            service: self.service.clone(),
+            written_at_generation: self.written_at_generation,
+            last_used: AtomicU64::new(self.last_used.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 /// Node-wide rate cap on corrective capability announces.
@@ -75353,6 +75368,7 @@ mod membership_failure_tests {
                 ReplySubscription {
                     service: Arc::from("svc"),
                     written_at_generation: 0,
+                    last_used: AtomicU64::new(0),
                 },
             );
         }
@@ -75476,6 +75492,7 @@ mod membership_failure_tests {
             ReplySubscription {
                 service: Arc::from("svc"),
                 written_at_generation: 0,
+                last_used: AtomicU64::new(0),
             },
         );
 
@@ -75503,6 +75520,7 @@ mod membership_failure_tests {
             ReplySubscription {
                 service: Arc::from("svc"),
                 written_at_generation: 0,
+                last_used: AtomicU64::new(0),
             },
         );
         assert_eq!(gens.get(QUIET), quiet_before);
