@@ -172,7 +172,7 @@ pub(super) fn spawn_expiry_task<K: FoldKind>(
     index: Weak<RwLock<K::Index>>,
     metrics: Weak<FoldMetrics>,
     audit_sink: Weak<parking_lot::RwLock<Option<Arc<dyn FoldAuditSink>>>>,
-    change_tx: Weak<watch::Sender<u64>>,
+    change_txs: [Weak<watch::Sender<u64>>; 2],
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -204,7 +204,7 @@ pub(super) fn spawn_expiry_task<K: FoldKind>(
             // surface as a `Removed` on any `watch_*` consumer
             // without waiting for the debounce-ceiling fallback.
             if reaped > 0 {
-                if let Some(tx) = change_tx.upgrade() {
+                for tx in change_txs.iter().filter_map(Weak::upgrade) {
                     tx.send_modify(|g| *g = g.wrapping_add(1));
                 }
             }

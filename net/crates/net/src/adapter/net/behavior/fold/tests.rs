@@ -221,6 +221,54 @@ fn subscribe_changes_fires_on_real_mutations_only() {
     );
 }
 
+/// Audit issue 69: a refresh that changes nothing but the generation moves
+/// the change signal and not the content signal; everything else moves both.
+#[test]
+fn content_changes_are_silent_on_a_refresh_with_the_same_payload() {
+    let fold: Fold<capability::CapabilityFold> = Fold::with_sweep_interval(Duration::ZERO);
+    let changes = fold.subscribe_changes();
+    let content = fold.subscribe_content_changes();
+    let seen = || (*changes.borrow(), *content.borrow());
+    let member = |generation, price_quote, ttl| {
+        let payload = capability::CapabilityMembership {
+            class_hash: 0x100,
+            tags: vec!["gpu".into()],
+            hardware: None,
+            state: capability::NodeState::Idle,
+            region: None,
+            price_quote,
+            reflex_addr: None,
+            noise_pubkey: None,
+            rtc_bootstrap: None,
+            rtc_addr: None,
+            rtc_stun_addr: None,
+            allowed_nodes: Vec::new(),
+            allowed_subnets: Vec::new(),
+            allowed_groups: Vec::new(),
+            metadata: Default::default(),
+            owner: None,
+            incomplete: false,
+        };
+        let meta = EnvelopeMeta {
+            announced_at: 0,
+            ttl_secs: Some(ttl),
+            flags: 0,
+        };
+        SignedAnnouncement::placeholder(1, 0, 0x42, generation, meta, payload)
+    };
+
+    fold.apply(member(1, None, 60)).expect("insert");
+    assert_eq!(seen(), (1, 1));
+    fold.apply(member(2, None, 60)).expect("refresh");
+    assert_eq!(seen(), (2, 1), "a refresh is not a content change");
+    // A field the index ignores still counts.
+    fold.apply(member(3, Some(7), 0)).expect("new price");
+    assert_eq!(seen(), (3, 2));
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(fold.sweep_expired_now(), 1);
+    assert_eq!(seen(), (4, 3), "an expiry is a content change");
+}
+
 #[test]
 fn higher_generation_replaces_existing_entry_and_index() {
     let fold: Fold<CapFold> = Fold::new();

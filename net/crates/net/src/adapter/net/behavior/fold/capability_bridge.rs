@@ -1791,7 +1791,12 @@ pub(crate) fn project_membership(
     verified_owner: Option<VerifiedOwner>,
     incomplete: bool,
 ) -> CapabilityMembership {
-    let (tags, region, hw_view) = project_tags(tags);
+    let (mut tags, region, hw_view) = project_tags(tags);
+    // A `HashSet` yields the same tags in a different order each time.
+    // Sorted, a keep-alive projects to the payload the fold already has,
+    // which spares it the reindex and its content watchers the wakeup
+    // (`FoldIndex::index_payload_equivalent`, `FoldIndex::payload_unchanged`).
+    tags.sort_unstable();
     let primary_gpu = hw_view.gpu.as_ref();
     let gpu_count =
         (primary_gpu.is_some() as u8).saturating_add(hw_view.additional_gpus.len() as u8);
@@ -3359,6 +3364,29 @@ mod tests {
         assert_eq!(hw.gpu_count, 1);
         assert_eq!(hw.gpu_vendor.as_deref(), Some("nvidia"));
         assert_eq!(hw.vram_gb, Some(80));
+    }
+
+    /// Audit issue 69: the same capabilities announced again project to the
+    /// same payload, whatever order each set's tags iterate in, so the
+    /// fold sees that nothing changed.
+    #[test]
+    fn the_same_set_projects_to_the_same_payload_every_time() {
+        use crate::adapter::net::behavior::capability::{CapabilityAnnouncement, CapabilitySet};
+        use crate::adapter::net::identity::EntityId;
+
+        let project = |version| {
+            let caps = (0..32).fold(CapabilitySet::new(), |caps, i| {
+                caps.add_tag(format!("t{i}"))
+            });
+            let owner = EntityId::from_bytes([0u8; 32]);
+            let ann = CapabilityAnnouncement::new(0xAA, owner, version, caps);
+            translate_announcement(&ann, None).payload
+        };
+        let first = project(1);
+        assert_eq!(first.tags.len(), 32);
+        for version in 2..6 {
+            assert_eq!(project(version), first);
+        }
     }
 
     /// CAPABILITY_FOLD_SCALE_PLAN.md Slice 3 (pinned in review): an

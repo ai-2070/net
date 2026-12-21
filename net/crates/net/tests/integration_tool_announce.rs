@@ -432,6 +432,57 @@ async fn watch_tools_emits_node_count_changed_when_second_publisher_joins() {
     }
 }
 
+/// Audit issue 69: re-announcing the same set, as a keep-alive does, does
+/// not wake tool watchers, and a real change after it still does.
+#[tokio::test]
+async fn an_unchanged_reannouncement_is_not_a_content_change() {
+    let host = build_node().await;
+    let peer = build_node().await;
+    handshake_pair(&host, &peer).await;
+    let mut watch = peer.watch_tools(None, None);
+    host.tool_registry().insert(descriptor("steady"));
+    let announce = || async {
+        let caps = CapabilitySet::new();
+        host.announce_capabilities(caps).await.expect("announce");
+    };
+    announce().await;
+    let added = tokio::time::timeout(Duration::from_secs(5), watch.next()).await;
+    assert!(matches!(added, Ok(Some(ToolListChange::Added(d))) if d.tool_id == "steady"));
+
+    let fold = peer.capability_fold();
+    // Let the first announcement finish arriving, in all its parts.
+    let mut quiet_since = fold.change_generation();
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = fold.change_generation();
+        if now == quiet_since {
+            break;
+        }
+        quiet_since = now;
+    }
+    let content = fold.subscribe_content_changes();
+    let before = *content.borrow();
+    for _ in 0..3 {
+        // Expiries are whole seconds: one in the same second renews nothing.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let changes = fold.change_generation();
+        announce().await;
+        let refreshed = || fold.change_generation() > changes;
+        assert!(wait_until(refreshed, Duration::from_secs(5)).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        *content.borrow(),
+        before,
+        "a refresh is not a content change"
+    );
+
+    host.tool_registry().insert(descriptor("new"));
+    announce().await;
+    let added = tokio::time::timeout(Duration::from_secs(5), watch.next()).await;
+    assert!(matches!(added, Ok(Some(ToolListChange::Added(d))) if d.tool_id == "new"));
+}
+
 #[tokio::test]
 async fn watch_tools_polling_task_exits_when_handle_dropped() {
     // Pinned behavior: dropping the `ToolListWatch` causes the inner

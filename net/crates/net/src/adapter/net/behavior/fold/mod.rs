@@ -273,6 +273,9 @@ pub struct Fold<K: FoldKind> {
     /// expiry task holds a `Weak` and can signal reaps without
     /// keeping the fold alive.
     change_tx: Arc<watch::Sender<u64>>,
+    /// Like `change_tx`, but not bumped by a refresh that only renewed an
+    /// entry's generation and TTL ([`FoldIndex::payload_unchanged`]).
+    content_tx: Arc<watch::Sender<u64>>,
     /// Process-unique identity of this fold instance, from
     /// [`NEXT_FOLD_INSTANCE`]. Publisher revisions are numbered per fold,
     /// so a consumer that caches against them (`CapabilitySetCache`)
@@ -319,6 +322,7 @@ impl<K: FoldKind> Fold<K> {
         // zero-receiver fold still tracks changes for the next
         // subscriber.
         let change_tx = Arc::new(watch::channel(0u64).0);
+        let content_tx = Arc::new(watch::channel(0u64).0);
 
         // Spawn the background sweeper only on a non-zero interval
         // AND from inside a tokio runtime. Synchronous test paths
@@ -333,7 +337,7 @@ impl<K: FoldKind> Fold<K> {
                 Arc::downgrade(&index),
                 Arc::downgrade(&metrics),
                 Arc::downgrade(&audit_sink),
-                Arc::downgrade(&change_tx),
+                [Arc::downgrade(&change_tx), Arc::downgrade(&content_tx)],
                 interval,
             ))
         };
@@ -345,18 +349,26 @@ impl<K: FoldKind> Fold<K> {
             audit_sink,
             sweep_handle,
             change_tx,
+            content_tx,
             instance: NEXT_FOLD_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
-    /// Bump the change-generation, waking every
-    /// [`Self::subscribe_changes`] receiver. `send_modify` always
+    /// Bump both generations, waking every [`Self::subscribe_changes`]
+    /// and [`Self::subscribe_content_changes`] receiver. `send_modify` always
     /// applies (never errors on zero receivers) and notifies
     /// synchronously; the bump is a single short lock on the watch
     /// channel, safe to call while holding the fold's state/index
     /// write locks (the watch lock is a leaf — no re-entry).
     #[inline]
     fn signal_changed(&self) {
+        self.signal_refreshed();
+        self.content_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// Bump the change-generation alone: an entry was renewed as it was.
+    #[inline]
+    fn signal_refreshed(&self) {
         self.change_tx.send_modify(|g| *g = g.wrapping_add(1));
     }
 
@@ -371,6 +383,17 @@ impl<K: FoldKind> Fold<K> {
     /// (replaces interval polling).
     pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
         self.change_tx.subscribe()
+    }
+
+    /// [`Self::subscribe_changes`] without the refreshes: silent when an
+    /// apply renews an entry with the payload it already had, which is
+    /// what a publisher's keep-alive does. For a consumer that recomputes
+    /// something from the payloads. Only a fold whose index implements
+    /// [`FoldIndex::payload_unchanged`] tells the two apart (the
+    /// capability fold does); for any other, this fires as often as
+    /// [`Self::subscribe_changes`].
+    pub fn subscribe_content_changes(&self) -> watch::Receiver<u64> {
+        self.content_tx.subscribe()
     }
 
     /// This fold's process-unique instance id: distinct for every
@@ -497,6 +520,10 @@ impl<K: FoldKind> Fold<K> {
                     index.on_remove(&key, &old_entry.payload);
                     index.on_insert(&key, &new_entry.payload);
                 }
+                let unchanged = <K::Index as FoldIndex<K>>::payload_unchanged(
+                    &old_entry.payload,
+                    &new_entry.payload,
+                );
                 let audit = K::audit_event(EntryTransition::Replaced {
                     key: &key,
                     old: old_entry,
@@ -521,7 +548,11 @@ impl<K: FoldKind> Fold<K> {
                 }
                 state.attach_key(node_id, key);
                 self.metrics.on_replace();
-                self.signal_changed();
+                if unchanged {
+                    self.signal_refreshed();
+                } else {
+                    self.signal_changed();
+                }
                 Ok(ApplyOutcome::Replaced)
             }
             MergeAction::Reject => {

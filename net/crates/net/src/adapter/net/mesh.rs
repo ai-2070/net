@@ -40498,9 +40498,11 @@ impl MeshNode {
                 }
                 // Parse tags → reconstruct `Vec<ToolCapability>`.
                 // Tag::parse rejects malformed strings; we skip those.
+                // Only the tags `tools_from_tags` reads are parsed.
                 let parsed_tags: Vec<Tag> = membership
                     .tags
                     .iter()
+                    .filter(|s| s.starts_with("software.tool."))
                     .filter_map(|s| Tag::parse(s).ok())
                     .collect();
                 let tools = tools_from_tags(&parsed_tags);
@@ -40581,11 +40583,14 @@ impl MeshNode {
     /// start the watch.
     ///
     /// Event-driven: the task parks on the capability fold's
-    /// change signal (`Fold::subscribe_changes`) and re-diffs
-    /// only when the fold actually mutates (a local `serve_tool`,
-    /// an inbound peer announcement, an eviction, or a TTL expiry)
-    /// — no periodic walk on an idle fold. Change-detection latency
-    /// is bounded by fold-apply latency, not a poll interval.
+    /// content signal (`Fold::subscribe_content_changes`) and re-diffs
+    /// only when what a node announces actually changes (a local
+    /// `serve_tool`, a changed peer announcement, an eviction, or a TTL
+    /// expiry) — no periodic walk on an idle fold, and none for the
+    /// keep-alives that renew an announcement as it was. A change is
+    /// picked up at once, or, while changes keep coming, after a pause of
+    /// four times what the last walk took (at most a second), which
+    /// covers all the changes made in the meantime.
     ///
     /// `interval`:
     /// - `None` — pure event-driven; the task only wakes on a fold
@@ -40631,7 +40636,7 @@ impl MeshNode {
         // would start past that change's generation); subscribing
         // first guarantees any such change re-fires `changed()` and
         // we re-diff — at worst a redundant pass that finds nothing.
-        let mut change_rx = self.capability_fold.subscribe_changes();
+        let mut change_rx = self.capability_fold.subscribe_content_changes();
         // Take the initial baseline snapshot SYNCHRONOUSLY before
         // returning the watch handle. Without this, a caller that
         // does `let w = watch_tools(...); announce_a_tool().await` can
@@ -40698,11 +40703,13 @@ impl MeshNode {
                 if tx.is_closed() {
                     return;
                 }
+                let walk_began = std::time::Instant::now();
                 let next: HashMap<(String, String), ToolDescriptor> = node
                     .list_tools(matcher_for_task.as_ref())
                     .into_iter()
                     .map(|d| ((d.tool_id.clone(), d.version.clone()), d))
                     .collect();
+                let pause = (walk_began.elapsed() * 4).min(Duration::from_secs(1));
                 // Added: in next, not in prev.
                 for (key, desc) in next.iter() {
                     if !prev.contains_key(key)
@@ -40741,6 +40748,14 @@ impl MeshNode {
                     }
                 }
                 prev = next;
+                // Keep a stream of changes (many nodes joining) from
+                // walking the fold back to back. The ones that arrive
+                // meanwhile are still seen by the next `changed()`.
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => {}
+                    _ = cancel_task.notified() => return,
+                    _ = tx.closed() => return,
+                }
             }
         });
         ToolListWatch {

@@ -881,6 +881,10 @@ impl FoldIndex<CapabilityFold> for CapabilityIndexInner {
             && old.hardware == new.hardware
     }
 
+    fn payload_unchanged(old: &CapabilityMembership, new: &CapabilityMembership) -> bool {
+        old == new
+    }
+
     /// Canonicalize the incoming tags through the dictionary, net of the
     /// outgoing payload's release. See [`TagDictionary::admit`].
     fn admit(
