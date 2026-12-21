@@ -1631,6 +1631,7 @@ impl PeerEvictionCtx {
             &self.routing_registry,
             peers,
             &self.peer_entity_ids,
+            TransitionScope::Node(node_id),
             || {
                 let evicted = self.peer_transitions.with(node_id, || {
                     let removed = peers.remove_if(&node_id, |_, info| {
@@ -1678,6 +1679,7 @@ impl PeerEvictionCtx {
             &self.routing_registry,
             peers,
             &self.peer_entity_ids,
+            TransitionScope::Node(node_id),
             || {
                 let evicted = self.peer_transitions.with(node_id, || {
                     let removed = peers
@@ -1725,6 +1727,7 @@ impl PeerEvictionCtx {
             &self.routing_registry,
             peers,
             &self.peer_entity_ids,
+            TransitionScope::Node(node_id),
             || {
                 let evicted = self.peer_transitions.with(node_id, || {
                     // Exact endpoint, not just the node id: if the
@@ -2260,6 +2263,7 @@ impl Drop for PeerRegistrationGuard {
             &self.routing_registry,
             &self.peers,
             &self.peer_entity_ids,
+            TransitionScope::Node(peer_node_id),
             || {
                 let mut removed = false;
                 self.peer_transitions.with(peer_node_id, || {
@@ -12126,7 +12130,7 @@ fn advance_fenced_generation(counter: &std::sync::atomic::AtomicU64, what: &'sta
 /// re-resolved it would attach a session to a provider on the strength of
 /// whatever the map happens to say at that instant, which is exactly the
 /// identity confusion design §3 forbids.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SessionProjection {
     /// The generation this whole observation was published under.
     generation: u64,
@@ -12138,10 +12142,143 @@ struct SessionProjection {
     /// and an entity that resolves to more than one live session. In the last
     /// case there is no answer to "which session would a call use", and
     /// picking one would be a routing decision made by a map iteration order.
-    rows: std::collections::BTreeMap<
-        EntityId,
-        super::behavior::org_routing_registry::DirectEligibility,
-    >,
+    rows: SessionRows,
+}
+
+/// How many pieces the published session rows are split into (perf audit 65).
+///
+/// A transition changes the rows of one or two providers, and the published
+/// projection is immutable, so publishing it means copying whatever piece
+/// those rows live in. Split this way, a node with 10,000 pinned peers copies
+/// about 40 rows per transition instead of all of them.
+const SESSION_ROW_BUCKETS: usize = 256;
+
+type SessionRowMap =
+    std::collections::BTreeMap<EntityId, super::behavior::org_routing_registry::DirectEligibility>;
+
+/// The rows of one published [`SessionProjection`], split by a keyed hash of
+/// the provider entity into [`SESSION_ROW_BUCKETS`] shared pieces.
+///
+/// The hash is keyed per node so that nobody can choose entity ids that all
+/// land in one piece; if they did, the cost would only fall back to copying
+/// that one piece, which is what every publication cost before.
+#[derive(Clone)]
+struct SessionRows {
+    hasher: std::collections::hash_map::RandomState,
+    buckets: Vec<Arc<SessionRowMap>>,
+}
+
+impl SessionRows {
+    fn empty(hasher: std::collections::hash_map::RandomState) -> Self {
+        let empty = Arc::new(SessionRowMap::new());
+        Self {
+            hasher,
+            buckets: vec![empty; SESSION_ROW_BUCKETS],
+        }
+    }
+
+    fn bucket_of(&self, entity: &EntityId) -> usize {
+        use std::hash::BuildHasher;
+        (self.hasher.hash_one(entity) % SESSION_ROW_BUCKETS as u64) as usize
+    }
+
+    fn get(
+        &self,
+        entity: &EntityId,
+    ) -> Option<&super::behavior::org_routing_registry::DirectEligibility> {
+        self.buckets[self.bucket_of(entity)].get(entity)
+    }
+
+    /// Set or clear one entity's row. Copies its piece only if the previous
+    /// projection still shares it.
+    fn set(
+        &mut self,
+        entity: &EntityId,
+        row: Option<super::behavior::org_routing_registry::DirectEligibility>,
+    ) {
+        let bucket = self.bucket_of(entity);
+        let current = self.buckets[bucket].get(entity).copied();
+        if current == row {
+            return;
+        }
+        let rows = Arc::make_mut(&mut self.buckets[bucket]);
+        match row {
+            Some(row) => {
+                rows.insert(entity.clone(), row);
+            }
+            None => {
+                rows.remove(entity);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buckets.iter().map(|bucket| bucket.len()).sum()
+    }
+
+    /// Every row, in entity order.
+    fn to_map(&self) -> SessionRowMap {
+        self.buckets
+            .iter()
+            .flat_map(|bucket| bucket.iter().map(|(entity, row)| (entity.clone(), *row)))
+            .collect()
+    }
+}
+
+impl PartialEq for SessionRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_map() == other.to_map()
+    }
+}
+
+impl std::fmt::Debug for SessionRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.to_map()).finish()
+    }
+}
+
+/// Which peers a transition changed, so the projection recomputes only the
+/// providers they are pinned to (perf audit 65).
+#[derive(Clone, Copy, Debug)]
+enum TransitionScope {
+    /// The transition changed this node's peer record or its entity pin, and
+    /// nothing else in either map.
+    Node(u64),
+    /// Recompute everything from the two maps.
+    #[cfg(test)]
+    Everything,
+}
+
+/// The `node -> entity` pins as the projection last read them, kept beside
+/// the published rows so a transition can find which providers it affects.
+///
+/// Lives inside the session publication gate: only a transition holding the
+/// gate reads or changes it.
+#[derive(Default)]
+struct SessionIndex {
+    /// The entity each node was pinned to.
+    entity_of: std::collections::HashMap<u64, EntityId>,
+    /// The same pins, ordered by entity, so one entity's nodes are a range.
+    nodes_of: std::collections::BTreeSet<(EntityId, u64)>,
+}
+
+impl SessionIndex {
+    fn pin(&mut self, node_id: u64, entity: Option<EntityId>) {
+        if let Some(old) = self.entity_of.remove(&node_id) {
+            self.nodes_of.remove(&(old, node_id));
+        }
+        if let Some(entity) = entity {
+            self.nodes_of.insert((entity.clone(), node_id));
+            self.entity_of.insert(node_id, entity);
+        }
+    }
+
+    fn nodes_of(&self, entity: &EntityId) -> impl Iterator<Item = u64> + '_ {
+        self.nodes_of
+            .range((entity.clone(), 0)..=(entity.clone(), u64::MAX))
+            .map(|(_, node_id)| *node_id)
+    }
 }
 
 impl super::behavior::org_routing_registry::SessionEligibility for SessionProjection {
@@ -12190,7 +12327,10 @@ struct NodeSessionRouting {
     /// Serializes republication, so two transitions cannot interleave a build
     /// with a store and publish a projection older than the generation naming
     /// it. Held ONLY across the rebuild and the two stores.
-    gate: parking_lot::Mutex<()>,
+    ///
+    /// It guards the pins the projection was last built from, which is what
+    /// lets a transition recompute only the providers it touched.
+    gate: parking_lot::Mutex<SessionIndex>,
     /// Republications that produced a new generation. Observable so a witness
     /// can prove a NON-transition published nothing.
     publications: AtomicU64,
@@ -12219,9 +12359,12 @@ struct NodeSessionRouting {
 impl NodeSessionRouting {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            published: arc_swap::ArcSwap::from_pointee(SessionProjection::default()),
+            published: arc_swap::ArcSwap::from_pointee(SessionProjection {
+                generation: 0,
+                rows: SessionRows::empty(std::collections::hash_map::RandomState::new()),
+            }),
             currentness: super::behavior::org_routing_registry::SessionCurrentness::new(),
-            gate: parking_lot::Mutex::new(()),
+            gate: parking_lot::Mutex::new(SessionIndex::default()),
             publications: AtomicU64::new(0),
             published_wake: tokio::sync::Notify::new(),
             build_observer: SessionBuildObserver::default(),
@@ -12307,7 +12450,8 @@ impl NodeSessionRouting {
     /// function is to hold it.
     fn republish_locked(
         &self,
-        _gate: &parking_lot::MutexGuard<'_, ()>,
+        index: &mut parking_lot::MutexGuard<'_, SessionIndex>,
+        scope: TransitionScope,
         peers: &DashMap<u64, PeerInfo>,
         peer_entity_ids: &DashMap<u64, EntityId>,
     ) -> Option<u64> {
@@ -12326,7 +12470,72 @@ impl NodeSessionRouting {
             );
             return None;
         };
-        let rows = build_session_rows(peers, peer_entity_ids, &self.build_observer);
+        // Start from what is published — only a gate holder stores, so this is
+        // the latest projection — and recompute only the providers the
+        // transition can have changed: the entity the node was pinned to, and
+        // the one it is pinned to now. No other provider's nodes were touched,
+        // so no other row can have moved (perf audit 65).
+        let mut rows = self.published.load().rows.clone();
+        let affected: Vec<EntityId> = match scope {
+            TransitionScope::Node(node_id) => {
+                let old = index.entity_of.get(&node_id).cloned();
+                let new = peer_entity_ids
+                    .get(&node_id)
+                    .map(|entity| entity.value().clone());
+                index.pin(node_id, new.clone());
+                let mut affected: Vec<EntityId> = old.into_iter().chain(new).collect();
+                affected.dedup();
+                affected
+            }
+            #[cfg(test)]
+            TransitionScope::Everything => {
+                // Snapshot first, for the reason `build_session_rows` gives.
+                let pinned: Vec<(u64, EntityId)> = peer_entity_ids
+                    .iter()
+                    .map(|entry| (*entry.key(), entry.value().clone()))
+                    .collect();
+                **index = SessionIndex::default();
+                for (node_id, entity) in pinned {
+                    index.pin(node_id, Some(entity));
+                }
+                rows = SessionRows::empty(rows.hasher.clone());
+                let mut affected: Vec<EntityId> = index
+                    .nodes_of
+                    .iter()
+                    .map(|(entity, _)| entity.clone())
+                    .collect();
+                affected.dedup();
+                affected
+            }
+        };
+        let mut moved = false;
+        for entity in &affected {
+            let (row, entity_moved) = resolve_session_row(
+                entity,
+                index.nodes_of(entity),
+                peers,
+                peer_entity_ids,
+                &self.build_observer,
+            );
+            moved |= entity_moved;
+            rows.set(entity, row);
+        }
+        // Debug builds check the incremental answer against a full rebuild. A
+        // mismatch means some change to `peers` or `peer_entity_ids` did not go
+        // through a transition naming its node. A build that saw its basis move
+        // refused on purpose, so it is not comparable.
+        #[cfg(debug_assertions)]
+        if !moved {
+            let reference =
+                build_session_rows(peers, peer_entity_ids, &SessionBuildObserver::default());
+            debug_assert!(
+                rows.to_map() == reference,
+                "session projection drifted from a full rebuild after {scope:?}: \
+                 a peer or pin changed outside a transition naming it"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = moved;
         // Test-only, at the ONE instant the commit protocol is about: every
         // incarnation has been revalidated and NOTHING has been stored yet. A
         // witness scheduled here drives the exact interleaving that a
@@ -12407,7 +12616,13 @@ impl SessionBuildObserver {
     }
 }
 
-/// Join the peer table with the TOFU-pinned entity map, coherently.
+/// Join the peer table with the TOFU-pinned entity map, coherently, in one
+/// pass over every pin.
+///
+/// Debug builds only: this is the reference a transition's incremental update
+/// ([`resolve_session_row`] over the providers it touched) is checked against.
+/// Production never rebuilds the whole projection, because with 10,000 pinned
+/// peers that cost 2.3 ms per peer transition (perf audit 65).
 ///
 /// Three refusals, and each one is a case where an answer would have to be
 /// guessed:
@@ -12422,6 +12637,7 @@ impl SessionBuildObserver {
 /// [`DirectEligibility::Cold`]. That is the conservative direction: a provider
 /// wrongly called cold loses a preference, a provider wrongly called direct
 /// would have a session attached to it that it does not own.
+#[cfg(debug_assertions)]
 fn build_session_rows(
     peers: &DashMap<u64, PeerInfo>,
     peer_entity_ids: &DashMap<u64, EntityId>,
@@ -12506,6 +12722,69 @@ fn build_session_rows(
         rows.remove(&entity);
     }
     rows
+}
+
+/// One provider's row: its single live session among the nodes pinned to it.
+///
+/// The same three refusals as `build_session_rows`, for one entity: a pinned
+/// node with no live session contributes nothing; a pin or a session that
+/// moved while it was being read leaves the entity without a row; and so does
+/// a second live session claiming the same entity.
+///
+/// The second value is `true` when the answer was refused because something
+/// moved mid-read, which only a mutation made outside the gate can cause.
+fn resolve_session_row(
+    entity: &EntityId,
+    nodes: impl Iterator<Item = u64>,
+    peers: &DashMap<u64, PeerInfo>,
+    peer_entity_ids: &DashMap<u64, EntityId>,
+    observer: &SessionBuildObserver,
+) -> (
+    Option<super::behavior::org_routing_registry::DirectEligibility>,
+    bool,
+) {
+    use super::behavior::org_routing_registry::DirectEligibility;
+    let mut found = None;
+    let mut ambiguous = false;
+    for node_id in nodes {
+        // SAMPLE the peer: its exact session incarnation and its transport.
+        let Some((session_id, direct)) = peers.get(&node_id).and_then(|peer| {
+            (peer.node_id == node_id).then(|| (peer.session.session_id(), peer.is_direct()))
+        }) else {
+            continue;
+        };
+        observer.observe_sampled(node_id);
+        // STABILITY, both halves — see `build_session_rows`.
+        let identity_current = peer_entity_ids
+            .get(&node_id)
+            .is_some_and(|live| live.value() == entity);
+        let incarnation_current = peers.get(&node_id).is_some_and(|peer| {
+            peer.node_id == node_id
+                && peer.session.session_id() == session_id
+                && peer.is_direct() == direct
+        });
+        if !identity_current || !incarnation_current {
+            return (None, true);
+        }
+        if found.is_some() {
+            // A second live session claims this entity. Keep reading: a basis
+            // that moved still has to be reported as moved.
+            ambiguous = true;
+            continue;
+        }
+        found = Some(if direct {
+            DirectEligibility::Direct {
+                node_id,
+                session_id,
+            }
+        } else {
+            DirectEligibility::Relayed {
+                node_id,
+                session_id,
+            }
+        });
+    }
+    (if ambiguous { None } else { found }, false)
 }
 
 struct ScopedSlotSource {
@@ -13084,6 +13363,12 @@ type FailureCleanupHook = Arc<parking_lot::Mutex<Option<Arc<dyn Fn(u64) + Send +
 /// refused rotation, a declined eviction — and a mutation that did not happen
 /// publishes nothing and wakes nothing.
 ///
+/// `scope` names the one node whose peer record or entity pin `mutate` may
+/// change. The republication recomputes only the providers that node was and
+/// is pinned to, so a mutation that changes any other node's entry in `peers`
+/// or `peer_entity_ids` leaves that node's provider stale. Debug builds compare
+/// every update with a full rebuild and panic on a mismatch.
+///
 /// # Lock order
 ///
 /// ```text
@@ -13100,18 +13385,19 @@ fn commit_peer_transition<T>(
     registry: &super::behavior::org_routing_registry::NodeOrgRoutingRegistry,
     peers: &DashMap<u64, PeerInfo>,
     peer_entity_ids: &DashMap<u64, EntityId>,
+    scope: TransitionScope,
     mutate: impl FnOnce() -> (T, bool),
 ) -> T {
     let (value, outcome) = {
         // The pre-lock seam. Nothing is held here, so a witness that waits for
         // it knows the next thing this thread does is queue on the gate.
         session_routing.observe_transition_attempt();
-        let gate = session_routing.gate.lock();
+        let mut gate = session_routing.gate.lock();
         let (value, published) = mutate();
         // `None` = nothing was mutated. `Some(None)` = mutated, and the
         // generation space is spent. The two are NOT the same wake.
-        let outcome: Option<Option<u64>> =
-            published.then(|| session_routing.republish_locked(&gate, peers, peer_entity_ids));
+        let outcome: Option<Option<u64>> = published
+            .then(|| session_routing.republish_locked(&mut gate, scope, peers, peer_entity_ids));
         (value, outcome)
     };
     match outcome {
@@ -13151,9 +13437,14 @@ fn republish_session_projection(
     peers: &DashMap<u64, PeerInfo>,
     peer_entity_ids: &DashMap<u64, EntityId>,
 ) {
-    commit_peer_transition(session_routing, registry, peers, peer_entity_ids, || {
-        ((), true)
-    });
+    commit_peer_transition(
+        session_routing,
+        registry,
+        peers,
+        peer_entity_ids,
+        TransitionScope::Everything,
+        || ((), true),
+    );
 }
 
 /// Test-only: a routing registry with an idle source, for witnesses that need
@@ -16969,6 +17260,7 @@ impl MeshNode {
                 &routing_registry_failure,
                 &peers_failure,
                 &peer_entity_ids_failure,
+                TransitionScope::Node(node_id),
                 || {
                     if !failure_applies() {
                         return (None, false);
@@ -21066,7 +21358,12 @@ impl MeshNode {
     #[cfg(any(test, feature = "fixtures"))]
     #[doc(hidden)]
     pub fn pin_peer_entity_for_test(&self, node_id: u64, entity: EntityId) {
-        self.peer_entity_ids.insert(node_id, entity);
+        // A transition naming the node, like every production pin, so the
+        // session projection sees it.
+        self.commit_peer_transition(TransitionScope::Node(node_id), || {
+            self.peer_entity_ids.insert(node_id, entity);
+            ((), true)
+        });
     }
 
     /// This node's soft-state horizon for sensing rows — the ceiling the
@@ -23547,7 +23844,7 @@ impl MeshNode {
         // are — a fixture that seeded a pin and got no projection, or got one
         // that raced its own pin, would be modelling a node this code cannot
         // produce.
-        self.commit_peer_transition(|| {
+        self.commit_peer_transition(TransitionScope::Node(node_id), || {
             self.peer_entity_ids.entry(node_id).or_insert(entity_id);
             ((), true)
         });
@@ -23599,8 +23896,24 @@ impl MeshNode {
 
     #[cfg(any(test, feature = "fixtures"))]
     fn install_test_session(&self, node_id: u64, session_id: u64, transport: PeerTransport) {
-        use crate::adapter::net::crypto::SessionKeys;
         let addr: std::net::SocketAddr = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        // A transition naming the node, like every production install, so the
+        // session projection sees it.
+        self.commit_peer_transition(TransitionScope::Node(node_id), || {
+            self.install_test_session_locked(node_id, session_id, transport, addr);
+            ((), true)
+        });
+    }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    fn install_test_session_locked(
+        &self,
+        node_id: u64,
+        session_id: u64,
+        transport: PeerTransport,
+        addr: std::net::SocketAddr,
+    ) {
+        use crate::adapter::net::crypto::SessionKeys;
         self.peers.insert(
             node_id,
             PeerInfo {
@@ -24238,7 +24551,7 @@ impl MeshNode {
         // projection between its revalidation and its store while this pin
         // lands. The Occupied arm published NOTHING — it either matched or
         // refused — and so wakes nothing.
-        self.commit_peer_transition(|| {
+        self.commit_peer_transition(TransitionScope::Node(from_node), || {
             let outcome = match self.peer_entity_ids.entry(from_node) {
                 dashmap::mapref::entry::Entry::Occupied(slot) => {
                     if slot.get() != &ctx.subject {
@@ -29234,7 +29547,7 @@ impl MeshNode {
         // which is the schedule a post-sample re-read cannot close. A LOST
         // compare-and-swap leaves `owned` false, publishes nothing, and wakes
         // nothing.
-        self.commit_peer_transition(|| {
+        self.commit_peer_transition(TransitionScope::Node(peer_node_id), || {
             let outcome = self.peer_transitions.with(peer_node_id, || {
                 self.install_peer_locked(
                     peer_node_id,
@@ -30691,12 +31004,17 @@ impl MeshNode {
 
     /// Run `mutate` and the republication it causes as ONE serialized
     /// transition, from a `&self` call site. See [`commit_peer_transition`].
-    fn commit_peer_transition<T>(&self, mutate: impl FnOnce() -> (T, bool)) -> T {
+    fn commit_peer_transition<T>(
+        &self,
+        scope: TransitionScope,
+        mutate: impl FnOnce() -> (T, bool),
+    ) -> T {
         commit_peer_transition(
             &self.session_routing,
             &self.routing_registry,
             &self.peers,
             &self.peer_entity_ids,
+            scope,
             mutate,
         )
     }
@@ -34810,6 +35128,7 @@ impl MeshNode {
             &ctx.routing_registry,
             &ctx.peers,
             &ctx.peer_entity_ids,
+            TransitionScope::Node(peer_node_id),
             || {
                 let committed = ctx.peer_transitions.with(peer_node_id, || {
                     let registered: Option<u64> = match ctx.peers.entry(peer_node_id) {
@@ -39016,6 +39335,7 @@ impl MeshNode {
                                 &routing_registry_evict,
                                 &peers,
                                 &peer_entity_ids_evict,
+                                TransitionScope::Node(node_id),
                                 || {
                             let evicted = peer_transitions_evict.with(node_id, || {
                                 let evicted = peers.remove_if(&node_id, |_, info| {
@@ -42071,6 +42391,7 @@ impl MeshNode {
             &ctx.routing_registry,
             &ctx.peers,
             &ctx.peer_entity_ids,
+            TransitionScope::Node(from_node),
             || {
                 let outcome = match ctx.peer_entity_ids.entry(from_node) {
                     dashmap::mapref::entry::Entry::Occupied(slot) => {
@@ -46639,6 +46960,20 @@ impl MeshNode {
     /// over the wire, without the reconnect).
     #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
     pub fn replace_provisional_for_test(&self, node_id: u64, endpoint: PeerAddr) -> u64 {
+        // A new session incarnation is a peer transition: the session
+        // projection names sessions by id.
+        let session_id = self.commit_peer_transition(TransitionScope::Node(node_id), || {
+            let session_id = self.replace_provisional_session_locked(node_id, endpoint);
+            (session_id, session_id != 0)
+        });
+        if session_id != 0 {
+            self.retire_enrollment_reservations(node_id);
+        }
+        session_id
+    }
+
+    #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
+    fn replace_provisional_session_locked(&self, node_id: u64, endpoint: PeerAddr) -> u64 {
         let Some(mut entry) = self.peers.get_mut(&node_id) else {
             return 0;
         };
@@ -46658,7 +46993,6 @@ impl MeshNode {
         ));
         let session_id = session.session_id();
         entry.value_mut().session = session;
-        self.retire_enrollment_reservations(node_id);
         session_id
     }
 
@@ -47749,17 +48083,37 @@ impl MeshNode {
         // alone and take its side effects unconditionally — so a
         // breach charged against one incarnation could close a
         // successor's channel.
-        let removed = ctx.peers.remove_if(&node_id, |_, info| {
-            info.session.session_id() == session_id
-                && info.addr() == endpoint
-                && info.admission.is_provisional()
-        });
+        //
+        // And it is a peer transition like the sweep's, so the org routing
+        // projection, which recomputes only the nodes a transition names,
+        // drops this session's row with it (perf audit 65).
+        let removed = commit_peer_transition(
+            &ctx.session_routing,
+            &ctx.routing_registry,
+            &ctx.peers,
+            &ctx.peer_entity_ids,
+            TransitionScope::Node(node_id),
+            || {
+                let removed = ctx.peer_transitions.with(node_id, || {
+                    let removed = ctx.peers.remove_if(&node_id, |_, info| {
+                        info.session.session_id() == session_id
+                            && info.addr() == endpoint
+                            && info.admission.is_provisional()
+                    });
+                    if removed.is_some() {
+                        ctx.peer_addrs.remove_if(&node_id, |_, a| *a == endpoint);
+                        ctx.addr_to_node.remove_if(&endpoint, |_, n| *n == node_id);
+                        ctx.provisional_endpoints.remove(&endpoint);
+                    }
+                    removed
+                });
+                let published = removed.is_some();
+                (removed, published)
+            },
+        );
         let Some((_, breached)) = removed else {
             return;
         };
-        ctx.peer_addrs.remove_if(&node_id, |_, a| *a == endpoint);
-        ctx.addr_to_node.remove_if(&endpoint, |_, n| *n == node_id);
-        ctx.provisional_endpoints.remove(&endpoint);
         // N3: the breach path ends the session too, so its partial
         // fragment groups go with it. NR3: its receive lifetime is
         // retired with it.
@@ -48233,6 +48587,7 @@ impl MeshNode {
                 &ctx.routing_registry,
                 &ctx.peers,
                 &ctx.peer_entity_ids,
+                TransitionScope::Node(from_node),
                 || {
                     let outcome: Result<bool, ()> =
                         if let Some(existing) = ctx.peer_entity_ids.get(&from_node) {

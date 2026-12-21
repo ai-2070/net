@@ -7822,7 +7822,7 @@ async fn a_projection_and_its_generation_are_never_observed_torn() {
             let seen = node_for_hook.session_routing.published.load_full();
             samples
                 .lock()
-                .push((where_, seen.generation, seen.rows.clone()));
+                .push((where_, seen.generation, seen.rows.to_map()));
         }
     };
     {
@@ -7858,7 +7858,7 @@ async fn a_projection_and_its_generation_are_never_observed_torn() {
     for (where_, generation, rows) in samples {
         assert_eq!(
             (generation, &rows),
-            (before.generation, &before.rows),
+            (before.generation, &before.rows.to_map()),
             "a reader at {where_} observed neither the old projection nor the \
              old generation: the two do not travel together"
         );
@@ -8975,4 +8975,105 @@ async fn a_torn_authority_vector_cannot_compare_current() {
         "the interval between the two grant snapshots was never entered, so this \
          witness asserted nothing"
     );
+}
+
+/// The entity id `seed` would pin, for the incremental-projection witnesses.
+fn entity_for(seed: u64) -> EntityId {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    bytes[31] = 0x65;
+    EntityId::from_bytes(bytes)
+}
+
+/// (perf audit 65) A transition copies only the piece of the published rows
+/// that its provider lives in; every other piece is shared with the projection
+/// before it.
+///
+/// This is the property that keeps a transition's cost from growing with the
+/// number of pinned peers.
+#[tokio::test]
+async fn a_transition_copies_only_the_piece_its_provider_lives_in() {
+    let node = node().await;
+    for id in 0x6500..0x6540u64 {
+        seed_peer(&node, id, true);
+        node.test_pin_peer_entity(id, entity_for(id));
+    }
+    let before = node.session_routing.published.load_full();
+    assert_eq!(before.rows.len(), 64);
+
+    seed_peer(&node, 0x6540, true);
+    node.test_pin_peer_entity(0x6540, entity_for(0x6540));
+    let after = node.session_routing.published.load_full();
+    assert_eq!(after.rows.len(), 65);
+    let shared = before
+        .rows
+        .buckets
+        .iter()
+        .zip(&after.rows.buckets)
+        .filter(|(old, new)| Arc::ptr_eq(old, new))
+        .count();
+    assert_eq!(
+        shared,
+        SESSION_ROW_BUCKETS - 1,
+        "a one-provider change copies exactly one piece"
+    );
+}
+
+/// (perf audit 65) A transition that names ONE node still recomputes its
+/// provider from every node pinned to it.
+///
+/// Two live sessions claiming one entity leave it without a row. Removing one
+/// of them is a transition about that node alone, and the other node's session
+/// has to be found for the entity's row to come back.
+#[tokio::test]
+async fn removing_one_of_two_sessions_for_a_provider_restores_the_other() {
+    use crate::adapter::net::behavior::org_routing_registry::DirectEligibility;
+    let node = node().await;
+    let entity = entity_for(0x6601);
+    let first = seed_peer(&node, 0x6601, true);
+    seed_peer(&node, 0x6602, true);
+    node.test_pin_peer_entity(0x6601, entity.clone());
+    node.test_pin_peer_entity(0x6602, entity.clone());
+    assert_eq!(
+        eligibility_of(&node, &entity),
+        DirectEligibility::Cold,
+        "two live sessions for one provider: no answer"
+    );
+
+    node.commit_peer_transition(TransitionScope::Node(0x6602), || {
+        let removed = node.peers.remove(&0x6602).is_some();
+        ((), removed)
+    });
+    assert_eq!(
+        eligibility_of(&node, &entity),
+        DirectEligibility::Direct {
+            node_id: 0x6601,
+            session_id: first,
+        },
+        "the remaining session answers for the provider"
+    );
+
+    // And unpinning moves the provider's row with the pin.
+    node.commit_peer_transition(TransitionScope::Node(0x6601), || {
+        let removed = node.peer_entity_ids.remove(&0x6601).is_some();
+        ((), removed)
+    });
+    assert_eq!(eligibility_of(&node, &entity), DirectEligibility::Cold);
+    assert_eq!(node.session_routing.published.load().rows.len(), 0);
+}
+
+/// (perf audit 65) Debug builds compare every incremental update with a full
+/// rebuild, so a peer changed outside a transition that names it is caught
+/// rather than left as a stale row.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "drifted from a full rebuild")]
+async fn a_peer_changed_outside_a_transition_is_caught_in_debug_builds() {
+    let node = node().await;
+    node.test_pin_peer_entity(0x6701, entity_for(0x6701));
+    // A live session for a pinned node, installed WITHOUT a transition.
+    seed_peer(&node, 0x6701, true);
+    // A transition about a different node: the full rebuild now sees a row
+    // the incremental update was never told about.
+    node.test_pin_peer_entity(0x6702, entity_for(0x6702));
 }
