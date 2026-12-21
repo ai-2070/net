@@ -571,8 +571,28 @@ impl ScopedDiscoveryStore {
     where
         F: FnMut(&VerifiedScopedCapability) -> bool,
     {
+        // One grant's entries are contiguous in `entries`: the key is
+        // `(scope, provider)`, and `Grant` orders by `grant_id` before its
+        // audience handle. So this reads that grant's range rather than
+        // every entry in the store, which is what each DISCOVER grant of
+        // every `org.call` paid (perf audit 93).
+        let lo: ScopedKey = (
+            CapabilityAudienceScope::Grant {
+                grant_id: *grant_id,
+                audience_handle: [0x00; 32],
+            },
+            EntityId::from_bytes([0x00; 32]),
+        );
+        let hi: ScopedKey = (
+            CapabilityAudienceScope::Grant {
+                grant_id: *grant_id,
+                audience_handle: [0xFF; 32],
+            },
+            EntityId::from_bytes([0xFF; 32]),
+        );
         self.entries
-            .values()
+            .range(lo..=hi)
+            .map(|(_, e)| e)
             .filter(|e| now_secs < e.expires_at)
             .filter_map(|e| e.capability.as_ref())
             .filter(|c| {
@@ -2403,6 +2423,52 @@ mod tests {
             ScopedStoreOutcome::RejectedPublic
         );
         assert!(store.is_empty());
+    }
+
+    /// Perf audit 93: the grant query reads one grant's key range, so the range
+    /// has to hold every entry of that grant and nothing of its neighbours —
+    /// grant ids one bit apart, audience handles and providers at both
+    /// extremes.
+    #[test]
+    fn a_grant_query_reads_exactly_its_own_range() {
+        let mut store = ScopedDiscoveryStore::new();
+        let mut grant = [0x40; 32];
+        grant[31] = 0x10;
+        let mut below = grant;
+        below[31] = 0x0F;
+        let mut above = grant;
+        above[31] = 0x11;
+        let cap = |grant_id: [u8; 32], handle: u8, provider_byte: u8| {
+            VerifiedScopedCapability::for_test(
+                CapabilityAudienceScope::Grant {
+                    grant_id,
+                    audience_handle: [handle; 32],
+                },
+                provider(provider_byte),
+                org(2),
+                1,
+                1000,
+                FIXTURE_CERT_GEN,
+                Some([0x5A; 64]),
+                b"grant-descriptor".to_vec(),
+            )
+        };
+        for (handle, provider_byte) in [(0x00, 0x00), (0x00, 0xFF), (0xFF, 0x00), (0xFF, 0xFF)] {
+            for id in [below, grant, above] {
+                store.ingest(cap(id, handle, provider_byte), 0, &NoConsumerGrants);
+            }
+        }
+        store.ingest(owner_cap(3, 1, 1000), 0, &NoConsumerGrants);
+        assert_eq!(store.len(), 13);
+
+        for id in [below, grant, above] {
+            let found = store.find_capabilities_for_grant(&id, 0, &no_floors(), |_| true);
+            assert_eq!(found.len(), 4, "every entry of the grant, and only those");
+            assert!(found.iter().all(|c| matches!(
+                c.scope(),
+                CapabilityAudienceScope::Grant { grant_id, .. } if *grant_id == id
+            )));
+        }
     }
 
     #[test]
