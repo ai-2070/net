@@ -684,6 +684,26 @@ impl OrgDispatcherGrant {
         check_time_bounds_at(self.not_before, self.not_after, now_secs, skew_secs)
     }
 
+    /// The window half of [`Self::is_valid_at_with_skew`], for a grant whose
+    /// signature the caller has already verified: the skew ceiling and the
+    /// validity window at `now_secs`, and nothing else.
+    ///
+    /// A signature cannot change once it has verified, but the window has to
+    /// be checked again at every instant the grant is relied on. The SDK's
+    /// org client verifies its credentials when they are assembled and calls
+    /// this on each call (perf audit 76). Anything that has not verified the
+    /// grant itself must use [`Self::is_valid_at_with_skew`].
+    pub fn window_is_current_at_with_skew(
+        &self,
+        now_secs: u64,
+        skew_secs: u64,
+    ) -> Result<(), OrgError> {
+        if skew_secs > MAX_TOKEN_CLOCK_SKEW_SECS {
+            return Err(OrgError::ClockSkewTooLarge);
+        }
+        check_time_bounds_at(self.not_before, self.not_after, now_secs, skew_secs)
+    }
+
     /// Does this grant's scope cover `capability`?
     pub fn covers_capability(&self, capability: &CapabilityAuthorityId) -> bool {
         match &self.capability_scope {
@@ -1050,6 +1070,26 @@ impl OrgCapabilityGrant {
             return Err(OrgError::ClockSkewTooLarge);
         }
         self.verify()?;
+        check_time_bounds_at(self.not_before, self.not_after, now_secs, skew_secs)
+    }
+
+    /// The window half of [`Self::is_valid_at_with_skew`], for a grant whose
+    /// signature the caller has already verified: the skew ceiling and the
+    /// validity window at `now_secs`, and nothing else.
+    ///
+    /// A signature cannot change once it has verified, but the window has to
+    /// be checked again at every instant the grant is relied on. The SDK's
+    /// org client verifies its credentials when they are assembled and calls
+    /// this on each call (perf audit 76). Anything that has not verified the
+    /// grant itself must use [`Self::is_valid_at_with_skew`].
+    pub fn window_is_current_at_with_skew(
+        &self,
+        now_secs: u64,
+        skew_secs: u64,
+    ) -> Result<(), OrgError> {
+        if skew_secs > MAX_TOKEN_CLOCK_SKEW_SECS {
+            return Err(OrgError::ClockSkewTooLarge);
+        }
         check_time_bounds_at(self.not_before, self.not_after, now_secs, skew_secs)
     }
 
@@ -1835,6 +1875,80 @@ mod tests {
             OrgCapabilityGrant::from_bytes(&bytes),
             Err(OrgError::UnknownRights)
         ));
+    }
+
+    /// (perf audit 76) The window-only check gives the full check's answer for
+    /// a credential whose signature verifies: current, expired, not yet valid,
+    /// and an over-ceiling skew. It does not look at the signature, which is
+    /// why only a caller that has verified the credential may use it.
+    #[test]
+    fn the_window_check_agrees_with_the_full_check_on_verified_credentials() {
+        use crate::adapter::net::behavior::org::OrgMembershipCert;
+        let now = current_timestamp();
+        let windows = [
+            (now - 10, now + 3600),
+            (now - 3600, now - 10),
+            (now + 600, now + 3600),
+        ];
+        let skews = [0, MAX_TOKEN_CLOCK_SKEW_SECS, MAX_TOKEN_CLOCK_SKEW_SECS + 1];
+        for (nonce, (not_before, not_after)) in windows.into_iter().enumerate() {
+            let nonce = nonce as u64 + 1;
+            let cert = OrgMembershipCert::issue_at(
+                &org_a(),
+                dispatcher(),
+                1,
+                not_before,
+                not_after,
+                nonce,
+            );
+            let dg = OrgDispatcherGrant::issue_at(
+                &org_a(),
+                dispatcher(),
+                DispatcherScope::Any,
+                not_before,
+                not_after,
+                nonce,
+            );
+            let grant = OrgCapabilityGrant::issue_at(
+                &org_b(),
+                [nonce as u8; 32],
+                org_a().org_id(),
+                cap(),
+                GrantRights::INVOKE,
+                GrantTargetScope::ExactNode(provider()),
+                None,
+                not_before,
+                not_after,
+                nonce,
+            );
+            for skew in skews {
+                assert_eq!(
+                    cert.window_is_current_at_with_skew(now, skew),
+                    cert.is_valid_at_with_skew(now, skew),
+                );
+                assert_eq!(
+                    dg.window_is_current_at_with_skew(now, skew),
+                    dg.is_valid_at_with_skew(now, skew),
+                );
+                assert_eq!(
+                    grant.window_is_current_at_with_skew(now, skew),
+                    grant.is_valid_at_with_skew(now, skew),
+                );
+            }
+        }
+
+        // The signature is not its business.
+        let mut forged = OrgDispatcherGrant::issue_at(
+            &org_a(),
+            dispatcher(),
+            DispatcherScope::Any,
+            now - 10,
+            now + 3600,
+            9,
+        );
+        forged.signature[0] ^= 1;
+        assert!(forged.is_valid_at_with_skew(now, 0).is_err());
+        assert!(forged.window_is_current_at_with_skew(now, 0).is_ok());
     }
 
     #[test]

@@ -1144,16 +1144,20 @@ impl OrgClient {
     // takes this SDK without `cortex`, and `ffi-clippy` lints it at
     // `-D warnings`, so there the method is genuinely dead. Same shape as
     // the `node` field above and `hex_capability` in `org/error.rs`.
+    //
+    // Windows only: `OrgCredentials::new` verified both signatures, and a
+    // client's credentials are never changed after it is bound, so verifying
+    // them again on every call only cost two signature checks (perf audit 76).
     #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
     pub(crate) fn check_current_at(&self, now_secs: u64) -> Result<(), OrgCredentialError> {
         self.membership
-            .is_valid_at_with_skew(now_secs, self.skew_secs)
+            .window_is_current_at_with_skew(now_secs, self.skew_secs)
             .map_err(|source| OrgCredentialError::NotCurrentlyValid {
                 credential: "membership".to_string(),
                 source,
             })?;
         self.dispatcher
-            .is_valid_at_with_skew(now_secs, self.skew_secs)
+            .window_is_current_at_with_skew(now_secs, self.skew_secs)
             .map_err(|source| OrgCredentialError::NotCurrentlyValid {
                 credential: "dispatcher grant".to_string(),
                 source,
