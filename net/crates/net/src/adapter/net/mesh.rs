@@ -52337,6 +52337,8 @@ impl MeshNode {
         let caps = caps
             .add_tag(migration::MIGRATION_STREAM_TAG.to_string())
             .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string());
+        #[cfg(feature = "meshdb")]
+        let caps = caps.add_tag(super::behavior::meshdb::transport::MESHDB_STREAM_TAG.to_string());
 
         // Stage 5 ruling 4: advertise that this node's stream
         // receive path reassembles leaf fragment groups, so a

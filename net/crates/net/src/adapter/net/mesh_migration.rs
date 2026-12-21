@@ -390,6 +390,12 @@ impl MeshNode {
         }
     }
 
+    /// The capability tags `peer` announced.
+    #[cfg(feature = "meshdb")]
+    pub(crate) fn peer_capability_tags(&self, peer: u64) -> Vec<String> {
+        capability_tags_for(&self.capability_fold, peer)
+    }
+
     fn takes_migration_streams(&self, peer: u64) -> bool {
         let tags = capability_tags_for(&self.capability_fold, peer);
         tags.iter().any(|tag| tag == MIGRATION_STREAM_TAG)
