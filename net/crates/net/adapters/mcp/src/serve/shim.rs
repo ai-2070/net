@@ -8,9 +8,11 @@
 //! and the [`consent`](super::consent) gate on the invoke path (the composition
 //! now lives in [`gated_invoke`]).
 //!
-//! **Serial by design (v0).** The shim processes one request at a time — a
-//! slow invoke blocks the next request. MCP hosts send one request and await,
-//! so this is correct and simple; request pipelining is a later refinement.
+//! **Requests run concurrently.** Hosts call several tools at once, so a slow
+//! invoke must not hold up the others, and responses go out as they are ready,
+//! in any order: the host matches them by id. They share the one serve task,
+//! at most 64 (`MAX_IN_FLIGHT`) at a time. `notifications/cancelled` stops the
+//! request it names, and that request is then not answered.
 //!
 //! The shim holds no mesh identity or socket — everything mesh-facing is the
 //! gateway's job (doctrine #4). It is transport-generic over any
@@ -21,7 +23,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures::stream::{self, StreamExt};
+use futures::future::{AbortHandle, Abortable};
+use futures::stream::{self, FuturesUnordered, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -49,10 +52,30 @@ const DEFAULT_PIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// stay well below one per pin per poll (every five seconds by default).
 const CATALOG_CHECK_EVERY_POLLS: u32 = 5;
 
+/// The most requests answered at once. At the limit the shim stops reading,
+/// so further requests wait in the host's pipe.
+const MAX_IN_FLIGHT: usize = 64;
+
 /// Max approved pins described concurrently when building the promoted-tool
 /// list, so a `tools/list` bounds its latency to the slowest single describe
 /// rather than the sum (mirrors the gateway's own search fan-out).
 const MAX_CONCURRENT_PIN_DESCRIBES: usize = 8;
+
+/// What one input line asks of the serve loop.
+enum Accepted {
+    /// Write this line now.
+    Reply(String),
+    /// Answer this request beside the others.
+    Request {
+        id: RequestId,
+        method: String,
+        params: Option<Value>,
+    },
+    /// Stop answering the request with this id, if it still is being answered.
+    Cancel(RequestId),
+    /// Nothing to do.
+    Nothing,
+}
 
 /// The demand-side shim: a stdio MCP server exposing the mesh's capabilities
 /// as meta-tools, backed by a [`CapabilityGateway`].
@@ -150,8 +173,9 @@ impl<G: CapabilityGateway> Shim<G> {
             && !pins.as_ref().map(|p| p.is_approved(id)).unwrap_or(false)
     }
 
-    /// Run the server loop until the host closes stdin (EOF). Each non-empty
-    /// input line is handled; requests produce exactly one response line,
+    /// Run the server loop until the host closes stdin (EOF), then answer what
+    /// is still in flight. Each non-empty input line is handled; a request
+    /// produces exactly one response line, unless the host cancels it, and
     /// notifications produce none. Concurrently — via one `select!`, so no
     /// extra task or shared writer — the loop polls the pin store and emits
     /// `tools/list_changed` when an out-of-band `net mcp pin approve` changes
@@ -182,15 +206,47 @@ impl<G: CapabilityGateway> Shim<G> {
         // next one starts (the first poll starts one).
         let mut catalog_check = None;
         let mut polls_to_check: u32 = 0;
+        // The requests being answered, and how to cancel each. The key tells
+        // apart requests a host gave the same id.
+        let mut in_flight = FuturesUnordered::new();
+        let mut cancels: Vec<(u64, RequestId, AbortHandle)> = Vec::new();
+        let mut next_key: u64 = 0;
 
-        loop {
+        let ended = loop {
             tokio::select! {
-                line = lines.next_line() => {
-                    let Some(line) = line? else { break }; // EOF
+                line = lines.next_line(), if in_flight.len() < MAX_IN_FLIGHT => {
+                    let line = match line {
+                        Ok(Some(line)) => line,
+                        Ok(None) => break Ok(()), // EOF
+                        Err(e) => break Err(e),
+                    };
                     if line.trim().is_empty() {
                         continue;
                     }
-                    if let Some(response) = self.handle_line(&line).await {
+                    match self.accept_line(&line) {
+                        Accepted::Reply(response) => write_line(&mut writer, &response).await?,
+                        Accepted::Nothing => {}
+                        Accepted::Cancel(id) => {
+                            for (_, _, cancel) in cancels.iter().filter(|(_, i, _)| *i == id) {
+                                cancel.abort();
+                            }
+                        }
+                        Accepted::Request { id, method, params } => {
+                            let key = next_key;
+                            next_key += 1;
+                            let (cancel, registration) = AbortHandle::new_pair();
+                            cancels.push((key, id.clone(), cancel));
+                            let shim = &self;
+                            let answer =
+                                async move { shim.handle_request(id, &method, params).await };
+                            let answer = Abortable::new(answer, registration);
+                            in_flight.push(async move { (key, answer.await.ok()) });
+                        }
+                    }
+                }
+                Some((key, response)) = in_flight.next() => {
+                    cancels.retain(|(k, _, _)| *k != key);
+                    if let Some(response) = response {
                         write_line(&mut writer, &response).await?;
                     }
                 }
@@ -227,8 +283,13 @@ impl<G: CapabilityGateway> Shim<G> {
                     }
                 }
             }
+        };
+        while let Some((_, response)) = in_flight.next().await {
+            if let Some(response) = response {
+                write_line(&mut writer, &response).await?;
+            }
         }
-        Ok(())
+        ended
     }
 
     /// The promoted tools as JSON: what `tools/list` would give the host now.
@@ -245,13 +306,12 @@ impl<G: CapabilityGateway> Shim<G> {
         changed
     }
 
-    /// Handle one raw line. Returns the response line to write, or `None` for
-    /// notifications / stray responses that need no reply.
-    async fn handle_line(&self, line: &str) -> Option<String> {
+    /// Take in one raw line and say what the serve loop is to do with it.
+    fn accept_line(&self, line: &str) -> Accepted {
         let msg: IncomingMessage = match serde_json::from_str(line) {
             Ok(m) => m,
             Err(e) => {
-                return Some(error_line(
+                return Accepted::Reply(error_line(
                     None,
                     PARSE_ERROR,
                     format!("parse error: invalid JSON ({e})"),
@@ -260,53 +320,71 @@ impl<G: CapabilityGateway> Shim<G> {
         };
 
         match msg.kind() {
-            IncomingKind::Notification => {
-                self.handle_notification(&msg);
-                None
-            }
+            IncomingKind::Notification => self.accept_notification(msg),
             // The compat-tier shim never sends server→client requests, so any
             // response the host sends is unexpected — ignore it silently.
-            IncomingKind::Response => None,
-            IncomingKind::Malformed => Some(error_line(
+            IncomingKind::Response => Accepted::Nothing,
+            IncomingKind::Malformed => Accepted::Reply(error_line(
                 msg.id.clone(),
                 INVALID_REQUEST,
                 "invalid request: missing `method`",
             )),
-            IncomingKind::Request => match (msg.method.clone(), msg.id.clone()) {
-                (Some(m), Some(id)) => Some(self.handle_request(id, &m, msg.params).await),
+            IncomingKind::Request => match (msg.method, msg.id) {
+                // Answered on the spot: the handshake precedes everything
+                // else, and may not be cancelled.
+                (Some(m), Some(id)) if m == method::INITIALIZE => {
+                    Accepted::Reply(self.initialize(id))
+                }
+                (Some(method), Some(id)) => Accepted::Request {
+                    id,
+                    method,
+                    params: msg.params,
+                },
                 // Unreachable given `kind() == Request`, but no panic.
-                _ => None,
+                _ => Accepted::Nothing,
             },
         }
     }
 
-    fn handle_notification(&self, msg: &IncomingMessage) {
-        if msg.method.as_deref() == Some(method::INITIALIZED) {
-            self.initialized.store(true, Ordering::Relaxed);
+    fn accept_notification(&self, msg: IncomingMessage) -> Accepted {
+        match msg.method.as_deref() {
+            Some(method::INITIALIZED) => self.initialized.store(true, Ordering::Relaxed),
+            Some(method::CANCELLED) => {
+                let id = msg.params.and_then(|mut p| {
+                    let id = p.get_mut("requestId")?.take();
+                    serde_json::from_value(id).ok()
+                });
+                if let Some(id) = id {
+                    return Accepted::Cancel(id);
+                }
+            }
+            // `tools/list_changed`, … — nothing to do.
+            _ => {}
         }
-        // `notifications/cancelled`, `tools/list_changed`, … — nothing to do.
+        Accepted::Nothing
+    }
+
+    fn initialize(&self, id: RequestId) -> String {
+        // The client sends `notifications/initialized` next; be lenient
+        // and answer regardless of handshake ordering.
+        let result = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            // We serve tools/list and emit list_changed when the pin set
+            // changes (a pinned capability is promoted to a first-class
+            // tool), so advertise the capability.
+            "capabilities": { "tools": { "listChanged": true } },
+            "serverInfo": to_value_or_null(&self.server_info),
+            "instructions": "Net mesh capability bridge. Use net_search_capabilities \
+                             to find tools on the mesh, net_describe_capability for a \
+                             tool's schema, then net_invoke_capability to run it. \
+                             Approved-pinned capabilities also appear as first-class \
+                             tools by their own name.",
+        });
+        success_line(id, result)
     }
 
     async fn handle_request(&self, id: RequestId, method: &str, params: Option<Value>) -> String {
         match method {
-            method::INITIALIZE => {
-                // The client sends `notifications/initialized` next; be lenient
-                // and answer regardless of handshake ordering.
-                let result = json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    // We serve tools/list and emit list_changed when the pin set
-                    // changes (a pinned capability is promoted to a first-class
-                    // tool), so advertise the capability.
-                    "capabilities": { "tools": { "listChanged": true } },
-                    "serverInfo": to_value_or_null(&self.server_info),
-                    "instructions": "Net mesh capability bridge. Use net_search_capabilities \
-                                     to find tools on the mesh, net_describe_capability for a \
-                                     tool's schema, then net_invoke_capability to run it. \
-                                     Approved-pinned capabilities also appear as first-class \
-                                     tools by their own name.",
-                });
-                success_line(id, result)
-            }
             method::TOOLS_LIST => {
                 // Meta-tools first, then every approved-pinned capability as a
                 // first-class typed tool (its own name + real schema).
@@ -795,6 +873,19 @@ mod tests {
         offline: Arc<parking_lot::Mutex<HashSet<String>>>,
         /// Input schemas a provider has since changed to.
         schemas: Arc<parking_lot::Mutex<std::collections::HashMap<String, Value>>>,
+        /// `echo` calls whose message is "slow" wait for a permit here.
+        slow: Arc<tokio::sync::Semaphore>,
+        /// How many of those are waiting now.
+        waiting: Arc<AtomicUsize>,
+    }
+
+    /// Counts one waiting call for as long as it lives.
+    struct Waiting(Arc<AtomicUsize>);
+
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl InMemoryGateway {
@@ -805,6 +896,8 @@ mod tests {
                 invoke_calls: Arc::new(AtomicUsize::new(0)),
                 offline: Arc::default(),
                 schemas: Arc::default(),
+                slow: Arc::new(tokio::sync::Semaphore::new(0)),
+                waiting: Arc::default(),
             }
         }
         fn deny(mut self, id: &str) -> Self {
@@ -869,6 +962,11 @@ mod tests {
             _payment: Option<crate::serve::payment::PaymentProof>,
         ) -> Result<CallToolResult, GatewayError> {
             self.invoke_calls.fetch_add(1, Ordering::SeqCst);
+            if arguments["message"] == "slow" {
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                let _waiting = Waiting(Arc::clone(&self.waiting));
+                self.slow.acquire().await.unwrap().forget();
+            }
             if self.find(id).is_none() {
                 return Err(GatewayError::NotFound(id.display()));
             }
@@ -912,7 +1010,8 @@ mod tests {
     // --- harness ----------------------------------------------------------
 
     /// Drive the shim over an in-memory duplex: feed `input` lines, collect
-    /// every response line as parsed JSON.
+    /// every response line as parsed JSON, in the order of the request ids
+    /// (responses may be written in any order).
     async fn run(gateway: InMemoryGateway, consent: ConsentPolicy, input: &[Value]) -> Vec<Value> {
         let lines: Vec<String> = input.iter().map(|v| v.to_string()).collect();
         run_raw(gateway, consent, &lines).await
@@ -969,6 +1068,7 @@ mod tests {
             out.push(serde_json::from_str::<Value>(&line).unwrap());
         }
         handle.await.unwrap().unwrap();
+        out.sort_by_key(|v| v["id"].as_i64());
         out
     }
 
@@ -1348,7 +1448,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn several_requests_stream_in_order() {
+    async fn several_requests_are_each_answered() {
         let out = run(
             gateway_with_echo_and_secret(),
             ConsentPolicy::new(),
@@ -1363,6 +1463,127 @@ mod tests {
         assert_eq!(out[0]["id"], 1);
         assert_eq!(out[1]["id"], 2);
         assert_eq!(out[2]["id"], 3);
+    }
+
+    // --- concurrent requests ----------------------------------------------
+
+    /// A running shim that allows `echo`, seen from the host's side.
+    struct Host {
+        reader: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        serve: tokio::task::JoinHandle<std::io::Result<()>>,
+        gateway: InMemoryGateway,
+    }
+
+    impl Host {
+        fn start() -> Self {
+            let gateway = gateway_with_echo_and_secret();
+            let mut consent = ConsentPolicy::new();
+            consent.allow(CapabilityId::parse("nodeb/echo").unwrap());
+            let shim = Shim::new(gateway.clone()).with_consent(consent);
+            let (client, server) = tokio::io::duplex(256 * 1024);
+            let (server_rd, server_wr) = tokio::io::split(server);
+            let serve = tokio::spawn(shim.serve(BufReader::new(server_rd), server_wr));
+            let (client_rd, writer) = tokio::io::split(client);
+            Self {
+                reader: BufReader::new(client_rd).lines(),
+                writer,
+                serve,
+                gateway,
+            }
+        }
+
+        async fn send(&mut self, message: Value) {
+            let line = format!("{message}\n");
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+        }
+
+        async fn echo(&mut self, id: i64, message: &str) {
+            let args = json!({ "cap_id": "nodeb/echo", "arguments": { "message": message } });
+            self.send(call(id, meta_tools::name::INVOKE, args)).await;
+        }
+
+        async fn next_id(&mut self) -> i64 {
+            let next = next_within(&mut self.reader, Duration::from_secs(5)).await;
+            next.expect("a response")["id"].as_i64().unwrap()
+        }
+
+        async fn until_waiting(&self, n: usize) {
+            let reached = async {
+                while self.gateway.waiting.load(Ordering::SeqCst) != n {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            let reached = tokio::time::timeout(Duration::from_secs(5), reached).await;
+            reached.unwrap_or_else(|_| panic!("never {n} calls waiting"));
+        }
+
+        /// Close stdin; the ids still answered before the shim ends.
+        async fn close(mut self) -> Vec<i64> {
+            self.writer.shutdown().await.unwrap();
+            let mut ids = Vec::new();
+            let rest = async {
+                while let Some(line) = self.reader.next_line().await.unwrap() {
+                    let answer: Value = serde_json::from_str(&line).unwrap();
+                    ids.push(answer["id"].as_i64().unwrap());
+                }
+                self.serve.await.unwrap().unwrap();
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(5), rest).await;
+            ended.expect("the shim ends");
+            ids
+        }
+    }
+
+    /// Audit issue 77: a slow call does not hold up the ones after it, and is
+    /// itself still answered, even after the host closed stdin.
+    #[tokio::test]
+    async fn a_slow_call_does_not_hold_up_the_others() {
+        let mut host = Host::start();
+        host.echo(1, "slow").await;
+        host.until_waiting(1).await;
+        host.echo(2, "quick").await;
+        assert_eq!(host.next_id().await, 2);
+        host.send(req(3, method::TOOLS_LIST, json!({}))).await;
+        assert_eq!(host.next_id().await, 3);
+        host.gateway.slow.add_permits(1);
+        assert_eq!(host.close().await, [1]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_stops_and_is_not_answered() {
+        let mut host = Host::start();
+        host.echo(1, "slow").await;
+        host.echo(2, "slow").await;
+        host.until_waiting(2).await;
+        let cancel = |id: Value| {
+            let params = json!({ "requestId": id, "reason": "changed my mind" });
+            json!({ "jsonrpc": "2.0", "method": method::CANCELLED, "params": params })
+        };
+        // Unknown and unusable ids are ignored.
+        host.send(cancel(json!(99))).await;
+        host.send(cancel(json!({}))).await;
+        host.send(cancel(json!(1))).await;
+        host.until_waiting(1).await;
+        host.gateway.slow.add_permits(2);
+        assert_eq!(host.close().await, [2]);
+    }
+
+    /// At the limit the shim stops reading; the rest wait and are answered.
+    #[tokio::test]
+    async fn requests_past_the_limit_wait_their_turn() {
+        let mut host = Host::start();
+        let total = MAX_IN_FLIGHT + 5;
+        for id in 0..total {
+            host.echo(id as i64, "slow").await;
+        }
+        host.until_waiting(MAX_IN_FLIGHT).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        host.until_waiting(MAX_IN_FLIGHT).await;
+        host.gateway.slow.add_permits(total);
+        let mut ids = host.close().await;
+        ids.sort_unstable();
+        assert_eq!(ids, (0..total as i64).collect::<Vec<_>>());
     }
 
     // --- Phase 3: persistent pin store ------------------------------------
