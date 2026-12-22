@@ -1,6 +1,6 @@
 [package]
 name = "net-mesh-leaf"
-version = "0.49.0"
+version = "0.50.0"
 edition = "2021"
 # The workspace's MSRV, written out because this crate is not a member and
 # cannot inherit it. .github/scripts/check-rust-version.py holds it to the
