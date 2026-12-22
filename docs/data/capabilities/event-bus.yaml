@@ -56,7 +56,6 @@ operations:
       anchor: net_ingest_raw
       evidence:
       - .claude/skills/net-event-bus/examples/hello.c
-      - .claude/skills/net-event-bus/examples/observe.c
 - operation: Consumer-side filter DSL
   bindings:
     Rust:

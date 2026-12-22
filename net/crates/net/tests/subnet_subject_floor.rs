@@ -71,7 +71,10 @@ async fn verifier(store: Option<&Path>) -> Arc<MeshNode> {
     loop {
         match MeshNode::new(verifier_kp(), verifier_config(store)).await {
             Ok(node) => return Arc::new(node),
-            Err(e) if std::time::Instant::now() < deadline && e.to_string().contains("Busy") => {
+            Err(e)
+                if std::time::Instant::now() < deadline
+                    && e.to_string().contains("already owned") =>
+            {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Err(e) => panic!("verifier: {e}"),

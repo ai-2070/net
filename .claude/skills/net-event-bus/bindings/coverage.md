@@ -181,7 +181,7 @@ per-function record behind this is `net/crates/net/tests/c_abi/SURFACE.md`.
 
 | Operation | C status | Run by CI | Not yet exercised from C |
 |---|---|---|---|
-| Event bus — ingest + poll | supported | `hello.c`, `observe.c` | — |
+| Event bus — ingest + poll | supported | `hello.c` | — |
 | Consumer-side filter DSL | supported | `capabilities.c` | — |
 | Distributed mesh channels — register / subscribe / publish | supported | `tokenchannel.c` | — |
 | Channel token roots (require_token anchoring) | supported | `liveconfig.c`, `tokenchannel.c` | — |
