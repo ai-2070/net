@@ -2751,6 +2751,27 @@ struct BatchWorkerParams {
     producer_nonce: u64,
 }
 
+/// Add what already waits in `rx` to `events`, up to `room` events in all.
+/// A chunk that would not fit is returned, to go first into the next batch.
+///
+/// Chunks wait because a dispatch was in flight, so they are due now
+/// whatever the adaptive size says: that follows the rate this worker
+/// receives at, which a slow adapter holds down (perf audit 101).
+fn take_waiting(
+    rx: &mut mpsc::Receiver<Vec<crate::event::InternalEvent>>,
+    events: &mut Vec<crate::event::InternalEvent>,
+    room: usize,
+) -> Option<Vec<crate::event::InternalEvent>> {
+    while events.len() < room {
+        let chunk = rx.try_recv().ok()?;
+        if events.len() + chunk.len() > room {
+            return Some(chunk);
+        }
+        events.extend(chunk);
+    }
+    None
+}
+
 fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
     let BatchWorkerParams {
         shard_id,
@@ -2773,6 +2794,8 @@ fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
         .and_then(|mapper| mapper.metrics_collector(shard_id));
     tokio::spawn(async move {
         let mut worker = BatchWorker::new(shard_id, config.clone(), next_sequence, producer_nonce);
+        // A chunk `take_waiting` received and had no room for.
+        let mut held_over: Option<Vec<crate::event::InternalEvent>> = None;
 
         loop {
             // Wait for events with timeout. The batch worker exits
@@ -2783,8 +2806,14 @@ fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
             // event is left stranded in the channel.
             let recv_timeout = worker.time_until_timeout().unwrap_or(config.max_delay);
 
-            match tokio::time::timeout(recv_timeout, rx.recv()).await {
-                Ok(Some(events)) => {
+            let received = match held_over.take() {
+                Some(chunk) => Ok(Some(chunk)),
+                None => tokio::time::timeout(recv_timeout, rx.recv()).await,
+            };
+            match received {
+                Ok(Some(mut events)) => {
+                    let room = config.max_size.saturating_sub(worker.pending_count());
+                    held_over = take_waiting(&mut rx, &mut events, room);
                     if let Some(batch) = worker.add_events(events) {
                         let batch_len = batch.len() as u64;
                         if dispatch_batch_timed(
@@ -5400,6 +5429,84 @@ mod tests {
             16,
             "every event delivered"
         );
+    }
+
+    /// Audit issue 101: what queued up during a slow dispatch goes out in
+    /// one batch, up to `max_size` and never past it, in order. The
+    /// adaptive size alone kept every batch at one 1,000-event chunk: it
+    /// follows the rate the worker receives at, which the adapter sets.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_adapter_is_given_what_queued_up_as_one_batch() {
+        type Seen = Arc<parking_lot::Mutex<Vec<(u64, Vec<u64>)>>>;
+        struct SlowRecordingAdapter {
+            seen: Seen,
+        }
+        #[async_trait::async_trait]
+        impl crate::adapter::Adapter for SlowRecordingAdapter {
+            async fn init(&mut self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn on_batch(&self, batch: Arc<Batch>) -> Result<(), AdapterError> {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let events = batch.events.iter().map(|e| e.insertion_ts).collect();
+                self.seen.lock().push((batch.sequence_start, events));
+                Ok(())
+            }
+            async fn flush(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn poll_shard(
+                &self,
+                _shard_id: u16,
+                _from_id: Option<&str>,
+                _limit: usize,
+            ) -> Result<crate::adapter::ShardPollResult, AdapterError> {
+                Ok(crate::adapter::ShardPollResult::empty())
+            }
+            fn name(&self) -> &'static str {
+                "slow-recording"
+            }
+        }
+
+        const CHUNK: u64 = 1_000;
+        const CHUNKS: u64 = 26;
+        let seen: Seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let config = EventBusConfig::builder().num_shards(1).build().unwrap();
+        let max_size = config.batch.max_size;
+        let adapter = SlowRecordingAdapter { seen: seen.clone() };
+        let bus = EventBus::new_with_adapter(config, Box::new(adapter))
+            .await
+            .unwrap();
+        // As drain sweeps leave them; the first is dispatched alone.
+        let tx = bus.batch_senders.read().get(&0).cloned().unwrap();
+        for chunk in 0..CHUNKS {
+            let events = (chunk * CHUNK..(chunk + 1) * CHUNK)
+                .map(|i| crate::event::InternalEvent::new(bytes::Bytes::from_static(b"{}"), i, 0))
+                .collect();
+            tx.send(events).await.unwrap();
+            if chunk == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        drop(tx);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let seen = std::mem::take(&mut *seen.lock());
+        let sizes: Vec<usize> = seen.iter().map(|(_, events)| events.len()).collect();
+        assert_eq!(sizes, [1_000, max_size, max_size, 5_000]);
+        let mut next = 0;
+        for (start, events) in seen {
+            assert_eq!(start, next, "sequences are contiguous");
+            for event in events {
+                assert_eq!(event, next, "in order, each once");
+                next += 1;
+            }
+        }
+        assert_eq!(next, CHUNK * CHUNKS);
+        bus.shutdown().await.unwrap();
     }
 
     /// BUG_AUDIT_2026_11_14 BUS-04: a batch worker that outlives
