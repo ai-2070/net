@@ -97,7 +97,19 @@ fn deliver(rx: &mut CapPartReceiver, part: &[u8], now: Now) -> PartVerdict {
 
 fn deliver_from(rx: &mut CapPartReceiver, peer: u64, part: &[u8], now: Now) -> PartVerdict {
     let decoded = Part::decode(part).expect("a well-formed part");
-    rx.receive(peer, ORIGIN, &decoded, now)
+    let verdict = rx.receive(peer, ORIGIN, &decoded, now);
+    assert_incomplete_tracked(rx);
+    verdict
+}
+
+/// The set of incomplete streams is what a walk over every stream finds.
+fn assert_incomplete_tracked(rx: &CapPartReceiver) {
+    let mut walked: Vec<StreamId> = rx.streams().filter(|s| !rx.is_complete(*s)).collect();
+    walked.sort();
+    assert_eq!(rx.incomplete_streams().collect::<Vec<_>>(), walked);
+    for stream in rx.streams().filter(|s| rx.is_complete(*s)) {
+        assert!(rx.missing(stream).is_empty());
+    }
 }
 
 fn upserted_ids(events: &[ReceiverEvent]) -> Vec<String> {
@@ -121,6 +133,7 @@ fn removed(events: &[ReceiverEvent]) -> Vec<(String, RemovalReason)> {
 }
 
 fn held_ids(rx: &CapPartReceiver) -> Vec<String> {
+    assert_incomplete_tracked(rx);
     let mut ids: Vec<String> = rx.entries(stream()).map(|(_, e)| e.id.clone()).collect();
     ids.sort();
     ids
@@ -975,6 +988,7 @@ fn forgetting_a_peer_releases_its_partials() {
     }
     assert!(rx.entry(stream(), key(EntryKind::TOOL, "t")).is_some());
     rx.forget_origin(ORIGIN);
+    assert_incomplete_tracked(&rx);
     assert!(rx.era(stream()).is_none());
 }
 
@@ -1235,7 +1249,9 @@ fn junk_refresh(part_count: u16, revision: u32, expiry: u32) -> Vec<u8> {
 
 fn deliver_as(rx: &mut CapPartReceiver, origin: u64, part: &[u8], now: Now) -> PartVerdict {
     let decoded = Part::decode(part).expect("a well-formed part");
-    rx.receive(PEER, origin, &decoded, now)
+    let verdict = rx.receive(PEER, origin, &decoded, now);
+    assert_incomplete_tracked(rx);
+    verdict
 }
 
 /// The review's flood: verified refreshes from ever new origins, each

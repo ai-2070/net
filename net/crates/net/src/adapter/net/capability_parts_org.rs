@@ -554,6 +554,8 @@ struct OrgInner {
     /// The members to pass a revision's unexpired copies on to, each until
     /// a monotonic millisecond ([`super::PULL_WAIT_MS`]).
     waiters: HashMap<RevisionKey, Vec<(u64, u64)>>,
+    /// The unix second the bounded state was last pruned for.
+    swept_secs: Option<u64>,
     counters: OrgCounters,
 }
 
@@ -751,6 +753,7 @@ impl OrgParts {
                 dirty: BTreeSet::new(),
                 pulls: HashMap::new(),
                 waiters: HashMap::new(),
+                swept_secs: None,
                 counters: OrgCounters::default(),
             }),
             own: parking_lot::Mutex::new(OrgEmitter::default()),
@@ -1215,17 +1218,21 @@ impl OrgParts {
         };
         inner.counters.wants_sent += pass.wants.len() as u64;
 
-        inner.cache.prune(now_secs);
-        inner
-            .speaks
-            .retain(|_, expiry| u64::from(*expiry) > now_secs);
+        // What expires here does so on a whole unix second, as in the public
+        // plane: swept once a second, not on every pass.
+        if inner.swept_secs.replace(now_secs) != Some(now_secs) {
+            inner.cache.prune(now_secs);
+            inner
+                .speaks
+                .retain(|_, expiry| u64::from(*expiry) > now_secs);
+            inner.repair.prune(&inner.receiver, mono);
+        }
         inner
             .verify_buckets
             .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
         inner
             .serve_buckets
             .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
-        inner.repair.prune(&inner.receiver, mono);
         // The org cache's fetches: only for the era the receiver holds, and
         // only while a waiter may still be passed the copies.
         let receiver = &inner.receiver;

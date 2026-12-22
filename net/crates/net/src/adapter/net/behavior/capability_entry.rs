@@ -43,7 +43,7 @@
 //! the part receiver, slice 5 emits entries. The whole-set announcement
 //! path (`translate_announcement`) is untouched.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1404,7 +1404,6 @@ struct OriginEntries {
     tags: usize,
     bytes: usize,
     complete: bool,
-    dirty: bool,
     last_rebuild_ms: Option<u64>,
     /// What the fold shows: entry -> body fingerprint.
     visible: HashMap<(EntryKind, String), u64>,
@@ -1420,6 +1419,14 @@ impl OriginEntries {
     /// here: only then is a miss evidence of absence (decision 2).
     fn is_complete(&self) -> bool {
         self.complete && self.refused.is_empty()
+    }
+
+    /// Nothing held, nothing installed and nothing visible.
+    fn is_idle(&self) -> bool {
+        self.entries.is_empty()
+            && self.refused.is_empty()
+            && !self.installed
+            && self.visible.is_empty()
     }
 
     fn has_node(&self) -> bool {
@@ -1464,6 +1471,8 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 pub struct EntryStore {
     limits: EntryStoreLimits,
     origins: HashMap<NodeId, OriginEntries>,
+    /// The origins changed since their union was last rebuilt.
+    dirty: HashSet<NodeId>,
     changes: Vec<EntryChange>,
     counters: EntryStoreCounters,
 }
@@ -1479,6 +1488,7 @@ impl EntryStore {
         Self {
             limits,
             origins: HashMap::new(),
+            dirty: HashSet::new(),
             changes: Vec::new(),
             counters: EntryStoreCounters::default(),
         }
@@ -1608,7 +1618,7 @@ impl EntryStore {
         };
         state.tags = would_tags;
         state.bytes = would_bytes;
-        state.dirty = true;
+        self.dirty.insert(origin);
         self.counters.upserts += 1;
         Ok(outcome)
     }
@@ -1636,7 +1646,7 @@ impl EntryStore {
         }
         changed |= state.refused.insert(key, at) != Some(at);
         if changed {
-            state.dirty = true;
+            self.dirty.insert(origin);
         }
         changed
     }
@@ -1651,14 +1661,14 @@ impl EntryStore {
         let key = (kind, id.to_owned());
         let refused = state.refused.remove(&key).is_some();
         if refused {
-            state.dirty = true;
+            self.dirty.insert(origin);
         }
         let Some(old) = state.entries.remove(&key) else {
             return refused;
         };
         state.tags -= old.tags;
         state.bytes -= old.bytes;
-        state.dirty = true;
+        self.dirty.insert(origin);
         self.counters.removals += 1;
         true
     }
@@ -1699,7 +1709,7 @@ impl EntryStore {
     pub fn revive(&mut self, origin: NodeId) -> bool {
         match self.origins.get_mut(&origin) {
             Some(state) if !state.entries.is_empty() => {
-                state.dirty = true;
+                self.dirty.insert(origin);
                 true
             }
             _ => false,
@@ -1712,7 +1722,7 @@ impl EntryStore {
         let state = self.origins.entry(origin).or_default();
         if state.complete != complete {
             state.complete = complete;
-            state.dirty = true;
+            self.dirty.insert(origin);
         }
     }
 
@@ -1733,7 +1743,7 @@ impl EntryStore {
             }
         }
         if extended > 0 {
-            state.dirty = true;
+            self.dirty.insert(origin);
         }
         extended
     }
@@ -1742,7 +1752,7 @@ impl EntryStore {
     /// Returns how many were removed.
     pub fn expire(&mut self, now_unix_secs: u64) -> usize {
         let mut removed = 0;
-        for state in self.origins.values_mut() {
+        for (&origin, state) in &mut self.origins {
             let before = state.entries.len();
             let mut freed_tags = 0;
             let mut freed_bytes = 0;
@@ -1758,11 +1768,14 @@ impl EntryStore {
             if gone > 0 {
                 state.tags -= freed_tags;
                 state.bytes -= freed_bytes;
-                state.dirty = true;
+                self.dirty.insert(origin);
                 removed += gone;
             }
         }
         self.counters.removals += removed as u64;
+        let dirty = &self.dirty;
+        self.origins
+            .retain(|origin, state| dirty.contains(origin) || !state.is_idle());
         removed
     }
 
@@ -1776,7 +1789,7 @@ impl EntryStore {
             state.tags = 0;
             state.bytes = 0;
             state.complete = false;
-            state.dirty = true;
+            self.dirty.insert(origin);
             self.counters.removals += dropped;
         }
     }
@@ -1801,7 +1814,7 @@ impl EntryStore {
         match node.owner {
             Some(owner) if owner.org() == org && owner.generation() < floor => {
                 node.owner = None;
-                state.dirty = true;
+                self.dirty.insert(member.node_id());
                 1
             }
             _ => 0,
@@ -1847,9 +1860,9 @@ impl EntryStore {
     /// work: `Some(0)` for a changed origin never rebuilt, the end of its
     /// rebuild window otherwise; `None` when nothing has changed.
     pub fn next_flush_at(&self) -> Option<u64> {
-        self.origins
-            .values()
-            .filter(|s| s.dirty)
+        self.dirty
+            .iter()
+            .filter_map(|origin| self.origins.get(origin))
             .map(|s| {
                 s.last_rebuild_ms
                     .map_or(0, |last| last.saturating_add(self.limits.rebuild_window_ms))
@@ -1869,40 +1882,48 @@ impl EntryStore {
     /// changed origin is immediate, so a positive query sees an origin's
     /// first entries without waiting.
     pub fn flush(&mut self, fold: &Fold<CapabilityFold>, now: Now) -> FlushReport {
+        self.flush_due(fold, now).0
+    }
+
+    /// [`Self::flush`], with the origins whose union it rebuilt.
+    pub(crate) fn flush_due(
+        &mut self,
+        fold: &Fold<CapabilityFold>,
+        now: Now,
+    ) -> (FlushReport, Vec<NodeId>) {
         let window = self.limits.rebuild_window_ms;
         let mut report = FlushReport::default();
         let mut due: Vec<NodeId> = Vec::new();
-        for (origin, state) in &self.origins {
-            if !state.dirty {
-                continue;
-            }
-            match state.last_rebuild_ms {
+        for origin in &self.dirty {
+            let last_rebuild_ms = self.origins.get(origin).and_then(|s| s.last_rebuild_ms);
+            match last_rebuild_ms {
                 Some(last) if now.mono_ms < last.saturating_add(window) => report.deferred += 1,
                 _ => due.push(*origin),
             }
         }
         due.sort_unstable();
-        for origin in due {
+        for &origin in &due {
             self.rebuild(fold, origin, now);
             report.rebuilt += 1;
+            // An origin with nothing held, nothing installed and nothing
+            // visible is forgotten. (`expire` forgets one that got there
+            // without a rebuild.)
+            if self
+                .origins
+                .get(&origin)
+                .is_some_and(OriginEntries::is_idle)
+            {
+                self.origins.remove(&origin);
+            }
         }
-        // An origin with nothing held, nothing installed and nothing
-        // visible is forgotten.
-        self.origins.retain(|_, s| {
-            !(s.entries.is_empty()
-                && s.refused.is_empty()
-                && !s.installed
-                && s.visible.is_empty()
-                && !s.dirty)
-        });
-        report
+        (report, due)
     }
 
     fn rebuild(&mut self, fold: &Fold<CapabilityFold>, origin: NodeId, now: Now) {
+        self.dirty.remove(&origin);
         let Some(state) = self.origins.get_mut(&origin) else {
             return;
         };
-        state.dirty = false;
         state.last_rebuild_ms = Some(now.mono_ms);
         self.counters.rebuilds += 1;
 
