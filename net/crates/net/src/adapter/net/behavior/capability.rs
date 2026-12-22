@@ -3041,17 +3041,23 @@ impl CapabilityAnnouncement {
 
     /// Check if expired
     pub fn is_expired(&self) -> bool {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let age_secs = (now_ns.saturating_sub(self.timestamp_ns)) / 1_000_000_000;
-        // Inclusive-expiry: at age == ttl the announcement is already expired.
-        // Matches `PermissionToken::is_valid` (see identity/token.rs) so the
-        // effective lifetime is exactly `ttl_secs` seconds.
-        age_secs >= self.ttl_secs as u64
+        announcement_expired(self.timestamp_ns, self.ttl_secs)
     }
+}
+
+/// Whether an announcement signed at `timestamp_ns` with a `ttl_secs`
+/// lifetime has expired by now.
+pub(crate) fn announcement_expired(timestamp_ns: u64, ttl_secs: u32) -> bool {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let age_secs = (now_ns.saturating_sub(timestamp_ns)) / 1_000_000_000;
+    // Inclusive-expiry: at age == ttl the announcement is already expired.
+    // Matches `PermissionToken::is_valid` (see identity/token.rs) so the
+    // effective lifetime is exactly `ttl_secs` seconds.
+    age_secs >= u64::from(ttl_secs)
 }
 
 // ============================================================================

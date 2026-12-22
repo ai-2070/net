@@ -648,7 +648,7 @@ impl<T: CacheTenant> PartCache<T> {
             *held = CachedStream::new(header.era, confined);
         }
         // The tenant recorded when the origin was a session peer is kept
-        // when none resolves now (fail closed, like `HeldAnnouncement`).
+        // when none resolves now (fail closed, like `RelayAnnouncements`).
         if tenant.resolved() {
             held.tenant = tenant;
         }
@@ -1415,6 +1415,12 @@ impl CapabilityParts {
     /// How many entries the store holds for `origin`.
     pub(crate) fn entry_count(&self, origin: u64) -> usize {
         self.inner.lock().store.entry_count(origin)
+    }
+
+    /// Take `origin` for a parts speaker, as a verified part does.
+    #[cfg(all(test, feature = "webrtc"))]
+    pub(crate) fn mark_speaks_parts(&self, origin: u64) {
+        self.inner.lock().parts_origins.insert(origin, u32::MAX);
     }
 
     /// Whether a part of `origin` has verified and has not yet expired:
