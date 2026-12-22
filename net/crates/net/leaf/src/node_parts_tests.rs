@@ -847,9 +847,9 @@ fn ns_ago(secs_ago: u64) -> u64 {
 /// signed with an expiry one TTL (300 s) after it started, and
 /// `catch_up` handed them out as signed: the new peer refused every one
 /// as expired, the refreshes notwithstanding. The shared emitter now
-/// renews them at each keep-alive.
+/// renews them before it hands them out.
 ///
-/// Inverse: no renewal in the wire emitter's `make_refresh` — the peer
+/// Inverse: the wire emitter's `renew_held` does nothing — the peer
 /// takes only the refresh and stays incomplete.
 #[test]
 fn a_peer_announced_to_past_the_part_ttl_gets_the_era_unexpired() {
@@ -888,7 +888,11 @@ fn a_peer_announced_to_past_the_part_ttl_gets_the_era_unexpired() {
         c.capability_parts().receiver().counters()
     );
     assert_eq!(c.capability_parts().receiver().counters().parts_expired, 0);
-    assert!(a.own_parts_counters().parts_renewed >= 2 * era.parts_sent as u64);
+    assert_eq!(
+        a.own_parts_counters().parts_renewed,
+        era.parts_sent as u64,
+        "each part once, for C"
+    );
 }
 
 /// Review after v0.48, the leaf's `Want` answer: a peer that lost a

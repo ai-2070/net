@@ -830,6 +830,9 @@ impl OrgParts {
         let emitted = own.emitter.sync(
             entity, origin, version, &entries, fence, expiry, ttl_secs, now_ms, sign,
         )?;
+        // Eagerly on this plane, not at a hand-out: every held part is
+        // (re-)sealed below as it is held now.
+        own.emitter.renew_held(sign)?;
         let mut reflood = false;
         match emitted {
             Emitted::Era { .. } => {

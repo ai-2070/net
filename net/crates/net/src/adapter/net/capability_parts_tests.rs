@@ -930,18 +930,17 @@ fn a_pass_looks_only_at_what_is_incomplete_or_changed() {
     let asked = |(_, want): &(u64, Want)| want.target.origin == id(&lossy);
     assert!(!pass.wants.is_empty() && pass.wants.iter().all(asked));
 
-    // A keep-alive from one origin rebuilds that one alone.
+    // A keep-alive from one origin renews that one alone, in place.
     let mut renewed = header(&keys[3], era, 0, 0, 1);
     renewed.expiry += 60;
     feed(&parts, 7, &refresh_part(&keys[3], &renewed), at(9_000)).expect("taken");
-    let rebuilds = |parts: &CapabilityParts| parts.inner.lock().store.counters().rebuilds;
-    let before = rebuilds(&parts);
-    assert!(
-        parts
-            .housekeeping(at(9_010), &fold, &no_session, false)
-            .rebuilt
-    );
-    assert_eq!(rebuilds(&parts) - before, 1);
+    let counters = |parts: &CapabilityParts| parts.inner.lock().store.counters();
+    let before = counters(&parts);
+    let pass = parts.housekeeping(at(9_010), &fold, &no_session, false);
+    assert!(pass.rebuilt, "consumers of the union hear of the renewal");
+    let after = counters(&parts);
+    assert_eq!(after.renewals - before.renewals, 1);
+    assert_eq!(after.rebuilds, before.rebuilds);
 }
 
 /// The review's leak: anchor A caches leaf L's era confined to tenant T

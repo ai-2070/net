@@ -789,6 +789,87 @@ fn refresh_extends_and_forget_evicts() {
     assert_eq!(store.expire(u64::MAX), 1);
 }
 
+/// The fold entry of `ORIGIN`'s union: `(generation, time left)`.
+fn union_entry(fold: &Fold<CapabilityFold>) -> Option<(u64, std::time::Duration)> {
+    fold.with_state(|s| {
+        s.get(&(0, ORIGIN)).map(|e| {
+            let left = e
+                .expires_at
+                .saturating_duration_since(std::time::Instant::now());
+            (e.generation, left)
+        })
+    })
+}
+
+/// Perf audit 106: a refresh moves the installed union's expiry without
+/// rebuilding it, inside a rebuild window too. Consumers still see the
+/// renewal as before: a new generation, a new publisher revision and a
+/// change signal, but no content change and no entry event.
+#[test]
+fn a_refresh_renews_the_union_in_place() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(&mut store, ORIGIN, vec![node_with(&[]), tool_entry("a")]);
+    store.flush(&fold, at(0));
+    let _ = store.take_changes();
+    let (generation, left) = union_entry(&fold).expect("installed");
+    let revision = fold.with_state(|s| s.publisher_rev(ORIGIN));
+    let mut changes = fold.subscribe_changes();
+    let mut content = fold.subscribe_content_changes();
+    changes.mark_unchanged();
+    content.mark_unchanged();
+
+    let later = at(1).unix_ms / 1_000 + 7_200;
+    assert!(left.as_secs() < 7_000);
+    assert_eq!(store.refresh(ORIGIN, 1, 0, later), 2);
+    assert_eq!(store.next_flush_at(), Some(0));
+    let report = store.flush(&fold, at(1));
+    assert_eq!((report.renewed, report.rebuilt, report.deferred), (1, 0, 0));
+    assert_eq!(store.counters().rebuilds, 1, "only the first");
+    assert_eq!(store.next_flush_at(), None);
+
+    let (renewed, left) = union_entry(&fold).expect("still installed");
+    assert_eq!(renewed, generation + 1);
+    assert!(left.as_secs() > 7_000, "{left:?}");
+    assert!(fold.with_state(|s| s.publisher_rev(ORIGIN)) > revision);
+    assert!(changes.has_changed().expect("open"));
+    assert!(!content.has_changed().expect("open"));
+    assert!(store.take_changes().is_empty());
+
+    // The store still owns the entry it renewed: a later change replaces
+    // it, and forgetting the origin evicts it.
+    put(&mut store, ORIGIN, vec![tool_entry("b")]);
+    assert_eq!(store.flush(&fold, at(REBUILD_WINDOW_MS)).rebuilt, 1);
+    assert_eq!(union_entry(&fold).map(|(g, _)| g), Some(renewed + 1));
+    store.forget_origin(ORIGIN);
+    store.flush(&fold, at(2 * REBUILD_WINDOW_MS));
+    assert!(union_entry(&fold).is_none());
+}
+
+/// A refresh of an origin whose union the fold lost puts it back, and one
+/// of an origin that also changed takes the change with it.
+#[test]
+fn a_refresh_rebuilds_a_union_that_is_gone_or_changed() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(&mut store, ORIGIN, vec![node_with(&[])]);
+    store.flush(&fold, at(0));
+
+    fold.evict_node(ORIGIN, "test");
+    let later = unix_ms() / 1_000 + 3_600;
+    store.refresh(ORIGIN, 1, 0, later);
+    let report = store.flush(&fold, at(REBUILD_WINDOW_MS));
+    assert_eq!((report.renewed, report.rebuilt), (0, 1));
+    assert!(union_entry(&fold).is_some(), "reinstalled");
+
+    put(&mut store, ORIGIN, vec![tool_entry("a")]);
+    store.refresh(ORIGIN, 1, 0, later + 1);
+    let report = store.flush(&fold, at(2 * REBUILD_WINDOW_MS));
+    assert_eq!((report.renewed, report.rebuilt), (0, 1));
+    let caps = synthesize_capability_set_if_known(&fold, ORIGIN).expect("installed");
+    assert!(caps.tags.iter().any(|t| t.to_string() == "ai-tool:a"));
+}
+
 /// §9's receive-side metadata filter, per entry: a peer's `meta` entry for
 /// a key the substrate reserves for local trust decisions (`intent` steers
 /// placement and greedy admission) never lands; its other entries do.

@@ -25,14 +25,17 @@
 //!   carries a refresh when the last extension is more than half a TTL
 //!   old, so a change landing on a keep-alive tick does not leave the
 //!   unchanged entries unextended.
-//! - **Renewal at each keep-alive (review after v0.48).** Every refresh
-//!   also re-signs the era's held parts with its expiry
-//!   ([`renew_part`]), so what the emitter hands out — the whole era to a
-//!   new peer ([`PartEmitter::catch_up`], [`PartEmitter::full_era`]),
-//!   `Want` answers ([`PartEmitter::lookup`]) — is never past its expiry
-//!   while the origin keeps announcing. A receiver refuses an expired part
-//!   before anything else, refreshes notwithstanding, so parts held as
-//!   first signed were useless one TTL into the era. Nothing renewed is
+//! - **Renewal before a hand-out (review after v0.48).** A receiver
+//!   refuses an expired part before anything else, refreshes
+//!   notwithstanding, so parts held as first signed are useless one TTL
+//!   into the era. [`PartEmitter::renew_held`] re-signs the held parts
+//!   with the latest refresh's expiry ([`renew_part`]); a caller runs it
+//!   before it hands out parts of the era — the whole era to a new peer
+//!   ([`PartEmitter::catch_up`], [`PartEmitter::full_era`]), `Want`
+//!   answers ([`PartEmitter::lookup`]) — so none of them is past its
+//!   expiry while the origin keeps announcing. It re-signs once per
+//!   keep-alive at most, and a keep-alive after which nobody asks for the
+//!   era signs only its refresh. Nothing renewed is
 //!   broadcast: a peer that holds a part drops the renewed copy as a
 //!   duplicate (same `era`, `revision`, `part_number`), so only peers that
 //!   lack a part are ever sent one. A renewed part carries the refresh's
@@ -108,7 +111,7 @@ pub struct EmitCounters {
     pub revisions_emitted: u64,
     /// Refresh parts emitted.
     pub refreshes_emitted: u64,
-    /// Held parts re-signed with a keep-alive's expiry (also counted in
+    /// Held parts re-signed with a later refresh's expiry (also counted in
     /// `parts_signed`).
     pub parts_renewed: u64,
 }
@@ -127,6 +130,9 @@ struct EraState {
     /// The expiry each revision's parts are signed with, indexed by
     /// revision (all of a revision's parts carry one).
     signed_until: Vec<u32>,
+    /// The expiry of the era's latest refresh, which the held parts are
+    /// renewed to ([`PartEmitter::renew_held`]); 0 before the first one.
+    renew_to: u32,
     /// The latest refresh of the current revision: `(expiry, bytes)`.
     refresh: Option<(u32, Bytes)>,
     /// The expiry every live entry is extended to at least (the era's
@@ -141,6 +147,15 @@ impl EraState {
         self.revisions
             .get(self.revision as usize)
             .map_or(0, |parts| parts.len() as u16)
+    }
+
+    /// Whether the held parts of every revision from `revision` on are
+    /// signed until the latest refresh's expiry at least.
+    fn renewed_from(&self, revision: usize) -> bool {
+        self.signed_until
+            .iter()
+            .skip(revision)
+            .all(|until| *until >= self.renew_to)
     }
 }
 
@@ -354,6 +369,7 @@ impl PartEmitter {
             tombstoned: BTreeSet::new(),
             revisions: vec![parts],
             signed_until: vec![expiry],
+            renew_to: 0,
             refresh: None,
             covered_expiry: expiry,
             fence: fence.to_vec(),
@@ -374,8 +390,9 @@ impl PartEmitter {
         Ok(Emitted::Refresh)
     }
 
-    /// A refresh of the current revision, valid until `expiry`, and the
-    /// era's held parts renewed to it ([`Self::renew`]).
+    /// A refresh of the current revision, valid until `expiry`. The era's
+    /// held parts are to be renewed to it before they are handed out
+    /// ([`Self::renew_held`]).
     fn make_refresh(&mut self, expiry: u32, sign: Signer<'_>) -> Result<(), PartError> {
         let Some(state) = self.state.as_ref() else {
             return Ok(());
@@ -396,19 +413,22 @@ impl PartEmitter {
         if let Some(state) = self.state.as_mut() {
             state.refresh = Some((expiry, bytes));
             state.covered_expiry = state.covered_expiry.max(expiry);
+            state.renew_to = expiry;
         }
         self.refresh_broadcast = false;
-        self.renew(expiry, sign)
+        Ok(())
     }
 
-    /// Re-sign every held part signed with an expiry before `expiry`
-    /// with `expiry` (see the module docs: renewal at each keep-alive).
-    /// Only the held copies change: nothing is queued for a broadcast,
-    /// and no peer's [`SentMark`] moves.
-    fn renew(&mut self, expiry: u32, sign: Signer<'_>) -> Result<(), PartError> {
+    /// Re-sign every held part whose expiry is before the latest
+    /// refresh's with that refresh's expiry (see the module docs). Call it
+    /// before handing out parts of the era; it does nothing until the next
+    /// keep-alive. Only the held copies change: nothing is queued for a
+    /// broadcast, and no peer's [`SentMark`] moves.
+    pub fn renew_held(&mut self, sign: Signer<'_>) -> Result<(), PartError> {
         let Some(state) = self.state.as_mut() else {
             return Ok(());
         };
+        let expiry = state.renew_to;
         let mut renewed = 0u64;
         for (parts, until) in state.revisions.iter_mut().zip(&mut state.signed_until) {
             if *until >= expiry {
@@ -500,6 +520,9 @@ impl PartEmitter {
     /// cursor is shared, a node announcing to its peers one at a time
     /// keeps one mark per peer, so every peer — a new session, a second
     /// anchor — gets the era.
+    ///
+    /// Run [`Self::renew_held`] first when `mark` is behind
+    /// [`Self::current`]: only then are parts of the era handed out.
     pub fn catch_up(&self, mark: Option<SentMark>) -> (Vec<Bytes>, Option<SentMark>) {
         let Some(state) = self.state.as_ref() else {
             return (Vec::new(), None);
@@ -509,6 +532,10 @@ impl PartEmitter {
             Some(mark) if mark.era == state.era => mark.revision as usize + 1,
             _ => 0,
         };
+        debug_assert!(
+            state.renewed_from(from),
+            "stale parts handed out: `renew_held` was not run"
+        );
         let mut out: Vec<Bytes> = state
             .revisions
             .iter()
@@ -531,11 +558,16 @@ impl PartEmitter {
     }
 
     /// Everything of the current era, for a newly attached direct peer:
-    /// every revision's parts in order, then the current refresh.
+    /// every revision's parts in order, then the current refresh. As held:
+    /// run [`Self::renew_held`] first.
     pub fn full_era(&self) -> Vec<Bytes> {
         let Some(state) = self.state.as_ref() else {
             return Vec::new();
         };
+        debug_assert!(
+            state.renewed_from(0),
+            "stale parts handed out: `renew_held` was not run"
+        );
         let mut out: Vec<Bytes> = state.revisions.iter().flatten().cloned().collect();
         if let Some((_, refresh)) = &state.refresh {
             out.push(refresh.clone());
@@ -561,7 +593,8 @@ impl PartEmitter {
     }
 
     /// The parts of `want` this node emitted, in order, or what it holds
-    /// instead: `Err((held_era, held_revision))`, `(0, 0)` for nothing.
+    /// instead: `Err((held_era, held_revision))`, `(0, 0)` for nothing. As
+    /// held: run [`Self::renew_held`] first.
     pub fn lookup(&self, want: &Want) -> Result<Vec<Bytes>, (u64, u32)> {
         let Some(state) = self.state.as_ref() else {
             return Err((0, 0));
@@ -570,6 +603,10 @@ impl PartEmitter {
         if want.target.scope != self.scope || want.target.era != state.era {
             return Err(held);
         }
+        debug_assert!(
+            state.renewed_from(0),
+            "stale parts handed out: `renew_held` was not run"
+        );
         let parts: Vec<Bytes> = state
             .revisions
             .get(want.target.revision as usize)

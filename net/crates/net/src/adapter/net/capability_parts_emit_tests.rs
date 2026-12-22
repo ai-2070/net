@@ -50,6 +50,14 @@ impl Origin {
             .expect("sync")
     }
 
+    /// What a node does before it hands out parts of the era.
+    fn renew(&mut self) {
+        let kp = self.kp.clone();
+        self.emitter
+            .renew_held(&move |m: &[u8]| kp.sign(m).to_bytes())
+            .expect("renew");
+    }
+
     fn sync(&mut self, entries: &[EmitEntry]) -> Emitted {
         self.sync_at(entries, b"", NOW_MS)
     }
@@ -460,6 +468,7 @@ fn an_org_scoped_emitter_signs_its_scope_into_every_part() {
     assert!(parts > 2, "more than one part: {parts}");
     o.sync(&services(121)); // one diff
     o.sync_at(&services(121), b"", NOW_MS + 200_000); // one refresh
+    o.renew();
     let all = o.emitter.full_era();
     assert!(all.iter().any(|b| decode(b).is_refresh()));
     for bytes in &all {
@@ -529,19 +538,22 @@ fn deliver_at(receiver: &mut CapPartReceiver, origin: &Origin, parts: &[Bytes], 
     }
 }
 
-/// Review after v0.48: each keep-alive renews the era's held parts to its
-/// expiry. So one TTL into the era the whole era handed to a new peer
-/// (`catch_up`), and a `Want` answer (`lookup`), are still taken by a
-/// receiver — before, every part carried the expiry it was first signed
-/// with and was refused as expired, the refreshes notwithstanding. A
-/// renewed part keeps its place, so a receiver that holds the era drops
-/// it as a duplicate, and a peer that holds the era is sent only the
-/// refresh. Renewal never runs ahead of the refresh's expiry.
+/// Review after v0.48: held parts are renewed to the latest keep-alive's
+/// expiry before they are handed out. So one TTL into the era the whole
+/// era handed to a new peer (`catch_up`), and a `Want` answer (`lookup`),
+/// are still taken by a receiver — before, every part carried the expiry
+/// it was first signed with and was refused as expired, the refreshes
+/// notwithstanding. A renewed part keeps its place, so a receiver that
+/// holds the era drops it as a duplicate, and a peer that holds the era is
+/// sent only the refresh. Renewal never runs ahead of the refresh's expiry.
 ///
-/// Inverse: no renewal in `make_refresh` — the receiver one TTL in takes
+/// Perf audit 106: a keep-alive itself signs one part, its refresh, and
+/// however many there were, the held parts are re-signed once.
+///
+/// Inverse: `renew_held` does nothing — the receiver one TTL in takes
 /// nothing but the refresh.
 #[test]
-fn a_keep_alive_renews_the_held_parts_so_the_era_is_obtainable_past_the_ttl() {
+fn held_parts_are_renewed_when_handed_out_so_the_era_is_obtainable_past_the_ttl() {
     let mut o = Origin::new();
     o.sync(&set(0..300));
     o.sync(&set(0..301));
@@ -553,6 +565,7 @@ fn a_keep_alive_renews_the_held_parts_so_the_era_is_obtainable_past_the_ttl() {
     deliver_at(&mut holder, &o, &first, NOW_MS);
 
     // Two keep-alives, 150 s apart (the default cadence).
+    let signed = o.emitter.counters().parts_signed;
     for step in 1..=2u64 {
         assert_eq!(
             o.sync_at(&set(0..301), b"", NOW_MS + step * 150_000),
@@ -560,11 +573,21 @@ fn a_keep_alive_renews_the_held_parts_so_the_era_is_obtainable_past_the_ttl() {
         );
     }
     let renewed_expiry = ((NOW_MS + 300_000) / 1_000) as u32 + TTL;
-    assert_eq!(
-        o.emitter.counters().parts_renewed,
-        2 * first.len() as u64,
-        "both keep-alives renewed every held part"
-    );
+    let counters = o.emitter.counters();
+    assert_eq!(counters.parts_signed, signed + 2, "the two refreshes");
+    assert_eq!(counters.parts_renewed, 0);
+    // A peer that holds the era costs no renewal.
+    let (to_early, _) = o.emitter.catch_up(early_peer);
+    assert_eq!(to_early.len(), 1);
+    assert!(decode(&to_early[0]).is_refresh());
+    for _ in 0..2 {
+        o.renew();
+        assert_eq!(
+            o.emitter.counters().parts_renewed,
+            first.len() as u64,
+            "every held part, once"
+        );
+    }
 
     // One TTL and then some into the era: a new peer gets the era.
     let (era, _) = o.emitter.catch_up(None);
@@ -611,13 +634,9 @@ fn a_keep_alive_renews_the_held_parts_so_the_era_is_obtainable_past_the_ttl() {
     let answer = o.emitter.lookup(&want).expect("held");
     assert_eq!(decode(&answer[0]).header.expiry, renewed_expiry);
 
-    // A holder drops every renewed part as a duplicate, unverified; a peer
-    // that holds the era is sent only the refresh.
+    // A holder drops every renewed part as a duplicate, unverified.
     assert!(data.iter().all(|bytes| {
         let h = decode(bytes).header;
         holder.holds_part(stream, h.era, h.revision, h.part_number)
     }));
-    let (to_early, _) = o.emitter.catch_up(early_peer);
-    assert_eq!(to_early.len(), 1);
-    assert!(decode(&to_early[0]).is_refresh());
 }
