@@ -44,6 +44,8 @@ use net::adapter::net::mesh_rpc::{
     ClientStreamCallRaw, DuplexCallRaw, DuplexSink, DuplexStream, RpcError, RpcStream,
 };
 
+use crate::handler_threads::HANDLER_THREADS;
+
 /// Formats one midstream [`RpcError`] for the `out_err` out-param of the
 /// streaming operations. Supplied by the constructing surface: `rpc-ffi`
 /// passes its `format_rpc_error` (the nRPC shape), `org-ffi` passes a
@@ -230,12 +232,12 @@ pub struct HandlerJoinError(());
 
 impl std::fmt::Display for HandlerJoinError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the dedicated handler thread ended without a result")
+        f.write_str("the handler could not run, or ended without a result")
     }
 }
 
-/// Run one Go handler callback on a DEDICATED OS THREAD — deliberately NOT
-/// `tokio::task::spawn_blocking` — and expose exactly the
+/// Run one Go handler callback on an OS thread it has TO ITSELF while it runs
+/// — deliberately NOT `tokio::task::spawn_blocking` — and expose exactly the
 /// `Result<T, HandlerJoinError>` join shape the handler bridges match on.
 ///
 /// Why not the blocking pool: Go stream handlers RE-ENTER this library from
@@ -244,9 +246,12 @@ impl std::fmt::Display for HandlerJoinError {
 /// blocking entry points drive their futures with `block_on`, which ABORTS
 /// the process when called from inside a tokio runtime context (the
 /// deliberate fail-loud at every FFI `block_on`). A blocking-pool thread HAS
-/// that context entered; a fresh thread does not, so the exact `block_on`
+/// that context entered; these threads do not, so the exact `block_on`
 /// that works from the caller's goroutine works here. A unary handler that
 /// merely calls back into another call verb needs the same property.
+///
+/// Threads are reused between calls and limited in number; see
+/// `handler_threads`. A call past the limit gets the join failure.
 ///
 /// A handler that outlives the caller's timeout keeps running to completion
 /// (as `spawn_blocking` did — neither can be aborted mid-callback); the
@@ -256,18 +261,16 @@ pub fn spawn_handler_thread<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = Result<T, HandlerJoinError>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let spawned = std::thread::Builder::new()
-        .name("net-go-handler".into())
-        .spawn(move || {
-            let _ = tx.send(work());
-        });
+    let started = HANDLER_THREADS.run(Box::new(move || {
+        let _ = tx.send(work());
+    }));
     async move {
-        match spawned {
-            Ok(_thread) => rx.await.map_err(|_| HandlerJoinError(())),
-            // The OS refused a thread (resource exhaustion) — surface the
-            // same join failure rather than half-registering a call.
-            Err(_) => Err(HandlerJoinError(())),
+        if !started {
+            // At the limit, or the OS refused a thread — surface the same
+            // join failure rather than half-registering a call.
+            return Err(HandlerJoinError(()));
         }
+        rx.await.map_err(|_| HandlerJoinError(()))
     }
 }
 
