@@ -298,19 +298,30 @@ class TypedChannel(Generic[T]):
             payloads.append(json.dumps(data))
         return self._bus.ingest_raw_batch(payloads)
 
+    def _scoped(self, filter: Optional[str]) -> str:
+        """This channel's filter AND-ed with a caller's, as in the TS SDK.
+
+        A caller's filter used to replace the channel's, so events from
+        every channel matching it came back.
+        """
+        if not filter:
+            return self._filter
+        return json.dumps({"$and": [json.loads(self._filter), json.loads(filter)]})
+
     def subscribe(self, opts: Optional[SubscribeOpts] = None) -> TypedEventStream[T]:
         """Subscribe to typed events on this channel.
 
-        `opts` is treated as read-only: a copy is made before defaulting
-        the filter to this channel's filter. The previous code aliased
+        A filter in `opts` narrows the channel: an event must match both.
+
+        `opts` is treated as read-only: a copy is made before setting
+        the filter to this channel's. The previous code aliased
         the caller's `SubscribeOpts` (`merged = opts or SubscribeOpts()`)
         and then mutated `merged.filter` in place, so reusing one
         `SubscribeOpts` across two channels silently delivered the
         first channel's events on the second subscription.
         """
         merged = SubscribeOpts() if opts is None else replace(opts)
-        if merged.filter is None:
-            merged.filter = self._filter
+        merged.filter = self._scoped(merged.filter)
 
         if self._parse is not None:
             user_parse = self._parse
@@ -336,10 +347,9 @@ class TypedChannel(Generic[T]):
     def subscribe_raw(self, opts: Optional[SubscribeOpts] = None) -> EventStream:
         """Subscribe to raw events on this channel.
 
-        See `subscribe()` — `opts` is copied before mutation for the
-        same reason.
+        See `subscribe()` — a filter in `opts` narrows the channel, and
+        `opts` is copied before mutation for the same reason.
         """
         merged = SubscribeOpts() if opts is None else replace(opts)
-        if merged.filter is None:
-            merged.filter = self._filter
+        merged.filter = self._scoped(merged.filter)
         return EventStream(self._bus, merged)

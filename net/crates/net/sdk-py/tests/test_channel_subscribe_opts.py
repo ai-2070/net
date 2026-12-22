@@ -13,6 +13,10 @@ the Python side regressed and these tests pin the fix.
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from net_sdk.channel import TypedChannel
 from net_sdk.stream import SubscribeOpts
 
@@ -79,20 +83,32 @@ def test_subscribe_reuses_opts_across_channels_without_crosstalk() -> None:
     )
 
 
-def test_subscribe_preserves_caller_supplied_filter() -> None:
-    """If the caller already set `opts.filter`, the channel must NOT
-    overwrite it. The fix copies opts before mutating, but the
-    "fill in only when None" behavior must survive that copy."""
-    custom_filter = '{"path":"custom","value":"override"}'
+@pytest.mark.parametrize("raw", [False, True])
+def test_a_caller_filter_narrows_the_channel(raw: bool) -> None:
+    """A caller's filter is AND-ed with the channel's. It used to replace
+    it, so events from other channels came back."""
+    custom_filter = '{"path":"kind","value":"reading"}'
     opts = SubscribeOpts(limit=50, filter=custom_filter)
 
     channel = _make_channel("sensors/temperature")
-    stream = channel.subscribe(opts)
+    stream = channel.subscribe_raw(opts) if raw else channel.subscribe(opts)._inner
 
-    assert stream._inner._opts.filter == custom_filter, (
-        "channel overrode a caller-supplied filter"
-    )
+    assert json.loads(stream._opts.filter or "") == {
+        "$and": [
+            {"path": "_channel", "value": "sensors/temperature"},
+            {"path": "kind", "value": "reading"},
+        ]
+    }
+    assert stream._opts.limit == 50
     assert opts.filter == custom_filter, "caller's opts.filter was mutated"
+
+
+def test_an_empty_caller_filter_is_no_filter() -> None:
+    stream = _make_channel("sensors/temperature").subscribe(SubscribeOpts(filter=""))
+    assert json.loads(stream._inner._opts.filter or "") == {
+        "path": "_channel",
+        "value": "sensors/temperature",
+    }
 
 
 def test_subscribe_with_none_opts_uses_default() -> None:
