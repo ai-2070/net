@@ -1301,6 +1301,8 @@ mod migration;
 mod msg2_copies;
 #[path = "redial.rs"]
 mod redial;
+#[path = "relay_announcements.rs"]
+mod relay_announcements;
 #[cfg(feature = "cortex")]
 use super::behavior::service_descriptor::ServiceDescriptor;
 use super::reroute::ReroutePolicy;
@@ -3709,7 +3711,7 @@ struct DispatchCtx {
     /// as this node forwards it (hop count already incremented), so a peer
     /// that attaches later is not blind to what was flooded before it
     /// arrived. See [`MeshNode::relay_announcements`].
-    relay_announcements: Arc<DashMap<u64, HeldAnnouncement>>,
+    relay_announcements: Arc<relay_announcements::RelayAnnouncements>,
     /// Capability parts (slice 4): the part receiver, the per-entry store,
     /// the relay part cache and the repair client. See the matching field
     /// on `MeshNode`.
@@ -13373,21 +13375,6 @@ fn tenant_of(peers: &DashMap<u64, PeerInfo>, node_id: u64) -> Option<super::rtc:
 /// directly from its origin and `None` for a forwarded one (DISC-04).
 type AnnouncementDedupKey = (u64, u64, Option<u64>);
 
-/// One announcement a hub holds for replay (see
-/// `MeshNode::relay_announcements`), with the tenant its origin was
-/// enrolled for when it was held.
-///
-/// The tenant is recorded, not looked up at replay time: an origin whose
-/// session has since closed is no longer in the peer table, so a lookup
-/// would answer "no tenant" — "meets everyone" — and replay one game's
-/// still-unexpired announcement to every other game's players.
-#[derive(Clone)]
-pub(crate) struct HeldAnnouncement {
-    pub(crate) ann: CapabilityAnnouncement,
-    #[cfg(feature = "webrtc")]
-    pub(crate) tenant: Option<super::rtc::TenantId>,
-}
-
 /// Maps an Admitted enrollment grant (its delegation-chain bytes) to the
 /// tenant it was issued for. Installed by the application
 /// ([`MeshNode::set_enrollment_tenant_resolver`]).
@@ -15956,7 +15943,7 @@ pub struct MeshNode {
     /// signed timestamp, and receivers bound a forwarded announcement's
     /// lifetime by that timestamp too). Origin authentication is the
     /// origin's signature, untouched by replay.
-    relay_announcements: Arc<DashMap<u64, HeldAnnouncement>>,
+    relay_announcements: Arc<relay_announcements::RelayAnnouncements>,
     /// Capability announcement parts (`0x0C05`/`0x0C06`, slice 4 of
     /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): the sans-IO
     /// part receiver, the per-entry store whose per-origin unions it
@@ -18156,7 +18143,7 @@ impl MeshNode {
                 std::collections::HashSet::new(),
             )),
             seen_announcements: Arc::new(DashMap::new()),
-            relay_announcements: Arc::new(DashMap::new()),
+            relay_announcements: Arc::new(relay_announcements::RelayAnnouncements::new()),
             capability_parts,
             redial,
             restart_gate: Arc::new(redial::RestartGate::new()),
@@ -31454,7 +31441,7 @@ impl MeshNode {
                 tokio::select! {
                     _ = tick.tick() => {
                         seen.retain(|_, instant| instant.elapsed() < dedup_retention);
-                        Self::prune_expired_relay_announcements(&relay_announcements);
+                        relay_announcements.prune_expired();
                         let now_secs = super::behavior::org::current_timestamp();
                         // Through the centralized gated commit so a sweep that
                         // drops a live record wakes any consumer, serialized with
@@ -49066,43 +49053,16 @@ impl MeshNode {
                 // announcement without the capability).
                 if signature_verified {
                     // The origin's tenant as of NOW, while its session is
-                    // still in the table (see `HeldAnnouncement`). One already
-                    // recorded for this origin is kept when none resolves now
-                    // (a newer version forwarded after its direct session
-                    // closed): fail closed, never back to "meets everyone".
-                    let held_ann = HeldAnnouncement {
-                        ann: forwarded,
-                        #[cfg(feature = "webrtc")]
-                        tenant: tenant_of(&ctx.peers, ann.node_id).or_else(|| {
-                            ctx.relay_announcements
-                                .get(&ann.node_id)
-                                .and_then(|held| held.value().tenant)
-                        }),
-                    };
-                    match ctx.relay_announcements.entry(ann.node_id) {
-                        dashmap::mapref::entry::Entry::Occupied(mut held) => {
-                            // DISC-03: an expired record never blocks its
-                            // replacement. An origin that restarted counts
-                            // versions from the start again; requiring an
-                            // increase over a record that had already expired
-                            // kept replaying nothing (the record is filtered
-                            // as expired) while refusing every fresh,
-                            // lower-numbered announcement. Only a NEWER one
-                            // by its signed timestamp, though: a delayed,
-                            // superseded announcement with a long ttl is not
-                            // a restart and must not take the slot.
-                            let held_ann_ref = &held.get().ann;
-                            if held_ann_ref.version < held_ann.ann.version
-                                || (held_ann_ref.is_expired()
-                                    && held_ann.ann.timestamp_ns > held_ann_ref.timestamp_ns)
-                            {
-                                held.insert(held_ann);
-                            }
-                        }
-                        dashmap::mapref::entry::Entry::Vacant(slot) => {
-                            slot.insert(held_ann);
-                        }
-                    }
+                    // still in the table (see `RelayAnnouncements::hold`).
+                    #[cfg(feature = "webrtc")]
+                    let tenant = tenant_of(&ctx.peers, ann.node_id);
+                    #[cfg(not(feature = "webrtc"))]
+                    let tenant = None;
+                    ctx.relay_announcements.hold(
+                        &forwarded,
+                        Bytes::copy_from_slice(&fwd_bytes),
+                        tenant,
+                    );
                 }
                 Self::forward_capability_announcement(fwd_bytes, ann.node_id, from_node, ctx);
             }
@@ -49445,10 +49405,11 @@ impl MeshNode {
     /// the first pass, and on the second only one beacon part per stream
     /// (its latest refresh, else one of its parts) — enough for the peer
     /// to learn what it is missing and repair it with `Want`s, without
-    /// sending the whole cache twice.
+    /// sending the whole cache twice. The second pass leaves out the
+    /// whole-set announcements those beacons stand in for.
     async fn replay_relay_announcements(
         peer: u64,
-        relay: Arc<DashMap<u64, HeldAnnouncement>>,
+        relay: Arc<relay_announcements::RelayAnnouncements>,
         parts: Arc<capability_parts::CapabilityParts>,
         peers: Arc<DashMap<u64, PeerInfo>>,
         sink: PeerSink,
@@ -49459,49 +49420,51 @@ impl MeshNode {
         // on (origin, version), so the second pass costs it nothing.
         for (pass, settle) in REPLAY_SETTLE.into_iter().enumerate() {
             tokio::time::sleep(settle).await;
-            Self::replay_relay_announcements_once(peer, &relay, &peers, &sink).await;
-            Self::replay_capability_parts(peer, &parts, &peers, &sink, pass == 0).await;
+            let first = pass == 0;
+            Self::replay_relay_announcements_once(peer, &relay, &parts, &peers, &sink, first).await;
+            Self::replay_capability_parts(peer, &parts, &peers, &sink, first).await;
         }
     }
 
-    /// Drop every held announcement that has expired (DISC-03): replay
-    /// already skips them, so keeping them only kept their version
-    /// high-water and their memory for churned origins.
-    fn prune_expired_relay_announcements(relay: &DashMap<u64, HeldAnnouncement>) {
-        relay.retain(|_, held| !held.ann.is_expired());
-    }
-
+    /// One pass of the whole-set replay, paced like the parts replay: a
+    /// hub holding many origins otherwise sends them all at once, past
+    /// the attacher's socket buffer.
+    ///
+    /// A pass that is not `full` leaves out what the parts pass after it
+    /// covers: when both the peer and an origin speak parts, the peer
+    /// reads the origin's parts, and that pass's beacon lets it repair
+    /// whatever the first pass lost.
     async fn replay_relay_announcements_once(
         peer: u64,
-        relay: &DashMap<u64, HeldAnnouncement>,
+        relay: &relay_announcements::RelayAnnouncements,
+        parts: &capability_parts::CapabilityParts,
         peers: &DashMap<u64, PeerInfo>,
         sink: &PeerSink,
+        full: bool,
     ) {
         // P0 slice 2: never replay one tenant's announcements to a session
         // enrolled for another — nor to a session not enrolled YET
         // (`announcement_may_reach`). The origin's tenant is the one
         // recorded when it was held, falling back to a live lookup.
-        Self::prune_expired_relay_announcements(relay);
         #[cfg(feature = "webrtc")]
         let Some(recipient_admission) = peers.get(&peer).map(|p| p.admission) else {
             return;
         };
-        let held: Vec<Vec<u8>> = relay
-            .iter()
-            .filter(|e| *e.key() != peer && !e.value().ann.is_expired())
-            .filter(|e| {
+        let by_parts = !full && parts.speaks_parts(peer);
+        let held: Vec<Bytes> = relay
+            .for_replay(peer)
+            .into_iter()
+            .filter(|(origin, tenant, _)| {
                 #[cfg(feature = "webrtc")]
-                {
-                    let origin_tenant = e.value().tenant.or_else(|| tenant_of(peers, *e.key()));
-                    super::rtc::announcement_may_reach(origin_tenant, &recipient_admission)
-                }
+                let may_reach = super::rtc::announcement_may_reach(
+                    tenant.or_else(|| tenant_of(peers, *origin)),
+                    &recipient_admission,
+                );
                 #[cfg(not(feature = "webrtc"))]
-                {
-                    let _ = e;
-                    true
-                }
+                let may_reach = tenant.is_none();
+                may_reach && !(by_parts && parts.speaks_parts(*origin))
             })
-            .map(|e| e.value().ann.to_bytes())
+            .map(|(_, _, bytes)| bytes)
             // Announcement-parts slice 0: the handler never holds one
             // over a packet (it counts and drops it instead), and this
             // keeps replay from ever emitting one whatever was held.
@@ -49516,12 +49479,19 @@ impl MeshNode {
         }) else {
             return;
         };
+        let session = &recipient.session;
+        let stream_id = SUBPROTOCOL_CAPABILITY_ANN as u64;
+        let mut pacer = capability_parts::Pacer::new();
         for payload in held {
-            let session = &recipient.session;
-            let stream_id = SUBPROTOCOL_CAPABILITY_ANN as u64;
+            pacer.before_send().await;
+            // A paced run can outlive the session it was for; a new one
+            // gets its own replay.
+            if peers.get(&peer).map(|p| p.session.session_id()) != Some(session.session_id()) {
+                return;
+            }
             let pool = session.thread_local_pool();
             let mut builder = pool.get();
-            let events = vec![Bytes::from(payload)];
+            let events = vec![payload];
             let debit = outbound_subprotocol_tx_seq(
                 session,
                 stream_id,
@@ -76675,14 +76645,8 @@ mod identity_readiness_tests {
         stale.timestamp_ns = stale.timestamp_ns.saturating_sub(10_000_000_000);
         stale.sign(&origin);
         assert!(stale.is_expired());
-        node.relay_announcements.insert(
-            peer,
-            HeldAnnouncement {
-                ann: stale,
-                #[cfg(feature = "webrtc")]
-                tenant: None,
-            },
-        );
+        node.relay_announcements
+            .hold(&stale, Bytes::from(stale.to_bytes()), None);
 
         let mut fresh = CapabilityAnnouncement::new(
             peer,
@@ -76694,7 +76658,7 @@ mod identity_readiness_tests {
         fresh.sign(&origin);
         MeshNode::handle_capability_announcement(&fresh.to_bytes(), peer, &ctx);
         assert_eq!(
-            node.relay_announcements.get(&peer).map(|h| h.ann.version),
+            node.relay_announcements.version(peer),
             Some(5),
             "the restarted origin's announcement replaces the expired record"
         );
@@ -76708,30 +76672,17 @@ mod identity_readiness_tests {
         )
         .with_ttl(1);
         gone.timestamp_ns = gone.timestamp_ns.saturating_sub(10_000_000_000);
-        node.relay_announcements.insert(
-            other.node_id(),
-            HeldAnnouncement {
-                ann: gone,
-                #[cfg(feature = "webrtc")]
-                tenant: None,
-            },
-        );
-        MeshNode::prune_expired_relay_announcements(&node.relay_announcements);
-        assert!(node.relay_announcements.get(&other.node_id()).is_none());
-        assert!(node.relay_announcements.get(&peer).is_some());
+        node.relay_announcements
+            .hold(&gone, Bytes::from(gone.to_bytes()), None);
+        node.relay_announcements.prune_expired();
+        assert!(node.relay_announcements.version(other.node_id()).is_none());
+        assert!(node.relay_announcements.version(peer).is_some());
 
         // A delayed, superseded announcement — lower version, OLDER
         // signed timestamp, still within its own long ttl — does not take
         // the slot from an expired record (review): it is not a restart.
-        let fresh_ts = node
-            .relay_announcements
-            .get(&peer)
-            .map(|h| h.ann.timestamp_ns)
-            .unwrap();
-        if let Some(mut held) = node.relay_announcements.get_mut(&peer) {
-            held.ann.ttl_secs = 1;
-            held.ann.timestamp_ns = fresh_ts.saturating_sub(10_000_000_000);
-        }
+        let fresh_ts = fresh.timestamp_ns;
+        node.relay_announcements.age(peer, 10, 1);
         let mut delayed = CapabilityAnnouncement::new(
             peer,
             origin.entity_id().clone(),
@@ -76743,7 +76694,7 @@ mod identity_readiness_tests {
         delayed.sign(&origin);
         MeshNode::handle_capability_announcement(&delayed.to_bytes(), peer, &ctx);
         assert_eq!(
-            node.relay_announcements.get(&peer).map(|h| h.ann.version),
+            node.relay_announcements.version(peer),
             Some(5),
             "an older announcement is not mistaken for a restart"
         );

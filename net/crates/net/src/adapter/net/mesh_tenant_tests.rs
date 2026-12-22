@@ -60,18 +60,14 @@ fn install(ctx: &DispatchCtx, peer: u64, addr: SocketAddr, tenant: Option<Tenant
 /// Hold an announcement from `origin` for replay, recording `tenant` as
 /// the hold path does (`None` = resolve the origin's tenant live).
 fn hold(ctx: &DispatchCtx, origin: u64, tenant: Option<TenantId>) {
-    ctx.relay_announcements.insert(
+    let ann = CapabilityAnnouncement::new(
         origin,
-        HeldAnnouncement {
-            ann: CapabilityAnnouncement::new(
-                origin,
-                EntityKeypair::generate().entity_id().clone(),
-                1,
-                crate::adapter::net::behavior::capability::CapabilitySet::new(),
-            ),
-            tenant,
-        },
+        EntityKeypair::generate().entity_id().clone(),
+        1,
+        crate::adapter::net::behavior::capability::CapabilitySet::new(),
     );
+    ctx.relay_announcements
+        .hold(&ann, ann.to_bytes().into(), tenant);
 }
 
 /// Make `peer` a provisional (unenrolled browser) session.
@@ -146,15 +142,19 @@ async fn attaching_replays_only_the_tenants_own_announcements() {
     MeshNode::replay_relay_announcements_once(
         0xB2,
         &ctx.relay_announcements,
+        &ctx.capability_parts,
         &ctx.peers,
         &ctx.sink,
+        true,
     )
     .await;
     MeshNode::replay_relay_announcements_once(
         0x0E,
         &ctx.relay_announcements,
+        &ctx.capability_parts,
         &ctx.peers,
         &ctx.sink,
+        true,
     )
     .await;
     let window = Duration::from_millis(800);
@@ -301,8 +301,10 @@ async fn a_provisional_session_sees_no_tenants_announcements() {
     MeshNode::replay_relay_announcements_once(
         0xC1,
         &ctx.relay_announcements,
+        &ctx.capability_parts,
         &ctx.peers,
         &ctx.sink,
+        true,
     )
     .await;
     assert_eq!(
@@ -331,8 +333,10 @@ async fn a_departed_origins_announcement_stays_in_its_tenant() {
     MeshNode::replay_relay_announcements_once(
         0xB2,
         &ctx.relay_announcements,
+        &ctx.capability_parts,
         &ctx.peers,
         &ctx.sink,
+        true,
     )
     .await;
     assert_eq!(
@@ -340,6 +344,47 @@ async fn a_departed_origins_announcement_stays_in_its_tenant() {
         0,
         "game B is never replayed a departed game-A origin's announcement"
     );
+}
+
+/// Audit issue 70: the second replay pass leaves out the whole-set
+/// announcements its parts beacons stand in for, and only those. An
+/// origin that speaks no parts is sent again, and so is everything to a
+/// peer that speaks none.
+///
+/// Inverse: ignore `full` and the second pass sends both to `parts_peer`.
+#[tokio::test]
+async fn the_second_replay_pass_leaves_out_what_parts_cover() {
+    const PARTS_ORIGIN: u64 = 0xA1;
+    const WHOLE_SET_ORIGIN: u64 = 0xA2;
+    let node = node().await;
+    let ctx = node.dispatch_ctx();
+    hold(&ctx, PARTS_ORIGIN, None);
+    hold(&ctx, WHOLE_SET_ORIGIN, None);
+    ctx.capability_parts.mark_speaks_parts(PARTS_ORIGIN);
+    let window = Duration::from_millis(400);
+    for (peer, speaks_parts, second) in [(0xC1u64, true, 1), (0xC2, false, 2)] {
+        let (peer_socket, addr) = socket().await;
+        install(&ctx, peer, addr, None);
+        if speaks_parts {
+            ctx.capability_parts.mark_speaks_parts(peer);
+        }
+        for (full, expected) in [(true, 2), (false, second)] {
+            MeshNode::replay_relay_announcements_once(
+                peer,
+                &ctx.relay_announcements,
+                &ctx.capability_parts,
+                &ctx.peers,
+                &ctx.sink,
+                full,
+            )
+            .await;
+            assert_eq!(
+                frames(&peer_socket, window).await,
+                expected,
+                "peer speaks parts: {speaks_parts}, full pass: {full}"
+            );
+        }
+    }
 }
 
 /// The hold path records the origin's tenant while its session is live —
@@ -364,8 +409,10 @@ async fn holding_an_announcement_records_its_origins_tenant() {
     MeshNode::handle_capability_announcement(&ann.to_bytes(), origin, &ctx);
     let held = ctx
         .relay_announcements
-        .get(&origin)
-        .map(|e| e.value().tenant)
+        .for_replay(0)
+        .into_iter()
+        .find(|(held, _, _)| *held == origin)
+        .map(|(_, tenant, _)| tenant)
         .expect("a signed direct announcement is held for replay");
     assert_eq!(held, Some(GAME_A));
 }
@@ -467,7 +514,7 @@ async fn an_admitted_session_announces_only_as_its_granted_device() {
     admit_as(&ctx, *EntityKeypair::generate().entity_id().as_bytes());
     announce(&ctx);
     assert!(
-        !ctx.relay_announcements.contains_key(&origin),
+        ctx.relay_announcements.version(origin).is_none(),
         "an entity other than the granted device is not ingested"
     );
     assert!(node.peer_entity_id(origin).is_none(), "nor pinned");
@@ -475,7 +522,7 @@ async fn an_admitted_session_announces_only_as_its_granted_device() {
     admit_as(&ctx, *speaker.entity_id().as_bytes());
     announce(&ctx);
     assert!(
-        ctx.relay_announcements.contains_key(&origin),
+        ctx.relay_announcements.version(origin).is_some(),
         "the positive control: the granted device's own announcement is held"
     );
 }
