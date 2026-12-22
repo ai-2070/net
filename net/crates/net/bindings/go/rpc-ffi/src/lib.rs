@@ -73,6 +73,7 @@ use net::adapter::net::MeshNode;
 // rlib, one `libnet` cdylib: the handle an org verb returns is driven and
 // freed by the very same `net_rpc_stream_next` / `net_rpc_stream_free` a
 // public stream is.
+mod handler_threads;
 mod handles;
 pub use handles::{
     spawn_handler_thread, ClientStreamCallHandleC, DuplexCallHandleC, DuplexSinkHandleC,
