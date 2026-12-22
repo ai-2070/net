@@ -422,7 +422,7 @@ regex = { version = "1", optional = true }
 # off on purpose: they are what lets a schema's `$ref` be fetched over
 # HTTP or read from a file, and the schemas checked here are announced by
 # other nodes. With them off a schema can only refer to itself.
-jsonschema = { version = "0.66", default-features = false, optional = true }
+jsonschema = { version = "0.67", default-features = false, optional = true }
 
 # Semver-range matching for `TagMatcher::VersionRange` (Phase 6c-C).
 # Small (~50KB), no transitive load — pulled in unconditionally so
