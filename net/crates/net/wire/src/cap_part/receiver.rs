@@ -711,6 +711,8 @@ pub struct CapPartReceiver {
     streams: HashMap<StreamId, StreamState>,
     /// Every held stream by [`Rank`]: the first is the next to evict.
     order: BTreeSet<(Rank, StreamId)>,
+    /// The held streams that are not complete.
+    incomplete: BTreeSet<StreamId>,
     /// The touch clock behind [`Rank`].
     touches: u64,
     partials: HashMap<PartialId, Partial>,
@@ -730,6 +732,7 @@ impl CapPartReceiver {
             interest: KindInterest::ALL,
             streams: HashMap::new(),
             order: BTreeSet::new(),
+            incomplete: BTreeSet::new(),
             touches: 0,
             partials: HashMap::new(),
             by_peer: HashMap::new(),
@@ -764,6 +767,12 @@ impl CapPartReceiver {
     /// The streams held.
     pub fn streams(&self) -> impl Iterator<Item = StreamId> + '_ {
         self.streams.keys().copied()
+    }
+
+    /// The held streams that are not complete (§5), in order: the only
+    /// ones [`Self::missing`] can name anything of.
+    pub fn incomplete_streams(&self) -> impl Iterator<Item = StreamId> + '_ {
+        self.incomplete.iter().copied()
     }
 
     /// The stream's current era and the highest revision of it named.
@@ -871,6 +880,7 @@ impl CapPartReceiver {
                 state.rank = (false, self.touches);
                 self.order.insert((state.rank, stream));
                 self.streams.insert(stream, state);
+                self.incomplete.insert(stream);
             }
             Some((era, _)) if header.era > era => self.start_era(stream, header.era, now),
             Some((era, lapsed)) if header.era < era => {
@@ -1015,6 +1025,7 @@ impl CapPartReceiver {
             return;
         };
         self.order.remove(&(state.rank, stream));
+        self.incomplete.remove(&stream);
         self.counters.streams_evicted += 1;
         let mut gone: Vec<(EntryKey, Entry)> = state.entries.into_iter().collect();
         gone.sort_by_key(|(key, _)| *key);
@@ -1070,6 +1081,7 @@ impl CapPartReceiver {
             rank: state.rank,
             ..fresh
         };
+        self.incomplete.insert(stream);
         if lower {
             state.held_bytes = 0;
             state.refused.clear();
@@ -1452,6 +1464,11 @@ impl CapPartReceiver {
         let complete = state.compute_complete();
         if complete != state.complete {
             state.complete = complete;
+            if complete {
+                self.incomplete.remove(&stream);
+            } else {
+                self.incomplete.insert(stream);
+            }
             self.events.push(ReceiverEvent::CompletenessChanged {
                 stream,
                 complete,
@@ -1512,6 +1529,7 @@ impl CapPartReceiver {
             if idle {
                 if let Some(state) = self.streams.remove(&stream) {
                     self.order.remove(&(state.rank, stream));
+                    self.incomplete.remove(&stream);
                 }
             } else {
                 self.touch(stream, false);
@@ -1602,11 +1620,12 @@ impl CapPartReceiver {
         for id in ids {
             self.remove_partial(id);
         }
-        let order = &mut self.order;
+        let (order, incomplete) = (&mut self.order, &mut self.incomplete);
         self.streams.retain(|stream, state| {
             let keep = stream.origin != origin;
             if !keep {
                 order.remove(&(state.rank, *stream));
+                incomplete.remove(stream);
             }
             keep
         });

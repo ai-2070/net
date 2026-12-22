@@ -1053,6 +1053,9 @@ pub(super) struct RepairClient {
     /// for (it builds them only for revisions that are due).
     #[cfg(test)]
     revisions_wanted: u64,
+    /// Test witness: streams the repair client looked at.
+    #[cfg(test)]
+    streams_planned: u64,
 }
 
 /// The capability-part plane of one node. See the module docs.
@@ -1770,7 +1773,10 @@ impl CapabilityParts {
             .next_flush_at()
             .is_some_and(|at| at <= now.mono_ms)
         {
-            out.rebuilt = inner.store.flush(fold, now).rebuilt > 0;
+            let (_, rebuilt) = inner.store.flush_due(fold, now);
+            out.rebuilt = !rebuilt.is_empty();
+            let owners = rebuilt.iter().filter_map(|o| inner.owners.get(o));
+            out.owners = owners.cloned().collect();
         }
         let changes = inner.store.take_changes();
         inner.stats.entry_changes += changes.len() as u64;
@@ -1787,9 +1793,6 @@ impl CapabilityParts {
             }
         }
         out.changed_origins = changed;
-        if out.rebuilt {
-            out.owners = inner.owners.values().cloned().collect();
-        }
         out.wants = {
             let Inner {
                 receiver,
@@ -1831,7 +1834,9 @@ impl CapabilityParts {
         inner
             .serve_buckets
             .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
-        inner.repair.prune(&inner.receiver, mono);
+        if new_second {
+            inner.repair.prune(&inner.receiver, mono);
+        }
         // The relay cache's fetches (review after v0.48): only for the
         // era the receiver holds, and only while a waiter may still be
         // passed the copies.
@@ -2113,22 +2118,20 @@ impl RepairClient {
     }
 
     /// Drop what is no longer needed: idle ask buckets, and the sources and
-    /// activity of streams or eras `receiver` no longer holds.
+    /// activity of streams or eras `receiver` no longer holds. Walks every
+    /// stream, so it is for once a second, not for every pass.
     pub(super) fn prune(&mut self, receiver: &CapPartReceiver, mono: u64) {
         self.ask_buckets
             .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
-        let live: HashMap<StreamId, u64> = receiver
-            .streams()
-            .filter_map(|stream| receiver.era(stream).map(|(era, _)| (stream, era)))
-            .collect();
         self.deliverers.retain(|stream, revisions| {
-            let Some(current) = live.get(stream) else {
+            let Some((current, _)) = receiver.era(*stream) else {
                 return false;
             };
-            revisions.retain(|(era, _), _| era == current);
+            revisions.retain(|(era, _), _| *era == current);
             !revisions.is_empty()
         });
-        self.activity.retain(|stream, _| live.contains_key(stream));
+        self.activity
+            .retain(|stream, _| receiver.era(*stream).is_some());
     }
 
     /// The source a relay cache asks for unexpired copies of revision
@@ -2207,9 +2210,12 @@ impl RepairClient {
         // theirs is asked for yet, and their repair state is kept (it
         // restarts on the activity anyway).
         let mut quiet: HashSet<StreamId> = HashSet::new();
-        let mut streams: Vec<StreamId> = receiver.streams().collect();
-        streams.sort();
-        for stream in streams {
+        // Nothing is missing of a complete stream, and nearly all are.
+        for stream in receiver.incomplete_streams() {
+            #[cfg(test)]
+            {
+                self.streams_planned += 1;
+            }
             let activity = self.activity.get(&stream).copied().unwrap_or(0);
             // A revision's last arrival is never later than its stream's
             // activity, so no revision of a stream still in its quiet

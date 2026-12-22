@@ -904,6 +904,46 @@ fn the_repair_client_builds_wants_only_for_revisions_that_are_due() {
     assert_eq!(built(&parts), first, "no Want built without room to ask");
 }
 
+/// Audit issue 67: a pass costs what changed, not what is held. The repair
+/// client looks at incomplete streams alone, and only the origins whose
+/// union was rebuilt have their ownership rechecked.
+#[test]
+fn a_pass_looks_only_at_what_is_incomplete_or_changed() {
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let keys: Vec<EntityKeypair> = (0..20).map(|_| EntityKeypair::generate()).collect();
+    let era = era();
+    for kp in &keys {
+        let bytes = records_part(kp, &header(kp, era, 0, 0, 1), &[node_entry()]);
+        feed(&parts, 7, &bytes, at(0)).expect("taken");
+    }
+    let lossy = EntityKeypair::generate();
+    one_part_lost(&lossy, &parts);
+    let id = |kp: &EntityKeypair| kp.entity_id().node_id();
+    let pass = parts.housekeeping(at(1_010), &fold, &no_session, false);
+    assert_eq!(pass.changed_origins.len(), 21);
+
+    let planned = |parts: &CapabilityParts| parts.inner.lock().repair.streams_planned;
+    let before = planned(&parts);
+    let pass = parts.housekeeping(at(1_600), &fold, &no_session, false);
+    assert_eq!(planned(&parts) - before, 1, "only the incomplete stream");
+    let asked = |(_, want): &(u64, Want)| want.target.origin == id(&lossy);
+    assert!(!pass.wants.is_empty() && pass.wants.iter().all(asked));
+
+    // A keep-alive from one origin rebuilds that one alone.
+    let mut renewed = header(&keys[3], era, 0, 0, 1);
+    renewed.expiry += 60;
+    feed(&parts, 7, &refresh_part(&keys[3], &renewed), at(9_000)).expect("taken");
+    let rebuilds = |parts: &CapabilityParts| parts.inner.lock().store.counters().rebuilds;
+    let before = rebuilds(&parts);
+    assert!(
+        parts
+            .housekeeping(at(9_010), &fold, &no_session, false)
+            .rebuilt
+    );
+    assert_eq!(rebuilds(&parts) - before, 1);
+}
+
 /// The review's leak: anchor A caches leaf L's era confined to tenant T
 /// (L was A's session peer). L moves on, restarts, and its new era
 /// reaches A through a relay, where no tenant resolves. The new era keeps
