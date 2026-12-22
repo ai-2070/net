@@ -41,6 +41,7 @@ use net_sdk::mesh_rpc::ServeHandle;
 use net_sdk::operator::OperatorEnrollment;
 use net_sdk::Identity as SdkIdentity;
 
+use crate::async_bridge::CoroFailure;
 use crate::delegation::{entity_id_from_bytes, to_sdk, PyDelegationChain, PyRevocationRegistry};
 use crate::identity::Identity;
 
@@ -709,14 +710,6 @@ pub(crate) fn mesh_serve_enrollment(
     Ok(PyEnrollmentServeHandle::registered(mesh, vec![enroll]))
 }
 
-type PendingAnswer =
-    std::pin::Pin<Box<dyn std::future::Future<Output = PyResult<Py<PyAny>>> + Send>>;
-
-enum Answer {
-    Now(bool),
-    Pending(PendingAnswer),
-}
-
 /// `awaitable` as a coroutine object. The dispatcher hands it to
 /// `asyncio.run_coroutine_threadsafe`, which accepts only coroutines: an
 /// approver returning another `Awaitable[bool]` (a Future, a Task, an object
@@ -748,28 +741,31 @@ fn as_coroutine<'py>(
 /// approver that prompts a human never stalls the runtime; a coroutine runs
 /// on the async bridge's dispatcher loop.
 async fn ask_py_approver(approver: Arc<Py<PyAny>>, request: JoinRequest) -> bool {
-    let called = tokio::task::spawn_blocking(move || {
-        Python::attach(|py| -> PyResult<Answer> {
-            let result = approver.call1(py, (PyJoinRequest { inner: request },))?;
-            let bound = result.bind(py);
-            if bound.hasattr("__await__")? {
-                let coro = as_coroutine(py, bound)?;
-                let fut = crate::async_bridge::dispatch_handler_coro(py, coro)?;
-                Ok(Answer::Pending(Box::pin(fut)))
+    let admits = |answer: &Bound<'_, PyAny>| answer.extract::<bool>().unwrap_or(false);
+    crate::async_bridge::run_handler_coro(
+        // A sync approver has answered already: there is nothing to await,
+        // so its answer takes the "no coroutine" way out.
+        move |py| -> Result<Py<PyAny>, bool> {
+            let result = approver
+                .call1(py, (PyJoinRequest { inner: request },))
+                .map_err(|_| false)?;
+            let answer = result.bind(py);
+            if answer.hasattr("__await__").map_err(|_| false)? {
+                as_coroutine(py, answer)
+                    .map(Bound::unbind)
+                    .map_err(|_| false)
             } else {
-                Ok(Answer::Now(bound.extract::<bool>().unwrap_or(false)))
+                Err(admits(answer))
             }
-        })
-    })
-    .await;
-    match called {
-        Ok(Ok(Answer::Now(admit))) => admit,
-        Ok(Ok(Answer::Pending(fut))) => match fut.await {
-            Ok(value) => Python::attach(|py| value.bind(py).extract::<bool>().unwrap_or(false)),
-            Err(_) => false,
         },
-        _ => false,
-    }
+        move |py, result| match result {
+            Ok(answer) => admits(answer.bind(py)),
+            Err(CoroFailure::Start(answer)) => answer,
+            Err(CoroFailure::Dispatch(_) | CoroFailure::Raised(_)) => false,
+        },
+    )
+    .await
+    .unwrap_or(false)
 }
 
 /// Keeps the served enrollment services alive. Dropping it (or calling

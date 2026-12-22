@@ -11,6 +11,7 @@ use std::time::Duration;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyTuple};
 
+use crate::async_bridge::CoroFailure;
 use crate::mesh_rpc::{PyRequestStreamRecv, PyResponseSinkSend};
 use crate::runtime_guard::GuardedRuntime;
 
@@ -182,7 +183,6 @@ pub(crate) async fn run_py_org_handler(
     body: bytes::Bytes,
     timeout: Duration,
 ) -> std::result::Result<bytes::Bytes, net_sdk::org::OrgHandlerError> {
-    let callable = Python::attach(|py| callable.clone_ref(py));
     let result = tokio::time::timeout(
         timeout,
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>, (bool, String)> {
@@ -364,7 +364,7 @@ pub fn foreign_revocation_unverified_admissions(
 /// How a user handler is driven — resolved ONCE at registration
 /// (`inspect.iscoroutinefunction`), never per request. The `Sync` arm is
 /// `serve_org`'s bridge; the `Async` arm is `AsyncMeshRpc.serve*`'s coroutine
-/// bridge (`dispatch_handler_coro`, whose drop cancels the dispatched task
+/// bridge (`run_handler_coro`, whose drop cancels the dispatched task
 /// best-effort — see the handler-drop contract above).
 #[derive(Clone, Copy)]
 enum HandlerDrive {
@@ -415,7 +415,6 @@ where
             // async runtime. The bounded wait abandoning the handler is the
             // handler-drop level documented above — the thread is NOT
             // interrupted.
-            let callable = Python::attach(|py| callable.clone_ref(py));
             let joined = tokio::time::timeout(
                 timeout,
                 tokio::task::spawn_blocking(move || -> HandlerResult<T> {
@@ -450,32 +449,33 @@ where
             // handler-drop contract above). There is no `ctx.cancellation` at
             // this seam, so retirement reaches the handler only through the
             // documented observables and the future drop.
-            let dispatched = Python::attach(|py| -> Result<_, (bool, String)> {
-                let args = build(py)?;
-                let coro = callable
-                    .call1(py, args)
-                    .map_err(|pyerr| (true, format!("org {label} handler raised: {pyerr}")))?;
-                // A dispatcher failure (the bridge loop failed to boot, or
-                // the handler returned a non-coroutine) is a provider-internal
-                // fault, not the handler's own raise — keep it out of the
-                // application band so callers' retry decisions see the right
-                // signal (SDK audit 2026-10-11).
-                crate::async_bridge::dispatch_handler_coro(py, coro.into_bound(py)).map_err(
-                    |pyerr| {
-                        (
-                            false,
-                            format!("org {label} handler could not be dispatched: {pyerr}"),
-                        )
-                    },
-                )
-            });
-            let fut = match dispatched {
-                Ok(f) => f,
-                Err(e) => return Err(e),
-            };
-            match tokio::time::timeout(timeout, fut).await {
-                Ok(Ok(value)) => Python::attach(|py| finish(py, value)),
-                Ok(Err(pyerr)) => Err((true, format!("org {label} handler raised: {pyerr}"))),
+            let call = crate::async_bridge::run_handler_coro(
+                move |py| -> HandlerResult<Py<PyAny>> {
+                    let args = build(py)?;
+                    callable
+                        .call1(py, args)
+                        .map_err(|pyerr| (true, format!("org {label} handler raised: {pyerr}")))
+                },
+                move |py, result| match result {
+                    Ok(value) => finish(py, value),
+                    Err(CoroFailure::Start(e)) => Err(e),
+                    // A dispatcher failure (the bridge loop failed to boot, or
+                    // the handler returned a non-coroutine) is a
+                    // provider-internal fault, not the handler's own raise —
+                    // keep it out of the application band so callers' retry
+                    // decisions see the right signal (SDK audit 2026-10-11).
+                    Err(CoroFailure::Dispatch(pyerr)) => Err((
+                        false,
+                        format!("org {label} handler could not be dispatched: {pyerr}"),
+                    )),
+                    Err(CoroFailure::Raised(pyerr)) => {
+                        Err((true, format!("org {label} handler raised: {pyerr}")))
+                    }
+                },
+            );
+            match tokio::time::timeout(timeout, call).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(lost)) => Err((false, format!("org {label} handler: {lost}"))),
                 Err(_) => Err((
                     false,
                     format!(

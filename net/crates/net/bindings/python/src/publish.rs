@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use crate::async_bridge::CoroFailure;
 use crate::runtime_guard::GuardedRuntime;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -36,10 +37,10 @@ use serde_json::Value;
 /// and its JSON-encoded arguments; the returned string is the tool's text
 /// output (a `(text, is_error)` tuple flags a tool-level failure). The
 /// coroutine runs on the binding's dispatcher loop (see
-/// [`crate::async_bridge::dispatch_handler_coro`]); a raised Python exception
+/// [`crate::async_bridge::run_handler_coro`]); a raised Python exception
 /// becomes a transport error the demand side surfaces in-band.
 pub(crate) struct PyToolInvoker {
-    pub(crate) callback: Py<PyAny>,
+    pub(crate) callback: Arc<Py<PyAny>>,
 }
 
 #[async_trait::async_trait]
@@ -47,24 +48,27 @@ impl ToolInvoker for PyToolInvoker {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<CallToolResult, McpError> {
         let name = name.to_string();
         let args_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string());
-        // GIL only to build + submit the coroutine; await it off the GIL so the
-        // mesh runtime worker isn't blocked holding the lock.
-        let fut = Python::attach(|py| -> PyResult<_> {
-            let coro = self
-                .callback
-                .bind(py)
-                .call1((name.as_str(), args_json.as_str()))?;
-            crate::async_bridge::dispatch_handler_coro(py, coro)
-        })
-        .map_err(|e| {
-            McpError::Transport(format!(
-                "local tool `{name}`: invoking the handler failed: {e}"
-            ))
-        })?;
-        let result = fut.await.map_err(|e| {
-            McpError::Transport(format!("local tool `{name}`: handler raised: {e}"))
-        })?;
-        Python::attach(|py| py_to_result(result.bind(py)))
+        let callback = Arc::clone(&self.callback);
+        let tool = name.clone();
+        crate::async_bridge::run_handler_coro(
+            move |py| callback.call1(py, (tool.as_str(), args_json.as_str())),
+            {
+                let name = name.clone();
+                move |py, result| match result {
+                    Ok(value) => py_to_result(value.bind(py)),
+                    Err(CoroFailure::Start(e) | CoroFailure::Dispatch(e)) => {
+                        Err(McpError::Transport(format!(
+                            "local tool `{name}`: invoking the handler failed: {e}"
+                        )))
+                    }
+                    Err(CoroFailure::Raised(e)) => Err(McpError::Transport(format!(
+                        "local tool `{name}`: handler raised: {e}"
+                    ))),
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|lost| Err(McpError::Transport(format!("local tool `{name}`: {lost}"))))
     }
 }
 
@@ -174,7 +178,9 @@ pub(crate) fn mesh_publish_tools_configured(
     config.payment_admission = payment_admission;
 
     let publisher = ServerPublisher::new(mesh);
-    let invoker: Arc<dyn ToolInvoker> = Arc::new(PyToolInvoker { callback });
+    let invoker: Arc<dyn ToolInvoker> = Arc::new(PyToolInvoker {
+        callback: Arc::new(callback),
+    });
 
     let rt = Arc::clone(&runtime);
     let handle = py

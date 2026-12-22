@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as TokioMutex;
 
+use crate::async_bridge::CoroFailure;
 use crate::runtime_guard::GuardedRuntime;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -65,10 +66,10 @@ use ::net::adapter::net::behavior::service_validation::{
 use ::net::adapter::net::cortex::rpc_validation::{ValidatingHandler, ValidatingStreamingHandler};
 use ::net::adapter::net::cortex::{
     RequestStream as InnerRequestStream, RpcCallEvent as InnerRpcCallEvent,
-    RpcCallStatus as InnerRpcCallStatus, RpcClientStreamingHandler, RpcContext,
-    RpcDirection as InnerRpcDirection, RpcDuplexHandler, RpcHandler, RpcHandlerError, RpcObserver,
-    RpcResponsePayload, RpcResponseSink as InnerRpcResponseSink, RpcStatus, RpcStreamingContext,
-    RpcStreamingHandler,
+    RpcCallStatus as InnerRpcCallStatus, RpcCancellationToken, RpcClientStreamingHandler,
+    RpcContext, RpcDirection as InnerRpcDirection, RpcDuplexHandler, RpcHandler, RpcHandlerError,
+    RpcObserver, RpcResponsePayload, RpcResponseSink as InnerRpcResponseSink, RpcStatus,
+    RpcStreamingContext, RpcStreamingHandler,
 };
 use ::net::adapter::net::mesh_rpc::{
     CallOptions as InnerCallOptions, ClientStreamCallRaw as InnerClientStreamCallRaw,
@@ -533,7 +534,7 @@ fn resolve_handler_timeout(handler_timeout_ms: Option<u64>) -> Duration {
 }
 
 struct PyRpcHandler {
-    callable: Py<PyAny>,
+    callable: Arc<Py<PyAny>>,
     timeout: Duration,
 }
 
@@ -568,15 +569,55 @@ fn finalize_handler_outcome(
     }
 }
 
-/// Map a Python exception raised inside an async handler coroutine
-/// (post-`.await`) to a `HandlerOutcome`. App-error exceptions
-/// surface as `AppError`; anything else collapses to `Err(format!)`.
-/// Caller threads the result through `finalize_handler_outcome`.
-fn pyerr_to_handler_outcome(pyerr: &PyErr, label: &str) -> Result<HandlerOutcome, String> {
-    Python::attach(|py| match extract_app_error(py, pyerr) {
-        Some((code, body)) => Ok(HandlerOutcome::AppError { code, body }),
-        None => Err(format!("Python {label} raised: {pyerr}")),
-    })
+/// Drive one `async def` handler call: start its coroutine, bound the wait by
+/// `timeout`, and give up as soon as the caller cancels.
+///
+/// Falling out of the `select!` on `cancellation` drops the coroutine's
+/// future, which cancels the asyncio task and surfaces
+/// `asyncio.CancelledError` inside the handler's `await`. Without that race
+/// the token fires but the handler keeps being polled to natural completion.
+/// The error returned then is benign: the substrate's CANCEL-wins ordering
+/// overwrites it with `RpcStatus::Cancelled` (see `cortex::rpc::dispatch`).
+///
+/// `label` names the shape in error messages. `finish` converts the value the
+/// coroutine returned; both closures run under the GIL, off the async workers.
+async fn drive_async_handler(
+    label: &'static str,
+    timeout: Duration,
+    cancellation: RpcCancellationToken,
+    start: impl FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send + 'static,
+    finish: impl FnOnce(Python<'_>, Py<PyAny>) -> Result<Vec<u8>, String> + Send + 'static,
+) -> std::result::Result<RpcResponsePayload, RpcHandlerError> {
+    let call = crate::async_bridge::run_handler_coro(start, move |py, result| match result {
+        Ok(value) => finish(py, value).map(HandlerOutcome::Ok),
+        Err(
+            CoroFailure::Start(pyerr) | CoroFailure::Dispatch(pyerr) | CoroFailure::Raised(pyerr),
+        ) => match extract_app_error(py, &pyerr) {
+            Some((code, body)) => Ok(HandlerOutcome::AppError { code, body }),
+            None => Err(format!("Python {label} raised: {pyerr}")),
+        },
+    });
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            Err(RpcHandlerError::Internal("cancelled by caller".to_string()))
+        }
+        r = tokio::time::timeout(timeout, call) => match r {
+            Ok(outcome) => finalize_handler_outcome(outcome.and_then(|o| o)),
+            Err(_) => Err(RpcHandlerError::Internal(format!(
+                "Python {label} did not respond within {} ms",
+                timeout.as_millis()
+            ))),
+        },
+    }
+}
+
+/// The value of a handler whose reply is its return value.
+fn returned_bytes(py: Python<'_>, value: Py<PyAny>, label: &str) -> Result<Vec<u8>, String> {
+    value
+        .into_bound(py)
+        .extract()
+        .map_err(|e| format!("Python {label} must return bytes: {e}"))
 }
 
 /// Inspect a Python exception. If it's an `RpcAppError(code, body)`,
@@ -609,18 +650,17 @@ fn extract_app_error(py: Python<'_>, pyerr: &PyErr) -> Option<(u16, Vec<u8>)> {
     Some((code, body))
 }
 
-#[async_trait::async_trait]
-impl RpcHandler for PyRpcHandler {
-    async fn call(
+impl PyRpcHandler {
+    /// The call, on just the parts of the context it uses (`RpcContext`
+    /// cannot be built outside the core crate, so tests enter here).
+    async fn reply(
         &self,
-        ctx: RpcContext,
+        req_body: Bytes,
     ) -> std::result::Result<RpcResponsePayload, RpcHandlerError> {
-        // Clone the Python callable reference (refcount bump under
-        // the GIL) and move it into the blocking task. `Py<PyAny>`
-        // is `Send + Sync` so the bare clone crosses threads cleanly;
-        // the GIL token only outlives the `attach` block.
-        let callable = Python::attach(|py| self.callable.clone_ref(py));
-        let req_body = ctx.payload.body;
+        // Share the callable through its `Arc`: cloning the `Py` itself
+        // needs the GIL, and this runs on an async worker that must never
+        // wait for it (see `async_bridge::run_handler_coro`).
+        let callable = Arc::clone(&self.callable);
         let result = tokio::time::timeout(
             self.timeout,
             tokio::task::spawn_blocking(move || -> Result<HandlerOutcome, String> {
@@ -662,6 +702,16 @@ impl RpcHandler for PyRpcHandler {
     }
 }
 
+#[async_trait::async_trait]
+impl RpcHandler for PyRpcHandler {
+    async fn call(
+        &self,
+        ctx: RpcContext,
+    ) -> std::result::Result<RpcResponsePayload, RpcHandlerError> {
+        self.reply(ctx.payload.body).await
+    }
+}
+
 // ============================================================================
 // PyAsyncRpcHandler — adapts an `async def` Python callable to the
 // RpcHandler trait. Each handler invocation:
@@ -680,8 +730,34 @@ impl RpcHandler for PyRpcHandler {
 // ============================================================================
 
 struct PyAsyncRpcHandler {
-    callable: Py<PyAny>,
+    callable: Arc<Py<PyAny>>,
     timeout: Duration,
+}
+
+impl PyAsyncRpcHandler {
+    /// The call, on just the parts of the context it uses (`RpcContext`
+    /// cannot be built outside the core crate, so tests enter here).
+    async fn reply(
+        &self,
+        req_body: Bytes,
+        cancellation: RpcCancellationToken,
+    ) -> std::result::Result<RpcResponsePayload, RpcHandlerError> {
+        let callable = Arc::clone(&self.callable);
+        // The substrate's tokio worker has no running asyncio loop of its
+        // own; the coroutine runs on the dispatcher loop (see
+        // `async_bridge::dispatcher_locals`).
+        drive_async_handler(
+            "async handler",
+            self.timeout,
+            cancellation,
+            move |py| {
+                let req_bytes = PyBytes::new(py, &req_body);
+                callable.call1(py, PyTuple::new(py, [req_bytes.into_any()])?)
+            },
+            |py, value| returned_bytes(py, value, "handler"),
+        )
+        .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -690,91 +766,7 @@ impl RpcHandler for PyAsyncRpcHandler {
         &self,
         ctx: RpcContext,
     ) -> std::result::Result<RpcResponsePayload, RpcHandlerError> {
-        let callable = Python::attach(|py| self.callable.clone_ref(py));
-        let req_body = ctx.payload.body;
-        // Build the coroutine + convert to a Rust future under the
-        // GIL; we own the future from there. The future itself
-        // doesn't need the GIL to make progress — the bridge
-        // re-acquires it on each Python-side step.
-        //
-        // Dispatch goes through `dispatch_handler_coro` against the
-        // server-side dispatcher loop (see
-        // `async_bridge::dispatcher_locals`). The substrate's tokio
-        // worker has no running asyncio loop of its own; the
-        // dispatcher runs in a daemon Python thread and drives every
-        // handler coroutine via `call_soon_threadsafe`. Dropping the
-        // returned Rust future cancels the dispatched task, so a
-        // substrate CANCEL frame on the caller side surfaces
-        // `asyncio.CancelledError` inside the handler's `await`.
-        let fut_result = Python::attach(|py| -> Result<_, PyErr> {
-            let req_bytes = PyBytes::new(py, &req_body);
-            let args = PyTuple::new(py, [req_bytes.into_any()])?;
-            let coro = callable.call1(py, args)?;
-            crate::async_bridge::dispatch_handler_coro(py, coro.into_bound(py))
-        });
-        let fut = match fut_result {
-            Ok(f) => f,
-            Err(pyerr) => {
-                let outcome = Python::attach(|py| extract_app_error(py, &pyerr));
-                return match outcome {
-                    Some((code, body)) => Err(RpcHandlerError::Application {
-                        code,
-                        message: String::from_utf8_lossy(&body).into_owned(),
-                    }),
-                    None => Err(RpcHandlerError::Internal(format!(
-                        "Python handler raised: {pyerr}"
-                    ))),
-                };
-            }
-        };
-        // Race the handler future against the per-call cancel token.
-        // When the substrate observes a caller-side CANCEL it trips
-        // `ctx.cancellation`; falling out of the `select!` drops
-        // `fut`, which is the only handle to the dispatched Python
-        // coroutine. The drop fires `CoroCancelGuard`, which calls
-        // `cancel()` on the asyncio task back on the dispatcher loop
-        // — surfacing `asyncio.CancelledError` inside the handler's
-        // `await`. Without this race the cancel token fires, but
-        // `tokio::time::timeout(self.timeout, fut)` keeps polling the
-        // handler future to natural completion (up to `self.timeout`),
-        // so the coroutine never observes cancellation.
-        //
-        // Returning `RpcHandlerError::Internal("cancelled by caller")`
-        // is benign on the substrate side: the dispatch loop's
-        // CANCEL-wins ordering overwrites the response with
-        // `RpcStatus::Cancelled` whenever `cancellation.is_cancelled()`
-        // is true (see `cortex::rpc::dispatch` near the "CANCEL-wins
-        // ordering" comment), so the caller still sees Cancelled,
-        // not Internal.
-        let timeout_result = tokio::select! {
-            biased;
-            _ = ctx.cancellation.cancelled() => {
-                return Err(RpcHandlerError::Internal(
-                    "cancelled by caller".to_string(),
-                ));
-            }
-            r = tokio::time::timeout(self.timeout, fut) => r,
-        };
-        let py_result = match timeout_result {
-            Ok(r) => r,
-            Err(_) => {
-                return Err(RpcHandlerError::Internal(format!(
-                    "Python async handler did not respond within {} ms",
-                    self.timeout.as_millis()
-                )));
-            }
-        };
-        let outcome = match py_result {
-            Ok(value) => Python::attach(|py| -> Result<HandlerOutcome, String> {
-                let bound = value.into_bound(py);
-                let bytes_vec: Vec<u8> = bound
-                    .extract()
-                    .map_err(|e| format!("Python handler must return bytes: {e}"))?;
-                Ok(HandlerOutcome::Ok(bytes_vec))
-            }),
-            Err(pyerr) => pyerr_to_handler_outcome(&pyerr, "async handler"),
-        };
-        finalize_handler_outcome(outcome)
+        self.reply(ctx.payload.body, ctx.cancellation).await
     }
 }
 
@@ -794,7 +786,7 @@ impl RpcHandler for PyAsyncRpcHandler {
 // ============================================================================
 
 struct PyAsyncRpcClientStreamingHandler {
-    callable: Py<PyAny>,
+    callable: Arc<Py<PyAny>>,
     timeout: Duration,
     runtime: Arc<GuardedRuntime>,
 }
@@ -806,79 +798,34 @@ impl RpcClientStreamingHandler for PyAsyncRpcClientStreamingHandler {
         ctx: RpcStreamingContext,
         requests: InnerRequestStream,
     ) -> std::result::Result<RpcResponsePayload, RpcHandlerError> {
-        let callable = Python::attach(|py| self.callable.clone_ref(py));
+        let callable = Arc::clone(&self.callable);
         let runtime = self.runtime.clone();
-        let stream_inner = Arc::new(Mutex::new(Some(requests)));
-        let ctx_headers = Arc::new(ctx.headers);
-        let fut_result = Python::attach(|py| -> Result<_, PyErr> {
-            let stream_obj = Py::new(
-                py,
-                PyRequestStreamRecv {
-                    inner: stream_inner,
-                    runtime,
-                    caller_origin: ctx.caller_origin,
-                    call_id: ctx.call_id,
-                    deadline_ns: ctx.deadline_ns,
-                    headers: ctx_headers,
-                },
-            )?;
-            let args = PyTuple::new(py, [stream_obj.into_any()])?;
-            let coro = callable.call1(py, args)?;
-            crate::async_bridge::dispatch_handler_coro(py, coro.into_bound(py))
-        });
-        let fut = match fut_result {
-            Ok(f) => f,
-            Err(pyerr) => {
-                let outcome = Python::attach(|py| extract_app_error(py, &pyerr));
-                return match outcome {
-                    Some((code, body)) => Err(RpcHandlerError::Application {
-                        code,
-                        message: String::from_utf8_lossy(&body).into_owned(),
-                    }),
-                    None => Err(RpcHandlerError::Internal(format!(
-                        "Python async client-streaming handler raised: {pyerr}"
-                    ))),
-                };
-            }
-        };
-        // Race against `ctx.cancellation` so a caller-side CANCEL
-        // drops the dispatched Python coroutine — same rationale as
-        // `PyAsyncRpcHandler::call`. The substrate's CANCEL-wins
-        // ordering still owns the response-status mapping.
-        let timeout_result = tokio::select! {
-            biased;
-            _ = ctx.cancellation.cancelled() => {
-                return Err(RpcHandlerError::Internal(
-                    "cancelled by caller".to_string(),
-                ));
-            }
-            r = tokio::time::timeout(self.timeout, fut) => r,
-        };
-        let py_result = match timeout_result {
-            Ok(r) => r,
-            Err(_) => {
-                return Err(RpcHandlerError::Internal(format!(
-                    "Python async client-streaming handler did not respond within {} ms",
-                    self.timeout.as_millis()
-                )));
-            }
-        };
-        let outcome = match py_result {
-            Ok(value) => Python::attach(|py| -> Result<HandlerOutcome, String> {
-                let bound = value.into_bound(py);
-                let bytes_vec: Vec<u8> = bound.extract().map_err(|e| {
-                    format!("Python async client-streaming handler must return bytes: {e}")
-                })?;
-                Ok(HandlerOutcome::Ok(bytes_vec))
-            }),
-            Err(pyerr) => pyerr_to_handler_outcome(&pyerr, "async client-streaming handler"),
-        };
-        finalize_handler_outcome(outcome)
+        drive_async_handler(
+            "async client-streaming handler",
+            self.timeout,
+            ctx.cancellation.clone(),
+            move |py| {
+                let stream_obj = Py::new(
+                    py,
+                    PyRequestStreamRecv {
+                        inner: Arc::new(Mutex::new(Some(requests))),
+                        runtime,
+                        caller_origin: ctx.caller_origin,
+                        call_id: ctx.call_id,
+                        deadline_ns: ctx.deadline_ns,
+                        headers: Arc::new(ctx.headers),
+                    },
+                )?;
+                callable.call1(py, PyTuple::new(py, [stream_obj.into_any()])?)
+            },
+            |py, value| returned_bytes(py, value, "async client-streaming handler"),
+        )
+        .await
     }
 }
 
 struct PyAsyncRpcDuplexHandler {
-    callable: Py<PyAny>,
+    callable: Arc<Py<PyAny>>,
     timeout: Duration,
     runtime: Arc<GuardedRuntime>,
 }
@@ -891,81 +838,39 @@ impl RpcDuplexHandler for PyAsyncRpcDuplexHandler {
         requests: InnerRequestStream,
         responses: InnerRpcResponseSink,
     ) -> std::result::Result<(), RpcHandlerError> {
-        let callable = Python::attach(|py| self.callable.clone_ref(py));
+        let callable = Arc::clone(&self.callable);
         let runtime = self.runtime.clone();
-        let stream_inner = Arc::new(Mutex::new(Some(requests)));
-        let sink_inner = Arc::new(Mutex::new(Some(Arc::new(responses))));
-        let ctx_headers = Arc::new(ctx.headers);
-        let fut_result = Python::attach(|py| -> Result<_, PyErr> {
-            let stream_obj = Py::new(
-                py,
-                PyRequestStreamRecv {
-                    inner: stream_inner,
-                    runtime,
-                    caller_origin: ctx.caller_origin,
-                    call_id: ctx.call_id,
-                    deadline_ns: ctx.deadline_ns,
-                    headers: ctx_headers,
-                },
-            )?;
-            let sink_obj = Py::new(py, PyResponseSinkSend { inner: sink_inner })?;
-            let args = PyTuple::new(py, [stream_obj.into_any(), sink_obj.into_any()])?;
-            let coro = callable.call1(py, args)?;
-            crate::async_bridge::dispatch_handler_coro(py, coro.into_bound(py))
-        });
-        let fut = match fut_result {
-            Ok(f) => f,
-            Err(pyerr) => {
-                let outcome = Python::attach(|py| extract_app_error(py, &pyerr));
-                return match outcome {
-                    Some((code, body)) => Err(RpcHandlerError::Application {
-                        code,
-                        message: String::from_utf8_lossy(&body).into_owned(),
-                    }),
-                    None => Err(RpcHandlerError::Internal(format!(
-                        "Python async duplex handler raised: {pyerr}"
-                    ))),
-                };
-            }
-        };
-        // Race against `ctx.cancellation` so a caller-side CANCEL
-        // drops the dispatched Python coroutine — same rationale as
-        // `PyAsyncRpcHandler::call`. The substrate's CANCEL-wins
-        // ordering still owns the response-status mapping.
-        let timeout_result = tokio::select! {
-            biased;
-            _ = ctx.cancellation.cancelled() => {
-                return Err(RpcHandlerError::Internal(
-                    "cancelled by caller".to_string(),
-                ));
-            }
-            r = tokio::time::timeout(self.timeout, fut) => r,
-        };
-        let py_result = match timeout_result {
-            Ok(r) => r,
-            Err(_) => {
-                return Err(RpcHandlerError::Internal(format!(
-                    "Python async duplex handler did not respond within {} ms",
-                    self.timeout.as_millis()
-                )));
-            }
-        };
-        match py_result {
-            Ok(_) => Ok(()),
-            Err(pyerr) => {
-                let outcome = pyerr_to_handler_outcome(&pyerr, "async duplex handler");
-                // Map onto the unit-returning duplex shape: Ok(())
-                // for AppError too (the substrate ignores the body
-                // — duplex handlers don't return a terminal reply).
-                match finalize_handler_outcome(outcome) {
-                    // finalize_handler_outcome only ever returns
-                    // Err for our Err-variant inputs; map to the
-                    // bare RpcHandlerError.
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(e),
-                }
-            }
-        }
+        // A duplex handler's return value is ignored: the substrate emits
+        // the terminal frame.
+        drive_async_handler(
+            "async duplex handler",
+            self.timeout,
+            ctx.cancellation.clone(),
+            move |py| {
+                let stream_obj = Py::new(
+                    py,
+                    PyRequestStreamRecv {
+                        inner: Arc::new(Mutex::new(Some(requests))),
+                        runtime,
+                        caller_origin: ctx.caller_origin,
+                        call_id: ctx.call_id,
+                        deadline_ns: ctx.deadline_ns,
+                        headers: Arc::new(ctx.headers),
+                    },
+                )?;
+                let sink_obj = Py::new(
+                    py,
+                    PyResponseSinkSend {
+                        inner: Arc::new(Mutex::new(Some(Arc::new(responses)))),
+                    },
+                )?;
+                let args = PyTuple::new(py, [stream_obj.into_any(), sink_obj.into_any()])?;
+                callable.call1(py, args)
+            },
+            |_py, _value| Ok(Vec::new()),
+        )
+        .await
+        .map(|_| ())
     }
 }
 
@@ -2375,7 +2280,7 @@ impl PyResponseSinkSend {
 /// `RpcClientStreamingHandler` impl bridging to a Python
 /// callable.
 struct PyRpcClientStreamingHandler {
-    callable: Py<PyAny>,
+    callable: Arc<Py<PyAny>>,
     timeout: Duration,
     runtime: Arc<GuardedRuntime>,
 }
@@ -2387,7 +2292,7 @@ impl RpcClientStreamingHandler for PyRpcClientStreamingHandler {
         ctx: RpcStreamingContext,
         requests: InnerRequestStream,
     ) -> std::result::Result<RpcResponsePayload, RpcHandlerError> {
-        let callable = Python::attach(|py| self.callable.clone_ref(py));
+        let callable = Arc::clone(&self.callable);
         let runtime = self.runtime.clone();
         let stream_inner = Arc::new(Mutex::new(Some(requests)));
         let ctx_caller_origin = ctx.caller_origin;
@@ -2447,7 +2352,7 @@ impl RpcClientStreamingHandler for PyRpcClientStreamingHandler {
 
 /// `RpcDuplexHandler` impl bridging to a Python callable.
 struct PyRpcDuplexHandler {
-    callable: Py<PyAny>,
+    callable: Arc<Py<PyAny>>,
     timeout: Duration,
     runtime: Arc<GuardedRuntime>,
 }
@@ -2460,7 +2365,7 @@ impl RpcDuplexHandler for PyRpcDuplexHandler {
         requests: InnerRequestStream,
         responses: InnerRpcResponseSink,
     ) -> std::result::Result<(), RpcHandlerError> {
-        let callable = Python::attach(|py| self.callable.clone_ref(py));
+        let callable = Arc::clone(&self.callable);
         let runtime = self.runtime.clone();
         let stream_inner = Arc::new(Mutex::new(Some(requests)));
         let sink_inner = Arc::new(Mutex::new(Some(Arc::new(responses))));
@@ -2548,7 +2453,7 @@ impl RpcDuplexHandler for PyRpcDuplexHandler {
 /// ResponseSinkSend) -> None`. Mirrors PyAsyncRpcDuplexHandler
 /// minus the request-stream half.
 struct PyAsyncRpcStreamingHandler {
-    callable: Py<PyAny>,
+    callable: Arc<Py<PyAny>>,
     timeout: Duration,
 }
 
@@ -2559,64 +2464,28 @@ impl RpcStreamingHandler for PyAsyncRpcStreamingHandler {
         ctx: RpcContext,
         sink: InnerRpcResponseSink,
     ) -> std::result::Result<(), RpcHandlerError> {
-        let callable = Python::attach(|py| self.callable.clone_ref(py));
-        let sink_inner = Arc::new(Mutex::new(Some(Arc::new(sink))));
-        let payload_bytes: Vec<u8> = ctx.payload.body.to_vec();
-        let fut_result = Python::attach(|py| -> Result<_, PyErr> {
-            let req_obj = PyBytes::new(py, &payload_bytes);
-            let sink_obj = Py::new(py, PyResponseSinkSend { inner: sink_inner })?;
-            let sink_bound = sink_obj.into_bound(py);
-            let args = PyTuple::new(py, [req_obj.into_any(), sink_bound.into_any()])?;
-            let coro = callable.call1(py, args)?;
-            crate::async_bridge::dispatch_handler_coro(py, coro.into_bound(py))
-        });
-        let fut = match fut_result {
-            Ok(f) => f,
-            Err(pyerr) => {
-                let outcome = Python::attach(|py| extract_app_error(py, &pyerr));
-                return match outcome {
-                    Some((code, body)) => Err(RpcHandlerError::Application {
-                        code,
-                        message: String::from_utf8_lossy(&body).into_owned(),
-                    }),
-                    None => Err(RpcHandlerError::Internal(format!(
-                        "Python async streaming handler raised: {pyerr}"
-                    ))),
-                };
-            }
-        };
-        // Race against `ctx.cancellation` so a caller-side CANCEL
-        // drops the dispatched Python coroutine — same rationale as
-        // `PyAsyncRpcHandler::call`. The substrate's CANCEL-wins
-        // ordering still owns the response-status mapping.
-        let timeout_result = tokio::select! {
-            biased;
-            _ = ctx.cancellation.cancelled() => {
-                return Err(RpcHandlerError::Internal(
-                    "cancelled by caller".to_string(),
-                ));
-            }
-            r = tokio::time::timeout(self.timeout, fut) => r,
-        };
-        let py_result = match timeout_result {
-            Ok(r) => r,
-            Err(_) => {
-                return Err(RpcHandlerError::Internal(format!(
-                    "Python async streaming handler did not respond within {} ms",
-                    self.timeout.as_millis()
-                )));
-            }
-        };
-        match py_result {
-            Ok(_) => Ok(()),
-            Err(pyerr) => {
-                let outcome = pyerr_to_handler_outcome(&pyerr, "async streaming handler");
-                match finalize_handler_outcome(outcome) {
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(e),
-                }
-            }
-        }
+        let callable = Arc::clone(&self.callable);
+        let req_body = ctx.payload.body;
+        drive_async_handler(
+            "async streaming handler",
+            self.timeout,
+            ctx.cancellation,
+            move |py| {
+                let req_obj = PyBytes::new(py, &req_body);
+                let sink_obj = Py::new(
+                    py,
+                    PyResponseSinkSend {
+                        inner: Arc::new(Mutex::new(Some(Arc::new(sink)))),
+                    },
+                )?;
+                let args =
+                    PyTuple::new(py, [req_obj.into_any(), sink_obj.into_bound(py).into_any()])?;
+                callable.call1(py, args)
+            },
+            |_py, _value| Ok(Vec::new()),
+        )
+        .await
+        .map(|_| ())
     }
 }
 
@@ -2626,7 +2495,7 @@ impl RpcStreamingHandler for PyAsyncRpcStreamingHandler {
 /// and returns when the stream is complete. Substrate emits the
 /// terminal frame at handler-return.
 struct PyRpcStreamingHandler {
-    callable: Py<PyAny>,
+    callable: Arc<Py<PyAny>>,
     timeout: Duration,
 }
 
@@ -2637,7 +2506,7 @@ impl RpcStreamingHandler for PyRpcStreamingHandler {
         ctx: RpcContext,
         sink: InnerRpcResponseSink,
     ) -> std::result::Result<(), RpcHandlerError> {
-        let callable = Python::attach(|py| self.callable.clone_ref(py));
+        let callable = Arc::clone(&self.callable);
         let sink_inner = Arc::new(Mutex::new(Some(Arc::new(sink))));
         // PY-2 liveness holder — same mechanism and window as
         // `PyRpcDuplexHandler`'s: the sink wrapper drops at Python's
@@ -2937,7 +2806,7 @@ impl PyMeshRpc {
     ) -> PyResult<PyServeHandle> {
         let timeout = resolve_handler_timeout(handler_timeout_ms);
         let rust_handler = Arc::new(PyRpcHandler {
-            callable: handler,
+            callable: Arc::new(handler),
             timeout,
         });
         let checks = InnerChecks {
@@ -3306,7 +3175,7 @@ impl PyMeshRpc {
     ) -> PyResult<PyServeHandle> {
         let timeout = resolve_handler_timeout(handler_timeout_ms);
         let rust_handler = Arc::new(PyRpcClientStreamingHandler {
-            callable: handler,
+            callable: Arc::new(handler),
             timeout,
             runtime: self.runtime.clone(),
         });
@@ -3336,7 +3205,7 @@ impl PyMeshRpc {
     ) -> PyResult<PyServeHandle> {
         let timeout = resolve_handler_timeout(handler_timeout_ms);
         let rust_handler = Arc::new(PyRpcDuplexHandler {
-            callable: handler,
+            callable: Arc::new(handler),
             timeout,
             runtime: self.runtime.clone(),
         });
@@ -3378,7 +3247,7 @@ impl PyMeshRpc {
     ) -> PyResult<PyServeHandle> {
         let timeout = resolve_handler_timeout(handler_timeout_ms);
         let rust_handler = Arc::new(PyRpcStreamingHandler {
-            callable: handler,
+            callable: Arc::new(handler),
             timeout,
         });
         let checks = InnerChecks {
@@ -3501,8 +3370,8 @@ impl PyMeshRpc {
     /// installed observer.
     ///
     /// The callable fires once per completed outbound RPC. The
-    /// substrate dispatch thread enqueues the call onto the
-    /// tokio runtime's blocking pool, so the dispatch hot path
+    /// substrate dispatch thread queues the event for one task
+    /// that runs the callable, so the dispatch hot path
     /// never blocks on GIL acquisition. Exceptions raised by the
     /// observer are silently swallowed — observers can't
     /// influence the in-flight call.
@@ -3524,14 +3393,20 @@ impl PyMeshRpc {
                 let handle = self.runtime.handle().clone();
                 let channel =
                     ::net::adapter::net::cortex::ObserverChannel::install(&handle, move |evt| {
-                        Python::attach(|py| {
-                            let py_evt = match Py::new(py, PyRpcCallEvent::from(evt.as_ref())) {
-                                Ok(o) => o,
-                                Err(_) => return,
-                            };
-                            // Ignore exceptions — observers can't
-                            // influence the in-flight call.
-                            let _ = callable.call1(py, (py_evt,));
+                        // This runs in a task on the mesh runtime, one event
+                        // at a time. `block_in_place` keeps that order and
+                        // hands the worker's other tasks to another thread
+                        // while this one waits for the GIL.
+                        tokio::task::block_in_place(|| {
+                            Python::attach(|py| {
+                                let py_evt = match Py::new(py, PyRpcCallEvent::from(evt.as_ref())) {
+                                    Ok(o) => o,
+                                    Err(_) => return,
+                                };
+                                // Ignore exceptions — observers can't
+                                // influence the in-flight call.
+                                let _ = callable.call1(py, (py_evt,));
+                            })
                         });
                     });
                 let obs: Arc<dyn RpcObserver> = Arc::new(channel);
@@ -3643,12 +3518,12 @@ impl PyAsyncMeshRpc {
             // The checks wrap the handler as a trait object either way.
             let bridge: Arc<dyn RpcHandler> = if is_coroutine_function(py, &handler) {
                 Arc::new(PyAsyncRpcHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                 })
             } else {
                 Arc::new(PyRpcHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                 })
             };
@@ -3663,7 +3538,7 @@ impl PyAsyncMeshRpc {
             self.node.serve_rpc(
                 &service,
                 Arc::new(PyAsyncRpcHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                 }),
             )
@@ -3671,7 +3546,7 @@ impl PyAsyncMeshRpc {
             self.node.serve_rpc(
                 &service,
                 Arc::new(PyRpcHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                 }),
             )
@@ -3711,7 +3586,7 @@ impl PyAsyncMeshRpc {
             self.node.serve_rpc_client_stream(
                 &service,
                 Arc::new(PyAsyncRpcClientStreamingHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                     runtime: self.runtime.clone(),
                 }),
@@ -3720,7 +3595,7 @@ impl PyAsyncMeshRpc {
             self.node.serve_rpc_client_stream(
                 &service,
                 Arc::new(PyRpcClientStreamingHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                     runtime: self.runtime.clone(),
                 }),
@@ -3757,7 +3632,7 @@ impl PyAsyncMeshRpc {
             self.node.serve_rpc_duplex(
                 &service,
                 Arc::new(PyAsyncRpcDuplexHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                     runtime: self.runtime.clone(),
                 }),
@@ -3766,7 +3641,7 @@ impl PyAsyncMeshRpc {
             self.node.serve_rpc_duplex(
                 &service,
                 Arc::new(PyRpcDuplexHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                     runtime: self.runtime.clone(),
                 }),
@@ -3810,12 +3685,12 @@ impl PyAsyncMeshRpc {
         if checks != InnerChecks::NONE {
             let bridge: Arc<dyn RpcStreamingHandler> = if is_coroutine_function(py, &handler) {
                 Arc::new(PyAsyncRpcStreamingHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                 })
             } else {
                 Arc::new(PyRpcStreamingHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                 })
             };
@@ -3830,7 +3705,7 @@ impl PyAsyncMeshRpc {
             self.node.serve_rpc_streaming(
                 &service,
                 Arc::new(PyAsyncRpcStreamingHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                 }),
             )
@@ -3838,7 +3713,7 @@ impl PyAsyncMeshRpc {
             self.node.serve_rpc_streaming(
                 &service,
                 Arc::new(PyRpcStreamingHandler {
-                    callable: handler,
+                    callable: Arc::new(handler),
                     timeout,
                 }),
             )
@@ -5064,6 +4939,173 @@ mod tests {
                 format(variant).starts_with("nrpc:"),
                 "every variant must carry the canonical nrpc: prefix"
             );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Handler bridges never wait for the GIL on an async worker.
+    //
+    // Each test drives a bridge on a runtime with ONE worker while this
+    // thread holds the GIL and never releases it. A second task then has to
+    // run: it stands for the ingress, heartbeat and retransmit work those
+    // workers carry. A bridge that attaches on the worker blocks it, and the
+    // task never runs.
+    // ------------------------------------------------------------------
+
+    use super::*;
+    use std::sync::mpsc;
+
+    fn one_worker() -> GuardedRuntime {
+        GuardedRuntime::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        )
+    }
+
+    /// `name` out of a Python module made of `code`.
+    fn python_fn(code: &std::ffi::CStr, name: &str) -> Arc<Py<PyAny>> {
+        Python::initialize();
+        Python::attach(|py| {
+            // `threading` takes the thread that first imports it for the main
+            // one. In a real process that is Python's own; here it must not
+            // be the blocking thread that boots the dispatcher loop, where
+            // asyncio would then try to install a signal handler.
+            py.import("threading").expect("threading");
+            let module = PyModule::from_code(py, code, c"gil_test.py", c"gil_test").expect("code");
+            Arc::new(module.getattr(name).expect("handler").unbind())
+        })
+    }
+
+    const PING: Bytes = Bytes::from_static(b"ping");
+
+    /// Whether the runtime's only worker gets to a new task within 5 s.
+    fn worker_is_free(rt: &GuardedRuntime) -> bool {
+        let (tx, rx) = mpsc::channel();
+        rt.spawn(async move {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).is_ok()
+    }
+
+    fn assert_call_leaves_the_worker_free(
+        call: impl std::future::Future<Output = Result<RpcResponsePayload, RpcHandlerError>>
+            + Send
+            + 'static,
+    ) {
+        let rt = one_worker();
+        // The GIL is held from before the call is spawned until after the
+        // probe ran.
+        let (free, call) = Python::attach(|_py| {
+            let call = rt.spawn(call);
+            (worker_is_free(&rt), call)
+        });
+        let reply = rt.block_on(call).expect("join").expect("reply");
+        assert_eq!(&reply.body[..], b"ping");
+        assert!(free, "the async worker waited for the GIL");
+    }
+
+    #[test]
+    fn a_sync_handler_call_does_not_wait_for_the_gil_on_the_worker() {
+        let handler = PyRpcHandler {
+            callable: python_fn(c"def echo(req):\n    return req\n", "echo"),
+            timeout: Duration::from_secs(30),
+        };
+        assert_call_leaves_the_worker_free(async move { handler.reply(PING).await });
+    }
+
+    #[test]
+    fn an_async_handler_call_does_not_wait_for_the_gil_on_the_worker() {
+        let handler = PyAsyncRpcHandler {
+            callable: python_fn(c"async def echo(req):\n    return req\n", "echo"),
+            timeout: Duration::from_secs(30),
+        };
+        assert_call_leaves_the_worker_free(async move {
+            handler.reply(PING, RpcCancellationToken::new()).await
+        });
+    }
+
+    /// Cancelling drops the coroutine's future on the worker. That must not
+    /// wait for the GIL either, and the handler must still see the cancel.
+    #[test]
+    fn cancelling_an_async_handler_does_not_wait_for_the_gil_on_the_worker() {
+        let module = c"
+import asyncio, threading
+started = threading.Event()
+cancelled = threading.Event()
+async def handler(req):
+    started.set()
+    try:
+        await asyncio.sleep(60)
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
+handler.started = started
+handler.cancelled = cancelled
+";
+        let callable = python_fn(module, "handler");
+        let wait = |event: &str| {
+            Python::attach(|py| {
+                callable
+                    .bind(py)
+                    .getattr(event)
+                    .and_then(|e| e.call_method1("wait", (10,)))
+                    .and_then(|set| set.extract::<bool>())
+                    .expect("wait")
+            })
+        };
+        let rt = one_worker();
+        let token = RpcCancellationToken::new();
+        let handler = PyAsyncRpcHandler {
+            callable: Arc::clone(&callable),
+            timeout: Duration::from_secs(60),
+        };
+        let cancellation = token.clone();
+        let call = rt.spawn(async move { handler.reply(PING, cancellation).await });
+        assert!(wait("started"), "the handler never started");
+
+        let free = Python::attach(|_py| {
+            token.cancel();
+            // The call ends on the worker, dropping the coroutine's future.
+            let ended =
+                rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), call).await });
+            ended.is_ok() && worker_is_free(&rt)
+        });
+        assert!(free, "the async worker waited for the GIL");
+        assert!(wait("cancelled"), "the handler never saw the cancel");
+    }
+
+    /// An `RpcAppError` keeps its code whether the handler raises before
+    /// returning a coroutine or inside it.
+    #[test]
+    fn an_async_handler_error_keeps_its_application_code() {
+        let code = c"
+def early(req):
+    raise req_error(0x8001, b'early')
+async def late(req):
+    raise req_error(0x8002, b'late')
+";
+        let rt = one_worker();
+        for (name, want) in [("early", 0x8001), ("late", 0x8002)] {
+            let callable = python_fn(code, name);
+            Python::attach(|py| {
+                let globals = callable.bind(py).getattr("__globals__").expect("globals");
+                globals
+                    .set_item("req_error", py.get_type::<RpcAppError>())
+                    .expect("set");
+            });
+            let handler = PyAsyncRpcHandler {
+                callable,
+                timeout: Duration::from_secs(30),
+            };
+            match rt.block_on(handler.reply(PING, RpcCancellationToken::new())) {
+                Err(RpcHandlerError::Application { code, message }) => {
+                    assert_eq!((code, message.as_str()), (want, name));
+                }
+                other => panic!("{name}: {other:?}"),
+            }
         }
     }
 }

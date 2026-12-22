@@ -47,6 +47,7 @@ use net_payments::flow::mesh::EngineTaskAdmissionGate;
 use net_payments::flow::{CallerPaymentFlow, Clock};
 
 use crate::a2a::{mesh_over, PyA2aServeHandle, Registered};
+use crate::async_bridge::CoroFailure;
 use crate::runtime_guard::GuardedRuntime;
 
 pyo3::create_exception!(
@@ -219,43 +220,47 @@ fn parse_principal(principal: &str) -> PyResult<A2aPrincipal> {
 /// `serve_a2a` signature `(task_id, prompt, context_refs, tags)` is never
 /// silently handed two more positionals.
 struct ConfiguredExecutor {
-    callback: Py<PyAny>,
+    callback: Arc<Py<PyAny>>,
 }
 
 #[async_trait::async_trait]
 impl TaskExecutor for ConfiguredExecutor {
     async fn run(&self, brief: TaskBrief, cancel: CancelToken) -> Result<String, String> {
-        // GIL only to build + submit the coroutine; await it off the GIL.
-        let fut = Python::attach(|py| -> PyResult<_> {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("service", brief.service.clone())?;
-            kwargs.set_item("revision", brief.revision.clone())?;
-            let coro = self.callback.bind(py).call(
-                (
-                    brief.task_id.as_str(),
-                    brief.prompt.as_str(),
-                    brief.context_refs.clone(),
-                    brief.tags.clone(),
-                ),
-                Some(&kwargs),
-            )?;
-            crate::async_bridge::dispatch_handler_coro(py, coro)
-        })
-        .map_err(|e| format!("a2a executor: calling the task handler failed: {e}"))?;
+        let callback = Arc::clone(&self.callback);
+        let call = crate::async_bridge::run_handler_coro(
+            move |py| {
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("service", brief.service)?;
+                kwargs.set_item("revision", brief.revision)?;
+                callback.call(
+                    py,
+                    (
+                        brief.task_id.as_str(),
+                        brief.prompt.as_str(),
+                        brief.context_refs,
+                        brief.tags,
+                    ),
+                    Some(&kwargs),
+                )
+            },
+            move |py, result| match result {
+                Ok(obj) => obj
+                    .bind(py)
+                    .extract::<String>()
+                    .map_err(|e| format!("a2a task handler must return a str result ref: {e}")),
+                Err(CoroFailure::Start(e) | CoroFailure::Dispatch(e)) => Err(format!(
+                    "a2a executor: calling the task handler failed: {e}"
+                )),
+                Err(CoroFailure::Raised(e)) => Err(format!("a2a task handler raised: {e}")),
+            },
+        );
 
         // Same cancel discipline as the free path: `biased` polls the
         // handler's result first so an already-in result beats a
-        // simultaneous cancel, and dropping `fut` cancels the coroutine.
+        // simultaneous cancel, and dropping `call` cancels the coroutine.
         tokio::select! {
             biased;
-            r = fut => match r {
-                Ok(obj) => Python::attach(|py| {
-                    obj.bind(py)
-                        .extract::<String>()
-                        .map_err(|e| format!("a2a task handler must return a str result ref: {e}"))
-                }),
-                Err(e) => Err(format!("a2a task handler raised: {e}")),
-            },
+            r = call => r.unwrap_or_else(|lost| Err(format!("a2a executor: {lost}"))),
             _ = cancel.cancelled() => Err("cancelled".to_string()),
         }
     }
@@ -270,7 +275,7 @@ impl TaskExecutor for ConfiguredExecutor {
 /// admitted nothing, and failing open here would admit work the provider
 /// never authorized.
 struct PyPreflight {
-    callback: Py<PyAny>,
+    callback: Arc<Py<PyAny>>,
 }
 
 #[async_trait::async_trait]
@@ -286,29 +291,32 @@ impl TaskPreflight for PyPreflight {
             .map_err(|e| format!("preflight refused: encoding the offer failed: {e}"))?;
         let brief_json = serde_json::to_string(brief)
             .map_err(|e| format!("preflight refused: encoding the brief failed: {e}"))?;
-        let fut = Python::attach(|py| -> PyResult<_> {
-            let coro = self
-                .callback
-                .bind(py)
-                .call1((owner_json, offer_json, brief_json))?;
-            crate::async_bridge::dispatch_handler_coro(py, coro)
-        })
-        .map_err(|e| format!("preflight refused: calling the preflight failed: {e}"))?;
-        let obj = fut
-            .await
-            .map_err(|e| format!("preflight refused: the preflight raised: {e}"))?;
-        Python::attach(|py| {
-            let bound = obj.bind(py);
-            if bound.is_none() {
-                return Ok(());
-            }
-            match bound.extract::<String>() {
-                Ok(reason) => Err(reason),
-                Err(_) => Err("preflight refused: the preflight must return None \
-                               (admit) or a str reason (refuse)"
-                    .to_string()),
-            }
-        })
+        let callback = Arc::clone(&self.callback);
+        crate::async_bridge::run_handler_coro(
+            move |py| callback.call1(py, (owner_json, offer_json, brief_json)),
+            |py, result| {
+                let obj = result.map_err(|e| match e {
+                    CoroFailure::Start(e) | CoroFailure::Dispatch(e) => {
+                        format!("preflight refused: calling the preflight failed: {e}")
+                    }
+                    CoroFailure::Raised(e) => {
+                        format!("preflight refused: the preflight raised: {e}")
+                    }
+                })?;
+                let bound = obj.bind(py);
+                if bound.is_none() {
+                    return Ok(());
+                }
+                match bound.extract::<String>() {
+                    Ok(reason) => Err(reason),
+                    Err(_) => Err("preflight refused: the preflight must return None \
+                                   (admit) or a str reason (refuse)"
+                        .to_string()),
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|lost| Err(format!("preflight refused: {lost}")))
     }
 }
 
@@ -352,13 +360,15 @@ pub(crate) fn serve_configured(
         .with_journal(journal);
     if let Some(preflight) = preflight {
         config = config.with_preflight(Arc::new(PyPreflight {
-            callback: preflight,
+            callback: Arc::new(preflight),
         }));
     }
 
     let mesh = mesh_over(node);
     let registry = TaskRegistry::new();
-    let executor: Arc<dyn TaskExecutor> = Arc::new(ConfiguredExecutor { callback });
+    let executor: Arc<dyn TaskExecutor> = Arc::new(ConfiguredExecutor {
+        callback: Arc::new(callback),
+    });
     // Registration spawns bridge tasks, so it needs a runtime context.
     let serving: A2aServing = {
         let _guard = runtime.enter();
