@@ -174,6 +174,7 @@ export const DOCS_ORDER: DocsOrderConfig = {
     ],
     // Releases — newest first.
     releases: [
+      "RELEASE_v0.50_FREE_BIRD",
       "RELEASE_v0.49_INTO_THE_FIRE",
       "RELEASE_v0.48_COMIN_UNDER_FIRE",
       "RELEASE_v0.47_START_ME_UP",
