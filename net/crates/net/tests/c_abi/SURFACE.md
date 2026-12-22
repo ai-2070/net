@@ -10,8 +10,8 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 221 | 105 | 121 |
-| `net.h` | 43 | 28 | 33 |
+| `net.go.h` | 221 | 105 | 122 |
+| `net.h` | 43 | 28 | 34 |
 | `net_cortex.h` | 117 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
 | `net_mcp.h` | 22 | 20 | 20 |
@@ -144,8 +144,8 @@ both.
 | `net_identity_token_cache_len` | – | – | – |
 | `net_ingest` | – | – | – |
 | `net_ingest_batch` | – | – | – |
-| `net_ingest_raw` | – | – | hello, observe |
-| `net_ingest_raw_batch` | – | – | – |
+| `net_ingest_raw` | – | – | hello |
+| `net_ingest_raw_batch` | – | – | observe |
 | `net_init` | – | – | hello, observe |
 | `net_mesh_accept` | consumer_util | – | failover, jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
 | `net_mesh_announce_capabilities` | islands, subnet | – | registry |
@@ -270,8 +270,8 @@ both.
 | `net_generate_keypair` | – | – | – |
 | `net_ingest` | – | – | – |
 | `net_ingest_batch` | – | – | – |
-| `net_ingest_raw` | – | – | hello, observe |
-| `net_ingest_raw_batch` | – | – | – |
+| `net_ingest_raw` | – | – | hello |
+| `net_ingest_raw_batch` | – | – | observe |
 | `net_ingest_raw_ex` | – | – | – |
 | `net_init` | – | – | hello, observe |
 | `net_num_shards` | – | – | – |
