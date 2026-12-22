@@ -12,11 +12,22 @@
 //!
 //! # One owner for acceptance order and durable order (SUBNET-03)
 //!
-//! [`SubnetFloorStore::commit`] runs the registry acceptance and the log
-//! append under ONE lock. Were they independent, two concurrent facts
-//! could be accepted in one order and logged in the other, and a replay
-//! would then reject the earlier-accepted fact as stale — losing an
-//! acknowledged revocation on restart.
+//! [`SubnetFloorStore::commit`] runs the registry acceptance and queues
+//! the fact for the log under ONE lock, and the queue is only ever written
+//! front to back. Were they independent, two concurrent facts could be
+//! accepted in one order and logged in the other, and a replay would then
+//! reject the earlier-accepted fact as stale — losing an acknowledged
+//! revocation on restart.
+//!
+//! # The disk is never waited for while accepting
+//!
+//! The snapshot is written under a second lock, held only by writers. A
+//! caller that must know the fact is durable waits for the write
+//! ([`SubnetFloorStore::commit`]). The packet path does not: a floor from
+//! the control channel is accepted and enforced where it arrives, and its
+//! write runs on a blocking thread
+//! ([`SubnetFloorStore::commit_in_background`]). Until that write lands the
+//! fact is pending, and nothing reports it durable.
 //!
 //! # Failed writes are pending, not forgotten (SUBNET-04)
 //!
@@ -34,6 +45,7 @@
 //! [`SubnetSubjectFloor`]: super::auth::SubnetSubjectFloor
 
 use std::path::Path;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 
@@ -62,22 +74,34 @@ pub enum FloorStoreError {
 
 /// The node-owned durable floor log.
 pub struct SubnetFloorStore {
-    inner: Mutex<Inner>,
+    /// Accepted facts and their order. Never held across a disk write.
+    /// Taken after `log` when both are needed.
+    queue: Mutex<Queue>,
+    /// The snapshot on disk. Held for the length of a write.
+    log: Mutex<Log>,
 }
 
-struct Inner {
-    storage: EnrollmentStorage,
-    /// Durably logged facts, in acceptance order.
-    facts: Vec<Vec<u8>>,
+struct Queue {
+    /// How many facts are durably logged: the length of `Log::facts`.
+    logged: usize,
     /// Accepted facts whose write has not landed yet, in acceptance
-    /// order after `facts`, each with whether it changed enforceable
-    /// state.
+    /// order after the logged ones, each with whether it changed
+    /// enforceable state.
     pending: Vec<PendingFact>,
     /// An accepted fact could not even be queued (the log is at
     /// [`MAX_LOGGED_FLOORS`], or the fact is oversized), so the registry
     /// holds state no replay of this log reproduces. Sticky: the store
     /// never again claims to be durable.
     lost: bool,
+    /// [`SubnetFloorStore::commit_in_background`] owes a write that has
+    /// not started. The next write clears it, whoever runs it.
+    write_owed: bool,
+}
+
+struct Log {
+    storage: EnrollmentStorage,
+    /// Durably logged facts, in acceptance order.
+    facts: Vec<Vec<u8>>,
     /// Test-only fault injection: refuse every snapshot write.
     #[cfg(any(test, feature = "fixtures"))]
     fail_writes: bool,
@@ -105,29 +129,65 @@ pub struct FloorCommit {
 
 impl std::fmt::Debug for SubnetFloorStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let inner = self.inner.lock();
+        let queue = self.queue.lock();
         f.debug_struct("SubnetFloorStore")
-            .field("facts", &inner.facts.len())
-            .field("pending", &inner.pending.len())
-            .field("lost", &inner.lost)
+            .field("facts", &queue.logged)
+            .field("pending", &queue.pending.len())
+            .field("lost", &queue.lost)
             .finish()
     }
 }
 
-impl Inner {
-    /// Write `facts ++ pending` as one snapshot; on success the pending
-    /// facts become logged. Returns whether everything accepted is now
-    /// durable.
-    fn flush(&mut self) -> bool {
-        if !self.pending.is_empty() && self.write_allowed() {
-            let mut all = self.facts.clone();
-            all.extend(self.pending.iter().map(|p| p.bytes.clone()));
-            if self.storage.replace(&encode(&all)).is_ok() {
-                self.facts = all;
-                self.pending.clear();
+impl Queue {
+    /// Run `accept` for `fact` and queue the fact if it was accepted.
+    fn accept(
+        &mut self,
+        fact: &[u8],
+        accept: impl FnOnce() -> Result<FloorAcceptance, SubnetAuthError>,
+    ) -> Result<Accepted, SubnetAuthError> {
+        let acceptance = accept()?;
+        let prior = self.pending.iter().find(|p| p.bytes == fact);
+        let was_pending = prior.is_some();
+        let was_pending_enforceable = prior.is_some_and(|p| p.enforceable);
+        if acceptance.accepted {
+            if self.logged + self.pending.len() >= MAX_LOGGED_FLOORS || fact.len() > MAX_FACT_BYTES
+            {
+                self.lost = true;
+            } else {
+                self.pending.push(PendingFact {
+                    bytes: fact.to_vec(),
+                    enforceable: acceptance.changed,
+                });
             }
         }
-        self.pending.is_empty() && !self.lost
+        Ok(Accepted {
+            acceptance,
+            was_pending,
+            was_pending_enforceable,
+            through: self.logged + self.pending.len(),
+        })
+    }
+}
+
+/// One acceptance under the queue lock.
+struct Accepted {
+    acceptance: FloorAcceptance,
+    was_pending: bool,
+    was_pending_enforceable: bool,
+    /// The log length at which this fact and all before it are durable.
+    through: usize,
+}
+
+impl Log {
+    /// Write `facts ++ added` as one snapshot; on success the added facts
+    /// are logged. Returns whether they are.
+    fn append(&mut self, mut added: Vec<Vec<u8>>) -> bool {
+        let written =
+            self.write_allowed() && self.storage.replace(&encode(&self.facts, &added)).is_ok();
+        if written {
+            self.facts.append(&mut added);
+        }
+        written
     }
 
     #[cfg(any(test, feature = "fixtures"))]
@@ -151,16 +211,23 @@ impl SubnetFloorStore {
             let facts = decode(&storage.read()?)?;
             (storage, facts)
         } else {
-            (EnrollmentStorage::create(dir, &encode(&[]))?, Vec::new())
+            (
+                EnrollmentStorage::create(dir, &encode(&[], &[]))?,
+                Vec::new(),
+            )
         };
         let replay = facts.clone();
         Ok((
             Self {
-                inner: Mutex::new(Inner {
-                    storage,
-                    facts,
+                queue: Mutex::new(Queue {
+                    logged: facts.len(),
                     pending: Vec::new(),
                     lost: false,
+                    write_owed: false,
+                }),
+                log: Mutex::new(Log {
+                    storage,
+                    facts,
                     #[cfg(any(test, feature = "fixtures"))]
                     fail_writes: false,
                 }),
@@ -177,21 +244,21 @@ impl SubnetFloorStore {
     /// floors through [`Self::commit`], which is what keeps acceptance
     /// order and log order one order.
     pub fn append(&self, fact: &[u8]) -> Result<(), SubnetAuthError> {
-        let mut inner = self.inner.lock();
-        if inner.facts.len() + inner.pending.len() >= MAX_LOGGED_FLOORS
-            || fact.len() > MAX_FACT_BYTES
-            || !inner.write_allowed()
-        {
+        // Both locks across the write: the fact goes in after everything
+        // queued so far and before anything accepted later.
+        let mut log = self.log.lock();
+        let mut queue = self.queue.lock();
+        if queue.logged + queue.pending.len() >= MAX_LOGGED_FLOORS || fact.len() > MAX_FACT_BYTES {
             return Err(SubnetAuthError::StateNotPersisted);
         }
-        let mut all = inner.facts.clone();
-        all.extend(inner.pending.iter().map(|p| p.bytes.clone()));
-        all.push(fact.to_vec());
-        if inner.storage.replace(&encode(&all)).is_err() {
+        let mut added: Vec<Vec<u8>> = queue.pending.iter().map(|p| p.bytes.clone()).collect();
+        added.push(fact.to_vec());
+        if !log.append(added) {
             return Err(SubnetAuthError::StateNotPersisted);
         }
-        inner.facts = all;
-        inner.pending.clear();
+        queue.logged = log.facts.len();
+        queue.pending.clear();
+        queue.write_owed = false;
         Ok(())
     }
 
@@ -199,8 +266,8 @@ impl SubnetFloorStore {
     /// ordered step (SUBNET-03).
     ///
     /// `accept` is the registry mutation for `fact`; it runs under this
-    /// store's lock, so the order facts are accepted in IS the order they
-    /// are logged in. An accepted fact is queued and the queue is written;
+    /// store's queue lock, so the order facts are accepted in IS the order
+    /// they are logged in. An accepted fact is queued and the queue is written;
     /// a write that fails leaves the fact pending for the next commit to
     /// re-attempt (SUBNET-04), so a retry of the same fact — which the
     /// registry no longer sees as a change — still persists it.
@@ -216,51 +283,105 @@ impl SubnetFloorStore {
         fact: &[u8],
         accept: impl FnOnce() -> Result<FloorAcceptance, SubnetAuthError>,
     ) -> Result<FloorCommit, SubnetAuthError> {
-        let mut inner = self.inner.lock();
-        let acceptance = accept()?;
-        let prior = inner.pending.iter().find(|p| p.bytes == fact);
-        let was_pending = prior.is_some();
-        let was_pending_enforceable = prior.is_some_and(|p| p.enforceable);
-        if acceptance.accepted {
-            if inner.facts.len() + inner.pending.len() >= MAX_LOGGED_FLOORS
-                || fact.len() > MAX_FACT_BYTES
-            {
-                inner.lost = true;
-            } else {
-                inner.pending.push(PendingFact {
-                    bytes: fact.to_vec(),
-                    enforceable: acceptance.changed,
-                });
-            }
-        }
-        let durable = inner.flush();
+        let accepted = self.queue.lock().accept(fact, accept)?;
+        self.write_pending();
+        let queue = self.queue.lock();
         Ok(FloorCommit {
-            acceptance,
-            was_pending,
-            was_pending_enforceable,
-            durable,
+            acceptance: accepted.acceptance,
+            was_pending: accepted.was_pending,
+            was_pending_enforceable: accepted.was_pending_enforceable,
+            durable: queue.logged >= accepted.through && !queue.lost,
         })
     }
 
-    /// Whether every fact the registry accepted through [`Self::commit`]
-    /// is durably logged — what a readback may attest as `persisted`.
-    /// Takes the commit lock, so a commit in flight is either wholly
-    /// before or wholly after the answer.
+    /// [`Self::commit`] for the packet path: accept the fact now, exactly
+    /// as [`Self::commit`] does, and leave the disk write to a blocking
+    /// thread. The caller learns what the acceptance changed, and nothing
+    /// about durability. Facts accepted before the write starts share it.
+    ///
+    /// Outside a tokio runtime the write runs before this returns.
+    pub fn commit_in_background(
+        self: &Arc<Self>,
+        fact: &[u8],
+        accept: impl FnOnce() -> Result<FloorAcceptance, SubnetAuthError>,
+    ) -> Result<FloorAcceptance, SubnetAuthError> {
+        let (accepted, start_write) = {
+            let mut queue = self.queue.lock();
+            let accepted = queue.accept(fact, accept)?;
+            let owed = !queue.pending.is_empty();
+            let start = owed && !queue.write_owed;
+            queue.write_owed |= owed;
+            (accepted, start)
+        };
+        if start_write {
+            let store = Arc::clone(self);
+            let write = move || {
+                store.write_pending();
+                if !store.is_durable() {
+                    tracing::warn!(
+                        "subnet: floor accepted and enforced in memory but NOT durably logged; \
+                         re-apply the same fact to retry persistence"
+                    );
+                }
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(write)),
+                Err(_) => write(),
+            }
+        }
+        // The retry of an enforceable fact whose write failed is reported
+        // as a change, so the caller repeats the (idempotent) invalidation.
+        Ok(FloorAcceptance {
+            changed: accepted.acceptance.changed || accepted.was_pending_enforceable,
+            ..accepted.acceptance
+        })
+    }
+
+    /// Write every fact pending when the write starts, as one snapshot
+    /// after the logged ones. A refused write leaves them pending.
+    fn write_pending(&self) {
+        let mut log = self.log.lock();
+        let added: Vec<Vec<u8>> = {
+            let mut queue = self.queue.lock();
+            queue.write_owed = false;
+            queue.pending.iter().map(|p| p.bytes.clone()).collect()
+        };
+        // Acceptance goes on during the write; only a writer removes from
+        // the front, and `log` admits one writer at a time.
+        let written = added.len();
+        if written == 0 || !log.append(added) {
+            return;
+        }
+        let mut queue = self.queue.lock();
+        queue.pending.drain(..written);
+        queue.logged = log.facts.len();
+    }
+
+    /// Whether every accepted fact is durably logged — what a readback
+    /// may attest as `persisted`. A write in progress is waited for, and
+    /// one a background commit still owes is made here, so a fact
+    /// accepted before this call is reported by its outcome.
     pub fn is_durable(&self) -> bool {
-        let inner = self.inner.lock();
-        inner.pending.is_empty() && !inner.lost
+        let owed = self.queue.lock().write_owed;
+        if owed {
+            self.write_pending();
+        } else {
+            drop(self.log.lock());
+        }
+        let queue = self.queue.lock();
+        queue.pending.is_empty() && !queue.lost
     }
 
     /// Test-only fault injection: while set, every snapshot write fails
     /// as a refused disk would.
     #[cfg(any(test, feature = "fixtures"))]
     pub fn set_fail_writes(&self, fail: bool) {
-        self.inner.lock().fail_writes = fail;
+        self.log.lock().fail_writes = fail;
     }
 
     /// Number of logged facts.
     pub fn len(&self) -> usize {
-        self.inner.lock().facts.len()
+        self.queue.lock().logged
     }
 
     /// Whether nothing is logged.
@@ -269,13 +390,24 @@ impl SubnetFloorStore {
     }
 }
 
+impl Drop for SubnetFloorStore {
+    /// A write still owed when the last handle goes (the runtime shut down
+    /// before it started) is made here.
+    fn drop(&mut self) {
+        if self.queue.get_mut().write_owed {
+            self.write_pending();
+        }
+    }
+}
+
 // MAGIC | u16 VERSION | u32 count | (u16 len | fact)* | blake3 checksum[32]
-fn encode(facts: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(10 + facts.len() * (2 + MAX_FACT_BYTES) + 32);
+fn encode(logged: &[Vec<u8>], added: &[Vec<u8>]) -> Vec<u8> {
+    let count = logged.len() + added.len();
+    let mut out = Vec::with_capacity(10 + count * (2 + MAX_FACT_BYTES) + 32);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&(facts.len() as u32).to_le_bytes());
-    for fact in facts {
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for fact in logged.iter().chain(added) {
         out.extend_from_slice(&(fact.len() as u16).to_le_bytes());
         out.extend_from_slice(fact);
     }
@@ -349,7 +481,7 @@ mod tests {
         );
         drop(store);
 
-        let mut bad = encode(&[vec![4, 1]]);
+        let mut bad = encode(&[vec![4, 1]], &[]);
         bad[12] ^= 1;
         assert!(matches!(decode(&bad), Err(FloorStoreError::Corrupt)));
         assert!(matches!(decode(&[1, 2, 3]), Err(FloorStoreError::Corrupt)));
@@ -417,7 +549,6 @@ mod tests {
     #[test]
     fn acceptance_and_log_append_are_one_ordered_step() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
 
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("floors");
@@ -466,5 +597,80 @@ mod tests {
             Err(SubnetAuthError::IssuerNotAuthorized)
         );
         assert!(store.is_durable() && store.is_empty());
+    }
+
+    /// Audit issue 94: the packet path accepts a floor without waiting for
+    /// the disk, here held by another writer, and the fact is reported
+    /// durable only once it is written. Facts accepted meanwhile share one
+    /// write, in acceptance order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_background_commit_does_not_wait_for_the_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("floors");
+        let (store, _) = SubnetFloorStore::open_or_create(&dir).unwrap();
+        let store = Arc::new(store);
+
+        let writing = store.log.lock();
+        for fact in [[4, 1], [5, 2], [4, 3]] {
+            let accepted = store.commit_in_background(&fact, || Ok(ENFORCING)).unwrap();
+            assert_eq!(accepted, ENFORCING, "enforced where it arrived");
+        }
+        assert_eq!(store.len(), 0, "nothing is durable yet");
+        assert_eq!(store.queue.lock().pending.len(), 3);
+        drop(writing);
+
+        // The write runs on its own; `is_durable` would make it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while store.len() < 3 {
+            assert!(std::time::Instant::now() < deadline, "never written");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(store.is_durable());
+        // The task may still hold its handle, and with it the owner lock.
+        while Arc::strong_count(&store) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(store);
+        let (_, replay) = SubnetFloorStore::open_or_create(&dir).unwrap();
+        assert_eq!(replay, vec![vec![4, 1], vec![5, 2], vec![4, 3]]);
+    }
+
+    /// A background write that fails is pending like any other: reported
+    /// not durable, and persisted by the retry, which repeats the
+    /// invalidation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_background_write_is_persisted_by_a_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _) = SubnetFloorStore::open_or_create(&tmp.path().join("floors")).unwrap();
+        let store = Arc::new(store);
+        store.set_fail_writes(true);
+        store
+            .commit_in_background(&[4, 1], || Ok(ENFORCING))
+            .unwrap();
+        assert!(!store.is_durable(), "readback must not claim persisted");
+
+        store.set_fail_writes(false);
+        let retried = store
+            .commit_in_background(&[4, 1], || Ok(UNCHANGED))
+            .unwrap();
+        assert!(retried.changed, "the retry repeats the invalidation");
+        assert!(store.is_durable());
+        assert_eq!(store.len(), 1, "logged exactly once");
+    }
+
+    /// A write owed when the last handle goes is made then.
+    #[test]
+    fn a_write_owed_at_shutdown_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("floors");
+        let (store, _) = SubnetFloorStore::open_or_create(&dir).unwrap();
+        {
+            let mut queue = store.queue.lock();
+            queue.accept(&[4, 1], || Ok(ENFORCING)).unwrap();
+            queue.write_owed = true;
+        }
+        drop(store);
+        let (_, replay) = SubnetFloorStore::open_or_create(&dir).unwrap();
+        assert_eq!(replay, vec![vec![4, 1]]);
     }
 }

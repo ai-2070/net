@@ -5225,6 +5225,19 @@ pub(crate) struct SubnetGatewayAuthorityState {
     pub(crate) boundaries: Option<Arc<SubnetBoundarySet>>,
 }
 
+/// The durable floor log a floor is committed to, and whether the caller
+/// waits for the write.
+#[derive(Clone, Copy)]
+enum FloorLog<'a> {
+    /// No log is configured.
+    None,
+    /// Report the commit only once the fact is on disk (or refused).
+    Wait(&'a super::subnet::floor_store::SubnetFloorStore),
+    /// Accept and enforce now, write on a blocking thread: the packet
+    /// path, where nobody is told the fact is durable.
+    Background(&'a Arc<super::subnet::floor_store::SubnetFloorStore>),
+}
+
 /// Borrowed handles a subject floor uses to withdraw this node's own
 /// gateway authority (SUBNET-05). One shape for both arrival paths —
 /// the `&MeshNode` API and the dispatch context — so they cannot drift.
@@ -24833,7 +24846,7 @@ impl MeshNode {
             config,
             &self.subnet_floors,
             &self.subnet_contexts,
-            self.subnet_floor_store.as_deref(),
+            self.floor_log(),
         )
     }
 
@@ -24847,10 +24860,10 @@ impl MeshNode {
         config: &SubnetAuthorityConfig,
         floors: &SubnetFloorRegistry,
         contexts: &SubnetContextStore,
-        store: Option<&super::subnet::floor_store::SubnetFloorStore>,
+        log: FloorLog<'_>,
     ) -> Result<bool, SubnetAuthError> {
         let commit = Self::commit_floor_fact(
-            store,
+            log,
             || SubnetControlFact::RevocationFloor(floor.clone()).to_bytes(),
             || floors.apply_tracked(floor, config),
         )?;
@@ -24879,7 +24892,8 @@ impl MeshNode {
     /// advances a revision watermark — and a fact whose write failed
     /// stays pending, so a retry of the same signed fact persists it even
     /// though the registry sees nothing new. Without a store there is no
-    /// durable order to keep.
+    /// durable order to keep. In the background, the write's outcome is
+    /// logged by the store and not reported here.
     ///
     /// `enforce` is whether live authority must be invalidated: this call
     /// changed enforceable state, or it is the retry of an earlier
@@ -24887,16 +24901,24 @@ impl MeshNode {
     /// idempotent, so repeating it is the safe direction). `persisted` is
     /// `Err(StateNotPersisted)` while anything accepted is not durable.
     fn commit_floor_fact(
-        store: Option<&super::subnet::floor_store::SubnetFloorStore>,
+        log: FloorLog<'_>,
         fact_bytes: impl FnOnce() -> Vec<u8>,
         accept: impl FnOnce() -> Result<super::subnet::FloorAcceptance, SubnetAuthError>,
     ) -> Result<FloorCommitOutcome, SubnetAuthError> {
-        let Some(store) = store else {
-            let acceptance = accept()?;
-            return Ok(FloorCommitOutcome {
-                enforce: acceptance.changed,
-                persisted: Ok(()),
-            });
+        let store = match log {
+            FloorLog::Wait(store) => store,
+            FloorLog::None | FloorLog::Background(_) => {
+                let acceptance = match log {
+                    FloorLog::Background(store) => {
+                        store.commit_in_background(&fact_bytes(), accept)?
+                    }
+                    _ => accept()?,
+                };
+                return Ok(FloorCommitOutcome {
+                    enforce: acceptance.changed,
+                    persisted: Ok(()),
+                });
+            }
         };
         let commit = store.commit(&fact_bytes(), accept)?;
         let enforce = commit.acceptance.changed || commit.was_pending_enforceable;
@@ -24989,9 +25011,16 @@ impl MeshNode {
             config,
             &self.subnet_floors,
             &self.subnet_contexts,
-            self.subnet_floor_store.as_deref(),
+            self.floor_log(),
             &self.local_gateway_handles(),
         )
+    }
+
+    /// The floor log for a caller that waits for the write.
+    fn floor_log(&self) -> FloorLog<'_> {
+        self.subnet_floor_store
+            .as_deref()
+            .map_or(FloorLog::None, FloorLog::Wait)
     }
 
     /// The handles a subject floor needs to withdraw this node's own
@@ -25009,12 +25038,11 @@ impl MeshNode {
         config: &SubnetAuthorityConfig,
         floors: &SubnetFloorRegistry,
         contexts: &SubnetContextStore,
-        store: Option<&super::subnet::floor_store::SubnetFloorStore>,
+        log: FloorLog<'_>,
         gateway: &LocalGatewayHandles<'_>,
     ) -> Result<bool, SubnetAuthError> {
-        let commit = Self::apply_subject_floor_tracked_with(
-            floor, config, floors, contexts, store, gateway,
-        )?;
+        let commit =
+            Self::apply_subject_floor_tracked_with(floor, config, floors, contexts, log, gateway)?;
         commit.persisted?;
         Ok(commit.enforce)
     }
@@ -25027,7 +25055,7 @@ impl MeshNode {
         config: &SubnetAuthorityConfig,
         floors: &SubnetFloorRegistry,
         contexts: &SubnetContextStore,
-        store: Option<&super::subnet::floor_store::SubnetFloorStore>,
+        log: FloorLog<'_>,
         gateway: &LocalGatewayHandles<'_>,
     ) -> Result<FloorCommitOutcome, SubnetAuthError> {
         // Durable before anything reports it committed (§6.1a item 2);
@@ -25037,7 +25065,7 @@ impl MeshNode {
         // invalidation below, which an I/O failure must not skip
         // (SUBNET-04).
         let commit = Self::commit_floor_fact(
-            store,
+            log,
             || SubnetControlFact::SubjectFloor(floor.clone()).to_bytes(),
             || floors.apply_subject_tracked(floor, config),
         )?;
@@ -25107,7 +25135,7 @@ impl MeshNode {
                         config,
                         &self.subnet_floors,
                         &self.subnet_contexts,
-                        self.subnet_floor_store.as_deref(),
+                        self.floor_log(),
                         &self.local_gateway_handles(),
                     )
                 }) {
@@ -25226,7 +25254,7 @@ impl MeshNode {
             &self.subnet_control,
             &self.subnet_floors,
             &self.subnet_contexts,
-            self.subnet_floor_store.as_deref(),
+            self.floor_log(),
             &self.local_gateway_handles(),
         )
     }
@@ -25264,7 +25292,7 @@ impl MeshNode {
         control: &SubnetControlStore,
         floors: &SubnetFloorRegistry,
         contexts: &SubnetContextStore,
-        store: Option<&super::subnet::floor_store::SubnetFloorStore>,
+        log: FloorLog<'_>,
         gateway: &LocalGatewayHandles<'_>,
     ) -> Result<SubnetControlOutcome, SubnetAuthError> {
         let fact = SubnetControlFact::from_bytes(bytes)?;
@@ -25274,10 +25302,10 @@ impl MeshNode {
             .ok_or(SubnetAuthError::UnknownAuthority)?;
         let applied = match &fact {
             SubnetControlFact::RevocationFloor(floor) => {
-                Self::apply_floor_with(floor, config, floors, contexts, store)?
+                Self::apply_floor_with(floor, config, floors, contexts, log)?
             }
             SubnetControlFact::SubjectFloor(floor) => {
-                Self::apply_subject_floor_with(floor, config, floors, contexts, store, gateway)?
+                Self::apply_subject_floor_with(floor, config, floors, contexts, log, gateway)?
             }
             _ => control.apply(
                 &fact,
@@ -37511,7 +37539,15 @@ impl MeshNode {
         // than filtered by privilege — which is also why rejects log
         // at debug, not warn: on an open channel they are expected
         // traffic, not an anomaly worth an operator page.
+        //
+        // A floor is enforced here, so no packet after it is judged by
+        // the authority it revoked. Its log write is left to a blocking
+        // thread: it takes milliseconds, and grows with the log.
         if ctx.subnet_control_stream_id == Some(stream_id) {
+            let log = ctx
+                .subnet_floor_store
+                .as_ref()
+                .map_or(FloorLog::None, FloorLog::Background);
             for event_data in &events {
                 match Self::apply_subnet_control_fact_with(
                     event_data.as_ref(),
@@ -37519,7 +37555,7 @@ impl MeshNode {
                     &ctx.subnet_control,
                     &ctx.subnet_floors,
                     &ctx.subnet_contexts,
-                    ctx.subnet_floor_store.as_deref(),
+                    log,
                     &LocalGatewayHandles {
                         entity: ctx.signing_identity.entity_id(),
                         authority: &ctx.subnet_gateway_authority,
