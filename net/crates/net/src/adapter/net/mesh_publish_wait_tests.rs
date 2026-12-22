@@ -241,3 +241,56 @@ async fn only_a_publish_that_wants_to_waits() {
     assert_eq!(on.publish(&publisher, b"x").await.delivered, 0);
     assert!(started.elapsed() >= Duration::from_millis(300));
 }
+
+/// Audit issue 89: a large fan-out is sent from more than one thread, and a
+/// send a worker made is waited for like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_fan_out_uses_more_than_one_thread() {
+    const SUBSCRIBERS: usize = 2 * MeshNode::PUBLISH_SHARE;
+    let (publisher, nodes) = subscribed("wait/wide", SUBSCRIBERS).await;
+    let mut on = reliable(&publisher, "wait/wide");
+    on.config = on.config.with_max_wait(Duration::from_secs(5));
+
+    // Hold the first send until a second thread makes one.
+    let threads = Arc::new((
+        parking_lot::Mutex::new(std::collections::HashSet::new()),
+        parking_lot::Condvar::new(),
+    ));
+    let (seen, stream) = (threads.clone(), on.stream);
+    publisher.set_stream_deliver_hook_for_test(Some(Arc::new(move |on_stream, _, _| {
+        if on_stream == stream {
+            let mut ids = seen.0.lock();
+            let first = ids.is_empty();
+            ids.insert(std::thread::current().id());
+            seen.1.notify_all();
+            if first {
+                let wait = Duration::from_secs(5);
+                seen.1.wait_while_for(&mut ids, |ids| ids.len() < 2, wait);
+            }
+        }
+        Box::pin(async { StreamDeliverVerdict::Deliver })
+    })));
+    let report = on.publish(&publisher, b"to all").await;
+    assert_eq!(
+        (report.attempted, report.delivered),
+        (SUBSCRIBERS, SUBSCRIBERS)
+    );
+    assert!(threads.0.lock().len() >= 2, "one thread sent it all");
+    publisher.set_stream_deliver_hook_for_test(None);
+
+    let mut taken = Vec::new();
+    for node in &nodes {
+        taken.push(on.fill(&publisher, node).await);
+    }
+    let publish = tokio::spawn({
+        let (on, publisher) = (on.clone(), publisher.clone());
+        async move { on.publish(&publisher, b"once there is room").await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!publish.is_finished());
+    for (node, credit) in nodes.iter().zip(taken) {
+        on.open(&publisher, node, credit);
+    }
+    let report = publish.await.unwrap();
+    assert_eq!(report.delivered, SUBSCRIBERS, "{:?}", report.errors);
+}
