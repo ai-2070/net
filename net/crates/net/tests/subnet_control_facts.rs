@@ -26,6 +26,7 @@ use net::adapter::net::behavior::capability::CapabilitySet;
 use net::adapter::net::behavior::org::{OrgKeypair, OrgMembershipCert, OrgRevocationBundle};
 use net::adapter::net::behavior::org_revocation::OrgRevocationState;
 use net::adapter::net::identity::EntityKeypair;
+use net::adapter::net::subnet::floor_store::SubnetFloorStore;
 use net::adapter::net::subnet::{
     auth::verify_credential_set, GatewayAdvertisement, SubnetAuthError, SubnetAuthorityConfig,
     SubnetControlFact, SubnetCredentialSet, SubnetDescriptor, SubnetExportPolicy, SubnetGrant,
@@ -223,6 +224,15 @@ async fn control_channel_pair(
     channel: &ChannelName,
     consumer_root: &EntityKeypair,
 ) -> (Arc<MeshNode>, Arc<MeshNode>) {
+    control_channel_pair_with(channel, consumer_root, |cfg| cfg).await
+}
+
+/// [`control_channel_pair`], with more configuration for the consumer.
+async fn control_channel_pair_with(
+    channel: &ChannelName,
+    consumer_root: &EntityKeypair,
+    configure: impl FnOnce(MeshNodeConfig) -> MeshNodeConfig,
+) -> (Arc<MeshNode>, Arc<MeshNode>) {
     // No channel registry on either side: the publisher runs the
     // default admit-with-warning policy, which is exactly the open-
     // channel H1 posture the harmlessness witnesses assume — fact
@@ -230,8 +240,10 @@ async fn control_channel_pair(
     let publisher = build_node(|cfg| cfg).await;
 
     let consumer = build_node(|cfg| {
-        cfg.with_subnet_authority(authority_config(consumer_root))
-            .with_subnet_control_channel(channel.clone())
+        configure(
+            cfg.with_subnet_authority(authority_config(consumer_root))
+                .with_subnet_control_channel(channel.clone()),
+        )
     })
     .await;
 
@@ -700,6 +712,60 @@ async fn a_delayed_floor_is_bounded_stale_until_it_arrives() {
             .applied
     );
     assert_eq!(node.subnet_floor_registry().auth_epoch(root.entity_id()), 1);
+}
+
+/// Audit issue 94: a floor from the control channel is enforced where it
+/// arrives and logged off the packet path. The log still gets it: a
+/// verifier that restarts on the same store enforces it from the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_floor_from_the_channel_survives_a_restart() {
+    let root = kp(1);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("floors");
+    let channel = ChannelName::new("ops/subnet-control").unwrap();
+    let (publisher, consumer) =
+        control_channel_pair_with(&channel, &root, |cfg| cfg.with_subnet_floor_store(&dir)).await;
+    publisher
+        .publish(
+            &publisher_for(channel),
+            Bytes::from(floor_fact(&root, &[3, 7], 5, 1).to_bytes()),
+        )
+        .await
+        .expect("publish floor");
+    assert!(
+        wait_until(|| consumer
+            .subnet_floor_registry()
+            .auth_epoch(root.entity_id())
+            == 1)
+        .await,
+        "channel-borne floor never enforced"
+    );
+
+    consumer.shutdown().await.expect("shutdown");
+    drop(consumer);
+    // The store is exclusively owned until the node's last task is gone.
+    let mut logged = None;
+    assert!(
+        wait_until(|| {
+            logged = SubnetFloorStore::open_or_create(&dir).ok().map(|s| s.1);
+            logged.is_some()
+        })
+        .await,
+        "the stopped node never released its floor store"
+    );
+    assert_eq!(logged.expect("opened").len(), 1, "logged exactly once");
+    let restarted = build_node(|cfg| {
+        cfg.with_subnet_authority(authority_config(&root))
+            .with_subnet_floor_store(&dir)
+    })
+    .await;
+    assert_eq!(
+        restarted
+            .subnet_floor_registry()
+            .auth_epoch(root.entity_id()),
+        1,
+        "the floor is enforced after a restart"
+    );
 }
 
 /// Subnet floors and org membership are independent state in both
