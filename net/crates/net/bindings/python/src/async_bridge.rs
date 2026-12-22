@@ -158,93 +158,136 @@ threading.Thread(
 }
 
 // ============================================================================
-// dispatch_handler_coro — cancel-propagating coroutine dispatch.
+// run_handler_coro — cancel-propagating coroutine dispatch.
 //
-// `pyo3_async_runtimes::into_future_with_locals` schedules a coroutine
-// on the dispatcher loop and returns a Rust future that resolves when
-// the coroutine completes. It does NOT cancel the running coroutine
-// when the Rust future is dropped — so a substrate CANCEL frame on the
-// caller side (which drops our handler future) leaves the dispatched
-// coroutine running until natural completion. The handler never sees
-// `asyncio.CancelledError`; long-running handlers like `await
-// asyncio.sleep(10)` become zombies on operator cancel.
+// Two properties the `async def` handler bridges need:
 //
-// This helper submits via `asyncio.run_coroutine_threadsafe`, which
-// returns a `concurrent.futures.Future` whose `.cancel()` is
-// thread-safe and arranges for `task.cancel()` to run on the
-// dispatcher loop via `call_soon_threadsafe`. A RAII guard fires
-// `.cancel()` if the Rust future is dropped before its done-callback
-// populates the result channel, surfacing `CancelledError` inside the
-// handler's `await`.
+// **Dropping the Rust future cancels the coroutine.** A substrate CANCEL
+// frame on the caller side drops our handler future; with
+// `pyo3_async_runtimes::into_future_with_locals` the dispatched coroutine
+// would keep running to natural completion, a zombie that never sees
+// `asyncio.CancelledError`. So the coroutine is submitted through
+// `asyncio.run_coroutine_threadsafe`, which returns a
+// `concurrent.futures.Future` whose `.cancel()` is thread-safe, and a RAII
+// guard fires it if the Rust future goes away first.
+//
+// **No async worker ever waits for the GIL.** The workers that poll handler
+// futures also run ingress, heartbeats and retransmits, and any Python code
+// that holds the GIL (a pure-Python loop, a C extension that never releases
+// it) would stall all of those with it. Starting the coroutine therefore
+// happens on a blocking thread, and its result is converted inside the
+// done-callback, on the dispatcher thread, which holds the GIL already.
 // ============================================================================
 
-/// Type alias for the oneshot-sender slot the dispatcher's done-callback
-/// drains into. Boxed behind a `parking_lot::Mutex<Option<...>>` so the
-/// callback can `take()` it idempotently and the awaitable's task can
-/// receive the result without lock poisoning.
+/// Why a handler coroutine produced no value.
 #[cfg(feature = "net")]
-type CoroResultSlot =
-    Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<PyResult<Py<PyAny>>>>>>;
+pub enum CoroFailure<E> {
+    /// `start` failed (or declined), so no coroutine exists.
+    Start(E),
+    /// The coroutine could not be put on the dispatcher loop: the loop
+    /// failed to boot, or `start` returned something else than a coroutine.
+    Dispatch(PyErr),
+    /// The coroutine raised, or was cancelled.
+    Raised(PyErr),
+}
 
+/// Start a Python handler coroutine and await its converted result, without
+/// taking the GIL on the calling async worker.
+///
+/// `start` runs on a blocking thread and returns the coroutine. `finish` runs
+/// exactly where the outcome is known, under the GIL, and turns it into a
+/// plain Rust value. It must be cheap: for a coroutine that ran, it executes
+/// on the dispatcher thread every handler coroutine shares.
+///
+/// `Err` means the outcome was lost (a panic, or a dispatcher loop that went
+/// away). Dropping the returned future cancels the coroutine, including one
+/// still being started.
 #[cfg(feature = "net")]
-#[allow(dead_code)] // Consumed by mesh_rpc.rs async-handler bridges.
-pub fn dispatch_handler_coro(
+pub async fn run_handler_coro<T, E, S, F>(start: S, finish: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    E: 'static,
+    S: FnOnce(Python<'_>) -> Result<Py<PyAny>, E> + Send + 'static,
+    F: FnOnce(Python<'_>, Result<Py<PyAny>, CoroFailure<E>>) -> T + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel::<T>();
+    // If this future is dropped while the blocking task still runs, tokio
+    // drops the task's output when it ends, and that output is the guard.
+    let mut guard = tokio::task::spawn_blocking(move || {
+        Python::attach(|py| {
+            let coro = match start(py) {
+                Ok(coro) => coro,
+                Err(e) => {
+                    let _ = tx.send(finish(py, Err(CoroFailure::Start(e))));
+                    return None;
+                }
+            };
+            // Whoever learns the outcome first takes the slot.
+            let slot = Arc::new(parking_lot::Mutex::new(Some((tx, finish))));
+            let slot_cb = slot.clone();
+            let done = move |py: Python<'_>, result: PyResult<Py<PyAny>>| {
+                // Release the lock before `finish` runs Python code.
+                let taken = slot_cb.lock().take();
+                if let Some((tx, finish)) = taken {
+                    let _ = tx.send(finish(py, result.map_err(CoroFailure::Raised)));
+                }
+            };
+            match submit_coro(py, coro, done) {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    let taken = slot.lock().take();
+                    if let Some((tx, finish)) = taken {
+                        let _ = tx.send(finish(py, Err(CoroFailure::Dispatch(e))));
+                    }
+                    None
+                }
+            }
+        })
+    })
+    .await
+    .map_err(|e| format!("starting the handler panicked: {e}"))?;
+
+    let result = rx
+        .await
+        .map_err(|_| "async handler dispatcher channel closed before result".to_string());
+    // Resolved: disarm the guard so its Drop doesn't fire a redundant
+    // `.cancel()` on a finished future.
+    if let Some(guard) = guard.as_mut() {
+        guard.cf_future.take();
+    }
+    result
+}
+
+/// Put `coro` on the dispatcher loop and have `done` called once with its
+/// outcome. The returned guard cancels the coroutine when dropped.
+#[cfg(feature = "net")]
+fn submit_coro(
     py: Python<'_>,
-    coro: Bound<'_, PyAny>,
-) -> PyResult<impl std::future::Future<Output = PyResult<Py<PyAny>>> + Send> {
+    coro: Py<PyAny>,
+    done: impl Fn(Python<'_>, PyResult<Py<PyAny>>) + Send + Sync + 'static,
+) -> PyResult<CoroCancelGuard> {
     let locals = dispatcher_locals(py)?;
     let asyncio = py.import("asyncio")?;
     let cf_future = asyncio
         .getattr("run_coroutine_threadsafe")?
         .call1((coro, locals.event_loop(py)))?;
-
-    let (tx, rx) = tokio::sync::oneshot::channel::<PyResult<Py<PyAny>>>();
-    let tx_slot: CoroResultSlot = Arc::new(parking_lot::Mutex::new(Some(tx)));
-
-    let tx_slot_cb = tx_slot.clone();
+    // The coroutine is running from here on, so the guard is armed before
+    // anything else can fail.
+    let guard = CoroCancelGuard {
+        cf_future: Some(cf_future.clone().unbind()),
+    };
     let callback = pyo3::types::PyCFunction::new_closure(
         py,
         None,
         None,
         move |args: &Bound<'_, pyo3::types::PyTuple>, _kwargs| -> PyResult<()> {
             let fut = args.get_item(0)?;
-            let result = drain_cf_future(&fut);
-            if let Some(tx) = tx_slot_cb.lock().take() {
-                let _ = tx.send(result);
-            }
+            done(args.py(), drain_cf_future(&fut));
             Ok(())
         },
     )?;
     cf_future.call_method1("add_done_callback", (callback,))?;
-
-    // The cf_future Python object outlives both this function and the
-    // returned future — held by the guard for cancel-on-drop and dropped
-    // when the returned future is dropped or completes.
-    let cf_future_owned: Py<PyAny> = cf_future.clone().unbind();
-
-    // Arm the guard NOW, not inside the async block: the coroutine is already
-    // running (run_coroutine_threadsafe submitted it above), but an async
-    // block's body — and a guard constructed there — only exists once the
-    // future is first polled. A caller that drops the returned future without
-    // ever polling it (e.g. a `select!` whose cancel branch wins first) must
-    // still cancel the dispatched coroutine, or it runs to completion as a
-    // zombie. Moving the armed guard into the block ties its Drop to the
-    // future object itself, polled or not.
-    let mut guard = CoroCancelGuard {
-        cf_future: Some(cf_future_owned),
-    };
-
-    Ok(async move {
-        let result = rx.await.map_err(|_| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "async handler dispatcher channel closed before result",
-            )
-        })?;
-        // Resolved (or the coroutine itself raised) — disarm the guard so
-        // Drop doesn't fire a redundant `.cancel()` on a finished future.
-        guard.cf_future.take();
-        result
-    })
+    Ok(guard)
 }
 
 /// Drain a `concurrent.futures.Future` into a Rust `PyResult`.
@@ -278,13 +321,31 @@ struct CoroCancelGuard {
 #[cfg(feature = "net")]
 impl Drop for CoroCancelGuard {
     fn drop(&mut self) {
-        if let Some(fut) = self.cf_future.take() {
-            Python::attach(|py| {
-                // Best-effort: if cancel() raises (e.g. interpreter shutdown
-                // mid-drop), there's nothing useful to do.
-                let _ = fut.bind(py).call_method0("cancel");
-            });
+        let Some(fut) = self.cf_future.take() else {
+            return;
+        };
+        let cancel = CancelOnDrop(fut);
+        // Usually dropped by an async worker, which must not wait for the
+        // GIL. The cancel is itself a drop, so a runtime that is shutting
+        // down and refuses the task still runs it, here.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || drop(cancel));
         }
+    }
+}
+
+/// Cancels the `concurrent.futures.Future` it holds when dropped.
+#[cfg(feature = "net")]
+struct CancelOnDrop(Py<PyAny>);
+
+#[cfg(feature = "net")]
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        Python::attach(|py| {
+            // Best-effort: if cancel() raises (e.g. interpreter shutdown
+            // mid-drop), there's nothing useful to do.
+            let _ = self.0.bind(py).call_method0("cancel");
+        });
     }
 }
 

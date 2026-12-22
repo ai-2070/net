@@ -8,7 +8,7 @@
 //!
 //! **Cancellation.** A `cancel_task` trips the Rust cancel token, which cancels
 //! the Python executor's coroutine (an `asyncio.CancelledError` inside its
-//! `await`) via [`crate::async_bridge::dispatch_handler_coro`]'s cancel-on-drop
+//! `await`) via [`crate::async_bridge::run_handler_coro`]'s cancel-on-drop
 //! — so a cancel demonstrably stops the remote work.
 //!
 //! **H8.** Only task briefs (prompt + Datafort context refs) and result refs
@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use crate::async_bridge::CoroFailure;
 use crate::runtime_guard::GuardedRuntime;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -46,41 +47,44 @@ pyo3::create_exception!(
 /// -> str` returning the result's artifact ref. A cancel drops the coroutine
 /// future, cancelling the Python handler.
 struct PyTaskExecutor {
-    callback: Py<PyAny>,
+    callback: Arc<Py<PyAny>>,
 }
 
 #[async_trait::async_trait]
 impl TaskExecutor for PyTaskExecutor {
     async fn run(&self, brief: TaskBrief, cancel: CancelToken) -> Result<String, String> {
-        // GIL only to build + submit the coroutine; await it off the GIL.
-        let fut = Python::attach(|py| -> PyResult<_> {
-            let coro = self.callback.bind(py).call1((
-                brief.task_id.as_str(),
-                brief.prompt.as_str(),
-                brief.context_refs.clone(),
-                brief.tags.clone(),
-            ))?;
-            crate::async_bridge::dispatch_handler_coro(py, coro)
-        })
-        .map_err(|e| format!("a2a executor: calling the task handler failed: {e}"))?;
+        let callback = Arc::clone(&self.callback);
+        let call = crate::async_bridge::run_handler_coro(
+            move |py| {
+                callback.call1(
+                    py,
+                    (
+                        brief.task_id.as_str(),
+                        brief.prompt.as_str(),
+                        brief.context_refs,
+                        brief.tags,
+                    ),
+                )
+            },
+            move |py, result| match result {
+                Ok(obj) => obj
+                    .bind(py)
+                    .extract::<String>()
+                    .map_err(|e| format!("a2a task handler must return a str result ref: {e}")),
+                Err(CoroFailure::Start(e) | CoroFailure::Dispatch(e)) => Err(format!(
+                    "a2a executor: calling the task handler failed: {e}"
+                )),
+                Err(CoroFailure::Raised(e)) => Err(format!("a2a task handler raised: {e}")),
+            },
+        );
 
-        // Cancellation: if the token trips, the cancel branch wins and `fut`
-        // drops — dispatch_handler_coro's guard is armed at dispatch (not at
-        // first poll), so dropping `fut` cancels the Python coroutine even if
-        // the token was already tripped before this select ever polled it.
-        // `biased` polls `fut` first so a result that's already in beats a
-        // simultaneous cancel. The registry records `Cancelled` regardless of
-        // what we return here.
+        // Cancellation: if the token trips, the cancel branch wins and `call`
+        // drops, which cancels the Python coroutine. `biased` polls `call`
+        // first so a result that's already in beats a simultaneous cancel. The
+        // registry records `Cancelled` regardless of what we return here.
         tokio::select! {
             biased;
-            r = fut => match r {
-                Ok(obj) => Python::attach(|py| {
-                    obj.bind(py)
-                        .extract::<String>()
-                        .map_err(|e| format!("a2a task handler must return a str result ref: {e}"))
-                }),
-                Err(e) => Err(format!("a2a task handler raised: {e}")),
-            },
+            r = call => r.unwrap_or_else(|lost| Err(format!("a2a executor: {lost}"))),
             _ = cancel.cancelled() => Err("cancelled".to_string()),
         }
     }
@@ -138,7 +142,9 @@ pub(crate) fn mesh_serve_a2a(
 ) -> PyResult<PyA2aServeHandle> {
     let mesh = mesh_over(node);
     let registry = TaskRegistry::new();
-    let executor: Arc<dyn TaskExecutor> = Arc::new(PyTaskExecutor { callback });
+    let executor: Arc<dyn TaskExecutor> = Arc::new(PyTaskExecutor {
+        callback: Arc::new(callback),
+    });
     // `serve_rpc` spawns bridge tasks, so it needs a runtime context.
     let _guard = runtime.enter();
     let handles = mesh
