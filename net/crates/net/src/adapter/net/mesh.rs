@@ -51319,7 +51319,8 @@ impl MeshNode {
     ///
     /// One per-peer unicast per subscriber — no multicast primitive, no
     /// group crypto. Per-peer concurrency is bounded by
-    /// `PublishConfig::max_inflight`. The failure policy controls whether
+    /// `PublishConfig::max_inflight`, and a large fan-out is shared among
+    /// the runtime's worker threads. The failure policy controls whether
     /// per-peer errors short-circuit the fan-out (see [`OnFailure`]).
     ///
     /// A channel config that sets [`ChannelConfig::max_rate_pps`](crate::adapter::net::ChannelConfig::max_rate_pps) rate-limits
@@ -51838,10 +51839,12 @@ impl MeshNode {
         let max_wait = publisher.config().effective_max_wait();
 
         // Bounds the sends in flight; see `publish_leg`.
-        let permits = tokio::sync::Semaphore::new(max_inflight.max(1));
-        let send = |peer_id: u64| {
+        let permits = Arc::new(tokio::sync::Semaphore::new(max_inflight.max(1)));
+        // `tried` is what the first send came to, if a worker made it.
+        let send = |peer_id: u64, tried: Option<Result<(), AdapterError>>| {
             self.publish_leg(
                 peer_id,
+                tried,
                 channel_hash,
                 stream_id,
                 reliable,
@@ -51864,7 +51867,7 @@ impl MeshNode {
                 report.attempted = 0;
                 for peer_id in &subscribers {
                     report.attempted += 1;
-                    match send(*peer_id).await {
+                    match send(*peer_id, None).await {
                         Ok(()) => report.delivered += 1,
                         Err(e) => {
                             report.errors.push((*peer_id, e));
@@ -51876,11 +51879,39 @@ impl MeshNode {
             }
             OnFailure::BestEffort | OnFailure::Collect => {
                 let send = &send;
-                let sends = subscribers
-                    .into_iter()
-                    .map(|peer_id| async move { (peer_id, send(peer_id).await) });
-                let results = futures::future::join_all(sends).await;
-                for (peer_id, res) in results {
+                let finish = |tried: Vec<(u64, Option<Result<(), AdapterError>>)>| {
+                    futures::future::join_all(tried.into_iter().map(
+                        |(peer_id, tried)| async move { (peer_id, send(peer_id, tried).await) },
+                    ))
+                };
+                // Building, encrypting and sending a packet per subscriber
+                // is all CPU, so a large fan-out is shared among the
+                // runtime's workers (perf audit 89). They make first sends
+                // only: this task takes the first share, and does whatever
+                // waiting and asking again the others' results call for.
+                let share = subscribers
+                    .len()
+                    .div_ceil(self.publish_workers(subscribers.len(), max_inflight));
+                let mut shares = subscribers.chunks(share);
+                let own = shares.next().unwrap_or_default();
+                let own = finish(own.iter().map(|peer_id| (*peer_id, None)).collect());
+                let batch: Arc<[Bytes]> = events.into();
+                let others: Vec<_> = shares
+                    .map(|peers| {
+                        let first = self.spawn_first_sends(
+                            peers.to_vec(),
+                            channel_hash,
+                            stream_id,
+                            reliable,
+                            Arc::clone(&batch),
+                            Arc::clone(&permits),
+                        );
+                        async move { finish(first.await).await }
+                    })
+                    .collect();
+                let (own, others) =
+                    futures::future::join(own, futures::future::join_all(others)).await;
+                for (peer_id, res) in own.into_iter().chain(others.into_iter().flatten()) {
                     match res {
                         Ok(()) => report.delivered += 1,
                         Err(e) => report.errors.push((peer_id, e)),
@@ -51900,16 +51931,83 @@ impl MeshNode {
         }
     }
 
+    /// How many tasks share a fan-out to `subscribers`: at most one per
+    /// runtime worker and `max_inflight` in all, each with
+    /// [`Self::PUBLISH_SHARE`] subscribers or more.
+    fn publish_workers(&self, subscribers: usize, max_inflight: usize) -> usize {
+        let started = self.self_weak.get().is_some_and(|w| w.strong_count() > 0);
+        let workers = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) if started => runtime.metrics().num_workers(),
+            _ => 1,
+        };
+        workers
+            .min(max_inflight)
+            .min(subscribers / Self::PUBLISH_SHARE)
+            .max(1)
+    }
+
+    /// The fewest subscribers worth handing to another task.
+    const PUBLISH_SHARE: usize = 16;
+
+    /// Send to each of `peers` once, on a task of its own, which ends if the
+    /// returned future is dropped.
+    fn spawn_first_sends(
+        &self,
+        peers: Vec<u64>,
+        channel_hash: ChannelHash,
+        stream_id: u64,
+        reliable: bool,
+        events: Arc<[Bytes]>,
+        permits: Arc<tokio::sync::Semaphore>,
+    ) -> impl std::future::Future<Output = Vec<(u64, Option<Result<(), AdapterError>>)>> {
+        let node = self.self_weak.get().and_then(std::sync::Weak::upgrade);
+        let unsent = peers.clone();
+        // A set, for its abort on drop: a cancelled publish stops sending.
+        let mut task = tokio::task::JoinSet::new();
+        if let Some(node) = node {
+            task.spawn(async move {
+                let (node, events, permits) = (&node, &events, &permits);
+                futures::future::join_all(peers.into_iter().map(|peer_id| async move {
+                    let _permit = permits.acquire().await.ok();
+                    let sent = node
+                        .publish_to_peer(peer_id, channel_hash, stream_id, reliable, events)
+                        .await;
+                    (peer_id, Some(sent))
+                }))
+                .await
+            });
+        }
+        async move {
+            match task.join_next().await {
+                Some(Ok(sent)) => sent,
+                Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                // Some of these may have been sent before the runtime began
+                // shutting down, so they are not sent again.
+                Some(Err(_)) => unsent
+                    .into_iter()
+                    .map(|peer_id| {
+                        let e = AdapterError::Connection("publish: shutting down".into());
+                        (peer_id, Some(Err(e)))
+                    })
+                    .collect(),
+                // The node is going away: the caller still borrows it.
+                None => unsent.into_iter().map(|peer_id| (peer_id, None)).collect(),
+            }
+        }
+    }
+
     /// One subscriber's send of a publish: [`Self::publish_to_peer`], which
     /// waits up to `max_wait` while the subscriber's window is full, unless a
     /// publish already waited that long and the subscriber took nothing since.
     ///
     /// `permits` bounds the sends, not the waits: slow subscribers must not
     /// hold up the others. `still_admitted` is asked before each retry.
+    /// `tried` is the first send's outcome, if it has been made.
     #[allow(clippy::too_many_arguments)]
     async fn publish_leg(
         &self,
         peer_node_id: u64,
+        mut tried: Option<Result<(), AdapterError>>,
         channel_hash: ChannelHash,
         stream_id: u64,
         reliable: bool,
@@ -51928,10 +52026,13 @@ impl MeshNode {
                 .unwrap_or(false)
         };
         loop {
-            let sent = {
-                let _permit = permits.acquire().await.ok();
-                self.publish_to_peer(peer_node_id, channel_hash, stream_id, reliable, events)
-                    .await
+            let sent = match tried.take() {
+                Some(sent) => sent,
+                None => {
+                    let _permit = permits.acquire().await.ok();
+                    self.publish_to_peer(peer_node_id, channel_hash, stream_id, reliable, events)
+                        .await
+                }
             };
             let refused = match sent {
                 Err(e) if !max_wait.is_zero() && is_publish_backpressure(&e) => e,
