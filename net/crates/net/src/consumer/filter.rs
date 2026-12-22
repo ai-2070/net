@@ -140,6 +140,77 @@ fn json_path_get_compiled<'a>(
     Some(current)
 }
 
+/// What an event's raw JSON must contain for a filter to be able to match
+/// it, so a poll can skip parsing the events that cannot (perf audit 99).
+/// Built once per poll.
+///
+/// Every subscriber to a typed channel polls the whole bus with a filter
+/// on the channel's name, so most of what each one reads belongs to other
+/// channels.
+#[derive(Debug)]
+pub(crate) enum RawCheck {
+    /// Nothing can be said without parsing.
+    Parse,
+    /// The bytes of one string literal, quotes included.
+    Contains(Box<memchr::memmem::Finder<'static>>),
+    /// Every one of these.
+    All(Vec<RawCheck>),
+    /// At least one of these.
+    Any(Vec<RawCheck>),
+}
+
+impl RawCheck {
+    pub(crate) fn new(filter: &CompiledFilter) -> Self {
+        match filter {
+            CompiledFilter::And(filters) => Self::All(filters.iter().map(Self::new).collect()),
+            CompiledFilter::Or(filters) => Self::Any(filters.iter().map(Self::new).collect()),
+            CompiledFilter::Not(_) => Self::Parse,
+            CompiledFilter::Eq { value, .. } => match value {
+                // A character JSON must escape has no single spelling.
+                JsonValue::String(s)
+                    if !s.chars().any(|c| c == '"' || c == '\\' || c < '\u{20}') =>
+                {
+                    let literal = format!("\"{s}\"");
+                    Self::Contains(Box::new(memchr::memmem::Finder::new(&literal).into_owned()))
+                }
+                _ => Self::Parse,
+            },
+        }
+    }
+
+    /// `false` only if the filter cannot match `raw`, and `raw` looks like
+    /// a whole object or array. Anything else is left to the parser, which
+    /// is what reports a torn or misframed event.
+    pub(crate) fn may_match(&self, raw: &[u8]) -> bool {
+        self.found_in(raw) || !looks_whole(raw) || has_respelling_escape(raw)
+    }
+
+    fn found_in(&self, raw: &[u8]) -> bool {
+        match self {
+            Self::Parse => true,
+            Self::Contains(literal) => literal.find(raw).is_some(),
+            Self::All(checks) => checks.iter().all(|c| c.found_in(raw)),
+            Self::Any(checks) => checks.iter().any(|c| c.found_in(raw)),
+        }
+    }
+}
+
+/// Whether `raw` starts and ends as one JSON object or array does.
+fn looks_whole(raw: &[u8]) -> bool {
+    let raw = raw.trim_ascii();
+    matches!(
+        (raw.first(), raw.last()),
+        (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']'))
+    )
+}
+
+/// Whether `raw` may spell a character some way other than as itself:
+/// `\uXXXX`, or `\/`. The other escapes all stand for a character that
+/// [`RawCheck::new`] leaves to the parser.
+fn has_respelling_escape(raw: &[u8]) -> bool {
+    memchr::memchr_iter(b'\\', raw).any(|i| matches!(raw.get(i + 1), Some(b'u' | b'/')))
+}
+
 impl Filter {
     /// Create an AND filter.
     pub fn and(filters: Vec<Filter>) -> Self {
@@ -394,6 +465,63 @@ mod tests {
 
         // Even number of `Not` wraps → unchanged truth value.
         assert!(result, "depth-256 nested Not over true Eq should be true");
+    }
+
+    /// Audit issue 99: the check on the raw bytes never rules out an event
+    /// the filter matches, however its strings are spelled, and does rule
+    /// out one that has none of them.
+    #[test]
+    fn the_raw_check_never_rules_out_a_match() {
+        let channel = |name: &str| Filter::eq("_channel", json!(name));
+        let filters = [
+            channel("a/b"),
+            channel("é"),
+            channel("say \"hi\"\n"),
+            Filter::eq("n", json!(1)),
+            Filter::not(channel("a/b")),
+            Filter::and(vec![channel("a/b"), Filter::eq("kind", json!("x"))]),
+            Filter::or(vec![channel("a/b"), channel("other")]),
+            Filter::and(vec![]),
+            Filter::or(vec![]),
+        ];
+        let events = [
+            r#"{"_channel":"a/b"}"#,
+            r#"{"_channel":"a\/b","kind":"x"}"#,
+            r#"{"_channel":"\u0061/b","kind":"\u0078"}"#,
+            r#"{"_channel":"a/b","kind":"x","n":1}"#,
+            r#"{"_channel":"é"}"#,
+            r#"{"_channel":"\u00e9"}"#,
+            r#"{"_channel":"say \"hi\"\n"}"#,
+            r#"{"_channel":"other","text":"line\none"}"#,
+            r#"{"_channel":"a/bc","n":1.0}"#,
+            r#"{"n":1}"#,
+            "[]",
+        ];
+        for filter in &filters {
+            let check = RawCheck::new(&filter.compile());
+            for raw in events {
+                let value: JsonValue = serde_json::from_str(raw).unwrap();
+                assert!(
+                    check.may_match(raw.as_bytes()) || !filter.matches(&value),
+                    "{filter:?} matches {raw}, which was ruled out"
+                );
+            }
+        }
+
+        let ruled_out = |filter: &Filter, raw: &str| {
+            !RawCheck::new(&filter.compile()).may_match(raw.as_bytes())
+        };
+        let other = r#"{"_channel":"other","text":"line\none \"a/b\""}"#;
+        assert!(ruled_out(&channel("a/b"), other), "escapes in the text");
+        assert!(ruled_out(&channel("a/b"), r#"{"_channel":"a/bc"}"#));
+        assert!(ruled_out(&filters[5], r#"{"_channel":"a/b","kind":"y"}"#));
+        assert!(ruled_out(&filters[6], r#"{"_channel":"third"}"#));
+        assert!(!ruled_out(&filters[6], other));
+
+        // Left to the parser, which reports them.
+        for torn in [r#"{"_channel":"oth"#, "", "\u{1}\u{2}", "7"] {
+            assert!(!ruled_out(&channel("a/b"), torn), "{torn:?}");
+        }
     }
 
     #[test]

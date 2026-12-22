@@ -292,6 +292,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # Zero-copy bytes
 bytes = "1"
+# Substring search over raw events, ahead of a filtered poll's JSON parse.
+memchr = "2"
 
 # Timestamp generation
 quanta = "0.13"

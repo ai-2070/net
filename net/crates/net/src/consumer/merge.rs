@@ -20,7 +20,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{Adapter, ShardPollResult};
-use crate::consumer::filter::{CompiledFilter, Filter};
+use crate::consumer::filter::{CompiledFilter, Filter, RawCheck};
 use crate::error::{AdapterError, ConsumerError};
 use crate::event::StoredEvent;
 
@@ -569,7 +569,18 @@ pub const PER_SHARD_FETCH_CAP: usize = 10_000;
 /// Takes a [`CompiledFilter`] rather than a [`Filter`] so the dot-path
 /// split + per-segment integer parse happens once per poll, not once
 /// per event — see perf #15 / #16.
-fn event_matches_filter(event: &StoredEvent, filter: &CompiledFilter) -> bool {
+///
+/// An event `raw_check` rules out is dropped without being parsed. One
+/// that does not look like whole JSON is never ruled out, so torn and
+/// misframed events are still reported here.
+fn event_matches_filter(
+    event: &StoredEvent,
+    filter: &CompiledFilter,
+    raw_check: &RawCheck,
+) -> bool {
+    if !raw_check.may_match(&event.raw) {
+        return false;
+    }
     match event.parse() {
         Ok(value) => filter.matches(&value),
         Err(e) => {
@@ -991,16 +1002,16 @@ impl PollMerger {
         // advancing past every fetched event, that meant matching
         // events on un-inspected shards were silently lost. The fix
         // uses a single full `retain` pass for both ordering modes;
-        // the `lazy parse` micro-optimization is gone, but per-event
-        // filter-matching is cheap and consistent semantics with the
-        // sort path is worth more than parse-skip on over-fetches.
+        // every fetched event goes through the same check, which parses
+        // only those whose bytes the filter could match.
         if let Some(filter) = &request.filter {
             // Compile once per poll — pre-splits every dot-path and
             // pre-parses each segment's integer form. Pre-fix this
             // work happened on every event in the retain loop
             // (perf #15 / #16).
             let compiled = filter.compile();
-            all_events.retain(|e| event_matches_filter(e, &compiled));
+            let raw_check = RawCheck::new(&compiled);
+            all_events.retain(|e| event_matches_filter(e, &compiled, &raw_check));
         }
 
         // Apply ordering

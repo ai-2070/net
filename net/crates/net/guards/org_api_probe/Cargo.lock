@@ -880,6 +880,7 @@ dependencies = [
  "hex",
  "libc",
  "lru 0.19.2",
+ "memchr",
  "net-mesh-wire",
  "parking_lot 0.13.0",
  "postcard",
