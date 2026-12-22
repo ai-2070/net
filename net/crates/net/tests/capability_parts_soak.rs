@@ -1015,6 +1015,16 @@ async fn soak_signing_and_union_rebuild_extremes() {
     let t = Instant::now();
     store.flush(&fold, now());
     let one_more = t.elapsed();
+    // A keep-alive that changed nothing moves the union's expiry in place.
+    let t = Instant::now();
+    assert!(store.refresh(origin, 1, 1, expiry + 150) > 8_000);
+    let renewed = store.flush(&fold, now());
+    let keep_alive = t.elapsed();
+    assert_eq!((renewed.renewed, renewed.rebuilt), (1, 0));
+    println!(
+        "SOAK keep-alive 8192-entries: renew_us={}",
+        keep_alive.as_micros()
+    );
     println!(
         "SOAK rebuild 8191-entries: first_rebuild_ms={} rebuild_after_one_change_ms={} \
          worst_case_cpu_share_at_20_rebuilds_per_s={:.1}%",

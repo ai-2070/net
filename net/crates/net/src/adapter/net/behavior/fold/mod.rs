@@ -568,6 +568,40 @@ impl<K: FoldKind> Fold<K> {
         }
     }
 
+    /// Renew the entry at `key` as it is: what [`Self::apply`] does with
+    /// the next generation of an unchanged payload, without building,
+    /// validating and comparing that payload. Applies only to `node_id`'s
+    /// entry of exactly `generation`, and returns the new generation;
+    /// `None`, with nothing changed, when another writer replaced or
+    /// removed it.
+    ///
+    /// No audit event: a renewal has no second payload to report. The one
+    /// caller's fold (capabilities) audits no replacement.
+    pub(crate) fn renew(
+        &self,
+        key: &K::Key,
+        node_id: NodeId,
+        generation: u64,
+        ttl: Duration,
+    ) -> Option<u64> {
+        let mut state = self.state.write();
+        let entry = state
+            .entries
+            .get_mut(key)
+            .filter(|entry| entry.node_id == node_id && entry.generation == generation)?;
+        let now = Instant::now();
+        entry.generation = generation.saturating_add(1);
+        entry.received_at = now;
+        entry.expires_at = now.checked_add(ttl).unwrap_or(now);
+        let (renewed, expiry_node, deadline) =
+            (entry.generation, entry.expiry_node, entry.expires_at);
+        state.reschedule(expiry_node, deadline);
+        state.attach_key(node_id, key.clone());
+        self.metrics.on_replace();
+        self.signal_refreshed();
+        Some(renewed)
+    }
+
     /// Run a query against the fold's state + secondary index.
     /// Read-only; multiple queries can execute concurrently
     /// (both locks are read-acquired).

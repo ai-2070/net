@@ -1039,6 +1039,7 @@ A set that fits one packet is still carried by the whole-set `0x0C00` copy. A se
    - What `catch_up`, `full_era` and `lookup` hand out is therefore unexpired while the origin keeps announcing.
    - Nothing renewed is broadcast, and no peer's `SentMark` moves.
    - New counters: `EmitCounters::parts_renewed`, and `CapabilityPartStats::parts_renewed` in the core.
+   - *Since perf audit 106 (2026-12-22):* the re-signing is no longer part of `make_refresh`. `PartEmitter::renew_held` does it, once per keep-alive at most, when the node is about to hand parts out: a peer that lacks some of the era, or a `Want` for it. The org plane still renews at each keep-alive, since it re-seals every held part then.
 2. **A relay never sends a cached part past its own expiry, and fetches an unexpired copy instead** (pull-through).
    - **What it holds.** `PartCache` keeps each part's signed expiry. `lookup` returns the unexpired parts and the numbers of the expired ones. `replay` withholds expired parts, an expired refresh included, and names their revisions.
    - **The answer.** A `Want` that finds no unexpired copy is answered `NotHeld`, so the asker moves to its next source.

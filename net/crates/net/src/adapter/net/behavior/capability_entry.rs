@@ -1367,6 +1367,8 @@ pub struct EntryStoreCounters {
     pub stale: u64,
     /// Union rebuilds.
     pub rebuilds: u64,
+    /// Unions whose expiry a refresh moved without a rebuild.
+    pub renewals: u64,
     /// Unions the fold refused (its tag dictionary budget, or its expiry
     /// index full); the previous union stays.
     pub union_refusals: u64,
@@ -1382,6 +1384,8 @@ pub struct FlushReport {
     pub rebuilt: usize,
     /// Changed origins left for a later flush by the rebuild window.
     pub deferred: usize,
+    /// Origins whose installed union only had its expiry moved.
+    pub renewed: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1429,6 +1433,20 @@ impl OriginEntries {
             && self.visible.is_empty()
     }
 
+    /// How long the origin's union lives from `now_secs` on: until the
+    /// latest expiry of its entries, and at least a second.
+    fn ttl_secs(&self, now_secs: u64) -> u32 {
+        self.entries
+            .values()
+            .map(|held| held.assertion.expiry)
+            .max()
+            .map_or(1, |latest| {
+                latest
+                    .saturating_sub(now_secs)
+                    .clamp(1, u64::from(u32::MAX)) as u32
+            })
+    }
+
     fn has_node(&self) -> bool {
         self.entries.contains_key(&(EntryKind::NODE, String::new()))
     }
@@ -1473,6 +1491,10 @@ pub struct EntryStore {
     origins: HashMap<NodeId, OriginEntries>,
     /// The origins changed since their union was last rebuilt.
     dirty: HashSet<NodeId>,
+    /// The origins whose entries a refresh extended since the last flush.
+    /// One that is not also in `dirty` has the union it had: its fold
+    /// entry is renewed in place.
+    extended: HashSet<NodeId>,
     changes: Vec<EntryChange>,
     counters: EntryStoreCounters,
 }
@@ -1489,6 +1511,7 @@ impl EntryStore {
             limits,
             origins: HashMap::new(),
             dirty: HashSet::new(),
+            extended: HashSet::new(),
             changes: Vec::new(),
             counters: EntryStoreCounters::default(),
         }
@@ -1743,7 +1766,7 @@ impl EntryStore {
             }
         }
         if extended > 0 {
-            self.dirty.insert(origin);
+            self.extended.insert(origin);
         }
         extended
     }
@@ -1857,9 +1880,13 @@ impl EntryStore {
     }
 
     /// The earliest monotonic millisecond at which [`Self::flush`] has
-    /// work: `Some(0)` for a changed origin never rebuilt, the end of its
-    /// rebuild window otherwise; `None` when nothing has changed.
+    /// work: `Some(0)` for a changed origin never rebuilt or one a refresh
+    /// extended, the end of its rebuild window otherwise; `None` when
+    /// nothing has changed.
     pub fn next_flush_at(&self) -> Option<u64> {
+        if !self.extended.is_empty() {
+            return Some(0);
+        }
         self.dirty
             .iter()
             .filter_map(|origin| self.origins.get(origin))
@@ -1881,6 +1908,9 @@ impl EntryStore {
     /// [`EntryStoreLimits::rebuild_window_ms`]; the first rebuild of a
     /// changed origin is immediate, so a positive query sees an origin's
     /// first entries without waiting.
+    ///
+    /// An origin that a refresh extended and nothing else changed is not
+    /// rebuilt: its union stays as installed, and only its expiry moves.
     pub fn flush(&mut self, fold: &Fold<CapabilityFold>, now: Now) -> FlushReport {
         self.flush_due(fold, now).0
     }
@@ -1893,6 +1923,17 @@ impl EntryStore {
     ) -> (FlushReport, Vec<NodeId>) {
         let window = self.limits.rebuild_window_ms;
         let mut report = FlushReport::default();
+        for origin in std::mem::take(&mut self.extended) {
+            // A changed origin's rebuild takes the new expiry itself.
+            if self.dirty.contains(&origin) {
+                continue;
+            }
+            if self.renew(fold, origin, now) {
+                report.renewed += 1;
+            } else {
+                self.dirty.insert(origin);
+            }
+        }
         let mut due: Vec<NodeId> = Vec::new();
         for origin in &self.dirty {
             let last_rebuild_ms = self.origins.get(origin).and_then(|s| s.last_rebuild_ms);
@@ -1917,6 +1958,28 @@ impl EntryStore {
             }
         }
         (report, due)
+    }
+
+    /// Move the expiry of `origin`'s installed union to what its entries
+    /// now assert. `false` when the fold no longer holds the union this
+    /// store installed (it lapsed, or a whole-set entry took its place),
+    /// which only a rebuild puts back.
+    fn renew(&mut self, fold: &Fold<CapabilityFold>, origin: NodeId, now: Now) -> bool {
+        let Some(state) = self.origins.get_mut(&origin) else {
+            return true;
+        };
+        if !state.installed {
+            return false;
+        }
+        let ttl = std::time::Duration::from_secs(u64::from(state.ttl_secs(now.unix_ms / 1_000)));
+        match fold.renew(&(0, origin), origin, state.installed_generation, ttl) {
+            Some(generation) => {
+                state.installed_generation = generation;
+                self.counters.renewals += 1;
+                true
+            }
+            None => false,
+        }
     }
 
     fn rebuild(&mut self, fold: &Fold<CapabilityFold>, origin: NodeId, now: Now) {
@@ -1947,15 +2010,7 @@ impl EntryStore {
                 !state.is_complete(),
             );
             let now_secs = now.unix_ms / 1_000;
-            let latest_expiry = state
-                .entries
-                .values()
-                .map(|held| held.assertion.expiry)
-                .max()
-                .unwrap_or(now_secs);
-            let ttl = latest_expiry
-                .saturating_sub(now_secs)
-                .clamp(1, u64::from(u32::MAX));
+            let ttl = state.ttl_secs(now_secs);
             let generation = fold
                 .with_state(|s| s.get(&(0, origin)).map(|e| e.generation))
                 .map_or(1, |g| g.saturating_add(1));
@@ -1966,7 +2021,7 @@ impl EntryStore {
                 generation,
                 EnvelopeMeta {
                     announced_at: now.unix_ms.saturating_mul(1_000),
-                    ttl_secs: Some(ttl as u32),
+                    ttl_secs: Some(ttl),
                     flags: 0,
                 },
                 membership,

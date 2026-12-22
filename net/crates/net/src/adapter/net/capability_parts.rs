@@ -49,8 +49,9 @@
 //!   this node's own parts come from the [`emit::PartEmitter`] it holds
 //!   here, which keeps the current era's parts so the node answers `Want`s
 //!   for them and replays a beacon of them to late attachers (the relay
-//!   cache never holds a node's own parts). The emitter renews them at
-//!   each keep-alive, so they never expire while the node announces.
+//!   cache never holds a node's own parts). They are renewed to the
+//!   latest keep-alive's expiry before they are handed out, so none a
+//!   peer is given has expired while the node announces.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -332,9 +333,9 @@ pub struct CapabilityPartStats {
     pub revisions_emitted: u64,
     /// Refresh (keep-alive) parts this node emitted.
     pub refreshes_emitted: u64,
-    /// This node's own held parts re-signed at its keep-alives, so none
-    /// it hands out has expired (review after v0.48; also counted in
-    /// `parts_signed`).
+    /// This node's own held parts re-signed with its latest keep-alive's
+    /// expiry before being handed out, so none has expired (review after
+    /// v0.48; also counted in `parts_signed`).
     pub parts_renewed: u64,
     /// This node's own parts sent, one count per part per link
     /// (broadcast, session push, replay beacon).
@@ -970,7 +971,7 @@ pub(super) struct Housekeeping {
     /// Unions of changed origins that are direct session speakers, for
     /// the `peer_subnets` binding.
     pub(super) direct_unions: Vec<(u64, CapabilitySet)>,
-    /// Whether any union was rebuilt.
+    /// Whether any union was rebuilt, or renewed by a refresh.
     pub(super) rebuilt: bool,
 }
 
@@ -1199,6 +1200,14 @@ fn relayed_copy(bytes: &Bytes) -> Bytes {
     Bytes::from(out)
 }
 
+/// Renew `own`'s held parts. A failure (never, for parts it signed) leaves
+/// them as first signed: receivers may refuse them as expired.
+fn renew_held(own: &mut emit::PartEmitter, sign: emit::Signer<'_>) {
+    if let Err(e) = own.renew_held(sign) {
+        tracing::warn!(error = %e, "capability parts: renewing the own era failed");
+    }
+}
+
 impl CapabilityParts {
     /// The plane with the decided budgets.
     pub(crate) fn new() -> Self {
@@ -1300,13 +1309,24 @@ impl CapabilityParts {
     /// verified one part (decision 11), and saw an incomplete set until a
     /// `Want` round repaired it (the leaf's twin of this fix landed in
     /// #1615's review).
-    pub(super) fn own_parts_for(&self, peer: u64, session: u64) -> Vec<Bytes> {
-        let own = self.own.lock();
+    ///
+    /// `sign` renews the era's parts first if a peer that lacks some is
+    /// given them ([`emit::PartEmitter::renew_held`]).
+    pub(super) fn own_parts_for(
+        &self,
+        peer: u64,
+        session: u64,
+        sign: emit::Signer<'_>,
+    ) -> Vec<Bytes> {
+        let mut own = self.own.lock();
         let mut marks = self.own_marks.lock();
         let given = marks
             .get(&peer)
             .filter(|(given_on, _)| *given_on == session)
             .map(|(_, mark)| *mark);
+        if given.map(|mark| (mark.era, mark.revision)) != own.current() {
+            renew_held(&mut own, sign);
+        }
         let (parts, mark) = own.catch_up(given);
         match mark {
             Some(mark) => {
@@ -1317,6 +1337,18 @@ impl CapabilityParts {
             }
         }
         parts
+    }
+
+    /// Before [`Self::serve`]: if `want` names this node's own current era,
+    /// renew its parts, so the answer holds none past its expiry.
+    pub(super) fn renew_own_for(&self, want: &Want, sign: emit::Signer<'_>) {
+        let mut own = self.own.lock();
+        if own.origin() == Some(want.target.origin)
+            && own.scope() == want.target.scope
+            && own.current().is_some_and(|(era, _)| era == want.target.era)
+        {
+            renew_held(&mut own, sign);
+        }
     }
 
     /// Forget the own-era marks of every peer `is_peer` no longer names.
@@ -1773,8 +1805,8 @@ impl CapabilityParts {
             .next_flush_at()
             .is_some_and(|at| at <= now.mono_ms)
         {
-            let (_, rebuilt) = inner.store.flush_due(fold, now);
-            out.rebuilt = !rebuilt.is_empty();
+            let (report, rebuilt) = inner.store.flush_due(fold, now);
+            out.rebuilt = report.rebuilt + report.renewed > 0;
             let owners = rebuilt.iter().filter_map(|o| inner.owners.get(o));
             out.owners = owners.cloned().collect();
         }
@@ -2581,6 +2613,8 @@ impl MeshNode {
                 #[cfg(not(feature = "webrtc"))]
                 let may_reach = |_: &Tenant| true;
                 let has_session = |node: u64| ctx.peers.contains_key(&node);
+                let identity = &ctx.signing_identity;
+                parts.renew_own_for(&want, &|message| identity.sign(message).to_bytes());
                 let (served, pulls) = parts.serve(from_node, &want, now, &may_reach, &has_session);
                 Self::send_pulls(ctx, pulls);
                 let answer = match served {

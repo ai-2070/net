@@ -506,6 +506,7 @@ impl Member {
             )
             .expect("sync");
         assert_eq!(emitted, Emitted::Refresh);
+        self.emitter.renew_held(&sign).expect("renew");
         self.emitter
             .full_era()
             .into_iter()

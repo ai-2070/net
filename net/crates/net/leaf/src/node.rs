@@ -3486,9 +3486,14 @@ impl LeafNode {
         // What THIS peer lacks of the era (review of #1615): the emitter's
         // broadcast cursor is shared by every peer, so a second anchor, or
         // a new session after a reconnect, got only a diff or nothing.
-        let (parts, mark) = self
-            .part_emitter
-            .catch_up(self.part_marks.get(&peer).copied());
+        let given = self.part_marks.get(&peer).copied();
+        if given.map(|mark| (mark.era, mark.revision)) != self.part_emitter.current() {
+            // It is given parts of the era: renew them first.
+            self.part_emitter
+                .renew_held(&sign)
+                .map_err(|e| LeafError::Wire(format!("capability parts: {e}")))?;
+        }
+        let (parts, mark) = self.part_emitter.catch_up(given);
         match mark {
             Some(mark) => {
                 self.part_marks.insert(peer, mark);
@@ -3653,6 +3658,13 @@ impl LeafNode {
             return;
         }
         let at = self.parts_now(now);
+        if self.part_emitter.current().map(|(era, _)| era) == Some(want.target.era) {
+            let identity = &self.identity;
+            let sign = |message: &[u8]| identity.entity().sign(message);
+            if self.part_emitter.renew_held(&sign).is_err() {
+                return;
+            }
+        }
         let answer = self.part_emitter.lookup(&want);
         let budget = self
             .part_serve_budget

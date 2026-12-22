@@ -53963,6 +53963,7 @@ impl MeshNode {
         // era — the whole era to a peer that has had none of it on its
         // current session, else the revisions and refresh since what it
         // was last given ([`capability_parts::CapabilityParts::own_parts_for`]).
+        let sign = |message: &[u8]| self.identity.sign(message).to_bytes();
         #[allow(clippy::type_complexity)]
         let sends: Vec<(u64, Vec<Bytes>, Vec<_>)> = if self.config.capability_parts {
             let live: std::collections::HashSet<u64> =
@@ -53977,7 +53978,7 @@ impl MeshNode {
                 .map(|&(node_id, session)| {
                     (
                         node_id,
-                        self.capability_parts.own_parts_for(node_id, session),
+                        self.capability_parts.own_parts_for(node_id, session, &sign),
                         self.capability_parts.org().own_for(node_id, session),
                     )
                 })
@@ -57167,9 +57168,11 @@ impl MeshNode {
             .peers
             .get(&peer_node_id)
             .map(|p| p.value().session.session_id());
+        let sign = |message: &[u8]| self.identity.sign(message).to_bytes();
         let (parts, org) = match session {
             Some(session) if self.config.capability_parts => (
-                self.capability_parts.own_parts_for(peer_node_id, session),
+                self.capability_parts
+                    .own_parts_for(peer_node_id, session, &sign),
                 self.capability_parts.org().own_for(peer_node_id, session),
             ),
             _ => (Vec::new(), Vec::new()),
