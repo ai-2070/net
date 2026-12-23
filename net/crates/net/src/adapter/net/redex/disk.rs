@@ -921,6 +921,16 @@ impl DiskSegment {
         gen_dir(&self.dir, self.live_gen.load(Ordering::Acquire))
     }
 
+    /// `len` bytes of the payload file at `offset`.
+    #[cfg(feature = "dataforts")]
+    pub(super) fn read_payload_at(&self, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
+        let mut dat = File::open(self.live_gen_path("dat"))?;
+        dat.seek(SeekFrom::Start(offset))?;
+        let mut payload = vec![0; len as usize];
+        dat.read_exact(&mut payload)?;
+        Ok(payload)
+    }
+
     fn rollback_truncate(&self, file_name: &str, target_len: u64) {
         let path = self.live_gen_path(file_name);
         match OpenOptions::new().write(true).open(&path) {
