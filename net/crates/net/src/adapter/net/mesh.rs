@@ -39664,8 +39664,11 @@ impl MeshNode {
                                             dead_peer_timeout
                                         }
                                     };
-                                    info.session
-                                        .is_timed_out(timeout)
+                                    // By what the peer SENT. The session's
+                                    // activity clock also counts our own
+                                    // sends, and announcements go to failed
+                                    // peers too, so it never ran out.
+                                    (!info.session.heard_within(timeout))
                                         .then(|| info.session.session_id())
                                 }
                                 None => None,
