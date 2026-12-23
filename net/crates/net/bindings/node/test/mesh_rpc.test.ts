@@ -553,6 +553,33 @@ describe('TypedMeshRpc JSON codec', () => {
 // ============================================================================
 
 describe('HedgePolicy', () => {
+  const hedged = (call: (target: bigint) => Promise<Buffer>) =>
+    new TypedMeshRpc({ call } as unknown as RawMeshRpc).callWithHedgeTo(
+      [1n, 2n],
+      'svc',
+      {},
+      undefined,
+      new HedgePolicy({ hedges: 1, delayMs: 5 }),
+    )
+
+  it('returns the backup answer without waiting for a stuck primary', async () => {
+    const answer = await hedged((target) =>
+      target === 1n
+        ? new Promise<Buffer>(() => {})
+        : Promise.resolve(Buffer.from('"backup"')),
+    )
+    expect(answer).toBe('backup')
+  })
+
+  it('surfaces the primary error when every target fails', async () => {
+    await expect(
+      hedged(async (target) => {
+        if (target === 1n) await new Promise((r) => setTimeout(r, 30))
+        throw new Error(`failed ${target}`)
+      }),
+    ).rejects.toThrow('failed 1')
+  })
+
   it('clamps hedges and delayMs to >= 0', () => {
     const p = new HedgePolicy({ hedges: -1, delayMs: -100 })
     expect(p.hedges).toBe(0)

@@ -2314,9 +2314,13 @@ def run_hedge(
     selected = list(targets[:fanout])
     results: list[tuple[bool, Any]] = [(False, None)] * fanout
     done_event = threading.Event()
+    # Set with the first success, or when the last target has failed.
+    settled = threading.Event()
+    running = fanout
     lock = threading.Lock()
 
     def worker(idx: int, target: int) -> None:
+        nonlocal running
         if idx > 0:
             # Stagger the hedge fires.
             if done_event.wait(timeout=(policy.delay_ms * idx) / 1000.0):
@@ -2327,9 +2331,13 @@ def run_hedge(
                 if not done_event.is_set():
                     results[idx] = (True, value)
                     done_event.set()
+                    settled.set()
         except BaseException as e:
             with lock:
                 results[idx] = (False, e)
+                running -= 1
+                if running == 0:
+                    settled.set()
 
     threads = [
         threading.Thread(target=worker, args=(i, t), daemon=True)
@@ -2338,16 +2346,18 @@ def run_hedge(
     for t in threads:
         t.start()
 
-    # Wait for either the winner OR every thread to settle.
-    for t in threads:
-        t.join()
+    # Not for every thread: a slow target would hold back the answer that
+    # hedging got from a fast one. The losers finish on their own.
+    settled.wait()
+    with lock:
+        outcome = list(results)
 
     # First successful result wins (we set done_event under lock).
-    for ok, value in results:
+    for ok, value in outcome:
         if ok:
             return value
     # All failed — surface the primary's error deterministically.
-    for ok, value in results:
+    for ok, value in outcome:
         if not ok and isinstance(value, BaseException):
             raise value
     # Defensive — `targets` was non-empty so at least one slot

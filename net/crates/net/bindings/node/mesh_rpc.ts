@@ -2383,45 +2383,29 @@ async function runHedge<T>(
   // Cap hedges to the available targets (primary + N-1 hedges).
   const fanout = Math.min(targets.length, 1 + policy.hedges)
   const errors: Array<unknown> = new Array(fanout).fill(undefined)
-  let resolved = false
-  let firstOk: T | null = null
-  let okIndex = -1
-  // Each launch is a Promise that either:
-  //  - resolves with { ok: true, value } if op succeeds AND we're first
-  //  - resolves with { idx, err } if op fails
-  //  - never resolves if a previous launch already won
-  const launches: Array<Promise<unknown>> = []
-  for (let i = 0; i < fanout; i++) {
-    const idx = i
-    launches.push(
-      (async () => {
-        if (idx > 0) await sleep(policy.delayMs * idx)
-        if (resolved) return { idx, err: null, skipped: true }
-        try {
-          const value = await op(targets[idx])
-          if (!resolved) {
-            resolved = true
-            firstOk = value
-            okIndex = idx
-          }
-          return { idx, err: null, value }
-        } catch (e) {
-          errors[idx] = e
-          return { idx, err: e }
-        }
-      })(),
-    )
-  }
-  await Promise.all(launches)
-  if (okIndex >= 0) return firstOk as T
-  // All failed — surface the primary's error (or the lowest-
-  // indexed defined error). Deterministic across runs.
-  for (let i = 0; i < errors.length; i++) {
-    if (errors[i] !== undefined) throw errors[i]
-  }
-  // Shouldn't reach here, but defend against a fanout = 0 edge
-  // case that slipped past the cap above.
-  throw new Error('nrpc:hedge: drained with no error captured (bug)')
+  return await new Promise<T>((resolve, reject) => {
+    let settled = false
+    let running = fanout
+    const launch = async (idx: number): Promise<void> => {
+      if (idx > 0) await sleep(policy.delayMs * idx)
+      // A launch whose turn comes after the winner never calls.
+      if (settled) return
+      try {
+        const value = await op(targets[idx])
+        // The first success answers the caller at once. The calls still
+        // out are left to finish, and their outcomes are ignored.
+        settled = true
+        resolve(value)
+      } catch (e) {
+        errors[idx] = e
+        running -= 1
+        // All failed: the lowest-indexed error, whichever came last, so
+        // the outcome is the same across runs.
+        if (running === 0) reject(errors[0])
+      }
+    }
+    for (let idx = 0; idx < fanout; idx++) void launch(idx)
+  })
 }
 
 // ============================================================================

@@ -348,6 +348,24 @@ def test_hedge_first_success_wins() -> None:
     assert result == "ok-10"  # smallest target sleeps shortest
 
 
+def test_hedge_does_not_wait_for_a_slow_primary() -> None:
+    """The backup's answer is returned when it arrives, not when the slow
+    primary it was hedging against finally finishes."""
+    release = threading.Event()
+
+    def op(target: int) -> str:
+        if target == 1:
+            release.wait(timeout=10)
+        return f"ok-{target}"
+
+    started = time.monotonic()
+    try:
+        assert run_hedge(HedgePolicy(delay_ms=10, hedges=1), [1, 2], op) == "ok-2"
+        assert time.monotonic() - started < 5
+    finally:
+        release.set()
+
+
 def test_hedge_all_failing_surfaces_primary_error_deterministically() -> None:
     """When every target raises, the surfaced exception is the
     primary's (target index 0) regardless of completion order.
