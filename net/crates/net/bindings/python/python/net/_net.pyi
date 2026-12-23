@@ -3029,7 +3029,8 @@ class DaemonRuntime:
         opts: Dict[str, Any],
     ) -> MigrationHandle:
         """``start_migration`` with options: ``transport_identity`` (bool),
-        ``retry_not_ready_ms`` (int)."""
+        ``retry_not_ready_ms`` (int), ``progress_timeout_ms`` (int, greater
+        than 0)."""
         ...
     def expect_migration(
         self,

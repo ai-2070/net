@@ -1048,6 +1048,11 @@ pub struct MigrationOptsJs {
     /// Default 30_000 (30 s). Pass `0` to disable retry — the
     /// first `NotReady` surfaces as a terminal failure.
     pub retry_not_ready_ms: Option<BigInt>,
+    /// How long the migration may go without progress before it
+    /// fails, in milliseconds. Default 60_000 (60 s); must be
+    /// greater than 0. A daemon whose restore takes longer needs
+    /// more.
+    pub progress_timeout_ms: Option<BigInt>,
 }
 
 impl MigrationOptsJs {
@@ -1066,6 +1071,13 @@ impl MigrationOptsJs {
             } else {
                 Some(std::time::Duration::from_millis(ms))
             };
+        }
+        if let Some(ms_bi) = self.progress_timeout_ms {
+            let ms = daemon_bigint_u64("opts.progressTimeoutMs", ms_bi)?;
+            if ms == 0 {
+                return Err(daemon_err("opts.progressTimeoutMs must be greater than 0"));
+            }
+            opts.progress_timeout = std::time::Duration::from_millis(ms);
         }
         Ok(opts)
     }

@@ -10,7 +10,7 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 221 | 105 | 122 |
+| `net.go.h` | 222 | 105 | 122 |
 | `net.h` | 43 | 28 | 34 |
 | `net_cortex.h` | 117 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
@@ -115,6 +115,7 @@ both.
 | `net_compute_standby_group_standby_count` | – | – | – |
 | `net_compute_standby_group_sync_standbys` | – | – | – |
 | `net_compute_start_migration` | – | – | – |
+| `net_compute_start_migration_with_progress_timeout` | – | – | – |
 | `net_compute_unregister_placement_filter` | – | – | – |
 | `net_delegate_token` | – | – | – |
 | `net_dir_manifest_read` | transfer | – | – |

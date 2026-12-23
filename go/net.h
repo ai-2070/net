@@ -1627,6 +1627,20 @@ int                     net_compute_start_migration(
     net_compute_migration_handle_t** out_handle,
     char** err_out);
 
+/* net_compute_start_migration with a limit on how long the migration may
+ * go without progress before it fails. `progress_timeout_ms`: 0 keeps the
+ * default (60000). A daemon whose restore takes longer needs more. */
+int                     net_compute_start_migration_with_progress_timeout(
+    net_compute_runtime_t* runtime,
+    uint64_t origin_hash,
+    uint64_t source_node,
+    uint64_t target_node,
+    uint8_t transport_identity,
+    uint64_t retry_not_ready_ms,
+    uint64_t progress_timeout_ms,
+    net_compute_migration_handle_t** out_handle,
+    char** err_out);
+
 /* Declare that a migration will land on this node for
  * `origin_hash`. Uses the snapshot's envelope to supply the
  * keypair. */

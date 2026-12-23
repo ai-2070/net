@@ -240,6 +240,38 @@ impl PyCausalEvent {
 // DaemonHostConfig — Python dict → core config
 // =========================================================================
 
+/// The options dict of `start_migration_with`, for both runtimes.
+///
+/// Conversion errors go through `daemon_err`, so a bad value raises a
+/// `daemon:`-prefixed error that classifies as `DaemonError` rather than a raw
+/// PyO3 `TypeError`.
+fn migration_opts_from_dict(opts: &Bound<'_, PyDict>) -> PyResult<MigrationOpts> {
+    let millis = |key: &str| -> PyResult<Option<u64>> {
+        opts.get_item(key)?
+            .map(|v| {
+                v.extract()
+                    .map_err(|e| daemon_err(format!("{key} must be non-negative int: {e}")))
+            })
+            .transpose()
+    };
+    let mut out = MigrationOpts::default();
+    if let Some(v) = opts.get_item("transport_identity")? {
+        out.transport_identity = v
+            .extract()
+            .map_err(|e| daemon_err(format!("transport_identity must be bool: {e}")))?;
+    }
+    if let Some(ms) = millis("retry_not_ready_ms")? {
+        out.retry_not_ready = (ms != 0).then(|| std::time::Duration::from_millis(ms));
+    }
+    if let Some(ms) = millis("progress_timeout_ms")? {
+        if ms == 0 {
+            return Err(daemon_err("progress_timeout_ms must be greater than 0"));
+        }
+        out.progress_timeout = std::time::Duration::from_millis(ms);
+    }
+    Ok(out)
+}
+
 /// Parse an optional Python dict into a core `DaemonHostConfig`.
 /// Keys: `auto_snapshot_interval` (int), `max_log_entries` (int).
 /// Unknown keys are ignored; missing keys take core defaults.
@@ -671,7 +703,8 @@ impl PyDaemonRuntime {
     }
 
     /// `start_migration` with caller-supplied options. Keys:
-    /// `transport_identity` (bool), `retry_not_ready_ms` (int).
+    /// `transport_identity` (bool), `retry_not_ready_ms` (int),
+    /// `progress_timeout_ms` (int, greater than 0).
     #[pyo3(signature = (origin_hash, source_node, target_node, opts))]
     fn start_migration_with(
         &self,
@@ -681,29 +714,7 @@ impl PyDaemonRuntime {
         target_node: u64,
         opts: &Bound<'_, PyDict>,
     ) -> PyResult<PyMigrationHandle> {
-        let mut sdk_opts = MigrationOpts::default();
-        if let Some(v) = opts.get_item("transport_identity")? {
-            // Route the conversion error through `daemon_err` so an
-            // invalid value (e.g. a string instead of a bool) raises
-            // a `daemon:`-prefixed error that the SDK side classifies
-            // as `DaemonError`, rather than a raw PyO3 TypeError that
-            // bypasses the typed-error convention.
-            sdk_opts.transport_identity = v
-                .extract()
-                .map_err(|e| daemon_err(format!("transport_identity must be bool: {e}")))?;
-        }
-        if let Some(v) = opts.get_item("retry_not_ready_ms")? {
-            // Same prefix-preservation rationale as the
-            // `transport_identity` branch above.
-            let ms: u64 = v.extract().map_err(|e| {
-                daemon_err(format!("retry_not_ready_ms must be non-negative int: {e}"))
-            })?;
-            sdk_opts.retry_not_ready = if ms == 0 {
-                None
-            } else {
-                Some(std::time::Duration::from_millis(ms))
-            };
-        }
+        let sdk_opts = migration_opts_from_dict(opts)?;
         let runtime = self.runtime.clone();
         let inner = self.inner.clone();
         let handle = py.detach(move || {
@@ -1599,22 +1610,7 @@ impl PyAsyncDaemonRuntime {
         target_node: u64,
         opts: &Bound<'py, PyDict>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut sdk_opts = MigrationOpts::default();
-        if let Some(v) = opts.get_item("transport_identity")? {
-            sdk_opts.transport_identity = v
-                .extract()
-                .map_err(|e| daemon_err(format!("transport_identity must be bool: {e}")))?;
-        }
-        if let Some(v) = opts.get_item("retry_not_ready_ms")? {
-            let ms: u64 = v.extract().map_err(|e| {
-                daemon_err(format!("retry_not_ready_ms must be non-negative int: {e}"))
-            })?;
-            sdk_opts.retry_not_ready = if ms == 0 {
-                None
-            } else {
-                Some(std::time::Duration::from_millis(ms))
-            };
-        }
+        let sdk_opts = migration_opts_from_dict(opts)?;
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let handle = inner
