@@ -437,14 +437,19 @@ impl RpcHandler for WrapInvokeHandler {
         //     JSON-RPC error) is ERR_UPSTREAM; a tool-level `is_error`
         //     result is ERR_TOOL — kept distinct so the caller can tell
         //     "unreachable" from "the tool refused".
-        let result = self
-            .invoker
-            .call_tool(&self.tool, arguments)
-            .await
-            .map_err(|e| RpcHandlerError::Application {
-                code: ERR_UPSTREAM,
-                message: e.to_string(),
-            })?;
+        //     A caller that cancels, or whose wait ended, drops the call,
+        //     which the stdio client passes on to the server. Nobody reads
+        //     the answer then.
+        let called = tokio::select! {
+            called = self.invoker.call_tool(&self.tool, arguments) => called,
+            () = ctx.cancellation.cancelled() => {
+                return Err(RpcHandlerError::Internal("the call was cancelled".into()));
+            }
+        };
+        let result = called.map_err(|e| RpcHandlerError::Application {
+            code: ERR_UPSTREAM,
+            message: e.to_string(),
+        })?;
 
         // [6] Encode the result. Do it per-branch: a tool-level error returns
         //     the full structured result as the ERR_TOOL body via
