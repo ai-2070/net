@@ -2,12 +2,11 @@
 //! re-flood, retraction, and serving from the org part cache. The
 //! end-to-end witnesses over real UDP are `tests/capability_org_parts.rs`.
 
-use std::cell::Cell;
-
 use super::*;
 use crate::adapter::net::behavior::org::{OrgKeypair, OrgRevocationBundle};
 use crate::adapter::net::identity::EntityKeypair;
 use net_wire::cap_part::{PartRange, RevisionId, SCOPE_PUBLIC};
+use std::collections::HashSet;
 
 const NOW_MS: u64 = 1_900_000_000_000;
 
@@ -21,6 +20,16 @@ fn services(n: usize) -> Vec<String> {
         .collect()
 }
 
+/// Counts what the test sealer sealed.
+#[derive(Clone, Default)]
+struct Seals(Arc<AtomicU64>);
+
+impl Seals {
+    fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 struct Origin {
     kp: EntityKeypair,
     version: u64,
@@ -30,12 +39,13 @@ impl Origin {
     /// Sync `org` to `set` at `now_ms` (a 300 s TTL), sealing with a counting
     /// sealer whose envelope is the relay identity (8 bytes) followed by the
     /// plain part, so a witness can read both.
-    fn sync(&mut self, org: &OrgParts, set: &[String], now_ms: u64, seals: &Cell<u64>) -> Emitted {
+    fn sync(&mut self, org: &OrgParts, set: &[String], now_ms: u64, seals: &Seals) -> Emitted {
         self.version += 1;
         let kp = self.kp.clone();
         let sign = move |m: &[u8]| kp.sign(m).to_bytes();
-        let seal = |part: &[u8], _: u32, generation: u64| -> Option<Bytes> {
-            seals.set(seals.get() + 1);
+        let seals = seals.clone();
+        let seal = move |part: &[u8], _: u32, generation: u64| -> Option<Bytes> {
+            seals.0.fetch_add(1, Ordering::Relaxed);
             let mut envelope = generation.to_le_bytes().to_vec();
             envelope.extend_from_slice(part);
             Some(Bytes::from(envelope))
@@ -50,8 +60,10 @@ impl Origin {
             expiry,
             300,
             now_ms,
-            &sign,
-            &seal,
+            OrgSealer {
+                sign: Arc::new(sign),
+                seal: Arc::new(seal),
+            },
         )
         .expect("sync")
     }
@@ -90,8 +102,9 @@ fn cert_at(now_ms: u64) -> CertInfo {
 
 /// The origin seals each part ONCE — every peer gets the same envelope, so
 /// relays dedup copies — and gives each peer only what it lacks. A keep-alive
-/// renews the held parts (decision 1A) and re-seals them, but a peer that has
-/// the era is sent only the keep-alive's own envelope. Every fourth
+/// signs and seals its refresh alone, which is all a peer that has the era is
+/// sent; the held parts it renews (decision 1A) are signed and sealed again when
+/// a peer needs them, once per keep-alive however many ask. Every fourth
 /// keep-alive re-floods the current, renewed era under fresh relay
 /// identities, so a member reachable only through non-members repairs from
 /// that (S11-3); it is not a new era.
@@ -102,7 +115,7 @@ fn the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive() {
         kp: EntityKeypair::generate(),
         version: 0,
     };
-    let seals = Cell::new(0);
+    let seals = Seals::default();
     let set = services(200);
     let Emitted::Era { parts, .. } = o.sync(&org, &set, NOW_MS, &seals) else {
         panic!("era");
@@ -127,13 +140,21 @@ fn the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive() {
         );
         assert_eq!(
             seals.get() - before,
-            parts as u64 + 1,
-            "a keep-alive seals its refresh and re-seals every renewed part"
+            1,
+            "a keep-alive seals its refresh alone"
         );
         let sent = org.own_for(7, 1);
+        assert_eq!(seals.get() - before, 1, "nor does a peer that has the era");
         assert_eq!(sent.len(), 1, "a keep-alive is one envelope");
         assert_eq!(flooded(&sent).len(), 1, "and it floods");
     }
+    // Two peers attach after the third keep-alive.
+    let before = seals.get();
+    let late = org.own_for(20, 1);
+    assert_eq!(seals.get() - before, parts as u64, "the era, sealed again");
+    assert_eq!(org.own_for(21, 1), late, "once for both");
+    assert_eq!(seals.get() - before, parts as u64);
+
     let before = seals.get();
     assert_eq!(
         o.sync(&org, &set, NOW_MS + 4 * 200_000, &seals),
@@ -158,8 +179,8 @@ fn the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive() {
     org.merge_stats(&mut stats);
     assert_eq!(stats.org_refloods, 1);
     assert_eq!(stats.org_eras_started, 1, "the re-flood is not a new era");
-    assert_eq!(stats.org_parts_renewed, 4 * parts as u64);
-    assert_eq!(stats.org_envelopes_resealed, 4 * parts as u64);
+    assert_eq!(stats.org_parts_renewed, 2 * parts as u64);
+    assert_eq!(stats.org_envelopes_resealed, 2 * parts as u64);
 }
 
 /// The re-flood (S11-3) exists for a member that missed parts of the era and
@@ -176,7 +197,7 @@ fn a_reflood_carries_parts_a_member_that_missed_the_era_can_still_take() {
         kp: EntityKeypair::generate(),
         version: 0,
     };
-    let seals = Cell::new(0);
+    let seals = Seals::default();
     let set = services(N);
     assert!(matches!(
         o.sync(&org, &set, NOW_MS, &seals),
@@ -232,7 +253,7 @@ fn a_keep_alive_reseals_the_renewed_parts_so_a_late_peer_gets_them_unexpired() {
         kp: EntityKeypair::generate(),
         version: 0,
     };
-    let seals = Cell::new(0);
+    let seals = Seals::default();
     let set = services(N);
     let Emitted::Era { parts, .. } = o.sync(&org, &set, NOW_MS, &seals) else {
         panic!("era");
@@ -338,7 +359,7 @@ fn a_link_carrying_a_hundred_full_owner_sets_forwards_every_parts_envelope() {
         kp: EntityKeypair::generate(),
         version: 0,
     };
-    let seals = Cell::new(0);
+    let seals = Seals::default();
     let set = services(MAX_ORG_RECORD_SERVICES);
     let mut flood: Vec<u64> = Vec::new();
     let mut unicast: HashSet<u64> = HashSet::new();
@@ -449,7 +470,7 @@ fn the_busiest_honest_owner_set_floods_well_inside_a_shares_admissions() {
         kp: EntityKeypair::generate(),
         version: 0,
     };
-    let seals = Cell::new(0);
+    let seals = Seals::default();
     let base = services(MAX_ORG_RECORD_SERVICES - 1);
     let mut flood: HashSet<u64> = HashSet::new();
     for tick in 0..=60u64 {
