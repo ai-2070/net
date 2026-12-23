@@ -3202,6 +3202,15 @@ impl ForwardedAppPackets {
     }
 }
 
+/// Clears its flag however the work it marks ends, a panic included.
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// outlives the dispatch call that scheduled it, so it cannot
 /// borrow.
 #[derive(Clone)]
@@ -38962,6 +38971,7 @@ impl MeshNode {
         let local_node_id = self.node_id;
         let interval = self.config.heartbeat_interval;
         let migration_handler = self.migration_handler.clone();
+        let migration_check = Arc::new(AtomicBool::new(false));
         let self_weak = self.self_weak.clone();
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
@@ -39087,13 +39097,27 @@ impl MeshNode {
 
                         // A migration nobody answers ends here, or has its
                         // pending message repeated.
+                        //
+                        // Off this task: the check waits for a record that a
+                        // starting or ending migration holds across the
+                        // daemon's own `snapshot()`, and every heartbeat
+                        // would wait with it. One check at a time.
                         if let Some(handler) = migration_handler.load_full() {
-                            let outbound = handler.check_progress(&|node| {
-                                failure_detector.status(node) == NodeStatus::Failed
-                            });
-                            let node = self_weak.get().and_then(std::sync::Weak::upgrade);
-                            if let Some(node) = node {
-                                node.queue_migration(outbound, 0);
+                            if !migration_check.swap(true, Ordering::AcqRel) {
+                                let running = ClearOnDrop(migration_check.clone());
+                                let failure_detector = failure_detector.clone();
+                                let self_weak = self_weak.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let _running = running;
+                                    let outbound = handler.check_progress(&|node| {
+                                        failure_detector.status(node) == NodeStatus::Failed
+                                    });
+                                    let node =
+                                        self_weak.get().and_then(std::sync::Weak::upgrade);
+                                    if let Some(node) = node {
+                                        node.queue_migration(outbound, 0);
+                                    }
+                                });
                             }
                         }
 
