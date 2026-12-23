@@ -125,11 +125,12 @@ An empty allowlist means "no remote orchestrators", not "all" — the unconfigur
 **What a target accepts.** The source signs the snapshot with the daemon's own key, and the signature names the target and the orchestrator. The target takes a snapshot only if
 
 - it expects the daemon (`expect_migration`, `register_migration_target_identity`), and
-- the daemon has signed it for this target and for the node that delivers it.
+- the daemon has signed it for this target and for the node that delivers it, no more than ten minutes from the time on the target's clock, and
+- the target has not restored this very snapshot before.
 
-Anything else is refused before a byte of it is kept. An older source does not sign, and neither does one that runs the daemon without its private key. A target takes their snapshots only from an orchestrator that it has named itself, in its own `MigrationOrchestratorPolicy` or with `DaemonFactoryRegistry::bind_expected_orchestrator`. So upgrade sources before targets, or name the orchestrator on both.
+Anything else is refused before a byte of it is kept. An older source does not sign, or (version 0.50) does not say when, and an orchestrator that runs 0.50 passes the snapshot on without its date. A source that runs the daemon without its private key does not sign either. A target takes these snapshots only from an orchestrator that it has named itself, in its own `MigrationOrchestratorPolicy` or with `DaemonFactoryRegistry::bind_expected_orchestrator`. So upgrade sources and orchestrators before targets, or name the orchestrator on both.
 
-The signature does not say when it was made: a node that was the orchestrator of an earlier migration to the same target could deliver that snapshot again, if the target expects the daemon once more.
+The clocks of the source and the target must agree to within ten minutes, less the time that the move waits for its first chunk. A target remembers what it has restored until it restarts, so for ten minutes at most, a restarted target could take the snapshot of an earlier migration again from the node that orchestrated it.
 
 This is a deployment control, not a transferable authority: it cannot express delegation, expiry, or per-daemon scope. An issuer-signed migration entitlement binding subject, source origin, target, permitted phases and validity remains the complete design.
 

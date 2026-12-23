@@ -631,7 +631,7 @@ pub mod wire {
                 }
                 let mut snapshot_bytes = vec![0u8; len];
                 cur.copy_to_slice(&mut snapshot_bytes);
-                let proof = cur.chunk().first_chunk().map(SnapshotProof::from_bytes);
+                let proof = SnapshotProof::from_bytes(cur.chunk());
                 Ok(MigrationMessage::SnapshotReady {
                     daemon_origin,
                     snapshot_bytes,
