@@ -66,10 +66,11 @@ use ::net::adapter::net::behavior::capability::CapabilitySet;
 use ::net::adapter::net::compute::{
     chunk_snapshot, DaemonFactoryRegistry, DaemonHost, DaemonRegistry, MigrationMessage,
     MigrationOrchestrator, MigrationSourceHandler, MigrationTargetHandler, Scheduler,
+    SubscriptionChange,
 };
 use ::net::adapter::net::identity::EntityId;
 use ::net::adapter::net::subprotocol::{
-    FailureCallback, MigrationHandlerHooks, MigrationOrchestratorPolicy,
+    FailureCallback, JoinChannelCallback, MigrationHandlerHooks, MigrationOrchestratorPolicy,
     MigrationSubprotocolHandler, PostRestoreCallback, PreCleanupCallback, ReadinessCallback,
     SubscriptionsChangedCallback,
 };
@@ -218,6 +219,9 @@ struct Inner {
     /// `dashmap` directly, and this map sees low write frequency
     /// (one entry per failed migration).
     recent_failures: Mutex<HashMap<u64, MigrationFailureReason>>,
+    /// Channels this node has joined for a daemon that is moving here and
+    /// does not have them in its ledger yet, by daemon.
+    joined_early: Mutex<HashMap<u64, Vec<SubscriptionBinding>>>,
     /// Serializes node-level channel membership changes against the
     /// daemon ledgers. A subscribe records its ledger entry only after the
     /// wire join, so without this an unsubscribe / stop / migration
@@ -357,6 +361,7 @@ impl DaemonRuntime {
                 source_handler,
                 target_handler,
                 recent_failures: Mutex::new(HashMap::new()),
+                joined_early: Mutex::new(HashMap::new()),
                 membership: tokio::sync::Mutex::new(()),
                 runtime: std::sync::OnceLock::new(),
                 simulate_not_ready: AtomicBool::new(false),
@@ -630,7 +635,18 @@ impl DaemonRuntime {
             Arc::new(move |origin_hash: u64, changed| {
                 let inner = inner_for_changes.clone();
                 rt_for_changes.spawn(async move {
+                    // The ledger has these now.
+                    inner.joined_early.lock().remove(&origin_hash);
                     sync_subscriptions(&inner, origin_hash, changed).await;
+                });
+            });
+        let inner_for_join = self.inner.clone();
+        let rt_for_join = rt.clone();
+        let join_channel: JoinChannelCallback =
+            Arc::new(move |origin_hash: u64, source_node: u64, sub| {
+                let inner = inner_for_join.clone();
+                rt_for_join.spawn(async move {
+                    join_early(&inner, origin_hash, source_node, sub).await;
                 });
             });
         let inner_for_teardown = self.inner.clone();
@@ -667,12 +683,22 @@ impl DaemonRuntime {
             inner_for_readiness.state.load(Ordering::Acquire) == State::Ready as u8
         });
         let inner_for_failure = self.inner.clone();
+        let rt_for_failure = rt.clone();
         let failure: FailureCallback =
             Arc::new(move |origin_hash: u64, reason: MigrationFailureReason| {
                 inner_for_failure
                     .recent_failures
                     .lock()
                     .insert(origin_hash, reason);
+                let joined = inner_for_failure.joined_early.lock().remove(&origin_hash);
+                if let Some(joined) = joined {
+                    // For a daemon that does not come after all.
+                    let inner = inner_for_failure.clone();
+                    rt_for_failure.spawn(async move {
+                        let _membership = inner.membership.lock().await;
+                        leave_unheld_channels(&inner, None, joined).await;
+                    });
+                }
             });
         MigrationSubprotocolHandler::with_hooks(
             self.inner.orchestrator.clone(),
@@ -683,6 +709,7 @@ impl DaemonRuntime {
                 identity: Some(ctx),
                 post_restore: Some(post_restore),
                 subscriptions_changed: Some(subscriptions_changed),
+                join_channel: Some(join_channel),
                 pre_cleanup: Some(pre_cleanup),
                 readiness: Some(readiness),
                 failure: Some(failure),
@@ -2050,18 +2077,7 @@ async fn sync_subscriptions(inner: &Inner, origin_hash: u64, channels: Vec<(u64,
             leave_unheld_channels(inner, None, vec![left]).await;
             continue;
         };
-        let token = sub
-            .token_bytes
-            .as_deref()
-            .and_then(|bytes| PermissionToken::from_bytes(bytes).ok());
-        let result = match token {
-            Some(tok) => {
-                mesh.subscribe_channel_with_token(publisher, channel.clone(), tok)
-                    .await
-            }
-            None => mesh.subscribe_channel(publisher, channel.clone()).await,
-        };
-        if let Err(e) = result {
+        if let Err(e) = join_channel_of(mesh, &sub).await {
             // Non-fatal: one subscription failing (publisher
             // offline, token expired, etc.) must not take down the
             // rest of the ledger's replay. The SDK doesn't depend
@@ -2076,6 +2092,64 @@ async fn sync_subscriptions(inner: &Inner, origin_hash: u64, channels: Vec<(u64,
             );
         }
     }
+}
+
+/// Have this node join the channel of `sub`, with its token if it has one.
+async fn join_channel_of(
+    mesh: &net::adapter::net::MeshNode,
+    sub: &SubscriptionBinding,
+) -> Result<(), net::error::AdapterError> {
+    let (publisher, channel) = (sub.publisher, sub.channel.clone());
+    let token = sub
+        .token_bytes
+        .as_deref()
+        .and_then(|bytes| PermissionToken::from_bytes(bytes).ok());
+    match token {
+        Some(tok) => {
+            mesh.subscribe_channel_with_token(publisher, channel, tok)
+                .await
+        }
+        None => mesh.subscribe_channel(publisher, channel).await,
+    }
+}
+
+/// Join a channel for a daemon that is about to arrive from `source_node`,
+/// which stops it once it hears that this node is done. From then on
+/// [`sync_subscriptions`] goes by the daemon's ledger.
+async fn join_early(inner: &Inner, origin_hash: u64, source_node: u64, sub: SubscriptionBinding) {
+    let mesh = inner.mesh.inner();
+    {
+        let _membership = inner.membership.lock().await;
+        // The migration may have failed while this waited.
+        if !inner.target_handler.is_migrating(origin_hash) {
+            return;
+        }
+        inner
+            .joined_early
+            .lock()
+            .entry(origin_hash)
+            .or_default()
+            .push(sub.clone());
+        if let Err(e) = join_channel_of(mesh, &sub).await {
+            eprintln!(
+                "channel join ahead of a daemon failed: daemon={origin_hash:#x} channel={} \
+                 publisher={:#x} error={e}",
+                sub.channel, sub.publisher,
+            );
+        }
+    }
+    let answer = MigrationMessage::ChannelJoined {
+        daemon_origin: origin_hash,
+        change: SubscriptionChange {
+            binding: SubscriptionBinding {
+                token_bytes: None,
+                ..sub
+            },
+            held: true,
+        },
+    };
+    // If it is lost, the source asks again.
+    let _ = mesh.send_migration_message(source_node, &answer).await;
 }
 
 /// Stage 4 of `DAEMON_CHANNEL_REBIND_PLAN.md` — fires at `Cutover`

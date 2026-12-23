@@ -475,15 +475,28 @@ async fn subscriptions_changed_during_a_move_are_the_targets() {
         .await
         .expect("unsubscribe during the move");
     assert_eq!(target_rt.daemon_count(), 0, "precondition: still restoring");
-    migration
-        .wait_with_timeout(Duration::from_secs(10))
-        .await
-        .expect("migration Complete");
 
     let members = |channel: &ChannelName| {
         let id = ChannelId::new(channel.clone());
         publisher.inner().roster().members(&id)
     };
+    // All the while, what is published on a channel that the daemon has
+    // reaches one of the two nodes.
+    let moved = migration.wait_with_timeout(Duration::from_secs(10));
+    tokio::pin!(moved);
+    let mut both = false;
+    loop {
+        for channel in [&kept, &taken] {
+            assert!(!members(channel).is_empty(), "nobody is on {channel}");
+        }
+        both |= members(&taken).len() == 2;
+        tokio::select! {
+            biased;
+            done = &mut moved => break done.expect("migration Complete"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    assert!(both, "the target joins before the source leaves");
     let settled = wait_until(Duration::from_secs(5), Duration::from_millis(50), || {
         members(&kept) == [target] && members(&taken) == [target] && members(&dropped).is_empty()
     })

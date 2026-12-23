@@ -532,6 +532,7 @@ fn test_subprotocol_handler_cutover_notify_dispatch() {
         daemon_origin: origin,
         target_node: 0x2222,
         replays: true,
+        joins: false,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cutover_msg).unwrap(), 0x1111)
@@ -591,6 +592,7 @@ fn cutover_final_events_are_chunked_to_fit_one_packet() {
         daemon_origin: origin,
         target_node: 0x2222,
         replays: true,
+        joins: false,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cutover).unwrap(), 0x1111)
@@ -1152,11 +1154,13 @@ fn test_wire_roundtrip_all_message_types() {
                 parent_hash: 0xDEAD_BEEF,
             },
             replays: true,
+            joins: false,
         },
         MigrationMessage::CutoverNotify {
             daemon_origin: 0x6666,
             target_node: 0x7777,
             replays: true,
+            joins: false,
         },
         MigrationMessage::CleanupComplete {
             daemon_origin: 0x8888,
@@ -1292,6 +1296,7 @@ fn test_regression_cutover_routed_to_source_not_target() {
             parent_hash: 0,
         },
         replays: true,
+        joins: false,
     };
     let outbound = handler
         .handle_message(&wire::encode(&replay_msg).unwrap(), target_node)
@@ -1534,6 +1539,7 @@ fn test_regression_full_handler_routing_chain() {
             parent_hash: 0,
         },
         replays: true,
+        joins: false,
     };
     let outbound = handler
         .handle_message(&wire::encode(&replay_msg).unwrap(), target_node)
@@ -1666,6 +1672,7 @@ fn test_regression_cleanup_complete_prefers_recorded_orchestrator() {
         daemon_origin: origin,
         target_node,
         replays: true,
+        joins: false,
     };
     let cutover = wire::encode(&cutover).unwrap();
     let refused = handler.handle_message(&cutover, other_node);

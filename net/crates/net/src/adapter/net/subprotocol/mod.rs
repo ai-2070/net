@@ -23,9 +23,10 @@ pub const SUBPROTOCOL_NEGOTIATION: u16 = 0x0600;
 
 pub use descriptor::{SubprotocolDescriptor, SubprotocolVersion, MANIFEST_ENTRY_SIZE};
 pub use migration_handler::{
-    EnvelopeUnsealFn, FailureCallback, MigrationHandlerHooks, MigrationIdentityContext,
-    MigrationOrchestratorPolicy, MigrationSubprotocolHandler, OutboundMigrationMessage,
-    PostRestoreCallback, PreCleanupCallback, ReadinessCallback, SubscriptionsChangedCallback,
+    EnvelopeUnsealFn, FailureCallback, JoinChannelCallback, MigrationHandlerHooks,
+    MigrationIdentityContext, MigrationOrchestratorPolicy, MigrationSubprotocolHandler,
+    OutboundMigrationMessage, PostRestoreCallback, PreCleanupCallback, ReadinessCallback,
+    SubscriptionsChangedCallback,
 };
 pub use negotiation::{negotiate, ManifestEntry, NegotiatedSet, SubprotocolManifest};
 pub use registry::SubprotocolRegistry;

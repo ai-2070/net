@@ -404,6 +404,15 @@ impl DaemonRegistry {
         host.hand_over(replays)
     }
 
+    /// `DaemonHost::subscriptions_since_snapshot` for a daemon.
+    pub(super) fn subscriptions_since_snapshot(
+        &self,
+        origin_hash: u64,
+    ) -> Vec<super::bindings::SubscriptionBinding> {
+        let arc = self.get_arc(origin_hash);
+        arc.map_or_else(Vec::new, |arc| arc.lock().subscriptions_since_snapshot())
+    }
+
     /// `DaemonHost::end_move` for a daemon, if it is registered.
     pub(super) fn end_move(&self, origin_hash: u64) {
         if let Some(arc) = self.get_arc(origin_hash) {

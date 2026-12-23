@@ -360,6 +360,23 @@ impl DaemonHost {
         Some((snapshot, count))
     }
 
+    /// The subscriptions this daemon has now and has taken since the snapshot
+    /// it moves with.
+    pub(super) fn subscriptions_since_snapshot(&mut self) -> Vec<SubscriptionBinding> {
+        let mut held: Vec<SubscriptionBinding> = Vec::new();
+        let entries = self.moving.get_mut().iter().flat_map(|log| &log.entries);
+        for entry in entries {
+            if let MoveEntry::Subscription(change) = entry {
+                let new = &change.binding;
+                held.retain(|old| (old.publisher, &old.channel) != (new.publisher, &new.channel));
+                if change.held {
+                    held.push(new.clone());
+                }
+            }
+        }
+        held
+    }
+
     /// Stop processing, and return what the target does not have with the
     /// position of the last entry.
     ///
