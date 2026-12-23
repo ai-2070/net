@@ -1273,8 +1273,10 @@ impl Redex {
     /// compaction fails is logged and skipped; use
     /// [`Self::try_sweep_retention`] to learn about it.
     pub fn sweep_retention(&self) {
-        for entry in self.files.iter() {
-            entry.value().sweep_retention();
+        // Over a snapshot: a sweep may rewrite the file on disk, and doing
+        // that inside the map's iterator held up opens and closes.
+        for file in self.open_files() {
+            file.sweep_retention();
         }
     }
 
@@ -1284,10 +1286,10 @@ impl Redex {
     /// second one is not lost. See [`RedexFile::try_sweep_retention`].
     pub fn try_sweep_retention(&self) -> Result<(), RedexError> {
         let mut first: Option<RedexError> = None;
-        for entry in self.files.iter() {
-            if let Err(e) = entry.value().try_sweep_retention() {
+        for file in self.open_files() {
+            if let Err(e) = file.try_sweep_retention() {
                 tracing::warn!(
-                    channel = %entry.key().as_str(),
+                    channel = %file.name().as_str(),
                     error = %e,
                     "redex try_sweep_retention: disk compaction failed; \
                      the file's retention cap is still unapplied"
