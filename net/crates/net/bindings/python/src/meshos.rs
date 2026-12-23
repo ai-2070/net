@@ -18,7 +18,7 @@
 //!
 //! A Python `MeshOsDaemon` instance is held behind `PyDaemonBridge`;
 //! every `MeshDaemon` method call acquires the GIL via
-//! `Python::attach` (no cross-thread channel dance — pyo3 allows
+//! `attach_off_worker` (no cross-thread channel dance — pyo3 allows
 //! reentry from any worker holding a valid `Py<PyAny>`). Hot loops
 //! still pay the GIL-acquisition cost — match the compute binding's
 //! caveat in [`compute.rs`].
@@ -26,6 +26,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::async_bridge::attach_off_worker;
 use crate::runtime_guard::GuardedRuntime;
 use bytes::Bytes;
 use pyo3::exceptions::PyException;
@@ -311,7 +312,7 @@ pub(crate) fn meshos_config_from_dict(
 
 /// Bridge wrapping a Python `MeshOsDaemon` object. Holds `Py<PyAny>`
 /// for the instance + its callable attributes; every `MeshDaemon`
-/// method acquires the GIL via `Python::attach` and dispatches
+/// method acquires the GIL via `attach_off_worker` and dispatches
 /// inline.
 ///
 /// Unlike the compute binding's `PyDaemonBridge`, this one stays
@@ -482,7 +483,7 @@ impl MeshDaemon for PyDaemonBridge {
         let sequence = event.link.sequence;
         let payload = event.payload.clone();
 
-        Python::attach(|py| -> std::result::Result<Vec<Bytes>, CoreDaemonError> {
+        attach_off_worker(|py| -> std::result::Result<Vec<Bytes>, CoreDaemonError> {
             // Slice 1: hand the daemon a dict matching the
             // cross-binding wire form. A typed `CausalEvent`
             // pyclass overlay can re-use the compute binding's
@@ -530,7 +531,7 @@ impl MeshDaemon for PyDaemonBridge {
 
     fn snapshot(&self) -> Option<Bytes> {
         let cb = self.snapshot.as_ref()?;
-        Python::attach(|py| -> Option<Bytes> {
+        attach_off_worker(|py| -> Option<Bytes> {
             match cb.call0(py) {
                 Ok(ret) => {
                     let bound = ret.into_bound(py);
@@ -560,7 +561,7 @@ impl MeshDaemon for PyDaemonBridge {
         let Some(cb) = self.restore.as_ref() else {
             return Ok(());
         };
-        Python::attach(|py| -> std::result::Result<(), CoreDaemonError> {
+        attach_off_worker(|py| -> std::result::Result<(), CoreDaemonError> {
             let arg = PyBytes::new(py, state.as_ref());
             let args = PyTuple::new(py, [arg.into_any()])
                 .map_err(|e| CoreDaemonError::RestoreFailed(format!("build args: {e}")))?;
@@ -575,7 +576,7 @@ impl MeshDaemon for PyDaemonBridge {
         let Some(cb) = self.health.as_ref() else {
             return H::Healthy;
         };
-        Python::attach(|py| -> H {
+        attach_off_worker(|py| -> H {
             match cb.call0(py) {
                 Ok(ret) => {
                     let bound = ret.into_bound(py);
@@ -629,7 +630,7 @@ impl MeshDaemon for PyDaemonBridge {
         let Some(cb) = self.saturation.as_ref() else {
             return 0.0;
         };
-        Python::attach(|py| -> f32 {
+        attach_off_worker(|py| -> f32 {
             match cb.call0(py) {
                 Ok(ret) => ret.extract::<f32>(py).unwrap_or(0.0).clamp(0.0, 1.0),
                 Err(e) => {
@@ -650,7 +651,7 @@ impl MeshDaemon for PyDaemonBridge {
         let Some(cb) = self.on_control.as_ref() else {
             return;
         };
-        Python::attach(|py| {
+        attach_off_worker(|py| {
             let dict = match daemon_control_to_dict(py, event) {
                 Ok(d) => d,
                 Err(e) => {
@@ -1541,5 +1542,80 @@ impl PyAsyncMeshOsDaemonSdk {
     fn __repr__(&self) -> String {
         let active = self.inner.try_lock().map(|g| g.is_some()).unwrap_or(true);
         format!("AsyncMeshOsDaemonSdk(active={active})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::async_bridge::gil_probe::calls_leave_the_worker_free;
+
+    #[test]
+    fn daemon_callbacks_do_not_wait_for_the_gil_on_the_worker() {
+        let code = c"
+class Daemon:
+    name = 'gil'
+    def process(self, event):
+        return [event['payload']]
+    def snapshot(self):
+        return b'state'
+    def restore(self, state):
+        assert state == b'state'
+    def health(self):
+        return 'unhealthy'
+    def saturation(self):
+        return 0.5
+    def on_control(self, event):
+        pass
+";
+        Python::initialize();
+        let mut bridge = Python::attach(|py| {
+            let module = PyModule::from_code(py, code, c"gil.py", c"gil").expect("code");
+            let daemon = module.getattr("Daemon").and_then(|d| d.call0());
+            PyDaemonBridge::from_instance(py, daemon.expect("daemon").unbind()).expect("bridge")
+        });
+        let event = CausalEvent {
+            link: net::adapter::net::state::causal::CausalLink {
+                origin_hash: 1,
+                horizon_encoded: 0,
+                sequence: 1,
+                parent_hash: 0,
+            },
+            payload: Bytes::from_static(b"ping"),
+            received_at: 0,
+        };
+        calls_leave_the_worker_free(move |step| match step {
+            0 => {
+                assert_eq!(bridge.process(&event).expect("process"), [&b"ping"[..]]);
+                true
+            }
+            1 => {
+                assert_eq!(bridge.snapshot().as_deref(), Some(&b"state"[..]));
+                true
+            }
+            2 => {
+                bridge
+                    .restore(Bytes::from_static(b"state"))
+                    .expect("restore");
+                true
+            }
+            3 => {
+                let health = bridge.health();
+                assert!(matches!(
+                    health,
+                    net::adapter::net::compute::DaemonHealth::Unhealthy
+                ));
+                true
+            }
+            4 => {
+                assert_eq!(bridge.saturation(), 0.5);
+                true
+            }
+            5 => {
+                bridge.on_control(CoreDaemonControl::DrainFinish);
+                true
+            }
+            _ => false,
+        });
     }
 }
