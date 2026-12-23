@@ -133,8 +133,7 @@ pub trait ReplicationDispatcher: Send + Sync {
 }
 
 /// RTT-lookup function the election uses. Production routes
-/// through `ProximityGraph::nearest_rtt(|n| n.node_id ==
-/// graph_id_of(node))`; unit tests pass a static closure.
+/// through `ProximityGraph::rtt_to`; unit tests pass a static closure.
 pub type RttLookup = Arc<dyn Fn(NodeId) -> Option<Duration> + Send + Sync>;
 
 /// Sync, non-blocking router the mesh's inbound dispatch hot path

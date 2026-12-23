@@ -55700,7 +55700,7 @@ impl MeshNode {
                 Some(std::time::Duration::ZERO)
             } else {
                 let graph_id = node_id_to_graph_id(node);
-                proximity.nearest_rtt(|n| n.node_id == graph_id)
+                proximity.rtt_to(&graph_id)
             }
         };
         holders.sort_by(|&a, &b| {

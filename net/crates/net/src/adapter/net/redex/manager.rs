@@ -903,7 +903,7 @@ impl Redex {
                     // bytes of a 32-byte proximity NodeId.
                     let mut graph_id = [0u8; 32];
                     graph_id[0..8].copy_from_slice(&node.to_le_bytes());
-                    proximity.nearest_rtt(|n| n.node_id == graph_id)
+                    proximity.rtt_to(&graph_id)
                 }
             },
         );

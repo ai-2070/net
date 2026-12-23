@@ -2154,6 +2154,9 @@ mod tests {
         assert!(only_b.is_some());
 
         // No matching predicate → None.
+        assert_eq!(graph.rtt_to(&nid(2)), only_b, "the keyed lookup agrees");
+        assert_eq!(graph.rtt_to(&nid(99)), None);
+
         let none = graph.nearest_rtt(|_| false);
         assert!(none.is_none());
     }
