@@ -186,6 +186,14 @@ const TUNNEL_FRAME_MAX: usize = u16::MAX as usize;
 /// semantics: a slow stream loses datagrams, it never stalls the relay).
 const TUNNEL_QUEUE: usize = 1_024;
 
+/// Turn Nagle's algorithm off. The frames are datagrams: held back until the
+/// previous one is acknowledged, a small one waits a round trip and the far
+/// end's delayed acknowledgement on each leg.
+fn send_at_once(stream: &TcpStream) {
+    // Best effort: a stream that refuses still works, only slower.
+    let _ = stream.set_nodelay(true);
+}
+
 /// Read one `u16`-length-prefixed frame; `None` at end of stream, on error,
 /// or on a zero-length frame.
 pub(crate) async fn read_tunnel_frame<R: tokio::io::AsyncRead + Unpin>(
@@ -1093,7 +1101,10 @@ impl BlindRelay {
                 Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             };
             let stream = match accepted {
-                Ok((stream, _)) => stream,
+                Ok((stream, _)) => {
+                    send_at_once(&stream);
+                    stream
+                }
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
@@ -1519,6 +1530,7 @@ impl RelayClient {
         let relay = self.relay;
         let stream = tokio::time::timeout(TUNNEL_CONNECT_WAIT, async {
             let mut stream = TcpStream::connect(relay).await?;
+            send_at_once(&stream);
             let mut preamble = [0u8; splice::PREAMBLE_LEN];
             preamble[0] = splice::TUNNEL;
             stream.write_all(&preamble).await?;
@@ -1683,6 +1695,7 @@ async fn splice_request(
 ) -> Result<TcpStream, RelayError> {
     let exchange = async {
         let mut stream = TcpStream::connect(relay).await?;
+        send_at_once(&stream);
         let mut preamble = [0u8; splice::PREAMBLE_LEN];
         preamble[0] = kind;
         preamble[1..].copy_from_slice(&id);
