@@ -607,6 +607,21 @@ impl PeerSink {
         }
     }
 
+    /// [`Self::send`] for a loop that serves many peers: it does not wait
+    /// for a relay tunnel. A tunnel whose far end has stopped reading fills
+    /// its queue, and waiting there kept every other peer's heartbeats and
+    /// scheduled packets back. A full tunnel answers `WouldBlock` and the
+    /// frame is lost, as a datagram would be.
+    #[inline]
+    pub async fn send_unless_stuck(&self, packet: &[u8], to: PeerAddr) -> io::Result<usize> {
+        match to {
+            PeerAddr::Relayed { relay, .. } if self.relay_tunnels.sender(relay).is_some() => {
+                self.try_send(packet, to)
+            }
+            _ => self.send(packet, to).await,
+        }
+    }
+
     /// Non-blocking submission. UDP: exactly `socket.try_send_to(..)`,
     /// including its `WouldBlock` — the deliberate-shed call sites depend
     /// on that error reaching them unchanged.
@@ -1146,6 +1161,28 @@ fn set_exclusive_addr_use(socket: &socket2::Socket) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tunnel nobody drains costs a shared loop the frame, not its time.
+    #[tokio::test]
+    async fn a_full_tunnel_refuses_a_shared_send_at_once() {
+        let udp = NetSocket::new("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let sink = PeerSink::new(Arc::new(udp));
+        let relay: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (tx, _undrained) = tokio::sync::mpsc::channel(1);
+        sink.relay_tunnels().install(relay, tx);
+        let to = PeerAddr::Relayed { relay, channel: 7 };
+
+        assert!(sink.send_unless_stuck(b"first", to).await.is_ok());
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sink.send_unless_stuck(b"second", to),
+        )
+        .await
+        .expect("does not wait for room");
+        assert_eq!(second.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
 
     /// A system that refuses a buffer over its limit gets asked for less,
     /// and one that refuses even a small one is an error.

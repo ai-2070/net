@@ -734,7 +734,7 @@ async fn send_relayed(
     dropped: &AtomicU64,
 ) {
     let sent = match sink {
-        Some(sink) => sink.send(packet, to).await.is_ok(),
+        Some(sink) => sink.send_unless_stuck(packet, to).await.is_ok(),
         None => false,
     };
     if !sent {

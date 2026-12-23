@@ -210,7 +210,12 @@ pub(crate) async fn read_tunnel_frame<R: tokio::io::AsyncRead + Unpin>(
     Some(frame)
 }
 
+/// How long one frame may take to write to a tunnel before it is given up.
+const TUNNEL_WRITE_WAIT: Duration = Duration::from_secs(10);
+
 /// Write one frame (`u16` length + bytes); frames over the limit are dropped.
+/// Fails after [`TUNNEL_WRITE_WAIT`], which ends the tunnel: its owner never
+/// writes again after an error, so a cut frame is not continued.
 pub(crate) async fn write_tunnel_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &[u8],
@@ -221,7 +226,10 @@ pub(crate) async fn write_tunnel_frame<W: tokio::io::AsyncWrite + Unpin>(
     let mut out = Vec::with_capacity(2 + frame.len());
     out.extend_from_slice(&(frame.len() as u16).to_be_bytes());
     out.extend_from_slice(frame);
-    writer.write_all(&out).await
+    match tokio::time::timeout(TUNNEL_WRITE_WAIT, writer.write_all(&out)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+    }
 }
 
 /// Why the relay refused a request. Deliberately coarse.

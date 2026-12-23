@@ -1196,7 +1196,11 @@ async fn emit_control_chunks(
             PacketFlags::NONE,
             subprotocol_id,
         );
-        if sink.send(&route.frame(&packet), route.addr).await.is_ok() {
+        if sink
+            .send_unless_stuck(&route.frame(&packet), route.addr)
+            .await
+            .is_ok()
+        {
             ControlPlaneStats::record_packet(packets_ctr, events_ctr, chunk.len());
         }
     }
@@ -39059,14 +39063,14 @@ impl MeshNode {
                             .collect();
                         for (peer_addr, session, provisional) in snapshot {
                             let packet = session.build_heartbeat();
-                            let _ = sink.send(&packet, peer_addr).await;
+                            let _ = sink.send_unless_stuck(&packet, peer_addr).await;
                             if provisional {
                                 // No pingwave to an unenrolled peer:
                                 // a topology beacon is participation.
                                 continue;
                             }
                             // Pingwave (raw UDP — not encrypted, topology is public)
-                            let _ = sink.send(&pw_bytes, peer_addr).await;
+                            let _ = sink.send_unless_stuck(&pw_bytes, peer_addr).await;
                         }
 
                         // A migration nobody answers ends here, or has its
