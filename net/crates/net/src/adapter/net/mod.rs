@@ -1609,24 +1609,18 @@ impl Adapter for NetAdapter {
     async fn poll_shard(
         &self,
         shard_id: u16,
-        from_id: Option<&str>,
+        // Not a filter. Popping hands each event over once, and an id does
+        // not say which of the sender's shards it came from: each numbers
+        // its packets from zero, and all of them share this queue.
+        _from_id: Option<&str>,
         limit: usize,
     ) -> Result<ShardPollResult, AdapterError> {
         let mut events = Vec::with_capacity(limit);
 
         if let Some(queue) = self.inbound.get(&shard_id) {
             while events.len() < limit {
-                if let Some(event) = queue.pop() {
-                    if from_id.is_none() || event_id_gt(&event.id, from_id.unwrap_or("")) {
-                        events.push(event);
-                    }
-                    // Events at or before the cursor have already been
-                    // consumed — drop them instead of requeuing. Requeuing
-                    // caused unbounded memory growth because these events
-                    // can never pass an advancing cursor.
-                } else {
-                    break;
-                }
+                let Some(event) = queue.pop() else { break };
+                events.push(event);
             }
         }
 
@@ -1693,24 +1687,6 @@ impl std::fmt::Debug for NetAdapter {
             .field("config", &self.config)
             .field("initialized", &self.initialized.load(Ordering::Relaxed))
             .finish()
-    }
-}
-
-/// Compare two event IDs numerically.
-///
-/// IDs are formatted as `"seq:idx"`. Lexicographic comparison is wrong for
-/// numeric values (e.g. `"9:0" > "10:0"` lexicographically). This function
-/// parses the components and compares numerically, falling back to string
-/// comparison only if parsing fails.
-fn event_id_gt(a: &str, b: &str) -> bool {
-    fn parse_id(id: &str) -> Option<(u64, u64)> {
-        let (seq, idx) = id.split_once(':')?;
-        Some((seq.parse().ok()?, idx.parse().ok()?))
-    }
-
-    match (parse_id(a), parse_id(b)) {
-        (Some(a), Some(b)) => a > b,
-        _ => a > b, // fallback to lexicographic
     }
 }
 
@@ -1857,42 +1833,6 @@ mod tests {
 
         let result = NetAdapter::new(config);
         assert!(result.is_err());
-    }
-
-    // Regression: event_id_gt used lexicographic comparison, so "9:0" > "10:0"
-    // was true (wrong). Now uses numeric comparison (BUGS_4 #2).
-    #[test]
-    fn test_event_id_gt_numeric_ordering() {
-        // Basic ordering
-        assert!(event_id_gt("2:0", "1:0"));
-        assert!(!event_id_gt("1:0", "2:0"));
-        assert!(!event_id_gt("1:0", "1:0"));
-
-        // The critical case: double-digit seq must compare correctly
-        assert!(event_id_gt("10:0", "9:0"));
-        assert!(event_id_gt("100:0", "99:0"));
-        assert!(!event_id_gt("9:0", "10:0"));
-
-        // Index comparison within same sequence
-        assert!(event_id_gt("5:2", "5:1"));
-        assert!(!event_id_gt("5:1", "5:2"));
-
-        // Large sequences
-        assert!(event_id_gt("1000000:0", "999999:0"));
-    }
-
-    // Regression: poll_shard used to destructively pop events that didn't
-    // pass the cursor filter, causing permanent data loss (BUGS_4 #1).
-    // This is tested indirectly via event_id_gt since poll_shard requires
-    // a full adapter setup, but the non-destructive requeue logic is
-    // verified by the SegQueue re-push in the implementation.
-    #[test]
-    fn test_event_id_gt_edge_cases() {
-        // Empty strings
-        assert!(event_id_gt("1:0", ""));
-        // Malformed IDs fall back to string comparison
-        assert!(event_id_gt("b", "a"));
-        assert!(!event_id_gt("a", "b"));
     }
 
     /// Regression: packets built by PacketBuilder must survive process_packet.
@@ -2167,57 +2107,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_poll_shard_cursor_drops_consumed_events() {
-        // Verify that poll_shard with a cursor drops events at or before
-        // the cursor (they've already been consumed) and returns only
-        // events after the cursor. The queue should be empty afterward —
-        // no unbounded requeue growth.
-        use std::sync::Arc;
-
-        let (init_keys, resp_keys) = make_session_keys();
-
-        let resp_session = Arc::new(NetSession::new(
-            resp_keys,
-            PeerAddr::Udp("127.0.0.1:5000".parse().unwrap()),
-            4,
-            false,
-        ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
-        let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-
-        // Send 3 packets (sequences 0, 1, 2), each with 1 event
-        let mut builder = PacketBuilder::new(&init_keys.tx_key, init_keys.session_id);
-        for seq in 0..3u64 {
-            let events = vec![Bytes::from(format!("event-{}", seq))];
-            let packet = builder.build(0, seq, &events, PacketFlags::NONE);
-            NetAdapter::process_packet(packet, source, &resp_session, &inbound, 1);
+    /// Sender shards number their packets independently and all land in one
+    /// queue here, so a cursor from one of them says nothing about another's
+    /// events. Judging by it dropped every event of a slower shard.
+    #[tokio::test]
+    async fn poll_shard_returns_every_queued_event_whatever_the_cursor() {
+        let adapter = NetAdapter::new(NetAdapterConfig::initiator(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:9999".parse().unwrap(),
+            [0x42u8; 32],
+            [0x24u8; 32],
+        ))
+        .unwrap();
+        for id in ["1000:0", "3:0", "4:0"] {
+            adapter.inbound.entry(0).or_default().push(StoredEvent::new(
+                id.to_string(),
+                Bytes::from_static(b"x"),
+                0,
+                0,
+            ));
         }
-
-        let queue = inbound.get(&0u16).unwrap();
-        assert_eq!(queue.len(), 3);
-
-        // Simulate poll_shard with cursor "0:0" — drops event 0:0,
-        // returns events 1:0 and 2:0
-        let from_id = "0:0";
-        let mut events = Vec::new();
-        while events.len() < 10 {
-            if let Some(event) = queue.pop() {
-                if event_id_gt(&event.id, from_id) {
-                    events.push(event);
-                }
-                // Events at/before cursor are dropped (not requeued)
-            } else {
-                break;
-            }
-        }
-
-        assert_eq!(events.len(), 2, "should get 2 events after cursor 0:0");
-        assert_eq!(events[0].id, "1:0");
-        assert_eq!(events[1].id, "2:0");
-
-        // Queue should be empty — consumed events are dropped, not requeued
-        assert_eq!(queue.len(), 0, "queue should be empty after poll drains it");
+        let first = adapter.poll_shard(0, None, 1).await.unwrap();
+        assert_eq!(first.next_id.as_deref(), Some("1000:0"));
+        assert!(first.has_more);
+        let rest = adapter
+            .poll_shard(0, first.next_id.as_deref(), 10)
+            .await
+            .unwrap();
+        let ids: Vec<_> = rest.events.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["3:0", "4:0"]);
+        assert!(!rest.has_more);
     }
 
     #[test]
