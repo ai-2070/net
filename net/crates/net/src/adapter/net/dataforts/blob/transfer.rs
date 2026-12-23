@@ -663,6 +663,28 @@ impl BlobTransferEngine {
     }
 }
 
+/// Answer a request on a node that serves no blobs. Dropped, it cost the
+/// requester its whole wait: discovery asks each connected peer in turn and
+/// goes on at once only when told `NotFound`.
+pub(crate) fn refuse_request(mesh: Arc<MeshNode>, requester: u64, stream_id: u64, payload: &[u8]) {
+    if postcard::from_bytes::<TransferControl>(payload).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let cfg = StreamConfig::new()
+            .with_reliability(Reliability::Reliable)
+            .with_scheduled(true)
+            .with_fairness_weight(1);
+        let Ok(stream) = mesh.open_stream(requester, stream_id, cfg) else {
+            return;
+        };
+        let _ = send_one(&mesh, &stream, postcard_event(&TransferHeader::NotFound)).await;
+        let node = Arc::downgrade(&mesh);
+        drop(mesh);
+        let _ = MeshNode::close_stream_graceful_handle_weak(&node, &stream, TRANSFER_TIMEOUT).await;
+    });
+}
+
 /// Serving-side: read `hash` locally and stream it to `requester` on
 /// `stream_id` over a reliable, scheduled stream (FairScheduler).
 async fn serve_chunk(

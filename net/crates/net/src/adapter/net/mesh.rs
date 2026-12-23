@@ -16362,6 +16362,10 @@ pub struct MeshNode {
     #[cfg(feature = "dataforts")]
     blob_transfer_engine:
         Arc<parking_lot::RwLock<Option<Arc<super::dataforts::blob::transfer::BlobTransferEngine>>>>,
+    /// The peer that last served a discovered chunk (`0`: none yet). A
+    /// blob's chunks are usually together, so discovery asks it first.
+    #[cfg(feature = "dataforts")]
+    last_blob_holder: AtomicU64,
     /// Monotonic version counter used when stamping our own
     /// announcements. `CapabilityIndex::index` skips older versions,
     /// so this must move forward across restarts if the caller wants
@@ -18251,6 +18255,8 @@ impl MeshNode {
             greedy_observer: Arc::new(parking_lot::RwLock::new(None)),
             #[cfg(feature = "dataforts")]
             blob_transfer_engine: Arc::new(parking_lot::RwLock::new(None)),
+            #[cfg(feature = "dataforts")]
+            last_blob_holder: AtomicU64::new(0),
             capability_version: Arc::new(AtomicU64::new(0)),
             local_subnet,
             local_subnet_policy,
@@ -37077,7 +37083,7 @@ impl MeshNode {
         // a `TransferControl::Request` initiating an on-demand fetch.
         // The engine spawns a serving task that streams the chunk back
         // on the requester's transfer stream-id. `None` engine = this
-        // node doesn't serve transfers = drop. The bulk DATA does NOT
+        // node doesn't serve transfers = answer `NotFound`. The bulk DATA does NOT
         // ride this subprotocol — it rides reliable event-plane streams
         // and is diverted to the engine by `is_transfer_stream_id` in
         // `process_local_packet` (so it gets in-order retransmit).
@@ -37087,14 +37093,20 @@ impl MeshNode {
             if events.is_empty() {
                 return;
             }
-            let engine_guard = ctx.blob_transfer_engine.read();
-            let Some(engine) = engine_guard.as_ref() else {
-                return;
-            };
             if from_node == 0 {
                 return;
             }
             let stream_id = parsed.header.stream_id;
+            let engine_guard = ctx.blob_transfer_engine.read();
+            let Some(engine) = engine_guard.as_ref() else {
+                let node = ctx.self_weak.get().and_then(std::sync::Weak::upgrade);
+                if let (Some(node), Some(payload)) = (node, events.first()) {
+                    super::dataforts::blob::transfer::refuse_request(
+                        node, from_node, stream_id, payload,
+                    );
+                }
+                return;
+            };
             for payload in events {
                 engine.on_request(from_node, stream_id, &payload);
             }
@@ -55452,7 +55464,11 @@ impl MeshNode {
         // `NotFound` long before this fires.
         const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-        let candidates: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
+        let mut candidates: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
+        let last = self.last_blob_holder.load(Ordering::Relaxed);
+        if let Some(at) = candidates.iter().position(|peer| *peer == last) {
+            candidates.swap(0, at);
+        }
         if candidates.is_empty() {
             return Err(BlobError::NotFound(format!(
                 "blob transfer: no connected peers to discover mesh://{}",
@@ -55467,7 +55483,10 @@ impl MeshNode {
             .await
             {
                 // First holder to serve the verified bytes wins.
-                Ok(Ok(bytes)) => return Ok(bytes),
+                Ok(Ok(bytes)) => {
+                    self.last_blob_holder.store(peer, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
                 // Peer doesn't have it / transient error / went silent —
                 // try the next candidate.
                 Ok(Err(_)) | Err(_) => continue,

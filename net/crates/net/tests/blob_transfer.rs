@@ -199,6 +199,30 @@ async fn transfer_fetch_chunk_discovered_none_hold_it() {
     assert!(matches!(err, BlobError::NotFound(_)), "got {err:?}");
 }
 
+/// A peer that never called `serve_blob_transfer` answers too. It used to
+/// drop the request, which cost discovery its 10 s limit for each chunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_serves_no_blobs_says_so_at_once() {
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_b, &node_a).await;
+    node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
+
+    let (hash, _) = small_ref(&payload(2048));
+    let asked = std::time::Instant::now();
+    use net::adapter::net::dataforts::blob::BlobError;
+    let err = node_b
+        .transfer_fetch_chunk_discovered(hash)
+        .await
+        .expect_err("no peer holds it");
+    assert!(matches!(err, BlobError::NotFound(_)), "got {err:?}");
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        asked.elapsed()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_fetch_chunk_not_found() {
     let node_a = build_node().await;
@@ -282,7 +306,8 @@ async fn an_abandoned_chunk_fetch_leaves_no_pending_transfer() {
     let node_b = build_node().await;
     handshake(&node_b, &node_a).await;
     let a_id = node_a.node_id();
-    // B fetches; A never installs an engine, so it never answers.
+    // B fetches; A does not hear it, so it never answers.
+    node_a.block_peer(node_b.local_addr());
     let redex_b = Arc::new(Redex::new());
     let adapter_b = Arc::new(MeshBlobAdapter::new("b", redex_b));
     let engine_b = node_b.serve_blob_transfer(adapter_b);
