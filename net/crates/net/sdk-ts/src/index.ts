@@ -60,6 +60,8 @@ export type {
   SubnetRef,
   SubnetNamedExport,
   MeshStream,
+  StreamTerminal,
+  StreamTerminalSubscription,
   StreamConfig,
   StreamStats,
   Reliability,

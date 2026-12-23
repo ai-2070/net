@@ -539,6 +539,27 @@ export interface StreamDataSubscription {
   close(): boolean;
 }
 
+/** The end of a stream with one peer, from {@link MeshNode.onStreamTerminal}. */
+export interface StreamTerminal {
+  readonly peerNodeId: bigint;
+  readonly streamId: bigint;
+  /**
+   * - `send_failed`: resends ran out, or the stream was closed with reliable
+   *   data unacknowledged. Sends and reopens are refused on this session.
+   * - `receive_abandoned`: a reliable message that this side had acknowledged
+   *   was given up. No more data is taken until the peer resets its half.
+   * - `ended`: a cause that this version does not know.
+   */
+  readonly cause: 'send_failed' | 'receive_abandoned' | 'ended';
+}
+
+/** Returned by {@link MeshNode.onStreamTerminal}. */
+export interface StreamTerminalSubscription {
+  readonly streamId: bigint;
+  /** Stop watching. Idempotent. */
+  close(): boolean;
+}
+
 /**
  * A node on the Net mesh with full stream multiplexing + backpressure
  * support.
@@ -899,6 +920,44 @@ export class MeshNode {
       },
       get droppedEvents() {
         return native.droppedEvents;
+      },
+      close: () => {
+        this.streamSubscriptions.delete(native);
+        return native.close();
+      },
+    };
+  }
+
+  /**
+   * Call `handler` when `streamId` ends for good on this node, with any peer:
+   * once per session and cause. A failed send half shows otherwise only as
+   * the refusal of the next send, and an abandoned receive half not at all.
+   *
+   * One subscription per stream id. It lasts until `close()` or until this
+   * node is gone. A `handler` that throws or rejects is treated as in
+   * {@link onStreamData}.
+   */
+  onStreamTerminal(
+    streamId: bigint,
+    handler: (terminal: StreamTerminal) => void | Promise<void>,
+    options?: { onError?: (error: unknown, terminal: StreamTerminal) => void },
+  ): StreamTerminalSubscription {
+    const onError = options?.onError ?? reportHandlerError;
+    const native = this.native.onStreamTerminal(streamId, event => {
+      const terminal: StreamTerminal = {
+        peerNodeId: event.peerNodeId,
+        streamId: event.streamId,
+        cause: event.cause as StreamTerminal['cause'],
+      };
+      callIsolated(
+        () => handler(terminal),
+        error => onError(error, terminal),
+      );
+    });
+    this.streamSubscriptions.add(native);
+    return {
+      get streamId() {
+        return native.streamId;
       },
       close: () => {
         this.streamSubscriptions.delete(native);

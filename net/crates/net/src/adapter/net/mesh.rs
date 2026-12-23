@@ -2967,6 +2967,72 @@ impl std::fmt::Debug for StreamInbox {
     }
 }
 
+/// The most [`StreamTerminal`]s a [`StreamTerminals`] keeps for its reader.
+/// Each is a stream lost on a session, so a reader this far behind has
+/// stopped reading.
+const STREAM_TERMINALS_QUEUE: usize = 1024;
+
+/// The terminal ends of one stream id, to be pulled
+/// ([`MeshNode::open_stream_terminals`]). Closing or dropping it unregisters
+/// the sink. Holds the node weakly, as [`StreamInbox`] does.
+pub struct StreamTerminals {
+    node: std::sync::Weak<MeshNode>,
+    stream_id: u64,
+    registration_id: u64,
+    rx: parking_lot::Mutex<std::sync::mpsc::Receiver<StreamTerminal>>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl StreamTerminals {
+    /// The stream this watches.
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    /// The next terminal end, waiting up to `timeout`; `None` on timeout or
+    /// once closed.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<StreamTerminal> {
+        if self.is_closed() {
+            return None;
+        }
+        let rx = self.rx.lock();
+        let terminal = rx.recv_timeout(timeout).ok();
+        // As in `StreamInbox::recv_timeout`.
+        parking_lot::MutexGuard::unlock_fair(rx);
+        terminal
+    }
+
+    /// Whether [`Self::close`] has run.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stop watching. Idempotent; `true` only for the call that unregistered
+    /// the sink. A waiting [`Self::recv_timeout`] returns at once.
+    pub fn close(&self) -> bool {
+        if self.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return false;
+        }
+        self.node.upgrade().is_some_and(|node| {
+            node.unregister_stream_terminal(self.stream_id, self.registration_id)
+        })
+    }
+}
+
+impl Drop for StreamTerminals {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl std::fmt::Debug for StreamTerminals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamTerminals")
+            .field("stream_id", &self.stream_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The per-`u16`-wire-bucket list of registered nRPC inbound
 /// dispatchers: `(canonical ChannelHash, registration_id,
 /// dispatcher)` (OA2-E0.1 — the id enables conditional teardown).
@@ -40070,6 +40136,25 @@ impl MeshNode {
                 Some(registration_id)
             }
         }
+    }
+
+    /// [`Self::register_stream_terminal`] for a caller that pulls: a binding
+    /// whose callback would take a language lock or cross an FFI boundary on
+    /// the retransmit tick. `None` when the stream already has a terminal
+    /// sink.
+    pub fn open_stream_terminals(self: &Arc<Self>, stream_id: u64) -> Option<StreamTerminals> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(STREAM_TERMINALS_QUEUE);
+        let sink: StreamTerminalSink = Arc::new(move |terminal| {
+            let _ = tx.try_send(terminal);
+        });
+        let registration_id = self.register_stream_terminal(stream_id, sink)?;
+        Some(StreamTerminals {
+            node: Arc::downgrade(self),
+            stream_id,
+            registration_id,
+            rx: parking_lot::Mutex::new(rx),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     /// Whether `stream_id`'s send half to `peer_node_id` is latched failed

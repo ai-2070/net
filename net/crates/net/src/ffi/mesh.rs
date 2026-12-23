@@ -2465,6 +2465,137 @@ pub unsafe extern "C" fn net_mesh_stream_inbox_free(inbox: *mut MeshStreamInboxH
     }
 }
 
+/// A stream's send half failed (`net_mesh_stream_terminals_recv`).
+pub const NET_STREAM_SEND_FAILED: c_int = 1;
+/// A stream's receive half was abandoned (`net_mesh_stream_terminals_recv`).
+pub const NET_STREAM_RECEIVE_ABANDONED: c_int = 2;
+
+/// FFI handle for a [`crate::adapter::net::StreamTerminals`]. Guarded and
+/// freed as [`MeshStreamInboxHandle`] is.
+pub struct MeshStreamTerminalsHandle {
+    terminals: ManuallyDrop<crate::adapter::net::StreamTerminals>,
+    guard: HandleGuard,
+}
+
+/// Watch for `stream_id` ending for good on this node, with any peer. A
+/// failed send half shows otherwise only as the refusal of the next send, and
+/// an abandoned receive half not at all.
+///
+/// Returns 0 and writes `*out_terminals`, or `NET_ERR_MESH_STREAM_OCCUPIED`
+/// when the stream is being watched already.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_open_stream_terminals(
+    handle: *mut MeshNodeHandle,
+    stream_id: u64,
+    out_terminals: *mut *mut MeshStreamTerminalsHandle,
+) -> c_int {
+    if handle.is_null() || out_terminals.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    match h.inner.open_stream_terminals(stream_id) {
+        Some(terminals) => {
+            let boxed = Box::new(MeshStreamTerminalsHandle {
+                terminals: ManuallyDrop::new(terminals),
+                guard: HandleGuard::new(),
+            });
+            unsafe {
+                *out_terminals = Box::into_raw(boxed);
+            }
+            0
+        }
+        None => NET_ERR_MESH_STREAM_OCCUPIED,
+    }
+}
+
+/// Take the next terminal end, waiting up to `timeout_ms`.
+///
+/// Returns 1 with `*out_peer_node` and `*out_cause` written: one of
+/// `NET_STREAM_SEND_FAILED` and `NET_STREAM_RECEIVE_ABANDONED`, or 0 for a
+/// cause that this header does not know. Returns 0 on timeout or once
+/// closed, with nothing written; a negative `NET_ERR_*` on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_stream_terminals_recv(
+    terminals: *mut MeshStreamTerminalsHandle,
+    timeout_ms: u32,
+    out_peer_node: *mut u64,
+    out_cause: *mut c_int,
+) -> c_int {
+    use crate::adapter::net::StreamTerminalCause;
+    if terminals.is_null() || out_peer_node.is_null() || out_cause.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*terminals };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let timeout = std::time::Duration::from_millis(u64::from(timeout_ms));
+    let Some(terminal) = h.terminals.recv_timeout(timeout) else {
+        return 0;
+    };
+    let cause = match terminal.cause {
+        StreamTerminalCause::SendFailed => NET_STREAM_SEND_FAILED,
+        StreamTerminalCause::ReceiveAbandoned => NET_STREAM_RECEIVE_ABANDONED,
+        _ => 0,
+    };
+    unsafe {
+        *out_peer_node = terminal.from_node;
+        *out_cause = cause;
+    }
+    1
+}
+
+/// Stop watching, without freeing: a `recv` waiting in another thread
+/// returns 0 at once. Idempotent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_stream_terminals_close(
+    terminals: *mut MeshStreamTerminalsHandle,
+) -> c_int {
+    if terminals.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*terminals };
+    match h.guard.try_enter() {
+        Some(_op) => {
+            h.terminals.close();
+            0
+        }
+        None => NetError::ShuttingDown.into(),
+    }
+}
+
+/// Close and free the handle. Calling it twice on the same pointer is
+/// undefined; null your handle afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_stream_terminals_free(terminals: *mut MeshStreamTerminalsHandle) {
+    if terminals.is_null() {
+        return;
+    }
+    let h: &MeshStreamTerminalsHandle = unsafe { &*terminals };
+    // Close first, so a blocked `recv` is woken before the quiesce below
+    // waits for it.
+    if let Some(_op) = h.guard.try_enter() {
+        h.terminals.close();
+    }
+    if h.guard.begin_free(FFI_HANDLE_FREE_DEADLINE) {
+        // SAFETY: drained; sole writable reference.
+        unsafe {
+            let terminals = ManuallyDrop::take(&mut (*terminals).terminals);
+            drop(terminals);
+        }
+    } else {
+        tracing::warn!(
+            "net_mesh_stream_terminals_free: in-flight ops did not drain within deadline; \
+             leaking inner to avoid use-after-free"
+        );
+    }
+}
+
 /// The stream id a label names — the browser leaf's derivation — so a
 /// native node and a page that agree on a label open the same stream.
 /// Any UTF-8 string is a label. Returns 0 and writes `*out_id`.

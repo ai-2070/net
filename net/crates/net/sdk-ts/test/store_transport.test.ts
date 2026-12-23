@@ -8,7 +8,7 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { MeshNode } from '../src/mesh';
+import { MeshNode, type StreamTerminal } from '../src/mesh';
 import { streamIdFromLabel } from '../src/identity';
 import { meshStoreTransport } from '../src/store-transport';
 import { defineStore } from '../../browser-ts/src/store/definition';
@@ -90,6 +90,25 @@ describe('onStreamData', () => {
     }
     expect(queued).toContain('after-close');
     expect(seen).toHaveLength(2);
+  });
+
+  it('is told once when a stream fails for good', async () => {
+    const { alice, host } = await trio();
+    const id = streamIdFromLabel('test/on-stream-terminal');
+    const ends: StreamTerminal[] = [];
+    const subscription = alice.onStreamTerminal(id, end => void ends.push(end));
+    expect(() => alice.onStreamTerminal(id, () => {})).toThrow(/already has a subscription/);
+    const peerNodeId = host.nodeId();
+    const stream = alice.openStream(peerNodeId, { streamId: id, reliability: 'reliable' });
+    // Nobody acknowledges this, so closing leaves it unacknowledged.
+    await host.shutdown();
+    await alice.sendOnStream(stream, [Buffer.from('never acknowledged')]);
+    alice.closeStream(peerNodeId, id);
+    await until(() => ends.length > 0, 'the failed stream');
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(ends).toEqual([{ peerNodeId, streamId: id, cause: 'send_failed' }]);
+    expect(subscription.close()).toBe(true);
+    expect(subscription.close()).toBe(false);
   });
 
   it('refuses a reliable stream on the lossy carrier', async () => {

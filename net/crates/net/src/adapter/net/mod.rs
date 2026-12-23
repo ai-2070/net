@@ -251,7 +251,7 @@ pub use mesh::{
     OrgSensingRoutingCounters, PartitionFilter, PublishChainConflict, SensingLeaseReleaseRefused,
     SensingReadinessOverlay, SensingRegistrationError, SessionPath, StartRefused,
     StreamInboundEvent, StreamInboundSink, StreamInbox, StreamTerminal, StreamTerminalSink,
-    SubnetFloorQueryError, UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG,
+    StreamTerminals, SubnetFloorQueryError, UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG,
     NOISE_STATIC_KEY_CONTEXT, TRANSFER_CHUNK_IDLE_TIMEOUT,
 };
 /// Exported only so the fixtures-gated ordered-egress accessors have nameable

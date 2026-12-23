@@ -10,7 +10,7 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 222 | 105 | 122 |
+| `net.go.h` | 226 | 105 | 122 |
 | `net.h` | 43 | 28 | 34 |
 | `net_cortex.h` | 117 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
@@ -192,6 +192,7 @@ both.
 | `net_mesh_node_id` | consumer_util, lifecycle, mesh_opaque, rpc_callbacks, streams, transfer | double_free_fetch_blob, leak_fetch_blob | failover, jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
 | `net_mesh_open_stream` | streams | – | – |
 | `net_mesh_open_stream_inbox` | streams | – | – |
+| `net_mesh_open_stream_terminals` | – | – | – |
 | `net_mesh_peer_nat_type` | – | – | – |
 | `net_mesh_probe_reflex` | – | – | – |
 | `net_mesh_public_key_hex` | consumer_util, lifecycle | – | failover, jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
@@ -216,6 +217,9 @@ both.
 | `net_mesh_stream_inbox_free` | streams | – | – |
 | `net_mesh_stream_inbox_recv` | streams | – | – |
 | `net_mesh_stream_stats` | streams | – | – |
+| `net_mesh_stream_terminals_close` | – | – | – |
+| `net_mesh_stream_terminals_free` | – | – | – |
+| `net_mesh_stream_terminals_recv` | – | – | – |
 | `net_mesh_subscribe_channel` | – | – | liveconfig, tokenchannel |
 | `net_mesh_subscribe_channel_with_token` | – | – | tokenchannel |
 | `net_mesh_traversal_stats` | – | – | – |

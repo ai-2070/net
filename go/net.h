@@ -352,6 +352,7 @@ void net_redis_dedup_clear(net_redis_dedup_t* handle);
 typedef struct net_meshnode_s    net_meshnode_t;
 typedef struct net_mesh_stream_s net_mesh_stream_t;
 typedef struct net_mesh_stream_inbox_s net_mesh_stream_inbox_t;
+typedef struct net_mesh_stream_terminals_s net_mesh_stream_terminals_t;
 
 /* ---- Lifecycle ---- */
 
@@ -487,6 +488,30 @@ int      net_mesh_stream_inbox_recv(net_mesh_stream_inbox_t* inbox,
 uint64_t net_mesh_stream_inbox_dropped(net_mesh_stream_inbox_t* inbox);
 int      net_mesh_stream_inbox_close(net_mesh_stream_inbox_t* inbox);
 void     net_mesh_stream_inbox_free(net_mesh_stream_inbox_t* inbox);
+
+/* Watch for a stream id ending for good on this node, with any peer. A
+ * failed send half shows otherwise only as the refusal of the next send,
+ * and an abandoned receive half not at all.
+ *
+ * open:    0, or NET_ERR_MESH_STREAM_OCCUPIED if the stream is being
+ *          watched already.
+ * recv:    1 = an end: `*out_peer_node` and `*out_cause` written, the
+ *          latter a NET_STREAM_* below or 0 for a cause added later.
+ *          0 = timeout or closed, nothing written. Negative = NET_ERR_*.
+ * close:   stop watching without freeing; a waiting recv returns 0.
+ * free:    close and release. Null your handle afterwards.
+ */
+#define NET_STREAM_SEND_FAILED       1 /* sends and reopens are refused */
+#define NET_STREAM_RECEIVE_ABANDONED 2 /* no more data until the peer resets */
+int      net_mesh_open_stream_terminals(net_meshnode_t* handle,
+                                        uint64_t stream_id,
+                                        net_mesh_stream_terminals_t** out_terminals);
+int      net_mesh_stream_terminals_recv(net_mesh_stream_terminals_t* terminals,
+                                        uint32_t timeout_ms,
+                                        uint64_t* out_peer_node,
+                                        int* out_cause);
+int      net_mesh_stream_terminals_close(net_mesh_stream_terminals_t* terminals);
+void     net_mesh_stream_terminals_free(net_mesh_stream_terminals_t* terminals);
 
 /* The stream id a label names — the browser leaf's derivation. Any
  * UTF-8 string is a label. Returns 0 and writes `*out_id`. */

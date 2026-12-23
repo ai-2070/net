@@ -16,6 +16,7 @@
 # edited: the 7 service-validation entry points added by hand (intended C-ABI addition, NRPC_SERVICE_RETURN_TYPES_PLAN.md phase 8): net_rpc_serve_validated, net_rpc_serve_streaming_validated, net_rpc_service_validator_{compile,for,directions,check,free}
 # edited: 3 event-record symbols added by hand (intended C-ABI addition, perf issue 28: payloads as bytes): net_redex_file_read_range_bytes, net_redex_tail_next_bytes, net_mesh_recv_shard_bytes
 # edited: net_compute_start_migration_with_progress_timeout added by hand (intended C-ABI addition: the migration progress timeout, a v0.50 open item)
+# edited: net_mesh_open_stream_terminals and net_mesh_stream_terminals_{recv,close,free} added by hand (intended C-ABI addition: the end of a stream)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -317,6 +318,7 @@ net_mesh_new
 net_mesh_node_id
 net_mesh_open_stream
 net_mesh_open_stream_inbox
+net_mesh_open_stream_terminals
 net_mesh_peer_nat_type
 net_mesh_probe_reflex
 net_mesh_public_key_hex
@@ -341,6 +343,9 @@ net_mesh_stream_inbox_dropped
 net_mesh_stream_inbox_free
 net_mesh_stream_inbox_recv
 net_mesh_stream_stats
+net_mesh_stream_terminals_close
+net_mesh_stream_terminals_free
+net_mesh_stream_terminals_recv
 net_mesh_subscribe_channel
 net_mesh_subscribe_channel_with_token
 net_mesh_traversal_stats

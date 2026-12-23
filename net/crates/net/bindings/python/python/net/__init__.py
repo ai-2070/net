@@ -220,6 +220,8 @@ try:
         SessionSupersededError,
         StreamData,
         StreamInbox,
+        StreamTerminal,
+        StreamTerminals,
         announce_refusal_kind,
         generate_net_keypair,
     )
@@ -243,6 +245,8 @@ else:
             "SessionSupersededError",
             "StreamData",
             "StreamInbox",
+            "StreamTerminal",
+            "StreamTerminals",
             "announce_refusal_kind",
             "generate_net_keypair",
         ]

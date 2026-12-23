@@ -538,6 +538,17 @@ class MeshNode:
         """
         return self._native.open_stream_inbox(stream_id, capacity)
 
+    def open_stream_terminals(self, stream_id: int) -> Any:
+        """Be told when ``stream_id`` ends for good on this node, with any
+        peer: its send half failed (``cause == "send_failed"``), or its
+        receive half was abandoned (``"receive_abandoned"``).
+
+        ``recv(timeout_ms=None)`` returns the next end, or ``None``. Raises
+        ``RuntimeError`` if the stream is being watched already. Close it, or
+        use it as a context manager.
+        """
+        return self._native.open_stream_terminals(stream_id)
+
     # ── Identity and nRPC ────────────────────────────────────────────
 
     @property
@@ -1280,6 +1291,10 @@ class AsyncMeshNode:
         """Sync: returns the wheel's pull queue (see
         :meth:`MeshNode.open_stream_inbox`)."""
         return self._sync.open_stream_inbox(stream_id, capacity)
+
+    def open_stream_terminals(self, stream_id: int) -> Any:
+        """:meth:`MeshNode.open_stream_terminals`. Its ``recv`` blocks."""
+        return self._sync.open_stream_terminals(stream_id)
 
     # ── Capabilities ─────────────────────────────────────────────────
 

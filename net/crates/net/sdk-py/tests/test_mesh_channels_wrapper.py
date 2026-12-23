@@ -113,6 +113,8 @@ def test_receive_side_forwards(node) -> None:
     native.open_stream_inbox.assert_called_with(9, 4096)  # native default
     mesh.open_stream_inbox(9, capacity=16)
     native.open_stream_inbox.assert_called_with(9, 16)
+    mesh.open_stream_terminals(9)
+    native.open_stream_terminals.assert_called_once_with(9)
 
 
 def test_channel_names_are_exported_from_the_package() -> None:

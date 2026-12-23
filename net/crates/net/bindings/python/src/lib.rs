@@ -1327,6 +1327,102 @@ mod mesh_bindings {
         }
     }
 
+    /// The end of a stream with one peer, from :class:`StreamTerminals`.
+    #[pyclass(frozen, module = "_net")]
+    pub struct StreamTerminal {
+        /// The peer the stream was shared with.
+        #[pyo3(get)]
+        pub peer_node_id: u64,
+        /// The stream.
+        #[pyo3(get)]
+        pub stream_id: u64,
+        /// ``"send_failed"``, ``"receive_abandoned"``, or ``"ended"`` for a
+        /// cause that this version does not know.
+        #[pyo3(get)]
+        pub cause: &'static str,
+    }
+
+    #[pymethods]
+    impl StreamTerminal {
+        fn __repr__(&self) -> String {
+            format!(
+                "StreamTerminal(peer_node_id={:#x}, stream_id={:#x}, cause={:?})",
+                self.peer_node_id, self.stream_id, self.cause
+            )
+        }
+    }
+
+    /// Tells when a stream ends for good on this node.
+    ///
+    /// Returned by :meth:`NetMesh.open_stream_terminals`. A send half that
+    /// failed shows otherwise only as the refusal of the next send, and a
+    /// receive half that was abandoned not at all.
+    #[pyclass(module = "_net")]
+    pub struct StreamTerminals {
+        inner: net::adapter::net::StreamTerminals,
+    }
+
+    #[pymethods]
+    impl StreamTerminals {
+        /// The stream this watches.
+        #[getter]
+        fn stream_id(&self) -> u64 {
+            self.inner.stream_id()
+        }
+
+        /// The next end, or ``None`` on timeout or once closed.
+        ///
+        /// ``timeout_ms=None`` waits until one comes or this is closed. The
+        /// GIL is released while waiting, and a wait without a timeout still
+        /// answers ``KeyboardInterrupt``.
+        #[pyo3(signature = (timeout_ms=None))]
+        fn recv(
+            &self,
+            py: Python<'_>,
+            timeout_ms: Option<u64>,
+        ) -> PyResult<Option<StreamTerminal>> {
+            use net::adapter::net::StreamTerminalCause;
+            let end = match timeout_ms {
+                Some(ms) => py.detach(|| self.inner.recv_timeout(Duration::from_millis(ms))),
+                None => loop {
+                    let slice = py.detach(|| self.inner.recv_timeout(Duration::from_millis(200)));
+                    if slice.is_some() {
+                        break slice;
+                    }
+                    if self.inner.is_closed() {
+                        break None;
+                    }
+                    py.check_signals()?;
+                },
+            };
+            Ok(end.map(|end| StreamTerminal {
+                peer_node_id: end.from_node,
+                stream_id: end.stream_id,
+                cause: match end.cause {
+                    StreamTerminalCause::SendFailed => "send_failed",
+                    StreamTerminalCause::ReceiveAbandoned => "receive_abandoned",
+                    _ => "ended",
+                },
+            }))
+        }
+
+        /// Stop watching. Idempotent; ``True`` only for the call that closed
+        /// it.
+        fn close(&self) -> bool {
+            self.inner.close()
+        }
+
+        fn __enter__(slf: Py<Self>) -> Py<Self> {
+            slf
+        }
+
+        #[pyo3(signature = (*_args))]
+        fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+            self.inner.close();
+            false
+        }
+    }
+
     /// Handle to an open stream. Opaque to Python callers.
     ///
     /// Async equivalent: :class:`AsyncNetStream` — awaitable
@@ -2671,6 +2767,21 @@ mod mesh_bindings {
                 ))
             })?;
             Ok(StreamInbox { inner })
+        }
+
+        /// Be told when ``stream_id`` ends for good on this node, with any
+        /// peer. One watcher per stream id.
+        ///
+        /// Raises:
+        ///     RuntimeError: the stream is being watched already.
+        fn open_stream_terminals(&self, stream_id: u64) -> PyResult<StreamTerminals> {
+            let node = self.get_node()?;
+            let inner = node.open_stream_terminals(stream_id).ok_or_else(|| {
+                PyRuntimeError::new_err(format!(
+                    "open_stream_terminals: stream {stream_id:#x} is being watched already"
+                ))
+            })?;
+            Ok(StreamTerminals { inner })
         }
 
         /// Send a batch of events on an explicit stream. Each event is
@@ -4568,6 +4679,8 @@ fn _net(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "net")]
     m.add_class::<mesh_bindings::NetMesh>()?;
     m.add_class::<mesh_bindings::StreamInbox>()?;
+    m.add_class::<mesh_bindings::StreamTerminal>()?;
+    m.add_class::<mesh_bindings::StreamTerminals>()?;
     m.add_class::<mesh_bindings::StreamData>()?;
     #[cfg(feature = "net")]
     m.add_class::<mesh_bindings::NetStream>()?;

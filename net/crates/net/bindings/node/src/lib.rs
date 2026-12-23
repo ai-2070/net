@@ -1266,6 +1266,65 @@ mod mesh_bindings {
         STREAM_DATA_QUEUE,
     >;
 
+    /// The end of a stream with one peer, from `onStreamTerminal`.
+    #[napi(object)]
+    pub struct StreamTerminalEvent {
+        /// The peer the stream was shared with.
+        pub peer_node_id: BigInt,
+        /// The stream.
+        pub stream_id: BigInt,
+        /// `"send_failed"`, `"receive_abandoned"`, or `"ended"` for a cause
+        /// that this version does not know.
+        pub cause: String,
+    }
+
+    /// Returned by `onStreamTerminal`.
+    #[napi]
+    pub struct StreamTerminalSubscription {
+        // Weak, as in `StreamDataSubscription`.
+        node: std::sync::Weak<MeshNode>,
+        stream_id: u64,
+        registration_id: u64,
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl Drop for StreamTerminalSubscription {
+        fn drop(&mut self) {
+            let _ = self.close();
+        }
+    }
+
+    #[napi]
+    impl StreamTerminalSubscription {
+        /// The stream this watches.
+        #[napi(getter)]
+        pub fn stream_id(&self) -> BigInt {
+            BigInt::from(self.stream_id)
+        }
+
+        /// Stop watching. Idempotent; `true` only for the call that removed
+        /// the registration.
+        #[napi]
+        pub fn close(&self) -> bool {
+            if self.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return false;
+            }
+            self.node.upgrade().is_some_and(|node| {
+                node.unregister_stream_terminal(self.stream_id, self.registration_id)
+            })
+        }
+    }
+
+    type StreamTerminalTsfn = napi::threadsafe_function::ThreadsafeFunction<
+        StreamTerminalEvent,
+        (),
+        StreamTerminalEvent,
+        napi::Status,
+        false,
+        false,
+        STREAM_DATA_QUEUE,
+    >;
+
     /// Handle to an open stream. Opaque to JS callers; pass back to
     /// `sendOnStream` / `sendWithRetry` / `sendBlocking` / `closeStream`.
     #[napi]
@@ -2603,6 +2662,58 @@ mod mesh_bindings {
                 registration_id,
                 closed: std::sync::atomic::AtomicBool::new(false),
                 dropped,
+            })
+        }
+
+        /// Call `handler` when `streamId` ends for good on this node, with
+        /// any peer: its send half failed, or its receive half was
+        /// abandoned. The first shows otherwise only as the refusal of the
+        /// next send, and the second not at all.
+        ///
+        /// One subscription per stream id: a second one throws until the
+        /// first is closed. Hold the returned subscription, as for
+        /// `onStreamData`.
+        #[napi]
+        pub fn on_stream_terminal(
+            &self,
+            stream_id: BigInt,
+            handler: Function<'_, StreamTerminalEvent, ()>,
+        ) -> Result<StreamTerminalSubscription> {
+            use ::net::adapter::net::StreamTerminalCause;
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            let stream_u64 = crate::common::bigint_u64(stream_id)?;
+            let tsfn: StreamTerminalTsfn = handler
+                .build_threadsafe_function()
+                .max_queue_size::<STREAM_DATA_QUEUE>()
+                .build()?;
+            let sink: ::net::adapter::net::StreamTerminalSink = std::sync::Arc::new(move |end| {
+                let cause = match end.cause {
+                    StreamTerminalCause::SendFailed => "send_failed",
+                    StreamTerminalCause::ReceiveAbandoned => "receive_abandoned",
+                    _ => "ended",
+                };
+                let _ = tsfn.call(
+                    StreamTerminalEvent {
+                        peer_node_id: BigInt::from(end.from_node),
+                        stream_id: BigInt::from(end.stream_id),
+                        cause: cause.into(),
+                    },
+                    napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
+                );
+            });
+            let registration_id =
+                node.register_stream_terminal(stream_u64, sink)
+                    .ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "onStreamTerminal: stream {stream_u64:#x} already has a subscription"
+                        ))
+                    })?;
+            Ok(StreamTerminalSubscription {
+                node: std::sync::Arc::downgrade(node),
+                stream_id: stream_u64,
+                registration_id,
+                closed: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
