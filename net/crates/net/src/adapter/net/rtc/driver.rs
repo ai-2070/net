@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event, Input, Output, Rtc};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use super::config::RtcConfig;
 use super::stats::RtcStats;
@@ -50,6 +50,12 @@ use super::RtcPeerId;
 /// an empty queue ends the wait early, so outbound packets do not
 /// wait it out.
 const MAX_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// How long a session whose ICE path is lost may take to get it back. A
+/// browser that closed or lost its network says nothing, and ICE reports it
+/// well before the 90 s sweep of silent peers; but a path can also return,
+/// so the report alone does not close the session.
+const ICE_LOST_GRACE: Duration = Duration::from_secs(15);
 
 /// Maximum datagram the RTC socket reads.
 const RECV_BUF: usize = 2048;
@@ -1249,6 +1255,8 @@ struct Session {
     closed: bool,
     /// Deadline for reaching an open DataChannel.
     open_by: Instant,
+    /// Set while ICE has no working path: when to give the peer up.
+    lost_by: Option<Instant>,
     /// Waiters parked on [`RtcSignal::AwaitOpen`].
     open_waiters: Vec<oneshot::Sender<Result<(), String>>>,
     /// **Stage 4b (§6, the mDNS question).** The destination str0m
@@ -1610,6 +1618,10 @@ async fn driver_loop(
             // ICE/DataChannel establishment deadline.
             if let Some(session) = sessions.get_mut(slot) {
                 if !session.open && session.open_by <= now {
+                    session.closed = true;
+                }
+                if session.lost_by.is_some_and(|by| by <= now) {
+                    tracing::debug!(peer = ?session.id, "rtc: ICE path lost and not regained");
                     session.closed = true;
                 }
             }
@@ -2102,6 +2114,12 @@ async fn drain_session(
                 Event::ChannelClose(_) => {
                     session.open = false;
                     session.closed = true;
+                }
+                Event::IceConnectionStateChange(state) => {
+                    session.lost_by = match state {
+                        IceConnectionState::Disconnected => Some(Instant::now() + ICE_LOST_GRACE),
+                        _ => None,
+                    };
                 }
                 Event::Connected => {}
                 _ => {}
@@ -2693,6 +2711,7 @@ fn new_session(
         open: false,
         closed: false,
         open_by: Instant::now() + config.ice_deadline,
+        lost_by: None,
         open_waiters: Vec::new(),
     })
 }
