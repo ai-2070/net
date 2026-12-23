@@ -536,3 +536,58 @@ async fn an_existing_stream_that_contradicts_the_configuration_is_refused() {
         .expect("a compatible existing stream is used");
     adapter.shutdown().await.expect("shutdown");
 }
+
+/// A poll reads a page per round trip, not an event (v0.50's open item), and
+/// still returns every event in order across pages, requests and a gap.
+#[tokio::test]
+#[ignore] // Requires running NATS with JetStream
+async fn a_poll_fetches_many_events_per_round_trip() {
+    use net::adapter::{Adapter, JetStreamAdapter};
+    const EVENTS: u64 = 3_000;
+    let prefix = unique_prefix();
+    let config = JetStreamAdapterConfig::new(jetstream_url()).with_prefix(&prefix);
+    let mut adapter = JetStreamAdapter::new(config).expect("adapter");
+    adapter.init().await.expect("init");
+    // Creates the shard's stream.
+    assert!(adapter
+        .poll_shard(0, None, 1)
+        .await
+        .expect("poll")
+        .events
+        .is_empty());
+
+    let client = async_nats::connect(jetstream_url()).await.expect("connect");
+    let js = jetstream::new(client.clone());
+    let mut acks = Vec::new();
+    for n in 0..EVENTS {
+        let body = format!(r#"{{"r":{{"n":{n}}},"t":{n},"s":0}}"#);
+        let subject = format!("{prefix}.shard.0");
+        acks.push(js.publish(subject, body.into()).await.expect("publish"));
+    }
+    for ack in acks {
+        ack.await.expect("ack");
+    }
+    let stream = js
+        .get_stream(format!("{prefix}_shard_0"))
+        .await
+        .expect("stream");
+    stream.delete_message(100).await.expect("delete");
+
+    let mut cursor: Option<String> = None;
+    let mut seen = Vec::new();
+    // Pages of more than one request (1,024 messages), then smaller ones.
+    for limit in [1_500, 700, 700, 700] {
+        let page = adapter
+            .poll_shard(0, cursor.as_deref(), limit)
+            .await
+            .expect("poll");
+        seen.extend(page.events.iter().map(|e| e.insertion_ts));
+        assert_eq!(page.has_more, seen.len() < EVENTS as usize - 1);
+        cursor = page.next_id;
+    }
+    let want: Vec<u64> = (0..EVENTS).filter(|n| *n != 99).collect();
+    assert_eq!(seen, want);
+    js.delete_stream(format!("{prefix}_shard_0"))
+        .await
+        .expect("cleanup");
+}
