@@ -4,7 +4,7 @@
 # generated-at: 13fe95dbc9c57b4d4e64209f6a299614ad5dcc7f
 # artifact: net.dll (pe, Windows AMD64)
 # build: cargo build --release -p net-ffi
-# count: 652
+# count: 653
 # edited: net_rpc_request_stream_retire added by hand (intended C-ABI addition, SDK audit 2026-10-11 #8; mirrors exports.baseline)
 # edited: net_fold_query_client_query_group_latest + net_fold_query_client_query_group_summarize_now added by hand (intended C-ABI addition, fold.query.v2 Q4, 91664d6dd2)
 # edited: the 15 net_sensing_* entry points added by hand (intended C-ABI addition, SENSING_OLB_COMPLETION_PLAN B2: capability sensing over org-ffi)
@@ -15,6 +15,9 @@
 # edited: the 7 service-description entry points added by hand (intended C-ABI addition, NRPC_SERVICE_RETURN_TYPES_PLAN.md phase 5): net_rpc_describe_service, net_rpc_service_description_{close,free}, net_rpc_service_descriptor, net_rpc_service_descriptors, net_rpc_node_services, net_rpc_service_schema_fingerprint
 # edited: the 7 service-validation entry points added by hand (intended C-ABI addition, NRPC_SERVICE_RETURN_TYPES_PLAN.md phase 8): net_rpc_serve_validated, net_rpc_serve_streaming_validated, net_rpc_service_validator_{compile,for,directions,check,free}
 # edited: 3 event-record symbols added by hand (intended C-ABI addition, perf issue 28: payloads as bytes): net_redex_file_read_range_bytes, net_redex_tail_next_bytes, net_mesh_recv_shard_bytes
+# edited: net_compute_start_migration_with_progress_timeout added by hand (intended C-ABI addition: the migration progress timeout, a v0.50 open item)
+# edited: net_mesh_open_stream_terminals and net_mesh_stream_terminals_{recv,close,free} added by hand (intended C-ABI addition: the end of a stream)
+# edited: net_mesh_{keep_attached,keep_attached_via,release_attached,attached_peers} added by hand (intended C-ABI addition: keep-attached, a v0.49 open item)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -104,6 +107,7 @@ net_compute_standby_group_spawn
 net_compute_standby_group_standby_count
 net_compute_standby_group_sync_standbys
 net_compute_start_migration
+net_compute_start_migration_with_progress_timeout
 net_compute_unregister_placement_filter
 net_deck_admin_clear_avoid_list
 net_deck_admin_cordon
@@ -275,6 +279,7 @@ net_mesh_accept
 net_mesh_announce_capabilities
 net_mesh_arc_clone
 net_mesh_arc_free
+net_mesh_attached_peers
 net_mesh_blob_adapter_exists
 net_mesh_blob_adapter_fetch
 net_mesh_blob_adapter_fetch_range
@@ -308,6 +313,8 @@ net_mesh_find_capabilities
 net_mesh_find_nodes
 net_mesh_find_nodes_scoped
 net_mesh_free
+net_mesh_keep_attached
+net_mesh_keep_attached_via
 net_mesh_match_islands
 net_mesh_max_event_size
 net_mesh_nat_type
@@ -315,6 +322,7 @@ net_mesh_new
 net_mesh_node_id
 net_mesh_open_stream
 net_mesh_open_stream_inbox
+net_mesh_open_stream_terminals
 net_mesh_peer_nat_type
 net_mesh_probe_reflex
 net_mesh_public_key_hex
@@ -325,6 +333,7 @@ net_mesh_recv_shard
 net_mesh_recv_shard_bytes
 net_mesh_reflex_addr
 net_mesh_register_channel
+net_mesh_release_attached
 net_mesh_release_island
 net_mesh_reserve_island
 net_mesh_send
@@ -339,6 +348,9 @@ net_mesh_stream_inbox_dropped
 net_mesh_stream_inbox_free
 net_mesh_stream_inbox_recv
 net_mesh_stream_stats
+net_mesh_stream_terminals_close
+net_mesh_stream_terminals_free
+net_mesh_stream_terminals_recv
 net_mesh_subscribe_channel
 net_mesh_subscribe_channel_with_token
 net_mesh_traversal_stats

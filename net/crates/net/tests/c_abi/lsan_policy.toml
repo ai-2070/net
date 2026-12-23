@@ -31,7 +31,7 @@ max_block_bytes = 64
 # src/ffi/aggregator.rs net_fold_query_client_free).
 [[direct]]
 name = "handle tombstone, larger box"
-constructors = ["net_redis_dedup_new", "net_mesh_open_stream_inbox", "net_fold_query_client_new"]
+constructors = ["net_redis_dedup_new", "net_mesh_open_stream_inbox", "net_mesh_open_stream_terminals", "net_fold_query_client_new"]
 max_block_bytes = 128
 
 # No indirect leak is accepted. D-C5-1 (a MeshNode never reclaimed after

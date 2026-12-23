@@ -1898,6 +1898,35 @@ pub extern "C" fn net_compute_start_migration(
     out_handle: *mut *mut MigrationHandleC,
     err_out: *mut *mut c_char,
 ) -> c_int {
+    net_compute_start_migration_with_progress_timeout(
+        handle,
+        origin_hash,
+        source_node,
+        target_node,
+        transport_identity,
+        retry_not_ready_ms,
+        0,
+        out_handle,
+        err_out,
+    )
+}
+
+/// `net_compute_start_migration` with a limit on how long the migration may
+/// go without progress before it fails. `progress_timeout_ms` = 0 keeps the
+/// default (60 s).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn net_compute_start_migration_with_progress_timeout(
+    handle: *mut DaemonRuntimeHandle,
+    origin_hash: u64,
+    source_node: u64,
+    target_node: u64,
+    transport_identity: u8,   // 0 = false, non-zero = true
+    retry_not_ready_ms: u64,  // 0 = disabled
+    progress_timeout_ms: u64, // 0 = the default
+    out_handle: *mut *mut MigrationHandleC,
+    err_out: *mut *mut c_char,
+) -> c_int {
     ffi_guard!(NET_COMPUTE_ERR_NULL, {
         let Some(h) = (unsafe { handle.as_ref() }) else {
             return NET_COMPUTE_ERR_NULL;
@@ -1905,7 +1934,7 @@ pub extern "C" fn net_compute_start_migration(
         if out_handle.is_null() {
             return NET_COMPUTE_ERR_NULL;
         }
-        let opts = MigrationOpts {
+        let mut opts = MigrationOpts {
             transport_identity: transport_identity != 0,
             retry_not_ready: if retry_not_ready_ms == 0 {
                 None
@@ -1914,6 +1943,9 @@ pub extern "C" fn net_compute_start_migration(
             },
             ..Default::default()
         };
+        if progress_timeout_ms != 0 {
+            opts.progress_timeout = std::time::Duration::from_millis(progress_timeout_ms);
+        }
 
         let inner = h.inner.clone();
         let result = block_on(async move {

@@ -1266,6 +1266,65 @@ mod mesh_bindings {
         STREAM_DATA_QUEUE,
     >;
 
+    /// The end of a stream with one peer, from `onStreamTerminal`.
+    #[napi(object)]
+    pub struct StreamTerminalEvent {
+        /// The peer the stream was shared with.
+        pub peer_node_id: BigInt,
+        /// The stream.
+        pub stream_id: BigInt,
+        /// `"send_failed"`, `"receive_abandoned"`, or `"ended"` for a cause
+        /// that this version does not know.
+        pub cause: String,
+    }
+
+    /// Returned by `onStreamTerminal`.
+    #[napi]
+    pub struct StreamTerminalSubscription {
+        // Weak, as in `StreamDataSubscription`.
+        node: std::sync::Weak<MeshNode>,
+        stream_id: u64,
+        registration_id: u64,
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl Drop for StreamTerminalSubscription {
+        fn drop(&mut self) {
+            let _ = self.close();
+        }
+    }
+
+    #[napi]
+    impl StreamTerminalSubscription {
+        /// The stream this watches.
+        #[napi(getter)]
+        pub fn stream_id(&self) -> BigInt {
+            BigInt::from(self.stream_id)
+        }
+
+        /// Stop watching. Idempotent; `true` only for the call that removed
+        /// the registration.
+        #[napi]
+        pub fn close(&self) -> bool {
+            if self.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return false;
+            }
+            self.node.upgrade().is_some_and(|node| {
+                node.unregister_stream_terminal(self.stream_id, self.registration_id)
+            })
+        }
+    }
+
+    type StreamTerminalTsfn = napi::threadsafe_function::ThreadsafeFunction<
+        StreamTerminalEvent,
+        (),
+        StreamTerminalEvent,
+        napi::Status,
+        false,
+        false,
+        STREAM_DATA_QUEUE,
+    >;
+
     /// Handle to an open stream. Opaque to JS callers; pass back to
     /// `sendOnStream` / `sendWithRetry` / `sendBlocking` / `closeStream`.
     #[napi]
@@ -1380,6 +1439,34 @@ mod mesh_bindings {
             .with_lossy(lossy))
     }
 
+    /// `MeshOptions.protectedCallLimits`. An unset field keeps its default.
+    #[napi(object)]
+    pub struct ProtectedCallLimitsJs {
+        /// Active calls in all. Default 4096.
+        pub max_active_node: Option<u32>,
+        /// Active calls per caller. Default 256.
+        pub max_active_per_caller: Option<u32>,
+        /// Active calls per external organization. Default 512.
+        pub max_active_per_org: Option<u32>,
+    }
+
+    /// `MeshOptions.admissionReplay`. An unset field keeps its default; an
+    /// inconsistent set is refused when the node is created.
+    #[napi(object)]
+    pub struct AdmissionReplayJs {
+        /// Calls remembered in all.
+        pub max_entries: Option<u32>,
+        /// Calls remembered per caller. Must be below `maxEntries`.
+        pub max_entries_per_caller: Option<u32>,
+        /// Room only this node's own organization may use.
+        pub owner_reserved_entries: Option<u32>,
+        /// Calls remembered per external organization.
+        pub max_entries_per_external_org: Option<u32>,
+        /// How full the guard must be, in percent, before the per-caller
+        /// and per-organization limits apply. 0 applies them always.
+        pub fair_share_from_percent: Option<u32>,
+    }
+
     /// Configuration for creating a MeshNode.
     #[napi(object)]
     pub struct MeshOptions {
@@ -1413,6 +1500,18 @@ mod mesh_bindings {
         /// published. Unset = the core default (on since the transition
         /// release; `false` restores the one-packet announcement).
         pub capability_parts: Option<bool>,
+        /// The most event bytes held for the receive calls. Past it, a
+        /// reliable event waits with its sender, which sends it again, and
+        /// a fire-and-forget one is dropped. Default 64 MiB; must be
+        /// greater than 0.
+        pub inbound_queue_bytes: Option<i64>,
+        /// How many protected (org-admitted) calls to this node may be
+        /// active at once. A call holds its slot until its handler returns.
+        pub protected_call_limits: Option<ProtectedCallLimitsJs>,
+        /// The size of the replay guard protected calls pass through. It
+        /// remembers each call for about 330 s, so a cap of N admits about
+        /// N / 330 calls a second, sustained.
+        pub admission_replay: Option<AdmissionReplayJs>,
         /// Pin this node to a specific subnet. Defaults to
         /// `SubnetId::GLOBAL` (no restriction). Visibility checks on
         /// publish + subscribe compare against this value.
@@ -1904,6 +2003,58 @@ mod mesh_bindings {
             }
             if let Some(b) = options.capability_parts {
                 config = config.with_capability_parts(b);
+            }
+            if let Some(bytes) = options.inbound_queue_bytes {
+                // With 0 the node would drop everything sent to it.
+                let bytes = usize::try_from(bytes)
+                    .ok()
+                    .filter(|bytes| *bytes > 0)
+                    .ok_or_else(|| {
+                        Error::from_reason("inboundQueueBytes must be greater than zero")
+                    })?;
+                config = config.with_inbound_queue_bytes(bytes);
+            }
+            // `MeshNode::new` validates both sets of limits.
+            #[cfg(feature = "cortex")]
+            if let Some(set) = options.protected_call_limits {
+                let mut limits = config.protected_call_limits;
+                if let Some(n) = set.max_active_node {
+                    limits.max_active_node = n as usize;
+                }
+                if let Some(n) = set.max_active_per_caller {
+                    limits.max_active_per_caller = n as usize;
+                }
+                if let Some(n) = set.max_active_per_org {
+                    limits.max_active_per_org = n as usize;
+                }
+                config = config.with_protected_call_limits(limits);
+            }
+            #[cfg(not(feature = "cortex"))]
+            if options.protected_call_limits.is_some() {
+                return Err(Error::from_reason(
+                    "protectedCallLimits requires a `cortex`-feature build",
+                ));
+            }
+            if let Some(set) = options.admission_replay {
+                let mut replay = config.admission_replay;
+                if let Some(n) = set.max_entries {
+                    replay.max_entries = n as usize;
+                }
+                if let Some(n) = set.max_entries_per_caller {
+                    replay.max_entries_per_caller = n as usize;
+                }
+                if let Some(n) = set.owner_reserved_entries {
+                    replay.owner_reserved_entries = n as usize;
+                }
+                if let Some(n) = set.max_entries_per_external_org {
+                    replay.max_entries_per_external_org = n as usize;
+                }
+                if let Some(n) = set.fair_share_from_percent {
+                    replay.fair_share_from_percent = u8::try_from(n).map_err(|_| {
+                        Error::from_reason("fairShareFromPercent must be below 100")
+                    })?;
+                }
+                config = config.with_admission_replay_config(replay);
             }
             if let Some(id_js) = options.subnet {
                 let id = crate::subnets::subnet_id_from_js(id_js)?;
@@ -2511,6 +2662,58 @@ mod mesh_bindings {
                 registration_id,
                 closed: std::sync::atomic::AtomicBool::new(false),
                 dropped,
+            })
+        }
+
+        /// Call `handler` when `streamId` ends for good on this node, with
+        /// any peer: its send half failed, or its receive half was
+        /// abandoned. The first shows otherwise only as the refusal of the
+        /// next send, and the second not at all.
+        ///
+        /// One subscription per stream id: a second one throws until the
+        /// first is closed. Hold the returned subscription, as for
+        /// `onStreamData`.
+        #[napi]
+        pub fn on_stream_terminal(
+            &self,
+            stream_id: BigInt,
+            handler: Function<'_, StreamTerminalEvent, ()>,
+        ) -> Result<StreamTerminalSubscription> {
+            use ::net::adapter::net::StreamTerminalCause;
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            let stream_u64 = crate::common::bigint_u64(stream_id)?;
+            let tsfn: StreamTerminalTsfn = handler
+                .build_threadsafe_function()
+                .max_queue_size::<STREAM_DATA_QUEUE>()
+                .build()?;
+            let sink: ::net::adapter::net::StreamTerminalSink = std::sync::Arc::new(move |end| {
+                let cause = match end.cause {
+                    StreamTerminalCause::SendFailed => "send_failed",
+                    StreamTerminalCause::ReceiveAbandoned => "receive_abandoned",
+                    _ => "ended",
+                };
+                let _ = tsfn.call(
+                    StreamTerminalEvent {
+                        peer_node_id: BigInt::from(end.from_node),
+                        stream_id: BigInt::from(end.stream_id),
+                        cause: cause.into(),
+                    },
+                    napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
+                );
+            });
+            let registration_id =
+                node.register_stream_terminal(stream_u64, sink)
+                    .ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "onStreamTerminal: stream {stream_u64:#x} already has a subscription"
+                        ))
+                    })?;
+            Ok(StreamTerminalSubscription {
+                node: std::sync::Arc::downgrade(node),
+                stream_id: stream_u64,
+                registration_id,
+                closed: std::sync::atomic::AtomicBool::new(false),
             })
         }
 

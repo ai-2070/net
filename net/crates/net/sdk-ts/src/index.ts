@@ -53,11 +53,15 @@ export {
 } from './mesh';
 export type {
   MeshNodeConfig,
+  ProtectedCallLimits,
+  AdmissionReplayLimits,
   SubnetAuthorityConfig,
   SubnetPath,
   SubnetRef,
   SubnetNamedExport,
   MeshStream,
+  StreamTerminal,
+  StreamTerminalSubscription,
   StreamConfig,
   StreamStats,
   Reliability,

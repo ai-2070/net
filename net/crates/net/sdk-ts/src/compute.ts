@@ -318,6 +318,12 @@ export interface MigrationOptions {
    * `NotReady` surfaces as a terminal failure.
    */
   readonly retryNotReadyMs?: bigint;
+  /**
+   * How long the migration may go without progress before it fails, in
+   * milliseconds. Default 60_000 (60 s); must be greater than 0. A
+   * daemon whose `restore` takes longer needs more.
+   */
+  readonly progressTimeoutMs?: bigint;
 }
 
 // ----------------------------------------------------------------------------
@@ -1051,7 +1057,7 @@ export class DaemonRuntime {
    * {@link startMigration} with caller-supplied options. Use this
    * to opt out of identity transport (when the daemon doesn't
    * need to sign on the target) or to tune the NotReady-retry
-   * budget.
+   * budget or the progress timeout.
    */
   async startMigrationWith(
     originHash: bigint,
@@ -1067,6 +1073,7 @@ export class DaemonRuntime {
         {
           transportIdentity: opts.transportIdentity,
           retryNotReadyMs: opts.retryNotReadyMs,
+          progressTimeoutMs: opts.progressTimeoutMs,
         },
       );
       return new MigrationHandle(handle);

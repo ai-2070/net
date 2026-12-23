@@ -698,12 +698,12 @@ async fn revocation_retracts_an_org_set() {
 // =========================================================================
 
 /// The TTL P's first org era is signed with. Its keep-alives (every
-/// [`KEEP_ALIVE`]) stamp twice their cadence, so they renew the era's parts
-/// past it.
+/// [`KEEP_ALIVE`]) stamp twice their cadence, so parts handed out after one
+/// are renewed past it.
 const PART_TTL: Duration = Duration::from_secs(4);
 
 /// P's keep-alive cadence. Its ticks run from P's start, not the era's, so
-/// whatever phase the era starts at, the first renews its parts within one
+/// whatever phase the era starts at, the first extends the era within one
 /// cadence (before [`ACT_AT`]) and the fourth — the re-flood (S11-3) — lands
 /// at least 12 s into the era, after every witness below has its answer.
 const KEEP_ALIVE: Duration = Duration::from_secs(4);
@@ -720,8 +720,7 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// announce away (no era when it returned).
 const QUIET: Duration = Duration::from_millis(500);
 
-/// When a witness acts: past [`PART_TTL`], with a keep-alive's renewal behind
-/// it, and the re-flood far ahead.
+/// When a witness acts: past [`PART_TTL`], with a keep-alive behind it, and the re-flood far ahead.
 const ACT_AT: Duration = Duration::from_millis(4_500);
 
 /// By when a witness must have its answer: well before the re-flood, which
@@ -788,24 +787,13 @@ async fn start_the_org_era_with_a_short_ttl(p: &MeshNode) -> Instant {
 }
 
 /// Wait until [`ACT_AT`] after `started`, and check that P is still in its
-/// first org era, a keep-alive renewed the era's parts (so they were signed
-/// with the short TTL), and no re-flood has gone out.
+/// first org era and that no re-flood has gone out.
 async fn past_the_part_ttl(p: &MeshNode, started: Instant) {
     tokio::time::sleep(ACT_AT.saturating_sub(started.elapsed())).await;
-    // The first keep-alive is due inside ACT_AT; on a loaded runner it can
-    // run a little late.
-    wait_until(KEEP_ALIVE, || {
-        p.capability_part_stats().org_parts_renewed > 0
-    })
-    .await;
     let stats = p.capability_part_stats();
     assert_eq!(
         stats.org_eras_started, 1,
         "still the first org era: {stats:?}"
-    );
-    assert!(
-        stats.org_parts_renewed > 0,
-        "a keep-alive renewed the era's parts: {stats:?}"
     );
     assert_eq!(stats.org_refloods, 0, "no re-flood yet: {stats:?}");
 }

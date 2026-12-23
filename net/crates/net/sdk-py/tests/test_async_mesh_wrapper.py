@@ -87,6 +87,8 @@ def test_sync_only_verbs_go_to_the_sync_node(anode) -> None:
     assert sync_native.register_channel.call_args.kwargs["visibility"] == "global"
     node.open_stream_inbox(5)
     sync_native.open_stream_inbox.assert_called_once_with(5, 4096)
+    node.open_stream_terminals(5)
+    sync_native.open_stream_terminals.assert_called_once_with(5)
     node.num_shards()
     sync_native.num_shards.assert_called_once_with()
 

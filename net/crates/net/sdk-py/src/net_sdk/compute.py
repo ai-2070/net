@@ -123,6 +123,10 @@ class MigrationOptions(TypedDict, total=False):
     ``False`` requires the target to call
     :meth:`DaemonRuntime.register_migration_target_identity`."""
     retry_not_ready_ms: int
+    progress_timeout_ms: int
+    """How long the migration may go without progress before it fails
+    (default 60000). Must be greater than 0. A daemon whose ``restore`` takes
+    longer needs more."""
 
 
 class DaemonRuntime:

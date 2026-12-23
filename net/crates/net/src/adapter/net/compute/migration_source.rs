@@ -4,6 +4,7 @@
 //! cutover (stop the daemon, send on what it processed since), and cleaning up
 //! the daemon after the target is live.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,9 +12,10 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
-use super::bindings::MoveEntry;
+use super::bindings::{MoveEntry, SubscriptionBinding};
 use super::migration::{MigrationError, MigrationPhase};
 use super::registry::DaemonRegistry;
+use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::state::snapshot::StateSnapshot;
 
 /// Per-daemon source-side migration state.
@@ -33,8 +35,30 @@ struct SourceMigrationState {
     /// Those events, and the position of the last one, from the cutover on.
     final_events: Vec<MoveEntry>,
     final_through: u64,
+    /// Set when the cutover waits for the target to join channels.
+    joining: Option<Joining>,
     started_at: Instant,
 }
+
+/// A cutover that waits for the target to join the channels which the daemon
+/// has subscribed to since the snapshot.
+struct Joining {
+    since: Instant,
+    /// The `replays` of the cutover.
+    replays: bool,
+    /// The channels it was asked to join, by publisher, and whether it is
+    /// done with each.
+    asked: HashMap<(u64, ChannelName), bool>,
+}
+
+/// How long a cutover waits for that. A publisher that does not answer the
+/// target must not keep the daemon from moving. The orchestrator repeats the
+/// cutover meanwhile, which ends the wait if nothing else does.
+const JOIN_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(10)
+};
 
 /// What a source keeps of a migration it has handed over.
 ///
@@ -229,6 +253,7 @@ impl MigrationSourceHandler {
             logged,
             final_events: Vec::new(),
             final_through: snapshot.through_seq,
+            joining: None,
             started_at: Instant::now(),
         }));
 
@@ -247,6 +272,69 @@ impl MigrationSourceHandler {
     /// Check if a daemon is being migrated from this node.
     pub fn is_migrating(&self, daemon_origin: u64) -> bool {
         self.migrations.contains_key(&daemon_origin)
+    }
+
+    /// What a cutover with this `replays` has to wait for: the target joining
+    /// the channels that the daemon has subscribed to since the snapshot.
+    /// Returns the subscriptions to ask it about, which are those it was not
+    /// asked about yet, or if `again` all that it is not done with. `None` if
+    /// there is nothing to wait for, or no longer.
+    pub fn channels_to_join(
+        &self,
+        daemon_origin: u64,
+        replays: bool,
+        again: bool,
+    ) -> Option<Vec<SubscriptionBinding>> {
+        let entry = self.migrations.get(&daemon_origin)?;
+        let mut state = entry.lock();
+        if state.phase == MigrationPhase::Cutover {
+            return None;
+        }
+        let joining = state.joining.get_or_insert_with(|| Joining {
+            since: Instant::now(),
+            replays,
+            asked: HashMap::new(),
+        });
+        if joining.since.elapsed() >= JOIN_WAIT {
+            return None;
+        }
+        let mut ask = Vec::new();
+        let mut waiting = false;
+        for sub in self
+            .daemon_registry
+            .subscriptions_since_snapshot(daemon_origin)
+        {
+            let key = (sub.publisher, sub.channel.clone());
+            let done = joining.asked.get(&key).copied();
+            waiting |= done != Some(true);
+            if done.is_none() || (again && done == Some(false)) {
+                joining.asked.insert(key, false);
+                ask.push(sub);
+            }
+        }
+        waiting.then_some(ask)
+    }
+
+    /// The target is done with a channel. Returns the `replays` of the cutover
+    /// that waits for it.
+    pub fn channel_joined(
+        &self,
+        daemon_origin: u64,
+        publisher: u64,
+        channel: ChannelName,
+    ) -> Option<bool> {
+        let entry = self.migrations.get(&daemon_origin)?;
+        let mut state = entry.lock();
+        let joining = state.joining.as_mut()?;
+        joining.asked.insert((publisher, channel), true);
+        Some(joining.replays)
+    }
+
+    /// Where the daemon goes.
+    pub fn target_node(&self, daemon_origin: u64) -> Option<u64> {
+        let entry = self.migrations.get(&daemon_origin)?;
+        let target_node = entry.lock().target_node;
+        Some(target_node)
     }
 
     /// Phase 4: Cutover — the daemon stops here. Returns the events it has

@@ -245,6 +245,8 @@ Both underlying `poll` methods used to read shard 0 only, so a TS or Python cons
 
 **Receiving with the sender (TypeScript).** `recv` returns events with no sender. `mesh.onStreamData(streamId, data => …)` delivers every event on one stream id with `data.peerNodeId`: the peer whose session authenticated it, never a value the packet claims. It allows one subscription per stream id (a second throws until `.close()`), and `close()` hands the stream back to `recv`. `streamIdFromLabel(label)` derives the same id a browser page derives from a label, which is how a native node and `@net-mesh/browser` agree on a stream without exchanging one (`sdk-ts/src/mesh.ts`, `sdk-ts/src/identity.ts`).
 
+**Hearing that a stream has ended.** A send half that failed (resends ran out, or it was closed with reliable data unacknowledged) shows otherwise only as the refusal of the next send, and a receive half that was abandoned not at all. Rust `Mesh::on_stream_terminal` and TS `mesh.onStreamTerminal(streamId, handler)` call back with the peer and a cause; Python `open_stream_terminals(stream_id)`, Go `OpenStreamTerminals` and C `net_mesh_open_stream_terminals` return a handle whose `recv` waits for the next one. One watcher per stream id.
+
 Streams do not have an async-iterator shape on any SDK. Loop the poll yourself, or take the `onStreamData` callback.
 
 ---

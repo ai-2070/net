@@ -39,6 +39,24 @@ struct Piece {
     alloc: u64,
 }
 
+/// Reads `len` payload bytes back from disk. The offset counts from the first
+/// live byte.
+type ReadBack = Box<dyn Fn(u64, u32) -> Option<Bytes> + Send + Sync>;
+
+/// The payloads a segment does not hold itself (see
+/// [`HeapSegment::leave_on_disk`]).
+struct OnDisk {
+    /// The position up to which they go.
+    until: u64,
+    read: ReadBack,
+}
+
+impl std::fmt::Debug for OnDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OnDisk(until {})", self.until)
+    }
+}
+
 /// In-memory payload segment.
 ///
 /// Append-only from the caller's perspective. The retention sweep drops
@@ -77,6 +95,8 @@ pub struct HeapSegment {
     /// The absolute offset of the first live byte.
     /// Starts at 0 and increases as eviction drops the head.
     base_offset: u64,
+    /// Set when the payloads are kept on disk only.
+    on_disk: Option<OnDisk>,
 }
 
 impl HeapSegment {
@@ -94,7 +114,39 @@ impl HeapSegment {
             allocs: VecDeque::from([(0, capacity)]),
             head: 0,
             base_offset: 0,
+            on_disk: None,
         }
+    }
+
+    /// Let go of every payload, and keep none that is appended from now on:
+    /// all are on disk already, where `read` finds them.
+    #[cfg(all(feature = "redex-disk", feature = "dataforts"))]
+    pub(super) fn leave_on_disk(&mut self, read: ReadBack) {
+        self.active_start += self.active.len() as u64;
+        self.active = BytesMut::new();
+        self.pieces.clear();
+        self.allocs = VecDeque::from([(self.active_alloc() + 1, 0)]);
+        self.on_disk = Some(OnDisk {
+            until: self.active_start,
+            read,
+        });
+    }
+
+    /// Whether [`Self::leave_on_disk`] was called.
+    #[cfg(all(feature = "redex-disk", feature = "dataforts"))]
+    pub(super) fn is_on_disk(&self) -> bool {
+        self.on_disk.is_some()
+    }
+
+    /// Account for `len` appended bytes that stay on disk. `false` if they
+    /// belong in memory.
+    fn append_on_disk(&mut self, len: usize) -> bool {
+        let Some(on_disk) = &mut self.on_disk else {
+            return false;
+        };
+        self.active_start += len as u64;
+        on_disk.until = self.active_start;
+        true
     }
 
     /// Build a segment from pre-existing payload bytes (e.g. replayed
@@ -160,6 +212,9 @@ impl HeapSegment {
             });
         }
         let offset = self.base_offset + live as u64;
+        if self.append_on_disk(payload.len()) {
+            return Ok(offset);
+        }
         self.reserve_contiguous(payload.len());
         self.active.extend_from_slice(payload);
         Ok(offset)
@@ -181,6 +236,9 @@ impl HeapSegment {
             });
         }
         let first = self.base_offset + live as u64;
+        if self.append_on_disk(total) {
+            return Ok(first);
+        }
         for p in payloads {
             self.reserve_contiguous(p.len());
             self.active.extend_from_slice(p);
@@ -210,6 +268,9 @@ impl HeapSegment {
             return Some(Bytes::new());
         }
         let (from, to) = (self.head + rel, self.head + end);
+        if let Some(on_disk) = self.on_disk.as_ref().filter(|d| from < d.until) {
+            return (on_disk.read)(rel, len);
+        }
         if to > self.active_start {
             self.seal_active();
         }
@@ -276,6 +337,7 @@ impl HeapSegment {
     where
         F: FnOnce(&mut [u8]),
     {
+        assert!(self.on_disk.is_none());
         self.rewrite_live();
         f(&mut self.active[..]);
     }
@@ -337,7 +399,9 @@ impl HeapSegment {
         }
         let resident: usize = self.allocs.iter().map(|&(_, size)| size).sum();
         let live = self.live_bytes();
-        if resident > live.saturating_mul(2).saturating_add(MAX_CHUNK_BYTES) {
+        if self.on_disk.is_none()
+            && resident > live.saturating_mul(2).saturating_add(MAX_CHUNK_BYTES)
+        {
             self.rewrite_live();
         }
         delta
@@ -367,6 +431,38 @@ impl Default for HeapSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A segment that leaves its payloads on disk keeps the same offsets,
+    /// through later appends and evictions.
+    #[cfg(all(feature = "redex-disk", feature = "dataforts"))]
+    #[test]
+    fn payloads_left_on_disk_are_read_back_by_their_offsets() {
+        let disk = std::sync::Arc::new(parking_lot::Mutex::new(b"hellobig world".to_vec()));
+        let mut seg = HeapSegment::new();
+        assert_eq!(seg.append(b"hello").unwrap(), 0);
+        let held = seg.read(0, 5).unwrap();
+        let file = disk.clone();
+        seg.leave_on_disk(Box::new(move |offset, len| {
+            let at = offset as usize;
+            let bytes = file.lock().get(at..at + len as usize)?.to_vec();
+            Some(Bytes::from(bytes))
+        }));
+        let batch = [Bytes::from_static(b"big "), Bytes::from_static(b"world")];
+        assert_eq!(seg.append_many(&batch).unwrap(), 5);
+        assert!(seg.pieces.is_empty() && seg.active.capacity() == 0);
+        assert_eq!(seg.live_bytes(), 14);
+        assert_eq!(held.as_ref(), b"hello", "a reader keeps what it has");
+        assert_eq!(seg.read(0, 5).unwrap().as_ref(), b"hello");
+        assert_eq!(seg.read(9, 5).unwrap().as_ref(), b"world");
+        assert!(seg.read(9, 6).is_none(), "past the end");
+
+        // A sweep compacts the file, then the segment.
+        disk.lock().drain(..5);
+        assert_eq!(seg.evict_prefix_to(5), 5);
+        seg.rebase_to_zero();
+        assert_eq!(seg.append(b"").unwrap(), 9);
+        assert_eq!(seg.read(4, 5).unwrap().as_ref(), b"world");
+    }
 
     #[test]
     fn test_append_and_read() {

@@ -1605,6 +1605,13 @@ describe('regression: BigInt boundary validation (compute)', () => {
       }),
     ).rejects.toThrow(/non-negative/);
   });
+
+  it('startMigrationWith rejects a zero progressTimeoutMs', async () => {
+    const rt = await startedRuntime();
+    await expect(
+      rt.startMigrationWith(0xdead_beefn, 1n, 2n, { progressTimeoutMs: 0n }),
+    ).rejects.toThrow(/progressTimeoutMs must be greater than 0/);
+  });
 });
 
 // Regression: `stripInternal: true` in tsconfig.json. The sdk-ts

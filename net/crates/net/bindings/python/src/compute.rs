@@ -9,7 +9,8 @@
 //! call into Python from any tokio worker by acquiring the GIL
 //! with `Python::attach`. That yields a simpler bridge: hold
 //! `Py<PyAny>` for each callback; every `process` / `snapshot` /
-//! `restore` invocation does `Python::attach(|py| ...)` inline.
+//! `restore` invocation attaches inline, through `attach_off_worker`,
+//! which first hands the async worker's other tasks to another thread.
 //! No cross-thread channel dance required.
 //!
 //! The GIL-acquisition latency *does* carry the same caveat as the
@@ -30,6 +31,7 @@ use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
+use crate::async_bridge::attach_off_worker;
 use crate::runtime_guard::GuardedRuntime;
 use net::adapter::net::behavior::capability::{CapabilityFilter, CapabilitySet};
 use net::adapter::net::compute::{DaemonError as CoreDaemonError, DaemonHostConfig, MeshDaemon};
@@ -239,6 +241,38 @@ impl PyCausalEvent {
 // =========================================================================
 // DaemonHostConfig — Python dict → core config
 // =========================================================================
+
+/// The options dict of `start_migration_with`, for both runtimes.
+///
+/// Conversion errors go through `daemon_err`, so a bad value raises a
+/// `daemon:`-prefixed error that classifies as `DaemonError` rather than a raw
+/// PyO3 `TypeError`.
+fn migration_opts_from_dict(opts: &Bound<'_, PyDict>) -> PyResult<MigrationOpts> {
+    let millis = |key: &str| -> PyResult<Option<u64>> {
+        opts.get_item(key)?
+            .map(|v| {
+                v.extract()
+                    .map_err(|e| daemon_err(format!("{key} must be non-negative int: {e}")))
+            })
+            .transpose()
+    };
+    let mut out = MigrationOpts::default();
+    if let Some(v) = opts.get_item("transport_identity")? {
+        out.transport_identity = v
+            .extract()
+            .map_err(|e| daemon_err(format!("transport_identity must be bool: {e}")))?;
+    }
+    if let Some(ms) = millis("retry_not_ready_ms")? {
+        out.retry_not_ready = (ms != 0).then(|| std::time::Duration::from_millis(ms));
+    }
+    if let Some(ms) = millis("progress_timeout_ms")? {
+        if ms == 0 {
+            return Err(daemon_err("progress_timeout_ms must be greater than 0"));
+        }
+        out.progress_timeout = std::time::Duration::from_millis(ms);
+    }
+    Ok(out)
+}
 
 /// Parse an optional Python dict into a core `DaemonHostConfig`.
 /// Keys: `auto_snapshot_interval` (int), `max_log_entries` (int).
@@ -671,7 +705,8 @@ impl PyDaemonRuntime {
     }
 
     /// `start_migration` with caller-supplied options. Keys:
-    /// `transport_identity` (bool), `retry_not_ready_ms` (int).
+    /// `transport_identity` (bool), `retry_not_ready_ms` (int),
+    /// `progress_timeout_ms` (int, greater than 0).
     #[pyo3(signature = (origin_hash, source_node, target_node, opts))]
     fn start_migration_with(
         &self,
@@ -681,29 +716,7 @@ impl PyDaemonRuntime {
         target_node: u64,
         opts: &Bound<'_, PyDict>,
     ) -> PyResult<PyMigrationHandle> {
-        let mut sdk_opts = MigrationOpts::default();
-        if let Some(v) = opts.get_item("transport_identity")? {
-            // Route the conversion error through `daemon_err` so an
-            // invalid value (e.g. a string instead of a bool) raises
-            // a `daemon:`-prefixed error that the SDK side classifies
-            // as `DaemonError`, rather than a raw PyO3 TypeError that
-            // bypasses the typed-error convention.
-            sdk_opts.transport_identity = v
-                .extract()
-                .map_err(|e| daemon_err(format!("transport_identity must be bool: {e}")))?;
-        }
-        if let Some(v) = opts.get_item("retry_not_ready_ms")? {
-            // Same prefix-preservation rationale as the
-            // `transport_identity` branch above.
-            let ms: u64 = v.extract().map_err(|e| {
-                daemon_err(format!("retry_not_ready_ms must be non-negative int: {e}"))
-            })?;
-            sdk_opts.retry_not_ready = if ms == 0 {
-                None
-            } else {
-                Some(std::time::Duration::from_millis(ms))
-            };
-        }
+        let sdk_opts = migration_opts_from_dict(opts)?;
         let runtime = self.runtime.clone();
         let inner = self.inner.clone();
         let handle = py.detach(move || {
@@ -957,7 +970,7 @@ impl PyMigrationPhasesIter {
 /// Daemon bridge wrapping three Python callables (`process`,
 /// `snapshot?`, `restore?`) extracted from a factory invocation.
 /// Every `MeshDaemon` method call does a single
-/// `Python::attach` to reach the underlying Python callable.
+/// `attach_off_worker` to reach the underlying Python callable.
 struct PyDaemonBridge {
     name: String,
     process: Py<PyAny>,
@@ -998,7 +1011,7 @@ impl MeshDaemon for PyDaemonBridge {
     /// is surfaced as `CoreDaemonError::ProcessFailed`.
     fn process(&mut self, event: &CausalEvent) -> std::result::Result<Vec<Bytes>, CoreDaemonError> {
         let py_event = PyCausalEvent::from_core(event);
-        Python::attach(|py| -> std::result::Result<Vec<Bytes>, CoreDaemonError> {
+        attach_off_worker(|py| -> std::result::Result<Vec<Bytes>, CoreDaemonError> {
             let event_obj = Py::new(py, py_event).map_err(|e| {
                 CoreDaemonError::ProcessFailed(format!("failed to wrap event: {e}"))
             })?;
@@ -1019,7 +1032,7 @@ impl MeshDaemon for PyDaemonBridge {
     /// was registered, or if the callable returned `None`.
     fn snapshot(&self) -> Option<Bytes> {
         let snapshot = self.snapshot.as_ref()?;
-        Python::attach(|py| -> Option<Bytes> {
+        attach_off_worker(|py| -> Option<Bytes> {
             match snapshot.call0(py) {
                 Ok(ret) => {
                     let ret_any = ret.into_bound(py);
@@ -1051,7 +1064,7 @@ impl MeshDaemon for PyDaemonBridge {
         let Some(restore) = self.restore.as_ref() else {
             return Ok(());
         };
-        Python::attach(|py| -> std::result::Result<(), CoreDaemonError> {
+        attach_off_worker(|py| -> std::result::Result<(), CoreDaemonError> {
             let state_bytes = PyBytes::new(py, state.as_ref());
             let args = PyTuple::new(py, [state_bytes.into_any()]).map_err(|e| {
                 CoreDaemonError::RestoreFailed(format!("failed to build args: {e}"))
@@ -1215,7 +1228,7 @@ fn build_bridge_from_factory(
     kind: &str,
 ) -> Box<dyn MeshDaemon> {
     let factory_obj = match factories.get(kind) {
-        Some(entry) => Python::attach(|py| entry.clone_ref(py)),
+        Some(entry) => attach_off_worker(|py| entry.clone_ref(py)),
         None => {
             let reason = "no factory registered for this kind".to_string();
             eprintln!("build_bridge_from_factory: kind '{kind}': {reason}");
@@ -1223,7 +1236,7 @@ fn build_bridge_from_factory(
         }
     };
 
-    Python::attach(|py| -> Box<dyn MeshDaemon> {
+    attach_off_worker(|py| -> Box<dyn MeshDaemon> {
         let instance = match factory_obj.call0(py) {
             Ok(i) => i,
             Err(e) => {
@@ -1599,22 +1612,7 @@ impl PyAsyncDaemonRuntime {
         target_node: u64,
         opts: &Bound<'py, PyDict>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut sdk_opts = MigrationOpts::default();
-        if let Some(v) = opts.get_item("transport_identity")? {
-            sdk_opts.transport_identity = v
-                .extract()
-                .map_err(|e| daemon_err(format!("transport_identity must be bool: {e}")))?;
-        }
-        if let Some(v) = opts.get_item("retry_not_ready_ms")? {
-            let ms: u64 = v.extract().map_err(|e| {
-                daemon_err(format!("retry_not_ready_ms must be non-negative int: {e}"))
-            })?;
-            sdk_opts.retry_not_ready = if ms == 0 {
-                None
-            } else {
-                Some(std::time::Duration::from_millis(ms))
-            };
-        }
+        let sdk_opts = migration_opts_from_dict(opts)?;
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let handle = inner
@@ -1849,5 +1847,52 @@ mod tests {
                 "silent-noop regression: ReconstructionErrorBridge::restore must never return Ok",
             ),
         }
+    }
+
+    #[test]
+    fn daemon_callbacks_do_not_wait_for_the_gil_on_the_worker() {
+        let code = c"
+class Daemon:
+    def process(self, event):
+        return [event.payload]
+    def snapshot(self):
+        return b'state'
+    def restore(self, state):
+        assert state == b'state'
+";
+        Python::initialize();
+        let factories = DashMap::new();
+        Python::attach(|py| {
+            let module = PyModule::from_code(py, code, c"gil.py", c"gil").expect("code");
+            let factory = module.getattr("Daemon").expect("Daemon").unbind();
+            factories.insert("gil".to_string(), factory);
+        });
+        let event = CausalEvent {
+            link: ::net::adapter::net::state::causal::CausalLink {
+                origin_hash: 1,
+                horizon_encoded: 0,
+                sequence: 1,
+                parent_hash: 0,
+            },
+            payload: Bytes::from_static(b"ping"),
+            received_at: 0,
+        };
+        let mut bridge: Option<Box<dyn MeshDaemon>> = None;
+        crate::async_bridge::gil_probe::calls_leave_the_worker_free(move |step| {
+            if step == 0 {
+                bridge = Some(build_bridge_from_factory(&factories, "gil"));
+                return true;
+            }
+            let bridge = bridge.as_mut().expect("built in step 0");
+            match step {
+                1 => assert_eq!(bridge.process(&event).expect("process"), [&b"ping"[..]]),
+                2 => assert_eq!(bridge.snapshot().as_deref(), Some(&b"state"[..])),
+                3 => bridge
+                    .restore(Bytes::from_static(b"state"))
+                    .expect("restore"),
+                _ => return false,
+            }
+            true
+        });
     }
 }

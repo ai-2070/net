@@ -407,6 +407,52 @@ export interface MeshNodeConfig {
    * `start()` so a restarted node never advertises itself before it can serve.
    */
   peerStore?: string;
+  /**
+   * The most event bytes held for the receive calls. Past it, a reliable
+   * event waits with its sender, which sends it again, and a fire-and-forget
+   * one is dropped. Default 64 MiB; must be greater than 0.
+   */
+  inboundQueueBytes?: number;
+  /** How many protected (org-admitted) calls to this node may be active at once. */
+  protectedCallLimits?: ProtectedCallLimits;
+  /** The size of the replay guard that protected calls to this node pass through. */
+  admissionReplay?: AdmissionReplayLimits;
+}
+
+/**
+ * {@link MeshNodeConfig.protectedCallLimits}. An unset field keeps its
+ * default. A call holds its slot until its handler returns, so a caller with
+ * N slots is served at most N / handler time calls a second. A call over the
+ * limit is refused as unavailable and may be retried.
+ */
+export interface ProtectedCallLimits {
+  /** Active calls in all. Default 4096. */
+  maxActiveNode?: number;
+  /** Active calls per caller. Default 256. */
+  maxActivePerCaller?: number;
+  /** Active calls per external organization. Default 512. */
+  maxActivePerOrg?: number;
+}
+
+/**
+ * {@link MeshNodeConfig.admissionReplay}. The guard remembers each call for
+ * about 330 s, so a cap of N admits about N / 330 calls a second, sustained.
+ * An unset field keeps its default; an inconsistent set fails `create`.
+ */
+export interface AdmissionReplayLimits {
+  /** Calls remembered in all. */
+  maxEntries?: number;
+  /** Calls remembered per caller. Must be below `maxEntries`. */
+  maxEntriesPerCaller?: number;
+  /** Room only this node's own organization may use. */
+  ownerReservedEntries?: number;
+  /** Calls remembered per external organization. */
+  maxEntriesPerExternalOrg?: number;
+  /**
+   * How full the guard must be, in percent, before the per-caller and
+   * per-organization limits apply. 0 applies them always.
+   */
+  fairShareFromPercent?: number;
 }
 
 // Drift guard (NODE_SDK_GAPS_PLAN.md S2). `MeshNode.create` once dropped four
@@ -490,6 +536,27 @@ export interface StreamDataSubscription {
    */
   readonly droppedEvents: bigint;
   /** Stop delivering; the stream's events go back to `recv`. Idempotent. */
+  close(): boolean;
+}
+
+/** The end of a stream with one peer, from {@link MeshNode.onStreamTerminal}. */
+export interface StreamTerminal {
+  readonly peerNodeId: bigint;
+  readonly streamId: bigint;
+  /**
+   * - `send_failed`: resends ran out, or the stream was closed with reliable
+   *   data unacknowledged. Sends and reopens are refused on this session.
+   * - `receive_abandoned`: a reliable message that this side had acknowledged
+   *   was given up. No more data is taken until the peer resets its half.
+   * - `ended`: a cause that this version does not know.
+   */
+  readonly cause: 'send_failed' | 'receive_abandoned' | 'ended';
+}
+
+/** Returned by {@link MeshNode.onStreamTerminal}. */
+export interface StreamTerminalSubscription {
+  readonly streamId: bigint;
+  /** Stop watching. Idempotent. */
   close(): boolean;
 }
 
@@ -606,6 +673,9 @@ export class MeshNode {
       enableSensing: config.enableSensing,
       sensingIncarnationPath: config.sensingIncarnationPath,
       peerStore: config.peerStore,
+      inboundQueueBytes: config.inboundQueueBytes,
+      protectedCallLimits: config.protectedCallLimits,
+      admissionReplay: config.admissionReplay,
       ...subnetOptions,
     });
     return new MeshNode(native);
@@ -850,6 +920,44 @@ export class MeshNode {
       },
       get droppedEvents() {
         return native.droppedEvents;
+      },
+      close: () => {
+        this.streamSubscriptions.delete(native);
+        return native.close();
+      },
+    };
+  }
+
+  /**
+   * Call `handler` when `streamId` ends for good on this node, with any peer:
+   * once per session and cause. A failed send half shows otherwise only as
+   * the refusal of the next send, and an abandoned receive half not at all.
+   *
+   * One subscription per stream id. It lasts until `close()` or until this
+   * node is gone. A `handler` that throws or rejects is treated as in
+   * {@link onStreamData}.
+   */
+  onStreamTerminal(
+    streamId: bigint,
+    handler: (terminal: StreamTerminal) => void | Promise<void>,
+    options?: { onError?: (error: unknown, terminal: StreamTerminal) => void },
+  ): StreamTerminalSubscription {
+    const onError = options?.onError ?? reportHandlerError;
+    const native = this.native.onStreamTerminal(streamId, event => {
+      const terminal: StreamTerminal = {
+        peerNodeId: event.peerNodeId,
+        streamId: event.streamId,
+        cause: event.cause as StreamTerminal['cause'],
+      };
+      callIsolated(
+        () => handler(terminal),
+        error => onError(error, terminal),
+      );
+    });
+    this.streamSubscriptions.add(native);
+    return {
+      get streamId() {
+        return native.streamId;
       },
       close: () => {
         this.streamSubscriptions.delete(native);

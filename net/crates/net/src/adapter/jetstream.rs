@@ -6,7 +6,9 @@
 //!
 //! - Each shard maps to one JetStream stream: `{prefix}_shard_{shard_id}`
 //! - Writes use async publish for high throughput
-//! - Reads use direct get with sequence-based cursors for efficient pagination
+//! - Reads use direct get with sequence-based cursors for efficient pagination:
+//!   a page per round trip from a 2.11 server, an event per round trip from an
+//!   older one
 //! - Reusable serialization buffers to avoid per-event allocation
 //!
 //! # Throughput Expectations
@@ -65,6 +67,73 @@ pub struct JetStreamAdapter {
     streams: Mutex<HashMap<u16, Arc<OnceCell<Stream>>>>,
     /// Whether the adapter has been initialized.
     initialized: AtomicBool,
+    /// Set once the server answered a batched get with a single message, as
+    /// one before 2.11 does: polls then fetch one event at a time.
+    single_gets: AtomicBool,
+}
+
+/// The most messages, and about the most payload bytes, one batched get asks
+/// for. A poll for more sends another.
+const POLL_BATCH_MESSAGES: usize = 1_024;
+const POLL_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// What one request to the server returned of a shard's stream.
+#[derive(Debug, Default)]
+struct Page {
+    /// `(sequence, payload)`, in order.
+    messages: Vec<(u64, Bytes)>,
+    /// The stream holds nothing after `messages`.
+    end: bool,
+    /// Why the page stops short, if the request failed part way.
+    error: Option<String>,
+}
+
+/// The header `name` of `headers` as a number.
+fn header_u64(headers: &async_nats::HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.as_str().parse().ok()
+}
+
+impl Page {
+    /// Take in the next reply to a batched get (ADR-31). Returns whether more
+    /// replies follow.
+    ///
+    /// Each message names the one sent before it, so a reply that got lost
+    /// ends the page before the gap: stepping over it would move the cursor
+    /// past an event nobody was given.
+    fn take(&mut self, reply: async_nats::Message, single_gets: &AtomicBool) -> bool {
+        use async_nats::StatusCode;
+        let headers = reply.headers.unwrap_or_default();
+        let last = self.messages.last().map_or(0, |(seq, _)| *seq);
+        let follows = header_u64(&headers, "Nats-Last-Sequence").is_none_or(|prev| prev == last);
+        let pending = header_u64(&headers, "Nats-Num-Pending");
+        match reply.status {
+            // Nothing at or after the sequence asked for.
+            Some(StatusCode::NOT_FOUND) => self.end = true,
+            Some(status) if status.as_u16() == 204 && follows => self.end = pending == Some(0),
+            None | Some(StatusCode::OK) if follows => {
+                let Some(seq) = header_u64(&headers, "Nats-Sequence") else {
+                    self.error = Some("a message without a sequence".into());
+                    return false;
+                };
+                self.messages.push((seq, reply.payload));
+                if pending.is_some() {
+                    return true;
+                }
+                // A server before 2.11 ignores the batch and sends one.
+                single_gets.store(true, Ordering::Relaxed);
+            }
+            Some(status) if !status.is_success() => {
+                self.error = Some(format!(
+                    "status {status} {}",
+                    reply.description.as_deref().unwrap_or_default()
+                ));
+            }
+            _ => {
+                self.error = Some("part of the batch was lost".into());
+            }
+        }
+        false
+    }
 }
 
 impl JetStreamAdapter {
@@ -76,7 +145,74 @@ impl JetStreamAdapter {
             config,
             streams: Mutex::new(HashMap::new()),
             initialized: AtomicBool::new(false),
+            single_gets: AtomicBool::new(false),
         })
+    }
+
+    /// The shard's messages from sequence `from` on, at most `max`, in one
+    /// round trip.
+    async fn fetch_batch(&self, shard_id: u16, from: u64, max: usize) -> Page {
+        use futures::StreamExt as _;
+        let mut page = Page::default();
+        let Some(client) = &self.client else {
+            page.error = Some("no client".into());
+            return page;
+        };
+        let request = serde_json::json!({
+            "seq": from,
+            "next_by_subj": self.subject(shard_id),
+            "batch": max.min(POLL_BATCH_MESSAGES),
+            "max_bytes": POLL_BATCH_BYTES,
+        });
+        let subject = format!("$JS.API.DIRECT.GET.{}", self.stream_name(shard_id));
+        let inbox = client.new_inbox();
+        let mut replies = match client.subscribe(inbox.clone()).await {
+            Ok(replies) => replies,
+            Err(e) => {
+                page.error = Some(e.to_string());
+                return page;
+            }
+        };
+        if let Err(e) = client
+            .publish_with_reply(subject, inbox, request.to_string().into())
+            .await
+        {
+            page.error = Some(e.to_string());
+            return page;
+        }
+        loop {
+            match tokio::time::timeout(self.config.request_timeout, replies.next()).await {
+                Ok(Some(reply)) => {
+                    if !page.take(reply, &self.single_gets) {
+                        return page;
+                    }
+                }
+                Ok(None) => {
+                    page.error = Some("the connection closed".into());
+                    return page;
+                }
+                Err(_) => {
+                    page.error = Some("timed out".into());
+                    return page;
+                }
+            }
+        }
+    }
+
+    /// [`Self::fetch_batch`] for a server without batched gets: one message.
+    async fn fetch_one(&self, stream: &Stream, shard_id: u16, from: u64) -> Page {
+        use async_nats::jetstream::stream::DirectGetErrorKind;
+        let mut page = Page::default();
+        match stream
+            .direct_get_next_for_subject(self.subject(shard_id), Some(from))
+            .await
+        {
+            Ok(msg) => page.messages.push((msg.sequence, msg.payload)),
+            // Definitive: no message at or after `from` for this subject.
+            Err(e) if e.kind() == DirectGetErrorKind::NotFound => page.end = true,
+            Err(e) => page.error = Some(e.to_string()),
+        }
+        page
     }
 
     /// Get the stream name for a shard.
@@ -735,7 +871,7 @@ impl Adapter for JetStreamAdapter {
         if !self.initialized.load(Ordering::Acquire) {
             return Err(AdapterError::Shutdown);
         }
-        let mut stream = self.get_or_create_stream(shard_id).await?;
+        let stream = self.get_or_create_stream(shard_id).await?;
 
         // Parse the cursor (sequence number).
         //
@@ -765,144 +901,106 @@ impl Adapter for JetStreamAdapter {
         // saturating value cannot itself cause an overflow.
         let fetch_limit = limit.saturating_add(1);
 
-        // Get messages directly from the stream.
-        //
-        // Pre-fix this loop walked `current_seq` one at a time,
-        // calling `stream.direct_get(seq)` per sequence. On a
-        // 1ms-RTT link a 100-event poll cost ≥100ms wall, bounded
-        // by latency rather than bandwidth. `direct_get_next_for_subject`
-        // returns the NEXT message at or after `seq` for a given
-        // subject in a single RTT — gaps from deletions, MAXLEN
-        // trims, or sparse writes are skipped server-side. This
-        // also eliminates the cold-stream-bail and
-        // `consecutive_not_found` heuristics, which were
-        // workarounds for the per-seq walk: with next-by-subject,
-        // a NotFound result is definitive ("no more messages at
-        // or after this seq"), not noise.
-        //
-        // The shard-scoped subject (one stream per shard, exact
-        // subject `<prefix>.shard.<id>`) means the next-by-subject
-        // call returns events that belong only to this shard.
-        let mut events = Vec::with_capacity(limit);
+        // Get messages directly from the stream, a page at a time. The server
+        // returns the messages at or after a sequence for the shard's subject,
+        // so it is the one to skip gaps from deletions, MAXLEN trims or sparse
+        // writes, and "nothing there" is definitive. A request that fails is
+        // `Transient` if the poll has nothing to return, never "the stream is
+        // empty".
+        let mut events = Vec::new();
         let mut current_seq = start_seq;
-        let subject_str = self.subject(shard_id);
-
-        // We still call `stream.info()` once up-front so a
-        // transient backend hiccup surfaces as `Transient` rather
-        // than "stream is empty." The `max_seq`/`first_seq`
-        // walking heuristics are no longer needed (the
-        // next-by-subject API handles gaps natively), but
-        // failing fast on info() preserves the
-        // recoverable-error contract.
-        if let Err(e) = stream.info().await {
-            return Err(AdapterError::Transient(format!(
-                "JetStream stream.info() failed for shard {} (poll \
-                 suspended; retry after backoff): {}",
-                shard_id, e
-            )));
-        }
-
         let mut last_seen_seq: Option<u64> = None;
         while events.len() < fetch_limit {
-            match stream
-                .direct_get_next_for_subject(subject_str.clone(), Some(current_seq))
-                .await
-            {
-                Ok(msg) => {
-                    let msg_seq = msg.sequence;
-                    match Self::deserialize_event(msg_seq, &msg.payload) {
-                        Ok(event) => {
-                            events.push(event);
-                            last_seen_seq = Some(msg_seq);
-                        }
-                        // Per-record JSON corruption is treated as a
-                        // skippable hole in the stream — the cursor
-                        // still advances so the consumer doesn't
-                        // re-fetch the bad record forever.
-                        Err(e @ AdapterError::Serialization(_)) => {
-                            tracing::warn!(
-                                stream = %self.stream_name(shard_id),
-                                seq = msg_seq,
-                                error = %e,
-                                "Failed to deserialize event, skipping"
-                            );
-                            last_seen_seq = Some(msg_seq);
-                        }
-                        // `deserialize_event` returns
-                        // `AdapterError::Fatal` when the stored
-                        // record is structurally corrupt (e.g.
-                        // `shard_id` outside the u16 range, where
-                        // silent truncation would mis-route the
-                        // event). Return the good prefix
-                        // accumulated so far with the cursor
-                        // pointing at the LAST GOOD seq, so a
-                        // retry of `poll_shard` re-walks just the
-                        // corrupt record and surfaces the Fatal
-                        // error at that exact seq — without also
-                        // re-emitting the good prefix as
-                        // duplicates.
-                        //
-                        // With no good prefix to return, the error
-                        // itself is the answer (BACK-04): an empty
-                        // `Ok` with the cursor unchanged and
-                        // `has_more` repeated forever, the Fatal
-                        // never surfaced, and the merger and the
-                        // bindings read the stall as drained.
-                        Err(e) if events.is_empty() => {
-                            tracing::error!(
-                                stream = %self.stream_name(shard_id),
-                                seq = msg_seq,
-                                error = %e,
-                                "JetStream: structurally-corrupt event at the head of the poll"
-                            );
-                            return Err(e);
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                stream = %self.stream_name(shard_id),
-                                seq = msg_seq,
-                                accumulated = events.len(),
-                                error = %e,
-                                "JetStream: structurally-corrupt event; \
-                                 returning good prefix with cursor at last \
-                                 good seq so retry surfaces Fatal at the \
-                                 exact corrupt seq"
-                            );
-                            let next_id = last_seen_seq.map(|s| s.to_string());
-                            return Ok(ShardPollResult {
-                                events,
-                                next_id,
-                                has_more: true,
-                            });
-                        }
+            let page = if self.single_gets.load(Ordering::Relaxed) {
+                self.fetch_one(&stream, shard_id, current_seq).await
+            } else {
+                self.fetch_batch(shard_id, current_seq, fetch_limit - events.len())
+                    .await
+            };
+            for (msg_seq, payload) in page.messages {
+                match Self::deserialize_event(msg_seq, &payload) {
+                    Ok(event) => {
+                        events.push(event);
+                        last_seen_seq = Some(msg_seq);
                     }
-                    // Advance past the seq we just observed.
-                    // Saturating-add guards against `u64::MAX`
-                    // (a stream that's run for ~2^64 events is
-                    // already in trouble, but we won't wrap to 0
-                    // and re-emit from the start).
-                    current_seq = msg_seq.saturating_add(1);
-                }
-                Err(e) => {
-                    use async_nats::jetstream::stream::DirectGetErrorKind;
-                    match e.kind() {
-                        // NotFound from `direct_get_next_for_subject`
-                        // is definitive: there is no message at or
-                        // after `current_seq` for this subject.
-                        // Pre-fix the per-seq walk needed cold-stream
-                        // bail / consecutive-NotFound counting; with
-                        // next-by-subject, we just exit.
-                        DirectGetErrorKind::NotFound => break,
-                        DirectGetErrorKind::InvalidSubject => break,
-                        _ => {
-                            // For other errors, check if we have any events
-                            if events.is_empty() {
-                                return Err(AdapterError::Transient(e.to_string()));
-                            }
-                            break;
-                        }
+                    // Per-record JSON corruption is treated as a
+                    // skippable hole in the stream — the cursor
+                    // still advances so the consumer doesn't
+                    // re-fetch the bad record forever.
+                    Err(e @ AdapterError::Serialization(_)) => {
+                        tracing::warn!(
+                            stream = %self.stream_name(shard_id),
+                            seq = msg_seq,
+                            error = %e,
+                            "Failed to deserialize event, skipping"
+                        );
+                        last_seen_seq = Some(msg_seq);
+                    }
+                    // `deserialize_event` returns
+                    // `AdapterError::Fatal` when the stored
+                    // record is structurally corrupt (e.g.
+                    // `shard_id` outside the u16 range, where
+                    // silent truncation would mis-route the
+                    // event). Return the good prefix
+                    // accumulated so far with the cursor
+                    // pointing at the LAST GOOD seq, so a
+                    // retry of `poll_shard` re-walks just the
+                    // corrupt record and surfaces the Fatal
+                    // error at that exact seq — without also
+                    // re-emitting the good prefix as
+                    // duplicates.
+                    //
+                    // With no good prefix to return, the error
+                    // itself is the answer (BACK-04): an empty
+                    // `Ok` with the cursor unchanged and
+                    // `has_more` repeated forever, the Fatal
+                    // never surfaced, and the merger and the
+                    // bindings read the stall as drained.
+                    Err(e) if events.is_empty() => {
+                        tracing::error!(
+                            stream = %self.stream_name(shard_id),
+                            seq = msg_seq,
+                            error = %e,
+                            "JetStream: structurally-corrupt event at the head of the poll"
+                        );
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            stream = %self.stream_name(shard_id),
+                            seq = msg_seq,
+                            accumulated = events.len(),
+                            error = %e,
+                            "JetStream: structurally-corrupt event; \
+                             returning good prefix with cursor at last \
+                             good seq so retry surfaces Fatal at the \
+                             exact corrupt seq"
+                        );
+                        let next_id = last_seen_seq.map(|s| s.to_string());
+                        return Ok(ShardPollResult {
+                            events,
+                            next_id,
+                            has_more: true,
+                        });
                     }
                 }
+                // Advance past the seq we just observed.
+                // Saturating-add guards against `u64::MAX`
+                // (a stream that's run for ~2^64 events is
+                // already in trouble, but we won't wrap to 0
+                // and re-emit from the start).
+                current_seq = msg_seq.saturating_add(1);
+            }
+            if let Some(error) = page.error {
+                if events.is_empty() {
+                    return Err(AdapterError::Transient(format!(
+                        "JetStream poll of shard {shard_id} failed (retry after backoff): {error}"
+                    )));
+                }
+                break;
+            }
+            if page.end {
+                break;
             }
         }
 
@@ -1551,5 +1649,82 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AdapterError::Fatal(ref m) if m.contains("enqueue refused")));
+    }
+
+    fn reply(status: Option<u16>, headers: &[(&str, u64)]) -> async_nats::Message {
+        let mut map = async_nats::HeaderMap::new();
+        for (name, value) in headers {
+            map.insert(*name, value.to_string());
+        }
+        async_nats::Message {
+            subject: "in".into(),
+            reply: None,
+            payload: Bytes::from_static(b"x"),
+            headers: Some(map),
+            status: status.map(|code| async_nats::StatusCode::from_u16(code).unwrap()),
+            description: None,
+            length: 0,
+        }
+    }
+
+    fn message(seq: u64, after: u64, pending: u64) -> async_nats::Message {
+        reply(
+            None,
+            &[
+                ("Nats-Sequence", seq),
+                ("Nats-Last-Sequence", after),
+                ("Nats-Num-Pending", pending),
+            ],
+        )
+    }
+
+    /// Feed `replies` to a page until it ends; `(sequences, end, failed,
+    /// single gets)`.
+    fn page(replies: Vec<async_nats::Message>) -> (Vec<u64>, bool, bool, bool) {
+        let single = AtomicBool::new(false);
+        let mut page = Page::default();
+        let count = replies.len();
+        for (n, reply) in replies.into_iter().enumerate() {
+            let more = page.take(reply, &single);
+            assert_eq!(more, n + 1 < count, "reply {n}");
+        }
+        let sequences = page.messages.iter().map(|(seq, _)| *seq).collect();
+        (
+            sequences,
+            page.end,
+            page.error.is_some(),
+            single.into_inner(),
+        )
+    }
+
+    #[test]
+    fn a_batch_ends_at_its_end_marker_and_never_steps_over_a_lost_reply() {
+        let eob = |after, pending| {
+            reply(
+                Some(204),
+                &[("Nats-Last-Sequence", after), ("Nats-Num-Pending", pending)],
+            )
+        };
+        // Sequence 4 was trimmed; the server says 5 follows 3.
+        let all = vec![message(3, 0, 1), message(5, 3, 0), eob(5, 0)];
+        assert_eq!(page(all), (vec![3, 5], true, false, false));
+        let more_to_come = vec![message(3, 0, 9), eob(3, 9)];
+        assert_eq!(page(more_to_come), (vec![3], false, false, false));
+        let nothing = vec![reply(Some(404), &[])];
+        assert_eq!(page(nothing), (vec![], true, false, false));
+
+        let lost = vec![message(3, 0, 2), message(5, 4, 0)];
+        assert_eq!(page(lost), (vec![3], false, true, false));
+        let last_lost = vec![message(3, 0, 1), eob(4, 0)];
+        assert_eq!(page(last_lost), (vec![3], false, true, false));
+        let no_responders = vec![reply(Some(503), &[])];
+        assert_eq!(page(no_responders), (vec![], false, true, false));
+    }
+
+    /// A server before 2.11 sends one message without a pending count.
+    #[test]
+    fn a_server_without_batched_gets_is_recognised() {
+        let one = vec![reply(None, &[("Nats-Sequence", 7)])];
+        assert_eq!(page(one), (vec![7], false, false, true));
     }
 }

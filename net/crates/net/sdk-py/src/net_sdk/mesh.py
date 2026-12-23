@@ -88,6 +88,26 @@ class PublishConfig(TypedDict, total=False):
     counts as failed; 0 never waits. Default 5000 when reliable, 0 otherwise."""
 
 
+class ProtectedCallLimits(TypedDict, total=False):
+    """``protected_call_limits`` of :class:`MeshNode`. An absent key keeps its
+    default."""
+
+    max_active_node: int
+    max_active_per_caller: int
+    max_active_per_org: int
+
+
+class AdmissionReplayLimits(TypedDict, total=False):
+    """``admission_replay`` of :class:`MeshNode`. An absent key keeps its
+    default; an inconsistent set is refused."""
+
+    max_entries: int
+    max_entries_per_caller: int
+    owner_reserved_entries: int
+    max_entries_per_external_org: int
+    fair_share_from_percent: int
+
+
 class PublishError(TypedDict):
     """One subscriber the publish didn't reach."""
 
@@ -178,6 +198,9 @@ class MeshNode:
         sensing_incarnation_path: Optional[str] = None,
         capability_parts: Optional[bool] = None,
         peer_store: Optional[str] = None,
+        inbound_queue_bytes: Optional[int] = None,
+        protected_call_limits: Optional[ProtectedCallLimits] = None,
+        admission_replay: Optional[AdmissionReplayLimits] = None,
     ) -> None:
         """Construct a mesh node. Every keyword is forwarded unchanged to
         the native ``NetMesh`` constructor, which validates it.
@@ -214,6 +237,18 @@ class MeshNode:
           ids, Noise public keys, addresses — nothing secret). Each is kept
           attached, and a node started on the same file redials them all.
           Register handlers before ``start()``.
+        - ``inbound_queue_bytes``: the most event bytes held for the receive
+          calls. Past it, a reliable event waits with its sender, which sends
+          it again, and a fire-and-forget one is dropped. Default 64 MiB; must
+          be greater than 0.
+        - ``protected_call_limits``: how many protected (org-admitted) calls
+          may be active at once: ``max_active_node`` (4096),
+          ``max_active_per_caller`` (256), ``max_active_per_org`` (512).
+        - ``admission_replay``: the size of the replay guard those calls pass
+          through: ``max_entries``, ``max_entries_per_caller``,
+          ``owner_reserved_entries``, ``max_entries_per_external_org``,
+          ``fair_share_from_percent``. It remembers each call for about 330 s,
+          so a cap of N admits about N / 330 calls a second, sustained.
 
         ``tests/test_sdk_mesh_ctor_parity.py`` (in the binding's test
         suite) fails if this signature drifts from the native one.
@@ -248,6 +283,9 @@ class MeshNode:
             sensing_incarnation_path=sensing_incarnation_path,
             capability_parts=capability_parts,
             peer_store=peer_store,
+            inbound_queue_bytes=inbound_queue_bytes,
+            protected_call_limits=protected_call_limits,
+            admission_replay=admission_replay,
         )
 
     def serve_subnet_exported(
@@ -499,6 +537,17 @@ class MeshNode:
         stream's events to the shard queue.
         """
         return self._native.open_stream_inbox(stream_id, capacity)
+
+    def open_stream_terminals(self, stream_id: int) -> Any:
+        """Be told when ``stream_id`` ends for good on this node, with any
+        peer: its send half failed (``cause == "send_failed"``), or its
+        receive half was abandoned (``"receive_abandoned"``).
+
+        ``recv(timeout_ms=None)`` returns the next end, or ``None``. Raises
+        ``RuntimeError`` if the stream is being watched already. Close it, or
+        use it as a context manager.
+        """
+        return self._native.open_stream_terminals(stream_id)
 
     # ── Identity and nRPC ────────────────────────────────────────────
 
@@ -1242,6 +1291,10 @@ class AsyncMeshNode:
         """Sync: returns the wheel's pull queue (see
         :meth:`MeshNode.open_stream_inbox`)."""
         return self._sync.open_stream_inbox(stream_id, capacity)
+
+    def open_stream_terminals(self, stream_id: int) -> Any:
+        """:meth:`MeshNode.open_stream_terminals`. Its ``recv`` blocks."""
+        return self._sync.open_stream_terminals(stream_id)
 
     # ── Capabilities ─────────────────────────────────────────────────
 

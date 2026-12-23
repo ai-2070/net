@@ -15,10 +15,12 @@
 //!   under fresh relay identities every [`ORG_REFLOOD_EVERY_REFRESHES`]th
 //!   keep-alive, for members whose every path runs through non-members
 //!   (decision S11-3).
-//! - **Renewal** (decision 1A, the follow-up to the review after v0.48): the
-//!   emitter re-signs its held parts with each keep-alive's expiry, and the
-//!   origin re-seals each renewed part, so nothing it hands out — to a new
-//!   session, or in a sealed `Want`'s answer — carries an expired part. A
+//! - **Renewal** (decision 1A, the follow-up to the review after v0.48):
+//!   nothing the origin hands out — to a new session, or in a sealed `Want`'s
+//!   answer — carries an expired part. A part is re-signed with the latest
+//!   keep-alive's expiry and re-sealed when it is handed out, not at the
+//!   keep-alive ([`OrgEmitter::seal`]), so a keep-alive that nobody
+//!   needs the era after costs one signature and one seal. A
 //!   re-sealed copy goes only to the peer that lacks the era, unicast in a
 //!   repair-answer frame: it never enters a relay gate as a new flooded
 //!   identity ([`OrgSend`]).
@@ -40,14 +42,15 @@
 //!   members that wanted them — the public relay cache's rule (review after
 //!   v0.48), on the org plane.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use net_wire::cap_part::{
     CapPartReceiver, EmitEntry, Emitted, EntryKind, KindInterest, NotHeld, Part, PartEmitter,
     PartError, PartHeader, PartVerdict, ReceiverProfile, RepairMessage, RevisionId, SentMark,
-    Signer, StreamId, Want, SCOPE_ORG_OWNER,
+    StreamId, Want, SCOPE_ORG_OWNER,
 };
 
 use super::{
@@ -167,9 +170,26 @@ impl OrgCounters {
     }
 }
 
-/// Seals one plain part into a parts envelope: `(part, part expiry, envelope
-/// relay identity) → envelope`, `None` when the seal failed.
-pub(crate) type Sealer<'a> = &'a dyn Fn(&[u8], u32, u64) -> Option<Bytes>;
+type SignPart = Arc<dyn Fn(&[u8]) -> [u8; 64] + Send + Sync>;
+type SealPart = Arc<dyn Fn(&[u8], u32, u64) -> Option<Bytes> + Send + Sync>;
+
+/// What the origin signs and seals its parts with: the authority the send
+/// seqlock validated for the emission last synced. Kept beside the era, so a
+/// part renewed when it is handed out is sealed exactly as it would have been
+/// at the keep-alive, and dropped with it ([`OrgParts::withdraw`]).
+#[derive(Clone)]
+pub(crate) struct OrgSealer {
+    pub(crate) sign: SignPart,
+    /// Seals one plain part into a parts envelope: `(part, part expiry,
+    /// envelope relay identity) → envelope`, `None` when the seal failed.
+    pub(crate) seal: SealPart,
+}
+
+impl std::fmt::Debug for OrgSealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OrgSealer")
+    }
+}
 
 /// What identifies one part of the origin's era, whatever expiry it is
 /// signed with: `(era, revision, part_number, refresh expiry)`. A renewed
@@ -195,9 +215,8 @@ fn part_id_of(part: &[u8]) -> Option<(PartId, u32)> {
 /// One sealed parts envelope of the origin's era.
 #[derive(Debug, Clone)]
 struct Sealed {
-    /// The signed expiry of the part it seals. A part renewed since is
-    /// re-sealed: an envelope whose part expiry is not the held part's is
-    /// never handed out.
+    /// The signed expiry of the part it seals. An envelope whose part expiry
+    /// is not the held part's is never handed out: it is sealed again first.
     expiry: u32,
     envelope: Bytes,
     /// Whether this copy floods: sealed when the part was first signed, or
@@ -236,9 +255,10 @@ impl OrgSend {
 #[derive(Debug)]
 struct OrgEmitter {
     emitter: PartEmitter,
-    /// The sealed parts envelope of each part of the current era, as the
-    /// part is held now (renewed parts re-sealed).
+    /// The parts envelope of each part of the current era, as last sealed.
     sealed: HashMap<PartId, Sealed>,
+    /// What the current era is sealed with; none before the first sync.
+    sealer: Option<OrgSealer>,
     /// Keep-alives since the last full (re-)emission.
     refreshes_since_flood: u32,
     /// The last envelope relay identity used.
@@ -250,6 +270,7 @@ impl Default for OrgEmitter {
         Self {
             emitter: PartEmitter::for_scope(SCOPE_ORG_OWNER),
             sealed: HashMap::new(),
+            sealer: None,
             refreshes_since_flood: 0,
             envelope_clock: 0,
         }
@@ -257,38 +278,57 @@ impl Default for OrgEmitter {
 }
 
 impl OrgEmitter {
-    /// The seal of `part` (a plain part of the current era, as held now); none
-    /// when it has no seal of its current expiry (its seal failed).
-    fn seal_of(&self, part: &[u8]) -> Option<&Sealed> {
-        let (id, expiry) = part_id_of(part)?;
-        self.sealed
-            .get(&id)
-            .filter(|sealed| sealed.expiry == expiry)
+    /// Re-sign the held parts the last keep-alive left with an earlier expiry
+    /// ([`PartEmitter::renew_held`]). A failure (never, for parts it signed)
+    /// leaves them as they are: receivers may refuse them as expired.
+    fn renew(&mut self) {
+        if let Some(sealer) = &self.sealer {
+            if let Err(e) = self.emitter.renew_held(&*sealer.sign) {
+                tracing::warn!(error = %e, "org-scoped capability parts: renewing the own era failed");
+            }
+        }
     }
 
-    /// The sealed envelopes of `parts`, in order.
-    fn sealed_for(&self, parts: &[Bytes]) -> Vec<Bytes> {
-        parts
-            .iter()
-            .filter_map(|part| self.seal_of(part))
-            .map(|sealed| sealed.envelope.clone())
-            .collect()
-    }
-
-    /// How `parts` go to a peer, in order: flooding copies in relay frames,
-    /// renewed re-seals unicast.
-    fn sends_for(&self, parts: &[Bytes]) -> Vec<OrgSend> {
-        parts
-            .iter()
-            .filter_map(|part| self.seal_of(part))
-            .map(|sealed| {
-                if sealed.flood {
-                    OrgSend::Flood(sealed.envelope.clone())
-                } else {
-                    OrgSend::Unicast(sealed.envelope.clone())
-                }
-            })
-            .collect()
+    /// The envelopes of `parts` (plain parts of the current era, as held now),
+    /// in order, sealing each that has no seal of its current expiry, and
+    /// every one if `reflood`. A part whose seal fails is left out.
+    ///
+    /// A part sealed for the first time floods. One sealed again because it
+    /// was renewed is unicast only, unless this is the re-flood.
+    ///
+    /// Returns how many were sealed again.
+    fn seal(&mut self, parts: &[Bytes], reflood: bool) -> (Vec<Sealed>, u64) {
+        let mut out = Vec::with_capacity(parts.len());
+        let mut resealed = 0u64;
+        let Some(sealer) = self.sealer.clone() else {
+            return (out, resealed);
+        };
+        for part in parts {
+            let Some((id, expiry)) = part_id_of(part) else {
+                continue;
+            };
+            let held = self.sealed.get(&id);
+            if let Some(sealed) = held.filter(|s| s.expiry == expiry && !reflood) {
+                out.push(sealed.clone());
+                continue;
+            }
+            let again = held.is_some();
+            self.envelope_clock = self
+                .envelope_clock
+                .saturating_add(1)
+                .max(unix_ms().saturating_mul(1_024));
+            if let Some(envelope) = (sealer.seal)(part, expiry, self.envelope_clock) {
+                resealed += u64::from(again);
+                let sealed = Sealed {
+                    expiry,
+                    envelope,
+                    flood: reflood || !again,
+                };
+                self.sealed.insert(id, sealed.clone());
+                out.push(sealed);
+            }
+        }
+        (out, resealed)
     }
 }
 
@@ -787,14 +827,15 @@ impl OrgParts {
 
     /// Bring the org emitter up to the owner-scoped `services` of the
     /// announcement numbered `version` (the one the send seqlock validated),
-    /// and seal every part of the current era not yet sealed AS HELD with
-    /// `seal` (`part, part expiry, envelope relay identity → envelope`).
+    /// and seal every part of the current era not yet sealed with `sealer`,
+    /// which is kept for the parts sealed again later.
     /// `fence` is the era fence (owner org ‖ audience handle ‖ certificate).
     ///
-    /// A keep-alive renews the held parts (decision 1A): each renewed part is
-    /// re-sealed here, because its old envelope carries the expiry it was
-    /// first signed with, and every member refuses that part once it passes.
-    /// The re-seal is unicast only ([`OrgSend::Unicast`]). Every
+    /// A keep-alive signs and seals its refresh alone. The parts it renews
+    /// (decision 1A) are signed and sealed again when they are handed out
+    /// ([`Self::own_for`], [`Self::serve`]), because their old envelopes carry
+    /// the expiry they were first signed with, and every member refuses a part
+    /// once that passes. That copy is unicast only ([`OrgSend::Unicast`]). Every
     /// [`ORG_REFLOOD_EVERY_REFRESHES`]th keep-alive instead re-seals the whole
     /// renewed era as flooding copies and drops the peer marks, so the next
     /// broadcast re-floods it (decision S11-3).
@@ -809,8 +850,7 @@ impl OrgParts {
         expiry: u32,
         ttl_secs: u32,
         now_ms: u64,
-        sign: Signer<'_>,
-        seal: Sealer<'_>,
+        sealer: OrgSealer,
     ) -> Result<Emitted, PartError> {
         if services.len() > MAX_ORG_RECORD_SERVICES {
             self.count(|c| c.set_over_record_cap += 1);
@@ -826,13 +866,20 @@ impl OrgParts {
                 body: b"{}".to_vec(),
             })
             .collect();
-        let mut own = self.own.lock();
+        let mut guard = self.own.lock();
+        let own = &mut *guard;
         let emitted = own.emitter.sync(
-            entity, origin, version, &entries, fence, expiry, ttl_secs, now_ms, sign,
+            entity,
+            origin,
+            version,
+            &entries,
+            fence,
+            expiry,
+            ttl_secs,
+            now_ms,
+            &*sealer.sign,
         )?;
-        // Eagerly on this plane, not at a hand-out: every held part is
-        // (re-)sealed below as it is held now.
-        own.emitter.renew_held(sign)?;
+        own.sealer = Some(sealer);
         let mut reflood = false;
         match emitted {
             Emitted::Era { .. } => {
@@ -842,55 +889,29 @@ impl OrgParts {
             Emitted::Refresh => {
                 own.refreshes_since_flood += 1;
                 if own.refreshes_since_flood >= ORG_REFLOOD_EVERY_REFRESHES {
-                    // The re-flood is the current era as this keep-alive just
-                    // renewed it: every part carries the refresh's expiry, so
-                    // a member that missed parts can take them. (Before
-                    // renewal the era's parts kept the expiry they were first
-                    // signed with, long past by now, and the re-flood had to
-                    // be a new era: review of PR #1619, `803c96304`.)
+                    // The re-flood is the current era, renewed here so that
+                    // every part carries this keep-alive's expiry and a member
+                    // that missed parts can take them. (Before renewal the
+                    // era's parts kept the expiry they were first signed
+                    // with, long past by now, and the re-flood had to be a
+                    // new era: review of PR #1619, `803c96304`.)
                     own.refreshes_since_flood = 0;
                     reflood = true;
+                    own.renew();
                 }
             }
             Emitted::Revision { .. } | Emitted::Nothing => {}
         }
-        let current = own.emitter.full_era();
-        let mut keep: HashSet<PartId> = HashSet::with_capacity(current.len());
-        let mut resealed = 0u64;
-        for part in &current {
-            let Some((id, part_expiry)) = part_id_of(part) else {
-                continue;
-            };
-            keep.insert(id);
-            let flood = match own.sealed.get(&id) {
-                // Sealed as held: nothing to do, unless this is the re-flood.
-                Some(sealed) if sealed.expiry == part_expiry && !reflood => continue,
-                // Renewed by a keep-alive since it was sealed: re-seal it,
-                // unicast-only, unless this is the re-flood.
-                Some(_) => {
-                    resealed += 1;
-                    reflood
-                }
-                // New: an era's, a revision's or a keep-alive's own part.
-                None => true,
-            };
-            own.envelope_clock = own
-                .envelope_clock
-                .saturating_add(1)
-                .max(now_ms.saturating_mul(1_024));
-            if let Some(envelope) = seal(part, part_expiry, own.envelope_clock) {
-                own.sealed.insert(
-                    id,
-                    Sealed {
-                        expiry: part_expiry,
-                        envelope,
-                        flood,
-                    },
-                );
-            }
+        if emitted != Emitted::Nothing {
+            // The last refresh is gone: only the newest is ever handed out.
+            own.sealed.retain(|(_, _, _, refresh), _| refresh.is_none());
         }
-        own.sealed.retain(|id, _| keep.contains(id));
-        drop(own);
+        // What this sync signed: an era's, a revision's or a keep-alive's own
+        // parts.
+        let new = own.emitter.take_broadcast();
+        let now = if reflood { own.emitter.full_era() } else { new };
+        let (_, resealed) = own.seal(&now, reflood);
+        drop(guard);
         if reflood {
             self.own_marks.lock().clear();
         }
@@ -907,6 +928,7 @@ impl OrgParts {
         let mut own = self.own.lock();
         own.emitter.withdraw();
         own.sealed.clear();
+        own.sealer = None;
         drop(own);
         self.own_marks.lock().clear();
     }
@@ -915,14 +937,17 @@ impl OrgParts {
     /// on session `session`, recorded as given (the public plane's
     /// `own_parts_for`, for the org stream), each with how it goes
     /// ([`OrgSend`]): what is new floods, a renewed part's re-seal is
-    /// unicast.
+    /// unicast. The era's parts are renewed first if the peer lacks some.
     pub(crate) fn own_for(&self, peer: u64, session: u64) -> Vec<OrgSend> {
-        let own = self.own.lock();
+        let mut own = self.own.lock();
         let mut marks = self.own_marks.lock();
         let given = marks
             .get(&peer)
             .filter(|(on, _)| *on == session)
             .map(|(_, mark)| *mark);
+        if given.map(|mark| (mark.era, mark.revision)) != own.emitter.current() {
+            own.renew();
+        }
         let (parts, mark) = own.emitter.catch_up(given);
         match mark {
             Some(mark) => {
@@ -957,7 +982,22 @@ impl OrgParts {
                 _ => parts,
             }
         };
-        own.sends_for(&parts)
+        let (sealed, resealed) = own.seal(&parts, false);
+        drop(marks);
+        drop(own);
+        if resealed > 0 {
+            self.count(|c| c.envelopes_resealed += resealed);
+        }
+        sealed
+            .into_iter()
+            .map(|sealed| {
+                if sealed.flood {
+                    OrgSend::Flood(sealed.envelope)
+                } else {
+                    OrgSend::Unicast(sealed.envelope)
+                }
+            })
+            .collect()
     }
 
     /// Forget the own-era marks of every peer `is_peer` no longer names.
@@ -1278,14 +1318,30 @@ impl OrgParts {
             self.count(|c| c.wants_refused += 1);
             return (OrgServed::Nothing, Vec::new());
         }
+        let mut resealed = 0;
         let own = {
-            let own = self.own.lock();
-            (own.emitter.origin() == Some(want.target.origin))
-                .then(|| own.emitter.lookup(want).map(|parts| own.sealed_for(&parts)))
+            let mut own = self.own.lock();
+            (own.emitter.origin() == Some(want.target.origin)).then(|| {
+                // Renewed for a `Want` of the current era only: any other is
+                // answered `NotHeld`, and must not cost signatures.
+                if own
+                    .emitter
+                    .current()
+                    .is_some_and(|(era, _)| era == want.target.era)
+                {
+                    own.renew();
+                }
+                own.emitter.lookup(want).map(|parts| {
+                    let (sealed, again) = own.seal(&parts, false);
+                    resealed = again;
+                    sealed.into_iter().map(|sealed| sealed.envelope).collect()
+                })
+            })
         };
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         inner.counters.wants_received += 1;
+        inner.counters.envelopes_resealed += resealed;
         let mut pulls = Vec::new();
         let found = match own {
             Some(found) => found,
@@ -1452,27 +1508,34 @@ impl MeshNode {
         let expiry = issued
             .saturating_add(u64::from(ann.ttl_secs))
             .min(u64::from(u32::MAX)) as u32;
-        let identity = &self.identity;
-        let sign = |message: &[u8]| identity.sign(message).to_bytes();
-        let seal = |part: &[u8], part_expiry: u32, generation: u64| -> Option<Bytes> {
-            let expires_at = u64::from(part_expiry).min(cert.not_after);
-            match ScopedCapabilityAnnouncement::build_owner_part(
-                identity,
-                owner_org,
-                cert.clone(),
-                handle,
-                authority.audience.discovery_key(),
-                generation,
-                expires_at,
-                part,
-                ORG_PART_PADDED_BYTES,
-            ) {
-                Ok(envelope) => Some(Bytes::from(envelope.to_bytes())),
-                Err(e) => {
-                    tracing::warn!(error = %e, "org-scoped capability part: seal failed");
-                    None
+        let sign = {
+            let identity = Arc::clone(&self.identity);
+            Arc::new(move |message: &[u8]| identity.sign(message).to_bytes())
+        };
+        let seal = {
+            let identity = Arc::clone(&self.identity);
+            let authority = Arc::clone(authority);
+            let cert = cert.clone();
+            Arc::new(move |part: &[u8], part_expiry: u32, generation: u64| {
+                let expires_at = u64::from(part_expiry).min(cert.not_after);
+                match ScopedCapabilityAnnouncement::build_owner_part(
+                    &identity,
+                    owner_org,
+                    cert.clone(),
+                    handle,
+                    authority.audience.discovery_key(),
+                    generation,
+                    expires_at,
+                    part,
+                    ORG_PART_PADDED_BYTES,
+                ) {
+                    Ok(envelope) => Some(Bytes::from(envelope.to_bytes())),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "org-scoped capability part: seal failed");
+                        None
+                    }
                 }
-            }
+            })
         };
         if let Err(e) = org.sync_own(
             ann.entity_id.0,
@@ -1483,8 +1546,7 @@ impl MeshNode {
             expiry,
             ann.ttl_secs,
             unix_ms(),
-            &sign,
-            &seal,
+            OrgSealer { sign, seal },
         ) {
             tracing::warn!(error = %e, "org-scoped capability parts: own emission failed");
         }

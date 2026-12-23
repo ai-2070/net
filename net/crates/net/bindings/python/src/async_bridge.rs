@@ -40,6 +40,22 @@ use pyo3::types::PyBytes;
 /// simplest correct lifetime.
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
+/// `Python::attach` for a callback that Rust calls synchronously, possibly on
+/// an async worker: a daemon's `process` runs in whatever task delivered the
+/// event. The worker's other tasks (ingress, heartbeats, resends) move to
+/// another thread while this one waits for the GIL and runs Python code.
+///
+/// `block_in_place` does that, and panics on a current-thread runtime, where
+/// there is no other thread to move them to.
+#[cfg(any(feature = "compute", feature = "meshos"))]
+pub fn attach_off_worker<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|rt| rt.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| Python::attach(f)),
+        _ => Python::attach(f),
+    }
+}
+
 /// Initialize the async bridge. Called once from the `_net`
 /// pymodule init; subsequent calls are no-ops (the `OnceLock`
 /// guard short-circuits).
@@ -640,6 +656,53 @@ impl Drop for NotifyGuard {
     fn drop(&mut self) {
         if self.armed {
             self.notify.notify_waiters();
+        }
+    }
+}
+
+/// Whether a daemon callback leaves an async worker to its other tasks.
+#[cfg(all(test, any(feature = "compute", feature = "meshos")))]
+pub(crate) mod gil_probe {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Run `call(0)`, `call(1)`, ... until one returns `false`, each in a task
+    /// on a runtime with ONE worker while this thread holds the GIL. A second
+    /// task then has to run: it stands for the ingress, heartbeat and resend
+    /// work of that worker, which a callback that waits for the GIL on it
+    /// would hold up.
+    pub(crate) fn calls_leave_the_worker_free(
+        mut call: impl FnMut(usize) -> bool + Send + 'static,
+    ) {
+        Python::initialize();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for step in 0.. {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (free, task) = Python::attach(|_py| {
+                let task = rt.spawn(async move {
+                    let _ = started_tx.send(());
+                    let more = call(step);
+                    (more, call)
+                });
+                started_rx.recv().expect("the call started");
+                let (tx, rx) = mpsc::channel();
+                rt.spawn(async move {
+                    let _ = tx.send(());
+                });
+                (rx.recv_timeout(Duration::from_secs(5)).is_ok(), task)
+            });
+            let more;
+            (more, call) = rt.block_on(task).expect("the call");
+            if !more {
+                assert!(step > 0, "nothing was called");
+                return;
+            }
+            assert!(free, "call {step} waited for the GIL on the async worker");
         }
     }
 }

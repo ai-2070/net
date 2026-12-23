@@ -352,6 +352,7 @@ void net_redis_dedup_clear(net_redis_dedup_t* handle);
 typedef struct net_meshnode_s    net_meshnode_t;
 typedef struct net_mesh_stream_s net_mesh_stream_t;
 typedef struct net_mesh_stream_inbox_s net_mesh_stream_inbox_t;
+typedef struct net_mesh_stream_terminals_s net_mesh_stream_terminals_t;
 
 /* ---- Lifecycle ---- */
 
@@ -360,7 +361,19 @@ typedef struct net_mesh_stream_inbox_s net_mesh_stream_inbox_t;
  *     "psk_hex":   "<64 hex chars>",
  *     "heartbeat_ms":        5000,      // optional
  *     "session_timeout_ms":  30000,     // optional
- *     "num_shards":          4 }        // optional
+ *     "num_shards":          4,         // optional
+ *     "peer_store": "<path>",           // optional: record the peers dialed
+ *                                       // here, keep them attached, and
+ *                                       // redial them after a restart
+ *     "inbound_queue_bytes": 67108864,  // optional: event bytes held for
+ *                                       // the receive calls; 0 is refused
+ *     "protected_call_limits": {        // optional, each key optional
+ *       "max_active_node": 4096, "max_active_per_caller": 256,
+ *       "max_active_per_org": 512 },
+ *     "admission_replay": {             // optional, each key optional
+ *       "max_entries", "max_entries_per_caller", "owner_reserved_entries",
+ *       "max_entries_per_external_org", "fair_share_from_percent" } }
+ * An unknown key inside the last two is refused.
  */
 int      net_mesh_new(const char* config_json, net_meshnode_t** out);
 void     net_mesh_free(net_meshnode_t* handle);
@@ -376,6 +389,29 @@ int      net_mesh_connect(net_meshnode_t* handle,
                           const char* peer_addr,
                           const char* peer_pubkey_hex,
                           uint64_t peer_node_id);
+
+/* Keep a peer attached: it is redialed whenever its session is missing, goes
+ * quiet or belongs to a process that was replaced.
+ *
+ * keep_attached:     1, or 0 if this node never dialed the peer; then use
+ * keep_attached_via: 0. `via` is the peer's address or a relay toward it.
+ *                    NET_ERR_MESH_HANDSHAKE for a malformed address or key.
+ * release_attached:  1 if the peer was kept, else 0. Its session stays.
+ * attached_peers:    0. Writes at most `capacity` ids, ascending, and always
+ *                    the number of peers to `*out_count`. `out_ids` may be
+ *                    NULL if `capacity` is 0.
+ * Negative = NET_ERR_*.
+ */
+int      net_mesh_keep_attached(net_meshnode_t* handle, uint64_t peer_node_id);
+int      net_mesh_keep_attached_via(net_meshnode_t* handle,
+                                    uint64_t peer_node_id,
+                                    const char* via,
+                                    const char* peer_pubkey_hex);
+int      net_mesh_release_attached(net_meshnode_t* handle, uint64_t peer_node_id);
+int      net_mesh_attached_peers(net_meshnode_t* handle,
+                                 uint64_t* out_ids, size_t capacity,
+                                 size_t* out_count);
+
 int      net_mesh_accept(net_meshnode_t* handle,
                          uint64_t peer_node_id,
                          char** out_addr, size_t* out_len);
@@ -478,6 +514,30 @@ int      net_mesh_stream_inbox_recv(net_mesh_stream_inbox_t* inbox,
 uint64_t net_mesh_stream_inbox_dropped(net_mesh_stream_inbox_t* inbox);
 int      net_mesh_stream_inbox_close(net_mesh_stream_inbox_t* inbox);
 void     net_mesh_stream_inbox_free(net_mesh_stream_inbox_t* inbox);
+
+/* Watch for a stream id ending for good on this node, with any peer. A
+ * failed send half shows otherwise only as the refusal of the next send,
+ * and an abandoned receive half not at all.
+ *
+ * open:    0, or NET_ERR_MESH_STREAM_OCCUPIED if the stream is being
+ *          watched already.
+ * recv:    1 = an end: `*out_peer_node` and `*out_cause` written, the
+ *          latter a NET_STREAM_* below or 0 for a cause added later.
+ *          0 = timeout or closed, nothing written. Negative = NET_ERR_*.
+ * close:   stop watching without freeing; a waiting recv returns 0.
+ * free:    close and release. Null your handle afterwards.
+ */
+#define NET_STREAM_SEND_FAILED       1 /* sends and reopens are refused */
+#define NET_STREAM_RECEIVE_ABANDONED 2 /* no more data until the peer resets */
+int      net_mesh_open_stream_terminals(net_meshnode_t* handle,
+                                        uint64_t stream_id,
+                                        net_mesh_stream_terminals_t** out_terminals);
+int      net_mesh_stream_terminals_recv(net_mesh_stream_terminals_t* terminals,
+                                        uint32_t timeout_ms,
+                                        uint64_t* out_peer_node,
+                                        int* out_cause);
+int      net_mesh_stream_terminals_close(net_mesh_stream_terminals_t* terminals);
+void     net_mesh_stream_terminals_free(net_mesh_stream_terminals_t* terminals);
 
 /* The stream id a label names — the browser leaf's derivation. Any
  * UTF-8 string is a label. Returns 0 and writes `*out_id`. */
@@ -1624,6 +1684,20 @@ int                     net_compute_start_migration(
     uint64_t target_node,
     uint8_t transport_identity,
     uint64_t retry_not_ready_ms,
+    net_compute_migration_handle_t** out_handle,
+    char** err_out);
+
+/* net_compute_start_migration with a limit on how long the migration may
+ * go without progress before it fails. `progress_timeout_ms`: 0 keeps the
+ * default (60000). A daemon whose restore takes longer needs more. */
+int                     net_compute_start_migration_with_progress_timeout(
+    net_compute_runtime_t* runtime,
+    uint64_t origin_hash,
+    uint64_t source_node,
+    uint64_t target_node,
+    uint8_t transport_identity,
+    uint64_t retry_not_ready_ms,
+    uint64_t progress_timeout_ms,
     net_compute_migration_handle_t** out_handle,
     char** err_out);
 

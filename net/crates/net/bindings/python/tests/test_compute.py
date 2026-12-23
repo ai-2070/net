@@ -706,6 +706,19 @@ def test_start_migration_with_invalid_retry_not_ready_ms_raises_daemon_error() -
         mesh.shutdown()
 
 
+@pytest.mark.parametrize("value", [0, -1, "soon"])
+def test_start_migration_with_invalid_progress_timeout_ms_raises_daemon_error(value) -> None:
+    mesh = _mesh()
+    rt = DaemonRuntime(mesh)
+    try:
+        rt.start()
+        with pytest.raises(DaemonError, match="progress_timeout_ms"):
+            rt.start_migration_with(1, mesh.node_id, 2, {"progress_timeout_ms": value})
+    finally:
+        rt.shutdown()
+        mesh.shutdown()
+
+
 def test_start_migration_with_transport_identity_false_returns_handle() -> None:
     # Two-mesh pair, connected. Source spawns, kicks off a migration
     # with `transport_identity=False` and `retry_not_ready_ms=0`.

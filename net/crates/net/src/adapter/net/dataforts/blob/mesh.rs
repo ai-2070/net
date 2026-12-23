@@ -163,6 +163,14 @@ impl OpenChunks {
         self.0.put(hash, (file, bytes));
     }
 
+    /// Note the sizes anew: a replica's chunk file is empty when it is opened
+    /// and filled by the replication runtime.
+    fn measure(&mut self) {
+        for (_, (file, bytes)) in self.0.iter_mut() {
+            *bytes = file.payload_bytes_in_memory();
+        }
+    }
+
     fn remove(&mut self, hash: &[u8; 32]) {
         self.0.pop(hash);
     }
@@ -2709,7 +2717,9 @@ impl MeshBlobAdapter {
     /// Cache `file` as the one for `hash`, noting its size, and let go of
     /// the least recently used ones past the cache's limits. Where
     /// [`Self::closes_chunk_files`], that closes them; they would otherwise
-    /// stay open, payload and all, for as long as the `Redex` lives.
+    /// stay open, payload and all, for as long as the `Redex` lives. A
+    /// replicated one on disk has to stay open for its replication runtime,
+    /// and only its payload leaves memory.
     ///
     /// One that is in use goes back into the cache, for a later call to
     /// close. So the limits can be exceeded, by the files in use.
@@ -2718,9 +2728,16 @@ impl MeshBlobAdapter {
         let excess = {
             let mut open = self.chunk_file_cache.lock();
             open.put(*hash, file.clone(), size);
+            if !self.closes_chunk_files() {
+                open.measure();
+            }
             open.take_excess()
         };
         if !self.closes_chunk_files() {
+            #[cfg(feature = "redex-disk")]
+            for (_, file, _) in excess {
+                file.leave_payload_on_disk();
+            }
             return;
         }
         for (hash, file, size) in excess {
@@ -4540,6 +4557,51 @@ mod tests {
             assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
         }
         assert_eq!(open(), MAX_OPEN_CHUNK_BYTES);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    async fn mesh_node() -> Arc<crate::adapter::net::MeshNode> {
+        use crate::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig};
+        let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32]);
+        Arc::new(
+            MeshNode::new(EntityKeypair::generate(), config)
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// A replicated chunk's file stays open for its replication runtime, but
+    /// only the recently used ones keep their payload in memory, whether they
+    /// were stored here or came from another node.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn replicated_chunks_do_not_stay_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = persistent_adapter(dir.path()).with_replication(ReplicationConfig::new());
+        adapter.redex.enable_replication(mesh_node().await);
+        let size = BLOB_CHUNK_SIZE_BYTES as usize;
+        let in_memory = || -> u64 {
+            let files = adapter.redex.open_files();
+            files.iter().map(|f| f.payload_bytes_in_memory()).sum()
+        };
+        let mut chunks = store_chunks(&adapter, 20, size).await;
+        assert_eq!(adapter.redex.open_files().len(), 20);
+        assert_eq!(in_memory(), MAX_OPEN_CHUNK_BYTES);
+
+        // Replicas: opened empty, and filled behind the adapter's back.
+        for n in 0..20u32 {
+            let mut bytes = vec![7; size];
+            bytes[..4].copy_from_slice(&n.to_le_bytes());
+            let hash: [u8; 32] = blake3::hash(&bytes).into();
+            let file = adapter.open_chunk_file_cached(&hash).unwrap();
+            file.append(&bytes).unwrap();
+            chunks.push((hash, bytes));
+            assert!(in_memory() <= MAX_OPEN_CHUNK_BYTES + size as u64);
+        }
+        for (hash, bytes) in &chunks {
+            assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+        }
+        assert!(in_memory() <= MAX_OPEN_CHUNK_BYTES + size as u64);
     }
 
     /// A chunk in memory only is never closed: that would lose it.

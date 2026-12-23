@@ -598,6 +598,47 @@ struct MeshNewConfig {
     /// providing readiness.
     #[serde(default)]
     sensing_incarnation: Option<u64>,
+    /// A file in which the node records the peers it dials, to keep them
+    /// attached and redial them when it is restarted on the same file
+    /// (`MeshNodeConfig::peer_store`). Unset = none.
+    #[serde(default)]
+    peer_store: Option<String>,
+    /// The most event bytes held for the receive calls
+    /// (`MeshNodeConfig::inbound_queue_bytes`). Unset = 64 MiB. Zero is
+    /// refused: the node would drop everything sent to it.
+    #[serde(default)]
+    inbound_queue_bytes: Option<std::num::NonZeroUsize>,
+    /// How many protected calls may be active at once
+    /// (`MeshNodeConfig::with_protected_call_limits`).
+    #[serde(default)]
+    protected_call_limits: Option<ProtectedCallLimitsJson>,
+    /// The size of the replay guard protected calls pass through
+    /// (`MeshNodeConfig::with_admission_replay_config`).
+    #[serde(default)]
+    admission_replay: Option<AdmissionReplayJson>,
+}
+
+/// `protected_call_limits`. An unset field keeps the core default. A
+/// misspelled one is refused rather than ignored: the caller would believe a
+/// limit was set.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+struct ProtectedCallLimitsJson {
+    max_active_node: Option<usize>,
+    max_active_per_caller: Option<usize>,
+    max_active_per_org: Option<usize>,
+}
+
+/// `admission_replay`. As [`ProtectedCallLimitsJson`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionReplayJson {
+    max_entries: Option<usize>,
+    max_entries_per_caller: Option<usize>,
+    owner_reserved_entries: Option<usize>,
+    max_entries_per_external_org: Option<usize>,
+    fair_share_from_percent: Option<u8>,
 }
 
 /// FFI handle for a [`MeshNode`].
@@ -692,6 +733,53 @@ pub unsafe extern "C" fn net_mesh_new(
     }
     if let Some(b) = cfg.capability_parts {
         node_cfg = node_cfg.with_capability_parts(b);
+    }
+    if let Some(path) = cfg.peer_store {
+        // An empty path would open nothing and say so only in the log.
+        if path.is_empty() {
+            return NET_ERR_MESH_INIT;
+        }
+        node_cfg = node_cfg.with_peer_store(path);
+    }
+    if let Some(bytes) = cfg.inbound_queue_bytes {
+        node_cfg = node_cfg.with_inbound_queue_bytes(bytes.get());
+    }
+    // `MeshNode::new` validates both sets of limits.
+    if let Some(set) = cfg.protected_call_limits {
+        #[cfg(feature = "cortex")]
+        {
+            let mut limits = node_cfg.protected_call_limits;
+            limits.max_active_node = set.max_active_node.unwrap_or(limits.max_active_node);
+            limits.max_active_per_caller = set
+                .max_active_per_caller
+                .unwrap_or(limits.max_active_per_caller);
+            limits.max_active_per_org = set.max_active_per_org.unwrap_or(limits.max_active_per_org);
+            node_cfg = node_cfg.with_protected_call_limits(limits);
+        }
+        // Protected calls do not exist in this build; say so instead of
+        // accepting a limit that limits nothing.
+        #[cfg(not(feature = "cortex"))]
+        {
+            let _ = set;
+            return NET_ERR_MESH_INIT;
+        }
+    }
+    if let Some(set) = cfg.admission_replay {
+        let mut replay = node_cfg.admission_replay;
+        replay.max_entries = set.max_entries.unwrap_or(replay.max_entries);
+        replay.max_entries_per_caller = set
+            .max_entries_per_caller
+            .unwrap_or(replay.max_entries_per_caller);
+        replay.owner_reserved_entries = set
+            .owner_reserved_entries
+            .unwrap_or(replay.owner_reserved_entries);
+        replay.max_entries_per_external_org = set
+            .max_entries_per_external_org
+            .unwrap_or(replay.max_entries_per_external_org);
+        replay.fair_share_from_percent = set
+            .fair_share_from_percent
+            .unwrap_or(replay.fair_share_from_percent);
+        node_cfg = node_cfg.with_admission_replay_config(replay);
     }
     if let Some(levels) = cfg.subnet {
         let Some(id) = subnet_id_from_json(levels) else {
@@ -1088,6 +1176,104 @@ pub unsafe extern "C" fn net_mesh_connect(
         Ok(_) => 0,
         Err(e) => adapter_err_to_code(&e),
     }
+}
+
+/// Keep `peer_node_id` attached: redial it whenever its session is missing,
+/// goes quiet or belongs to a process that was replaced. Uses the address and
+/// key that this node last dialed it with.
+///
+/// Returns 1, 0 when this node never dialed it (see
+/// `net_mesh_keep_attached_via`), or a negative `NET_ERR_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_keep_attached(
+    handle: *mut MeshNodeHandle,
+    peer_node_id: u64,
+) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    match h.guard.try_enter() {
+        Some(_op) => c_int::from(h.inner.keep_attached(peer_node_id)),
+        None => NetError::ShuttingDown.into(),
+    }
+}
+
+/// `net_mesh_keep_attached`, dialing the peer at `via` (the peer itself or a
+/// relay toward it) with its hex public key. Returns 0, or
+/// `NET_ERR_MESH_HANDSHAKE` for a malformed address or key, as
+/// `net_mesh_connect` does.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_keep_attached_via(
+    handle: *mut MeshNodeHandle,
+    peer_node_id: u64,
+    via: *const c_char,
+    peer_pubkey_hex: *const c_char,
+) -> c_int {
+    if handle.is_null() || via.is_null() || peer_pubkey_hex.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let Some(via) = (unsafe { c_str_to_string(via) }) else {
+        return NetError::InvalidUtf8.into();
+    };
+    let Ok(via) = via.parse::<std::net::SocketAddr>() else {
+        return NET_ERR_MESH_HANDSHAKE;
+    };
+    let pubkey = match unsafe { parse_peer_pubkey_hex(peer_pubkey_hex) } {
+        Ok(pubkey) => pubkey,
+        Err(code) => return code,
+    };
+    h.inner.keep_attached_via(peer_node_id, via, pubkey);
+    0
+}
+
+/// Stop keeping `peer_node_id` attached. Its session, if any, stays. Returns
+/// 1 if it was kept, 0 if not, or a negative `NET_ERR_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_release_attached(
+    handle: *mut MeshNodeHandle,
+    peer_node_id: u64,
+) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    match h.guard.try_enter() {
+        Some(_op) => c_int::from(h.inner.release_attached(peer_node_id)),
+        None => NetError::ShuttingDown.into(),
+    }
+}
+
+/// The peers this node keeps attached, ascending. Writes at most `capacity`
+/// ids to `out_ids`, which may be NULL if that is 0, and always the number of
+/// peers to `*out_count`: if it is more than `capacity`, call again with room.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_attached_peers(
+    handle: *mut MeshNodeHandle,
+    out_ids: *mut u64,
+    capacity: usize,
+    out_count: *mut usize,
+) -> c_int {
+    if handle.is_null() || out_count.is_null() || (out_ids.is_null() && capacity > 0) {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let peers = h.inner.attached_peers();
+    for (i, peer) in peers.iter().take(capacity).enumerate() {
+        // SAFETY: `i < capacity`, and the caller gave room for that many.
+        unsafe { out_ids.add(i).write(*peer) };
+    }
+    unsafe { *out_count = peers.len() };
+    0
 }
 
 /// Accept an incoming connection (responder). Writes the peer's wire
@@ -2384,6 +2570,137 @@ pub unsafe extern "C" fn net_mesh_stream_inbox_free(inbox: *mut MeshStreamInboxH
     } else {
         tracing::warn!(
             "net_mesh_stream_inbox_free: in-flight ops did not drain within deadline; \
+             leaking inner to avoid use-after-free"
+        );
+    }
+}
+
+/// A stream's send half failed (`net_mesh_stream_terminals_recv`).
+pub const NET_STREAM_SEND_FAILED: c_int = 1;
+/// A stream's receive half was abandoned (`net_mesh_stream_terminals_recv`).
+pub const NET_STREAM_RECEIVE_ABANDONED: c_int = 2;
+
+/// FFI handle for a [`crate::adapter::net::StreamTerminals`]. Guarded and
+/// freed as [`MeshStreamInboxHandle`] is.
+pub struct MeshStreamTerminalsHandle {
+    terminals: ManuallyDrop<crate::adapter::net::StreamTerminals>,
+    guard: HandleGuard,
+}
+
+/// Watch for `stream_id` ending for good on this node, with any peer. A
+/// failed send half shows otherwise only as the refusal of the next send, and
+/// an abandoned receive half not at all.
+///
+/// Returns 0 and writes `*out_terminals`, or `NET_ERR_MESH_STREAM_OCCUPIED`
+/// when the stream is being watched already.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_open_stream_terminals(
+    handle: *mut MeshNodeHandle,
+    stream_id: u64,
+    out_terminals: *mut *mut MeshStreamTerminalsHandle,
+) -> c_int {
+    if handle.is_null() || out_terminals.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    match h.inner.open_stream_terminals(stream_id) {
+        Some(terminals) => {
+            let boxed = Box::new(MeshStreamTerminalsHandle {
+                terminals: ManuallyDrop::new(terminals),
+                guard: HandleGuard::new(),
+            });
+            unsafe {
+                *out_terminals = Box::into_raw(boxed);
+            }
+            0
+        }
+        None => NET_ERR_MESH_STREAM_OCCUPIED,
+    }
+}
+
+/// Take the next terminal end, waiting up to `timeout_ms`.
+///
+/// Returns 1 with `*out_peer_node` and `*out_cause` written: one of
+/// `NET_STREAM_SEND_FAILED` and `NET_STREAM_RECEIVE_ABANDONED`, or 0 for a
+/// cause that this header does not know. Returns 0 on timeout or once
+/// closed, with nothing written; a negative `NET_ERR_*` on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_stream_terminals_recv(
+    terminals: *mut MeshStreamTerminalsHandle,
+    timeout_ms: u32,
+    out_peer_node: *mut u64,
+    out_cause: *mut c_int,
+) -> c_int {
+    use crate::adapter::net::StreamTerminalCause;
+    if terminals.is_null() || out_peer_node.is_null() || out_cause.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*terminals };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let timeout = std::time::Duration::from_millis(u64::from(timeout_ms));
+    let Some(terminal) = h.terminals.recv_timeout(timeout) else {
+        return 0;
+    };
+    let cause = match terminal.cause {
+        StreamTerminalCause::SendFailed => NET_STREAM_SEND_FAILED,
+        StreamTerminalCause::ReceiveAbandoned => NET_STREAM_RECEIVE_ABANDONED,
+        _ => 0,
+    };
+    unsafe {
+        *out_peer_node = terminal.from_node;
+        *out_cause = cause;
+    }
+    1
+}
+
+/// Stop watching, without freeing: a `recv` waiting in another thread
+/// returns 0 at once. Idempotent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_stream_terminals_close(
+    terminals: *mut MeshStreamTerminalsHandle,
+) -> c_int {
+    if terminals.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*terminals };
+    match h.guard.try_enter() {
+        Some(_op) => {
+            h.terminals.close();
+            0
+        }
+        None => NetError::ShuttingDown.into(),
+    }
+}
+
+/// Close and free the handle. Calling it twice on the same pointer is
+/// undefined; null your handle afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_stream_terminals_free(terminals: *mut MeshStreamTerminalsHandle) {
+    if terminals.is_null() {
+        return;
+    }
+    let h: &MeshStreamTerminalsHandle = unsafe { &*terminals };
+    // Close first, so a blocked `recv` is woken before the quiesce below
+    // waits for it.
+    if let Some(_op) = h.guard.try_enter() {
+        h.terminals.close();
+    }
+    if h.guard.begin_free(FFI_HANDLE_FREE_DEADLINE) {
+        // SAFETY: drained; sole writable reference.
+        unsafe {
+            let terminals = ManuallyDrop::take(&mut (*terminals).terminals);
+            drop(terminals);
+        }
+    } else {
+        tracing::warn!(
+            "net_mesh_stream_terminals_free: in-flight ops did not drain within deadline; \
              leaking inner to avoid use-after-free"
         );
     }
@@ -6547,6 +6864,55 @@ mod tests {
         }));
         assert_ne!(code, 0, "a zero incarnation must be refused");
         assert!(out.is_null(), "no node exists after a refusal");
+    }
+
+    /// The inbound queue, protected-call and replay limits reach the node, an
+    /// unset field keeps its default, and a bad value is refused, not a panic.
+    #[test]
+    fn net_mesh_new_sets_the_limits_and_refuses_bad_ones() {
+        let build = |extra: serde_json::Value| {
+            let mut cfg = serde_json::json!({
+                "bind_addr": "127.0.0.1:0",
+                "psk_hex": "0".repeat(64),
+            });
+            cfg.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let cfg_c = CString::new(cfg.to_string()).unwrap();
+            let mut out: *mut MeshNodeHandle = std::ptr::null_mut();
+            let code = unsafe { net_mesh_new(cfg_c.as_ptr(), &mut out) };
+            (code, out)
+        };
+        let (code, out) = build(serde_json::json!({
+            "inbound_queue_bytes": 1_000_000,
+            "protected_call_limits": { "max_active_per_caller": 77 },
+            "admission_replay": { "max_entries_per_caller": 99, "fair_share_from_percent": 0 },
+        }));
+        assert_eq!(code, 0);
+        let config = unsafe { &*out }.inner.config();
+        assert_eq!(config.inbound_queue_bytes, 1_000_000);
+        assert_eq!(config.protected_call_limits.max_active_per_caller, 77);
+        assert_eq!(config.protected_call_limits.max_active_node, 4096);
+        assert_eq!(config.admission_replay.max_entries_per_caller, 99);
+        assert_eq!(config.admission_replay.fair_share_from_percent, 0);
+        assert_eq!(
+            config.admission_replay.max_entries,
+            crate::adapter::net::behavior::org_admission_replay::DEFAULT_MAX_REPLAY_ENTRIES
+        );
+        unsafe { net_mesh_free(out) };
+
+        for bad in [
+            serde_json::json!({ "inbound_queue_bytes": 0 }),
+            serde_json::json!({ "protected_call_limits": { "max_active_node": 0 } }),
+            serde_json::json!({ "protected_call_limits": { "max_active_nodes": 9 } }),
+            serde_json::json!({ "admission_replay": { "max_entries": 0 } }),
+            serde_json::json!({ "admission_replay": { "max_entries": 10 } }),
+            serde_json::json!({ "admission_replay": { "fair_share_from_percent": 101 } }),
+        ] {
+            let (code, out) = build(bad.clone());
+            assert_ne!(code, 0, "{bad}");
+            assert!(out.is_null(), "{bad}");
+        }
     }
 
     /// Regression: BUG_REPORT.md #19 — `net_mesh_send` family

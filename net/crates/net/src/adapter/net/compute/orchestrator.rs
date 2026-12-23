@@ -151,6 +151,9 @@ pub enum MigrationMessage {
         /// [`Self::BufferedEvents`]. `false` from a target that predates it
         /// (the flag is trailing on the wire, ignored by older decoders).
         replays: bool,
+        /// Whether the target answers [`Self::JoinChannel`]. A second bit of
+        /// the byte that has `replays`; older nodes drop it.
+        joins: bool,
     },
 
     /// Phase 4: Source stops accepting writes, routing switches.
@@ -161,6 +164,8 @@ pub enum MigrationMessage {
         target_node: u64,
         /// The flag of [`Self::ReplayComplete`], passed on to the source.
         replays: bool,
+        /// Likewise.
+        joins: bool,
     },
 
     /// Phase 5: Source cleaned up.
@@ -215,6 +220,26 @@ pub enum MigrationMessage {
         change: SubscriptionChange,
     },
 
+    /// Source to target, before the source stops: join the channel of a
+    /// subscription that the daemon has taken since the snapshot. The target
+    /// answers with [`Self::ChannelJoined`]. If it joined only once it is
+    /// live, neither node would get what is published in between.
+    JoinChannel {
+        /// Origin hash of daemon being migrated.
+        daemon_origin: u64,
+        /// The subscription, `held`.
+        change: SubscriptionChange,
+    },
+
+    /// Target to source: it is done with a [`Self::JoinChannel`], whether or
+    /// not the publisher has let it join.
+    ChannelJoined {
+        /// Origin hash of daemon being migrated.
+        daemon_origin: u64,
+        /// The subscription without its token.
+        change: SubscriptionChange,
+    },
+
     /// Phase 5→6: Source has cleaned up; target should now go live.
     ///
     /// Emitted by the orchestrator once it observes `CleanupComplete`. The
@@ -266,6 +291,15 @@ pub mod wire {
     pub const MSG_ACTIVATE_ACK: u8 = 9;
     /// Wire type: a subscription changed at the source after the snapshot.
     pub const MSG_SUBSCRIPTION_CHANGED: u8 = 10;
+    /// Wire type byte for [`MigrationMessage::JoinChannel`].
+    pub const MSG_JOIN_CHANNEL: u8 = 11;
+    /// Wire type byte for [`MigrationMessage::ChannelJoined`].
+    pub const MSG_CHANNEL_JOINED: u8 = 12;
+
+    /// Bits of the byte that says what the target can do. Older nodes send 1
+    /// for `REPLAYS`, and take any value but 0 for it.
+    const REPLAYS: u8 = 1;
+    const JOINS: u8 = 2;
 
     /// Whether an encoded message makes the ones sent before it for the same
     /// daemon pointless: it begins an attempt, or it ends one.
@@ -396,9 +430,10 @@ pub mod wire {
         }
 
         // A flag added to a message is a trailing byte, left out when unset.
-        fn put_flag(buf: &mut Vec<u8>, flag: bool) {
-            if flag {
-                buf.put_u8(1);
+        fn put_flags(buf: &mut Vec<u8>, replays: bool, joins: bool) {
+            // A target that joins also replays.
+            if replays {
+                buf.put_u8(if joins { REPLAYS | JOINS } else { REPLAYS });
             }
         }
 
@@ -446,22 +481,24 @@ pub mod wire {
                 replayed_seq,
                 target_head,
                 replays,
+                joins,
             } => {
                 buf.put_u8(MSG_REPLAY_COMPLETE);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*replayed_seq);
                 buf.extend_from_slice(&target_head.to_bytes());
-                put_flag(&mut buf, *replays);
+                put_flags(&mut buf, *replays, *joins);
             }
             MigrationMessage::CutoverNotify {
                 daemon_origin,
                 target_node,
                 replays,
+                joins,
             } => {
                 buf.put_u8(MSG_CUTOVER_NOTIFY);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*target_node);
-                put_flag(&mut buf, *replays);
+                put_flags(&mut buf, *replays, *joins);
             }
             MigrationMessage::CleanupComplete {
                 daemon_origin,
@@ -561,6 +598,22 @@ pub mod wire {
                 buf.put_u64_le(*position);
                 buf.extend_from_slice(&change.to_bytes());
             }
+            MigrationMessage::JoinChannel {
+                daemon_origin,
+                change,
+            } => {
+                buf.put_u8(MSG_JOIN_CHANNEL);
+                buf.put_u64_le(*daemon_origin);
+                buf.extend_from_slice(&change.to_bytes());
+            }
+            MigrationMessage::ChannelJoined {
+                daemon_origin,
+                change,
+            } => {
+                buf.put_u8(MSG_CHANNEL_JOINED);
+                buf.put_u64_le(*daemon_origin);
+                buf.extend_from_slice(&change.to_bytes());
+            }
         }
 
         Ok(buf)
@@ -631,7 +684,7 @@ pub mod wire {
                 }
                 let mut snapshot_bytes = vec![0u8; len];
                 cur.copy_to_slice(&mut snapshot_bytes);
-                let proof = cur.chunk().first_chunk().map(SnapshotProof::from_bytes);
+                let proof = SnapshotProof::from_bytes(cur.chunk());
                 Ok(MigrationMessage::SnapshotReady {
                     daemon_origin,
                     snapshot_bytes,
@@ -668,11 +721,13 @@ pub mod wire {
                         "ReplayComplete: malformed target_head bytes".into(),
                     )
                 })?;
+                let flags = cur.chunk().first().copied().unwrap_or(0);
                 Ok(MigrationMessage::ReplayComplete {
                     daemon_origin,
                     replayed_seq,
                     target_head,
-                    replays: cur.remaining() >= 1 && cur.get_u8() != 0,
+                    replays: flags != 0,
+                    joins: flags & JOINS != 0,
                 })
             }
             MSG_CUTOVER_NOTIFY => {
@@ -681,10 +736,14 @@ pub mod wire {
                         "truncated CutoverNotify".into(),
                     ));
                 }
+                let daemon_origin = cur.get_u64_le();
+                let target_node = cur.get_u64_le();
+                let flags = cur.chunk().first().copied().unwrap_or(0);
                 Ok(MigrationMessage::CutoverNotify {
-                    daemon_origin: cur.get_u64_le(),
-                    target_node: cur.get_u64_le(),
-                    replays: cur.remaining() >= 1 && cur.get_u8() != 0,
+                    daemon_origin,
+                    target_node,
+                    replays: flags != 0,
+                    joins: flags & JOINS != 0,
                 })
             }
             MSG_CLEANUP_COMPLETE => {
@@ -840,6 +899,25 @@ pub mod wire {
                     daemon_origin,
                     position,
                     change,
+                })
+            }
+            MSG_JOIN_CHANNEL | MSG_CHANNEL_JOINED => {
+                let malformed = || MigrationError::StateFailed("malformed channel join".into());
+                if cur.remaining() < 8 {
+                    return Err(malformed());
+                }
+                let daemon_origin = cur.get_u64_le();
+                let change = SubscriptionChange::from_bytes(cur.chunk()).ok_or_else(malformed)?;
+                Ok(if msg_type == MSG_JOIN_CHANNEL {
+                    MigrationMessage::JoinChannel {
+                        daemon_origin,
+                        change,
+                    }
+                } else {
+                    MigrationMessage::ChannelJoined {
+                        daemon_origin,
+                        change,
+                    }
                 })
             }
             _ => Err(MigrationError::StateFailed(format!(
@@ -1395,8 +1473,10 @@ struct MigrationRecord {
     repeated: bool,
     /// The source's final sequence, once it has reported it.
     final_through: Option<u64>,
-    /// Whether the target can replay events (see `ReplayComplete`).
+    /// Whether the target can replay events and join channels early (see
+    /// `ReplayComplete`).
     replays: bool,
+    joins: bool,
     /// Ended by [`MigrationOrchestrator::check_progress`]: no message moves
     /// it on any more, so that the reason reported stays the true one.
     ended: bool,
@@ -1415,6 +1495,7 @@ impl MigrationRecord {
             repeated: false,
             final_through: None,
             replays: false,
+            joins: false,
             ended: false,
         }
     }
@@ -1917,14 +1998,17 @@ impl MigrationOrchestrator {
             daemon_origin,
             target_node,
             replays: record.replays,
+            joins: record.joins,
         })
     }
 
-    /// Note whether the target can replay events, for the cutover that
-    /// [`Self::on_replay_complete`] sends.
-    pub fn set_target_replays(&self, daemon_origin: u64, replays: bool) {
+    /// Note whether the target can replay events, and join channels before it
+    /// is live, for the cutover that [`Self::on_replay_complete`] sends.
+    pub fn set_target_abilities(&self, daemon_origin: u64, replays: bool, joins: bool) {
         if let Some(entry) = self.migrations.get(&daemon_origin) {
-            entry.lock().replays = replays;
+            let mut record = entry.lock();
+            record.replays = replays;
+            record.joins = joins;
         }
     }
 
@@ -2104,6 +2188,7 @@ impl MigrationOrchestrator {
                         daemon_origin,
                         target_node: target,
                         replays: record.replays,
+                        joins: record.joins,
                     },
                 });
                 // And if the source is gone by now, this alone can finish it.
@@ -2907,11 +2992,13 @@ mod tests {
                 replayed_seq: 1,
                 target_head: CausalLink::genesis(1, 0),
                 replays: true,
+                joins: true,
             },
             MigrationMessage::CutoverNotify {
                 daemon_origin,
                 target_node: 1,
                 replays: true,
+                joins: true,
             },
             MigrationMessage::CleanupComplete {
                 daemon_origin,
@@ -2977,6 +3064,7 @@ mod tests {
             daemon_origin: 1,
             target_node: 0,
             replays: true,
+            joins: true,
         }));
         assert!(!wire::starts_over(&[]));
     }
@@ -3722,11 +3810,13 @@ mod tests {
                     replayed_seq: 2,
                     target_head: CausalLink::genesis(1, 0),
                     replays: flag,
+                    joins: false,
                 },
                 MigrationMessage::CutoverNotify {
                     daemon_origin: 1,
                     target_node: 2,
                     replays: flag,
+                    joins: false,
                 },
             ];
             for (message, old_len) in messages.iter().zip([49, 17]) {
@@ -3736,6 +3826,29 @@ mod tests {
                 assert!(!replays(&encoded[..old_len]));
             }
         }
+    }
+
+    /// A version that knows only `replays` reads any value but 0 as that, and
+    /// sends 1.
+    #[test]
+    fn whether_a_target_joins_is_a_bit_beside_whether_it_replays() {
+        let mut message = MigrationMessage::CutoverNotify {
+            daemon_origin: 1,
+            target_node: 2,
+            replays: true,
+            joins: true,
+        };
+        let mut encoded = wire::encode(&message).unwrap();
+        let flags = encoded.pop().unwrap();
+        assert!(flags != 0 && flags != 1);
+        encoded.push(1);
+        if let MigrationMessage::CutoverNotify { joins, .. } = &mut message {
+            *joins = false;
+        }
+        assert_eq!(
+            format!("{:?}", wire::decode(&encoded).unwrap()),
+            format!("{message:?}")
+        );
     }
 
     #[test]

@@ -943,6 +943,32 @@ class StreamInbox:
     def __enter__(self) -> "StreamInbox": ...
     def __exit__(self, *args: object) -> bool: ...
 
+class StreamTerminal:
+    """The end of a stream with one peer."""
+
+    @property
+    def peer_node_id(self) -> int: ...
+    @property
+    def stream_id(self) -> int: ...
+    @property
+    def cause(self) -> str:
+        """``"send_failed"``, ``"receive_abandoned"``, or ``"ended"`` for a
+        cause that this version does not know."""
+        ...
+
+class StreamTerminals:
+    """Tells when a stream ends for good on this node.
+
+    Returned by :meth:`NetMesh.open_stream_terminals`.
+    """
+
+    @property
+    def stream_id(self) -> int: ...
+    def recv(self, timeout_ms: Optional[int] = None) -> Optional[StreamTerminal]: ...
+    def close(self) -> bool: ...
+    def __enter__(self) -> "StreamTerminals": ...
+    def __exit__(self, *args: object) -> bool: ...
+
 class NetStream:
     """Opaque handle to an open mesh stream between this node and a peer."""
 
@@ -1010,6 +1036,9 @@ class NetMesh:
         sensing_incarnation_path: Optional[str] = None,
         capability_parts: Optional[bool] = None,
         peer_store: Optional[str] = None,
+        inbound_queue_bytes: Optional[int] = None,
+        protected_call_limits: Optional[Dict[str, int]] = None,
+        admission_replay: Optional[Dict[str, int]] = None,
     ) -> None:
         """Construct a new mesh node.
 
@@ -1019,6 +1048,19 @@ class NetMesh:
         int, "values": {str: int}}]}`` that derives a subnet from
         the node's capability tags — see
         ``docs/SDK_SECURITY_SURFACE_PLAN.md``.
+
+        - ``inbound_queue_bytes``: the most event bytes held for the receive
+          calls. Past it, a reliable event waits with its sender, which sends
+          it again, and a fire-and-forget one is dropped. Default 64 MiB; must
+          be greater than 0.
+        - ``protected_call_limits``: how many protected (org-admitted) calls
+          may be active at once: ``max_active_node`` (4096),
+          ``max_active_per_caller`` (256), ``max_active_per_org`` (512).
+        - ``admission_replay``: the size of the replay guard those calls pass
+          through: ``max_entries``, ``max_entries_per_caller``,
+          ``owner_reserved_entries``, ``max_entries_per_external_org``,
+          ``fair_share_from_percent``. It remembers each call for about 330 s,
+          so a cap of N admits about N / 330 calls a second, sustained.
         """
         ...
 
@@ -1261,6 +1303,14 @@ class NetMesh:
     def close_stream(self, peer_node_id: int, stream_id: int) -> None:
         """Close a stream. Idempotent."""
         ...
+    def open_stream_terminals(self, stream_id: int) -> StreamTerminals:
+        """Be told when ``stream_id`` ends for good on this node, with any
+        peer: its send half failed, or its receive half was abandoned.
+
+        Raises ``RuntimeError`` if the stream is being watched already.
+        """
+        ...
+
     def open_stream_inbox(self, stream_id: int, capacity: int = 4096) -> StreamInbox:
         """Receive every event on ``stream_id`` with its authenticated sender."""
         ...
@@ -3029,7 +3079,8 @@ class DaemonRuntime:
         opts: Dict[str, Any],
     ) -> MigrationHandle:
         """``start_migration`` with options: ``transport_identity`` (bool),
-        ``retry_not_ready_ms`` (int)."""
+        ``retry_not_ready_ms`` (int), ``progress_timeout_ms`` (int, greater
+        than 0)."""
         ...
     def expect_migration(
         self,

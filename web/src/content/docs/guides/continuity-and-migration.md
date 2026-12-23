@@ -118,6 +118,13 @@ want progress. TypeScript and Python also offer `phases()`, and Go `Phases()`, w
 yield each phase transition for progress display; use `wait()` (`Wait()` in Go), not
 the last phase seen, as the success signal.
 
+A migration that makes no progress for 60 seconds fails by itself. A daemon whose
+`restore` takes longer than that needs a longer limit: pass `progress_timeout` in
+`MigrationOpts` (Rust), `progressTimeoutMs` (TypeScript), `progress_timeout_ms`
+(Python) or `ProgressTimeoutMs` (Go) to the call that takes options,
+`start_migration_with` in Rust and Python, `startMigrationWith` in TypeScript and
+`StartMigrationWith` in Go.
+
 An operator can also abort a migration in flight: `AdminEvent::KillMigration`
 is the Deck-side proposal that cancels one by id (`IceCommands.killMigration` in
 TypeScript, `IceCommands.kill_migration` in Python). See

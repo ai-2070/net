@@ -12,10 +12,11 @@ use parking_lot::Mutex;
 
 use crate::adapter::net::compute::migration_target::RestoreContext;
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
+use crate::adapter::net::compute::snapshot_proof::now_us;
 use crate::adapter::net::compute::{
     Handover, MigrationCheck, MigrationError, MigrationMessage, MigrationOrchestrator,
-    MigrationPhase, MigrationSourceHandler, MigrationTargetHandler, MoveEntry, SnapshotProof,
-    SnapshotReassembler,
+    MigrationPhase, MigrationSourceHandler, MigrationTargetHandler, MoveEntry, ProofCheck,
+    SnapshotProof, SnapshotReassembler, SubscriptionBinding, SubscriptionChange, MAX_SNAPSHOT_AGE,
 };
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::snapshot::StateSnapshot;
@@ -222,6 +223,12 @@ pub type PreCleanupCallback = Arc<dyn Fn(u64) + Send + Sync>;
 pub type SubscriptionsChangedCallback =
     Arc<dyn Fn(u64, Vec<(u64, crate::adapter::net::channel::ChannelName)>) + Send + Sync>;
 
+/// Callback fired on the target for each channel that the daemon subscribed to
+/// during the move, before its source stops it: the daemon, its source, and the
+/// subscription. It has this node join the channel, and then sends the source a
+/// [`MigrationMessage::ChannelJoined`], also if that failed.
+pub type JoinChannelCallback = Arc<dyn Fn(u64, u64, SubscriptionBinding) + Send + Sync>;
+
 /// Readiness predicate — returns `true` when the local runtime is
 /// prepared to accept inbound migrations (target path). When
 /// populated and the predicate returns `false`, the dispatcher
@@ -266,6 +273,7 @@ pub type EnvelopeUnsealFn = Arc<
 /// | `identity`        | both     | auto-seal / auto-open identity envelopes   |
 /// | `post_restore`    | target   | kick off channel re-bind replay            |
 /// | `subscriptions_changed` | target | re-bind what changed during the move  |
+/// | `join_channel`    | target   | join a channel before the daemon is live   |
 /// | `pre_cleanup`     | source   | source-side Unsubscribe teardown           |
 /// | `readiness`       | target   | gate inbound migrations on runtime state   |
 /// | `failure`         | source   | surface structured reason to SDK caller    |
@@ -285,6 +293,9 @@ pub struct MigrationHandlerHooks {
     pub post_restore: Option<PostRestoreCallback>,
     /// Target-side callback for subscriptions that changed during the move.
     pub subscriptions_changed: Option<SubscriptionsChangedCallback>,
+    /// Target-side callback for a channel to join before the daemon is live.
+    /// Without it the target does not offer to.
+    pub join_channel: Option<JoinChannelCallback>,
     /// Source-side pre-cleanup callback — drives Unsubscribe
     /// teardown.
     pub pre_cleanup: Option<PreCleanupCallback>,
@@ -342,6 +353,9 @@ pub struct MigrationSubprotocolHandler {
     /// Wrapped in `Mutex` because `SnapshotReassembler::feed` requires
     /// `&mut self`.
     reassemblers: DashMap<u64, Mutex<Incoming>>,
+    /// Which snapshots were restored here, by daemon, date and digest, until
+    /// they are too old to be taken: none is taken twice.
+    restored: Mutex<HashSet<(u64, u64, [u8; 32])>>,
     /// Identity-transport context. `None` = envelopes ignored
     /// (pre-identity-envelope fallback).
     identity_context: Option<MigrationIdentityContext>,
@@ -351,6 +365,7 @@ pub struct MigrationSubprotocolHandler {
     /// pre-Stage-3 callers).
     post_restore_callback: Option<PostRestoreCallback>,
     subscriptions_changed_callback: Option<SubscriptionsChangedCallback>,
+    join_channel_callback: Option<JoinChannelCallback>,
     /// Pre-cleanup callback, fired on the source side at
     /// `CutoverNotify` handling just before the daemon is
     /// unregistered. Drives source-side Unsubscribe teardown
@@ -375,6 +390,35 @@ pub struct MigrationSubprotocolHandler {
     /// `TakeSnapshot` is allowed to snapshot a local daemon. See
     /// [`MigrationOrchestratorPolicy`].
     orchestrator_policy: MigrationOrchestratorPolicy,
+}
+
+/// Have the target of a migration join the channels of these subscriptions.
+fn ask_to_join(
+    daemon_origin: u64,
+    target_node: u64,
+    subscriptions: Vec<SubscriptionBinding>,
+    outbound: &mut Vec<OutboundMigrationMessage>,
+) -> Result<(), MigrationError> {
+    for binding in subscriptions {
+        let change = SubscriptionChange {
+            binding,
+            held: true,
+        };
+        outbound.push(OutboundMigrationMessage {
+            dest_node: target_node,
+            payload: wire::encode(&MigrationMessage::JoinChannel {
+                daemon_origin,
+                change,
+            })?,
+        });
+    }
+    Ok(())
+}
+
+/// What `restored` knows a dated snapshot by.
+fn restored_key(daemon_origin: u64, proof: &SnapshotProof) -> Option<(u64, u64, [u8; 32])> {
+    let date = proof.date.as_ref()?;
+    Some((daemon_origin, date.signed_at_us, proof.digest))
 }
 
 impl MigrationSubprotocolHandler {
@@ -416,9 +460,11 @@ impl MigrationSubprotocolHandler {
             target_handler,
             local_node_id,
             reassemblers: DashMap::new(),
+            restored: Mutex::new(HashSet::new()),
             identity_context: hooks.identity,
             post_restore_callback: hooks.post_restore,
             subscriptions_changed_callback: hooks.subscriptions_changed,
+            join_channel_callback: hooks.join_channel,
             pre_cleanup_callback: hooks.pre_cleanup,
             readiness_callback: hooks.readiness,
             failure_callback: hooks.failure,
@@ -848,6 +894,7 @@ impl MigrationSubprotocolHandler {
                 replayed_seq,
                 target_head,
                 replays,
+                joins,
             } => {
                 // Peer-auth gate: target→orchestrator. The source hands its
                 // daemon over on this, so a forged one could leave the daemon
@@ -865,7 +912,8 @@ impl MigrationSubprotocolHandler {
                 ) {
                     return Ok(outbound);
                 }
-                self.orchestrator.set_target_replays(daemon_origin, replays);
+                self.orchestrator
+                    .set_target_abilities(daemon_origin, replays, joins);
                 // Target finished replay — orchestrator initiates cutover
                 let cutover_msg = self.orchestrator.on_replay_complete(
                     daemon_origin,
@@ -891,6 +939,7 @@ impl MigrationSubprotocolHandler {
                 daemon_origin,
                 target_node,
                 replays,
+                joins,
             } => {
                 // Peer-auth gate: orchestrator→source. It ends this node's
                 // copy of the daemon, and says where its events go.
@@ -926,101 +975,23 @@ impl MigrationSubprotocolHandler {
                     }
                 }
 
-                // We are the source — stop accepting writes.
-                //
-                // `on_cutover` returns `DaemonNotFound` if this node didn't
-                // handle a `TakeSnapshot` (the orchestrator took the snapshot
-                // locally and never involved `source_handler`). Treat that as
-                // "no buffered events to drain" rather than a hard error so
-                // local-source migrations can still reach cleanup.
-                //
-                // The orchestrator is read first: a refusal and `cleanup` both
-                // clear the record, and the answer must not go to whatever hop
-                // the message came from.
-                let dest = self
-                    .source_handler
-                    .orchestrator_node(daemon_origin)
-                    .unwrap_or(from_node);
-                let final_events = match self.source_handler.on_cutover(daemon_origin, replays) {
-                    Ok(events) => events,
-                    Err(MigrationError::DaemonNotFound(_)) => Vec::new(),
-                    // The target could not take over without losing events, so
-                    // the daemon has stayed here.
-                    Err(MigrationError::StateFailed(why)) => {
-                        tracing::warn!(
-                            origin = format!("{daemon_origin:#x}"),
-                            why,
-                            "migration refused at the cutover; the daemon goes on here",
-                        );
-                        let reason =
-                            crate::adapter::net::compute::MigrationFailureReason::StateFailed(why);
-                        outbound.push(OutboundMigrationMessage {
-                            dest_node: dest,
-                            payload: wire::encode(&MigrationMessage::MigrationFailed {
-                                daemon_origin,
-                                reason,
-                            })?,
-                        });
+                if joins {
+                    let ask = self
+                        .source_handler
+                        .channels_to_join(daemon_origin, replays, true);
+                    if let Some(ask) = ask {
+                        // The answers, or a repeat of this message, lead on.
+                        ask_to_join(daemon_origin, target_node, ask, &mut outbound)?;
                         return Ok(outbound);
                     }
-                    Err(e) => return Err(e),
-                };
-                // Carried to the target, which activates only once it has
-                // replayed the events through it (SUBP-05).
-                let final_through = self.source_handler.final_through(daemon_origin);
-                let first = first_position(final_through, final_events.len());
-
-                // If there are last-moment events, send them to target,
-                // chunked so each message fits one packet (SUBP-04).
-                // Before, they all went in one message, and two 4 KiB
-                // events already made it undeliverable.
-                for events_msg in wire::handover_messages(daemon_origin, first, final_events) {
-                    outbound.push(OutboundMigrationMessage {
-                        dest_node: target_node,
-                        payload: wire::encode(&events_msg)?,
-                    });
                 }
-
-                // Acknowledge cutover to the local orchestrator. When the
-                // orchestrator lives on a different node, this local call
-                // has no record to advance; the remote orchestrator learns
-                // about cutover from `CleanupComplete`, which does the same
-                // phase advance there.
-                match self.orchestrator.on_cutover_acknowledged(daemon_origin) {
-                    Ok(()) => {}
-                    Err(MigrationError::DaemonNotFound(_)) => {}
-                    Err(e) => return Err(e),
-                }
-
-                // Fire the pre-cleanup callback BEFORE unregistering
-                // the daemon — the host still holds the subscription
-                // ledger, which the SDK's hook snapshots here so it
-                // can send `Unsubscribe` messages to every publisher
-                // after cleanup. This is Stage 4 of the channel
-                // re-bind plan: without it, the publishers' rosters
-                // keep pointing at the source until their session
-                // timeout (~30 s), causing duplicate deliveries to
-                // a now-gone daemon and unnecessary bandwidth.
-                if let Some(cb) = &self.pre_cleanup_callback {
-                    cb(daemon_origin);
-                }
-
-                // Cleanup source. No-op if this node never authored the
-                // migration (e.g. a replayed CutoverNotify after the
-                // record was already cleared); only an authored
-                // migration in Cutover phase actually unregisters the
-                // local daemon. A forged CutoverNotify for an origin
-                // we never migrated leaves the local daemon untouched.
-                let _ = self.source_handler.cleanup(daemon_origin);
-
-                let cleanup_msg = MigrationMessage::CleanupComplete {
+                self.cut_over(
                     daemon_origin,
-                    final_through,
-                };
-                outbound.push(OutboundMigrationMessage {
-                    dest_node: dest,
-                    payload: wire::encode(&cleanup_msg)?,
-                });
+                    target_node,
+                    replays,
+                    from_node,
+                    &mut outbound,
+                )?;
             }
 
             MigrationMessage::CleanupComplete {
@@ -1272,6 +1243,7 @@ impl MigrationSubprotocolHandler {
                     replayed_seq,
                     target_head,
                     replays: true,
+                    joins: self.join_channel_callback.is_some(),
                 };
                 let dest = self
                     .target_handler
@@ -1304,9 +1276,163 @@ impl MigrationSubprotocolHandler {
                     self.activate_and_ack(daemon_origin, dest, &mut outbound)?;
                 }
             }
+
+            MigrationMessage::JoinChannel {
+                daemon_origin,
+                change,
+            } => {
+                // Peer-auth gate: source→target. Without a migration there is
+                // no source, and anybody could have this node join channels.
+                let Some(source) = self.target_handler.source_node(daemon_origin) else {
+                    return Ok(outbound);
+                };
+                require_peer(daemon_origin, from_node, Some(source))?;
+                if let Some(callback) = &self.join_channel_callback {
+                    callback(daemon_origin, from_node, change.binding);
+                }
+            }
+
+            MigrationMessage::ChannelJoined {
+                daemon_origin,
+                change,
+            } => {
+                // Peer-auth gate: target→source. After the cutover there is
+                // nobody to ask, and nothing to do.
+                let source = &self.source_handler;
+                let Some(target_node) = source.target_node(daemon_origin) else {
+                    return Ok(outbound);
+                };
+                require_peer(daemon_origin, from_node, Some(target_node))?;
+                let SubscriptionBinding {
+                    publisher, channel, ..
+                } = change.binding;
+                let waiting = source.channel_joined(daemon_origin, publisher, channel);
+                if let Some(replays) = waiting {
+                    match source.channels_to_join(daemon_origin, replays, false) {
+                        // One that was subscribed to only now.
+                        Some(ask) => ask_to_join(daemon_origin, target_node, ask, &mut outbound)?,
+                        None => {
+                            let orchestrator = source.orchestrator_node(daemon_origin);
+                            self.cut_over(
+                                daemon_origin,
+                                target_node,
+                                replays,
+                                orchestrator.unwrap_or(from_node),
+                                &mut outbound,
+                            )?;
+                        }
+                    }
+                }
+            }
         }
 
         Ok(outbound)
+    }
+
+    /// Source side: stop the daemon here and hand it over.
+    fn cut_over(
+        &self,
+        daemon_origin: u64,
+        target_node: u64,
+        replays: bool,
+        from_node: u64,
+        outbound: &mut Vec<OutboundMigrationMessage>,
+    ) -> Result<(), MigrationError> {
+        // We are the source — stop accepting writes.
+        //
+        // `on_cutover` returns `DaemonNotFound` if this node didn't
+        // handle a `TakeSnapshot` (the orchestrator took the snapshot
+        // locally and never involved `source_handler`). Treat that as
+        // "no buffered events to drain" rather than a hard error so
+        // local-source migrations can still reach cleanup.
+        //
+        // The orchestrator is read first: a refusal and `cleanup` both
+        // clear the record, and the answer must not go to whatever hop
+        // the message came from.
+        let dest = self
+            .source_handler
+            .orchestrator_node(daemon_origin)
+            .unwrap_or(from_node);
+        let final_events = match self.source_handler.on_cutover(daemon_origin, replays) {
+            Ok(events) => events,
+            Err(MigrationError::DaemonNotFound(_)) => Vec::new(),
+            // The target could not take over without losing events, so
+            // the daemon has stayed here.
+            Err(MigrationError::StateFailed(why)) => {
+                tracing::warn!(
+                    origin = format!("{daemon_origin:#x}"),
+                    why,
+                    "migration refused at the cutover; the daemon goes on here",
+                );
+                let reason = crate::adapter::net::compute::MigrationFailureReason::StateFailed(why);
+                outbound.push(OutboundMigrationMessage {
+                    dest_node: dest,
+                    payload: wire::encode(&MigrationMessage::MigrationFailed {
+                        daemon_origin,
+                        reason,
+                    })?,
+                });
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        // Carried to the target, which activates only once it has
+        // replayed the events through it (SUBP-05).
+        let final_through = self.source_handler.final_through(daemon_origin);
+        let first = first_position(final_through, final_events.len());
+
+        // If there are last-moment events, send them to target,
+        // chunked so each message fits one packet (SUBP-04).
+        // Before, they all went in one message, and two 4 KiB
+        // events already made it undeliverable.
+        for events_msg in wire::handover_messages(daemon_origin, first, final_events) {
+            outbound.push(OutboundMigrationMessage {
+                dest_node: target_node,
+                payload: wire::encode(&events_msg)?,
+            });
+        }
+
+        // Acknowledge cutover to the local orchestrator. When the
+        // orchestrator lives on a different node, this local call
+        // has no record to advance; the remote orchestrator learns
+        // about cutover from `CleanupComplete`, which does the same
+        // phase advance there.
+        match self.orchestrator.on_cutover_acknowledged(daemon_origin) {
+            Ok(()) => {}
+            Err(MigrationError::DaemonNotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+
+        // Fire the pre-cleanup callback BEFORE unregistering
+        // the daemon — the host still holds the subscription
+        // ledger, which the SDK's hook snapshots here so it
+        // can send `Unsubscribe` messages to every publisher
+        // after cleanup. This is Stage 4 of the channel
+        // re-bind plan: without it, the publishers' rosters
+        // keep pointing at the source until their session
+        // timeout (~30 s), causing duplicate deliveries to
+        // a now-gone daemon and unnecessary bandwidth.
+        if let Some(cb) = &self.pre_cleanup_callback {
+            cb(daemon_origin);
+        }
+
+        // Cleanup source. No-op if this node never authored the
+        // migration (e.g. a replayed CutoverNotify after the
+        // record was already cleared); only an authored
+        // migration in Cutover phase actually unregisters the
+        // local daemon. A forged CutoverNotify for an origin
+        // we never migrated leaves the local daemon untouched.
+        let _ = self.source_handler.cleanup(daemon_origin);
+
+        let cleanup_msg = MigrationMessage::CleanupComplete {
+            daemon_origin,
+            final_through,
+        };
+        outbound.push(OutboundMigrationMessage {
+            dest_node: dest,
+            payload: wire::encode(&cleanup_msg)?,
+        });
+        Ok(())
     }
 
     /// Source side: send the final events to the target and the confirmation
@@ -1451,6 +1577,15 @@ impl MigrationSubprotocolHandler {
         use crate::adapter::net::compute::MigrationFailureReason as Reason;
 
         let refused = |why: &str| Err(Reason::StateFailed(format!("target refused: {why}")));
+        let named = || {
+            self.target_handler
+                .factories()
+                .expected_orchestrator(daemon_origin)
+                == Some(orchestrator_node)
+                || self
+                    .orchestrator_policy
+                    .permits(orchestrator_node, self.local_node_id)
+        };
         let factories = self.target_handler.factories();
         match proof {
             Some(proof) => {
@@ -1463,19 +1598,38 @@ impl MigrationSubprotocolHandler {
                 });
                 let (through, chunks) = shape;
                 let local = self.local_node_id;
-                if !checked
-                    && !proof.is_valid(daemon_origin, through, chunks, local, orchestrator_node)
-                {
-                    return refused("the daemon has not signed this snapshot for this migration");
+                if !checked {
+                    match proof.check(daemon_origin, through, chunks, local, orchestrator_node) {
+                        ProofCheck::Invalid => {
+                            return refused(
+                                "the daemon has not signed this snapshot for this migration",
+                            );
+                        }
+                        ProofCheck::Undated if !named() => {
+                            return refused(
+                                "the snapshot does not say when the daemon signed it, because \
+                                 the source or the orchestrator runs an older version. This \
+                                 target takes it only from an orchestrator that its own \
+                                 migration policy names",
+                            );
+                        }
+                        ProofCheck::SignedAt(at)
+                            if now_us().abs_diff(at) > MAX_SNAPSHOT_AGE.as_micros() as u64 =>
+                        {
+                            return refused(&format!(
+                                "the snapshot was signed {} seconds away from this node's \
+                                 time, more than the {} allowed. It is an old one, or the \
+                                 clocks of the two nodes differ",
+                                now_us().abs_diff(at) / 1_000_000,
+                                MAX_SNAPSHOT_AGE.as_secs(),
+                            ));
+                        }
+                        ProofCheck::Undated | ProofCheck::SignedAt(_) => {}
+                    }
                 }
             }
             None => {
-                let named = factories.expected_orchestrator(daemon_origin)
-                    == Some(orchestrator_node)
-                    || self
-                        .orchestrator_policy
-                        .permits(orchestrator_node, self.local_node_id);
-                if !named {
+                if !named() {
                     return refused(
                         "the snapshot is not signed by the daemon, because the source runs an \
                          older version or without the daemon's private key. This target takes \
@@ -1486,6 +1640,10 @@ impl MigrationSubprotocolHandler {
         }
         if self.target_handler.is_migrating(daemon_origin) {
             return Ok(());
+        }
+        let restored = proof.and_then(|proof| restored_key(daemon_origin, proof));
+        if restored.is_some_and(|key| self.restored.lock().contains(&key)) {
+            return refused("this snapshot has been restored here before");
         }
         // Readiness first: a runtime that is still registering may not have
         // come to this daemon's factory yet. The source retries with backoff.
@@ -1602,7 +1760,10 @@ impl MigrationSubprotocolHandler {
 
         // Drop the reassembler entry now that we've completed.
         self.reassemblers.remove(&daemon_origin);
-        if proof.is_some_and(|proof| !proof.covers(&assembled_bytes)) {
+        if proof
+            .as_ref()
+            .is_some_and(|proof| !proof.covers(&assembled_bytes))
+        {
             return Ok(Some(self.fail_migration(
                 daemon_origin,
                 from_node,
@@ -1693,6 +1854,16 @@ impl MigrationSubprotocolHandler {
                     from_node,
                     &format!("restore_snapshot failed: {:?}", e),
                 )?));
+            }
+
+            if let Some(key) = proof
+                .as_ref()
+                .and_then(|proof| restored_key(daemon_origin, proof))
+            {
+                let oldest = now_us().saturating_sub(MAX_SNAPSHOT_AGE.as_micros() as u64);
+                let mut restored = self.restored.lock();
+                restored.retain(|(_, signed_at, _)| *signed_at >= oldest);
+                restored.insert(key);
             }
 
             // Fire the post-restore callback. The SDK-supplied hook
@@ -2097,11 +2268,13 @@ mod tests {
         /// The target is of a version that does not say it can replay.
         old_target: bool,
         /// The source is of a version that does not sign snapshots.
-        old_source: bool,
+        old_source: Option<usize>,
         /// Before each message, its receiver gets these from an outsider, and
         /// the message itself.
         forged: Vec<MigrationMessage>,
         dead: Vec<u64>,
+        /// The channels a node was asked to join early, and by whom.
+        asked: Arc<Mutex<Vec<(u64, SubscriptionBinding)>>>,
     }
 
     const SOURCE: u64 = 0x1111;
@@ -2114,6 +2287,7 @@ mod tests {
             let keypair = EntityKeypair::generate();
             let origin = keypair.origin_hash();
             let failures = Arc::new(Mutex::new(Vec::new()));
+            let asked = Arc::new(Mutex::new(Vec::new()));
             let mut nodes = std::collections::BTreeMap::new();
             for id in [SOURCE, TARGET, orchestrator] {
                 let reg = Arc::new(DaemonRegistry::new());
@@ -2137,6 +2311,7 @@ mod tests {
                 let orch = Arc::new(orch.with_source_handler(source.clone()));
                 let target = MigrationTargetHandler::new_with_factories(reg.clone(), factories);
                 let seen = failures.clone();
+                let asks = asked.clone();
                 // Only the source has to name the orchestrator.
                 let orchestrator_policy = if id == SOURCE {
                     MigrationOrchestratorPolicy::allowlist([orchestrator])
@@ -2145,6 +2320,7 @@ mod tests {
                 };
                 let hooks = MigrationHandlerHooks {
                     failure: Some(Arc::new(move |_, reason| seen.lock().push(reason))),
+                    join_channel: Some(Arc::new(move |_, by, sub| asks.lock().push((by, sub)))),
                     orchestrator_policy,
                     ..Default::default()
                 };
@@ -2163,9 +2339,10 @@ mod tests {
                 origin,
                 lose: Box::new(lose),
                 old_target: false,
-                old_source: false,
+                old_source: None,
                 forged: Vec::new(),
                 dead: Vec::new(),
+                asked,
             }
         }
 
@@ -2199,10 +2376,10 @@ mod tests {
                 if self.old_target && message.payload[0] == wire::MSG_REPLAY_COMPLETE {
                     message.payload.truncate(1 + 8 + 8 + 32);
                 }
-                let unsigned = self.old_source && from == SOURCE;
-                if unsigned && message.payload[0] == wire::MSG_SNAPSHOT_READY {
+                let cut = self.old_source.filter(|_| from == SOURCE);
+                if let (Some(cut), wire::MSG_SNAPSHOT_READY) = (cut, message.payload[0]) {
                     let signed = message.payload.len();
-                    message.payload.truncate(signed - SnapshotProof::SIZE);
+                    message.payload.truncate(signed - cut);
                 }
                 let remote = from != to;
                 let gone = self.dead.contains(&from) || self.dead.contains(&to);
@@ -2343,9 +2520,7 @@ mod tests {
     /// in any state is one that it could restore.
     #[test]
     fn an_outsider_cannot_take_part_in_a_migration() {
-        use crate::adapter::net::compute::{
-            MigrationFailureReason, SubscriptionBinding, SubscriptionChange,
-        };
+        use crate::adapter::net::compute::MigrationFailureReason;
         let channel = |name| crate::adapter::net::channel::ChannelName::new(name).unwrap();
         for orchestrator in [SOURCE, TARGET, 0x3333] {
             let mut net = Net::new(orchestrator, |_, _| false);
@@ -2362,6 +2537,10 @@ mod tests {
                 publisher: 0x6666,
                 channel: channel("forged"),
                 token_bytes: None,
+            };
+            let change = SubscriptionChange {
+                binding,
+                held: true,
             };
             let snapshot = net.nodes[&SOURCE].1.snapshot(daemon_origin);
             let mut snapshot = snapshot.unwrap().unwrap();
@@ -2392,11 +2571,13 @@ mod tests {
                     replayed_seq: 0,
                     target_head: CausalLink::genesis(daemon_origin, 0),
                     replays: true,
+                    joins: true,
                 },
                 MigrationMessage::CutoverNotify {
                     daemon_origin,
                     target_node: 0x6666,
                     replays: true,
+                    joins: true,
                 },
                 MigrationMessage::CleanupComplete {
                     daemon_origin,
@@ -2421,10 +2602,15 @@ mod tests {
                 MigrationMessage::SubscriptionChanged {
                     daemon_origin,
                     position: 1,
-                    change: SubscriptionChange {
-                        binding,
-                        held: true,
-                    },
+                    change: change.clone(),
+                },
+                MigrationMessage::JoinChannel {
+                    daemon_origin,
+                    change: change.clone(),
+                },
+                MigrationMessage::ChannelJoined {
+                    daemon_origin,
+                    change,
                 },
                 MigrationMessage::ActivateTarget {
                     daemon_origin,
@@ -2444,6 +2630,7 @@ mod tests {
             let host = |host: &DaemonHost| host.subscription_count();
             let subscriptions = net.nodes[&TARGET].1.with_host(daemon_origin, host);
             assert_eq!(subscriptions.unwrap(), 0, "{case}: no forged subscription");
+            assert!(net.asked.lock().is_empty(), "{case}: nor a forged join");
         }
     }
 
@@ -2471,13 +2658,21 @@ mod tests {
         chunks
     }
 
-    /// An older source does not sign, and its daemon stays with it unless the
-    /// target has named the orchestrator itself.
+    /// An older source does not sign, or does not say when, and its daemon
+    /// stays with it unless the target has named the orchestrator itself.
     #[test]
-    fn an_unsigned_snapshot_needs_an_orchestrator_the_target_has_named() {
-        for named in [false, true] {
+    fn an_undated_snapshot_needs_an_orchestrator_the_target_has_named() {
+        const DATE: usize = SnapshotProof::SIZE - SnapshotProof::UNDATED_SIZE;
+        let sources = [
+            (SnapshotProof::SIZE, "not signed by the daemon"),
+            (DATE, "does not say when"),
+        ];
+        for (named, (cut, answer)) in [false, true]
+            .into_iter()
+            .flat_map(|named| sources.map(|source| (named, source)))
+        {
             let mut net = Net::new(0x3333, |_, _| false);
-            net.old_source = true;
+            net.old_source = Some(cut);
             if named {
                 let target = net.nodes[&TARGET].0.target_handler();
                 let factories = target.factories();
@@ -2491,7 +2686,7 @@ mod tests {
             } else {
                 assert_eq!(net.live_on(), [SOURCE]);
                 let why = failures[0].to_string();
-                assert!(why.contains("not signed by the daemon"), "{why}");
+                assert!(why.contains(answer), "{why}");
             }
         }
     }
@@ -2575,6 +2770,61 @@ mod tests {
         );
         let restored = daemons.snapshot(keypair.origin_hash()).unwrap().unwrap();
         assert_eq!(restored.state[..], 7u64.to_le_bytes());
+    }
+
+    /// Whoever delivered a snapshot once cannot do it again, even where the
+    /// target expects the daemon once more.
+    #[test]
+    fn a_snapshot_is_taken_once_and_only_while_it_is_new() {
+        let keypair = EntityKeypair::generate();
+        let origin = keypair.origin_hash();
+        let daemon = DaemonHost::new(
+            Box::new(TestDaemon { value: 1 }),
+            keypair.clone(),
+            DaemonHostConfig::default(),
+        );
+        let net = Net::new(0x3333, |_, _| false);
+        let (target, daemons) = &net.nodes[&TARGET];
+        let expect = || {
+            let new = || Box::new(TestDaemon { value: 0 }) as Box<dyn MeshDaemon>;
+            let factories = target.target_handler().factories();
+            factories
+                .register(keypair.clone(), DaemonHostConfig::default(), new)
+                .unwrap();
+        };
+        let signed_at = |at| {
+            let mut chunks = signed_chunks(&daemon.take_snapshot().unwrap(), 1, &keypair, 0x3333);
+            SnapshotProof::sign_at(&mut chunks, &keypair, TARGET, 0x3333, at).unwrap();
+            wire::encode(&chunks[0]).unwrap()
+        };
+        let send = |message: &[u8]| {
+            let answers = target.handle_message(message, 0x3333).unwrap();
+            match wire::decode(&answers[0].payload).unwrap() {
+                MigrationMessage::RestoreComplete { .. } => None,
+                MigrationMessage::MigrationFailed { reason, .. } => Some(reason.to_string()),
+                other => panic!("{other:?}"),
+            }
+        };
+        expect();
+        let age = MAX_SNAPSHOT_AGE.as_micros() as u64;
+        let minute = 60_000_000;
+        for at in [now_us() - age - minute, now_us() + age + minute] {
+            let why = send(&signed_at(at)).expect("refused");
+            assert!(why.contains("clocks of the two nodes differ"), "{why}");
+        }
+
+        let good = signed_at(now_us() - age + minute);
+        assert_eq!(send(&good), None);
+        assert_eq!(send(&good), None, "the first answer was lost");
+
+        // The daemon moves on, and later this node expects it again.
+        target.target_handler().complete(origin).unwrap();
+        daemons.unregister(origin).unwrap();
+        expect();
+        let why = send(&good).expect("refused");
+        assert!(why.contains("restored here before"), "{why}");
+        assert!(!daemons.contains(origin));
+        assert_eq!(send(&signed_at(now_us())), None);
     }
 
     /// The orchestrator passes the chunks on and cannot change them.
@@ -2694,6 +2944,101 @@ mod tests {
             held.sort_by_key(|(publisher, _)| *publisher);
             assert_eq!(held, [0xA, 0xB].map(|from| (from, channel("taken"))));
         }
+    }
+
+    /// Have the daemon subscribe to `name` at its source.
+    fn subscribe(net: &Net, name: &str) {
+        let channel = crate::adapter::net::channel::ChannelName::new(name).unwrap();
+        let record = |host: &DaemonHost| host.record_subscription(0xA, channel, None);
+        net.nodes[&SOURCE].1.with_host(net.origin, record).unwrap();
+    }
+
+    /// The channels the target was asked to join since the last call.
+    fn asked(net: &Net) -> Vec<String> {
+        let asked = std::mem::take(&mut *net.asked.lock());
+        assert!(asked.iter().all(|(by, _)| *by == SOURCE));
+        let names = asked.iter().map(|(_, sub)| sub.channel.to_string());
+        names.collect()
+    }
+
+    /// The target tells the source that it is done with channel `name`.
+    fn joined(net: &mut Net, name: &str) {
+        let binding = SubscriptionBinding {
+            publisher: 0xA,
+            channel: crate::adapter::net::channel::ChannelName::new(name).unwrap(),
+            token_bytes: None,
+        };
+        let change = SubscriptionChange {
+            binding,
+            held: true,
+        };
+        let daemon_origin = net.origin;
+        let answer = OutboundMigrationMessage {
+            dest_node: SOURCE,
+            payload: wire::encode(&MigrationMessage::ChannelJoined {
+                daemon_origin,
+                change,
+            })
+            .unwrap(),
+        };
+        net.deliver(TARGET, vec![answer]);
+    }
+
+    /// A migration that has come as far as the restore on the target when the
+    /// daemon subscribes to "early".
+    fn subscribing_during_a_move() -> Net {
+        let mut net = Net::new(0x3333, |kind, _| kind == wire::MSG_CUTOVER_NOTIFY);
+        net.start(0x3333);
+        subscribe(&net, "early");
+        net.lose = Box::new(|_, _| false);
+        std::thread::sleep(Duration::from_millis(30));
+        net.tick();
+        net
+    }
+
+    /// The source stops a daemon only once the target has joined every channel
+    /// that the daemon took during the move. Joining after that, it missed what
+    /// was published in between.
+    #[test]
+    fn a_target_joins_new_channels_before_the_source_stops() {
+        let mut net = subscribing_during_a_move();
+        assert_eq!(asked(&net), ["early"]);
+        assert_eq!(net.live_on(), [SOURCE]);
+        let origin = net.origin;
+        net.nodes[&SOURCE].1.deliver(origin, &event(0xA)).unwrap();
+
+        // Another one meanwhile. It is asked for, and waited for as well.
+        subscribe(&net, "late");
+        joined(&mut net, "early");
+        assert_eq!(asked(&net), ["late"]);
+        assert_eq!(net.live_on(), [SOURCE]);
+
+        // The request may have been lost, so the repeated cutover asks again,
+        // for the one that is missing.
+        std::thread::sleep(Duration::from_millis(30));
+        net.tick();
+        assert_eq!(asked(&net), ["late"]);
+
+        joined(&mut net, "late");
+        assert_eq!(net.live_on(), [TARGET]);
+        assert_eq!(value(&net, TARGET), 101);
+        let count = net.nodes[&TARGET]
+            .1
+            .with_host(origin, |h| h.subscription_count());
+        assert_eq!(count.unwrap(), 2);
+        assert_eq!(*net.failures.lock(), []);
+    }
+
+    /// A target that never says it is done delays the daemon's move and does
+    /// not prevent it.
+    #[test]
+    fn a_source_does_not_wait_for_ever_for_a_join() {
+        let mut net = subscribing_during_a_move();
+        let start = std::time::Instant::now();
+        net.run_until_over(0x3333);
+        assert!(start.elapsed() > Duration::from_millis(100));
+        assert_eq!(net.live_on(), [TARGET]);
+        assert_eq!(*net.failures.lock(), []);
     }
 
     /// A node dies in each phase, and the migration ends at once rather than

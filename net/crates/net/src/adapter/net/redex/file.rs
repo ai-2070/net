@@ -475,6 +475,43 @@ impl RedexFile {
             .sum()
     }
 
+    /// Keep the payloads of this file on disk only, those it holds and those
+    /// still to come: a read then takes them from there. For a file that has
+    /// to stay open but is seldom read. Does nothing to one that is not on
+    /// disk.
+    #[cfg(all(feature = "redex-disk", feature = "dataforts"))]
+    pub(crate) fn leave_payload_on_disk(&self) {
+        let Some(disk) = self.disk() else {
+            return;
+        };
+        let mut state = self.inner.state.lock();
+        if state.segment.is_on_disk() {
+            return;
+        }
+        let disk = Arc::clone(disk);
+        let name = self.inner.name.clone();
+        state.segment.leave_on_disk(Box::new(move |offset, len| {
+            match disk.read_payload_at(offset, len) {
+                Ok(payload) => Some(Bytes::from(payload)),
+                Err(error) => {
+                    tracing::error!(%name, offset, len, %error, "RedexFile: payload not read");
+                    None
+                }
+            }
+        }));
+    }
+
+    /// How many payload bytes this file holds in memory.
+    #[cfg(feature = "dataforts")]
+    pub(crate) fn payload_bytes_in_memory(&self) -> u64 {
+        let state = self.inner.state.lock();
+        #[cfg(feature = "redex-disk")]
+        if state.segment.is_on_disk() {
+            return 0;
+        }
+        state.segment.live_bytes() as u64
+    }
+
     /// Next sequence to be assigned (== total append count since open,
     /// including any evicted head).
     ///

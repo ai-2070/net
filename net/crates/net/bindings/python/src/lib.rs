@@ -1327,6 +1327,102 @@ mod mesh_bindings {
         }
     }
 
+    /// The end of a stream with one peer, from :class:`StreamTerminals`.
+    #[pyclass(frozen, module = "_net")]
+    pub struct StreamTerminal {
+        /// The peer the stream was shared with.
+        #[pyo3(get)]
+        pub peer_node_id: u64,
+        /// The stream.
+        #[pyo3(get)]
+        pub stream_id: u64,
+        /// ``"send_failed"``, ``"receive_abandoned"``, or ``"ended"`` for a
+        /// cause that this version does not know.
+        #[pyo3(get)]
+        pub cause: &'static str,
+    }
+
+    #[pymethods]
+    impl StreamTerminal {
+        fn __repr__(&self) -> String {
+            format!(
+                "StreamTerminal(peer_node_id={:#x}, stream_id={:#x}, cause={:?})",
+                self.peer_node_id, self.stream_id, self.cause
+            )
+        }
+    }
+
+    /// Tells when a stream ends for good on this node.
+    ///
+    /// Returned by :meth:`NetMesh.open_stream_terminals`. A send half that
+    /// failed shows otherwise only as the refusal of the next send, and a
+    /// receive half that was abandoned not at all.
+    #[pyclass(module = "_net")]
+    pub struct StreamTerminals {
+        inner: net::adapter::net::StreamTerminals,
+    }
+
+    #[pymethods]
+    impl StreamTerminals {
+        /// The stream this watches.
+        #[getter]
+        fn stream_id(&self) -> u64 {
+            self.inner.stream_id()
+        }
+
+        /// The next end, or ``None`` on timeout or once closed.
+        ///
+        /// ``timeout_ms=None`` waits until one comes or this is closed. The
+        /// GIL is released while waiting, and a wait without a timeout still
+        /// answers ``KeyboardInterrupt``.
+        #[pyo3(signature = (timeout_ms=None))]
+        fn recv(
+            &self,
+            py: Python<'_>,
+            timeout_ms: Option<u64>,
+        ) -> PyResult<Option<StreamTerminal>> {
+            use net::adapter::net::StreamTerminalCause;
+            let end = match timeout_ms {
+                Some(ms) => py.detach(|| self.inner.recv_timeout(Duration::from_millis(ms))),
+                None => loop {
+                    let slice = py.detach(|| self.inner.recv_timeout(Duration::from_millis(200)));
+                    if slice.is_some() {
+                        break slice;
+                    }
+                    if self.inner.is_closed() {
+                        break None;
+                    }
+                    py.check_signals()?;
+                },
+            };
+            Ok(end.map(|end| StreamTerminal {
+                peer_node_id: end.from_node,
+                stream_id: end.stream_id,
+                cause: match end.cause {
+                    StreamTerminalCause::SendFailed => "send_failed",
+                    StreamTerminalCause::ReceiveAbandoned => "receive_abandoned",
+                    _ => "ended",
+                },
+            }))
+        }
+
+        /// Stop watching. Idempotent; ``True`` only for the call that closed
+        /// it.
+        fn close(&self) -> bool {
+            self.inner.close()
+        }
+
+        fn __enter__(slf: Py<Self>) -> Py<Self> {
+            slf
+        }
+
+        #[pyo3(signature = (*_args))]
+        fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+            self.inner.close();
+            false
+        }
+    }
+
     /// Handle to an open stream. Opaque to Python callers.
     ///
     /// Async equivalent: :class:`AsyncNetStream` — awaitable
@@ -1562,6 +1658,9 @@ mod mesh_bindings {
             sensing_incarnation_path=None,
             capability_parts=None,
             peer_store=None,
+            inbound_queue_bytes=None,
+            protected_call_limits=None,
+            admission_replay=None,
         ))]
         #[allow(clippy::too_many_arguments)]
         fn new(
@@ -1641,6 +1740,14 @@ mod mesh_bindings {
             // announcement).
             capability_parts: Option<bool>,
             peer_store: Option<String>,
+            // inbound_queue_bytes: the most event bytes held for the
+            // receive calls; None = 64 MiB.
+            inbound_queue_bytes: Option<usize>,
+            // protected_call_limits / admission_replay: dicts of the
+            // limits on protected (org-admitted) calls. An absent key
+            // keeps its default, an unknown one is refused.
+            protected_call_limits: Option<&Bound<'_, PyDict>>,
+            admission_replay: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let addr: std::net::SocketAddr = bind_addr
                 .parse()
@@ -1675,6 +1782,67 @@ mod mesh_bindings {
             }
             if let Some(b) = capability_parts {
                 config = config.with_capability_parts(b);
+            }
+            if let Some(bytes) = inbound_queue_bytes {
+                // The node would drop everything sent to it.
+                if bytes == 0 {
+                    return Err(PyValueError::new_err(
+                        "inbound_queue_bytes must be greater than zero",
+                    ));
+                }
+                config = config.with_inbound_queue_bytes(bytes);
+            }
+            // `MeshNode::new` validates both sets of limits.
+            #[cfg(feature = "cortex")]
+            if let Some(set) = protected_call_limits {
+                let mut limits = config.protected_call_limits;
+                for (key, value) in set.iter() {
+                    match key.extract::<String>()?.as_str() {
+                        "max_active_node" => limits.max_active_node = value.extract()?,
+                        "max_active_per_caller" => {
+                            limits.max_active_per_caller = value.extract()?
+                        }
+                        "max_active_per_org" => limits.max_active_per_org = value.extract()?,
+                        other => {
+                            return Err(PyValueError::new_err(format!(
+                                "protected_call_limits: unknown key {other:?}"
+                            )))
+                        }
+                    }
+                }
+                config = config.with_protected_call_limits(limits);
+            }
+            #[cfg(not(feature = "cortex"))]
+            if protected_call_limits.is_some() {
+                return Err(PyRuntimeError::new_err(
+                    "protected_call_limits requires a `cortex`-feature build of net-mesh",
+                ));
+            }
+            if let Some(set) = admission_replay {
+                let mut replay = config.admission_replay;
+                for (key, value) in set.iter() {
+                    match key.extract::<String>()?.as_str() {
+                        "max_entries" => replay.max_entries = value.extract()?,
+                        "max_entries_per_caller" => {
+                            replay.max_entries_per_caller = value.extract()?
+                        }
+                        "owner_reserved_entries" => {
+                            replay.owner_reserved_entries = value.extract()?
+                        }
+                        "max_entries_per_external_org" => {
+                            replay.max_entries_per_external_org = value.extract()?
+                        }
+                        "fair_share_from_percent" => {
+                            replay.fair_share_from_percent = value.extract()?
+                        }
+                        other => {
+                            return Err(PyValueError::new_err(format!(
+                                "admission_replay: unknown key {other:?}"
+                            )))
+                        }
+                    }
+                }
+                config = config.with_admission_replay_config(replay);
             }
             if let Some(levels) = subnet {
                 let id = super::subnets::subnet_id_from_py(levels)?;
@@ -2599,6 +2767,21 @@ mod mesh_bindings {
                 ))
             })?;
             Ok(StreamInbox { inner })
+        }
+
+        /// Be told when ``stream_id`` ends for good on this node, with any
+        /// peer. One watcher per stream id.
+        ///
+        /// Raises:
+        ///     RuntimeError: the stream is being watched already.
+        fn open_stream_terminals(&self, stream_id: u64) -> PyResult<StreamTerminals> {
+            let node = self.get_node()?;
+            let inner = node.open_stream_terminals(stream_id).ok_or_else(|| {
+                PyRuntimeError::new_err(format!(
+                    "open_stream_terminals: stream {stream_id:#x} is being watched already"
+                ))
+            })?;
+            Ok(StreamTerminals { inner })
         }
 
         /// Send a batch of events on an explicit stream. Each event is
@@ -4496,6 +4679,8 @@ fn _net(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "net")]
     m.add_class::<mesh_bindings::NetMesh>()?;
     m.add_class::<mesh_bindings::StreamInbox>()?;
+    m.add_class::<mesh_bindings::StreamTerminal>()?;
+    m.add_class::<mesh_bindings::StreamTerminals>()?;
     m.add_class::<mesh_bindings::StreamData>()?;
     #[cfg(feature = "net")]
     m.add_class::<mesh_bindings::NetStream>()?;

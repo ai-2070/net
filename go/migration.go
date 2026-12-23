@@ -170,14 +170,20 @@ type MigrationOptions struct {
 	// `NotReady`. 0 (the zero value) disables retry; otherwise the
 	// source re-initiates up to this total elapsed time.
 	RetryNotReadyMs uint64
+	// ProgressTimeoutMs: how long the migration may go without
+	// progress before it fails. 0 (the zero value) keeps the default
+	// of 60 seconds. A daemon whose restore takes longer needs more.
+	ProgressTimeoutMs uint64
 }
 
 // DefaultMigrationOptions returns the SDK-recommended defaults —
-// identity transport on, 30-second NotReady retry budget.
+// identity transport on, 30-second NotReady retry budget, 60-second
+// progress timeout.
 func DefaultMigrationOptions() MigrationOptions {
 	return MigrationOptions{
 		TransportIdentity: true,
 		RetryNotReadyMs:   30_000,
+		ProgressTimeoutMs: 60_000,
 	}
 }
 
@@ -352,7 +358,8 @@ func (rt *DaemonRuntime) StartMigration(
 
 // StartMigrationWith is the options-taking variant. Set
 // `opts.TransportIdentity = false` for identity-envelope-free
-// migrations, or tune `opts.RetryNotReadyMs`.
+// migrations, or tune `opts.RetryNotReadyMs` and
+// `opts.ProgressTimeoutMs`.
 func (rt *DaemonRuntime) StartMigrationWith(
 	originHash uint64,
 	sourceNode uint64,
@@ -372,13 +379,14 @@ func (rt *DaemonRuntime) StartMigrationWith(
 
 	var nativeHandle *C.net_compute_migration_handle_t
 	var errOut *C.char
-	code := C.net_compute_start_migration(
+	code := C.net_compute_start_migration_with_progress_timeout(
 		rt.handle,
 		C.uint64_t(originHash),
 		C.uint64_t(sourceNode),
 		C.uint64_t(targetNode),
 		transport,
 		C.uint64_t(opts.RetryNotReadyMs),
+		C.uint64_t(opts.ProgressTimeoutMs),
 		&nativeHandle,
 		&errOut,
 	)

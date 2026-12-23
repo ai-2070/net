@@ -737,7 +737,8 @@ pieces of design 5 are deferred.
   mesh objects forward `keep_attached`, `keep_attached_via`,
   `release_attached` and `attached_peers`, and take a `peer_store` option.
   Node uses camelCase and BigInt ids. This mirrors the SDK surface from
-  slice 2.
+  slice 2. Go and C have had the same since 2026-12-23
+  (`net_mesh_keep_attached` and its siblings, `peer_store` in the config).
 - **Docs.** TRANSPORT.md gains a "Reconnection" section: recovery revival,
   keep-attached redial, the peer store, the restart proof, born-authenticated
   sessions and the announce burst.
