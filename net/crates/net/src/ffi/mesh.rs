@@ -598,6 +598,11 @@ struct MeshNewConfig {
     /// providing readiness.
     #[serde(default)]
     sensing_incarnation: Option<u64>,
+    /// A file in which the node records the peers it dials, to keep them
+    /// attached and redial them when it is restarted on the same file
+    /// (`MeshNodeConfig::peer_store`). Unset = none.
+    #[serde(default)]
+    peer_store: Option<String>,
     /// The most event bytes held for the receive calls
     /// (`MeshNodeConfig::inbound_queue_bytes`). Unset = 64 MiB. Zero is
     /// refused: the node would drop everything sent to it.
@@ -728,6 +733,13 @@ pub unsafe extern "C" fn net_mesh_new(
     }
     if let Some(b) = cfg.capability_parts {
         node_cfg = node_cfg.with_capability_parts(b);
+    }
+    if let Some(path) = cfg.peer_store {
+        // An empty path would open nothing and say so only in the log.
+        if path.is_empty() {
+            return NET_ERR_MESH_INIT;
+        }
+        node_cfg = node_cfg.with_peer_store(path);
     }
     if let Some(bytes) = cfg.inbound_queue_bytes {
         node_cfg = node_cfg.with_inbound_queue_bytes(bytes.get());
@@ -1164,6 +1176,104 @@ pub unsafe extern "C" fn net_mesh_connect(
         Ok(_) => 0,
         Err(e) => adapter_err_to_code(&e),
     }
+}
+
+/// Keep `peer_node_id` attached: redial it whenever its session is missing,
+/// goes quiet or belongs to a process that was replaced. Uses the address and
+/// key that this node last dialed it with.
+///
+/// Returns 1, 0 when this node never dialed it (see
+/// `net_mesh_keep_attached_via`), or a negative `NET_ERR_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_keep_attached(
+    handle: *mut MeshNodeHandle,
+    peer_node_id: u64,
+) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    match h.guard.try_enter() {
+        Some(_op) => c_int::from(h.inner.keep_attached(peer_node_id)),
+        None => NetError::ShuttingDown.into(),
+    }
+}
+
+/// `net_mesh_keep_attached`, dialing the peer at `via` (the peer itself or a
+/// relay toward it) with its hex public key. Returns 0, or
+/// `NET_ERR_MESH_HANDSHAKE` for a malformed address or key, as
+/// `net_mesh_connect` does.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_keep_attached_via(
+    handle: *mut MeshNodeHandle,
+    peer_node_id: u64,
+    via: *const c_char,
+    peer_pubkey_hex: *const c_char,
+) -> c_int {
+    if handle.is_null() || via.is_null() || peer_pubkey_hex.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let Some(via) = (unsafe { c_str_to_string(via) }) else {
+        return NetError::InvalidUtf8.into();
+    };
+    let Ok(via) = via.parse::<std::net::SocketAddr>() else {
+        return NET_ERR_MESH_HANDSHAKE;
+    };
+    let pubkey = match unsafe { parse_peer_pubkey_hex(peer_pubkey_hex) } {
+        Ok(pubkey) => pubkey,
+        Err(code) => return code,
+    };
+    h.inner.keep_attached_via(peer_node_id, via, pubkey);
+    0
+}
+
+/// Stop keeping `peer_node_id` attached. Its session, if any, stays. Returns
+/// 1 if it was kept, 0 if not, or a negative `NET_ERR_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_release_attached(
+    handle: *mut MeshNodeHandle,
+    peer_node_id: u64,
+) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    match h.guard.try_enter() {
+        Some(_op) => c_int::from(h.inner.release_attached(peer_node_id)),
+        None => NetError::ShuttingDown.into(),
+    }
+}
+
+/// The peers this node keeps attached, ascending. Writes at most `capacity`
+/// ids to `out_ids`, which may be NULL if that is 0, and always the number of
+/// peers to `*out_count`: if it is more than `capacity`, call again with room.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_attached_peers(
+    handle: *mut MeshNodeHandle,
+    out_ids: *mut u64,
+    capacity: usize,
+    out_count: *mut usize,
+) -> c_int {
+    if handle.is_null() || out_count.is_null() || (out_ids.is_null() && capacity > 0) {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let peers = h.inner.attached_peers();
+    for (i, peer) in peers.iter().take(capacity).enumerate() {
+        // SAFETY: `i < capacity`, and the caller gave room for that many.
+        unsafe { out_ids.add(i).write(*peer) };
+    }
+    unsafe { *out_count = peers.len() };
+    0
 }
 
 /// Accept an incoming connection (responder). Writes the peer's wire

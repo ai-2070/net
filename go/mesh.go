@@ -297,6 +297,13 @@ type MeshConfig struct {
 	// pointer so false can be sent explicitly.
 	CapabilityParts *bool `json:"capability_parts,omitempty"`
 
+	// PeerStore is a file in which the node records the peers it dials, to
+	// keep them attached (KeepAttached) and to redial them when a node starts
+	// on the same file again. It holds node ids, public keys and addresses.
+	// Register handlers before Start, so a restarted node never advertises
+	// itself before it can serve. Empty means none.
+	PeerStore string `json:"peer_store,omitempty"`
+
 	// InboundQueueBytes is the most event bytes held for the receive calls.
 	// Past it, a reliable event waits with its sender, which sends it again,
 	// and a fire-and-forget one is dropped. Zero keeps the default, 64 MiB.
@@ -759,6 +766,75 @@ func (m *MeshNode) Connect(peerAddr, peerPubkeyHex string, peerNodeID uint64) er
 	}
 	code := C.net_mesh_connect(m.handle, cAddr, cPk, C.uint64_t(peerNodeID))
 	return meshErrorFromCode(code)
+}
+
+// KeepAttached redials the peer whenever its session is missing, goes quiet or
+// belongs to a process that was replaced. It uses the address and key that this
+// node last dialed the peer with, and returns false if it never did; see
+// KeepAttachedVia.
+func (m *MeshNode) KeepAttached(peerNodeID uint64) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.handle == nil {
+		return false, ErrShuttingDown
+	}
+	return meshBoolFromCode(C.net_mesh_keep_attached(m.handle, C.uint64_t(peerNodeID)))
+}
+
+// KeepAttachedVia is KeepAttached, dialing the peer at via (the peer itself or
+// a relay toward it) with its hex public key.
+func (m *MeshNode) KeepAttachedVia(peerNodeID uint64, via, peerPubkeyHex string) error {
+	cVia := C.CString(via)
+	defer C.free(unsafe.Pointer(cVia))
+	cPk := C.CString(peerPubkeyHex)
+	defer C.free(unsafe.Pointer(cPk))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.handle == nil {
+		return ErrShuttingDown
+	}
+	return meshErrorFromCode(C.net_mesh_keep_attached_via(m.handle, C.uint64_t(peerNodeID), cVia, cPk))
+}
+
+// ReleaseAttached stops keeping the peer attached, and returns whether it was
+// kept. Its session, if any, stays.
+func (m *MeshNode) ReleaseAttached(peerNodeID uint64) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.handle == nil {
+		return false, ErrShuttingDown
+	}
+	return meshBoolFromCode(C.net_mesh_release_attached(m.handle, C.uint64_t(peerNodeID)))
+}
+
+// AttachedPeers returns the peers this node keeps attached, ascending.
+func (m *MeshNode) AttachedPeers() ([]uint64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.handle == nil {
+		return nil, ErrShuttingDown
+	}
+	// Peers may be added between two calls, so ask until all fit.
+	ids := make([]uint64, 16)
+	for {
+		var count C.size_t
+		code := C.net_mesh_attached_peers(m.handle, (*C.uint64_t)(unsafe.Pointer(&ids[0])), C.size_t(len(ids)), &count)
+		if err := meshErrorFromCode(code); err != nil {
+			return nil, err
+		}
+		if n := int(count); n <= len(ids) {
+			return ids[:n], nil
+		}
+		ids = make([]uint64, int(count))
+	}
+}
+
+// meshBoolFromCode reads a code that is 1 for true, 0 for false, or an error.
+func meshBoolFromCode(code C.int) (bool, error) {
+	if code < 0 {
+		return false, meshErrorFromCode(code)
+	}
+	return code > 0, nil
 }
 
 // Accept an incoming connection (responder). Returns the peer's wire address.

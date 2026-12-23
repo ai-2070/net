@@ -10,7 +10,7 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 226 | 105 | 122 |
+| `net.go.h` | 230 | 105 | 122 |
 | `net.h` | 43 | 28 | 34 |
 | `net_cortex.h` | 117 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
@@ -152,6 +152,7 @@ both.
 | `net_mesh_announce_capabilities` | islands, subnet | – | registry |
 | `net_mesh_arc_clone` | compute, org_call, rpc_callbacks, subnet | – | failover, jobqueue, net_org_streaming |
 | `net_mesh_arc_free` | – | – | – |
+| `net_mesh_attached_peers` | – | – | – |
 | `net_mesh_blob_adapter_exists` | – | – | – |
 | `net_mesh_blob_adapter_fetch` | tree_range | – | – |
 | `net_mesh_blob_adapter_fetch_range` | repair, tree_range | – | – |
@@ -185,6 +186,8 @@ both.
 | `net_mesh_find_nodes` | – | – | registry |
 | `net_mesh_find_nodes_scoped` | – | – | – |
 | `net_mesh_free` | compute, islands, lifecycle, mesh_opaque, org_call, rpc_callbacks, streams, subnet, transfer | leak_fetch_blob | jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |
+| `net_mesh_keep_attached` | – | – | – |
+| `net_mesh_keep_attached_via` | – | – | – |
 | `net_mesh_match_islands` | islands | – | – |
 | `net_mesh_max_event_size` | streams | – | – |
 | `net_mesh_nat_type` | – | – | – |
@@ -203,6 +206,7 @@ both.
 | `net_mesh_recv_shard_bytes` | – | – | – |
 | `net_mesh_reflex_addr` | – | – | – |
 | `net_mesh_register_channel` | – | – | liveconfig, tokenchannel |
+| `net_mesh_release_attached` | – | – | – |
 | `net_mesh_release_island` | islands | – | – |
 | `net_mesh_reserve_island` | islands | – | – |
 | `net_mesh_send` | streams | – | – |

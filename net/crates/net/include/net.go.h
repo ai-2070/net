@@ -366,6 +366,9 @@ typedef struct net_mesh_stream_terminals_s net_mesh_stream_terminals_t;
  *     "heartbeat_ms":        5000,      // optional
  *     "session_timeout_ms":  30000,     // optional
  *     "num_shards":          4,         // optional
+ *     "peer_store": "<path>",           // optional: record the peers dialed
+ *                                       // here, keep them attached, and
+ *                                       // redial them after a restart
  *     "inbound_queue_bytes": 67108864,  // optional: event bytes held for
  *                                       // the receive calls; 0 is refused
  *     "protected_call_limits": {        // optional, each key optional
@@ -390,6 +393,29 @@ int      net_mesh_connect(net_meshnode_t* handle,
                           const char* peer_addr,
                           const char* peer_pubkey_hex,
                           uint64_t peer_node_id);
+
+/* Keep a peer attached: it is redialed whenever its session is missing, goes
+ * quiet or belongs to a process that was replaced.
+ *
+ * keep_attached:     1, or 0 if this node never dialed the peer; then use
+ * keep_attached_via: 0. `via` is the peer's address or a relay toward it.
+ *                    NET_ERR_MESH_HANDSHAKE for a malformed address or key.
+ * release_attached:  1 if the peer was kept, else 0. Its session stays.
+ * attached_peers:    0. Writes at most `capacity` ids, ascending, and always
+ *                    the number of peers to `*out_count`. `out_ids` may be
+ *                    NULL if `capacity` is 0.
+ * Negative = NET_ERR_*.
+ */
+int      net_mesh_keep_attached(net_meshnode_t* handle, uint64_t peer_node_id);
+int      net_mesh_keep_attached_via(net_meshnode_t* handle,
+                                    uint64_t peer_node_id,
+                                    const char* via,
+                                    const char* peer_pubkey_hex);
+int      net_mesh_release_attached(net_meshnode_t* handle, uint64_t peer_node_id);
+int      net_mesh_attached_peers(net_meshnode_t* handle,
+                                 uint64_t* out_ids, size_t capacity,
+                                 size_t* out_count);
+
 int      net_mesh_accept(net_meshnode_t* handle,
                          uint64_t peer_node_id,
                          char** out_addr, size_t* out_len);
