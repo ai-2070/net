@@ -407,6 +407,52 @@ export interface MeshNodeConfig {
    * `start()` so a restarted node never advertises itself before it can serve.
    */
   peerStore?: string;
+  /**
+   * The most event bytes held for the receive calls. Past it, a reliable
+   * event waits with its sender, which sends it again, and a fire-and-forget
+   * one is dropped. Default 64 MiB; must be greater than 0.
+   */
+  inboundQueueBytes?: number;
+  /** How many protected (org-admitted) calls to this node may be active at once. */
+  protectedCallLimits?: ProtectedCallLimits;
+  /** The size of the replay guard that protected calls to this node pass through. */
+  admissionReplay?: AdmissionReplayLimits;
+}
+
+/**
+ * {@link MeshNodeConfig.protectedCallLimits}. An unset field keeps its
+ * default. A call holds its slot until its handler returns, so a caller with
+ * N slots is served at most N / handler time calls a second. A call over the
+ * limit is refused as unavailable and may be retried.
+ */
+export interface ProtectedCallLimits {
+  /** Active calls in all. Default 4096. */
+  maxActiveNode?: number;
+  /** Active calls per caller. Default 256. */
+  maxActivePerCaller?: number;
+  /** Active calls per external organization. Default 512. */
+  maxActivePerOrg?: number;
+}
+
+/**
+ * {@link MeshNodeConfig.admissionReplay}. The guard remembers each call for
+ * about 330 s, so a cap of N admits about N / 330 calls a second, sustained.
+ * An unset field keeps its default; an inconsistent set fails `create`.
+ */
+export interface AdmissionReplayLimits {
+  /** Calls remembered in all. */
+  maxEntries?: number;
+  /** Calls remembered per caller. Must be below `maxEntries`. */
+  maxEntriesPerCaller?: number;
+  /** Room only this node's own organization may use. */
+  ownerReservedEntries?: number;
+  /** Calls remembered per external organization. */
+  maxEntriesPerExternalOrg?: number;
+  /**
+   * How full the guard must be, in percent, before the per-caller and
+   * per-organization limits apply. 0 applies them always.
+   */
+  fairShareFromPercent?: number;
 }
 
 // Drift guard (NODE_SDK_GAPS_PLAN.md S2). `MeshNode.create` once dropped four
@@ -606,6 +652,9 @@ export class MeshNode {
       enableSensing: config.enableSensing,
       sensingIncarnationPath: config.sensingIncarnationPath,
       peerStore: config.peerStore,
+      inboundQueueBytes: config.inboundQueueBytes,
+      protectedCallLimits: config.protectedCallLimits,
+      admissionReplay: config.admissionReplay,
       ...subnetOptions,
     });
     return new MeshNode(native);

@@ -239,6 +239,32 @@ func (e *EventTooLargeError) Unwrap() error { return ErrEventTooLarge }
 // Config types
 // ---------------------------------------------------------------------------
 
+// ProtectedCallLimits is MeshConfig.ProtectedCallLimits. A zero field keeps
+// its default. A call holds its slot until its handler returns.
+type ProtectedCallLimits struct {
+	MaxActiveNode      uint64 `json:"max_active_node,omitempty"`       // default 4096
+	MaxActivePerCaller uint64 `json:"max_active_per_caller,omitempty"` // default 256
+	MaxActivePerOrg    uint64 `json:"max_active_per_org,omitempty"`    // default 512
+}
+
+// AdmissionReplayLimits is MeshConfig.AdmissionReplay. The guard remembers
+// each call for about 330 s, so a cap of N admits about N / 330 calls a
+// second, sustained. A zero or nil field keeps its default, and NewMeshNode
+// refuses an inconsistent set.
+type AdmissionReplayLimits struct {
+	MaxEntries uint64 `json:"max_entries,omitempty"`
+	// MaxEntriesPerCaller must be below MaxEntries.
+	MaxEntriesPerCaller uint64 `json:"max_entries_per_caller,omitempty"`
+	// OwnerReservedEntries is room only this node's own organization may
+	// use. A pointer because 0 (no reserve) differs from the default.
+	OwnerReservedEntries     *uint64 `json:"owner_reserved_entries,omitempty"`
+	MaxEntriesPerExternalOrg uint64  `json:"max_entries_per_external_org,omitempty"`
+	// FairShareFromPercent is how full the guard must be before the
+	// per-caller and per-organization limits apply. A pointer because 0
+	// (always) differs from the default.
+	FairShareFromPercent *uint8 `json:"fair_share_from_percent,omitempty"`
+}
+
 // MeshConfig configures a new mesh node.
 type MeshConfig struct {
 	BindAddr string `json:"bind_addr"`
@@ -270,6 +296,17 @@ type MeshConfig struct {
 	// transition release; false restores the one-packet announcement). A
 	// pointer so false can be sent explicitly.
 	CapabilityParts *bool `json:"capability_parts,omitempty"`
+
+	// InboundQueueBytes is the most event bytes held for the receive calls.
+	// Past it, a reliable event waits with its sender, which sends it again,
+	// and a fire-and-forget one is dropped. Zero keeps the default, 64 MiB.
+	InboundQueueBytes uint64 `json:"inbound_queue_bytes,omitempty"`
+	// ProtectedCallLimits sets how many protected (org-admitted) calls to
+	// this node may be active at once. Nil keeps the defaults.
+	ProtectedCallLimits *ProtectedCallLimits `json:"protected_call_limits,omitempty"`
+	// AdmissionReplay sizes the replay guard those calls pass through. Nil
+	// keeps the defaults.
+	AdmissionReplay *AdmissionReplayLimits `json:"admission_replay,omitempty"`
 
 	// SubnetExports is this provider's named-export map (SSDK §3.3): the
 	// provider-local labels ServeSubnetExported resolves against. A name is

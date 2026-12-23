@@ -1380,6 +1380,34 @@ mod mesh_bindings {
             .with_lossy(lossy))
     }
 
+    /// `MeshOptions.protectedCallLimits`. An unset field keeps its default.
+    #[napi(object)]
+    pub struct ProtectedCallLimitsJs {
+        /// Active calls in all. Default 4096.
+        pub max_active_node: Option<u32>,
+        /// Active calls per caller. Default 256.
+        pub max_active_per_caller: Option<u32>,
+        /// Active calls per external organization. Default 512.
+        pub max_active_per_org: Option<u32>,
+    }
+
+    /// `MeshOptions.admissionReplay`. An unset field keeps its default; an
+    /// inconsistent set is refused when the node is created.
+    #[napi(object)]
+    pub struct AdmissionReplayJs {
+        /// Calls remembered in all.
+        pub max_entries: Option<u32>,
+        /// Calls remembered per caller. Must be below `maxEntries`.
+        pub max_entries_per_caller: Option<u32>,
+        /// Room only this node's own organization may use.
+        pub owner_reserved_entries: Option<u32>,
+        /// Calls remembered per external organization.
+        pub max_entries_per_external_org: Option<u32>,
+        /// How full the guard must be, in percent, before the per-caller
+        /// and per-organization limits apply. 0 applies them always.
+        pub fair_share_from_percent: Option<u32>,
+    }
+
     /// Configuration for creating a MeshNode.
     #[napi(object)]
     pub struct MeshOptions {
@@ -1413,6 +1441,18 @@ mod mesh_bindings {
         /// published. Unset = the core default (on since the transition
         /// release; `false` restores the one-packet announcement).
         pub capability_parts: Option<bool>,
+        /// The most event bytes held for the receive calls. Past it, a
+        /// reliable event waits with its sender, which sends it again, and
+        /// a fire-and-forget one is dropped. Default 64 MiB; must be
+        /// greater than 0.
+        pub inbound_queue_bytes: Option<i64>,
+        /// How many protected (org-admitted) calls to this node may be
+        /// active at once. A call holds its slot until its handler returns.
+        pub protected_call_limits: Option<ProtectedCallLimitsJs>,
+        /// The size of the replay guard protected calls pass through. It
+        /// remembers each call for about 330 s, so a cap of N admits about
+        /// N / 330 calls a second, sustained.
+        pub admission_replay: Option<AdmissionReplayJs>,
         /// Pin this node to a specific subnet. Defaults to
         /// `SubnetId::GLOBAL` (no restriction). Visibility checks on
         /// publish + subscribe compare against this value.
@@ -1904,6 +1944,58 @@ mod mesh_bindings {
             }
             if let Some(b) = options.capability_parts {
                 config = config.with_capability_parts(b);
+            }
+            if let Some(bytes) = options.inbound_queue_bytes {
+                // With 0 the node would drop everything sent to it.
+                let bytes = usize::try_from(bytes)
+                    .ok()
+                    .filter(|bytes| *bytes > 0)
+                    .ok_or_else(|| {
+                        Error::from_reason("inboundQueueBytes must be greater than zero")
+                    })?;
+                config = config.with_inbound_queue_bytes(bytes);
+            }
+            // `MeshNode::new` validates both sets of limits.
+            #[cfg(feature = "cortex")]
+            if let Some(set) = options.protected_call_limits {
+                let mut limits = config.protected_call_limits;
+                if let Some(n) = set.max_active_node {
+                    limits.max_active_node = n as usize;
+                }
+                if let Some(n) = set.max_active_per_caller {
+                    limits.max_active_per_caller = n as usize;
+                }
+                if let Some(n) = set.max_active_per_org {
+                    limits.max_active_per_org = n as usize;
+                }
+                config = config.with_protected_call_limits(limits);
+            }
+            #[cfg(not(feature = "cortex"))]
+            if options.protected_call_limits.is_some() {
+                return Err(Error::from_reason(
+                    "protectedCallLimits requires a `cortex`-feature build",
+                ));
+            }
+            if let Some(set) = options.admission_replay {
+                let mut replay = config.admission_replay;
+                if let Some(n) = set.max_entries {
+                    replay.max_entries = n as usize;
+                }
+                if let Some(n) = set.max_entries_per_caller {
+                    replay.max_entries_per_caller = n as usize;
+                }
+                if let Some(n) = set.owner_reserved_entries {
+                    replay.owner_reserved_entries = n as usize;
+                }
+                if let Some(n) = set.max_entries_per_external_org {
+                    replay.max_entries_per_external_org = n as usize;
+                }
+                if let Some(n) = set.fair_share_from_percent {
+                    replay.fair_share_from_percent = u8::try_from(n).map_err(|_| {
+                        Error::from_reason("fairShareFromPercent must be below 100")
+                    })?;
+                }
+                config = config.with_admission_replay_config(replay);
             }
             if let Some(id_js) = options.subnet {
                 let id = crate::subnets::subnet_id_from_js(id_js)?;

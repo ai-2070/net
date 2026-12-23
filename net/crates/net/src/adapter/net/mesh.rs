@@ -16693,6 +16693,12 @@ impl MeshNode {
                 "session timeout must be greater than zero".into(),
             ));
         }
+        // `AdmissionReplayGuard::new` below panics on these, and every binding
+        // passes them in from outside.
+        config
+            .admission_replay
+            .validate()
+            .map_err(|e| AdapterError::Fatal(format!("invalid admission_replay: {e}")))?;
 
         // Review-10 P1-6: freeze the NAMED EXPORT map before any
         // networking starts. Empty and duplicate labels are
@@ -18249,6 +18255,12 @@ impl MeshNode {
         }
 
         Ok(node)
+    }
+
+    /// What this node was built with, for the bindings' tests.
+    #[cfg(test)]
+    pub(crate) fn config(&self) -> &MeshNodeConfig {
+        &self.config
     }
 
     /// Get this node's ID.

@@ -364,7 +364,16 @@ typedef struct net_mesh_stream_inbox_s net_mesh_stream_inbox_t;
  *     "psk_hex":   "<64 hex chars>",
  *     "heartbeat_ms":        5000,      // optional
  *     "session_timeout_ms":  30000,     // optional
- *     "num_shards":          4 }        // optional
+ *     "num_shards":          4,         // optional
+ *     "inbound_queue_bytes": 67108864,  // optional: event bytes held for
+ *                                       // the receive calls; 0 is refused
+ *     "protected_call_limits": {        // optional, each key optional
+ *       "max_active_node": 4096, "max_active_per_caller": 256,
+ *       "max_active_per_org": 512 },
+ *     "admission_replay": {             // optional, each key optional
+ *       "max_entries", "max_entries_per_caller", "owner_reserved_entries",
+ *       "max_entries_per_external_org", "fair_share_from_percent" } }
+ * An unknown key inside the last two is refused.
  */
 int      net_mesh_new(const char* config_json, net_meshnode_t** out);
 void     net_mesh_free(net_meshnode_t* handle);

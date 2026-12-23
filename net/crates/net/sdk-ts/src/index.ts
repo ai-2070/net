@@ -53,6 +53,8 @@ export {
 } from './mesh';
 export type {
   MeshNodeConfig,
+  ProtectedCallLimits,
+  AdmissionReplayLimits,
   SubnetAuthorityConfig,
   SubnetPath,
   SubnetRef,

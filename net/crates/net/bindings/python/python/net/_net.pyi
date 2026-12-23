@@ -1010,6 +1010,9 @@ class NetMesh:
         sensing_incarnation_path: Optional[str] = None,
         capability_parts: Optional[bool] = None,
         peer_store: Optional[str] = None,
+        inbound_queue_bytes: Optional[int] = None,
+        protected_call_limits: Optional[Dict[str, int]] = None,
+        admission_replay: Optional[Dict[str, int]] = None,
     ) -> None:
         """Construct a new mesh node.
 
@@ -1019,6 +1022,19 @@ class NetMesh:
         int, "values": {str: int}}]}`` that derives a subnet from
         the node's capability tags — see
         ``docs/SDK_SECURITY_SURFACE_PLAN.md``.
+
+        - ``inbound_queue_bytes``: the most event bytes held for the receive
+          calls. Past it, a reliable event waits with its sender, which sends
+          it again, and a fire-and-forget one is dropped. Default 64 MiB; must
+          be greater than 0.
+        - ``protected_call_limits``: how many protected (org-admitted) calls
+          may be active at once: ``max_active_node`` (4096),
+          ``max_active_per_caller`` (256), ``max_active_per_org`` (512).
+        - ``admission_replay``: the size of the replay guard those calls pass
+          through: ``max_entries``, ``max_entries_per_caller``,
+          ``owner_reserved_entries``, ``max_entries_per_external_org``,
+          ``fair_share_from_percent``. It remembers each call for about 330 s,
+          so a cap of N admits about N / 330 calls a second, sustained.
         """
         ...
 

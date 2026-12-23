@@ -1562,6 +1562,9 @@ mod mesh_bindings {
             sensing_incarnation_path=None,
             capability_parts=None,
             peer_store=None,
+            inbound_queue_bytes=None,
+            protected_call_limits=None,
+            admission_replay=None,
         ))]
         #[allow(clippy::too_many_arguments)]
         fn new(
@@ -1641,6 +1644,14 @@ mod mesh_bindings {
             // announcement).
             capability_parts: Option<bool>,
             peer_store: Option<String>,
+            // inbound_queue_bytes: the most event bytes held for the
+            // receive calls; None = 64 MiB.
+            inbound_queue_bytes: Option<usize>,
+            // protected_call_limits / admission_replay: dicts of the
+            // limits on protected (org-admitted) calls. An absent key
+            // keeps its default, an unknown one is refused.
+            protected_call_limits: Option<&Bound<'_, PyDict>>,
+            admission_replay: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let addr: std::net::SocketAddr = bind_addr
                 .parse()
@@ -1675,6 +1686,67 @@ mod mesh_bindings {
             }
             if let Some(b) = capability_parts {
                 config = config.with_capability_parts(b);
+            }
+            if let Some(bytes) = inbound_queue_bytes {
+                // The node would drop everything sent to it.
+                if bytes == 0 {
+                    return Err(PyValueError::new_err(
+                        "inbound_queue_bytes must be greater than zero",
+                    ));
+                }
+                config = config.with_inbound_queue_bytes(bytes);
+            }
+            // `MeshNode::new` validates both sets of limits.
+            #[cfg(feature = "cortex")]
+            if let Some(set) = protected_call_limits {
+                let mut limits = config.protected_call_limits;
+                for (key, value) in set.iter() {
+                    match key.extract::<String>()?.as_str() {
+                        "max_active_node" => limits.max_active_node = value.extract()?,
+                        "max_active_per_caller" => {
+                            limits.max_active_per_caller = value.extract()?
+                        }
+                        "max_active_per_org" => limits.max_active_per_org = value.extract()?,
+                        other => {
+                            return Err(PyValueError::new_err(format!(
+                                "protected_call_limits: unknown key {other:?}"
+                            )))
+                        }
+                    }
+                }
+                config = config.with_protected_call_limits(limits);
+            }
+            #[cfg(not(feature = "cortex"))]
+            if protected_call_limits.is_some() {
+                return Err(PyRuntimeError::new_err(
+                    "protected_call_limits requires a `cortex`-feature build of net-mesh",
+                ));
+            }
+            if let Some(set) = admission_replay {
+                let mut replay = config.admission_replay;
+                for (key, value) in set.iter() {
+                    match key.extract::<String>()?.as_str() {
+                        "max_entries" => replay.max_entries = value.extract()?,
+                        "max_entries_per_caller" => {
+                            replay.max_entries_per_caller = value.extract()?
+                        }
+                        "owner_reserved_entries" => {
+                            replay.owner_reserved_entries = value.extract()?
+                        }
+                        "max_entries_per_external_org" => {
+                            replay.max_entries_per_external_org = value.extract()?
+                        }
+                        "fair_share_from_percent" => {
+                            replay.fair_share_from_percent = value.extract()?
+                        }
+                        other => {
+                            return Err(PyValueError::new_err(format!(
+                                "admission_replay: unknown key {other:?}"
+                            )))
+                        }
+                    }
+                }
+                config = config.with_admission_replay_config(replay);
             }
             if let Some(levels) = subnet {
                 let id = super::subnets::subnet_id_from_py(levels)?;

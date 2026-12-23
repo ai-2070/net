@@ -598,6 +598,42 @@ struct MeshNewConfig {
     /// providing readiness.
     #[serde(default)]
     sensing_incarnation: Option<u64>,
+    /// The most event bytes held for the receive calls
+    /// (`MeshNodeConfig::inbound_queue_bytes`). Unset = 64 MiB. Zero is
+    /// refused: the node would drop everything sent to it.
+    #[serde(default)]
+    inbound_queue_bytes: Option<std::num::NonZeroUsize>,
+    /// How many protected calls may be active at once
+    /// (`MeshNodeConfig::with_protected_call_limits`).
+    #[serde(default)]
+    protected_call_limits: Option<ProtectedCallLimitsJson>,
+    /// The size of the replay guard protected calls pass through
+    /// (`MeshNodeConfig::with_admission_replay_config`).
+    #[serde(default)]
+    admission_replay: Option<AdmissionReplayJson>,
+}
+
+/// `protected_call_limits`. An unset field keeps the core default. A
+/// misspelled one is refused rather than ignored: the caller would believe a
+/// limit was set.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+struct ProtectedCallLimitsJson {
+    max_active_node: Option<usize>,
+    max_active_per_caller: Option<usize>,
+    max_active_per_org: Option<usize>,
+}
+
+/// `admission_replay`. As [`ProtectedCallLimitsJson`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionReplayJson {
+    max_entries: Option<usize>,
+    max_entries_per_caller: Option<usize>,
+    owner_reserved_entries: Option<usize>,
+    max_entries_per_external_org: Option<usize>,
+    fair_share_from_percent: Option<u8>,
 }
 
 /// FFI handle for a [`MeshNode`].
@@ -692,6 +728,46 @@ pub unsafe extern "C" fn net_mesh_new(
     }
     if let Some(b) = cfg.capability_parts {
         node_cfg = node_cfg.with_capability_parts(b);
+    }
+    if let Some(bytes) = cfg.inbound_queue_bytes {
+        node_cfg = node_cfg.with_inbound_queue_bytes(bytes.get());
+    }
+    // `MeshNode::new` validates both sets of limits.
+    if let Some(set) = cfg.protected_call_limits {
+        #[cfg(feature = "cortex")]
+        {
+            let mut limits = node_cfg.protected_call_limits;
+            limits.max_active_node = set.max_active_node.unwrap_or(limits.max_active_node);
+            limits.max_active_per_caller = set
+                .max_active_per_caller
+                .unwrap_or(limits.max_active_per_caller);
+            limits.max_active_per_org = set.max_active_per_org.unwrap_or(limits.max_active_per_org);
+            node_cfg = node_cfg.with_protected_call_limits(limits);
+        }
+        // Protected calls do not exist in this build; say so instead of
+        // accepting a limit that limits nothing.
+        #[cfg(not(feature = "cortex"))]
+        {
+            let _ = set;
+            return NET_ERR_MESH_INIT;
+        }
+    }
+    if let Some(set) = cfg.admission_replay {
+        let mut replay = node_cfg.admission_replay;
+        replay.max_entries = set.max_entries.unwrap_or(replay.max_entries);
+        replay.max_entries_per_caller = set
+            .max_entries_per_caller
+            .unwrap_or(replay.max_entries_per_caller);
+        replay.owner_reserved_entries = set
+            .owner_reserved_entries
+            .unwrap_or(replay.owner_reserved_entries);
+        replay.max_entries_per_external_org = set
+            .max_entries_per_external_org
+            .unwrap_or(replay.max_entries_per_external_org);
+        replay.fair_share_from_percent = set
+            .fair_share_from_percent
+            .unwrap_or(replay.fair_share_from_percent);
+        node_cfg = node_cfg.with_admission_replay_config(replay);
     }
     if let Some(levels) = cfg.subnet {
         let Some(id) = subnet_id_from_json(levels) else {
@@ -6547,6 +6623,55 @@ mod tests {
         }));
         assert_ne!(code, 0, "a zero incarnation must be refused");
         assert!(out.is_null(), "no node exists after a refusal");
+    }
+
+    /// The inbound queue, protected-call and replay limits reach the node, an
+    /// unset field keeps its default, and a bad value is refused, not a panic.
+    #[test]
+    fn net_mesh_new_sets_the_limits_and_refuses_bad_ones() {
+        let build = |extra: serde_json::Value| {
+            let mut cfg = serde_json::json!({
+                "bind_addr": "127.0.0.1:0",
+                "psk_hex": "0".repeat(64),
+            });
+            cfg.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let cfg_c = CString::new(cfg.to_string()).unwrap();
+            let mut out: *mut MeshNodeHandle = std::ptr::null_mut();
+            let code = unsafe { net_mesh_new(cfg_c.as_ptr(), &mut out) };
+            (code, out)
+        };
+        let (code, out) = build(serde_json::json!({
+            "inbound_queue_bytes": 1_000_000,
+            "protected_call_limits": { "max_active_per_caller": 77 },
+            "admission_replay": { "max_entries_per_caller": 99, "fair_share_from_percent": 0 },
+        }));
+        assert_eq!(code, 0);
+        let config = unsafe { &*out }.inner.config();
+        assert_eq!(config.inbound_queue_bytes, 1_000_000);
+        assert_eq!(config.protected_call_limits.max_active_per_caller, 77);
+        assert_eq!(config.protected_call_limits.max_active_node, 4096);
+        assert_eq!(config.admission_replay.max_entries_per_caller, 99);
+        assert_eq!(config.admission_replay.fair_share_from_percent, 0);
+        assert_eq!(
+            config.admission_replay.max_entries,
+            crate::adapter::net::behavior::org_admission_replay::DEFAULT_MAX_REPLAY_ENTRIES
+        );
+        unsafe { net_mesh_free(out) };
+
+        for bad in [
+            serde_json::json!({ "inbound_queue_bytes": 0 }),
+            serde_json::json!({ "protected_call_limits": { "max_active_node": 0 } }),
+            serde_json::json!({ "protected_call_limits": { "max_active_nodes": 9 } }),
+            serde_json::json!({ "admission_replay": { "max_entries": 0 } }),
+            serde_json::json!({ "admission_replay": { "max_entries": 10 } }),
+            serde_json::json!({ "admission_replay": { "fair_share_from_percent": 101 } }),
+        ] {
+            let (code, out) = build(bad.clone());
+            assert_ne!(code, 0, "{bad}");
+            assert!(out.is_null(), "{bad}");
+        }
     }
 
     /// Regression: BUG_REPORT.md #19 — `net_mesh_send` family
