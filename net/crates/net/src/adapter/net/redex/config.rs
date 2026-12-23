@@ -111,10 +111,11 @@ pub struct RedexFileConfig {
     /// `persistent == false`. Defaults to [`FsyncPolicy::Never`].
     pub fsync_policy: FsyncPolicy,
 
-    /// Initial reservation hint for the heap payload segment. Used
-    /// only as the capacity passed to the backing `Vec` on open,
-    /// capped at 64 MiB internally — the segment grows past this
-    /// value on append up to a 3 GB hard limit. **Retention is NOT
+    /// Bytes to reserve for the heap payload segment on open, capped at
+    /// 64 MiB. Default `0`: nothing is reserved, and the segment grows in
+    /// pieces as events are appended, up to a 3 GB hard limit. A
+    /// reservation is per open file, and Windows (and Linux with strict
+    /// overcommit) charges it in full whether or not it is used. **Retention is NOT
     /// driven by this field** in v1; use `retention_max_events`,
     /// `retention_max_bytes`, or `retention_max_age_ns` for that.
     ///
@@ -195,7 +196,7 @@ impl Default for RedexFileConfig {
         Self {
             persistent: false,
             fsync_policy: FsyncPolicy::Never,
-            max_memory_bytes: 64 * 1024 * 1024, // 64 MiB soft cap
+            max_memory_bytes: 0,
             retention_max_events: None,
             retention_max_bytes: None,
             retention_max_age_ns: None,
