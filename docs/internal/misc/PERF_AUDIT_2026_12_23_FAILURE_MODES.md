@@ -7,15 +7,17 @@ relative to `net/crates/net/` unless they start with `docs/`, `go/` or `web/`;
 [`PERF_ISSUES_RANKED_PLAN.md`](../plans/PERF_ISSUES_RANKED_PLAN.md) ranks issues
 1–51 and
 [`PERF_AUDIT_2026_12_19_REMAINING_SURFACES.md`](PERF_AUDIT_2026_12_19_REMAINING_SURFACES.md)
-adds 52–113. This audit adds 50 more, **numbered 114–163 so the lists can be
-merged**: 1 Critical, 22 High, 21 Medium and 6 Low.
+adds 52–113. This audit adds 112 more, **numbered 114–225 so the lists can be
+merged**: 3 Critical, 42 High, 46 Medium and 21 Low. 114–163 come from the first
+pass; 164–225 from a second pass over what the first had not read.
 
 - **Nothing here was run or timed.** Every cost is arithmetic from constants in
   the code, or an estimate and marked so. Measure an issue before scheduling it.
 - **Several are correctness problems as much as speed problems:** calls that
   never end (116, 117), an upload that loses data and reports success (118),
-  and disk space that is never reclaimed (127).
-- **Eleven come from, or are left over by, recorded fixes.** See
+  consumers that silently lose events (166), a migration that can lose its daemon
+  (180), and disk space that is never reclaimed (127).
+- **Many come from, or are left over by, recorded fixes.** See
   [Effect on recorded issues](#effect-on-recorded-issues).
 
 ## How this was done
@@ -26,6 +28,13 @@ the wire, WebRTC and browser paths; bindings, SDKs, payments and MCP; and the
 capability, organization, MeshDB and compute layer. Each finding had to name a
 production call chain, the quantity that grows, any cap on it, and what would
 disprove it.
+
+A second round of eight passes the same day covered the first round's "Not
+examined" list: the packet path and router; subnets and NAT traversal; reply
+streams, A2A and compute; blob internals; the replication runtime; the
+organization control plane and aggregator; the CLI, Deck, MCP and MeshDB bindings;
+and the browser leaf and WebRTC anchor. Findings that two passes shared were
+merged.
 
 The cited code was then read a second time for the Critical finding, every High
 finding and most of the rest. That second reading checked the mechanism, not the
@@ -58,6 +67,8 @@ on for the issue to exist.
 | # | Issue | Difficulty | Needs |
 |---|---|---|---|
 | 114 | A persistent Tasks, Memories or NetDb store replays its whole history on every open and stops accepting writes at 3 GiB of it | Medium | A persistent store |
+| 164 | A node cannot replicate more than about 8,190 channels, blob chunks included | Easy to report, Hard to fix | Replication with non-pinned placement |
+| 165 | The point-to-point adapter stops sending for good after 128 packets per shard in reliable mode | Medium | `AdapterConfig::Net` with `light` or `full` reliability (default is none) |
 
 ### 114. Persistent Cortex stores fill up for good
 
@@ -80,6 +91,48 @@ on for the issue to exist.
 - **Disproof:** a persistent reopen that folds fewer than `next_seq` events.
 - **Not affected (†):** Workflow and generic `CortexAdapter` restores use
   `last_seq`.
+
+### 164. Replicated channels stop at the tag cap
+
+- **Where:** `announce_replica_candidate`, `net/mesh.rs:54541`;
+  `check_augmented_announceable`, `:53438`; `MAX_CAPABILITY_TAGS` (8,192),
+  `net/behavior/fold/tag_dictionary.rs:37`; `ensure_candidate`,
+  `net/redex/replication_placement.rs:199`.
+- **Why:** each replicated channel adds one tag to the node's single capability
+  set. An announcement over the cap is refused whole, before the new tag is
+  recorded, so the node is never a candidate for that channel and it stays
+  `Idle`. The only signal is a warning.
+- **Grows:** open replicated channels. Every replicated blob chunk is one, and
+  chunk files are not closed while replication is on (`closes_chunk_files`,
+  `net/dataforts/blob/mesh.rs:2705`). Every other tag shares the allowance.
+- **Cost:** 8,192 small files reach it, or 32 GiB of full chunks, whose payloads
+  are also held in memory. Each channel past the cap retries every 500 ms. At an
+  assumed 1 µs per tag that is about 8 ms under `baseline_rmw`, so about 60 of
+  them keep that lock busy.
+- **Relation to 119:** that is the cost per tick. Fixing it leaves this limit.
+- **Fix:** advertise candidacy outside the tag set, per store or per hash range.
+  First, back off after `AnnounceRefused` and count the refusals.
+- **Disproof:** open 8,300 replicated heap channels and see the last ones leave
+  `Idle`.
+
+### 165. Reliable mode on the point-to-point adapter
+
+`NetAdapter` (`net/mod.rs`) is what the event bus uses for `AdapterConfig::Net`,
+from the SDK's `NetBuilder::mesh`, the C and Go JSON config, Node and Python. The
+event-bus guide uses it as its main example (†). `MeshNode` does not use it.
+
+- **Where:** `on_batch`, `net/mod.rs:1545`; `process_packet`, `:1189`;
+  `try_reserve`, `wire/src/reliability.rs:1853`.
+- **Why:** each packet takes a retransmit slot, but the adapter never sends or
+  handles an acknowledgement and has no retransmit task. Nothing frees a slot.
+- **Cost:** 65,536 / 512 = 128 slots per stream, one stream per shard. After about
+  1 MiB of full packets, or 128 small batches, every batch gets `Backpressure`,
+  and `adapter_batch_retries` defaults to 0, so it is dropped. A lost packet is
+  never resent either.
+- **Fix:** acknowledgements and a retransmit tick, or refuse `light` and `full`
+  until they exist.
+- **Disproof:** more than 128 batches on one shard arriving with `full`. The one
+  reliable-mode test sends five events (†).
 
 ## High
 
@@ -107,6 +160,26 @@ on for the issue to exist.
 | 134 | Python Redex `sync` and `close` hold the GIL through their fsyncs | Easy | Persistent file |
 | 135 | Idle async Python subscribers occupy the default thread pool | Easy to Medium | Async Python |
 | 136 | `persistStore` in the TypeScript SDK grows until appends fail | Easy | `persistStore` |
+| 166 | Point-to-point consumers silently lose events when the sender has more than one shard | Easy | `AdapterConfig::Net` |
+| 167 | The point-to-point adapter's inbound queue has no limit | Easy | `AdapterConfig::Net`, a receiver that polls too slowly |
+| 168 | One stuck relay tunnel stops heartbeats and scheduled sends to every peer | Easy | A peer relayed over TCP |
+| 169 | A relay tunnel that dies silently is never dropped, and UDP is never tried again | Easy, then Medium | Blind relay over TCP |
+| 170 | A blob fetch without a named holder waits 10 s, per chunk, on every peer that does not serve blobs | Easy | `fetch_blob_discovered` |
+| 171 | A failed or cancelled `fetch_dir` keeps downloading | Easy | Directory transfer |
+| 172 | `store_dir` reads each file whole into memory, and `send-dir` without `--store` keeps them all | Easy to Medium | Directory transfer, large files |
+| 173 | Single-blob downloads still fetch one 4 MiB chunk at a time | Easy to Medium | Default |
+| 174 | `repair_blob` holds one async worker for the whole blob | Easy | Erasure-coded blobs |
+| 175 | A 1.5 s stall makes a replica elect itself | Easy to Medium | Replication |
+| 176 | Channels catching up share no bandwidth limit | Medium | Replication |
+| 177 | A persistent replica behind the leader's retention never recovers, and a new one cannot join | Medium to Hard | Persistent replication with retention |
+| 178 | Losing a node that led K channels costs K² | Easy to Medium | Replication, thousands of channels |
+| 179 | Cancelling or timing out an MCP call does not stop the tool | Easy | MCP |
+| 180 | Retrying an abandoned migration to the same target can lose the daemon | Medium | Daemon migration |
+| 181 | Migration checks run in the heartbeat task and can wait for a daemon's `snapshot()` | Easy | `DaemonRuntime` started |
+| 182 | Each protected stream keeps a record per chunk until the call ends | Easy | Org-protected streaming |
+| 183 | A follower tab that goes away leaves its streams, services and subscriptions in the leader | Medium | Browser, two or more tabs |
+| 184 | An idle browser node is marked Failed after 90 s and silently loses its subscriptions | Easy | Browser |
+| 185 | The WebRTC driver visits every session for each datagram it reads | Medium | WebRTC anchor, hundreds of peers |
 
 ### 115. Departed peers are never evicted
 
@@ -128,7 +201,8 @@ on for the issue to exist.
   no deadline to a peer that stays in the table waits with it. 116 and 117 need
   eviction too.
 - **WebRTC (†):** those peers get 90 s, so forwarded announcements less than 90 s
-  apart can pin a vanished browser in a `max_peers` slot.
+  apart can pin a vanished browser in a `max_peers` slot. The driver also ignores
+  the earlier sign that it has gone (210).
 - **Fix:** judge eviction by `last_inbound`, which exists (`heard_within`,
   `wire/src/session.rs:2782`), and leave Failed peers out of announcement
   fan-outs.
@@ -300,14 +374,16 @@ on for the issue to exist.
 - **Where:** the reliable, ordered DataChannel, `leaf/src/rtc.rs:609`;
   `spawn_retransmit_loop`, `net/mesh.rs:38570`, which does not exempt RTC peers;
   the leaf's own resends, `leaf/src/session.rs:855` (†).
-- **Why:** on this channel a packet can be late but not lost. SCTP needs at least
+- **Why:** on this channel SCTP does not lose a packet, only delays it. (The ends
+  still can: see 208 and 209.) SCTP needs at least
   a round trip to repair a lost chunk, and everything behind it waits. With 123,
   Net's timeout expires for the window meanwhile and queues duplicates behind the
   blockage.
 - **Cost (estimate):** one lost chunk of about 1.2 KB can cause up to 64 KiB of
   duplicates per stream.
-- **Fix:** on the reliable channel, no timeout resends, or only after several
-  seconds. A session routed onward over UDP still needs them.
+- **Fix:** on the reliable channel, resend on timeout only after several seconds.
+  Not resending at all would make the drops in 208 and 209 permanent.
+  A session routed onward over UDP still needs them.
 - **Disproof:** `retransmit_packets_sent` near zero on an RTC link with 1% loss.
 
 ### 126. 8 KB datagrams
@@ -467,6 +543,323 @@ on for the issue to exist.
   file is small here.
 - **Disproof:** a sweep of this file elsewhere.
 
+### 166. Point-to-point consumers lose events
+
+- **Where:** `poll_shard`, `net/mod.rs:1617`; `num_shards: 1`,
+  `net/config.rs:141`; `src/bus.rs:424`; the cursor passed back by
+  `sdk/src/stream.rs:165` and `src/consumer/merge.rs`.
+- **Why:** the sender numbers each shard's packets from 0. The receiver puts all
+  shards in one queue, because nothing copies the bus's shard count into the
+  adapter, and `poll_shard` pops an event and drops it if its id is not past the
+  cursor. The id does not say which shard it came from.
+- **Cost:** if a page ends at sequence 1,000 of one shard, every later event at or
+  below 1,000 from any other is discarded, with no counter or log. With one shard,
+  a packet reordered across a page boundary is lost the same way.
+- **Fix:** ignore `from_id`, as `MeshNode::poll_shard` does with a comment giving
+  this reason (`net/mesh.rs:61109`), and copy the shard count.
+- **Disproof:** two sender shards at very different rates, polled through
+  `EventStream`, with every event received.
+
+### 167. Point-to-point inbound queue
+
+- **Where:** `net/mod.rs:1306`.
+- **Why:** every received event goes into a `SegQueue` with no cap, drop counter or
+  flow control. Issue 62 bounded `MeshNode`'s queue, not this one.
+- **Cost:** a consumer 10 MB/s behind grows by about 36 GB an hour.
+- **Fix:** a cap in bytes and events, with a counter.
+- **Disproof:** memory that levels off on a receiver that never polls.
+
+### 168. A stuck relay tunnel blocks shared loops
+
+Two passes found this independently.
+
+- **Where:** `PeerSink::send`, `net/transport.rs:577`; the heartbeat loop,
+  `net/mesh.rs:38982`; the scheduler's send loop, `net/router.rs:1183`; the control
+  sender, `net/mesh.rs:1199`; `write_tunnel_frame`,
+  `net/traversal/blind_relay.rs:206`.
+- **Why:** a frame for a tunnelled peer waits for space in a 1,024-frame queue with
+  no deadline, and the task that empties the queue writes to TCP with none either.
+  The heartbeat loop sends to one peer after another, and the same tick runs the
+  route sweep and the migration checks.
+- **Cost:** a hub with 100 relayed peers queues about 40 heartbeat frames/s, so a
+  dead tunnel fills in about 26 s plus the TCP buffer. After the 30 s session
+  timeout, healthy peers see this node as silent. With few relayed peers and no
+  data it takes much longer.
+- **Fix:** `try_send` for tunnelled peers in shared loops, and a write deadline that
+  closes the tunnel.
+- **Disproof:** heartbeats that stay on time while a tunnel's far end stops
+  reading.
+
+### 169. Dead relay tunnels
+
+- **Where:** `exchange_path`, `net/traversal/blind_relay.rs:1441`; `register`,
+  `:1650`; the client's read loop, `:1550`.
+- **Why:** only `Closed` removes the tunnel. A `Timeout` is returned as the answer
+  and the tunnel stays, there is no TCP keepalive, and the client side has no idle
+  limit. Every later exchange prefers the tunnel, so UDP is not tried again.
+- **Cost:** the relay forgets the registration after 90 s, and the node cannot be
+  reached through it until the operating system gives up on the connection,
+  commonly about 15 minutes on Linux. Likely causes are a Wi-Fi change or a
+  firewall dropping its state.
+- **Even a healthy tunnel is one-way:** two unanswered UDP attempts open it, and it
+  is kept for as long as it lives. At an assumed 1% independent loss each way that
+  is about two moves to TCP per node per day, after which its relayed traffic
+  shares one ordered stream (see 152).
+- **Fix:** drop the tunnel on `Timeout`, add an idle limit, and retry UDP every few
+  minutes. Moving back needs its channels bound again (†).
+- **Disproof:** a silent drop of the TCP path from which a registration recovers in
+  under two minutes.
+
+### 170. Discovered blob fetches
+
+- **Where:** `transfer_fetch_chunk_discovered`, `net/mesh.rs:55339`; the silent
+  drop, `:37003`.
+- **Why:** peers are tried one at a time with a 10 s limit. The comment relies on a
+  prompt `NotFound`, but a peer that never called `serve_blob_transfer` drops the
+  request without a reply. The holder of one chunk is not remembered for the next.
+- **Cost:** one such peer ahead of the holder adds 256 × 10 s, about 43 minutes, to
+  a 1 GiB blob. The 10 s covers the whole chunk, so a holder slower than about
+  420 KB/s never delivers a full one.
+- **Fix:** answer `NotFound` with no engine installed; remember the last good
+  holder; skip peers that timed out; probe several at once.
+- **Disproof:** three nodes, one without the service, and a discovered fetch of an
+  absent hash that returns quickly.
+
+### 171. `fetch_dir` does not stop
+
+- **Where:** `net/dataforts/dir.rs:779`.
+- **Why:** one spawned task per file, held as plain `JoinHandle`s. Returning on the
+  first error, or dropping the future, detaches the rest.
+- **Cost:** a bad entry early in a 100,000-file, 10 GB tree still downloads most of
+  it, since one-chunk files are fetched before the write fails. Retries stack. A
+  dropped future also leaves its temporary directory, and the cleanup after an
+  error races the writers. Only long-lived processes are affected.
+- **Fix:** a `JoinSet`, awaited before the directory is removed, and a drop guard
+  for the directory.
+- **Disproof:** no requests at the holder after `fetch_dir` returns an error.
+
+### 172. `store_dir` holds whole files
+
+- **Where:** `read_and_hash`, `net/dataforts/dir.rs:313`, called at `:434`;
+  `cli/src/commands/transfer.rs:512`.
+- **Why:** each file is read with `std::fs::read`, while the 8 MiB budget charges a
+  file at most one chunk. `send-dir` without `--store` puts every file into an
+  in-memory store only to print the reference; its comment says "bytes not
+  retained".
+- **Cost:** two 20 GB files need about 40 GB. A 20 GiB directory without `--store`
+  needs about 20 GiB.
+- **Fix:** stream files over one chunk, as `send-blob` does (†), check the size
+  first, and hash without storing when there is no `--store`.
+- **Disproof:** peak memory near one chunk while storing an 8 GB file.
+
+### 173. Single-blob downloads are serial
+
+Two passes found this independently.
+
+- **Where:** `sdk/src/transport.rs:267` and `:373`;
+  `bindings/node/src/transport.rs:221`, `:245`;
+  `bindings/python/src/transport.rs:219`, `:278`; `src/ffi/transport.rs:198` (†).
+- **Why:** each chunk is awaited before the next is asked for, and each opens a new
+  stream whose window starts at 64 KiB. `fetch_dir` was changed to eight chunks at
+  a time; these were not.
+- **Cost:** at 100 ms, about 5 to 7 MB/s whatever the link: 150 to 205 s for 1 GiB,
+  against roughly 26 s with eight in flight.
+- **Also:** the Node and Python versions reserve the manifest's unverified
+  `total_size` before fetching anything. The SDK caps that.
+- **Fix:** one shared helper with `buffered(8)`, a byte budget and the retry that
+  `fetch_dir` has.
+- **Disproof:** `recv-blob` of a large file matching `recv-dir` of a directory that
+  holds only that file, at 100 ms.
+
+### 174. Repair does not yield
+
+- **Where:** `repair_stripe`, `net/dataforts/blob/mesh.rs:3244`; `fetch_chunk`,
+  `:3027`; `reconstruct_data`, `:2557` and `:3371`.
+- **Why:** `fetch_chunk` has no await point, and repair awaits little else, hashes
+  every chunk a second time and rebuilds inline. Issue 11 moved only the encode to
+  the blocking pool.
+- **Cost:** about 32 ms per healthy 10+4 stripe, so about 82 s without a yield for a
+  healthy 100 GiB blob. Through Node and async Python that is a shared worker. A
+  read of one lost chunk reads and rebuilds its whole stripe, every time.
+- **Fix:** one `spawn_blocking` per stripe, without the second hash. For reads, the
+  offload in 131.
+- **Disproof:** a 10 ms ticker that keeps time on a one-worker runtime during a
+  repair.
+
+### 175. False elections after a stall
+
+- **Where:** the `biased` select, `net/redex/replication_runtime.rs:1092`; the
+  silence check, `net/redex/replication_step.rs:231`; self at zero round trip,
+  `net/redex/replication_election.rs:123`; the fsync awaited before heartbeats go
+  out, `net/redex/replication_runtime.rs:1428`.
+- **Why:** after a stall the overdue tick runs before the heartbeats already waiting
+  in the inbox. It sees an old `last_seen` and elects, and a node nearly always
+  elects itself. On equal tails the lower node id then keeps leadership, so a
+  stalled replica can take it from a healthy leader.
+- **Trigger:** three missed 500 ms heartbeats: a paused process, or enough disk
+  channels synced in one tick. About 850 if the disk serializes 1.76 ms each.
+- **What may follow (†):** `append` does not check the role. If the old leader's
+  application writes before it notices, its log diverges and it is quarantined
+  until an operator acts.
+- **Fix:** drain waiting heartbeats before judging silence, and send heartbeats
+  before the fsync. What a demoted writer should do is a separate decision.
+- **Disproof:** a 2 s `sync()` on a replica with the lower id that changes no leader.
+
+### 176. No shared catch-up limit
+
+- **Where:** `net/redex/manager.rs:876`; `RANGE_WINDOW_BYTES`,
+  `net/redex/replication_range.rs:42`.
+- **Why:** each channel has its own budget, taken from an assumed 1 Gbit/s link.
+  Nothing limits a node or a peer.
+- **Cost:** 1,000 channels behind can ask for 250 MiB within about a second, into a
+  4 MiB receive buffer. The excess is lost, on the socket that also carries
+  heartbeats and nRPC, so it can set off 175.
+- **Fix:** one budget per node or per peer, and a limit on pulls at once.
+- **Disproof:** 1,000 channels of 1 MiB and one joining replica, with no socket
+  drops.
+
+### 177. Persistent replicas and trimmed logs
+
+- **Where:** `skip_to`, `net/redex/file.rs:1776`, which refuses persistent files;
+  its callers, `net/redex/replication_runtime.rs:2244` and `:2469`.
+- **Partly known:** REPL-10 in `BUG_AUDIT_2026_11_14.md` records the refusal as a v1
+  limit.
+- **What that does not say:** a new, empty replica needs the same skip, so once a
+  persistent channel has been trimmed no replacement can join. The "heartbeat-cycle
+  recovery" named in the comments repeats the same request and gets the same
+  refusal every tick, with no backoff (†).
+- **Fix:** a durable starting sequence for an empty file, then a durable reset for
+  one with data. First, back off and report the replica as stuck.
+- **Disproof:** trim a persistent leader, add an empty persistent replica, and see
+  it catch up.
+
+### 178. Losing a leader of many channels
+
+- **Where:** `net/redex/replication_coordinator.rs:595`; `announce_chain_held`,
+  `net/mesh.rs:54581`.
+- **Why:** each survivor that becomes leader of a channel announces its chain, which
+  copies, checks and signs the node's whole capability set under two node-wide
+  locks. The rate limit saves only the broadcast. Every channel of one `Redex`
+  rewrites the same tag (†).
+- **Cost:** at an assumed 1 µs per tag, about 7 s for 2,560 channels and 64 s for
+  8,000. A channel waiting its turn sends no heartbeats.
+- **Relation to 119:** the same shape on another path.
+- **Fix:** skip the announcement when the tag is already held, or merge the pending
+  ones.
+- **Disproof:** the failover time of 2,560 channels.
+
+### 179. Cancelled MCP calls keep running
+
+- **Where:** `adapters/mcp/src/wrap/invoke.rs:440`;
+  `adapters/mcp/src/wrap/stdio.rs:312` and `PendingSlot::drop`; `net/cortex/rpc.rs:2243`.
+- **Why:** the provider awaits the tool with no time limit and never looks at the
+  call's cancellation. Nothing sends `notifications/cancelled` to the wrapped
+  server. Issue 77's fix sends the mesh cancel; it has no effect on the tool.
+- **Cost:** one hung call a minute leaves 1,440 tasks a day, until the wrapped server
+  exits. Where retries are allowed (`--no-credentials --force`), a tool that takes
+  150 s is started four times and fails after about 480 s.
+- **Fix:** select on the cancellation, forward it to the server, set a maximum
+  duration, and do not retry a full timeout.
+- **Disproof:** cancel a call to a tool that sleeps for an hour and see
+  `handler_in_flight` return to 0.
+
+### 180. Retried migrations
+
+- **Where:** `net/subprotocol/migration_handler.rs:1640`; `abandon_orphans`, which
+  only the source has, `net/compute/migration_source.rs:311`; `_restored_seq`
+  ignored, `net/compute/orchestrator.rs:1840`; the source's unregister,
+  `net/compute/migration_source.rs:385`.
+- **Why:** if an attempt ends without its abort reaching the target, the restored
+  copy stays there. A retry finds `is_migrating` true, skips the restore and reports
+  success for the new snapshot. The cutover goes ahead and the source gives up its
+  daemon. The final events start past what the old copy has, so activation is
+  deferred with nothing to complete it.
+- **Cost:** the daemon runs nowhere, and state since the first snapshot is lost. It
+  takes at least one event between the attempts. The old copy also has no age limit.
+- **Fix:** age out orphans on the target; restore again when the snapshot differs;
+  refuse a cutover when the target is behind the snapshot.
+- **Disproof:** a test that drops the abort, processes one event, retries, and finds
+  the daemon live on the target. The sequence was traced, not reproduced.
+
+### 181. Migration checks in the heartbeat task
+
+- **Where:** `net/mesh.rs:38997`; `start_migration`,
+  `net/compute/orchestrator.rs:1577`; `check_progress`, `:2067`; `on_cutover`,
+  `net/compute/migration_source.rs:262`.
+- **Why:** the check walks a map while `start_migration` holds an entry of it across
+  the daemon's `snapshot()`, encoding, chunking and signing. `abandon_orphans` can
+  wait for `on_cutover` in the same way.
+- **Cost:** all heartbeats and route sweeps stop for as long as that user code runs.
+  Past 30 s, peers call this node failed. A worker is blocked as well.
+- **Fix:** run the check in its own task, and claim the origin with a marker rather
+  than by holding the entry.
+- **Disproof:** heartbeats on time while a daemon's `snapshot()` sleeps 5 s.
+
+### 182. Records per chunk on protected streams
+
+- **Where:** `commit_with`, `net/cortex/rpc.rs:5953`; cleared only at retirement,
+  `:5751`.
+- **Why:** each item pushes its permit onto the call's `queued` list. Consuming the
+  item empties the permit and leaves the entry.
+- **Cost:** at an estimated 120 bytes, 10,000 chunks/s for the default 300 s lifetime
+  is about 360 MB, and for the 3,600 s maximum about 4.3 GB. Growing and clearing the
+  list happens under a node-wide lock. A remote caller can drive it with small
+  chunks.
+- **Fix:** drop consumed entries from the front on each push.
+- **Disproof:** `queued_items()` staying near the real queue depth on a long stream.
+
+### 183. Departed follower tabs
+
+- **Where:** the `Detach` arm, `leaf/src/leader.rs:1761`; `NodeBackend`,
+  `leaf/src/leader_session.rs:2031`; `close()`, `:940`; `adopt`,
+  `leaf/src/stream_ownership.rs:347`.
+- **Why:** `Detach` releases channel subscriptions only. Streams and served org
+  methods stay until leadership changes. No page handler sends `Detach`, so closing
+  or reloading a tab does not even release subscriptions.
+- **Effect:** `joinStore` uses a fixed stream label per store
+  (`browser-ts/src/store/join.ts:227`), so a follower that reloads and joins the same
+  store is refused as a duplicate. A service it served answers `AlreadyServed`, and
+  callers of the dead registration wait out their deadlines (†).
+- **Fix:** release everything a follower owns on `Detach`, send it on `pagehide`, and
+  have each follower hold a Web Lock so the leader notices a crash.
+- **Disproof:** open a store in a follower tab, reload the tab, and join again with
+  no change of leader. Not run in a browser.
+
+### 184. Idle browser nodes
+
+- **Where:** `tick`, `leaf/src/node.rs:1765`; the anchor's detector,
+  `net/failure.rs:121`; roster removal, `net/mesh.rs:17451`; `on_recovery`, `:17600`.
+- **Why:** the leaf sends no heartbeat, in the foreground or not. After 3 × 30 s of
+  silence the anchor marks it Failed and removes it from every channel. Recovery
+  restores routes and capabilities but not subscriptions, and the page is not told.
+- **Partly known:** the docs record that quiet nodes expire and blame background
+  tabs (†). The lost subscriptions are not recorded. Each expiry also sets off 122.
+- **Who is safe:** pages that send something every 90 s, as `joinStore` and the lobby
+  do (†). A reliable publish draws an acknowledgement, so a busy channel hides it.
+- **Fix:** send `build_heartbeat` every 20 s, and raise an event when the anchor
+  drops the session.
+- **Disproof:** subscribe, stay silent for two minutes, then receive a publish.
+
+### 185. The WebRTC driver's turn
+
+- **Where:** `net/rtc/driver.rs:1543` to `:1674`; `DEFAULT_ANCHOR_MAX_PEERS` (1,024),
+  `cli/src/commands/anchor.rs:1177`.
+- **Why:** each turn makes several passes over all sessions (pump, buffer readings,
+  timeouts, reaping, the next deadline), then reads one datagram. One task serves
+  every browser. Issue 31's record says the scan is unchanged.
+- **Cost, at a guessed 0.35 µs per session and turn:**
+
+| Sessions | Per turn | Datagrams/s, whole anchor |
+|---|---|---|
+| 256 | 0.09 ms | ~11,000 |
+| 1,024 | 0.36 ms | ~2,800 |
+| 10,000 | 3.5 ms | ~285 |
+
+  At 20 datagrams/s per player that is about 380 players.
+- **Fix:** a set of sessions with output, a heap of deadlines, and many datagrams per
+  turn.
+- **Disproof:** a turn under 50 µs at 1,000 sessions.
+
 ## Medium
 
 | # | Issue and place | Difficulty | Cost | Needs |
@@ -492,6 +885,31 @@ on for the issue to exist.
 | 155 | A federated join drains its left side before its right (`net/behavior/meshdb/federated.rs:479`) | Easy | The right server gets no credit and gives up after 60 s (†), so a slow left side fails the join | MeshDB |
 | 156 | The MeshDB server runs queries on async workers, with no limit on calls in flight (`net/behavior/meshdb/transport.rs:960`) | Easy to Medium | Each may hold 256 MiB of reads (†); as many large scans as workers stall the runtime | MeshDB |
 | 157 | † Federated aggregates, filters and windows send every row to the caller (`net/behavior/meshdb/federated.rs:507`) | Medium | A count over 1M rows of 1 KiB passes the 256 MiB budget and is refused | MeshDB |
+| 186 | Stopping an aggregator waits for the next timer tick, one replica at a time, and a scale-down holds the group's lock meanwhile (`net/behavior/aggregator/daemon.rs:319`, `net/behavior/lifecycle/monitor.rs:241`) | Easy | 3 replicas at 1 s: up to 7 s, against the client's 3 s deadline (†). At the 30 s library default, minutes | Aggregator |
+| 187 | The scheduler scans all streams per packet and deletes momentarily empty queues every 1,024 calls, then rebuilds them with 1,024 slots each (`net/router.rs:467`, `:499`, `:538`) | Medium | Estimate: 100–200 MB/s in total at 1,000 chunk streams; minor below 100 | Blob serving to many clients |
+| 188 | Packet builders of 8 KiB collect per session and per worker thread (`wire/src/pool.rs:926`) | Easy | Heartbeats alone: 125 MiB at 1,000 peers and 16 workers, 1.2 GiB at 10,000 | Many peers |
+| 189 | A revocation floor drops every admitted context of its authority, and unaffected members are not told to present again (`net/subnet/auth.rs:1225`, `net/mesh.rs:24859`, `cli/src/commands/lifecycle.rs:1023`) | Medium | Up to about 16 h without admission, until renewal or a new session (†) | Subnets with revocation |
+| 190 | The blind relay allows 16 binds and 4 splices per 10 s per registration (`net/traversal/blind_relay.rs:488`) | Easy | 1,000 joiners of one hub need at least 625 s to return | Relay |
+| 191 | Port mapping stops for good after one failed probe or install, or repeated failed renewals (`net/traversal/portmap/mod.rs:596`, `:688`) | Easy | No direct address until restart. A single lost NAT-PMP datagram counts (†) | Port mapping |
+| 192 | `publish_blob_ref` makes one chunk whatever the size, and fetches refuse more than 16 MiB (`net/dataforts/blob/dispatch.rs:263`, `net/dataforts/blob/transfer.rs:163`) | Easy | Such a blob can be read locally but not by a peer | Go and C `Publish` (†), SDK |
+| 193 | Repair does not restore lost parity and counts the stripe healthy (`net/dataforts/blob/mesh.rs:3316`) | Easy | A 10+4 stripe with no parity left passes every repair; the next loss is permanent | Erasure-coded blobs |
+| 194 | The greedy cache is in memory with a 10 GiB default cap (`net/dataforts/greedy/config.rs:23`, `net/dataforts/greedy/runtime.rs:951`) | Easy | Its comment sizes it for a small disk. Fills in about 6 minutes at the default budget (†) | Greedy cache |
+| 195 | † Small files in `fetch_dir` are limited to 16 round trips at a time (`net/dataforts/dir.rs:47`) | Easy, then Medium | 50,000 files at 100 ms: 310 s whatever the bandwidth | Directory transfer, long links |
+| 196 | Replica catch-up is one 256 KiB window per round trip (`net/redex/replication_range.rs:42`) | Medium | 26 MB/s at 10 ms, 2.6 MB/s at 100 ms per channel. Fix 176 first | Replication, long links |
+| 197 | † Ordinary idle replicated channels still send each heartbeat separately; 96 covered blob chunks only (`net/redex/replication_step.rs:205`) | Medium | 10,000 channels at factor 3: 40,000 packets/s each way | Many replicated channels |
+| 198 | Each arriving range packet scans the proximity graph to find one node (`net/redex/replication_runtime.rs:2689`, `net/behavior/proximity.rs:1115`) | Easy | Estimate: 8% of a core at 1,000 nodes, 77% at 10,000, at full rate | Replication in large meshes |
+| 199 | A replica that restarts quickly on a quiet channel gets no heartbeat for up to 10 s and elects itself (`peers_settled`, `net/redex/replication_runtime.rs:835`) | Easy | † About 85% of such restarts; two leaders until the next quiet heartbeat, then 175's risk | `quiet_when_idle`, always on for chunks |
+| 200 | An MCP provider that does not answer is asked four times, 5 s each, by every search (`adapters/mcp/src/serve/mesh_gateway.rs:745`, `:381`) | Easy | About 20 s per search until it leaves the index | MCP search |
+| 201 | MCP failover checks equivalent providers one after another (`adapters/mcp/src/serve/mesh_gateway.rs:519`) | Easy | Up to 20 s per dead candidate, even when the first is healthy | `--trust-equivalent-providers` |
+| 202 | A migration's `wait()` returns success at `Complete`, before the target is live (`sdk/src/compute.rs:2436`) | Easy | The caller misses a later `OutcomeUnknown`, so 180 is silent. `cancel()` is not refused after cutover either | Daemon migration |
+| 203 | After cutover the whole event log has 60 s to transfer and replay, nothing counts as progress, and it is queued again every 2 s (`net/compute/orchestrator.rs:2048`, `net/subprotocol/migration_handler.rs:864`) | Medium | † A 64 MiB log fails below about 1.1 MiB/s, and 1M events above 60 µs each. The daemon is down meanwhile | Migrating busy daemons |
+| 204 | All replies from a service to one caller share one ordered stream (`net/mesh_rpc.rs:5290`) | Medium to Hard | Estimate: at 1,000 replies/s, 1% loss and 50 ms, stalled about 40% of the time (†) | Concurrent calls on lossy links |
+| 205 | A reply over one packet gives up after 1 s without window, and its error has 50 ms on the same full stream (`net/mesh.rs:52216`, `net/mesh_rpc.rs:5426`) | Easy | The handler's work is discarded, and the caller waits out its deadline. One-packet replies wait 30 s (†) | Large replies |
+| 206 | A caller's unread protected streams use up its 64 MiB, and then the node's 512 MiB (`net/cortex/rpc.rs:4166`); each release wakes every parked sender (`:4491`) | Medium | † 8 unread streams stall the caller's others; 8 such callers stall the node's | Org-protected streaming |
+| 207 | A daemon runtime holds one lock while it leaves channels one at a time over the network (`sdk/src/compute.rs:2085`) | Medium | 1,000 channels at 50 ms: every subscribe waits 50 s; up to 5 s per channel on a silent publisher (†) | Daemons with many subscriptions |
+| 208 | The leaf refuses a packet when 96 KiB is buffered, before its own queue, and the caller only logs it (`leaf/src/rtc.rs:962`, `leaf/src/wasm.rs:1424`) | Easy to Medium | A reliable packet waits for its retransmit timer, 300 ms and up; the stream fails after 7 retries (†) | Browser uploads on slow links |
+| 209 | One 1,024-packet inbound queue serves every WebRTC peer and drops when full, after SCTP has delivered (`net/rtc/driver.rs:2088`) | Easy | One packet per peer on a full anchor. Net has to resend it, which corrects 125 | WebRTC anchor |
+| 210 | The driver ignores ICE `Disconnected`, so a vanished browser is noticed only by the 90 s sweep (`net/rtc/driver.rs:2107`) | Easy | About 11 silent departures/s fill 1,024 slots; with 115, any rate does eventually | WebRTC anchor |
 
 Notes on these:
 
@@ -513,14 +931,29 @@ Notes on these:
 | 161 | The browser's leader tab broadcasts every node event, followers or not (`leaf/src/leader.rs:1704`) | Easy, then Medium | Base64 in JSON in JSON, parsed by every open tab |
 | 162 | Every Cortex fold event wakes every waiter (`net/cortex/adapter.rs:1346`) | Medium | Estimate: up to 1M wakeups/s at 100 events/s and 10,000 row watchers |
 | 163 | The paid-A2A waiter map is never pruned (`payments/src/flow/a2a.rs:873`) | Easy | Estimate: 100–200 bytes per purchased task |
+| 211 | † The blind relay forwards all UDP on one task, with no share per registration (`net/traversal/blind_relay.rs:1048`) | Medium | One core at most; one heavy device can crowd out the rest |
+| 212 | Subnet floors are signature-checked before their revision is compared (`net/subnet/auth.rs:1189`); extends 94 | Easy | Estimate: 2 ms of ingress per 8 KB packet of repeats |
+| 213 | † Packets are encrypted before they wait in the scheduler, so a long queue can fall out of the receiver's 1,024-packet replay window (`net/mesh.rs:58315`) | Medium | Resent as if lost, with no counter. Unlikely at current windows |
+| 214 | † Scheduled packets to a WebRTC peer are dropped after one immediate retry when its queue is full (`net/router.rs:753`) | Medium | Lost and resent once the window passes the 256 KiB queue |
+| 215 | The blob sweep pins an erasure-coded stripe once fewer than `k` chunks remain (`net/dataforts/blob/stripe_index.rs:191`) | Medium | A dead 10+4 stripe keeps nine chunks for good. No effect until 127 is fixed; fix them together |
+| 216 | A chain read once announces its cooling heat at every halving, for about a day (`net/dataforts/gravity/policy.rs:244`) | Easy | † About 52 announcements, some 47 of them "0.00" |
+| 217 | Each replicated channel reserves a 256-entry map for one or two entries (`net/redex/replication_runtime.rs:578`) | Easy | Estimate: 80 MB at 10,000 channels |
+| 218 | MeshDB queries in the bindings scan on shared workers and hold the lock `append` takes on the Node event loop (`bindings/node/src/meshdb.rs:1222`), or with the GIL held in Python (†) | Easy | Estimate: 0.5–2.5 s for 256 MiB. These bindings query only a store the application fills |
+| 219 | With 64 MCP calls in flight the shim stops reading, cancels included (`adapters/mcp/src/serve/shim.rs:217`) | Easy | A cancel waits for a call to end |
+| 220 | The Deck's LOGS tab copies and formats all 5,000 records per frame (`deck/src/app.rs:3795`, `deck/src/tabs/logs.rs:263`) | Easy | Estimate: 11 MB/s copied while the tab is open |
+| 221 | A migration started at its source encodes, seals and signs the snapshot on the caller's async worker (`sdk/src/compute.rs:1515`); 66 covered the remote path | Easy to Medium | † About six copies: 384 MiB for a 64 MiB snapshot |
+| 222 | The event log of a migrated daemon is freed only by a later migration (`net/compute/migration_source.rs:368`) | Easy | Up to 64 MiB per departed daemon |
+| 223 | † Every sender blocked on a stream wakes on each window update (`net/tx_progress.rs:62`) | Medium | Estimate: under one core with 64 blocked calls |
+| 224 | Follower tabs poll for org calls and stream items every 50 ms (`leaf/src/leader_session.rs:3557`) | Medium | Up to 50 ms per item; 1 s with the leader hidden |
+| 225 | The browser's connect deadline counts 50 ms per loop, not time (`leaf/src/wasm.rs:4852`) | Easy | 10 s becomes about 200 s in a throttled tab |
 
 ## Effect on recorded issues
 
 | Recorded | What this audit found |
 |---|---|
 | 25 | Does not cover `Discovered` origins (158) |
-| 26, 96 | The candidacy claim beside the cached call still costs the whole tag set per tick (119) |
-| 57 | The 8-slot refusal comes after the handler has run, and is retried (140) |
+| 26, 96 | The candidacy claim beside the cached call still costs the whole tag set per tick (119). Ordinary idle channels were not covered (197), and quiet ones can elect twice (199) |
+| 57 | The 8-slot refusal comes after the handler has run, and is retried (140). Each fragment has a fixed 1 s limit (205) |
 | 59 with 62 | Together they let one full queue shrink a whole session's window (120) |
 | 61 | Batching helped, but the volume is still quadratic (144) |
 | 71 | Introduced a synchronous read on the serving path (131, 159) |
@@ -529,6 +962,16 @@ Notes on these:
 | 84 | Lost the batching the old sleep gave (150) |
 | 86 | Async Python now holds threads while idle (135) |
 | 92 | Better than refusing, but can thrash past the cap (143) |
+| 11 | Moved the encode to the blocking pool, not the rebuild (174) |
+| 31 | The scan it left alone caps a full anchor (185) |
+| 33 | Builders still collect per thread (188) |
+| 62 | The point-to-point adapter's queue was not covered (167) |
+| 66 | Covered remote sources only (221) |
+| 77 | The cancel is sent but does not stop the tool (179), and is not read at 64 calls (219) |
+| 94 | Floors still verify before the revision check (212) |
+| 100 | The cache covers only providers that answer (200) |
+| 103 | The queue allocation it moved comes back on scheduled streams (187) |
+| 112 | Handed-over logs have the same weakness (222) |
 
 The December 19 audit listed route withdrawal as fine. 122 disagrees for
 failures that come together.
@@ -559,32 +1002,70 @@ Do not spend time on these without new evidence. All rows are †.
 | Leaf sends no SACK ranges | Harmless on an ordered channel |
 | 32 reorder ranges per stream | The congestion window prevents reaching them at 8 KB packets |
 
+From the second pass:
+
+| Suspect | What was found |
+|---|---|
+| `LocalGraph` in `swarm.rs`; detection and reconciliation in `contested/` | No callers outside tests |
+| `continuity/` | Only fork records and one small record per migration are used |
+| Org routing registry | Not constructed in production yet. Capped at 256 slots |
+| Sensing demand | Off by default, with capped populations |
+| Predicate evaluation | No regex; cheap clauses run first; parsed once per request |
+| Commit `dc3816ce1` (one grant's range) | Correct |
+| Cost per relayed hop | No allocation. Relays do not use the fair scheduler |
+| Pool exhaustion | Never blocks; it makes a new builder |
+| Subnet gateway per packet; relay and rendezvous tables | Map lookups only; capped and swept |
+| Repair storms after a node leaves | None: repair works on the local store only |
+| Overflow controller, blob migration ticks, blob heat ticks | No callers outside tests |
+| Leader reads per replica; a slow replica holding back appends | Reads come from memory; replication is pull-only |
+| `org_stream_registry.rs` | A model for tests. The production registry is in `net/cortex/rpc.rs`, with short lock holds |
+| `sdk/src/mesh_a2a.rs` | Nothing beyond 6, 29, 102 and 163 |
+| Replica, standby and fork groups; `scheduler.rs` | Bounded, and per operation |
+| CLI `rpc`, `blob`, `db` and `port` | Stubs that are not wired up |
+| Deck `BlobsTail` | Runs only with the `demo` feature |
+| Abandoned WebRTC handshakes, bootstrap tables, ICE gathering | Bounded; candidates are trickled |
+| Tasks per browser peer on an anchor | None that last; one driver serves all |
+
 ## Not examined
 
-- **Network:** `swarm.rs`, `contested/`, `continuity/`, most of `subnet/` and
-  `traversal/`, scheduling in `router.rs`, and `crypto.rs`, `pool.rs` and
-  `route_hop.rs` in detail.
-- **RPC:** loss on the reply stream shared by one caller's calls to a service,
-  lock contention in `ProtectedCallRegistry`, and `sdk/src/mesh_a2a.rs`.
-- **Storage:** erasure repair, content-defined chunking, `blob_tree`, overflow and
-  gravity controllers, and most of the replication runtime.
-- **Control plane:** the bodies of `org_routing_registry.rs` and
-  `org_sensing_demand.rs`, predicate evaluation, and aggregator internals.
-- **Clients:** most of `cli/`, `sdk/src/rtc_bootstrap.rs`, `sdk/src/compute.rs`,
-  MeshDB in Node and Python, background-tab throttling, and memory per browser
-  peer on an anchor.
-- **Recent diffs not read:** the migration series, the MCP changes, range
-  replication, and the leaf and browser changes.
+What neither pass read:
+
+- **Network:** `behavior/proximity.rs` and `route.rs` beyond what is cited;
+  `rtc/engine.rs`, `fragment.rs`, `signal.rs` and most of `rtc/admission.rs`; parts
+  of `crypto.rs` and `route_hop.rs`; the bodies of the unused `contested/` and
+  `continuity/` modules.
+- **Subnets and organizations:** `org_authority.rs` bodies, about half of
+  `subnet/auth.rs`, `subnet/provision.rs`, `assignment.rs` and `id.rs`, the codecs in
+  `reflex.rs` and `rendezvous.rs`, and the leader side of coalesced sensing.
+- **RPC:** NACK timing on the shared reply stream, `org_admission_replay.rs`, and
+  the A2A journal and stores.
+- **Storage:** the encoders in `blob_tree.rs` and `erasure.rs`, `blob/admission.rs`,
+  the blob and greedy metrics, `replication_state.rs`, and the append path in
+  `redex/file.rs`.
+- **Compute:** the first 270 lines of `orchestrator.rs` and most of `fork_group.rs`.
+- **Clients:** about half of `cli/src/commands/` (`org`, `subnet`, `identity`,
+  `typegen` and others), most Deck tabs, `adapters/mcp/src/forward/`, delegation and
+  policy, and the replication, aggregator and blob-adapter bindings.
+- **Browser:** `leaf/src/stream.rs`, `dispatch.rs`, `announce.rs`, `cap_parts.rs` and
+  `org/`, `sdk/src/game_anchor.rs`, ACME renewal, and most of `store/`, `netcode/`
+  and `world/`. One lead: store handles expire after 60 s
+  (`browser-ts/src/store/owner.ts:88`), the interval of a throttled background timer.
 
 ## Suggested order
 
-1. **Small and contained:** 115, 128, 132, 134, 136, 146, 152.
-2. **Calls that hang or lose data:** 116 and 117 (with 115, which they depend on),
-   then 118 once its contract is decided.
-3. **Left over from this week's fixes:** 119, 120, 131, 135.
-4. **Loss recovery:** extend the delay proxy with delay steps, reordering and
-   per-fragment loss first. Then 123, which also eases 125, then 124.
-5. **Storage lifetime:** 114, then 129 and 130. Design 127 before writing any of
-   it.
-6. **Large meshes:** 122 and 121, if meshes of more than a few hundred direct
-   peers are planned.
+1. **Losing data or a daemon:** 166 and 180, then 165 (refusing the setting is
+   enough at first), 192, and 118 once its contract is decided.
+2. **Small and contained:** 115, 128, 132, 134, 136, 146, 152, 168, 170, 171, 179,
+   181, 182, 184, 186, 191, 198, 210, 212.
+3. **Calls that hang:** 116 and 117 (with 115, which they depend on), 205.
+4. **Replication:** 175 and 176 first; then 119, 164 and 178 together, since all
+   three come from one tag per channel; then 199, 177 and 196.
+5. **Transfers:** 173 and 172, 131 with 174, then 187 and 195.
+6. **Left over from this week's fixes:** 120 and 135.
+7. **Loss recovery:** extend the delay proxy with delay steps, reordering and
+   per-fragment loss first. Then 123, which also eases 125, then 124. 208 and 209
+   come before 125.
+8. **Storage lifetime:** 114, then 129 and 130. Design 127 and 215 together before
+   writing any of it.
+9. **Large meshes and full anchors:** 185, 188, 122 and 121, if meshes of more than a
+   few hundred direct peers are planned.
