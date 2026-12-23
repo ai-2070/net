@@ -212,6 +212,8 @@ pub struct AggregatorDaemon {
     /// Cooperative-shutdown flag. The background loop polls this
     /// between ticks; [`Self::shutdown`] sets it.
     shutdown: Arc<AtomicBool>,
+    /// Ends the background loop's wait for its next tick at shutdown.
+    wake: tokio::sync::Notify,
     /// JoinHandle of the background loop spawned via
     /// [`LifecycleDaemon::on_start`]. Held under a `Mutex` so
     /// `on_stop` can take ownership and await it without racing
@@ -290,6 +292,7 @@ impl AggregatorDaemon {
             tick_lock: tokio::sync::Mutex::new(()),
             last_on_demand_tick: parking_lot::Mutex::new(None),
             shutdown: Arc::new(AtomicBool::new(false)),
+            wake: tokio::sync::Notify::new(),
             background: parking_lot::Mutex::new(None),
             start_instant: std::time::Instant::now(),
             owed: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -320,7 +323,12 @@ impl AggregatorDaemon {
                 if self.shutdown.load(Ordering::Acquire) {
                     return;
                 }
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    // Back to the flag: a wake kept from an earlier
+                    // shutdown says nothing about this loop.
+                    () = self.wake.notified() => continue,
+                }
                 // Use the shutdown-aware publish path so the
                 // batch can bail between summaries — without
                 // this, `on_stop` would fall back on its
@@ -727,10 +735,11 @@ impl AggregatorDaemon {
     }
 
     /// Signal the background loop to exit. Idempotent. The
-    /// spawned `JoinHandle` resolves after the current tick's
-    /// `interval.tick()` await returns.
+    /// spawned `JoinHandle` resolves at once, or after the publish
+    /// under way.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.wake.notify_one();
     }
 
     /// Borrow the config the daemon was constructed with.
@@ -785,7 +794,7 @@ impl LifecycleDaemon for AggregatorDaemon {
     }
 
     async fn on_stop(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown();
         let handle = self.background.lock().take();
         if let Some(h) = handle {
             // The loop's `tick_and_publish_with_shutdown` checks
@@ -971,6 +980,21 @@ mod tests {
             std::future::pending::<()>().await;
         }));
         (daemon, dropped)
+    }
+
+    /// Stopping does not wait for the next tick, which at the default
+    /// interval is up to 30 s away, once per replica.
+    #[tokio::test]
+    async fn on_stop_does_not_wait_for_the_next_tick() {
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_secs(30));
+        let daemon = Arc::new(AggregatorDaemon::new(cfg, build_mesh().await).expect("config"));
+        daemon.clone().on_start().await.expect("starts");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(2), daemon.on_stop())
+            .await
+            .expect("stops at once");
     }
 
     /// BUG_AUDIT_2026_11_14 AGG-10: a background task that outlives the

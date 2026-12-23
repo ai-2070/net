@@ -96,6 +96,8 @@ pub struct HealthMonitorStats {
 pub struct HealthMonitor<L: LifecycleDaemon> {
     stats: Arc<HealthMonitorStats>,
     shutdown: Arc<AtomicBool>,
+    /// Ends the wait for the next tick at [`Self::stop`].
+    wake: Arc<tokio::sync::Notify>,
     task: AsyncMutex<Option<JoinHandle<()>>>,
     /// Held for type inference + the `_marker` field that lets
     /// the monitor outlive the spawning function without
@@ -231,6 +233,8 @@ impl<L: LifecycleDaemon> HealthMonitor<L> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let stats_for_task = stats.clone();
         let shutdown_for_task = shutdown.clone();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake_for_task = wake.clone();
 
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
@@ -242,7 +246,10 @@ impl<L: LifecycleDaemon> HealthMonitor<L> {
                 if shutdown_for_task.load(Ordering::Acquire) {
                     return;
                 }
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    () = wake_for_task.notified() => {}
+                }
                 if shutdown_for_task.load(Ordering::Acquire) {
                     return;
                 }
@@ -263,6 +270,7 @@ impl<L: LifecycleDaemon> HealthMonitor<L> {
         Self {
             stats,
             shutdown,
+            wake,
             task: AsyncMutex::new(Some(task)),
             _marker: std::marker::PhantomData,
         }
@@ -277,6 +285,7 @@ impl<L: LifecycleDaemon> HealthMonitor<L> {
     /// Idempotent — calling twice is a no-op the second time.
     pub async fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.wake.notify_one();
         let task = self.task.lock().await.take();
         if let Some(t) = task {
             let _ = t.await;
