@@ -954,6 +954,7 @@ before or after.
 
 | # | Commit | What is left |
 |---|---|---|
+| 114 | fix(cortex): checkpoint persistent stores and trim their logs | A replicated store, or one with an event that cannot be decoded, keeps its whole log. The ids of deleted rows are kept for good. In-memory stores are not trimmed |
 | 115 | fix(mesh): evict a departed peer by what it sent, not by what we send it | Announcements are still sent to failed peers until they are evicted |
 | 128 | perf(redex): reserve no memory for a file until something is appended |  |
 | 132 | perf(bindings): return a hedged call's first answer in Node and Python | The losing calls run to their end; they are not cancelled |
@@ -961,11 +962,14 @@ before or after.
 | 136 | fix(sdk-ts): sweep the file persistStore writes to |  |
 | 146 | perf(redex): do not hold the file map while retention rewrites files |  |
 | 152 | perf(relay): send small frames over the relay's TCP streams at once |  |
+| 164 | fix(replication): back off and count refused candidacies | **The limit itself.** A node still replicates no more channels than its tags allow. Advertising candidacy outside the tag set changes what goes over the wire and needs a design |
+| 165 | fix(net): acknowledge and retransmit on the point-to-point adapter | Both ends need it. `Light` and `Full` do the same. A batch cut short by a timeout has been sent in part |
 | 166 | fix(net): do not drop queued events by another shard's cursor | The shard count is not copied, so all shards still share one queue |
 | 168 | fix(relay): one stuck tunnel no longer stops sends to every peer |  |
 | 170 | perf(blob): answer a blob request on a node that serves none | Peers are still asked one at a time; one that predates the fix still costs 10 s until a holder is known |
 | 171 | fix(blob): stop a directory fetch when it fails or is dropped | A file write already on the blocking pool finishes before it stops |
 | 179 | fix(mcp): stop the tool when a call to it is cancelled | No limit on how long a tool may run, and the retry policy is unchanged |
+| 180 | fix(compute): restore again when a migration is retried | Against a target of an older version, the orchestrator notices only if the daemon has sent something between the attempts |
 | 181 | fix(compute): check on migrations outside the heartbeat task |  |
 | 182 | perf(rpc): do not keep a record of every chunk a protected stream carried |  |
 | 184 | fix(leaf): send heartbeats, so an idle page keeps its subscriptions | The page is still not told when its anchor drops it |
