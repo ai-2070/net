@@ -1,0 +1,24 @@
+net/crates/net/sdk/tests/gpu_federation.rs
+  s_77756dea984ca7::t_8e7b471cc4bc35 179-184
+net/crates/net/src/adapter/net/behavior/direct_rtt.rs
+  s_77756dea984ca7::t_8e7b471cc4bc35 89-93,95,150-159
+  s_77756dea984ca7::t_497df521b8df25 160-161
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_1bf9f34574f2a5 40700-40702
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6f3895e79950c245a0c31fac8eb620554fd9e1b9",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
