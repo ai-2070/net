@@ -917,39 +917,61 @@ pub struct Ingress {
 }
 
 impl Ingress {
-    /// The client for one call: the partner's price, and for a new
-    /// conversation the time each idle site would take to read its prompt.
+    /// The client for one call: the partner's price, and for a conversation
+    /// the time each idle site would take to read its prompt. The `home` that
+    /// has it cached is charged nothing.
     ///
     /// Busy sites are all charged the slowest reading time. So an idle site
     /// comes first, and when none is idle the reading speed decides nothing:
     /// the fast sites are needed for the conversations they already hold, and
     /// sending every long prompt there made all of them worse
     /// (`model/model.py`).
-    fn client(&self, model: &str, placing: Option<&InferRequest>) -> OrgClient {
+    fn client(&self, model: &str, request: &InferRequest, home: Option<Home>) -> OrgClient {
         let price = *self.partner_charge.lock();
-        let reading: HashMap<u64, Duration> = placing
-            .filter(|_| self.places_by_reading.load(Ordering::Relaxed))
-            .map(|request| {
-                let known = self.sites.iter().filter_map(|site| {
-                    let speed = f64::from(self.announced_speed(*site, model)?);
-                    let time = f64::from(request.tokens_in) / (speed * f64::from(READS_FASTER));
-                    Some((*site, Duration::from_secs_f64(time)))
-                });
-                known.collect()
-            })
-            .unwrap_or_default();
-        if price.is_none() && reading.is_empty() {
-            return self.client.clone();
+        let reads = if home.is_some() {
+            &self.prefers_home
+        } else {
+            &self.places_by_reading
+        };
+        let mut reading = HashMap::new();
+        if request.conversation.is_some() && reads.load(Ordering::Relaxed) {
+            for site in &self.sites {
+                if let Some(speed) = self.announced_speed(*site, model) {
+                    let speed = f64::from(speed) * f64::from(READS_FASTER);
+                    let time = Duration::from_secs_f64(f64::from(request.tokens_in) / speed);
+                    reading.insert(*site, time);
+                }
+            }
         }
-        let ours = self.client.acting_org();
+        let mut client = self.client.clone();
+        if let Some(home) = home {
+            // Sites that announce no speed: worth waiting at home for as long
+            // as reading it again would take at a middling one.
+            let saved = if reading.is_empty() {
+                f64::from(home.tokens.min(request.tokens_in)) / ASSUMED_PROMPT_SPEED
+            } else {
+                0.0
+            };
+            client = client.preferring(home.site, Duration::from_secs_f64(saved));
+            if self.insists.load(Ordering::Relaxed) {
+                client = client.insisting();
+            }
+        }
+        if price.is_none() && reading.is_empty() {
+            return client;
+        }
+        let ours = client.acting_org();
         let price = price.unwrap_or(LAST_RESORT);
         let slowest = reading.values().max().copied().unwrap_or_default();
-        self.client.charging(move |site| {
+        client.charging(move |site| {
             let price = if site.organization == ours {
                 Duration::ZERO
             } else {
                 price
             };
+            if home.is_some_and(|home| home.site == site.node_id) {
+                return price;
+            }
             let idle = site.estimated_start == Some(Duration::ZERO);
             let read = reading.get(&site.node_id).filter(|_| idle);
             price + read.copied().unwrap_or(slowest)
@@ -967,7 +989,7 @@ impl Ingress {
         request: &InferRequest,
     ) -> Result<Vec<InferEvent>, Error> {
         let mut stream = self
-            .client(model, None)
+            .client(model, request, None)
             .call_streaming::<_, InferEvent>(&service(model), request)
             .await?;
         let mut events = Vec::new();
@@ -993,21 +1015,7 @@ impl Ingress {
             .conversation
             .filter(|_| self.prefers_home.load(Ordering::Relaxed))
             .and_then(|conversation| self.homes.lock().get(&conversation).copied());
-        let client = match home {
-            // Worth waiting there for as long as reading it again would take.
-            Some(home) => {
-                let saved = f64::from(home.tokens.min(request.tokens_in)) / ASSUMED_PROMPT_SPEED;
-                let client = self
-                    .client(model, None)
-                    .preferring(home.site, Duration::from_secs_f64(saved));
-                if self.insists.load(Ordering::Relaxed) {
-                    client.insisting()
-                } else {
-                    client
-                }
-            }
-            None => self.client(model, request.conversation.map(|_| request)),
-        };
+        let client = self.client(model, request, home);
         while busy < attempts {
             let mut stream = client
                 .call_streaming::<_, InferEvent>(&service(model), request)
