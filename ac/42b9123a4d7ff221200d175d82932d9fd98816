@@ -1,0 +1,64 @@
+net/crates/net/wire/src/reliability.rs
+  s_77756dea984ca7::t_c851880b9df96a 270-274,1699-1710
+  s_77756dea984ca7::t_917cff3b727d0e 1711-1712
+net/crates/net/leaf/src/node.rs
+  s_77756dea984ca7::t_615dde34acfb12 1949-1958,1961,1965,4399-4403,4429-4432
+  s_77756dea984ca7::t_2d057b1dfe1809 58,7567-7570
+  s_77756dea984ca7::t_ede35eaecd37ee 7566
+net/crates/net/sdk/tests/rpc_outage.rs
+  s_77756dea984ca7::t_ede35eaecd37ee 1-117,119,121-140
+  s_77756dea984ca7::t_c5eba2e1cbe071 118,120
+net/crates/net/docs/TRANSPORT.md
+  s_77756dea984ca7::t_a8fd41ae439496 272-273
+net/crates/net/leaf/src/dispatch.rs
+  s_77756dea984ca7::t_2d057b1dfe1809 35-37,262-264
+  s_77756dea984ca7::t_615dde34acfb12 78-79,105,124,149-150,351,515-518
+net/crates/net/wire/src/stream_window.rs
+  s_77756dea984ca7::t_c851880b9df96a 46-50,344-352,357-393,397,400,403,409
+  s_77756dea984ca7::t_4bfd8e7dd90e45 499,502-510
+net/crates/net/src/adapter/net/mesh_rpc.rs
+  s_77756dea984ca7::t_ca5e6f04a634ed 2665-2674,2689-2691
+  s_77756dea984ca7::t_5c7455e20da921 7549,8170,8308,9199,9483,9487
+net/crates/net/leaf/src/session.rs
+  s_77756dea984ca7::t_615dde34acfb12 129,138
+net/crates/net/wire/src/session.rs
+  s_77756dea984ca7::t_a8fd41ae439496 846,4676,7689-7787
+  s_77756dea984ca7::t_c851880b9df96a 90-102,266-267,413,712-807,811-814,819-829,3189-3190,3624
+  s_77756dea984ca7::t_4bfd8e7dd90e45 35,810,815-818,840,3191-3192,3625,4652-4654,4658-4675
+  s_77756dea984ca7::t_4a8e18a04f855f 264-265,412,808-809,830-839,841-845
+  s_77756dea984ca7::t_cae66166058a42 847,4655-4657,4677
+net/crates/net/src/adapter/net/adapter_reliability.rs
+  s_77756dea984ca7::t_615dde34acfb12 249-251,381
+net/crates/net/sdk/examples/gpu_federation/federation.rs
+  s_77756dea984ca7::t_c5eba2e1cbe071 365,367,417,895
+  s_77756dea984ca7::t_dca1b81ddde468 16,364,366,373-378,412,418-419,430-435,572,931,970,977-982
+  s_77756dea984ca7::t_903211901933f8 983-984
+net/crates/net/src/adapter/net/cortex/rpc.rs
+  s_77756dea984ca7::t_615dde34acfb12 9322-9345,9347,9358-9368,9370-9372,9374,9428-9430,9433-9436,9447-9499
+net/crates/net/docs/SUBPROTOCOLS.md
+  s_77756dea984ca7::t_a8fd41ae439496 29-32
+net/crates/net/wire/src/lib.rs
+  s_77756dea984ca7::t_a8fd41ae439496 26
+net/crates/net/.config/nextest.toml
+  s_77756dea984ca7::t_8c5a801fe7319a 115-116,118
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_52b01bbf381074 1333-1335,3467-3468,5812-5813,32311-32312,36693-36705,36729-36738,38418,38502,38691-38694,38698,38711-38715,38735-38736,38798-38809,38811-38812,38816,38818,38823-38829,38832-38834,38854-38860,38866-38872,38885-38895,40602,52537-52541,68957-68960
+net/crates/net/tests/rtc_repairs.rs
+  s_77756dea984ca7::t_c7a92ab47880bf 2275-2279,2285,3863-3867
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ac42b9123a4d7ff221200d175d82932d9fd98816",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
