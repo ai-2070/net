@@ -1220,7 +1220,7 @@ impl OrgClient {
         if self.charge.is_some() {
             planes = vec![OrgSensedProjection::merged(planes)];
         }
-        let charges = self.charges(candidates);
+        let charges = self.charges(candidates, &planes);
         let charge = |id: u64| {
             let found = charges.iter().find(|(provider, _)| *provider == id);
             found.map_or(Duration::ZERO, |(_, charge)| *charge)
@@ -1252,7 +1252,11 @@ impl OrgClient {
     /// What choosing each candidate costs beyond its route and wait:
     /// [`OrgClient::charging`], and [`OrgClient::preferring`]'s head start,
     /// charged to everyone else because a cost cannot go below zero.
-    fn charges(&self, candidates: &[AuthorizedOrgCandidate]) -> Vec<(u64, Duration)> {
+    fn charges(
+        &self,
+        candidates: &[AuthorizedOrgCandidate],
+        planes: &[OrgSensedProjection],
+    ) -> Vec<(u64, Duration)> {
         candidates
             .iter()
             .map(|candidate| {
@@ -1261,6 +1265,11 @@ impl OrgClient {
                     charge(super::client::OrgProvider {
                         node_id,
                         organization: candidate.provider_owner_org,
+                        estimated_start: planes
+                            .iter()
+                            .flat_map(|plane| plane.rows())
+                            .find(|row| row.provider == node_id)
+                            .and_then(|row| row.estimated_start),
                     })
                 });
                 let forgone = match self.prefer {
@@ -1598,7 +1607,7 @@ impl OrgClient {
         if self.charge.is_some() {
             // Nothing is known of their waits, so the charge alone decides who
             // is left to spread over.
-            let charges = self.charges(candidates);
+            let charges = self.charges(candidates, &[]);
             let charge = |candidate: &AuthorizedOrgCandidate| {
                 let id = candidate.provider.node_id();
                 charges

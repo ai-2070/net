@@ -293,6 +293,41 @@ async fn a_partner_serves_its_own_members_and_ours_under_one_name() {
     assert_eq!(ours.served(), before + 1, "our site served only us");
 }
 
+/// Our idle site reads slowly and the partner's reads fast. A long prompt
+/// goes to the partner when what it saves there exceeds the price, and stays
+/// with us when it does not or when no price is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_prompt_goes_to_a_partner_that_is_worth_its_price() {
+    let mut specs = vec![site("ours", 2, 4), site("partner", 2, 4)];
+    specs[1].partner = true;
+    specs[1].tokens_per_sec = 400;
+    let federation = Federation::stand_up(specs, 1, true)
+        .await
+        .expect("stand up");
+    let ingress = &federation.ingresses[0];
+    ingress.call(MODEL, &request()).await.expect("call");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ms = Duration::from_millis;
+    for (conversation, price, tokens_in, expected) in [
+        (1, None, 4_000, "ours"),
+        (2, Some(ms(200)), 4_000, "partner"),
+        (3, Some(ms(200)), 100, "ours"),
+        (4, Some(ms(5_000)), 4_000, "ours"),
+    ] {
+        *ingress.partner_charge.lock() = price;
+        let request = InferRequest {
+            tokens_in,
+            tokens_out: 8,
+            conversation: Some(conversation),
+        };
+        let outcome = ingress.infer(MODEL, &request, 1, Duration::ZERO).await;
+        let site = outcome.expect("answered").site;
+        assert_eq!(site.as_deref(), Some(expected), "{price:?} {tokens_in}");
+        // Both idle again.
+        tokio::time::sleep(ms(500)).await;
+    }
+}
+
 /// A slow site next door and a fast one 100 ms away, both idle. A long prompt
 /// travels, because the fast site has it read a second sooner. A short one
 /// stays, because the trip costs more than it saves. Without placing, distance

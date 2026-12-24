@@ -385,8 +385,12 @@ What a federation of several organizations still lacks:
    opposite, that a partner's idle site beats our queue. It never did.)
    `OrgClient::charging` adds a price in time per provider and ranks all
    organizations together. Without it the order is unchanged.
-3. **Watching a partner.** `SensingClient::watch` is own-organization only, so
-   the placement of long prompts never considers a partner's site.
+3. **Placing long prompts at a partner. Done.** Placement read a sensing
+   watch, which is own-organization only. It is now a charge instead: the
+   closure sees each provider's `estimated_start`, so an idle site is charged
+   its reading time and a busy one the slowest reading time. A partner's price
+   is added in the same place. `SensingClient::watch` itself is still
+   own-organization only.
 
 **Stage 3 — docs. Done.**
 

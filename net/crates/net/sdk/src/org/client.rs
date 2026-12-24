@@ -830,6 +830,10 @@ pub struct OrgProvider {
     pub node_id: u64,
     /// The organization that owns it.
     pub organization: OrgId,
+    /// How long until it could start this call, by its own signed estimate.
+    /// `Some(ZERO)` is an idle provider. `None` when nothing current is known.
+    /// It is already part of the provider's cost, so do not charge it again.
+    pub estimated_start: Option<std::time::Duration>,
 }
 
 pub(crate) type ProviderCharge =
