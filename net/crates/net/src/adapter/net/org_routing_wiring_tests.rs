@@ -5189,8 +5189,17 @@ async fn an_installed_grants_expiry_colds_its_facts_with_zero_providers() {
     // Nothing below reads the slot or mutates scoped discovery. The only thing
     // that can retire this artifact is the actor waking on the deadline it
     // armed to.
+    //
+    // Bounded by the clock: the deadline is up to `LEAD` seconds away, and
+    // `until` counts polls, which can add up to less than that.
+    let give_up = std::time::Instant::now() + Duration::from_secs(LEAD + 10);
+    while f.node.routing_registry.next_artifact_deadline().is_some()
+        && std::time::Instant::now() < give_up
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
-        until(|| f.node.routing_registry.next_artifact_deadline().is_none()).await,
+        f.node.routing_registry.next_artifact_deadline().is_none(),
         "the actor must wake on its OWN deadline arm and retire the expired \
          artifact; a deadline still armed here means nothing consumed it"
     );
