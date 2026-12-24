@@ -748,15 +748,15 @@ fn stream_terminal_payload_maps_every_reason_byte_for_byte() {
     );
     assert_terminal(
         StreamTerminalReason::ServeHandleDropped,
-        RpcStatus::Cancelled,
+        RpcStatus::Internal,
         None,
-        b"server observed CANCEL during streaming handler execution",
+        b"the service stopped; the call may have run",
     );
     assert_terminal(
         StreamTerminalReason::SessionReplaced,
-        RpcStatus::Cancelled,
+        RpcStatus::Internal,
         None,
-        b"peer session replaced",
+        b"peer session replaced; the call may have run",
     );
     assert_terminal(
         StreamTerminalReason::Timeout,

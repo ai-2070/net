@@ -10,7 +10,8 @@
 //! * a short outage delays an answer and loses nothing;
 //! * a long one ends the open call with an error, and the service answers
 //!   again right after the link returns;
-//! * a dead host ends the open call long before its deadline.
+//! * a dead host ends the open call long before its deadline;
+//! * a host that shuts down says so, and does not blame the caller.
 
 #![cfg(all(feature = "net", feature = "cortex"))]
 
@@ -139,4 +140,18 @@ async fn a_dead_host_ends_the_open_call() {
     let (_, error) = drain(&mut answer, Duration::from_secs(20)).await;
     let error = error.expect("the call must not look complete");
     assert!(error.contains("stopped answering"), "{error}");
+}
+
+/// RED against a shutdown reported as the caller's own cancellation, which no
+/// retry policy tries again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_shuts_down_says_so() {
+    let (federation, mut answer, _) = streaming().await;
+    let site = federation.sites[0].node().node().clone();
+    net::adapter::Adapter::shutdown(site.as_ref())
+        .await
+        .expect("shut down");
+    let (_, error) = drain(&mut answer, Duration::from_secs(5)).await;
+    let error = error.expect("the call must not look complete");
+    assert!(error.contains("the service stopped"), "{error}");
 }

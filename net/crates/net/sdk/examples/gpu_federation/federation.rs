@@ -601,6 +601,10 @@ pub struct Site {
 }
 
 impl Site {
+    pub fn node(&self) -> &Mesh {
+        &self.mesh
+    }
+
     async fn stand_up(
         org: &Org,
         spec: SiteSpec,

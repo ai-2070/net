@@ -963,19 +963,21 @@ pub fn stream_terminal_payload(reason: &StreamTerminalReason) -> RpcResponsePayl
                 body: Bytes::from(message.clone()),
             }
         }
-        StreamTerminalReason::Cancelled | StreamTerminalReason::ServeHandleDropped => {
-            RpcResponsePayload {
-                status: RpcStatus::Cancelled,
-                headers: vec![],
-                body: Bytes::from_static(
-                    b"server observed CANCEL during streaming handler execution",
-                ),
-            }
-        }
-        StreamTerminalReason::SessionReplaced => RpcResponsePayload {
+        StreamTerminalReason::Cancelled => RpcResponsePayload {
             status: RpcStatus::Cancelled,
             headers: vec![],
-            body: Bytes::from_static(b"peer session replaced"),
+            body: Bytes::from_static(b"server observed CANCEL during streaming handler execution"),
+        },
+        // Not `Cancelled`: the caller asked for neither, and would not retry.
+        StreamTerminalReason::ServeHandleDropped => RpcResponsePayload {
+            status: RpcStatus::Internal,
+            headers: vec![],
+            body: Bytes::from_static(b"the service stopped; the call may have run"),
+        },
+        StreamTerminalReason::SessionReplaced => RpcResponsePayload {
+            status: RpcStatus::Internal,
+            headers: vec![],
+            body: Bytes::from_static(b"peer session replaced; the call may have run"),
         },
         StreamTerminalReason::Timeout => RpcResponsePayload {
             status: RpcStatus::Timeout,
