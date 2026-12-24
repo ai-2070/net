@@ -11,7 +11,8 @@
 //! * a long one ends the open call with an error, and the service answers
 //!   again right after the link returns;
 //! * a dead host ends the open call long before its deadline;
-//! * a host that shuts down says so, and does not blame the caller.
+//! * a host that shuts down says so, and does not blame the caller;
+//! * a dead host costs its next callers under two seconds, and none an error.
 
 #![cfg(all(feature = "net", feature = "cortex"))]
 
@@ -19,6 +20,7 @@
 #[allow(dead_code)]
 mod federation;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use federation::{Answer, Federation, InferEvent, InferRequest, ModelSpec, SiteSpec};
@@ -31,22 +33,8 @@ const TOKENS: u32 = 1_200;
 /// streaming long enough for the link's round trip to be measured. The
 /// provider gives up later on a link it knows nothing about.
 async fn streaming() -> (Federation, Answer, u32) {
-    let site = SiteSpec {
-        name: "a",
-        region: "far",
-        partner: false,
-        gpu: "H100",
-        slots: 8,
-        tokens_per_sec: 100,
-        queue: 8,
-        ready_within: Duration::from_secs(2),
-        models: vec![ModelSpec {
-            name: MODEL,
-            cold: None,
-        }],
-    };
     let apart = Duration::from_millis(20);
-    let federation = Federation::stand_up_apart(vec![site], &["here"], apart, true)
+    let federation = Federation::stand_up_apart(vec![site("a")], &["here"], apart, true)
         .await
         .expect("stand up");
     let mut answer = federation.ingresses[0]
@@ -62,6 +50,23 @@ async fn streaming() -> (Federation, Answer, u32) {
         }
     }
     (federation, answer, got)
+}
+
+fn site(name: &'static str) -> SiteSpec {
+    SiteSpec {
+        name,
+        region: "far",
+        partner: false,
+        gpu: "H100",
+        slots: 8,
+        tokens_per_sec: 100,
+        queue: 8,
+        ready_within: Duration::from_secs(2),
+        models: vec![ModelSpec {
+            name: MODEL,
+            cold: None,
+        }],
+    }
 }
 
 fn request(tokens_out: u32) -> InferRequest {
@@ -154,4 +159,52 @@ async fn a_host_that_shuts_down_says_so() {
     let (_, error) = drain(&mut answer, Duration::from_secs(5)).await;
     let error = error.expect("the call must not look complete");
     assert!(error.contains("the service stopped"), "{error}");
+}
+
+/// Two sites, and the one that was serving vanishes without a word. Its last
+/// readiness report stays valid for seconds, and the request stream to it then
+/// fails for good.
+///
+/// RED against choosing by the last report alone (up to 11 s to the first
+/// token), and against returning the failed send to the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_host_costs_the_next_callers_little() {
+    let apart = Duration::from_millis(20);
+    for conversation in [None, Some(1)] {
+        let sites = vec![site("a"), site("b")];
+        let federation = Federation::stand_up_apart(sites, &["here"], apart, true)
+            .await
+            .expect("stand up");
+        let federation = Arc::new(federation);
+        let request = InferRequest {
+            tokens_in: 3_000,
+            conversation,
+            ..request(8)
+        };
+        let ask = |federation: Arc<Federation>| {
+            let request = request.clone();
+            async move {
+                let backoff = Duration::from_millis(50);
+                let ingress = &federation.ingresses[0];
+                let outcome = ingress.infer(MODEL, &request, 5, backoff).await;
+                let outcome = outcome.expect("no error reaches the user");
+                (outcome.site.expect("served"), outcome.first_token)
+            }
+        };
+        let (dead, _) = ask(federation.clone()).await;
+        let gone = federation.sites.iter().find(|s| s.spec().name == dead);
+        federation.cut(gone.expect("a known site").node_id(), true);
+        // 9 s of requests: past the readiness window and the failed stream.
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..36 {
+            calls.spawn(ask(federation.clone()));
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        while let Some(answer) = calls.join_next().await {
+            let (site, first_token) = answer.expect("answered");
+            assert_ne!(site, dead);
+            let first_token = first_token.expect("begun");
+            assert!(first_token < Duration::from_secs(2), "{first_token:?}");
+        }
+    }
 }

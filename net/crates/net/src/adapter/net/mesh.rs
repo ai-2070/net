@@ -38823,6 +38823,7 @@ impl MeshNode {
                 for peer in peers.iter() {
                     let due = peer.value().session.collect_timed_out_retransmits();
                     if !due.is_empty() {
+                        peer.value().session.note_resend();
                         work.push((
                             peer.value().wire_route(local_id),
                             peer.value().session.clone(),
@@ -40788,6 +40789,14 @@ impl MeshNode {
                 }
             }
         });
+    }
+
+    /// Whether `peer` is leaving this node's packets unanswered
+    /// ([`NetSession::is_silent`]). `false` without a session.
+    pub fn peer_is_silent(&self, peer: u64) -> bool {
+        self.peers
+            .get(&peer)
+            .is_some_and(|peer| peer.session.is_silent())
     }
 
     /// The measured round trip to a peer this node has a session with.

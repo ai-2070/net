@@ -1051,6 +1051,9 @@ impl OrgClient {
                 // runs strictly BEFORE the final currentness comparison below,
                 // which still gates the mint.
                 let outcome = self.apply_sensed_order(capability, sensed, capture, &mut candidates);
+                // A provider that vanished keeps its last verdict until the
+                // sensing window ends, so one that answers nothing goes last.
+                candidates.sort_by_key(|c| self.node.peer_is_silent(c.provider.node_id()));
                 // Whenever sensing produced ANY verdict, the exact lane decides
                 // over the sensed order. That order already ranks near-tied
                 // viable providers by this node's open calls. Only a genuinely
@@ -1609,6 +1612,10 @@ impl OrgClient {
             .collect();
         if pool.is_empty() {
             return self.select_candidate(capability, candidates, considered);
+        }
+        let silent = |c: &&AuthorizedOrgCandidate| self.node.peer_is_silent(c.provider.node_id());
+        if !pool.iter().all(silent) {
+            pool.retain(|c| !silent(c));
         }
         if let Some((preferred, _)) = self.prefer {
             if let Some(candidate) = pool.iter().find(|c| c.provider.node_id() == preferred) {

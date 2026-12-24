@@ -1026,7 +1026,7 @@ impl Ingress {
 
     /// Place a request and return once an answer has begun. Until then it may
     /// be placed again, up to `attempts` times in all: after `Busy`, and after
-    /// a site that stopped or went quiet. That one may have done part of the
+    /// a site that stopped or answers nothing. That one may have done part of the
     /// work, which costs GPU time and changes no answer. Once an answer has
     /// begun it never is. `Err(busy)` in the inner result: the last attempt
     /// found a full site too.
@@ -1044,11 +1044,28 @@ impl Ingress {
             .filter(|_| self.prefers_home.load(Ordering::Relaxed))
             .and_then(|conversation| self.homes.lock().get(&conversation).copied());
         for attempt in 1..=attempts {
-            let mut stream = self
+            let opened = self
                 .client(model, request, home, &failed)
                 .call_streaming::<_, InferEvent>(&service(model), request)
-                .await?;
-            match stream.next().await {
+                .await;
+            let mut stream = match opened {
+                Ok(stream) => stream,
+                Err(OrgSdkError::Rpc(error)) if attempt < attempts && default_retryable(&error) => {
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let site = stream.provider_node_id();
+            let event = tokio::select! {
+                event = stream.next() => event,
+                () = self.gone(site, model), if attempt < attempts => {
+                    failed.push(site);
+                    home = home.filter(|home| home.site != site);
+                    continue;
+                }
+            };
+            match event {
                 Some(Ok(InferEvent::Busy { .. })) => {
                     busy += 1;
                     tokio::time::sleep(backoff).await;
@@ -1056,7 +1073,7 @@ impl Ingress {
                 Some(Ok(first)) => {
                     if let Some(conversation) = request.conversation {
                         let home = Home {
-                            site: stream.provider_node_id(),
+                            site,
                             tokens: request.tokens_in + request.tokens_out,
                         };
                         self.homes.lock().insert(conversation, home);
@@ -1071,7 +1088,6 @@ impl Ingress {
                 Some(Err(OrgSdkError::Rpc(error)))
                     if attempt < attempts && default_retryable(&error) =>
                 {
-                    let site = stream.provider_node_id();
                     failed.push(site);
                     home = home.filter(|home| home.site != site);
                 }
@@ -1080,6 +1096,19 @@ impl Ingress {
             }
         }
         Ok(Err(busy))
+    }
+
+    /// Resolves once `site` answers nothing and another site could take its
+    /// place. Never otherwise: a queue position is worth keeping through an
+    /// outage that everyone shares.
+    async fn gone(&self, site: u64, model: &str) {
+        let node = self.mesh.node();
+        let other = |id: &u64| {
+            *id != site && !node.peer_is_silent(*id) && self.announced_speed(*id, model).is_some()
+        };
+        while !(node.peer_is_silent(site) && self.sites.iter().any(other)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Serve one user request to the end.
