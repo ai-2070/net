@@ -962,7 +962,7 @@ before or after.
 | 136 | fix(sdk-ts): sweep the file persistStore writes to |  |
 | 146 | perf(redex): do not hold the file map while retention rewrites files |  |
 | 152 | perf(relay): send small frames over the relay's TCP streams at once |  |
-| 164 | fix(replication): back off and count refused candidacies | **The limit itself.** A node still replicates no more channels than its tags allow. Advertising candidacy outside the tag set changes what goes over the wire and needs a design |
+| 164 | fix(replication): back off and count refused candidacies | **The limit itself.** A node still replicates no more channels than its tags allow. Advertising candidacy outside the tag set changes what goes over the wire; proposed in [`REPLICA_CANDIDACY_ENTRIES_PLAN.md`](../plans/REPLICA_CANDIDACY_ENTRIES_PLAN.md) |
 | 165 | fix(net): acknowledge and retransmit on the point-to-point adapter | Both ends need it. `Light` and `Full` do the same. A batch cut short by a timeout has been sent in part |
 | 166 | fix(net): do not drop queued events by another shard's cursor | The shard count is not copied, so all shards still share one queue |
 | 168 | fix(relay): one stuck tunnel no longer stops sends to every peer |  |
