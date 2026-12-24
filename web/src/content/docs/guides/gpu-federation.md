@@ -88,7 +88,8 @@ withdraws the answer.
 
 ### Report an honest wait
 
-Callers rank ready sites by `estimated_start` plus the route to them. A site turning
+Callers rank ready sites by `estimated_start` plus the measured round trip to them,
+so a distant site is used only when the wait nearby is longer than the trip. A site turning
 ready or not ready reaches them at once, and so does an estimate that moved by 50 ms
 or more. Signal every scheduler change with `changed()`; smaller moves are held
 until the next two-second sample.
@@ -185,6 +186,7 @@ From `net/crates/net`:
 ```bash
 cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation
 cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation -- --uniform
+cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation -- --apart-ms 80
 ```
 
 Each run takes about 40 seconds. For the HTTP endpoint:

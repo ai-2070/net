@@ -242,6 +242,13 @@ node for it stream `ProviderUnknown { TemporarilyUnevaluable }`, which
 projects `Unknown`. "Targeted but cannot answer" beats both a false
 `Ready` and a global `NotReady`.
 
+The route estimate to a provider this node has a session with is a measured
+round trip: the node times the authenticated session probe (`0x0A03`) when the
+session opens and at each heartbeat, at most once a second, and smooths the
+samples. `MeshNode::direct_round_trip` reads it. Only a node with sensing on
+probes. Until the first reply, and toward a peer too old to answer, the estimate
+is a flat 50 ms.
+
 Two kinds of change are delivered at once instead of at the consumer's sample
 interval: a different status, and a start estimate that moved by 50 ms or more
 (`ESTIMATE_EDGE`) from what that consumer was last told. The cadence floor still

@@ -183,6 +183,8 @@ pub const UNKNOWN_ROUTE_ESTIMATE: Duration = Duration::from_secs(1);
 /// This node's route estimate toward `node_id` off the proximity
 /// graph — the §4.7 ranking key. The fallback ladder:
 ///
+/// 0. a MEASURED round trip to a direct peer (the session probe): what
+///    a request and the first of its answer spend on the way;
 /// 1. self → `Duration::ZERO`;
 /// 2. a MEASURED direct edge in either orientation
 ///    ([`ProximityGraph::edge_latency`], undirected view) — the
@@ -199,6 +201,9 @@ pub fn proximity_route_estimate(graph: &ProximityGraph, node_id: u64) -> Duratio
     let target = graph_node_id(node_id);
     if target == local {
         return Duration::ZERO;
+    }
+    if let Some(round_trip) = graph.direct_rtts.get(&target) {
+        return round_trip;
     }
     let out = graph.edge_latency(local, target);
     let back = graph.edge_latency(target, local);
@@ -589,6 +594,16 @@ mod tests {
         assert_eq!(
             proximity_route_estimate(&graph, 0x3),
             Duration::from_micros(2_000)
+        );
+        // Rung 0: a probed round trip outranks every sample above.
+        let now = std::time::Instant::now();
+        assert!(graph.direct_rtts.begin(graph_node_id(0x3), 1, 9, now));
+        graph
+            .direct_rtts
+            .reply(graph_node_id(0x3), 1, 9, now + Duration::from_millis(80));
+        assert_eq!(
+            proximity_route_estimate(&graph, 0x3),
+            Duration::from_millis(80)
         );
         // Rung 4: no direct edge, but a two-hop BFS path via 0x2.
         graph.test_insert_edge(graph_node_id(0x2), graph_node_id(0x4), 1_000);

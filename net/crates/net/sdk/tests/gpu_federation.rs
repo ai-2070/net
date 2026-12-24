@@ -9,6 +9,7 @@
 //! * a stream reaches a ready site, not the full one selection would take
 //!   without sensing;
 //! * of two ready sites, the lower estimated start wins;
+//! * a nearer site wins until its queue costs more than the trip;
 //! * a changed estimate reaches the ingress at once;
 //! * a site that queues past its own threshold is left at once;
 //! * a busy answer did no work, and a second call then succeeds;
@@ -23,7 +24,9 @@ mod federation;
 
 use std::time::{Duration, Instant};
 
-use federation::{Federation, InferEvent, InferRequest, ModelSpec, Scheduler, Site, SiteSpec};
+use federation::{
+    Federation, InferEvent, InferRequest, Ingress, ModelSpec, Scheduler, Site, SiteSpec,
+};
 
 const MODEL: &str = "small";
 const SETTLE: Duration = Duration::from_secs(10);
@@ -59,11 +62,15 @@ fn in_call_order(federation: &Federation) -> Vec<&Site> {
     sites
 }
 
-/// Wait until the ingress ranks exactly `wanted`, best first.
+/// Wait until the first ingress ranks exactly `wanted`, best first.
 async fn until_ranked(federation: &Federation, wanted: &[u64]) {
+    until_ingress_ranked(&federation.ingresses[0], wanted).await
+}
+
+async fn until_ingress_ranked(ingress: &Ingress, wanted: &[u64]) {
     let deadline = Instant::now() + SETTLE;
     loop {
-        let ranked = federation.ingresses[0].ranked(MODEL).expect("ranked");
+        let ranked = ingress.ranked(MODEL).expect("ranked");
         if ranked == wanted {
             return;
         }
@@ -147,6 +154,46 @@ async fn a_changed_estimate_reaches_the_ingress_at_once() {
         .await
         .expect("call");
     assert_eq!(answered_by(&events), sites[1].spec().name);
+}
+
+/// Two regions 160 ms apart, a site and an ingress in each. Each ingress calls
+/// its own region's site, so the two rank the same sites in opposite orders;
+/// a flat estimate for every direct peer would give both the same order. When
+/// the near site has to queue for longer than the trip takes, the far one is
+/// called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distance_is_measured_and_weighed_against_the_wait() {
+    let mut specs = vec![site("a", 1, 4), site("b", 1, 4)];
+    specs[0].region = "west";
+    specs[1].region = "east";
+    let apart = Duration::from_millis(160);
+    let federation = Federation::stand_up_apart(specs, &["west", "east"], apart, true)
+        .await
+        .expect("stand up");
+    for (index, ingress) in federation.ingresses.iter().enumerate() {
+        let (near, far) = (&federation.sites[index], &federation.sites[1 - index]);
+        let trip = |site: &Site| {
+            let node = ingress.node().node();
+            node.direct_round_trip(site.node_id()).expect("measured")
+        };
+        assert!(trip(near) < apart / 2, "near: {:?}", trip(near));
+        assert!(trip(far) >= apart, "far: {:?}", trip(far));
+        // Both before any call: a call makes its site busy for a moment, and
+        // that alone could produce the order the other ingress is waiting for.
+        until_ingress_ranked(ingress, &[near.node_id(), far.node_id()]).await;
+    }
+    for (index, ingress) in federation.ingresses.iter().enumerate() {
+        let events = ingress.call(MODEL, &request()).await.expect("call");
+        assert_eq!(answered_by(&events), federation.sites[index].spec().name);
+    }
+
+    // 1.5 s of work against a 0.16 s trip.
+    let (near, far) = (&federation.sites[0], &federation.sites[1]);
+    let ingress = &federation.ingresses[0];
+    near.occupy(MODEL, 150).expect("room");
+    until_ingress_ranked(ingress, &[far.node_id(), near.node_id()]).await;
+    let events = ingress.call(MODEL, &request()).await.expect("call");
+    assert_eq!(answered_by(&events), far.spec().name);
 }
 
 /// Requests queue behind a long one well inside the two-second start bound.

@@ -30504,6 +30504,7 @@ impl MeshNode {
         #[cfg(feature = "webrtc")]
         self.spawn_rtc_signal_engine();
         let heartbeat_handle = self.spawn_heartbeat_loop();
+        self.probe_new_direct_rtts();
         let stream_grant_drainer_handle = self.spawn_stream_grant_drainer_loop();
         let retransmit_handle = self.spawn_retransmit_loop();
         #[cfg(feature = "cortex")]
@@ -36483,13 +36484,28 @@ impl MeshNode {
         // (`apply_authoritative_grant` is monotonic so retransmits
         // eventually catch up — efficiency loss, not data loss).
         // NHS-02 incumbency probe: answer on the session it arrived on.
-        // An Ack needs no handling: it was authenticated on the probed
-        // session, and that is the answer the prober reads.
+        // For incumbency an Ack needs no handling: it was authenticated on
+        // the probed session, and that is the answer the prober reads. An Ack
+        // to a timed probe is a round-trip sample.
         if parsed.header.subprotocol_id == super::handshake_payload::SUBPROTOCOL_SESSION_PROBE {
             use super::handshake_payload::{decode_probe, ProbeKind};
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
-                if let Some((ProbeKind::Probe, nonce)) = decode_probe(&payload) {
+                let decoded = decode_probe(&payload);
+                if let Some((ProbeKind::Ack, nonce)) = decoded {
+                    let moved = ctx.proximity_graph.direct_rtts.reply(
+                        node_id_to_graph_id(from_node),
+                        session.session_id(),
+                        nonce,
+                        std::time::Instant::now(),
+                    );
+                    if moved {
+                        ctx.sensing_overlay_changed.send_modify(|generation| {
+                            *generation = generation.wrapping_add(1);
+                        });
+                    }
+                }
+                if let Some((ProbeKind::Probe, nonce)) = decoded {
                     let ctx = ctx.clone();
                     let session_id = session.session_id();
                     tokio::spawn(async move {
@@ -39096,6 +39112,16 @@ impl MeshNode {
                             let _ = sink.send_unless_stuck(&pw_bytes, peer_addr).await;
                         }
 
+                        // Round trips are timed on their own task: a slow
+                        // send must not hold up the sweeps below.
+                        if enable_sensing_coalescing {
+                            if let Some(node) =
+                                self_weak.get().and_then(std::sync::Weak::upgrade)
+                            {
+                                tokio::spawn(async move { node.probe_direct_rtts().await });
+                            }
+                        }
+
                         // A migration nobody answers ends here, or has its
                         // pending message repeated.
                         //
@@ -40550,6 +40576,90 @@ impl MeshNode {
         self.capability_version.load(Ordering::Relaxed)
     }
 
+    /// Time one probe to every peer that is due one
+    /// ([`direct_rtt`](super::behavior::direct_rtt)). Only sensing reads the
+    /// result, so a node without it sends nothing.
+    async fn probe_direct_rtts(&self) {
+        if !self.config.enable_sensing_coalescing {
+            return;
+        }
+        let rtts = &self.proximity_graph.direct_rtts;
+        rtts.retain(|id| self.peers.contains_key(&graph_id_to_node_id(id)));
+        let sessions: Vec<(u64, u64)> = self
+            .peers
+            .iter()
+            .filter(|entry| {
+                #[cfg(feature = "webrtc")]
+                if entry.value().admission.is_provisional() {
+                    return false;
+                }
+                !self.partition_filter.contains(&entry.value().addr())
+            })
+            .map(|entry| (*entry.key(), entry.value().session.session_id()))
+            .collect();
+        let ctx = self.dispatch_ctx();
+        for (peer, session_id) in sessions {
+            let mut nonce = [0u8; 8];
+            if getrandom::fill(&mut nonce).is_err() {
+                return;
+            }
+            let nonce = u64::from_le_bytes(nonce);
+            // Stamped per peer, right before its send.
+            let now = std::time::Instant::now();
+            if rtts.begin(node_id_to_graph_id(peer), session_id, nonce, now) {
+                Self::send_session_probe(
+                    &ctx,
+                    peer,
+                    session_id,
+                    super::handshake_payload::ProbeKind::Probe,
+                    nonce,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Measure new sessions now instead of at the next heartbeat. A few
+    /// rounds: the other side may not be reading its socket yet.
+    fn probe_new_direct_rtts(&self) {
+        if !self.config.enable_sensing_coalescing {
+            return;
+        }
+        let Some(node) = self.self_weak.get().cloned() else {
+            return;
+        };
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                {
+                    let Some(node) = node.upgrade() else {
+                        return;
+                    };
+                    node.probe_direct_rtts().await;
+                }
+                tokio::time::sleep(super::behavior::direct_rtt::PROBE_GAP).await;
+                let Some(node) = node.upgrade() else {
+                    return;
+                };
+                let rtts = &node.proximity_graph.direct_rtts;
+                if node
+                    .peers
+                    .iter()
+                    .all(|peer| rtts.get(&node_id_to_graph_id(*peer.key())).is_some())
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// The measured round trip to a peer this node has a session with.
+    /// `None` until one was measured, and always without sensing.
+    pub fn direct_round_trip(&self, peer: u64) -> Option<Duration> {
+        self.proximity_graph
+            .direct_rtts
+            .get(&node_id_to_graph_id(peer))
+    }
+
     /// RT-4: emit an event-triggered pingwave to all connected
     /// peers, rate-limited by `config.event_pingwave_min_gap`.
     /// Called on topology changes (session open, recovery, a
@@ -40571,6 +40681,9 @@ impl MeshNode {
             &self.partition_filter,
             resend,
         );
+        if resend {
+            self.probe_new_direct_rtts();
+        }
         // SI-6 review P1: every event-pingwave moment IS a discrete
         // topology change (session open, recovery, change-driven
         // announce) — scheduler-relevant route economics may have
