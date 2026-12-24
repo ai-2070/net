@@ -1,0 +1,33 @@
+net/crates/net/sdk/src/org/call.rs
+  s_77756dea984ca7::t_efa2ecaecf1588 1054-1056,1616-1618
+  s_77756dea984ca7::t_d38d9d790c6e56 1619
+net/crates/net/sdk/examples/gpu_federation/federation.rs
+  s_77756dea984ca7::t_efa2ecaecf1588 1029,1047,1050-1068,1076,1101-1111
+  s_77756dea984ca7::t_31a99da6322823 1112-1113
+net/crates/net/wire/src/session.rs
+  s_77756dea984ca7::t_3e7146a340909a 2964,5058-5086
+  s_77756dea984ca7::t_efa2ecaecf1588 137-140,192-194,407,2945-2963
+  s_77756dea984ca7::t_45295fa05cabd7 2965,5057
+net/crates/net/sdk/tests/rpc_outage.rs
+  s_77756dea984ca7::t_3e7146a340909a 184-192
+  s_77756dea984ca7::t_298325e90e2947 14-15,23,37,55-71,163-183,193-209
+  s_77756dea984ca7::t_e64c15882b68e7 210
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_e22bed92013eff 38826,40794-40801
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e1cdecd80e9b838fc653ae439a54ec327d8b2953",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
