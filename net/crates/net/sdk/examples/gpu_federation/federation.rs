@@ -29,12 +29,13 @@ use net_sdk::gang::{IslandRecord, UnitSet};
 use net_sdk::identity::Identity;
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_rpc::ServeHandle;
+use net_sdk::mesh_rpc_resilience::default_retryable;
 use net_sdk::org::types::{
     CapabilityAuthorityId, DispatcherScope, GrantRights, GrantTargetScope, NodeAuthority,
     OrgAudienceSecret, OrgCapabilityGrant, OrgDispatcherGrant, OrgKeypair, OrgMembershipCert,
     OwnerAudienceCredential,
 };
-use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgStream};
+use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgSdkError, OrgStream};
 use net_sdk::sensing::{
     next_incarnation, CapabilityId, EvaluationRequest, FileIncarnation, ReadinessEvaluation,
     ReadinessEvaluator, ReadinessRegistration, SensedViability, SensingQuery, SensingWatch,
@@ -934,7 +935,16 @@ impl Ingress {
     /// the fast sites are needed for the conversations they already hold, and
     /// sending every long prompt there made all of them worse
     /// (`model/model.py`).
-    fn client(&self, model: &str, request: &InferRequest, home: Option<Home>) -> OrgClient {
+    ///
+    /// A site that already `failed` this request is asked again only when no
+    /// other is left.
+    fn client(
+        &self,
+        model: &str,
+        request: &InferRequest,
+        home: Option<Home>,
+        failed: &[u64],
+    ) -> OrgClient {
         let price = *self.partner_charge.lock();
         let reads = if home.is_some() {
             &self.prefers_home
@@ -968,18 +978,22 @@ impl Ingress {
                 client = client.insisting();
             }
         }
-        if price.is_none() && reading.is_empty() {
+        if price.is_none() && reading.is_empty() && failed.is_empty() {
             return client;
         }
         let ours = client.acting_org();
         let price = price.unwrap_or(LAST_RESORT);
         let slowest = reading.values().max().copied().unwrap_or_default();
+        let failed = failed.to_vec();
         client.charging(move |site| {
-            let price = if site.organization == ours {
+            let mut price = if site.organization == ours {
                 Duration::ZERO
             } else {
                 price
             };
+            if failed.contains(&site.node_id) {
+                price += 2 * LAST_RESORT;
+            }
             if home.is_some_and(|home| home.site == site.node_id) {
                 return price;
             }
@@ -1000,7 +1014,7 @@ impl Ingress {
         request: &InferRequest,
     ) -> Result<Vec<InferEvent>, Error> {
         let mut stream = self
-            .client(model, request, None)
+            .client(model, request, None, &[])
             .call_streaming::<_, InferEvent>(&service(model), request)
             .await?;
         let mut events = Vec::new();
@@ -1010,10 +1024,12 @@ impl Ingress {
         Ok(events)
     }
 
-    /// Place a request and return once an answer has begun. A `Busy` answer
-    /// means no work was done, so the request may be placed again; once an
-    /// answer has begun it never is. `Err(busy)` in the inner result: every
-    /// attempt found a full site.
+    /// Place a request and return once an answer has begun. Until then it may
+    /// be placed again, up to `attempts` times in all: after `Busy`, and after
+    /// a site that stopped or went quiet. That one may have done part of the
+    /// work, which costs GPU time and changes no answer. Once an answer has
+    /// begun it never is. `Err(busy)` in the inner result: the last attempt
+    /// found a full site too.
     pub async fn open(
         &self,
         model: &str,
@@ -1022,13 +1038,14 @@ impl Ingress {
         backoff: Duration,
     ) -> Result<Result<Answer, u32>, Error> {
         let mut busy = 0;
-        let home = request
+        let mut failed = Vec::new();
+        let mut home = request
             .conversation
             .filter(|_| self.prefers_home.load(Ordering::Relaxed))
             .and_then(|conversation| self.homes.lock().get(&conversation).copied());
-        let client = self.client(model, request, home);
-        while busy < attempts {
-            let mut stream = client
+        for attempt in 1..=attempts {
+            let mut stream = self
+                .client(model, request, home, &failed)
                 .call_streaming::<_, InferEvent>(&service(model), request)
                 .await?;
             match stream.next().await {
@@ -1050,6 +1067,13 @@ impl Ingress {
                         busy,
                         done: false,
                     }));
+                }
+                Some(Err(OrgSdkError::Rpc(error)))
+                    if attempt < attempts && default_retryable(&error) =>
+                {
+                    let site = stream.provider_node_id();
+                    failed.push(site);
+                    home = home.filter(|home| home.site != site);
                 }
                 Some(Err(error)) => return Err(error.into()),
                 None => return Err(INCOMPLETE.into()),

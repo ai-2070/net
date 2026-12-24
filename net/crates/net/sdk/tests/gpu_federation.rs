@@ -367,6 +367,40 @@ async fn a_conversation_leaves_a_site_that_is_not_ready_only_for_an_idle_one() {
     }
 }
 
+/// A site shuts down with a request in its queue. No token was sent, so the
+/// ingress places the request again and the user sees only a delay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_request_moves_on_when_its_site_shuts_down() {
+    let ms = Duration::from_millis;
+    for (attempts, served_by) in [(1, None), (3, Some("b"))] {
+        let federation = Federation::stand_up(vec![site("a", 1, 4), site("b", 1, 4)], 1, true)
+            .await
+            .expect("stand up");
+        // 1 s of work at a, 1.6 s at b: the request queues at a.
+        federation.sites[0].occupy(MODEL, 100).expect("idle");
+        federation.sites[1].occupy(MODEL, 160).expect("idle");
+        tokio::time::sleep(ms(300)).await;
+        let request = InferRequest {
+            tokens_in: 1,
+            tokens_out: 8,
+            conversation: None,
+        };
+        let stop = async {
+            tokio::time::sleep(ms(300)).await;
+            assert_eq!(federation.sites[0].scheduler().peak_waiting(), 1);
+            let a = federation.sites[0].node().node();
+            net::adapter::Adapter::shutdown(a.as_ref()).await
+        };
+        let ask = federation.ingresses[0].infer(MODEL, &request, attempts, ms(50));
+        let (stopped, outcome) = tokio::join!(stop, ask);
+        stopped.expect("shut down");
+        assert_eq!(
+            outcome.ok().and_then(|outcome| outcome.site).as_deref(),
+            served_by
+        );
+    }
+}
+
 /// A slow site next door and a fast one 100 ms away, both idle. A long prompt
 /// travels, because the fast site has it read a second sooner. A short one
 /// stays, because the trip costs more than it saves. Without placing, distance
