@@ -1,0 +1,45 @@
+net/crates/net/sdk/tests/gpu_federation.rs
+  s_77756dea984ca7::t_e6329aacf4a527 12,109,127-144,147
+  s_77756dea984ca7::t_1af48cc5399f87 145-146,148-151
+net/crates/net/src/adapter/net/behavior/sensing/delivery.rs
+  s_77756dea984ca7::t_d01d37322ac300 12-14,53-90,164-170,208,292,299,317-319,364,367,407,722-747,749-761
+  s_77756dea984ca7::t_e6329aacf4a527 748
+  s_77756dea984ca7::t_6288c320ab29c8 762
+net/crates/net/src/adapter/net/behavior/sensing/mod.rs
+  s_77756dea984ca7::t_e6329aacf4a527 128-130
+docs/internal/plans/GPU_FEDERATION_PLAN.md
+  s_77756dea984ca7::t_59192d5992b861 96-97,236,261-289
+net/crates/net/docs/SENSING.md
+  s_77756dea984ca7::t_59192d5992b861 245-249
+net/crates/net/sdk/examples/gpu_federation/federation.rs
+  s_77756dea984ca7::t_e6329aacf4a527 122-124,476-478,480
+  s_77756dea984ca7::t_aa27ee20ae620e 473-475,479
+  s_77756dea984ca7::t_616eec842666cd 481-482
+net/crates/net/sdk/examples/gpu_federation/main.rs
+  s_77756dea984ca7::t_e6329aacf4a527 11-12,14,187-189,191-192,346,351,357
+  s_77756dea984ca7::t_aa27ee20ae620e 166,186,190,193,215,347,358
+net/crates/net/examples/gpu-federation/src/main.rs
+  s_77756dea984ca7::t_e6329aacf4a527 9,24
+net/crates/net/src/adapter/net/behavior/sensing/wire.rs
+  s_77756dea984ca7::t_e6329aacf4a527 60,248-255
+web/src/content/docs/guides/gpu-federation.md
+  s_77756dea984ca7::t_59192d5992b861 70,89,91-99,145-147,151-152,154-156,158-159
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_66bd9bd302769b 8389-8391,8396,19354,39458,44455,45254-45256,45311,45316,45319
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7afc6ed08527ef31af78d3fa42299d71da735971",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
