@@ -32,6 +32,7 @@ use crate::reliability::{
     StreamMode,
 };
 use crate::stream::{DEFAULT_STREAM_WINDOW_BYTES, LARGEST_STREAM_WINDOW_BYTES};
+use crate::stream_window::{StreamReset, StreamResetAck};
 
 /// How long a **fire-and-forget** stream's send credit may make no
 /// progress, with bytes outstanding, before those bytes are written off
@@ -85,6 +86,19 @@ struct ClosedTxTails {
     order: std::collections::VecDeque<u64>,
     evicted: u64,
 }
+
+/// A [`StreamReset`] waiting for its acknowledgement.
+#[derive(Debug, Clone, Copy)]
+struct UnackedReset {
+    resume_at: u64,
+    due: Instant,
+    gap: Duration,
+}
+
+/// The wait before a reset is sent a second time; it doubles up to
+/// [`RESET_REPEAT_MAX`]. A link that comes back is found within the latter.
+const RESET_REPEAT: Duration = Duration::from_millis(100);
+const RESET_REPEAT_MAX: Duration = Duration::from_millis(500);
 
 /// Why a stream ended terminally on one side — the
 /// [`NetSession::take_stream_terminals`] record a consumer is told once.
@@ -247,6 +261,10 @@ pub struct NetSession {
     /// non-feedback frames are refused. Cleared by the peer's
     /// `StreamReset` — the fresh receive half the latch waits for.
     recv_failed: parking_lot::Mutex<std::collections::HashSet<u64>>,
+    /// Acknowledgements owed to the peer for its resets.
+    reset_acks: parking_lot::Mutex<Vec<StreamResetAck>>,
+    /// Resets the peer has not acknowledged yet, by stream.
+    unacked_resets: parking_lot::Mutex<std::collections::HashMap<u64, UnackedReset>>,
     /// Entries across both latches, so the per-packet checks cost one
     /// relaxed load while nothing is latched.
     latched: AtomicUsize,
@@ -391,6 +409,8 @@ impl NetSession {
             recv_failed: parking_lot::Mutex::new(std::collections::HashSet::new()),
             latched: AtomicUsize::new(0),
             stream_terminals: parking_lot::Mutex::new(Vec::new()),
+            reset_acks: parking_lot::Mutex::new(Vec::new()),
+            unacked_resets: parking_lot::Mutex::new(std::collections::HashMap::new()),
             closed_tx: parking_lot::Mutex::new(ClosedTxTails::default()),
             control_tx_seq: AtomicU64::new(0),
             cached_node_id: AtomicU64::new(0),
@@ -687,6 +707,142 @@ impl NetSession {
     #[inline]
     pub fn is_recv_failed(&self, stream_id: u64) -> bool {
         self.latched.load(Ordering::Acquire) != 0 && self.recv_failed.lock().contains(&stream_id)
+    }
+
+    /// The first sequence `stream_id` may still send: where a receiver that
+    /// lost what came before continues.
+    fn next_tx_seq(&self, stream_id: u64) -> u64 {
+        if let Some(state) = self.streams.get(&stream_id) {
+            return state.tail().next_seq;
+        }
+        self.closed_tx
+            .lock()
+            .tails
+            .get(&stream_id)
+            .map_or(0, |tail| tail.next_seq)
+    }
+
+    /// The reset that says this side gave up on what it sent on `stream_id`
+    /// so far. Call it once admission refuses the stream, so that no sequence
+    /// is handed out after the one it names.
+    pub fn stream_reset(&self, stream_id: u64) -> StreamReset {
+        StreamReset {
+            stream_id,
+            resume_at: self.next_tx_seq(stream_id),
+        }
+    }
+
+    /// Send the peer [`Self::stream_reset`] until it acknowledges: from now
+    /// on [`Self::take_due_resets`] hands it out.
+    pub fn begin_stream_reset(&self, stream_id: u64) {
+        let resume_at = self.next_tx_seq(stream_id);
+        self.unacked_resets.lock().insert(
+            stream_id,
+            UnackedReset {
+                resume_at,
+                due: SystemClock::now(),
+                gap: RESET_REPEAT,
+            },
+        );
+    }
+
+    /// The resets to send now, first copies and repeats alike.
+    pub fn take_due_resets(&self) -> Vec<StreamReset> {
+        let mut unacked = self.unacked_resets.lock();
+        if unacked.is_empty() {
+            return Vec::new();
+        }
+        let now = SystemClock::now();
+        unacked
+            .iter_mut()
+            .filter(|(_, reset)| now >= reset.due)
+            .map(|(&stream_id, reset)| {
+                reset.due = now + reset.gap;
+                reset.gap = (reset.gap * 2).min(RESET_REPEAT_MAX);
+                StreamReset {
+                    stream_id,
+                    resume_at: reset.resume_at,
+                }
+            })
+            .collect()
+    }
+
+    /// The peer applied a reset. A stream opened with
+    /// [`Self::resume_after_reset`] sends again from here; any other stays
+    /// failed for this session (WIRE-12). An acknowledgement of anything but
+    /// the reset awaited is ignored.
+    pub fn on_stream_reset_ack(&self, ack: StreamResetAck) {
+        {
+            let mut unacked = self.unacked_resets.lock();
+            if unacked
+                .get(&ack.stream_id)
+                .is_none_or(|reset| reset.resume_at != ack.resume_at)
+            {
+                return;
+            }
+            unacked.remove(&ack.stream_id);
+        }
+        let Some(state) = self.streams.get(&ack.stream_id) else {
+            return;
+        };
+        if !state.resumes.load(Ordering::Acquire) {
+            return;
+        }
+        state.resume_send();
+        if self.send_failed.lock().remove(&ack.stream_id) {
+            self.latched.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Let `stream_id` go on after a failure instead of staying failed for the
+    /// session. For streams that carry independent messages of many calls,
+    /// where one lost stretch must not cost every later one. Whoever reads
+    /// such a stream has to be told what a reset lost.
+    pub fn resume_after_reset(&self, stream_id: u64) {
+        if let Some(state) = self.streams.get(&stream_id) {
+            state.resumes.store(true, Ordering::Release);
+        }
+    }
+
+    /// The peer gave up on everything below `reset.resume_at`: continue
+    /// there, without touching what this side sends. Every copy is owed an
+    /// acknowledgement ([`Self::take_reset_acks`]). Returns whether this
+    /// reset is new, which a repeat of the last one is not.
+    pub fn apply_stream_reset(&self, reset: StreamReset) -> bool {
+        // Created if unknown: every packet of a new stream may be what was
+        // lost, and a receiver starting at zero would ask for them forever.
+        let state = self.get_or_create_stream_for_packet(reset.stream_id, true, None);
+        // Not "did that skip anything": a sender can give up right after all
+        // it sent has arrived, and its reader still has to be told.
+        let new = state.rx_reset_at.swap(reset.resume_at, Ordering::AcqRel) != reset.resume_at;
+        if state.with_reliability(|r| r.concede_rx_below(reset.resume_at)) {
+            state.end_rx_lifetime_at(reset.resume_at);
+            let discarded = self.forget_in_order_hold(&state);
+            if discarded > 0 {
+                tracing::warn!(
+                    stream_id = format!("{:#x}", reset.stream_id),
+                    discarded,
+                    "stream reset: the sender gave up on a gap, so arrivals held \
+                     behind it can never be delivered in order"
+                );
+            }
+        }
+        drop(state);
+        self.clear_recv_failed(reset.stream_id);
+        let ack = StreamResetAck {
+            stream_id: reset.stream_id,
+            resume_at: reset.resume_at,
+        };
+        let mut owed = self.reset_acks.lock();
+        if !owed.contains(&ack) {
+            owed.push(ack);
+        }
+        new
+    }
+
+    /// The acknowledgements to send the peer now.
+    pub fn take_reset_acks(&self) -> Vec<StreamResetAck> {
+        std::mem::take(&mut *self.reset_acks.lock())
     }
 
     /// Take the latch transitions not yet reported: each stream and cause
@@ -3030,6 +3186,10 @@ pub struct StreamState {
     /// `tx_credit_remaining + (tx_bytes_sent - max_consumed_seen)
     /// == tx_window + overdraft`.
     overdraft: AtomicU64,
+    /// See [`NetSession::resume_after_reset`].
+    resumes: AtomicBool,
+    /// `resume_at` of the last reset the peer sent; `u64::MAX` before any.
+    rx_reset_at: AtomicU64,
     /// A successor's unresolved continuation (RPC-04): `Some` from
     /// [`Self::continue_from`] until the first grant that names this
     /// lifetime tells a receiver that kept its stream from a fresh one.
@@ -3461,6 +3621,8 @@ impl StreamState {
             tx_bytes_sent: AtomicU64::new(0),
             max_consumed_seen: AtomicU64::new(0),
             overdraft: AtomicU64::new(0),
+            resumes: AtomicBool::new(false),
+            rx_reset_at: AtomicU64::new(u64::MAX),
             continued: parking_lot::Mutex::new(None),
             tx_written_off: AtomicU64::new(0),
             tx_reclaim_checkpoint: parking_lot::Mutex::new(ReclaimCheckpoint {
@@ -4485,6 +4647,32 @@ impl StreamState {
     pub fn reset_rx_seq(&self) {
         self.touch();
         self.rx_seq.store(0, Ordering::Relaxed);
+    }
+
+    /// The peer's reset named `boundary`: its reliable sequences start there.
+    pub fn end_rx_lifetime_at(&self, boundary: u64) {
+        self.touch();
+        // Nothing below the boundary is coming any more.
+        self.rx_seq
+            .store(boundary.saturating_sub(1), Ordering::Relaxed);
+        self.rx_mode_boundary.store(boundary, Ordering::Release);
+        self.rx_boundary_signalled.store(true, Ordering::Release);
+    }
+
+    /// The send half goes on after an acknowledged reset. What was sent and
+    /// not reported consumed is written off, so the receiver's later totals,
+    /// which never count it, still open the window fully.
+    fn resume_send(&self) {
+        // Admissions spend credit under this lock.
+        let mut reliability = self.reliability.lock();
+        reliability.resume_send();
+        let sent = self.tx_bytes_sent.load(Ordering::Acquire);
+        let seen = self.max_consumed_seen.swap(sent, Ordering::AcqRel);
+        self.tx_written_off
+            .fetch_add(sent.saturating_sub(seen), Ordering::AcqRel);
+        self.overdraft.store(0, Ordering::Release);
+        self.tx_credit_remaining
+            .store(self.tx_window(), Ordering::Release);
     }
 
     /// End the RECEIVE lifetime this stream has been tracking: drop
@@ -7496,6 +7684,105 @@ mod tests {
             fragment: None,
             header: None,
         })
+    }
+
+    /// A failed send half that resumes: refused until the peer acknowledges
+    /// exactly the reset it was sent, then open at the sequence the reset
+    /// named, with a full window. A stream not marked for it stays failed.
+    #[test]
+    fn an_acknowledged_reset_reopens_only_a_resuming_stream() {
+        for resumes in [true, false] {
+            let (session, _) = admission_session(31, true, 1000);
+            if resumes {
+                session.resume_after_reset(31);
+            }
+            // Three packets, 900 of the window's 1000 bytes, then the give-up.
+            for _ in 0..3 {
+                drop(admit(&session, request(31, 1, 300, true)));
+            }
+            let next = session.next_tx_seq(31);
+            session.latch_send_failed(31);
+            session.begin_stream_reset(31);
+            let refused = || {
+                matches!(
+                    session.admit_tx(request(31, 1, 100, true)),
+                    TxAdmission::SendFailed
+                )
+            };
+            assert!(refused());
+
+            let sent = session.take_due_resets();
+            assert_eq!(
+                sent,
+                [StreamReset {
+                    stream_id: 31,
+                    resume_at: next
+                }]
+            );
+            assert!(session.take_due_resets().is_empty(), "paced");
+            std::thread::sleep(RESET_REPEAT + Duration::from_millis(20));
+            assert_eq!(session.take_due_resets(), sent, "and repeated");
+
+            let ack = |resume_at| StreamResetAck {
+                stream_id: 31,
+                resume_at,
+            };
+            session.on_stream_reset_ack(ack(next + 1));
+            assert!(refused(), "an acknowledgement of something else");
+            session.on_stream_reset_ack(ack(next));
+            std::thread::sleep(RESET_REPEAT_MAX + Duration::from_millis(20));
+            assert!(session.take_due_resets().is_empty(), "no more repeats");
+            if resumes {
+                let ticket = admit(&session, request(31, 1, 1000, true));
+                assert_eq!(ticket.seq(), next, "the same sequence space");
+            } else {
+                assert!(refused(), "WIRE-12 stands for every other stream");
+            }
+        }
+    }
+
+    /// The receiving side: a reset moves the cursor, a repeat is acknowledged
+    /// and changes nothing, and what the sender sent before it is a duplicate.
+    #[test]
+    fn a_reset_is_applied_once_and_acknowledged_every_time() {
+        let (session, _) = admission_session(32, true, 1000);
+        let reset = |resume_at| StreamReset {
+            stream_id: 32,
+            resume_at,
+        };
+        let acked = |session: &NetSession| {
+            let acks = session.take_reset_acks();
+            acks.iter().map(|ack| ack.resume_at).collect::<Vec<_>>()
+        };
+        assert!(session.apply_stream_reset(reset(5)));
+        assert_eq!(acked(&session), [5]);
+        let cursor = || {
+            session
+                .try_stream(32)
+                .unwrap()
+                .with_reliability(|r| r.rx_ack_seq())
+        };
+        assert_eq!(cursor(), 5);
+
+        let accepts = |seq| {
+            session
+                .try_stream(32)
+                .unwrap()
+                .with_reliability(|r| r.on_receive(seq))
+        };
+        assert!(!accepts(4), "late, from before the reset");
+        assert!(accepts(5));
+        assert!(!session.apply_stream_reset(reset(5)), "a repeat");
+        assert_eq!(acked(&session), [5], "is acknowledged");
+        assert_eq!(cursor(), 6, "and moves nothing back");
+
+        // All that was sent arrived, and the sender gave up all the same.
+        assert!(session.apply_stream_reset(reset(6)), "still news");
+        // On a stream this side has never seen, everything was lost.
+        assert!(session.apply_stream_reset(StreamReset {
+            stream_id: 33,
+            resume_at: 9
+        }));
     }
 
     /// R5-N1 / R4-1 (send side): one send owns a CONTIGUOUS sequence range,

@@ -55,7 +55,7 @@ use net_wire::cap_part::{
 use net_wire::channel::membership::{self, AckReason, MembershipMsg};
 use net_wire::route_codec::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use net_wire::stream_window::{
-    StreamReset, StreamWindow, SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET,
+    StreamWindow, SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_RESET_ACK,
     SUBPROTOCOL_STREAM_WINDOW,
 };
 
@@ -1946,16 +1946,23 @@ impl LeafNode {
                 .collect();
             let origin = self.identity.origin_hash();
             for stream_id in &failed {
+                session.wire().begin_stream_reset(*stream_id);
+            }
+            // The first copy of a reset, and repeats until the peer
+            // acknowledges it: it is sent because the link is down.
+            let resets = session.wire().take_due_resets().into_iter();
+            let acks = session.wire().take_reset_acks().into_iter();
+            let control = resets
+                .map(|reset| (SUBPROTOCOL_STREAM_RESET, reset.encode()))
+                .chain(acks.map(|ack| (SUBPROTOCOL_STREAM_RESET_ACK, ack.encode())));
+            for (subprotocol, event) in control {
                 if let Ok(packets) = session.build_packets(
                     net_wire::session::CONTROL_STREAM_ID,
-                    SUBPROTOCOL_STREAM_RESET,
+                    subprotocol,
                     0,
                     origin,
                     false,
-                    &StreamReset {
-                        stream_id: *stream_id,
-                    }
-                    .encode(),
+                    &event,
                 ) {
                     queued.extend(packets);
                 }
@@ -4389,6 +4396,11 @@ impl LeafNode {
                     self.outbound.push_back(Outbound { peer, packet });
                 }
             }
+            Decoded::StreamResetAck(ack) => {
+                if let Some(session) = self.sessions.get(peer) {
+                    session.wire().on_stream_reset_ack(ack);
+                }
+            }
             Decoded::StreamReset(reset) => {
                 // The peer's send half gave up: nothing else is
                 // coming under the sequences it was using, and it
@@ -4414,7 +4426,10 @@ impl LeafNode {
                 // groups belong to no stream at all.
                 if let Some(session) = self.sessions.get(peer) {
                     let incarnation = session.incarnation();
-                    session.wire().reset_rx_stream(reset.stream_id);
+                    if !session.wire().apply_stream_reset(reset) {
+                        // A repeat: acknowledged again, and nothing else.
+                        return;
+                    }
                     self.rx_streams.remove(&(incarnation, reset.stream_id));
                     self.reassembler
                         .retire_stream(incarnation, reset.stream_id, &self.counters);
@@ -7548,7 +7563,11 @@ mod tests {
             SUBPROTOCOL_STREAM_RESET,
             0,
             false,
-            &StreamReset { stream_id: STREAM }.encode(),
+            &net_wire::stream_window::StreamReset {
+                stream_id: STREAM,
+                resume_at: 1,
+            }
+            .encode(),
         );
         node.on_datagram(ANCHOR, reset, clock::now());
         assert_eq!(

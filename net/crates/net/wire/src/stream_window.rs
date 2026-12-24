@@ -43,8 +43,11 @@ pub const SUBPROTOCOL_STREAM_RESET: u16 = 0x0B02;
 /// receivers accept unconditionally.
 pub const SUBPROTOCOL_STREAM_ACK: u16 = 0x0B03;
 
-/// Fixed wire size of a [`StreamReset`] in bytes.
-pub const STREAM_RESET_SIZE: usize = 8;
+/// Subprotocol ID for a receiver → sender [`StreamResetAck`].
+pub const SUBPROTOCOL_STREAM_RESET_ACK: u16 = 0x0B04;
+
+/// Fixed wire size of a [`StreamReset`] and a [`StreamResetAck`] in bytes.
+pub const STREAM_RESET_SIZE: usize = 16;
 
 /// Fixed wire size in bytes (`stream_id` + `total_consumed` + `ack_seq`).
 pub const STREAM_WINDOW_SIZE: usize = 24;
@@ -338,27 +341,72 @@ impl StreamAckRanges {
     }
 }
 
-/// Sender → receiver stream reset (H-3). Names a stream the sender has
-/// given up retransmitting; the receiver fails any pending read on it.
+/// Sender → receiver stream reset (H-3). The sender has given up on
+/// everything below `resume_at`; the receiver fails any pending read on the
+/// stream and continues from there.
+///
+/// A sender gives up because the link is down, so the first copy is usually
+/// lost with it. It therefore repeats the reset until a [`StreamResetAck`]
+/// comes back. Naming the sequence is what makes a repeat harmless: a receiver
+/// already at or past it changes nothing, and packets from before the failure
+/// that arrive late fall below it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamReset {
     /// Stream the reset applies to.
     pub stream_id: u64,
+    /// The first sequence the sender may still send.
+    pub resume_at: u64,
+}
+
+/// Receiver → sender: the [`StreamReset`] with these fields was applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamResetAck {
+    /// Stream that was reset.
+    pub stream_id: u64,
+    /// The reset's own `resume_at`.
+    pub resume_at: u64,
+}
+
+fn encode_pair(first: u64, second: u64) -> [u8; STREAM_RESET_SIZE] {
+    let mut out = [0u8; STREAM_RESET_SIZE];
+    out[..8].copy_from_slice(&first.to_le_bytes());
+    out[8..].copy_from_slice(&second.to_le_bytes());
+    out
+}
+
+impl StreamResetAck {
+    /// Encode to a fixed 16-byte buffer.
+    pub fn encode(&self) -> [u8; STREAM_RESET_SIZE] {
+        encode_pair(self.stream_id, self.resume_at)
+    }
+
+    /// Decode a 16-byte message. Errors on truncated / oversize input.
+    pub fn decode(data: &[u8]) -> Result<Self, StreamWindowCodecError> {
+        let StreamReset {
+            stream_id,
+            resume_at,
+        } = StreamReset::decode(data)?;
+        Ok(Self {
+            stream_id,
+            resume_at,
+        })
+    }
 }
 
 impl StreamReset {
-    /// Encode to a fixed 8-byte buffer.
+    /// Encode to a fixed 16-byte buffer.
     #[inline]
     pub fn encode(&self) -> [u8; STREAM_RESET_SIZE] {
-        self.stream_id.to_le_bytes()
+        encode_pair(self.stream_id, self.resume_at)
     }
 
-    /// Decode an 8-byte message. Errors on truncated / oversize input.
+    /// Decode a 16-byte message. Errors on truncated / oversize input.
     pub fn decode(data: &[u8]) -> Result<Self, StreamWindowCodecError> {
         require_exact_len(data, STREAM_RESET_SIZE)?;
         let mut cur = std::io::Cursor::new(data);
         Ok(Self {
             stream_id: cur.get_u64_le(),
+            resume_at: cur.get_u64_le(),
         })
     }
 }
@@ -448,8 +496,18 @@ mod tests {
     fn stream_reset_round_trip() {
         let msg = StreamReset {
             stream_id: 0x2000_0000_0000_0001,
+            resume_at: 77,
         };
         assert_eq!(StreamReset::decode(&msg.encode()).unwrap(), msg);
+        let ack = StreamResetAck {
+            stream_id: msg.stream_id,
+            resume_at: msg.resume_at,
+        };
+        assert_eq!(StreamResetAck::decode(&ack.encode()).unwrap(), ack);
+        assert!(
+            StreamReset::decode(&msg.encode()[..8]).is_err(),
+            "the form without a sequence is refused, not read as zero"
+        );
     }
 
     // ── StreamAckRanges (R-1) ────────────────────────────────────

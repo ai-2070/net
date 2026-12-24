@@ -23,7 +23,7 @@
 //! - [`route_hop`] — the authenticated route-hop envelope.
 //! - [`channel`], [`stream_window`] — the wire-level subprotocol
 //!   codecs §7 assigns to this crate: channel naming and the
-//!   `0x0A00` membership messages, and the `0x0B00`–`0x0B03` stream
+//!   `0x0A00` membership messages, and the `0x0B00`–`0x0B04` stream
 //!   credit / NACK / reset / SACK messages. Moved out of the core in
 //!   Stage 5, when the leaf dispatcher became their second consumer;
 //!   the core re-exports both under their previous paths.

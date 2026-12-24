@@ -126,7 +126,7 @@ pub fn event_frame_bytes(events: &[Bytes]) -> usize {
     events.iter().map(|e| EventFrame::LEN_SIZE + e.len()).sum()
 }
 
-/// Whether `subprotocol_id` is one of the four stream-control
+/// Whether `subprotocol_id` is one of the five stream-control
 /// messages — the credit and reliability feedback loop itself.
 #[inline]
 pub fn is_stream_control(subprotocol_id: u16) -> bool {
@@ -135,6 +135,7 @@ pub fn is_stream_control(subprotocol_id: u16) -> bool {
         SUBPROTOCOL_STREAM_WINDOW
             | SUBPROTOCOL_STREAM_NACK
             | SUBPROTOCOL_STREAM_RESET
+            | net_wire::stream_window::SUBPROTOCOL_STREAM_RESET_ACK
             | SUBPROTOCOL_STREAM_ACK
     )
 }

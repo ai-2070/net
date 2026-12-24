@@ -26,6 +26,10 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0A02` | Subnet admission (`SUBPROTOCOL_SUBNET_ADMISSION`): ChallengeRequest / Challenge / Present / Verdict |
 | `0x0A03` | Session incumbency probe (`SUBPROTOCOL_SESSION_PROBE`, NHS-02): Probe / Ack, 9 bytes (kind, nonce), on the session being asked about. A node with sensing on also times it, to measure the round trip to its direct peers |
 | `0x0B00` | Stream-window flow control |
+| `0x0B01` | Stream retransmit request (NACK) |
+| `0x0B02` | Stream reset, 16 bytes (stream id, sequence to resume at): the sender gave up on what came before. Repeated until acknowledged. **Changed form:** 8 bytes, without the sequence, up to v0.50 |
+| `0x0B03` | Stream acknowledgement ranges (SACK) |
+| `0x0B04` | Stream reset acknowledgement, the reset's own 16 bytes |
 | `0x0C00` | Capability announcement |
 | `0x0C04` | Scoped (org-private) capability announcement (`SUBPROTOCOL_SCOPED_CAPABILITY_ANN`): an encrypted, provider-signed envelope for one audience, flooded opaque — a descriptor envelope (version 1), or since slice 11 one sealed capability part of the owner stream (version 2); see the note below |
 | `0x0C05` | Capability announcement part (`SUBPROTOCOL_CAPABILITY_PART`): one signed datagram of whole entry records, one slice of a multi-part entry, or a refresh — sent and handled by default since v0.48 (see the note below; codec in `net_wire::cap_part`) |

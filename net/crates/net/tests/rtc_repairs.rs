@@ -2272,13 +2272,17 @@ async fn a_peers_stream_reset_leaves_our_send_side_alone() {
     b.send_subprotocol_to_node(
         a_id,
         net_wire::stream_window::SUBPROTOCOL_STREAM_RESET,
-        &net_wire::stream_window::StreamReset { stream_id: SID }.encode(),
+        &net_wire::stream_window::StreamReset {
+            stream_id: SID,
+            resume_at: 10,
+        }
+        .encode(),
     )
     .await
     .expect("reset to A");
     assert!(
         wait_for(
-            || a.stream_stats(b_id, SID).is_some_and(|s| s.rx_seq == 0),
+            || a.stream_stats(b_id, SID).is_some_and(|s| s.rx_seq == 9),
             Duration::from_secs(10),
         )
         .await,
@@ -3856,7 +3860,11 @@ async fn a_stream_reset_retires_the_native_groups_of_that_receive_lifetime() {
                 STREAM,
                 seq,
                 &[Bytes::copy_from_slice(
-                    &net_wire::stream_window::StreamReset { stream_id: STREAM }.encode(),
+                    &net_wire::stream_window::StreamReset {
+                        stream_id: STREAM,
+                        resume_at: seq,
+                    }
+                    .encode(),
                 )],
                 net_wire::protocol::PacketFlags::NONE,
                 net_wire::stream_window::SUBPROTOCOL_STREAM_RESET,
