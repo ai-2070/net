@@ -352,6 +352,7 @@ the `ReplicationMetricsRegistry`. Prometheus shapes:
 | `dataforts_replication_under_capacity_total{channel}` | counter | Disk-pressure events (bumps regardless of policy). |
 | `dataforts_replication_skip_ahead_total{channel}` | counter | `BadRange` NACKs received (gap exceeded `skip_threshold`). |
 | `dataforts_replication_election_thrash_total{channel}` | counter | `MissedHeartbeats` transitions; > 1/30s indicates instability. |
+| `dataforts_replication_candidacy_refused_total{channel}` | counter | This node could not advertise itself as a replica, because its capability set is full (8,192 tags). Retried every 30 s. |
 | `dataforts_replication_witness_withdrawals_total{channel}` | counter | Reserved for Phase E witness coordination. |
 
 Render via `ReplicationMetricsRegistry::snapshot().prometheus_text()`.
@@ -369,6 +370,7 @@ Option<Arc<ReplicationCoordinator>>` returns the coordinator handle.
 | `under_capacity_total` > 0 + replica disappeared | `UnderCapacity::Withdraw` fired | Free disk on the replica or switch policy to `EvictOldest` (requires retention caps) |
 | `skip_ahead_total` > 0 | Replica fell more than `skip_threshold` behind; leader's retained range trimmed past replica's tail | Either accept the data loss or bump leader's retention caps |
 | `election_thrash_total` rising | Two replicas oscillating leadership under flaky connectivity | Investigate the proximity graph; partition-detector should fire if pathology is partition-shaped |
+| `candidacy_refused_total` rising | The node's capability set is full. Every replicated channel, and so every replicated blob chunk, adds a tag | The channel has no replica here. Spread channels or blobs over more nodes, or serve fewer tools from this one |
 
 ## Limits + non-goals
 

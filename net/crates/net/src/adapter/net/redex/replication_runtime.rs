@@ -1231,6 +1231,10 @@ async fn resolve_placement(
         return true;
     }
     resolver.ensure_candidate().await;
+    match resolver.take_refusals() {
+        0 => {}
+        refusals => coordinator.metrics().add_candidacy_refused(refusals),
+    }
     let resolved = resolver.resolve();
     let selected = resolved.contains(&inputs.self_node_id);
     let full = resolved.len() >= resolver.factor();

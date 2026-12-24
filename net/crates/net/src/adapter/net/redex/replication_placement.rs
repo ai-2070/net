@@ -31,6 +31,7 @@ use crate::adapter::net::behavior::placement::{
 };
 use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::MeshNode;
+use crate::error::AdapterError;
 
 use super::replication::ChannelId;
 
@@ -86,6 +87,11 @@ pub trait ReplicaSetResolver: Send + Sync {
     /// re-announces when a concurrent capability rewrite dropped it.
     async fn ensure_candidate(&self);
 
+    /// How often the mesh has refused the advertisement since the last call.
+    fn take_refusals(&self) -> u64 {
+        0
+    }
+
     /// Stop advertising this node as a candidate (the runtime is
     /// shutting down).
     async fn withdraw_candidate(&self);
@@ -112,7 +118,16 @@ pub struct MeshReplicaPlacement {
     /// was resolved at. Every input is in the fold, so it stands until the
     /// fold changes.
     resolved: parking_lot::Mutex<Option<(u64, Vec<NodeId>)>>,
+    /// When to try to advertise again, after the mesh refused.
+    retry_at: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    refusals: std::sync::atomic::AtomicU64,
 }
+
+/// How long after a refused advertisement the next one is tried. The refusal
+/// stands until other capabilities go, and finding out costs a walk of the
+/// whole set under the lock that every announce takes: once a tick, a few
+/// dozen refused channels kept it busy.
+const REFUSED_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl MeshReplicaPlacement {
     /// A resolver for `channel` choosing `factor` replicas. `strict`
@@ -142,6 +157,8 @@ impl MeshReplicaPlacement {
             strict,
             artifact_caps,
             resolved: parking_lot::Mutex::new(None),
+            retry_at: parking_lot::Mutex::new(None),
+            refusals: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -196,19 +213,42 @@ impl ReplicaSetResolver for MeshReplicaPlacement {
         self.mesh.min_announce_interval().saturating_mul(2)
     }
 
+    fn take_refusals(&self) -> u64 {
+        self.refusals.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
     async fn ensure_candidate(&self) {
+        let now = tokio::time::Instant::now();
+        if self.retry_at.lock().is_some_and(|at| now < at) {
+            return;
+        }
         // A claim after a graceful withdraw (a lifted REPL-07 quarantine)
         // re-arms the drop-time release, or an aborted runtime would leave
         // the re-claimed tag advertised.
         self.released
             .store(false, std::sync::atomic::Ordering::Release);
-        if let Err(e) = self
+        let claimed = self
             .mesh
             .claim_replica_candidate(self.holder, self.channel_id.as_bytes())
-            .await
-        {
-            tracing::warn!(error = ?e, "replication: announcing replica candidacy failed");
-        }
+            .await;
+        *self.retry_at.lock() = match claimed {
+            Ok(()) => None,
+            Err(AdapterError::AnnounceRefused(why)) => {
+                self.refusals
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    channel = %self.channel,
+                    %why,
+                    "replication: this channel is not replicated here, because the node may \
+                     not advertise more capabilities; trying again in 30 s"
+                );
+                Some(now + REFUSED_RETRY)
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, "replication: announcing replica candidacy failed");
+                None
+            }
+        };
     }
 
     async fn withdraw_candidate(&self) {
@@ -308,6 +348,44 @@ mod tests {
 
         resolver.withdraw_candidate().await;
         assert!(resolver.resolve().is_empty(), "so is withdrawing it");
+    }
+
+    /// A node whose capability set is full is asked again after a while, not
+    /// every tick, and each refusal is counted.
+    #[tokio::test]
+    async fn a_refused_candidacy_is_counted_and_not_retried_at_once() {
+        use crate::adapter::net::behavior::fold::MAX_CAPABILITY_TAGS;
+        use crate::adapter::net::{EntityKeypair, MeshNodeConfig};
+        let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x62; 32]);
+        let mesh = MeshNode::new(EntityKeypair::generate(), config).await;
+        let mesh = Arc::new(mesh.unwrap());
+        // As full as the node's own tags allow.
+        let mut fill = MAX_CAPABILITY_TAGS;
+        loop {
+            let tags = (0..fill).map(|i| format!("software.filler.t{i}"));
+            let full = tags.fold(CapabilitySet::default(), |set, tag| set.add_tag(tag));
+            match mesh.announce_capabilities(full).await {
+                Ok(()) => break,
+                Err(_) => fill -= 1,
+            }
+            assert!(fill > MAX_CAPABILITY_TAGS - 64);
+        }
+        let channel = ChannelName::new("placement/refused").unwrap();
+        let none = std::collections::BTreeMap::new();
+        let resolver = MeshReplicaPlacement::new(mesh.clone(), channel, 2, false, &none);
+        for _ in 0..5 {
+            resolver.ensure_candidate().await;
+        }
+        assert_eq!(resolver.take_refusals(), 1);
+        assert!(resolver.resolve().is_empty());
+
+        mesh.announce_capabilities(CapabilitySet::default())
+            .await
+            .unwrap();
+        *resolver.retry_at.lock() = Some(tokio::time::Instant::now());
+        resolver.ensure_candidate().await;
+        assert_eq!(resolver.take_refusals(), 0);
+        assert_eq!(resolver.resolve(), vec![mesh.node_id()]);
     }
 
     #[test]
