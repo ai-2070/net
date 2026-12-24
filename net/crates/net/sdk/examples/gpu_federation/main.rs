@@ -1,41 +1,360 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! GPU federation for inference: two sites, one ingress, one request.
+//! GPU federation for inference, measured.
+//!
+//! Six sites in two regions each front a simulated GPU cluster. One ingress
+//! per region takes user requests, as a serverless endpoint would hand them
+//! over, and streams the answer back from whichever site the mesh picks. The
+//! same requests are replayed under three policies:
+//!
+//! 1. **spread**: sensing off. A call compares two random sites by how many
+//!    calls this ingress has open there.
+//! 2. **sensed, 2 s**: sites publish readiness, and call themselves ready for
+//!    as long as a caller's default bound allows.
+//! 3. **sensed, short**: the same, but a site stops being ready as soon as
+//!    requests start to queue.
 //!
 //! ```text
 //! cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation
+//! cargo run ... --example gpu_federation -- --seed 2 --seconds 10 --ready-ms 50
+//! cargo run ... --example gpu_federation -- --uniform
 //! ```
+//!
+//! `--uniform` makes the six sites identical and fully warm, which is the best
+//! case for the spread. The run takes about 40 seconds. The seed fixes the requests; timings still
+//! vary a little from run to run. Everything shares one machine, so no arm
+//! shows the distance between regions.
 
 // `tests/gpu_federation.rs` drives the parts this binary does not.
 #[allow(dead_code)]
 mod federation;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use federation::{Error, Federation, InferRequest, ModelSpec, SiteSpec};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+
+use federation::{Error, Federation, InferRequest, ModelSpec, Outcome, SiteSpec};
+use net_sdk::capabilities::{CapacityQuery, GroupBy, TagMatcher};
+use net_sdk::gang::{
+    CapabilityFilter, CapabilityQuery, MatchCriteria, NumericFilter, SelectionPolicy,
+};
+use net_sdk::sensing::DEFAULT_PROVIDER_START_WITHIN;
+
+const MODELS: [&str; 2] = ["small", "large"];
+/// How often an ingress places a request again after `Busy`.
+const ATTEMPTS: u32 = 5;
+const BACKOFF: Duration = Duration::from_millis(50);
+
+struct Args {
+    seed: u64,
+    seconds: u64,
+    ready: Duration,
+    uniform: bool,
+}
+
+fn parse_args() -> Result<Args, Error> {
+    let mut args = Args {
+        seed: 1,
+        seconds: 10,
+        ready: Duration::from_millis(50),
+        uniform: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        if flag == "--uniform" {
+            args.uniform = true;
+            continue;
+        }
+        let value: u64 = it
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value"))?
+            .parse()?;
+        match flag.as_str() {
+            "--seed" => args.seed = value,
+            "--seconds" => args.seconds = value.max(1),
+            "--ready-ms" => args.ready = Duration::from_millis(value),
+            _ => return Err(format!("unknown flag {flag}").into()),
+        }
+    }
+    Ok(args)
+}
+
+/// Sites differ in size, speed and models, as real fleets do. `uniform` gives
+/// every site about the same share of the same total instead.
+fn sites(ready_within: Duration, uniform: bool) -> Vec<SiteSpec> {
+    let warm = |name| ModelSpec { name, cold: None };
+    let site = |name, region, gpu, slots, tokens_per_sec, models| SiteSpec {
+        name,
+        region,
+        gpu,
+        slots,
+        tokens_per_sec,
+        queue: slots,
+        ready_within,
+        models,
+    };
+    let [small, large] = MODELS;
+    if uniform {
+        return [
+            ("us-a", "us"),
+            ("us-b", "us"),
+            ("us-c", "us"),
+            ("eu-a", "eu"),
+            ("eu-b", "eu"),
+            ("eu-c", "eu"),
+        ]
+        .into_iter()
+        .map(|(name, region)| site(name, region, "H100", 5, 135, vec![warm(small), warm(large)]))
+        .collect();
+    }
+    let cold = ModelSpec {
+        name: large,
+        cold: Some(Duration::from_secs(3)),
+    };
+    vec![
+        site("us-a", "us", "H200", 8, 200, vec![warm(small), warm(large)]),
+        site("us-b", "us", "H100", 4, 120, vec![warm(small)]),
+        site("us-c", "us", "A100", 2, 60, vec![warm(small)]),
+        site("eu-a", "eu", "H200", 6, 200, vec![warm(small), warm(large)]),
+        site("eu-b", "eu", "H100", 4, 120, vec![warm(small), cold]),
+        site("eu-c", "eu", "A100", 3, 60, vec![warm(small)]),
+    ]
+}
+
+struct Arrival {
+    at: Duration,
+    ingress: usize,
+    model: &'static str,
+    request: InferRequest,
+}
+
+/// Open-loop arrivals: 25 a second, 45 a second in the middle third. The sites
+/// can serve about 50 a second when the work is spread to fit them.
+fn arrivals(seed: u64, seconds: u64) -> Vec<Arrival> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let total = seconds as f64;
+    let mut at = 0.0_f64;
+    let mut arrivals = Vec::new();
+    loop {
+        let burst = at >= total / 3.0 && at < total * 2.0 / 3.0;
+        let rate = if burst { 45.0 } else { 25.0 };
+        at += -(1.0 - rng.random_range(0.0..1.0_f64)).ln() / rate;
+        if at >= total {
+            return arrivals;
+        }
+        arrivals.push(Arrival {
+            at: Duration::from_secs_f64(at),
+            // Two users in three are near the first region.
+            ingress: usize::from(rng.random_range(0..3) == 0),
+            model: MODELS[usize::from(rng.random_range(0..4) == 0)],
+            request: InferRequest {
+                tokens_in: rng.random_range(16..512),
+                tokens_out: rng.random_range(32..=128),
+            },
+        });
+    }
+}
+
+struct Report {
+    arm: String,
+    /// Sorted times to first token of the answered requests.
+    first_token: Vec<Duration>,
+    unanswered: usize,
+    busy: u32,
+    served: BTreeMap<&'static str, (u64, usize)>,
+}
+
+impl Report {
+    fn percentile(&self, p: f64) -> String {
+        let last = self.first_token.len().saturating_sub(1);
+        match self.first_token.get((last as f64 * p).round() as usize) {
+            Some(value) => format!("{} ms", value.as_millis()),
+            None => "-".to_string(),
+        }
+    }
+}
+
+async fn run(
+    arm: String,
+    federation: Arc<Federation>,
+    load: Vec<Arrival>,
+) -> Result<Report, Error> {
+    let started = tokio::time::Instant::now();
+    let mut calls = tokio::task::JoinSet::new();
+    for arrival in load {
+        let federation = federation.clone();
+        calls.spawn(async move {
+            tokio::time::sleep_until(started + arrival.at).await;
+            federation.ingresses[arrival.ingress]
+                .infer(arrival.model, &arrival.request, ATTEMPTS, BACKOFF)
+                .await
+        });
+    }
+    let mut outcomes: Vec<Outcome> = Vec::new();
+    while let Some(outcome) = calls.join_next().await {
+        outcomes.push(outcome??);
+    }
+    let mut first_token: Vec<Duration> = outcomes.iter().filter_map(|o| o.first_token).collect();
+    first_token.sort();
+    Ok(Report {
+        arm,
+        unanswered: outcomes.len() - first_token.len(),
+        first_token,
+        busy: outcomes.iter().map(|o| o.busy).sum(),
+        served: federation
+            .sites
+            .iter()
+            .map(|s| (s.spec().name, (s.served(), s.scheduler().peak_waiting())))
+            .collect(),
+    })
+}
+
+/// What an operator sees from one ingress, without asking any site.
+fn print_capacity(federation: &Federation) {
+    let ingress = federation.ingresses[0].node();
+    println!("\nCapacity by region, from the public announcements:");
+    for model in MODELS {
+        let rows = ingress.capability_capacity_ranking(
+            CapacityQuery {
+                matcher: Some(TagMatcher::Exact {
+                    value: format!("model:{model}"),
+                }),
+                group_by: GroupBy::Region,
+                sum_axis_key: Some("hardware.limits.max_concurrent_requests".into()),
+                ..CapacityQuery::default()
+            },
+            |_| None,
+        );
+        for row in rows {
+            println!(
+                "  {model:<6} {:<3} {} sites, {} request slots",
+                row.bucket,
+                row.available,
+                row.summed_capacity.unwrap_or(0)
+            );
+        }
+    }
+}
+
+/// The GPU pools behind one model, by the load each site last published.
+/// A view for operators and batch schedulers; request routing does not use it.
+fn print_pools(federation: &Federation) {
+    for model in MODELS {
+        let pools = federation.ingresses[0]
+            .node()
+            .match_islands(&MatchCriteria {
+                capability: CapabilityQuery::Composite(CapabilityFilter {
+                    tags_all: vec![format!("model:{model}")],
+                    ..CapabilityFilter::default()
+                }),
+                numeric: NumericFilter::default(),
+                selection: SelectionPolicy::LeastLoaded,
+                prefer_capability: None,
+            });
+        // Each site publishes one pool, named by its node id.
+        let names: Vec<&str> = pools
+            .iter()
+            .filter_map(|id| federation.sites.iter().find(|s| s.node_id() == *id))
+            .map(|s| s.spec().name)
+            .collect();
+        println!(
+            "  pools for {model}, least loaded first: {}",
+            names.join(" ")
+        );
+    }
+}
+
+fn print_usage(federation: &Federation) {
+    println!("\nUsage handed to the provider's billing:");
+    for site in &federation.sites {
+        let mut by_model: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+        for record in site.usage() {
+            let total = by_model.entry(record.model).or_default();
+            total.0 += 1;
+            total.1 += u64::from(record.tokens_in);
+            total.2 += u64::from(record.tokens_out);
+        }
+        for (model, (requests, tokens_in, tokens_out)) in by_model {
+            println!(
+                "  {:<5} {model:<6} {requests:>4} requests {tokens_in:>7} in {tokens_out:>6} out",
+                site.spec().name
+            );
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let site = |name, slots| SiteSpec {
-        name,
-        region: "us",
-        gpu: "H100",
-        slots,
-        tokens_per_sec: 200,
-        queue: 4,
-        ready_within: Duration::from_millis(50),
-        models: vec![ModelSpec {
-            name: "small",
-            cold: None,
-        }],
-    };
-    let federation = Federation::stand_up(vec![site("us-a", 8), site("us-b", 4)], 1, true).await?;
-    let request = InferRequest {
-        tokens_in: 32,
-        tokens_out: 64,
-    };
-    let outcome = federation.ingresses[0]
-        .infer("small", &request, 3, Duration::from_millis(50))
-        .await?;
-    println!("{outcome:?}");
+    let args = parse_args()?;
+    let slow = DEFAULT_PROVIDER_START_WITHIN;
+    let arms = [
+        ("spread".to_string(), slow, false),
+        (format!("sensed, {} ms", slow.as_millis()), slow, true),
+        (
+            format!("sensed, {} ms", args.ready.as_millis()),
+            args.ready,
+            true,
+        ),
+    ];
+    println!(
+        "seed {}: {} requests over {} s, replayed per arm",
+        args.seed,
+        arrivals(args.seed, args.seconds).len(),
+        args.seconds
+    );
+
+    let mut reports = Vec::new();
+    let last = arms.len() - 1;
+    for (index, (arm, ready_within, sensing)) in arms.into_iter().enumerate() {
+        // A fresh federation per arm: no arm inherits another's warm models.
+        let federation =
+            Arc::new(Federation::stand_up(sites(ready_within, args.uniform), 2, sensing).await?);
+        if index == 0 {
+            print_capacity(&federation);
+        }
+        println!("\nrunning: {arm}");
+        let load = arrivals(args.seed, args.seconds);
+        let replay = run(arm, federation.clone(), load);
+        let midway = async {
+            tokio::time::sleep(Duration::from_secs(args.seconds) / 2).await;
+            if index == last {
+                println!("  midway, in the burst:");
+                print_pools(&federation);
+            }
+        };
+        let (report, ()) = tokio::join!(replay, midway);
+        reports.push(report?);
+        if index == last {
+            print_usage(&federation);
+        }
+    }
+
+    println!("\nTime to first token, from arrival:");
+    println!(
+        "  {:<16} {:>8} {:>8} {:>8} {:>11} {:>6}",
+        "arm", "p50", "p95", "p99", "unanswered", "busy"
+    );
+    for report in &reports {
+        println!(
+            "  {:<16} {:>8} {:>8} {:>8} {:>11} {:>6}",
+            report.arm,
+            report.percentile(0.50),
+            report.percentile(0.95),
+            report.percentile(0.99),
+            report.unanswered,
+            report.busy
+        );
+    }
+    println!("\nRequests served / peak queue, per site:");
+    for report in &reports {
+        let sites: Vec<String> = report
+            .served
+            .iter()
+            .map(|(site, (served, peak))| format!("{site} {served}/{peak}"))
+            .collect();
+        println!("  {:<16} {}", report.arm, sites.join("  "));
+    }
     Ok(())
 }

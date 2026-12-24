@@ -157,8 +157,10 @@ over loopback UDP.
 - **Models.** One served everywhere, one served by a subset with one site
   cold.
 - **Load.** Open-loop arrivals with a burst, the same seed for each arm.
-- **Arms.** Sensing off on the ingress (the power-of-two spread above) and
-  sensing on.
+- **Arms.** Sensing off on the ingress (the power-of-two spread above);
+  sensing on with sites ready for as long as the two-second bound allows; and
+  sensing on with a 50 ms `ready_within`. The third arm was added after
+  Stage 1 found that estimates lag.
 - **Output.** Time to first token at p50 and p99, requests per site, peak
   queue per site, busy refusals, and a capacity table from the public fold.
 
@@ -197,12 +199,56 @@ sample, status changes do not; "A short ready threshold" above follows from it.
   first site even when it is full.
 - Exit: the witness passes under nextest with `--retries 0`.
 
-**Stage 2 — the measured demo.**
+**Stage 2 — the measured demo. Done.**
 
-- Both arms, the load generator, the printed report, islands and the
+- The arms, the load generator, the printed report, islands and the
   capacity table, usage records.
-- Exit: the report is reproducible from a seed and the numbers are written
-  into this plan, including the herding result.
+- The seed fixes the requests, not the timings, which vary between runs.
+
+### Results (2026-12-24)
+
+Time to first token, from arrival, refusals and retries included. Debug
+build, 10-core laptop, four to six runs side by side, about 330 requests over
+10 s per arm. Six uneven sites, one of them cold for the large model. Ranges
+are over seeds 1 to 4.
+
+| Arm | p50 | p95 | p99 | Unanswered | Busy answers |
+|---|---|---|---|---|---|
+| spread, sensing off | 25–57 ms | 1137–1214 ms | 1730–1921 ms | 0–3 | 36–132 |
+| sensed, ready 2 s | 116–244 ms | 747–872 ms | 1098–2932 ms | 0–1 | 29–55 |
+| sensed, ready 50 ms | 24 ms | 257–433 ms | 571–1039 ms | 0 | 0–16 |
+
+The same total capacity split into six identical, warm sites
+(`--uniform`, seeds 1 and 2):
+
+| Arm | p50 | p95 | p99 | Unanswered |
+|---|---|---|---|---|
+| spread, sensing off | 23 ms | 265–304 ms | 351–418 ms | 0 |
+| sensed, ready 2 s | 384–403 ms | 700–768 ms | 844–882 ms | 0–7 |
+| sensed, ready 50 ms | 23–24 ms | 371–447 ms | 487–609 ms | 0 |
+
+Threshold sweep, uneven sites, seed 1, one run each (p50 / p95 / p99 in ms):
+0 → 23/546/1436, 20 → 23/495/907, 50 → 24/369/1039, 200 → 25/377/702,
+500 → 129/486/1452.
+
+What this says:
+
+1. **Readiness pays when sites differ**, which is the federation case. With a
+   short threshold p95 fell by 63 to 77% against the spread, and no request
+   in those four runs went unanswered.
+2. **It does not pay between identical sites.** There the plain spread has the
+   better tail. A fleet of equal, warm clusters does not need sensing.
+3. **Herding is real and the threshold controls it.** With the two-second
+   threshold the median is 4 to 17 times worse than the spread's, and the
+   largest site's queue fills completely. 20 to 200 ms all worked; one run per
+   value does not separate them. Zero flaps and 500 ms already herds.
+
+These are simulated clusters on one machine. The direction should carry over;
+the numbers should not be quoted as a product claim.
+
+A possible follow-up in the core, not proposed here: use the caller's own
+in-flight count to break ties among sites the snapshot ranks as ready. That
+would address both the lag and the uniform case.
 
 **Stage 3 — docs.**
 

@@ -21,7 +21,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use net_sdk::capabilities::{
-    CapabilitySet, GpuInfo, GpuVendor, HardwareCapabilities, ModelCapability,
+    CapabilityFilter, CapabilitySet, GpuInfo, GpuVendor, HardwareCapabilities, ModelCapability,
+    ResourceLimits,
 };
 use net_sdk::gang::{IslandRecord, UnitSet};
 use net_sdk::identity::Identity;
@@ -425,7 +426,8 @@ impl Site {
         })
     }
 
-    /// The static facts, on the public plane: region, GPU class, models.
+    /// The static facts, on the public plane: region, GPU class, request
+    /// slots, models. Nothing here changes with load.
     fn public_capabilities(&self) -> CapabilitySet {
         let spec = &self.shared.spec;
         let hardware =
@@ -433,9 +435,10 @@ impl Site {
         spec.models.iter().fold(
             CapabilitySet::new()
                 .with_hardware(hardware)
+                .with_limits(ResourceLimits::new().with_max_concurrent(spec.slots as u32))
                 .with_region_scope(spec.region),
             |caps, model| {
-                caps.add_model(
+                caps.add_tag(format!("model:{}", model.name)).add_model(
                     ModelCapability::new(model.name, "demo")
                         .with_tokens_per_sec(spec.tokens_per_sec)
                         .with_loaded(model.cold.is_none()),
@@ -680,8 +683,8 @@ impl Ingress {
         Ok(Vec::new())
     }
 
-    /// Whether this ingress can call every one of `sites` for `model`, and has
-    /// a readiness verdict from each when it senses.
+    /// Whether this ingress sees and can call every one of `sites` for
+    /// `model`, and has a readiness verdict from each when it senses.
     fn settled(&self, model: &str, sites: &[u64]) -> Result<bool, Error> {
         let node = self.mesh.node();
         let authority = CapabilityAuthorityId::for_tag(&capability(model));
@@ -693,8 +696,15 @@ impl Ingress {
         let callable = sites
             .iter()
             .all(|id| discovered.contains(id) && node.peer_entity_id(*id).is_some());
-        if !callable || !self.sensing {
-            return Ok(callable);
+        // The operator's view: the site's public facts, not needed to call it.
+        let public = self
+            .mesh
+            .find_nodes(&CapabilityFilter::new().require_tag(format!("model:{model}")));
+        if !callable || !sites.iter().all(|id| public.contains(id)) {
+            return Ok(false);
+        }
+        if !self.sensing {
+            return Ok(true);
         }
         let mut watches = self.watches.lock();
         let wanted = capability(model);
