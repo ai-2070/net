@@ -2,10 +2,11 @@
 
 ## Status
 
-**Proposed 2026-12-24. Nothing here is built.** Source was read at
-`bd1a801b4` (`master`); no build or test was run. Paths are relative to
-`net/crates/net/` unless they start with `docs/`. Items marked *unverified*
-were not read far enough to state as fact, and Stage 0 settles them.
+**Approved 2026-12-24 and in progress.** The owner started the work without
+choosing on the four decisions at the end, so the recommended option applies
+to each. Stage 0 is done; its findings are below and corrected one claim of
+the first draft (the baseline). Source was read at `bd1a801b4` (`master`).
+Paths are relative to `net/crates/net/` unless they start with `docs/`.
 
 Owner decisions already taken (2026-12-24):
 
@@ -44,10 +45,10 @@ It never announces an individual GPU's queue. Net picks the site; the site's
 scheduler picks the GPU.
 
 This granularity also fits a limit in the substrate. An exact sensing watch
-covers a bounded provider population per capability (32, as
-`MAX_COALESCED_TOP` is documented to equal it, `sdk/src/sensing/consumer.rs`;
-*unverified* against the constant itself). Thirty-two sites per model per
-ingress is workable. Thirty-two GPUs is not.
+covers at most 32 providers per capability (`MAX_ORG_SENSING_POPULATION`,
+`src/adapter/net/mesh.rs:10272`). Thirty-two sites per model per ingress is
+workable. Thirty-two GPUs is not. Sites past the bound stay callable; they
+are just not sensed.
 
 ## What is reused
 
@@ -67,9 +68,15 @@ Every row was read at the cited line.
 
 The important consequence: **the ingress needs no selector of its own.**
 `OrgClient::call_streaming` already applies the sensed order beneath the
-call. Without sensing it selects deterministically by lowest provider
-`EntityId`, so every request goes to the same site. That contrast is the
-demo.
+call.
+
+The baseline is not naive either. When sensing has no verdict for any
+candidate, the call spreads load (`select_spread`, `sdk/src/org/call.rs`): two
+sites are drawn at random and the one with fewer calls outstanding **from
+this ingress** wins. With equal counts it takes the first site by
+`EntityId`. That signal is instant, but it cannot see another ingress's
+load, a site's size or speed, or a cold model. Readiness sees all of those
+and arrives a little late. The demo measures that trade.
 
 ## Design
 
@@ -112,9 +119,10 @@ demo.
 ### Known limits
 
 - **Stale readiness can herd.** Between two attestations every request from
-  an ingress may go to the same best-ranked site. Whether the caller's own
-  in-flight count (`begin_org_call`, `sdk/src/org/call.rs:569`) feeds the
-  order is *unverified*. The demo measures this instead of assuming it.
+  an ingress goes to the same best-ranked site. The caller's own in-flight
+  count does not soften this: it feeds only the unsensed spread, and any
+  verdict at all switches the call to the sensed order. The demo measures
+  the effect.
 - **Readiness is one number.** There is no queue depth, free KV-cache, or
   session affinity for prompt-cache reuse.
 - **Private services are not in the public fold.** `serve_org` announces on
@@ -140,28 +148,33 @@ over loopback UDP.
 - **Models.** One served everywhere, one served by a subset with one site
   cold.
 - **Load.** Open-loop arrivals with a burst, the same seed for each arm.
-- **Arms.** Sensing off (the deterministic order) and sensing on.
+- **Arms.** Sensing off on the ingress (the power-of-two spread above) and
+  sensing on.
 - **Output.** Time to first token at p50 and p99, requests per site, peak
   queue per site, busy refusals, and a capacity table from the public fold.
 
-The example stands its nodes up itself, following
-`sdk/tests/org_exact_sensing.rs`. The cluster harness
-(`sdk/src/testing/cluster.rs`) does not appear to provision identities or
-org authority (*unverified* past its header).
+The example stands its nodes up itself through the public SDK, and the test
+includes the same module.
 
 ## Stages
 
-**Stage 0 — settle the unverified items.** No code.
+**Stage 0 — settle the unverified items. Done.**
 
-- Are the issuance types (`OrgKeypair`, `OrgMembershipCert`,
-  `OrgDispatcherGrant`, `NodeAuthority`) reachable without the `fixtures`
-  feature? This decides the example's `required-features`.
-- Does the caller's in-flight count affect the sensed order, and how often
-  is readiness re-attested between state edges?
-- The exact sensed-population bound.
-- How the capability fold's `region` is set, for a by-region capacity view.
-- Whether `sdk/tests/*.rs` are discovered automatically in CI or pinned by
-  name.
+- **Issuance needs no `fixtures`.** The org key, certificate, grant and
+  `NodeAuthority` types are plain re-exports in `net_sdk::org::types`. The
+  example needs only `net` and `cortex`.
+- **Selection** is as described under "What is reused": sensed order when
+  there is any verdict, otherwise the power-of-two spread.
+- **Attestations** follow a two-second sample interval
+  (`SENSING_SAMPLE_INTERVAL`) plus every state edge, with edges at least
+  50 ms apart. A site must therefore signal each scheduler change.
+- **Ranking** is route estimate plus estimated start, lowest first; ties go
+  to the lower node id (`scheduler_bridge/readiness.rs:69`).
+- **Region** in the public fold is the first `scope:region:` tag, set with
+  `CapabilitySet::with_region_scope`.
+- **CI discovers `sdk/tests/*.rs` by itself** (the "Run Rust SDK tests"
+  step), so the new test needs no pin. Its ordering claims mean it belongs
+  in the zero-retry list of `.config/nextest.toml`.
 
 **Stage 1 — the routing core and its witness.**
 
@@ -169,7 +182,8 @@ org authority (*unverified* past its header).
 - `sdk/tests/gpu_federation.rs`: three sites, real signed readiness.
   Witnesses: a stream reaches a ready site and not a full one; of two ready
   sites the lower estimate wins; a busy refusal does no work and a second
-  call succeeds; with sensing off the order is the deterministic one.
+  call succeeds; with sensing off, sequential calls take the deterministic
+  first site even when it is full.
 - Exit: the witness passes under nextest with `--retries 0`.
 
 **Stage 2 — the measured demo.**
