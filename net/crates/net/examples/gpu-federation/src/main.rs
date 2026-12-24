@@ -3,10 +3,10 @@
 //! See the README next to this crate.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use net_gpu_federation_ingress::federation::{Error, Federation, ModelSpec, SiteSpec};
 use net_gpu_federation_ingress::router;
+use net_sdk::sensing::DEFAULT_PROVIDER_START_WITHIN;
 
 fn site(
     name: &'static str,
@@ -21,7 +21,7 @@ fn site(
         slots,
         tokens_per_sec: 100,
         queue: slots,
-        ready_within: Duration::from_millis(50),
+        ready_within: DEFAULT_PROVIDER_START_WITHIN,
         models: models
             .iter()
             .map(|name| ModelSpec { name, cold: None })

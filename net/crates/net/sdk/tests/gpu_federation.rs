@@ -9,6 +9,7 @@
 //! * a stream reaches a ready site, not the full one selection would take
 //!   without sensing;
 //! * of two ready sites, the lower estimated start wins;
+//! * a changed estimate reaches the ingress at once;
 //! * a site that queues past its own threshold is left at once;
 //! * a busy answer did no work, and a second call then succeeds;
 //! * without sensing, a full site is still called: the contrast that makes the
@@ -105,8 +106,7 @@ async fn a_stream_reaches_a_ready_site_and_not_the_full_one() {
 
 /// Both sites would have to load the model first, and both are ready to. The
 /// one that loads faster wins, although the other comes first in call order.
-/// The estimate holds still until a request arrives, so nothing here races the
-/// two-second sample an estimate travels on.
+/// The estimate holds still until a request arrives, so nothing here races.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_two_ready_sites_the_lower_estimate_wins() {
     let federation = Federation::stand_up(vec![site("a", 1, 4), site("b", 1, 4)], 1, true)
@@ -117,6 +117,31 @@ async fn of_two_ready_sites_the_lower_estimate_wins() {
     sites[1].evict(MODEL, Duration::from_millis(500));
     until_ranked(&federation, &[sites[1].node_id(), sites[0].node_id()]).await;
 
+    let events = federation.ingresses[0]
+        .call(MODEL, &request())
+        .await
+        .expect("call");
+    assert_eq!(answered_by(&events), sites[1].spec().name);
+}
+
+/// Both sites stay ready and only their estimates move, 1.8 s against 1.0 s.
+/// The ingress must hear that at once: by its next two-second sample both
+/// queues would be empty again. RED against estimates that wait for a sample.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_estimate_reaches_the_ingress_at_once() {
+    let federation = Federation::stand_up(vec![site("a", 1, 4), site("b", 1, 4)], 1, true)
+        .await
+        .expect("stand up");
+    let sites = in_call_order(&federation);
+    sites[0].occupy(MODEL, 178).expect("idle");
+    sites[1].occupy(MODEL, 98).expect("idle");
+    let asked = Instant::now();
+    until_ranked(&federation, &[sites[1].node_id(), sites[0].node_id()]).await;
+    assert!(
+        asked.elapsed() < Duration::from_millis(900),
+        "ranked after {:?}, when the shorter queue had drained",
+        asked.elapsed()
+    );
     let events = federation.ingresses[0]
         .call(MODEL, &request())
         .await

@@ -93,7 +93,8 @@ and arrives a little late. The demo measures that trade.
   grows, a model finishes loading. `estimated_start` is the scheduler's own
   estimate of the wait. A full queue is `NotReady`. (`provide_value` does the
   same from a stored value and is what the language bindings use.)
-- **A short ready threshold.** A change between ready and not ready reaches
+- **A short ready threshold.** (No longer needed; see "Follow-up in the
+  core".) A change between ready and not ready reaches
   every ingress at once. A changed *estimate* waits for the ingress's next
   sample, up to two seconds later (`sensing/delivery.rs`, "a status edge is
   never held"). So a site that stays ready while its queue grows keeps
@@ -232,7 +233,7 @@ Threshold sweep, uneven sites, seed 1, one run each (p50 / p95 / p99 in ms):
 0 → 23/546/1436, 20 → 23/495/907, 50 → 24/369/1039, 200 → 25/377/702,
 500 → 129/486/1452.
 
-What this says:
+What this said before the two fixes under "Follow-up in the core":
 
 1. **Readiness pays when sites differ**, which is the federation case. With a
    short threshold p95 fell by 63 to 77% against the spread, and no request
@@ -257,11 +258,35 @@ fewest of this ingress's own calls open. This relaxes a signed rule; the
 decision is recorded in `SENSING_OLB_COMPLETION_PLAN.md` B.5. The results
 above predate it.
 
-Live p95 with a 50 ms threshold, mean of three seeds: 341 ms on uneven sites
-(413 ms before) and 192 ms on identical ones (428 ms before, two seeds). The
-runs are noisy: one arm ranged from 66 to 600 ms. A virtual-time model of the
-same benchmark over 300 seeds agrees on size and direction: 440 to 350 ms,
-and 432 to 174 ms.
+**2. A changed estimate is delivered at once.** An estimate that moved by
+50 ms or more from what a consumer was last told is now an edge, like a
+status change (`ESTIMATE_EDGE`, `sensing/delivery.rs`). Before, it waited for
+the two-second sample. The site already sent every beat to its direct
+callers; the caller was holding it back. So this adds no messages on direct
+sessions. Relays and sensing leaders forward more: at most one frame per
+downstream per 50 ms, and only for moves of that size.
+
+Live results, mean of six seeds per cell, time to first token in ms:
+
+| | Uneven p50 / p95 / p99 | Identical p50 / p95 / p99 |
+|---|---|---|
+| Spread, sensing off | 38 / 1185 / 1870 | 24 / 257 / 390 |
+| Before, ready 50 ms | 24 / 461 / 1388 | 23 / 422 / 612 |
+| Before, ready 2 s | 214 / 721 / 1625 | 324 / 723 / 841 |
+| Fix 1, ready 50 ms | 23 / 285 / 1192 | 23 / 179 / 360 |
+| Fix 1, ready 2 s | 27 / 485 / 1251 | 24 / 441 / 583 |
+| Both, ready 50 ms | 23 / 261 / 823 | 23 / 192 / 401 |
+| **Both, ready 2 s** | **23 / 210 / 701** | **23 / 143 / 338** |
+
+A single run is noisy: p95 for the last row ranged from 101 to 274 ms and
+from 24 to 282 ms. A virtual-time model over 300 seeds gives the same
+picture: 440 → 350 → 223 ms on uneven sites and 432 → 174 → 162 ms on
+identical ones, against 141 and 122 ms for a router with perfect knowledge.
+
+This replaces two conclusions above. Sensing now also beats the spread
+between identical sites, and a site no longer needs a short ready threshold:
+the default two-second bound is the better setting, because a site that says
+"not ready" gives up its estimate.
 
 **Stage 3 — docs. Done.**
 

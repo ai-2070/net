@@ -119,10 +119,9 @@ pub struct SiteSpec {
     pub queue: usize,
     /// The longest wait this site still calls ready.
     ///
-    /// A change between ready and not ready reaches every ingress at once. A
-    /// changed estimate waits for the ingress's next sample, up to two seconds
-    /// later. A site that stays "ready" while its queue grows therefore keeps
-    /// attracting requests on an old estimate, so keep this short.
+    /// Callers rank ready sites by their estimates, so the default bound of two
+    /// seconds is a good value: a site only drops out when callers would not
+    /// want to wait for it.
     pub ready_within: Duration,
     pub models: Vec<ModelSpec>,
 }
@@ -469,6 +468,16 @@ impl Site {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }));
+    }
+
+    /// Readiness answers this site has signed so far. Each goes once to every
+    /// directly connected ingress that watches the model.
+    pub fn readiness_signed(&self) -> u64 {
+        self.mesh
+            .node()
+            .sensing_counters()
+            .attestations_emitted
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn spec(&self) -> &SiteSpec {

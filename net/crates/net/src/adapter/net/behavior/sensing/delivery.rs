@@ -9,8 +9,9 @@
 //!   its OWN D (min-dominance governs what flows up; per-subscriber
 //!   schedules govern what flows down);
 //! - a **status edge is never held** — transitions flush
-//!   immediately; only same-key continuity beats wait, bounded by
-//!   the downstream's D;
+//!   immediately; so does a start estimate that moved by at least
+//!   [`ESTIMATE_EDGE`]. Only beats that say much the same wait,
+//!   bounded by the downstream's D;
 //! - a late joiner is **warm-started as provisional**: the cached
 //!   latest attestation is delivered with `continuity_bearing =
 //!   false`, always — a cached Ready must never become "fresh" by
@@ -48,6 +49,44 @@ use super::identity::{
 };
 use super::incarnation::{Incarnation, IncarnationSeqGate};
 use super::table::{DownstreamId, InterestTable, RegisterOutcome};
+
+/// How far a signed start estimate must move from the last one a
+/// downstream was given before it is delivered ahead of schedule.
+///
+/// Consumers rank providers by this estimate, so one that is a sample
+/// interval old sends work to a queue that has since grown. Smaller
+/// moves wait: they rarely change a ranking (org calls treat costs
+/// within `SENSED_NEAR_TIE`, the same 50 ms, as a tie), and every
+/// queue movement would otherwise cost a frame per downstream. The
+/// origin's cadence floor still bounds the rate.
+pub const ESTIMATE_EDGE: Duration = Duration::from_millis(50);
+
+/// What a downstream was last told: the part of an attestation that
+/// decides whether the next one is an edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveredReadiness {
+    /// Signed status.
+    pub status: AttestedStatus,
+    /// Signed time-to-start estimate.
+    pub estimated_start: Option<Duration>,
+}
+
+impl DeliveredReadiness {
+    /// Whether a downstream last told `last` must hear this now rather
+    /// than at its own schedule: the status differs, an estimate
+    /// appeared or vanished, or it moved by [`ESTIMATE_EDGE`] or more.
+    pub fn is_edge_after(self, last: Option<Self>) -> bool {
+        let Some(last) = last else {
+            return true;
+        };
+        self.status != last.status
+            || match (self.estimated_start, last.estimated_start) {
+                (Some(now), Some(before)) => now.abs_diff(before) >= ESTIMATE_EDGE,
+                (None, None) => false,
+                _ => true,
+            }
+    }
+}
 
 /// One origin-signed readiness attestation (plan §4.2, semantic
 /// form). Relays forward these bytes identically — suppress or
@@ -122,6 +161,13 @@ impl Attestation {
         ProviderInterestKey::new(self.key.interest.clone(), self.key.provider)
     }
 
+    fn readiness(&self) -> DeliveredReadiness {
+        DeliveredReadiness {
+            status: self.status,
+            estimated_start: self.estimated_start,
+        }
+    }
+
     fn as_beat(&self, continuity_bearing: bool) -> DeliveredBeat {
         DeliveredBeat {
             attested_status: self.status,
@@ -159,7 +205,7 @@ struct RelayKeyState {
 
 #[derive(Clone, Copy)]
 struct DeliverySlot {
-    last_status: Option<AttestedStatus>,
+    last_readiness: Option<DeliveredReadiness>,
     last_delivered: Option<(Incarnation, u64)>,
     next_due: Instant,
     /// A newer-than-delivered beat is waiting for the schedule.
@@ -243,14 +289,14 @@ impl SensingRelay {
             .slots
             .entry((key.clone(), downstream))
             .or_insert(DeliverySlot {
-                last_status: None,
+                last_readiness: None,
                 last_delivered: None,
                 next_due: now,
                 pending: false,
             });
         let warm_start = if is_new_row {
             state.cached.as_ref().map(|cached| {
-                slot.last_status = Some(cached.status);
+                slot.last_readiness = Some(cached.readiness());
                 slot.last_delivered = Some((cached.origin_incarnation, cached.seq));
                 slot.next_due = now + requested_sample_interval;
                 slot.pending = false;
@@ -268,8 +314,9 @@ impl SensingRelay {
 
     /// Ingest one attestation from upstream (origin emission or a
     /// relay forward; `upstream_bearing` is the received envelope
-    /// flag). Returns the deliveries this triggers: status edges
-    /// flush to every live downstream immediately; unchanged beats
+    /// flag). Returns the deliveries this triggers: edges
+    /// ([`DeliveredReadiness::is_edge_after`]) flush to every live
+    /// downstream immediately; other beats
     /// go only to downstreams whose schedule is due.
     pub fn on_attestation(
         &mut self,
@@ -314,10 +361,10 @@ impl SensingRelay {
             let Some(slot) = self.slots.get_mut(&(branch.clone(), downstream)) else {
                 continue;
             };
-            let edge = slot.last_status != Some(attestation.status);
+            let edge = attestation.readiness().is_edge_after(slot.last_readiness);
             let due = now >= slot.next_due;
             if edge || due {
-                slot.last_status = Some(attestation.status);
+                slot.last_readiness = Some(attestation.readiness());
                 slot.last_delivered = Some((attestation.origin_incarnation, attestation.seq));
                 slot.next_due = now + interval;
                 slot.pending = false;
@@ -357,7 +404,7 @@ impl SensingRelay {
                     .last_delivered
                     .is_none_or(|prev| (cached.origin_incarnation, cached.seq) > prev);
                 if slot.pending && newer && now >= slot.next_due {
-                    slot.last_status = Some(cached.status);
+                    slot.last_readiness = Some(cached.readiness());
                     slot.last_delivered = Some((cached.origin_incarnation, cached.seq));
                     slot.next_due = now + interval;
                     slot.pending = false;
@@ -670,6 +717,47 @@ mod tests {
             None,
             "no branch state is fabricated for an unregistered provider",
         );
+    }
+
+    /// A start estimate that moved by [`ESTIMATE_EDGE`] is delivered off
+    /// schedule; a smaller move waits, and small moves add up against what
+    /// the downstream was last TOLD, not against the previous beat.
+    #[test]
+    fn a_moved_estimate_is_an_edge_and_small_moves_accumulate() {
+        let t0 = Instant::now();
+        let key = key_for("30");
+        let peer = DownstreamId::Peer(1);
+        let mut relay = SensingRelay::new(K, 512);
+        relay.register_downstream(&key, peer, ms(10_000), TTL, root(), t0);
+        let mut seq = 0;
+        let mut told = |status, estimate: Option<u64>| {
+            seq += 1;
+            let beat = Attestation::new(
+                ProviderObservationKey {
+                    interest: key.interest.clone(),
+                    provider: key.provider,
+                    capability_generation: 1,
+                },
+                Incarnation::new(1),
+                status,
+                estimate.map(ms),
+                seq,
+                CADENCE,
+            );
+            // Always far inside the ten-second schedule.
+            !relay.on_attestation(t0 + ms(seq), &beat, true).is_empty()
+        };
+        use AttestedStatus::{NotReady, Ready};
+        assert!(told(Ready, Some(100)), "the first beat");
+        assert!(!told(Ready, Some(100)), "unchanged");
+        assert!(!told(Ready, Some(149)), "49 ms up waits");
+        assert!(told(Ready, Some(150)), "50 ms from what was told");
+        assert!(!told(Ready, Some(101)), "49 ms down waits");
+        assert!(told(Ready, Some(100)), "50 ms down");
+        assert!(told(Ready, None), "the estimate vanished");
+        assert!(!told(Ready, None), "still absent");
+        assert!(told(Ready, Some(0)), "and appeared, even at zero");
+        assert!(told(NotReady, Some(0)), "a status edge is still one");
     }
 
     #[test]

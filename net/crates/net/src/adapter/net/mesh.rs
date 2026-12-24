@@ -8386,13 +8386,14 @@ fn sensing_interval_in_bounds(interval: Duration, ttl: Duration) -> bool {
 const MAX_SENSING_OBSERVATIONS: usize = 4096;
 
 /// SI-4a: one downstream's delivery schedule on one branch — the
-/// frozen SI-0f `DeliverySlot` semantics on real sessions: status
-/// edges flush immediately; unchanged beats travel at the
+/// SI-0f `DeliverySlot` semantics on real sessions: edges
+/// (`sensing::DeliveredReadiness::is_edge_after`: the status, or a
+/// materially moved estimate) flush immediately; other beats travel at the
 /// downstream's own D; `pending` marks a newer-than-delivered beat
 /// waiting for the schedule (flushed by the sweep's poll).
 #[derive(Clone, Copy)]
 struct SensingDeliverySlot {
-    last_status: Option<sensing::AttestedStatus>,
+    last_readiness: Option<sensing::DeliveredReadiness>,
     last_delivered: Option<(sensing::Incarnation, u64)>,
     next_due: Instant,
     pending: bool,
@@ -19350,7 +19351,7 @@ impl MeshNode {
                         observations.slots.insert(
                             slot_key,
                             SensingDeliverySlot {
-                                last_status: Some(cached.status),
+                                last_readiness: Some(cached.readiness()),
                                 last_delivered: Some((cached.origin_incarnation, cached.seq)),
                                 next_due: now + requested_sample_interval,
                                 pending: false,
@@ -39454,7 +39455,7 @@ impl MeshNode {
                                         (cached.origin_incarnation, cached.seq) > prev
                                     });
                                     if slot.pending && newer && poll_now >= slot.next_due {
-                                        slot.last_status = Some(cached.status);
+                                        slot.last_readiness = Some(cached.readiness());
                                         slot.last_delivered =
                                             Some((cached.origin_incarnation, cached.seq));
                                         slot.next_due = poll_now + interval;
@@ -44451,7 +44452,7 @@ impl MeshNode {
                             observations.slots.insert(
                                 slot_key,
                                 SensingDeliverySlot {
-                                    last_status: Some(cached.status),
+                                    last_readiness: Some(cached.readiness()),
                                     last_delivered: Some((cached.origin_incarnation, cached.seq)),
                                     next_due: now + requested_sample_interval,
                                     pending: false,
@@ -45250,8 +45251,9 @@ impl MeshNode {
 
     /// SI-4a: per-downstream forwarding of one admitted beat (the
     /// frozen SI-0f `SensingRelay::on_attestation` scheduling on the
-    /// mesh's own state). Status edges flush to every live PEER
-    /// downstream immediately; unchanged beats go only to
+    /// mesh's own state). Edges (status, or a materially moved
+    /// estimate) flush to every live PEER
+    /// downstream immediately; other beats go only to
     /// downstreams whose schedule is due; the rest mark `pending`
     /// for the sweep's poll. `Local` rows are the SI-4b consumer
     /// overlay's intake — skipped here.
@@ -45306,15 +45308,15 @@ impl MeshNode {
                     .slots
                     .entry((branch.clone(), downstream))
                     .or_insert(SensingDeliverySlot {
-                        last_status: None,
+                        last_readiness: None,
                         last_delivered: None,
                         next_due: now,
                         pending: false,
                     });
-                let edge = slot.last_status != Some(attestation.status);
+                let edge = attestation.readiness().is_edge_after(slot.last_readiness);
                 let due = now >= slot.next_due;
                 if edge || due {
-                    slot.last_status = Some(attestation.status);
+                    slot.last_readiness = Some(attestation.readiness());
                     slot.last_delivered = Some((attestation.origin_incarnation, attestation.seq));
                     slot.next_due = now + interval;
                     slot.pending = false;
