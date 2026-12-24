@@ -416,6 +416,12 @@ pub enum CapabilityVisibility {
     /// locally dispatchable but undiscoverable (fail-closed) until installing the
     /// grant wakes a coherent reannouncement.
     GrantedAudience,
+    /// Both private forms at once: in the owner audience's announcement like
+    /// [`Self::OwnerScoped`] AND in the grant audiences' like
+    /// [`Self::GrantedAudience`]. Never plaintext. Neither audience can read
+    /// the other's envelope. Invocation requires
+    /// [`OrgAdmission::OwnerOrGranted`] admission.
+    OwnerAndGranted,
 }
 
 /// The provider-local application veto (E1.1/E1.6, verdict §7). Runs
@@ -550,6 +556,28 @@ impl RegisteredRpcService {
             service,
             visibility: CapabilityVisibility::GrantedAudience,
             admission: OrgAdmission::CrossOrgGranted,
+            provider_policy,
+            subnet_export: None,
+            #[cfg(test)]
+            red_witness_disabled: false,
+        }
+    }
+
+    /// A registration for the node's own organization AND grant holders:
+    /// `OwnerAndGranted` visibility (encrypted announcements only, one kind per
+    /// audience), [`OrgAdmission::OwnerOrGranted`] invocation authority, and an
+    /// EXPLICIT `provider_policy`. [`Self::owner_scoped`] and [`Self::granted`]
+    /// under one service name.
+    pub fn owner_or_granted(
+        registration_id: u64,
+        service: Arc<str>,
+        provider_policy: OrgProviderPolicy,
+    ) -> Self {
+        Self {
+            registration_id,
+            service,
+            visibility: CapabilityVisibility::OwnerAndGranted,
+            admission: OrgAdmission::OwnerOrGranted,
             provider_policy,
             subnet_export: None,
             #[cfg(test)]

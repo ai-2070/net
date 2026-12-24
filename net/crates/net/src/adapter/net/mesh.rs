@@ -7167,6 +7167,9 @@ impl LocalServiceRegistry {
     /// audience. A newly-present name cannot be carried by an emission built
     /// before it existed, at any visibility.
     ///
+    /// `OwnerAndGranted` holds both private audiences: moving to it from either
+    /// is a widening, and moving from it to either drops the other.
+    ///
     /// Grant-set churn WITHIN `GrantedAudience` is a different axis and stays
     /// covered by the emission's `provider_grant_snapshot` pointer check.
     fn revokes_exposure(
@@ -7174,7 +7177,15 @@ impl LocalServiceRegistry {
         next: crate::adapter::net::org_admission_gate::CapabilityVisibility,
     ) -> bool {
         use crate::adapter::net::org_admission_gate::CapabilityVisibility;
-        previous != next && !matches!(next, CapabilityVisibility::Public)
+        match next {
+            CapabilityVisibility::Public => false,
+            CapabilityVisibility::OwnerAndGranted => {
+                matches!(previous, CapabilityVisibility::Public)
+            }
+            CapabilityVisibility::OwnerScoped | CapabilityVisibility::GrantedAudience => {
+                previous != next
+            }
+        }
     }
 
     /// Install `service` owned by `registration_id` with `visibility`. Upserts: a
@@ -7311,7 +7322,12 @@ impl LocalServiceRegistry {
         use crate::adapter::net::org_admission_gate::CapabilityVisibility;
         self.map
             .iter()
-            .filter(|e| matches!(e.value().visibility, CapabilityVisibility::OwnerScoped))
+            .filter(|e| {
+                matches!(
+                    e.value().visibility,
+                    CapabilityVisibility::OwnerScoped | CapabilityVisibility::OwnerAndGranted
+                )
+            })
             .map(|e| e.key().clone())
             .collect()
     }
@@ -7323,7 +7339,12 @@ impl LocalServiceRegistry {
         use crate::adapter::net::org_admission_gate::CapabilityVisibility;
         self.map
             .iter()
-            .filter(|e| matches!(e.value().visibility, CapabilityVisibility::GrantedAudience))
+            .filter(|e| {
+                matches!(
+                    e.value().visibility,
+                    CapabilityVisibility::GrantedAudience | CapabilityVisibility::OwnerAndGranted
+                )
+            })
             .map(|e| e.key().clone())
             .collect()
     }
@@ -7340,7 +7361,9 @@ impl LocalServiceRegistry {
         self.map.get(service).is_some_and(|e| {
             matches!(
                 e.value().visibility,
-                CapabilityVisibility::OwnerScoped | CapabilityVisibility::GrantedAudience
+                CapabilityVisibility::OwnerScoped
+                    | CapabilityVisibility::GrantedAudience
+                    | CapabilityVisibility::OwnerAndGranted
             )
         })
     }
@@ -7582,7 +7605,9 @@ mod local_service_registry_tests {
     /// an emission built before it existed, so it must not strand that emission.
     #[test]
     fn exposure_revocation_generation_transition_matrix() {
-        use CapabilityVisibility::{GrantedAudience as G, OwnerScoped as O, Public as P};
+        use CapabilityVisibility::{
+            GrantedAudience as G, OwnerAndGranted as B, OwnerScoped as O, Public as P,
+        };
 
         // (label, seeded prior visibility, next visibility, must advance)
         let cases: &[(
@@ -7603,6 +7628,19 @@ mod local_service_registry_tests {
             ("Public -> GrantedAudience", Some(P), G, true),
             ("OwnerScoped -> GrantedAudience", Some(O), G, true),
             ("GrantedAudience -> OwnerScoped", Some(G), O, true),
+            ("absent -> OwnerAndGranted", None, B, false),
+            ("OwnerAndGranted (re-token)", Some(B), B, false),
+            (
+                "OwnerScoped -> OwnerAndGranted (widening)",
+                Some(O),
+                B,
+                false,
+            ),
+            ("Granted -> OwnerAndGranted (widening)", Some(G), B, false),
+            ("OwnerAndGranted -> Public (widening)", Some(B), P, false),
+            ("Public -> OwnerAndGranted", Some(P), B, true),
+            ("OwnerAndGranted -> OwnerScoped", Some(B), O, true),
+            ("OwnerAndGranted -> GrantedAudience", Some(B), G, true),
         ];
 
         for (label, seed, next, must_advance) in cases {
@@ -7637,6 +7675,7 @@ mod local_service_registry_tests {
             ("Public", CapabilityVisibility::Public),
             ("OwnerScoped", CapabilityVisibility::OwnerScoped),
             ("GrantedAudience", CapabilityVisibility::GrantedAudience),
+            ("OwnerAndGranted", CapabilityVisibility::OwnerAndGranted),
         ] {
             let (reg, _rx) = registry();
             reg.insert("svc".to_string(), 1, visibility);
@@ -7676,6 +7715,20 @@ mod local_service_registry_tests {
         assert_eq!(reg.public_snapshot(), vec!["pub-svc".to_string()]);
         // The owner-scoped service is visible only to the encrypted-emission path.
         assert_eq!(reg.owner_scoped_snapshot(), vec!["own-svc".to_string()]);
+
+        // Both private audiences, and still never the plaintext one.
+        reg.insert(
+            "both-svc".to_string(),
+            3,
+            CapabilityVisibility::OwnerAndGranted,
+        );
+        assert_eq!(reg.public_snapshot(), vec!["pub-svc".to_string()]);
+        assert_eq!(reg.granted_snapshot(), vec!["both-svc".to_string()]);
+        let mut owner = reg.owner_scoped_snapshot();
+        owner.sort();
+        assert_eq!(owner, ["both-svc", "own-svc"]);
+        assert!(reg.is_private("both-svc"));
+        reg.remove_if("both-svc", 3);
         // The self-fold sees both (deterministic order for the assert).
         let mut all = reg.all_snapshot();
         all.sort();

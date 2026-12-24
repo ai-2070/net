@@ -209,7 +209,8 @@ four runs:
 ## Overflow to a partner
 
 Another organization can lend you its sites. It serves the same service name with
-`OrgAccess::Granted` and issues yours a grant for that capability:
+`OrgAccess::SameOrgOrGranted`, so its own members keep using it, and issues yours
+a grant for that capability:
 
 ```bash
 net-mesh org grant-capability ... --discover --invoke --sense --audience-out <PATH>
@@ -241,10 +242,8 @@ All sites are then weighed together, so `preferring` can also bring a conversati
 back to a partner. The closure sees each site's node id, so it can price single
 sites too.
 
-Three limits to plan for:
+Two limits to plan for:
 
-- One service name on a node serves its own organization or grant holders, not both.
-  A cluster that does both needs two service names.
 - A sensing watch covers your own organization only. Calls still sense a partner's
   sites, from the first one on, but code that reads a watch does not see them.
 - Placing long prompts by a watch therefore considers your own sites only.

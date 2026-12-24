@@ -17,6 +17,8 @@
 //!                      discovery   (core serve_rpc_owner_scoped)
 //! OrgAccess::Granted → CrossOrgGranted admission + GrantedAudience encrypted
 //!                      discovery   (core serve_rpc_granted)
+//! OrgAccess::SameOrgOrGranted → both, decided per call by whether it carries
+//!                      a grant     (core serve_rpc_owner_or_granted)
 //! ```
 //!
 //! Protected-but-publicly-discoverable registration stays available through the
@@ -62,8 +64,8 @@ use crate::mesh_rpc::{
 /// Who may call a protected service — the facade's name for the canonical
 /// admission mode, paired with the encrypted discovery it implies.
 ///
-/// There is no third variant: a service that is not org-protected is not an
-/// `OrgAccess` service and keeps `serve_rpc` / `serve_rpc_typed`.
+/// A service that is not org-protected is not an `OrgAccess` service and keeps
+/// `serve_rpc` / `serve_rpc_typed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrgAccess {
     /// Members of THIS node's own organization, acting under a dispatcher
@@ -78,6 +80,17 @@ pub enum OrgAccess {
     ///
     /// [`OrgAdmission::CrossOrgGranted`]: super::types::OrgAdmission::CrossOrgGranted
     Granted,
+    /// Both of the above under one service name: for a provider that serves its
+    /// own organization and lends capacity to others. Each call is held to all
+    /// the rules of one of them: with a grant, [`Self::Granted`]'s; without,
+    /// [`Self::SameOrg`]'s. Announced inside the owner audience and the
+    /// per-grant audiences, and neither can read the other's. Canonically
+    /// [`OrgAdmission::OwnerOrGranted`].
+    ///
+    /// The handler tells callers apart by [`OrgCaller::acting_org`].
+    ///
+    /// [`OrgAdmission::OwnerOrGranted`]: super::types::OrgAdmission::OwnerOrGranted
+    SameOrgOrGranted,
 }
 
 /// The provider-verified facts about an admitted call.
@@ -461,6 +474,7 @@ where
     match access {
         OrgAccess::SameOrg => node.serve_rpc_owner_scoped(service, raw, policy),
         OrgAccess::Granted => node.serve_rpc_granted(service, raw, policy),
+        OrgAccess::SameOrgOrGranted => node.serve_rpc_owner_or_granted(service, raw, policy),
     }
 }
 
@@ -669,6 +683,9 @@ where
     match access {
         OrgAccess::SameOrg => node.serve_rpc_owner_scoped_streaming(service, raw, policy),
         OrgAccess::Granted => node.serve_rpc_granted_streaming(service, raw, policy),
+        OrgAccess::SameOrgOrGranted => {
+            node.serve_rpc_owner_or_granted_streaming(service, raw, policy)
+        }
     }
 }
 
@@ -694,6 +711,9 @@ where
     match access {
         OrgAccess::SameOrg => node.serve_rpc_owner_scoped_client_stream(service, raw, policy),
         OrgAccess::Granted => node.serve_rpc_granted_client_stream(service, raw, policy),
+        OrgAccess::SameOrgOrGranted => {
+            node.serve_rpc_owner_or_granted_client_stream(service, raw, policy)
+        }
     }
 }
 
@@ -719,6 +739,7 @@ where
     match access {
         OrgAccess::SameOrg => node.serve_rpc_owner_scoped_duplex(service, raw, policy),
         OrgAccess::Granted => node.serve_rpc_granted_duplex(service, raw, policy),
+        OrgAccess::SameOrgOrGranted => node.serve_rpc_owner_or_granted_duplex(service, raw, policy),
     }
 }
 

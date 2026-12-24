@@ -82,9 +82,9 @@ mesh.serve_org_duplex("session.open", OrgAccess::Granted,
 `access` selects who may call **and** how the service is announced, in one choice:
 `SameOrg` admits your own organization and announces inside the owner audience;
 `Granted` admits grant-holding organizations and announces inside the per-grant
-audiences. There is no third variant and no separate visibility knob. Every
-handler receives the provider-verified `OrgCaller`; nothing on it is
-caller-claimed.
+audiences. In Rust, `SameOrgOrGranted` does both under one service name. There is
+no separate visibility knob. Every handler receives the provider-verified
+`OrgCaller`; nothing on it is caller-claimed.
 
 ## A caller, all four shapes
 

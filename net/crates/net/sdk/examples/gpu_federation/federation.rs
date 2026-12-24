@@ -123,8 +123,8 @@ pub struct ModelSpec {
 pub struct SiteSpec {
     pub name: &'static str,
     pub region: &'static str,
-    /// The site belongs to a partner organization, which grants ours the use
-    /// of its models.
+    /// The site belongs to a partner organization, which serves its own members
+    /// from it and grants ours the use of its models.
     pub partner: bool,
     pub gpu: &'static str,
     /// Concurrent requests the pool runs.
@@ -598,7 +598,7 @@ impl Site {
         grants: &HashMap<&'static str, Shared>,
     ) -> Result<Self, Error> {
         let access = if spec.partner {
-            OrgAccess::Granted
+            OrgAccess::SameOrgOrGranted
         } else {
             OrgAccess::SameOrg
         };
@@ -634,7 +634,7 @@ impl Site {
                 },
             )?);
             // Only now: the audience is sealed for services already served.
-            if let Some(model) = grants.get(model).filter(|_| access == OrgAccess::Granted) {
+            if let Some(model) = grants.get(model).filter(|_| access != OrgAccess::SameOrg) {
                 let node = member.mesh.node();
                 node.install_provider_grant_audience(model.grant.clone(), model.key()?)?;
             }
@@ -869,8 +869,14 @@ impl Answer {
     }
 }
 
+/// The region of an ingress that belongs to the partner organization. It holds
+/// no grants, so only the partner's sites will serve it.
+pub const PARTNER: &str = "partner";
+
 pub struct Ingress {
     mesh: Mesh,
+    /// Its organization is the partner's.
+    partner: bool,
     client: OrgClient,
     sensing: bool,
     /// Open for the whole run, so readiness is already flowing when the first
@@ -1198,7 +1204,14 @@ impl Federation {
         let mut callers = Vec::new();
         let mut links = Vec::new();
         for (index, region) in regions.iter().enumerate() {
-            let member = org.member(&format!("ingress-{index}"), sensing).await?;
+            let is_partner = *region == PARTNER;
+            let ungranted = HashMap::new();
+            let (owner, granted) = if is_partner {
+                (&partner, &ungranted)
+            } else {
+                (&org, &shared)
+            };
+            let member = owner.member(&format!("ingress-{index}"), sensing).await?;
             // Protected calls need a direct session to the provider.
             for site in &sites {
                 let mut address = site.mesh.local_addr();
@@ -1219,9 +1232,10 @@ impl Federation {
             }
             let client = member
                 .mesh
-                .org(org.caller_credentials(&member.identity, &shared)?)?;
+                .org(owner.caller_credentials(&member.identity, granted)?)?;
             callers.push(Ingress {
                 mesh: member.mesh,
+                partner: is_partner,
                 client,
                 sensing,
                 watches: Mutex::new(Vec::new()),
@@ -1264,14 +1278,17 @@ impl Federation {
     }
 
     async fn settle(&self) -> Result<(), Error> {
-        let mut offers: HashMap<&'static str, Vec<u64>> = HashMap::new();
-        for site in &self.sites {
-            for model in &site.spec().models {
-                offers.entry(model.name).or_default().push(site.node_id());
-            }
-        }
         let deadline = Instant::now() + SETTLE;
         for ingress in &self.ingresses {
+            let mut offers: HashMap<&'static str, Vec<u64>> = HashMap::new();
+            for site in &self.sites {
+                if ingress.partner && !site.spec().partner {
+                    continue;
+                }
+                for model in &site.spec().models {
+                    offers.entry(model.name).or_default().push(site.node_id());
+                }
+            }
             for (model, sites) in &offers {
                 while !ingress.settled(model, sites)? {
                     if Instant::now() > deadline {
