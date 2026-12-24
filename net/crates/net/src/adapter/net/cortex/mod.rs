@@ -20,6 +20,8 @@
 mod adapter;
 #[cfg(feature = "cortex")]
 mod checkpoint;
+#[cfg(feature = "cortex")]
+mod checkpoint_own;
 mod config;
 mod envelope;
 mod error;

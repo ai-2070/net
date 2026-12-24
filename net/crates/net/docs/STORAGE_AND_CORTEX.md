@@ -214,8 +214,10 @@ On process restart with a persistent RedEX file:
    directory.
 2. `TasksAdapter::open(&redex, origin_hash)` (or `open_from_snapshot`
    if you saved state bytes) reads the tail from RedEX.
-3. The fold task replays events — **every event if there's no
-   snapshot**; only post-snapshot events if you restored from one.
+3. The fold task replays events. A persistent tasks or memories store
+   takes a checkpoint of its own log about every 64 MiB (less often
+   when its state is larger), and replays only what came after it.
+   Other adapters replay **every event if there's no snapshot**.
 4. `adapter.wait_for_seq(seq)` is a read-after-write barrier — await
    it before querying to guarantee the fold caught up.
 
@@ -227,6 +229,14 @@ Design choices that matter here:
   `RedexFileConfig::with_replication(Some(ReplicationConfig::new()))`;
   see [`CONFIG_REPLICATION.md`](CONFIG_REPLICATION.md) for the full
   operator surface.
+- A checkpoint drops the log below it, so `cortex/tasks` and
+  `cortex/memories` are not a full history of a persistent store: a
+  tail from 0 gets `Lagged` once one was taken. The log is kept whole
+  when the channel is replicated, or while it holds an event that this
+  version cannot decode. A version older than the checkpoint format
+  refuses to open the store.
+- A snapshot restored over a store that has a checkpoint yields to it:
+  what the store holds, or has deleted, wins over the snapshot.
 - Retention evicts head events from memory but (in `redex-disk`
   today) leaves them on disk. v2's mmap tier reconciles the two.
 - Age-based retention (`retention_max_age_ns`) resets on persistent

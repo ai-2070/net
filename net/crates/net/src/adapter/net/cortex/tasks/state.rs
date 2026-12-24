@@ -1,11 +1,14 @@
 //! `TasksState` — the materialized view held behind the
 //! `CortexAdapter<TasksState>`'s `RwLock`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use super::super::checkpoint_own::StoredState;
+use super::dispatch::DISPATCH_TASK_DELETED;
 use super::filter::TasksFilter;
+use super::types::TaskDeletedPayload;
 use super::types::{Task, TaskId, TaskStatus};
 
 /// Materialized view over the tasks log.
@@ -16,6 +19,22 @@ use super::types::{Task, TaskId, TaskStatus};
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct TasksState {
     pub(super) tasks: HashMap<TaskId, Task>,
+}
+
+impl StoredState for TasksState {
+    fn deleted_id(dispatch: u8, tail: &[u8]) -> Option<u64> {
+        if dispatch != DISPATCH_TASK_DELETED {
+            return None;
+        }
+        postcard::from_bytes::<TaskDeletedPayload>(tail)
+            .ok()
+            .map(|p| p.id)
+    }
+
+    fn overlay(&mut self, newer: Self, deleted: &BTreeSet<u64>) {
+        self.tasks.retain(|id, _| !deleted.contains(id));
+        self.tasks.extend(newer.tasks);
+    }
 }
 
 impl TasksState {

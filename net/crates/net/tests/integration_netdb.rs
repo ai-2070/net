@@ -645,3 +645,54 @@ async fn test_regression_build_from_snapshot_error_path_is_clean() {
     assert_eq!(db.tasks().state().read().len(), 1);
     db.close().unwrap();
 }
+
+/// A persistent store used to keep every event it ever took, and to refuse
+/// all writes at 3 GiB of them. It now drops what its checkpoint covers, by
+/// itself, and an open does not need it.
+#[cfg(feature = "redex-disk")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persistent_store_trims_its_log_as_it_grows() {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        NetDb::builder(Redex::new().with_persistent_dir(dir.path()))
+            .origin(ORIGIN)
+            .persistent(true)
+            .with_tasks()
+            .build()
+    };
+    let retained = |db: &NetDb| -> u64 {
+        db.redex()
+            .open_files()
+            .iter()
+            .map(|f| f.retained_bytes())
+            .sum()
+    };
+    let db = open().await.unwrap();
+    db.tasks().create(1, "first", 1).unwrap();
+    let mut seq = 0;
+    for i in 0..80u64 {
+        let title = format!("{i:03}{}", "x".repeat(MIB));
+        seq = db.tasks().rename(1, title, i).unwrap();
+        db.tasks().wait_for_seq(seq).await.unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while retained(&db) > 40 * MIB as u64 {
+        assert!(std::time::Instant::now() < deadline, "never trimmed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    close_persistent(db);
+
+    let db = open().await.unwrap();
+    assert!(retained(&db) <= 40 * MIB as u64);
+    assert!(db
+        .tasks()
+        .state()
+        .read()
+        .get(1)
+        .unwrap()
+        .title
+        .starts_with("079"));
+    assert_eq!(db.tasks().create(2, "next", 100).unwrap(), seq + 1);
+    close_persistent(db);
+}

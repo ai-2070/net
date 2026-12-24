@@ -11,10 +11,9 @@ use serde::{Deserialize, Serialize};
 use super::super::super::channel::ChannelName;
 use super::super::super::redex::{Redex, RedexError, RedexFileConfig, WriteToken};
 use super::super::adapter::{CortexAdapter, WaitForTokenError};
-use super::super::config::CortexAdapterConfig;
+use super::super::checkpoint_own::{open_store, Checkpointer};
 use super::super::error::CortexAdapterError;
 use super::super::meta::{compute_checksum_with_meta, EventMeta};
-use super::super::watermark::WatermarkingFold;
 use super::dispatch::{
     DISPATCH_MEMORY_DELETED, DISPATCH_MEMORY_PINNED, DISPATCH_MEMORY_RETAGGED,
     DISPATCH_MEMORY_STORED, DISPATCH_MEMORY_UNPINNED, MEMORIES_CHANNEL,
@@ -55,22 +54,6 @@ struct MemoriesSnapshotPayload {
     inner: Vec<u8>,
 }
 
-/// Which store the `(state_bytes, last_seq)` pair passed to
-/// [`MemoriesAdapter::open_snapshot`] describes — the identity
-/// discriminator for replay, never sequence arithmetic.
-#[derive(Clone, Copy)]
-enum StateProvenance {
-    /// The pair came from THIS store's own checkpoint file
-    /// (`checkpoint::load`, whose version/origin check is the
-    /// identity gate). `last_seq` is a position in THIS log and
-    /// covers its prefix.
-    OwnCheckpoint,
-    /// The pair is a caller-supplied snapshot of ANOTHER store
-    /// (`open_from_snapshot`). `last_seq` is a position in the SOURCE
-    /// store's log and claims no coverage here.
-    ForeignSnapshot,
-}
-
 /// Typed wrapper around `CortexAdapter<MemoriesState>` that exposes
 /// domain-level operations (`store`, `retag`, `pin`, `unpin`,
 /// `delete`) and hides the `EventMeta` + postcard plumbing.
@@ -85,6 +68,8 @@ pub struct MemoriesAdapter {
     /// `origin_hash` matches ours, so `ingest_typed` after open
     /// can never collide with an already-stored event.
     app_seq: Arc<AtomicU64>,
+    /// What keeps a persistent store's log from growing for good.
+    checkpoints: Option<Arc<Checkpointer<MemoriesState>>>,
 }
 
 impl MemoriesAdapter {
@@ -177,52 +162,7 @@ impl MemoriesAdapter {
                 e.to_string(),
             ))
         })?;
-        if let Some(checkpoint) =
-            super::super::checkpoint::load(redex, &name, &redex_config, origin_hash)?
-        {
-            return Self::open_snapshot(
-                redex,
-                origin_hash,
-                redex_config,
-                &checkpoint.state,
-                checkpoint.last_seq,
-                StateProvenance::OwnCheckpoint,
-            )
-            .await;
-        }
-        let app_seq = Arc::new(AtomicU64::new(0));
-        let fold = WatermarkingFold::new(MemoriesFold, app_seq.clone(), origin_hash);
-        let inner = CortexAdapter::open(
-            redex,
-            &name,
-            redex_config.clone(),
-            CortexAdapterConfig::default(),
-            fold,
-            MemoriesState::new(),
-        )?;
-
-        // Wait for the fold task to catch up so the wrapper has
-        // observed every pre-existing event before any caller-driven
-        // ingest can race against it. `redex.open_file` is idempotent
-        // (returns the same handle the inner adapter already holds),
-        // so re-opening here is cheap.
-        let file = redex.open_file(&name, redex_config)?;
-        let next_seq = file.next_seq();
-        if next_seq > 0 {
-            inner
-                .wait_for_seq(next_seq - 1)
-                .await
-                .map_err(|folded_through| CortexAdapterError::FoldStoppedBeforeSeq {
-                    wanted: next_seq - 1,
-                    folded_through,
-                })?;
-        }
-
-        Ok(Self {
-            inner,
-            origin_hash,
-            app_seq,
-        })
+        Self::open_store(redex, &name, origin_hash, redex_config, None).await
     }
 
     /// Store or update a memory.
@@ -353,6 +293,9 @@ impl MemoriesAdapter {
 
     /// Close the adapter. See [`CortexAdapter::close`].
     pub fn close(&self) -> Result<(), CortexAdapterError> {
+        if let Some(checkpoints) = &self.checkpoints {
+            checkpoints.stop();
+        }
         self.inner.close()
     }
 
@@ -481,98 +424,40 @@ impl MemoriesAdapter {
         state_bytes: &[u8],
         last_seq: Option<u64>,
     ) -> Result<Self, CortexAdapterError> {
-        Self::open_snapshot(
-            redex,
-            origin_hash,
-            redex_config,
-            state_bytes,
-            last_seq,
-            StateProvenance::ForeignSnapshot,
-        )
-        .await
-    }
-
-    async fn open_snapshot(
-        redex: &Redex,
-        origin_hash: u64,
-        redex_config: RedexFileConfig,
-        state_bytes: &[u8],
-        last_seq: Option<u64>,
-        provenance: StateProvenance,
-    ) -> Result<Self, CortexAdapterError> {
-        let payload = Self::decode_snapshot(state_bytes, last_seq)?;
+        Self::decode_snapshot(state_bytes, last_seq)?;
         let name = ChannelName::new(MEMORIES_CHANNEL)
             .map_err(|e| CortexAdapterError::Redex(RedexError::Channel(e.to_string())))?;
+        Self::open_store(redex, &name, origin_hash, redex_config, Some(state_bytes)).await
+    }
 
-        // Force-restore merge fix: `last_seq` is a position in the
-        // log of the store the pair came from. An `OwnCheckpoint`
-        // pair comes from THIS store's own checkpoint file
-        // (identity-gated by `checkpoint::load`'s version/origin
-        // check), so its position covers this log's prefix and
-        // replay may skip it. A `ForeignSnapshot` pair is ANOTHER
-        // store's snapshot: its position covers NOTHING here, so
-        // every destination frame must fold onto the incoming state
-        // (the documented restore semantic: "a fold, not a replace")
-        // and the published checkpoint claims no coverage (`store`'s
-        // clamp maps `None` to `None`, keeping later appends
-        // replayable).
-        // Decode the embedded state BEFORE publishing the incoming
-        // checkpoint (CTX-04): a valid envelope around corrupt state used
-        // to replace the checkpoint and only then fail, so every later
-        // open failed on it although the log was healthy.
-        let initial_state = CortexAdapter::decode_snapshot_state(&payload.inner)?;
-
-        let resume = match provenance {
-            StateProvenance::OwnCheckpoint => last_seq,
-            StateProvenance::ForeignSnapshot => None,
-        };
-        let last_seq = if matches!(provenance, StateProvenance::ForeignSnapshot) {
-            super::super::checkpoint::store(
-                redex,
-                &name,
-                &redex_config,
-                origin_hash,
-                state_bytes,
-                resume,
-            )?
-        } else {
-            resume
-        };
-
-        // Pre-load the snapshot's persisted counter into the
-        // shared atomic. The wrapper fold then advances it via
-        // fetch_max as it catches up over the post-`last_seq`
-        // tail. A separate synchronous `read_range` walk would
-        // double startup IO/CPU on large logs.
-        let app_seq = Arc::new(AtomicU64::new(payload.app_seq));
-        let fold = WatermarkingFold::new(MemoriesFold, app_seq.clone(), origin_hash);
-        let inner = CortexAdapter::open_from_state(
+    async fn open_store(
+        redex: &Redex,
+        name: &ChannelName,
+        origin_hash: u64,
+        redex_config: RedexFileConfig,
+        restored: Option<&[u8]>,
+    ) -> Result<Self, CortexAdapterError> {
+        let opened = open_store(
             redex,
-            &name,
-            redex_config.clone(),
-            CortexAdapterConfig::default(),
-            fold,
-            initial_state,
-            last_seq,
-        )?;
-
-        let file = redex.open_file(&name, redex_config)?;
-        let next_seq = file.next_seq();
-        if next_seq > 0 {
-            inner
-                .wait_for_seq(next_seq - 1)
-                .await
-                .map_err(|folded_through| CortexAdapterError::FoldStoppedBeforeSeq {
-                    wanted: next_seq - 1,
-                    folded_through,
-                })?;
-        }
-
-        Ok(Self {
-            inner,
+            name,
+            redex_config,
             origin_hash,
-            app_seq,
+            MemoriesFold,
+            restored,
+        )
+        .await?;
+        Ok(Self {
+            inner: opened.adapter,
+            origin_hash,
+            app_seq: opened.app_seq,
+            checkpoints: opened.checkpoints,
         })
+    }
+
+    /// Take a checkpoint now.
+    #[cfg(all(test, feature = "redex-disk"))]
+    pub(in super::super) fn checkpoint_now(&self) -> Result<bool, CortexAdapterError> {
+        self.checkpoints.as_ref().expect("persistent").take()
     }
 
     /// See `tasks/adapter.rs::ingest_typed` for the full
