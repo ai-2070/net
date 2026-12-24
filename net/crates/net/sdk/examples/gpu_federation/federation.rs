@@ -91,7 +91,14 @@ pub enum InferEvent {
     /// The next tokens.
     Tokens { count: u32 },
     /// The end of a complete answer.
-    Done { site: String, tokens_out: u32 },
+    Done {
+        site: String,
+        tokens_out: u32,
+        /// Prompt tokens the site still had cached and did not read again.
+        cached: u32,
+        /// How long the request queued there, in milliseconds.
+        waited_ms: u32,
+    },
 }
 
 /// What a site hands to the provider's own billing. Net settles nothing.
@@ -140,7 +147,7 @@ pub struct SiteSpec {
 
 impl SiteSpec {
     /// Prompt tokens read per second.
-    fn prompt_tokens_per_sec(&self) -> u32 {
+    pub fn prompt_tokens_per_sec(&self) -> u32 {
         READS_FASTER * self.tokens_per_sec
     }
 
@@ -185,6 +192,8 @@ pub struct Ticket {
     /// When the prompt has been read and the first token is out.
     pub first_token: Instant,
     pub finish: Instant,
+    /// Prompt tokens that were cached.
+    pub cached: u32,
 }
 
 impl Scheduler {
@@ -260,7 +269,8 @@ impl Scheduler {
         let (start, slot) = self.plan(&mut state, model, now)?;
         let generate =
             Duration::from_secs_f64(f64::from(request.tokens_out) / f64::from(self.tokens_per_sec));
-        let first_token = start + self.read_prompt(&mut state, request);
+        let (reading, cached) = self.read_prompt(&mut state, request);
+        let first_token = start + reading;
         let finish = first_token + generate;
         state.free_at[slot] = finish;
         if let Some(Load::Cold(load)) = state.models.get(model).copied() {
@@ -274,14 +284,15 @@ impl Scheduler {
             start,
             first_token,
             finish,
+            cached,
         })
     }
 
-    /// The time to read `request`'s prompt, less what is cached of it. The
+    /// The time to read `request`'s prompt, and the tokens of it cached. The
     /// conversation, answer included, is the most recently used from here on.
-    fn read_prompt(&self, state: &mut SchedulerState, request: &InferRequest) -> Duration {
+    fn read_prompt(&self, state: &mut SchedulerState, request: &InferRequest) -> (Duration, u32) {
         let Some(conversation) = request.conversation else {
-            return PREFILL;
+            return (PREFILL, 0);
         };
         let held = state.cache.iter().position(|(id, _)| *id == conversation);
         let cached = held.map_or(0, |at| state.cache.remove(at).1);
@@ -292,8 +303,9 @@ impl Scheduler {
         while state.cache.len() > 1 && total(&state.cache) > self.cache_tokens {
             state.cache.remove(0);
         }
-        PREFILL / 2
-            + Duration::from_secs_f64(f64::from(unread) / f64::from(self.prompt_tokens_per_sec))
+        let reading =
+            Duration::from_secs_f64(f64::from(unread) / f64::from(self.prompt_tokens_per_sec));
+        (PREFILL / 2 + reading, request.tokens_in - unread)
     }
 
     /// Unload a model, as the cluster might to make room. The next request
@@ -761,10 +773,8 @@ async fn infer(
     sink: net_sdk::mesh_rpc::ResponseSinkTyped<InferEvent>,
 ) -> Result<(), String> {
     let name = site.spec.name.to_string();
-    let Some(ticket) = site
-        .scheduler
-        .admit_request(model, &request, Instant::now())
-    else {
+    let arrived = Instant::now();
+    let Some(ticket) = site.scheduler.admit_request(model, &request, arrived) else {
         *site.refused.lock() += 1;
         return sink.send_wait(&InferEvent::Busy { site: name }).await;
     };
@@ -803,9 +813,12 @@ async fn infer(
         tokens_in: request.tokens_in,
         tokens_out: request.tokens_out,
     });
+    let waited = ticket.start.saturating_duration_since(arrived);
     sink.send_wait(&InferEvent::Done {
         site: name,
         tokens_out: request.tokens_out,
+        cached: ticket.cached,
+        waited_ms: waited.as_millis() as u32,
     })
     .await
 }
@@ -822,6 +835,9 @@ pub struct Outcome {
     /// From the request's arrival to its first token, refusals included.
     pub first_token: Option<Duration>,
     pub busy: u32,
+    /// What the site said of it: prompt tokens cached, and time queued.
+    pub cached: u32,
+    pub waited: Duration,
 }
 
 const INCOMPLETE: &str = "the stream ended before the answer was complete";
@@ -1030,21 +1046,34 @@ impl Ingress {
                     site: None,
                     first_token: None,
                     busy,
+                    cached: 0,
+                    waited: Duration::ZERO,
                 })
             }
         };
         let first_token = Some(arrived.elapsed());
-        let mut site = None;
+        let mut outcome = Outcome {
+            site: None,
+            first_token,
+            busy: 0,
+            cached: 0,
+            waited: Duration::ZERO,
+        };
         while let Some(event) = answer.next().await {
-            if let InferEvent::Done { site: name, .. } = event? {
-                site = Some(name);
+            if let InferEvent::Done {
+                site,
+                cached,
+                waited_ms,
+                ..
+            } = event?
+            {
+                outcome.site = Some(site);
+                outcome.cached = cached;
+                outcome.waited = Duration::from_millis(waited_ms.into());
             }
         }
-        Ok(Outcome {
-            site,
-            first_token,
-            busy: answer.busy,
-        })
+        outcome.busy = answer.busy;
+        Ok(outcome)
     }
 
     /// The tokens a second a site announces for `model`.

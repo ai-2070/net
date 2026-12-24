@@ -235,7 +235,20 @@ fn conversations(seed: u64, seconds: u64) -> Vec<Arrival> {
     }
 }
 
+/// One answered request, for [`Report::explain`].
+struct Sample {
+    outcome: Outcome,
+    /// 0 for a conversation's first request.
+    turn: usize,
+    /// Tokens the previous turns do not hold.
+    new_tokens: u32,
+    tokens_in: u32,
+    ingress: usize,
+    model: &'static str,
+}
+
 struct Report {
+    samples: Vec<Sample>,
     arm: String,
     /// Sorted times to first token of the answered requests.
     first_token: Vec<Duration>,
@@ -246,6 +259,79 @@ struct Report {
 }
 
 impl Report {
+    /// Where the slowest twentieth spent its time, against the least each
+    /// request could have taken on an idle fleet with its conversation cached
+    /// at the best site.
+    fn explain(&self, sites: &[SiteSpec], regions: &[&str], apart: Duration) {
+        let reading = |tokens: u32, site: &SiteSpec| {
+            Duration::from_secs_f64(f64::from(tokens) / f64::from(site.prompt_tokens_per_sec()))
+        };
+        let trip = |site: &SiteSpec, ingress: usize| {
+            if site.region == regions[ingress] {
+                Duration::ZERO
+            } else {
+                apart
+            }
+        };
+        // `[total, least, trip, queue, reading, rest]`
+        let mut rows: Vec<(&Sample, &str, [Duration; 6])> = Vec::new();
+        for sample in &self.samples {
+            let (Some(total), Some(name)) = (sample.outcome.first_token, &sample.outcome.site)
+            else {
+                continue;
+            };
+            let Some(site) = sites.iter().find(|site| site.name == name) else {
+                continue;
+            };
+            let least = sites
+                .iter()
+                .filter(|site| site.models.iter().any(|m| m.name == sample.model))
+                .map(|site| trip(site, sample.ingress) + reading(sample.new_tokens, site))
+                .min()
+                .unwrap_or_default();
+            let trip = trip(site, sample.ingress);
+            let queue = sample.outcome.waited;
+            let read = reading(sample.tokens_in - sample.outcome.cached, site);
+            let rest = total.saturating_sub(trip + queue + read);
+            rows.push((sample, site.name, [total, least, trip, queue, read, rest]));
+        }
+        rows.sort_by_key(|(_, _, times)| std::cmp::Reverse(times[0]));
+        rows.truncate(rows.len().div_ceil(20));
+        println!(
+            "\n  {}: the slowest {} answers, in ms",
+            self.arm,
+            rows.len()
+        );
+        println!(
+            "  {:<16} {:>5} {:>7} {:>7} {:>6} {:>7} {:>7} {:>6}",
+            "", "count", "total", "least", "trip", "queue", "reading", "rest"
+        );
+        let print = |label: String, count: usize, times: [u128; 6]| {
+            let [total, least, trip, queue, read, rest] = times;
+            println!(
+                "  {label:<16} {count:>5} {total:>7} {least:>7} {trip:>6} {queue:>7} {read:>7} {rest:>6}"
+            );
+        };
+        for (label, first) in [("new", true), ("returning", false)] {
+            let group: Vec<_> = rows.iter().filter(|r| (r.0.turn == 0) == first).collect();
+            if group.is_empty() {
+                continue;
+            }
+            let mean = std::array::from_fn(|i| {
+                group.iter().map(|r| r.2[i].as_millis()).sum::<u128>() / group.len() as u128
+            });
+            print(label.to_string(), group.len(), mean);
+        }
+        for (sample, site, times) in rows.iter().take(8) {
+            let label = format!("{site} {} #{}", sample.model, sample.turn);
+            print(
+                label,
+                sample.tokens_in as usize,
+                times.map(|t| t.as_millis()),
+            );
+        }
+    }
+
     fn percentile(&self, p: f64) -> String {
         let last = self.first_token.len().saturating_sub(1);
         match self.first_token.get((last as f64 * p).round() as usize) {
@@ -281,20 +367,31 @@ async fn run(
                     .infer(arrival.model, &request, ATTEMPTS, BACKOFF)
                     .await
             };
-            let mut outcomes = vec![ask(request.clone()).await?];
-            for (think, new, answer) in arrival.turns.next {
+            let sample = |outcome, turn, new_tokens, tokens_in| Sample {
+                outcome,
+                turn,
+                new_tokens,
+                tokens_in,
+                ingress: arrival.ingress,
+                model: arrival.model,
+            };
+            let first = ask(request.clone()).await?;
+            let mut outcomes = vec![sample(first, 0, request.tokens_in, request.tokens_in)];
+            for (turn, (think, new, answer)) in arrival.turns.next.into_iter().enumerate() {
                 tokio::time::sleep(think).await;
                 request.tokens_in += request.tokens_out + new;
                 request.tokens_out = answer;
-                outcomes.push(ask(request.clone()).await?);
+                let outcome = ask(request.clone()).await?;
+                outcomes.push(sample(outcome, turn + 1, new, request.tokens_in));
             }
             Ok::<_, Error>(outcomes)
         });
     }
-    let mut outcomes: Vec<Outcome> = Vec::new();
+    let mut samples: Vec<Sample> = Vec::new();
     while let Some(outcome) = calls.join_next().await {
-        outcomes.extend(outcome??);
+        samples.extend(outcome??);
     }
+    let outcomes: Vec<&Outcome> = samples.iter().map(|sample| &sample.outcome).collect();
     let mut first_token: Vec<Duration> = outcomes.iter().filter_map(|o| o.first_token).collect();
     first_token.sort();
     Ok(Report {
@@ -308,6 +405,7 @@ async fn run(
             .iter()
             .map(|s| (s.spec().name, (s.served(), s.scheduler().peak_waiting())))
             .collect(),
+        samples,
     })
 }
 
@@ -397,6 +495,9 @@ async fn chat(args: &Args) -> Result<(), Error> {
         "  {:<22} {:>9} {:>9} {:>9} {:>8} {:>11} {:>6}",
         "arm", "p50", "p95", "p99", "answers", "unanswered", "busy"
     );
+    // The arms run side by side, each on a federation of its own: they mostly
+    // sleep, and one after the other would take four times as long.
+    let mut arms = Vec::new();
     for (arm, sensing, prefers_home, places_by_reading) in [
         ("spread", false, false, false),
         ("sensed", true, false, false),
@@ -413,7 +514,15 @@ async fn chat(args: &Args) -> Result<(), Error> {
                 .store(places_by_reading, Ordering::Relaxed);
         }
         let load = conversations(args.seed, args.seconds);
-        let report = run(arm.to_string(), Arc::new(federation), load).await?;
+        arms.push(tokio::spawn(run(
+            arm.to_string(),
+            Arc::new(federation),
+            load,
+        )));
+    }
+    let mut last = None;
+    for arm in arms {
+        let report = arm.await??;
         println!(
             "  {:<22} {:>9} {:>9} {:>9} {:>8} {:>11} {:>6}",
             report.arm,
@@ -424,6 +533,11 @@ async fn chat(args: &Args) -> Result<(), Error> {
             report.unanswered,
             report.busy
         );
+        last = Some(report);
+    }
+    if let Some(report) = last {
+        let sites = sites(DEFAULT_PROVIDER_START_WITHIN, args.uniform);
+        report.explain(&sites, &["us", "eu"], args.apart);
     }
     Ok(())
 }
