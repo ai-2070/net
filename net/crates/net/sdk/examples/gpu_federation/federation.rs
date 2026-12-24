@@ -52,6 +52,11 @@ const REASON_FULL: u16 = 1;
 const REASON_QUEUEING: u16 = 2;
 /// Prompt processing before the first token, once a slot is free.
 const PREFILL: Duration = Duration::from_millis(20);
+/// How much faster a site reads a prompt than it writes an answer.
+const READS_FASTER: u32 = 25;
+/// Costs closer than this count as equal in an org call
+/// (`SENSED_NEAR_TIE` in the core), so a head start has to exceed it.
+const NEAR_TIE: Duration = Duration::from_millis(50);
 /// Tokens per streamed item.
 const TOKENS_PER_CHUNK: u32 = 8;
 
@@ -133,9 +138,9 @@ pub struct SiteSpec {
 }
 
 impl SiteSpec {
-    /// Prompt tokens read per second. Reading is far faster than writing.
+    /// Prompt tokens read per second.
     fn prompt_tokens_per_sec(&self) -> u32 {
-        25 * self.tokens_per_sec
+        READS_FASTER * self.tokens_per_sec
     }
 
     /// Conversation tokens the site can keep.
@@ -814,6 +819,9 @@ pub struct Ingress {
     homes: Mutex<HashMap<u64, Home>>,
     /// Whether a conversation prefers the site it last ran on.
     pub prefers_home: AtomicBool,
+    /// Whether a new conversation goes to the idle site that answers its
+    /// prompt first ([`Self::fastest_reader`]).
+    pub places_by_reading: AtomicBool,
 }
 
 impl Ingress {
@@ -861,7 +869,10 @@ impl Ingress {
                 self.client
                     .preferring(home.site, Duration::from_secs_f64(saved))
             }
-            None => self.client.clone(),
+            None => match self.fastest_reader(model, request)? {
+                Some((site, head_start)) => self.client.preferring(site, head_start),
+                None => self.client.clone(),
+            },
         };
         while busy < attempts {
             let mut stream = client
@@ -925,6 +936,63 @@ impl Ingress {
             first_token,
             busy: answer.busy,
         })
+    }
+
+    /// The idle site that would have read a new conversation's prompt first,
+    /// the trip there included, and the head start that takes the call to it.
+    ///
+    /// Only among idle sites. When none has a slot free, the fast ones are
+    /// needed for the conversations they already hold: sending every long
+    /// prompt there made all of them worse (`model/model.py`).
+    fn fastest_reader(
+        &self,
+        model: &str,
+        request: &InferRequest,
+    ) -> Result<Option<(u64, Duration)>, Error> {
+        if request.conversation.is_none() || !self.places_by_reading.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let wanted = capability(model);
+        let mut watches = self.watches.lock();
+        let Some(watch) = watches.iter_mut().find(|w| w.capability() == wanted) else {
+            return Ok(None);
+        };
+        // `(trip, reading time, site)` of every idle site whose speed is known.
+        let mut idle = Vec::new();
+        for site in watch.snapshot()?.providers() {
+            let (Some(Duration::ZERO), Some(trip)) =
+                (site.estimated_start(), site.route_estimate())
+            else {
+                continue;
+            };
+            let Some(speed) = self.announced_speed(site.node_id(), model) else {
+                continue;
+            };
+            let speed = f64::from(speed) * f64::from(READS_FASTER);
+            let reading = Duration::from_secs_f64(f64::from(request.tokens_in) / speed);
+            idle.push((trip, reading, site.node_id()));
+        }
+        let first = idle
+            .iter()
+            .min_by_key(|(trip, reading, id)| (*trip + *reading, *id));
+        let slowest = idle.iter().map(|(_, reading, _)| *reading).max();
+        Ok(first.zip(slowest).map(|((_, reading, site), slowest)| {
+            // What it saves against any other idle site, and past a near-tie.
+            (*site, slowest - *reading + 2 * NEAR_TIE)
+        }))
+    }
+
+    /// The tokens a second a site announces for `model`.
+    fn announced_speed(&self, site: u64, model: &str) -> Option<u32> {
+        let announced = self.mesh.capabilities_of(site)?;
+        let speed = announced
+            .capabilities
+            .views()
+            .models()
+            .iter()
+            .find(|m| m.model_id == model)?
+            .tokens_per_sec;
+        (speed > 0).then_some(speed)
     }
 
     /// The sites `model`'s next sensed call would prefer, best first.
@@ -1051,6 +1119,7 @@ impl Federation {
                 watches: Mutex::new(Vec::new()),
                 homes: Mutex::new(HashMap::new()),
                 prefers_home: AtomicBool::new(true),
+                places_by_reading: AtomicBool::new(true),
             });
         }
         for site in &mut sites {

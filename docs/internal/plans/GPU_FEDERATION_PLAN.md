@@ -336,9 +336,29 @@ p50 / p95 in ms and the share of prompt tokens reused:
   helped under overload and cost p95 below it, so it was left out.
 - Live, three seeds: p95 3889 ms without the preference, 700 ms with it.
 
-The p99 is still several seconds everywhere: a long first prompt has no cache
-to return to, and may land on a slow site. Sending long prompts to sites that
-read fast is the next thing to try.
+### Placing long prompts (2026-12-24)
+
+A long first prompt has no cache to return to. The ingress now places a new
+conversation on the **idle** site that would have read its prompt first, the
+trip included. It uses the speed sites announce publicly and steers with
+`preferring`, so the core did not change.
+
+Placing by reading time among *all* ready sites matched a perfect router below
+full load and failed above it (p95 4137 against 2282 ms at 1.4 times the
+demo's load): long prompts took the fast sites that the conversations cached
+there needed. Among idle sites only, it was better at every load tried.
+
+Live, 80 ms between regions, mean of four seeds, p50 / p95 / p99 in ms:
+
+| | |
+|---|---|
+| Sensing off | 405 / 8328 / 14979 |
+| Sensing | 79 / 4211 / 10949 |
+| + a conversation prefers its site | 62 / 850 / 5332 |
+| **+ a new one goes to the fastest idle reader** | **64 / 446 / 3894** |
+
+What is left of the p99 is reading itself: 24,000 tokens take 4.8 s on the
+fastest site.
 
 **Stage 3 — docs. Done.**
 
