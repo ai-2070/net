@@ -141,11 +141,13 @@ fn pin_org_serve(mesh: &Mesh) -> Result<(ServeHandle, ServeHandle), ServeError> 
     Ok((typed, raw))
 }
 
-/// `OrgAccess`, matched exhaustively — a third access mode breaks here.
+/// `OrgAccess`, matched exhaustively — a fourth access mode breaks here. The
+/// third, `SameOrgOrGranted`, was a named break of its own.
 fn pin_org_access(access: OrgAccess) -> &'static str {
     match access {
         OrgAccess::SameOrg => "same-org",
         OrgAccess::Granted => "granted",
+        OrgAccess::SameOrgOrGranted => "same-org-or-granted",
     }
 }
 
@@ -425,6 +427,7 @@ fn pin_org_admission(mode: OrgAdmission) -> &'static str {
         OrgAdmission::PublicAuthenticated => "public_authenticated",
         OrgAdmission::OwnerDelegated => "owner_delegated",
         OrgAdmission::CrossOrgGranted => "cross_org_granted",
+        OrgAdmission::OwnerOrGranted => "owner_or_granted",
     }
 }
 
