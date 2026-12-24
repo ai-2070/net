@@ -1477,6 +1477,11 @@ struct MigrationRecord {
     /// `ReplayComplete`).
     replays: bool,
     joins: bool,
+    /// How far the snapshot that this migration sends reaches, once known.
+    snapshot_through: Option<u64>,
+    /// Why the target cannot take over. Ends the migration at the next
+    /// [`MigrationOrchestrator::check_progress`].
+    failed: Option<String>,
     /// Ended by [`MigrationOrchestrator::check_progress`]: no message moves
     /// it on any more, so that the reason reported stays the true one.
     ended: bool,
@@ -1486,6 +1491,8 @@ impl MigrationRecord {
     fn new(state: MigrationState, superposition: SuperpositionState) -> Self {
         let now = Instant::now();
         Self {
+            snapshot_through: state.snapshot().map(|snapshot| snapshot.through_seq),
+            failed: None,
             state,
             superposition,
             started_at: now,
@@ -1897,6 +1904,7 @@ impl MigrationOrchestrator {
 
         // Update superposition on first chunk
         if chunk_index == 0 {
+            record.snapshot_through = Some(seq_through);
             record.superposition.advance(MigrationPhase::Transfer);
         }
 
@@ -1966,6 +1974,19 @@ impl MigrationOrchestrator {
 
         let mut record = entry.lock();
         record.advance()?;
+        // The source gives its daemon up on the cutover, and its final events
+        // start where the snapshot ends. A target short of that has restored
+        // another snapshot (one that runs an older version, from an attempt
+        // that ended unheard) and could never go live. This sees it only if
+        // the daemon has sent something in between.
+        if let Some(through) = record.snapshot_through.filter(|it| replayed_seq < *it) {
+            let why = format!(
+                "the target restored the daemon as of {replayed_seq}, and the snapshot \
+                 reaches {through}; it holds a copy from an earlier attempt"
+            );
+            record.failed = Some(why.clone());
+            return Err(MigrationError::StateFailed(why));
+        }
         record.sent_at = Instant::now();
 
         // Sanity-check the wire-shipped head against the wire-shipped
@@ -2207,7 +2228,9 @@ impl MigrationOrchestrator {
             let gone = [(source, "source"), (target, "target")]
                 .into_iter()
                 .find(|(node, _)| *node != self.local_node_id && failed(*node));
+            let failure = record.failed.take();
             let detail = match gone {
+                _ if failure.is_some() => failure.unwrap_or_default(),
                 Some((node, role)) => format!("{role} {node:#x} failed in phase {phase:?}"),
                 None if stopped => format!("no progress for {secs} s in phase {phase:?}"),
                 None => continue,
