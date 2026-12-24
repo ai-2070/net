@@ -10,7 +10,8 @@ what you are building:
 
 - Discover and invoke work: [Discover and invoke](/docs/guides/discover-and-invoke),
   [nRPC](/docs/guides/nrpc), [Private capabilities](/docs/guides/private-capabilities),
-  and [Protected streaming](/docs/guides/protected-streaming).
+  [Protected streaming](/docs/guides/protected-streaming), and
+  [GPU federation](/docs/guides/gpu-federation).
 - Connect agent tools: [Wrap an MCP server](/docs/guides/wrap-mcp-server),
   [Expose Net as MCP](/docs/guides/expose-net-as-mcp), and
   [Agent-to-agent](/docs/guides/agent-to-agent).

@@ -2,11 +2,12 @@
 
 ## Status
 
-**Approved 2026-12-24 and in progress.** The owner started the work without
-choosing on the four decisions at the end, so the recommended option applies
-to each. Stage 0 is done; its findings are below and corrected one claim of
-the first draft (the baseline). Source was read at `bd1a801b4` (`master`).
-Paths are relative to `net/crates/net/` unless they start with `docs/`.
+**Approved 2026-12-24. Stages 0 to 3 are done; Stage 4 is optional and has not
+been started.** The owner started the work without choosing on the four
+decisions at the end, so the recommended option applies to each. The Stage 0
+findings corrected one claim of the first draft (the baseline). Source was
+read at `bd1a801b4` (`master`). Paths are relative to `net/crates/net/`
+unless they start with `docs/`.
 
 Owner decisions already taken (2026-12-24):
 
@@ -250,7 +251,7 @@ A possible follow-up in the core, not proposed here: use the caller's own
 in-flight count to break ties among sites the snapshot ranks as ready. That
 would address both the lag and the uniform case.
 
-**Stage 3 — docs.**
+**Stage 3 — docs. Done.**
 
 - A guide at `web/src/content/docs/guides/gpu-federation.md` and an entry in
   the example list. `bun run check` from `web/`.
