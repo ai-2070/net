@@ -708,6 +708,40 @@ async fn the_production_call_follows_the_sensed_rank_between_viable_providers() 
     cell.cleanup();
 }
 
+/// Near-tied viable providers: this node's own open calls choose between them,
+/// and the sensed rank returns when the calls end. The control is the second
+/// cell, where one provider is clearly better: the same load does not move it.
+/// RED against the plain rank in the first cell, and against load overriding
+/// the rank in the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_calls_choose_between_near_ties_and_never_past_a_clear_winner() {
+    let ready = |ms| (true, Duration::from_millis(ms));
+    // Loopback routes estimate alike, so the starts decide: 10 ms apart, then
+    // 1.5 s apart.
+    for (tag, starts, moves) in [
+        ("near", [ready(1), ready(11)], true),
+        ("clear", [ready(1), ready(1_501)], false),
+    ] {
+        let cell = Cell::stand_up(tag, true, &starts).await;
+        let _armed = cell.call().await;
+        cell.await_projection(&[cell.id(0), cell.id(1)], &[]).await;
+        assert_eq!(
+            cell.call().await,
+            cell.names[0],
+            "{tag}: idle keeps the rank"
+        );
+
+        let held = cell.consumer.node.begin_org_call(cell.id(0));
+        let expected = cell.names[usize::from(moves)];
+        for _ in 0..4 {
+            assert_eq!(cell.call().await, expected, "{tag}: one call open");
+        }
+        drop(held);
+        assert_eq!(cell.call().await, cell.names[0], "{tag}: idle again");
+        cell.cleanup();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The order is REQUEST-RELATIVE: one deadline, one different answer
 // ---------------------------------------------------------------------------
@@ -2248,8 +2282,8 @@ async fn an_all_not_ready_population_still_calls_in_the_deterministic_order() {
     assert_eq!(cell.served(0) - before, 1);
     assert_eq!(population(&cell.consumer).len(), 2);
 
-    // Sensing produced verdicts, so the signed exact lane decides, NOT Phase 4
-    // load spreading: even with this node holding outstanding calls to the
+    // Sensing produced verdicts, so the exact lane decides, NOT Phase 4 load
+    // spreading, and near-ties are only among VIABLE providers: even with this node holding outstanding calls to the
     // deterministic first provider (a skewed load signal), the call still
     // lands on it. RED against spreading whenever no provider is viable.
     let held: Vec<_> = (0..4)
