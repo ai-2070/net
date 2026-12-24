@@ -755,15 +755,6 @@ impl Site {
         Ok(())
     }
 
-    /// Shut down the way a process does that was asked to.
-    pub async fn stop(&self) -> Result<(), Error> {
-        if let Some(task) = &self.pool_task {
-            task.abort();
-        }
-        net::adapter::Adapter::shutdown(self.mesh.node().as_ref()).await?;
-        Ok(())
-    }
-
     /// Republish the GPU pool every second. Records expire after 30 s.
     fn publish_pool(&mut self) {
         let mesh = self.mesh.clone();
