@@ -69,6 +69,8 @@ struct Args {
     chat: bool,
     /// Load of `--chat`, in percent of three conversations a second.
     load: u64,
+    /// Datagrams lost between regions, in ten thousand.
+    loss: u64,
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -80,6 +82,7 @@ fn parse_args() -> Result<Args, Error> {
         apart: Duration::ZERO,
         chat: false,
         load: 100,
+        loss: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -101,6 +104,7 @@ fn parse_args() -> Result<Args, Error> {
         match flag.as_str() {
             "--seed" => args.seed = value,
             "--load" => args.load = value.max(1),
+            "--loss" => args.loss = value,
             "--seconds" => args.seconds = value.max(1),
             "--apart-ms" => args.apart = Duration::from_millis(value),
             "--ready-ms" => args.ready = Duration::from_millis(value),
@@ -513,6 +517,7 @@ async fn chat(args: &Args) -> Result<(), Error> {
         let sites = sites(DEFAULT_PROVIDER_START_WITHIN, args.uniform);
         let federation =
             Federation::stand_up_apart(sites, &["us", "eu"], args.apart, sensing).await?;
+        federation.lose(args.loss);
         for ingress in &federation.ingresses {
             ingress.prefers_home.store(prefers_home, Ordering::Relaxed);
             ingress.insists.store(insists, Ordering::Relaxed);

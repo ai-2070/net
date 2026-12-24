@@ -435,6 +435,29 @@ Measured with a request every 100 to 125 ms while the only other site was full.
   models several times within seconds is seen late. Keeping the service up and
   answering "not ready" while a model reloads needs no announcement.
 
+### Packet loss (2026-12-25)
+
+32 answers streaming at once from one site, a chunk every 80 ms, 80 ms round trip,
+random loss both ways. The gap between two chunks as the user sees it:
+
+| Loss | p99 before | longest before | p99 now | longest now |
+|---|---|---|---|---|
+| 0% | 85 ms | 96 ms | 87 ms | 95 ms |
+| 1% | 162 ms | 189 ms | 165 to 173 ms | 250 to 257 ms |
+| 3% | 280 ms | 501 ms | 183 to 186 ms | 255 ms |
+| 10% | 1465 ms | 2183 ms | 233 to 243 ms | 328 to 483 ms |
+
+A site's answers to one ingress share one ordered stream, so a lost packet holds
+all of them. The sender acted on a reported hole once. When the resend was lost too,
+or a second packet was lost behind the first, it waited for a timeout that doubles.
+It now acts on later reports: at once for a packet not resent yet, and after one
+timeout for a resend, at most four times per packet. On a congested 20 Mbit/s link
+a 4 MB transfer is as fast as before and sends no more.
+
+A stream per call would remove the shared stall, about one round trip per loss. It
+is not worth the change at these numbers. `--loss` on the benchmark loses packets
+between regions, in ten thousandths.
+
 ### Across organizations (2026-12-24)
 
 The plan left this out because the SDK was thought not to express granted

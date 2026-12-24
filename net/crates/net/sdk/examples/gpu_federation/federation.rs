@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -520,6 +520,8 @@ struct SlowLink {
     far: Arc<tokio::net::UdpSocket>,
     /// While set, every datagram is lost: a dead host or a cut cable.
     cut: Arc<AtomicBool>,
+    /// Datagrams lost in ten thousand, at random and in both directions.
+    loss: Arc<AtomicU64>,
     address: std::net::SocketAddr,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -531,6 +533,7 @@ impl SlowLink {
         one_way: Duration,
     ) -> Result<Self, Error> {
         let cut = Arc::new(AtomicBool::new(false));
+        let loss = Arc::new(AtomicU64::new(0));
         let near = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
         let far = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
         far.connect(target).await?;
@@ -564,12 +567,13 @@ impl SlowLink {
                 }
             }));
             let client = client.clone();
-            let lost = cut.clone();
+            let (lost, loss) = (cut.clone(), loss.clone());
             tasks.push(tokio::spawn(async move {
                 // One delay for all, so arrival order is delivery order.
                 while let Some((at, datagram)) = due.recv().await {
                     tokio::time::sleep_until(at.into()).await;
-                    if lost.load(Ordering::Relaxed) {
+                    let unlucky = rand::random::<u64>() % 10_000 < loss.load(Ordering::Relaxed);
+                    if unlucky || lost.load(Ordering::Relaxed) {
                         continue;
                     }
                     let _ = if outbound {
@@ -586,6 +590,7 @@ impl SlowLink {
             site,
             far,
             cut,
+            loss,
             address,
             tasks,
         })
@@ -1527,6 +1532,13 @@ impl Federation {
         let public = site.public_capabilities();
         site.mesh.announce_capabilities(public).await?;
         Ok(())
+    }
+
+    /// Lose this many datagrams in ten thousand on every delayed link.
+    pub fn lose(&self, per_ten_thousand: u64) {
+        for link in self.links.lock().iter() {
+            link.loss.store(per_ten_thousand, Ordering::Relaxed);
+        }
     }
 
     /// Cut (or restore) every delayed link to `site`. Only links that
