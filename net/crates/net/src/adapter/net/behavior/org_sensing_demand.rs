@@ -272,60 +272,64 @@ impl OrgSensedProjection {
         &self.viable
     }
 
-    /// [`Self::viable`] in the order one call should try them: by cost (route
-    /// estimate plus estimated start), with near-ties ordered by the caller's
-    /// own load.
+    /// Several planes' projections as one, so [`Self::viable_for_call`] can
+    /// weigh their providers against each other. The planes must be disjoint.
+    pub fn merged(planes: impl IntoIterator<Item = Self>) -> Self {
+        let mut all = Self {
+            rows: Vec::new(),
+            viable: Vec::new(),
+            potential: Vec::new(),
+            non_viable: Vec::new(),
+        };
+        for plane in planes {
+            all.rows.extend(plane.rows);
+            all.viable.extend(plane.viable);
+            all.potential.extend(plane.potential);
+            all.non_viable.extend(plane.non_viable);
+        }
+        all
+    }
+
+    /// [`Self::viable`] in the order one call should try them: by cost, with
+    /// near-ties ordered by the caller's own load.
+    ///
+    /// A provider's cost is its route estimate, its estimated start and what
+    /// `charge` adds for it: a price, or the work another provider would save.
+    /// Equal costs keep the sensed rank. A charge moves viable providers only.
     ///
     /// The providers whose cost is within [`SENSED_NEAR_TIE`] of the best are
-    /// reordered by `load`, fewest first; equal loads keep the sensed rank.
-    /// Everyone else follows in rank order. So a flat load signal changes
-    /// nothing, and a provider that is clearly better is never passed over.
-    /// Without this, every call between two attestations goes to the one
-    /// best-ranked provider, however many this node has already sent it.
-    ///
-    /// `prefer` names a provider and the head start it gets: what the call
-    /// saves there, a cached prompt for example. It is tried first unless
-    /// another is cheaper by more than that. A provider that is not viable
-    /// gains nothing by it.
+    /// reordered by `load`, fewest first; equal loads keep the order by cost.
+    /// So a flat load signal changes nothing, and a provider that is clearly
+    /// better is never passed over. Without this, every call between two
+    /// attestations goes to the one best-ranked provider, however many this
+    /// node has already sent it.
     pub fn viable_for_call(
         &self,
         load: impl Fn(u64) -> u32,
-        prefer: Option<(u64, Duration)>,
+        charge: impl Fn(u64) -> Duration,
     ) -> Vec<u64> {
-        let cost = |id: u64| {
-            self.rows.iter().find(|row| row.provider == id).map(|row| {
-                let cost = row
-                    .route_estimate
-                    .saturating_add(row.estimated_start.unwrap_or(Duration::ZERO));
-                match prefer {
-                    // Charged to the others, because a cost cannot go below
-                    // zero: the head start would shrink to the wait it met.
-                    Some((preferred, head_start)) if preferred != id => {
-                        cost.saturating_add(head_start)
-                    }
-                    _ => cost,
-                }
-            })
-        };
-        let mut order = self.viable.clone();
-        if let Some((preferred, _)) = prefer {
-            if order.contains(&preferred) {
-                // Stable, so the others keep the rank they had.
-                order.sort_by_cached_key(|id| cost(*id));
-            }
-        }
-        let Some(best) = order.first().and_then(|id| cost(*id)) else {
-            return order;
-        };
-        // In cost order, so the near-ties are its prefix.
-        let limit = best.saturating_add(SENSED_NEAR_TIE);
-        let near = order
+        let mut order: Vec<(Duration, u64)> = self
+            .viable
             .iter()
-            .take_while(|id| cost(**id).is_some_and(|cost| cost <= limit))
-            .count();
-        // Cached: `load` is live, and a key that moved mid-sort is no order.
-        order[..near].sort_by_cached_key(|id| load(*id));
-        order
+            .map(|&id| {
+                let row = self.rows.iter().find(|row| row.provider == id);
+                let cost = row.map_or(Duration::MAX, |row| {
+                    row.route_estimate
+                        .saturating_add(row.estimated_start.unwrap_or(Duration::ZERO))
+                        .saturating_add(charge(id))
+                });
+                (cost, id)
+            })
+            .collect();
+        // Stable, so equal costs keep the rank.
+        order.sort_by_key(|(cost, _)| *cost);
+        if let Some((best, _)) = order.first() {
+            let limit = best.saturating_add(SENSED_NEAR_TIE);
+            let near = order.partition_point(|(cost, _)| *cost <= limit);
+            // Cached: `load` is live, and a key that moved mid-sort is no order.
+            order[..near].sort_by_cached_key(|(_, id)| load(*id));
+        }
+        order.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Providers with no viability verdict: `Unknown` evidence, or a `Ready`
@@ -4795,7 +4799,9 @@ mod tests {
             potential: vec![],
             non_viable: vec![],
         };
-        let order = |loads: [u32; 4]| projection.viable_for_call(|id| loads[id as usize - 1], None);
+        let order = |loads: [u32; 4]| {
+            projection.viable_for_call(|id| loads[id as usize - 1], |_| Duration::ZERO)
+        };
         // `loads` is indexed by provider: [1, 2, 3, 4].
         assert_eq!(order([0, 0, 0, 0]), [4, 3, 2, 1], "flat keeps the rank");
         assert_eq!(order([9, 9, 9, 9]), [4, 3, 2, 1], "flat at any height");
@@ -4817,34 +4823,74 @@ mod tests {
             potential: vec![],
             non_viable: vec![],
         };
-        assert!(nothing.viable_for_call(|_| 0, None).is_empty());
-        let prefer = Some((4, Duration::from_secs(1)));
-        assert!(nothing.viable_for_call(|_| 0, prefer).is_empty());
+        assert!(nothing
+            .viable_for_call(|_| 0, |_| Duration::ZERO)
+            .is_empty());
 
-        // A head start, on costs of 5, 25, 55 and 56 ms.
-        let preferring = |id, head_start_ms, loads: [u32; 4]| {
-            let prefer = Some((id, Duration::from_millis(head_start_ms)));
-            projection.viable_for_call(|id| loads[id as usize - 1], prefer)
+        // Charges on costs of 5, 25, 55 and 56 ms. Provider 1 is the dearest.
+        let charged = |others_ms, loads: [u32; 4]| {
+            let charge = |id| Duration::from_millis(if id == 1 { 0 } else { others_ms });
+            projection.viable_for_call(|id| loads[id as usize - 1], charge)
         };
         assert_eq!(
-            preferring(1, 200, [9, 0, 0, 0]),
+            charged(200, [9, 0, 0, 0]),
             [1, 4, 3, 2],
-            "worth more than any difference, load included"
+            "more than any difference, load included"
         );
         assert_eq!(
-            preferring(1, 10, [0, 0, 0, 0]),
+            charged(10, [0, 0, 0, 0]),
             [4, 3, 1, 2],
-            "worth less than the wait: the cheaper ones stay ahead"
+            "less than the wait: the cheaper ones stay ahead"
         );
         assert_eq!(
-            preferring(1, 10, [0, 9, 9, 9]),
+            charged(10, [0, 9, 9, 9]),
             [1, 4, 3, 2],
             "but it is a near-tie now, and those go by load"
         );
+        let charge = |id| {
+            if id == 7 {
+                Duration::MAX
+            } else {
+                Duration::ZERO
+            }
+        };
         assert_eq!(
-            preferring(7, 200, [0, 0, 0, 0]),
+            projection.viable_for_call(|_| 0, charge),
             [4, 3, 2, 1],
             "a provider that is not viable changes nothing"
         );
+        let endless = |_| Duration::MAX;
+        assert_eq!(projection.viable_for_call(|_| 0, endless), [4, 3, 2, 1]);
+    }
+
+    /// Two planes ranked as one, where taking them in turn would put every
+    /// provider of the first ahead.
+    #[test]
+    fn merged_planes_are_ranked_together() {
+        let plane = |provider, start_ms, ready: bool| OrgSensedProjection {
+            rows: vec![OrgSensedRow {
+                provider,
+                readiness: sensing::ProjectedReadiness::Ready,
+                estimated_start: Some(Duration::from_millis(start_ms)),
+                route_estimate: Duration::from_millis(5),
+            }],
+            viable: if ready { vec![provider] } else { vec![] },
+            potential: vec![],
+            non_viable: if ready { vec![] } else { vec![provider] },
+        };
+        let merged = OrgSensedProjection::merged([
+            plane(1, 900, true),
+            plane(2, 0, true),
+            plane(3, 0, false),
+        ]);
+        let order = |charge_ms| {
+            let charge = |id| Duration::from_millis(if id == 2 { charge_ms } else { 0 });
+            merged.viable_for_call(|_| 0, charge)
+        };
+        assert_eq!(order(0), [2, 1]);
+        assert_eq!(order(500), [2, 1]);
+        assert_eq!(order(2_000), [1, 2]);
+        assert_eq!(merged.non_viable(), [3], "a charge revives nobody");
+        assert_eq!(merged.rows().len(), 3);
     }
 }

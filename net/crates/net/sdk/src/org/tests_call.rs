@@ -2508,3 +2508,46 @@ async fn unsensed_planning_spreads_by_this_nodes_outstanding_calls() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A charge with nothing known of anyone's readiness: the least charged
+/// provider is called, load spreads only among equals, and a charge can
+/// neither exclude the last provider nor outvote `preferring`.
+#[tokio::test]
+async fn unsensed_planning_takes_the_least_charged_provider() {
+    let a = org_a();
+    let (mesh, identity, dir) = mesh_with_authority("plan-charge", Some(&a)).await;
+    let mut providers = [
+        EntityKeypair::generate(),
+        EntityKeypair::generate(),
+        EntityKeypair::generate(),
+    ];
+    providers.sort_by(|x, y| x.entity_id().cmp(y.entity_id()));
+    for provider in &providers {
+        inject_owner_envelope(&mesh, &a, provider, &["nrpc:internal.reindex"]);
+        make_direct(&mesh, provider.entity_id());
+    }
+    let id = |index: usize| providers[index].entity_id().node_id();
+    let dearest = id(0);
+    let ours = a.org_id();
+    let client = bind(&mesh, &a, &identity, vec![]);
+    let charged = client.charging(move |provider| {
+        assert_eq!(provider.organization, ours);
+        std::time::Duration::from_secs(u64::from(provider.node_id == dearest))
+    });
+    let planned = |client: &OrgClient| {
+        let intent = client.plan("internal.reindex", 0).expect("plan");
+        intent.provider.node_id()
+    };
+    assert_eq!(planned(&client), id(0), "uncharged: the first");
+    assert_eq!(planned(&charged), id(1), "the first of the cheap ones");
+    let held = [mesh.node().begin_org_call(id(1))];
+    for _ in 0..20 {
+        assert_eq!(planned(&charged), id(2), "spread, but not to the dear one");
+    }
+    drop(held);
+    let endless = client.charging(|_| std::time::Duration::MAX);
+    assert_eq!(planned(&endless), id(0), "a charge excludes nobody");
+    let preferring = charged.preferring(id(0), std::time::Duration::from_secs(5));
+    assert_eq!(planned(&preferring), id(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

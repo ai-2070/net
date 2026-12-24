@@ -1192,16 +1192,7 @@ impl OrgClient {
         capture: &OrgColdDiscovery,
         candidates: &mut Vec<AuthorizedOrgCandidate>,
     ) -> SensedOutcome {
-        let mut viable: Vec<u64> = Vec::new();
-        let mut not_ready: Vec<u64> = Vec::new();
-        let mut take = |projection: OrgSensedProjection| {
-            // Among near-ties this node's own open calls decide; the rule is
-            // core's, like the bucket permutation below.
-            viable.extend(
-                projection.viable_for_call(|id| self.node.org_call_in_flight(id), self.prefer),
-            );
-            not_ready.extend_from_slice(projection.non_viable());
-        };
+        let mut planes: Vec<OrgSensedProjection> = Vec::new();
         // The owner plane first, then each SENSE grant's plane (OLB-6, D6.7).
         // Each plane is its own demand with its own audience; a provider is
         // sensed on at most one of them, because the owner plane is
@@ -1210,7 +1201,7 @@ impl OrgClient {
         if let Some(projection) =
             self.owner_plane_projection(capability, sensed, capture.authority(), candidates)
         {
-            take(projection);
+            planes.push(projection);
         }
         // The ids a SENSE grant's own plane sensed: the only granted
         // candidates the permutation may move.
@@ -1221,8 +1212,26 @@ impl OrgClient {
             {
                 granted_sensed.extend_from_slice(projection.viable());
                 granted_sensed.extend_from_slice(projection.non_viable());
-                take(projection);
+                planes.push(projection);
             }
+        }
+        // In turn by default, so our own ready providers come first. A caller
+        // that charges for providers has them all weighed against each other.
+        if self.charge.is_some() {
+            planes = vec![OrgSensedProjection::merged(planes)];
+        }
+        let charges = self.charges(candidates);
+        let charge = |id: u64| {
+            let found = charges.iter().find(|(provider, _)| *provider == id);
+            found.map_or(Duration::ZERO, |(_, charge)| *charge)
+        };
+        let mut viable: Vec<u64> = Vec::new();
+        let mut not_ready: Vec<u64> = Vec::new();
+        for plane in &planes {
+            // Among near-ties this node's own open calls decide; the rule is
+            // core's, like the bucket permutation below.
+            viable.extend(plane.viable_for_call(|id| self.node.org_call_in_flight(id), charge));
+            not_ready.extend_from_slice(plane.non_viable());
         }
         if candidates.len() < 2 || (viable.is_empty() && not_ready.is_empty()) {
             return SensedOutcome::default();
@@ -1238,6 +1247,29 @@ impl OrgClient {
                 viable.contains(&id) || not_ready.contains(&id)
             }),
         }
+    }
+
+    /// What choosing each candidate costs beyond its route and wait:
+    /// [`OrgClient::charging`], and [`OrgClient::preferring`]'s head start,
+    /// charged to everyone else because a cost cannot go below zero.
+    fn charges(&self, candidates: &[AuthorizedOrgCandidate]) -> Vec<(u64, Duration)> {
+        candidates
+            .iter()
+            .map(|candidate| {
+                let node_id = candidate.provider.node_id();
+                let price = self.charge.as_ref().map_or(Duration::ZERO, |charge| {
+                    charge(super::client::OrgProvider {
+                        node_id,
+                        organization: candidate.provider_owner_org,
+                    })
+                });
+                let forgone = match self.prefer {
+                    Some((preferred, head_start)) if preferred != node_id => head_start,
+                    _ => Duration::ZERO,
+                };
+                (node_id, price.saturating_add(forgone))
+            })
+            .collect()
     }
 
     /// ONE SENSE grant's plane (OLB-6, completion plan D6.7): reconcile that
@@ -1551,7 +1583,7 @@ impl OrgClient {
         candidates: &'a [AuthorizedOrgCandidate],
         considered: usize,
     ) -> Result<&'a AuthorizedOrgCandidate, OrgSdkError> {
-        let pool: Vec<&AuthorizedOrgCandidate> = candidates
+        let mut pool: Vec<&AuthorizedOrgCandidate> = candidates
             .iter()
             .filter(|candidate| candidate.direct)
             .collect();
@@ -1562,6 +1594,20 @@ impl OrgClient {
             if let Some(candidate) = pool.iter().find(|c| c.provider.node_id() == preferred) {
                 return Ok(candidate);
             }
+        }
+        if self.charge.is_some() {
+            // Nothing is known of their waits, so the charge alone decides who
+            // is left to spread over.
+            let charges = self.charges(candidates);
+            let charge = |candidate: &AuthorizedOrgCandidate| {
+                let id = candidate.provider.node_id();
+                charges
+                    .iter()
+                    .find(|(provider, _)| *provider == id)
+                    .map(|(_, charge)| *charge)
+            };
+            let least = pool.iter().filter_map(|candidate| charge(candidate)).min();
+            pool.retain(|candidate| charge(candidate) == least);
         }
         let loads: Vec<u32> = pool
             .iter()
