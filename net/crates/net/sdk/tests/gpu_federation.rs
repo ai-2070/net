@@ -10,6 +10,7 @@
 //!   without sensing;
 //! * of two ready sites, the lower estimated start wins;
 //! * a nearer site wins until its queue costs more than the trip;
+//! * a new conversation goes to the idle site that reads its prompt first;
 //! * a conversation returns to the site that has it cached, up to a point;
 //! * a changed estimate reaches the ingress at once;
 //! * a site that queues past its own threshold is left at once;
@@ -37,6 +38,7 @@ fn site(name: &'static str, slots: usize, queue: usize) -> SiteSpec {
     SiteSpec {
         name,
         region: "test",
+        partner: false,
         gpu: "H100",
         slots,
         tokens_per_sec: 100,
@@ -157,6 +159,77 @@ async fn a_changed_estimate_reaches_the_ingress_at_once() {
         .await
         .expect("call");
     assert_eq!(answered_by(&events), sites[1].spec().name);
+}
+
+/// Our site, and one of a partner organization that granted us its model. The
+/// partner's is sensed like ours: it takes the call when ours is full, and is
+/// left alone when it is the busy one. Each site bills the calls it served, and
+/// a partner sees which of our nodes called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_takes_the_overflow_and_is_sensed_like_our_own() {
+    let mut specs = vec![site("ours", 1, 4), site("partner", 1, 4)];
+    specs[1].partner = true;
+    let federation = Federation::stand_up(specs, 1, true)
+        .await
+        .expect("stand up");
+    let ingress = &federation.ingresses[0];
+    let [ours, partner] = &federation.sites[..] else {
+        panic!("two sites");
+    };
+    // Sensing a partner starts with the first call.
+    ingress.call(MODEL, &request()).await.expect("call");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    for (full, expected) in [(ours, "partner"), (partner, "ours")] {
+        // 4 s of work: not ready until 2 s are left.
+        let held = full.occupy(MODEL, 400).expect("idle");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = full.served();
+        for _ in 0..3 {
+            let events = ingress.call(MODEL, &request()).await.expect("call");
+            assert_eq!(answered_by(&events), expected);
+        }
+        assert_eq!(full.served(), before, "the busy site was left alone");
+        tokio::time::sleep_until(held.finish.into()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(partner.usage().len() >= 3, "{:?}", partner.usage());
+    let caller = &partner.usage()[0].caller;
+    assert_eq!(*caller, ours.usage()[0].caller, "the same ingress node");
+}
+
+/// A slow site next door and a fast one 100 ms away, both idle. A long prompt
+/// travels, because the fast site has it read a second sooner. A short one
+/// stays, because the trip costs more than it saves. Without placing, distance
+/// decides and both stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_prompt_travels_to_a_faster_reader_and_a_short_one_stays() {
+    let mut specs = vec![site("slow", 2, 4), site("fast", 2, 4)];
+    specs[0].region = "here";
+    specs[1].tokens_per_sec = 400;
+    let apart = Duration::from_millis(100);
+    let federation = Federation::stand_up_apart(specs, &["here"], apart, true)
+        .await
+        .expect("stand up");
+    let ingress = &federation.ingresses[0];
+    let near_first = [federation.sites[0].node_id(), federation.sites[1].node_id()];
+    for (conversation, places, tokens_in, expected) in [
+        (1, true, 4_000, "fast"),
+        (2, true, 100, "slow"),
+        (3, false, 4_000, "slow"),
+    ] {
+        // Both idle again.
+        until_ranked(&federation, &near_first).await;
+        ingress.places_by_reading.store(places, Ordering::Relaxed);
+        let request = InferRequest {
+            tokens_in,
+            tokens_out: 8,
+            conversation: Some(conversation),
+        };
+        let outcome = ingress.infer(MODEL, &request, 1, Duration::ZERO).await;
+        let site = outcome.expect("answered").site;
+        assert_eq!(site.as_deref(), Some(expected), "{tokens_in} {places}");
+    }
 }
 
 /// A conversation goes back to the site that has it cached, past an idle site

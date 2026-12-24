@@ -187,6 +187,7 @@ class Policy:
     poll: float = 0.0
     central: bool = False
     speed: float = 3_000.0  # the prompt speed an ingress assumes
+    places: bool = False  # a new conversation: the idle site that reads it first
 
 
 @dataclass
@@ -318,6 +319,12 @@ class Run:
         ready = [i for i in able if self.view[ingress, i, request.model][0]]
         if not ready:
             return able[0]
+        if policy.places and last is None and request.prompt:
+            idle = [i for i in ready if self.view[ingress, i, request.model][1] == 0]
+            if idle:
+                def read(i):
+                    return 2 * self.one_way(ingress, i) + request.prompt / spec(i).prompt_speed
+                return min(idle, key=lambda i: (read(i), i))
         # The head start: what reading the known part of the prompt again costs.
         head_start = policy.prefer * request.seen / policy.speed
 
@@ -409,6 +416,7 @@ POLICIES = [
     Policy("Net, prefer 0.25", "net", prefer=0.25),
     Policy("Net, prefer 0.5", "net", prefer=0.5),
     Policy("Net, prefer 1", "net", prefer=1.0),
+    Policy("Net, prefer 1, places", "net", prefer=1.0, places=True),
     Policy("Net, prefer 4", "net", prefer=4.0),
     Policy("Net, pinned", "net", pin=True),
     Policy("perfect router", "perfect"),

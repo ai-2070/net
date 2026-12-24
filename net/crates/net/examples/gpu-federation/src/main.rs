@@ -17,6 +17,7 @@ fn site(
     SiteSpec {
         name,
         region,
+        partner: false,
         gpu: "H100",
         slots,
         tokens_per_sec: 100,

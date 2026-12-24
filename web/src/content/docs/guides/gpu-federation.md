@@ -152,6 +152,17 @@ An estimate of the prompt speed is enough. In the example, half to four times th
 real value gave nearly the same result. The site does not say when it evicts a
 conversation, so an old one can return to a site that has to read it all again.
 
+### Place a long first prompt
+
+A new conversation has no cache to return to, and a site twice as fast reads a long
+prompt in half the time. Among the sites that are **idle**, take the one with the
+least round trip plus reading time, and steer the call there with `preferring`. A
+sensing watch gives `estimated_start` and `route_estimate` per site, and
+`capabilities_of` the speed each one announces.
+
+Do this only among idle sites. When none has a free slot, fast sites are needed for
+the conversations they already hold, and placing by speed makes everyone slower.
+
 ### An HTTP endpoint for serverless functions
 
 A serverless function cannot hold mesh sessions, so let the ingress process serve
@@ -186,13 +197,38 @@ ingresses share them. Between interchangeable sites it still helps, but less.
 
 For chats and agents, returning to the cache matters more than anything above. The
 same simulated sites, with conversations and 80 ms between regions, averaged over
-three runs:
+four runs:
 
-| Routing | p50 | p95 |
-| --- | --- | --- |
-| Sensing off | 407 ms | 6873 ms |
-| Sensing on | 90 ms | 3889 ms |
-| Sensing on, conversation prefers its site | 63 ms | 700 ms |
+| Routing | p50 | p95 | p99 |
+| --- | --- | --- | --- |
+| Sensing off | 405 ms | 8328 ms | 14979 ms |
+| Sensing on | 79 ms | 4211 ms | 10949 ms |
+| + a conversation prefers its site | 62 ms | 850 ms | 5332 ms |
+| + a new one goes to the fastest idle reader | 64 ms | 446 ms | 3894 ms |
+
+## Overflow to a partner
+
+Another organization can lend you its sites. It serves the same service name with
+`OrgAccess::Granted` and issues yours a grant for that capability:
+
+```bash
+net-mesh org grant-capability ... --discover --invoke --sense --audience-out <PATH>
+```
+
+Bind the grant into the ingress's credentials, connect to the partner's sites, and
+the same `call_streaming` covers both organizations. **Ask for `--sense`.** With it,
+the partner's sites are ranked by their live readiness like your own. Without it they
+are tried in a fixed order, however busy they are. See
+[Private capabilities](/docs/guides/private-capabilities) for grants and keys.
+
+Three limits to plan for:
+
+- One service name on a node serves its own organization or grant holders, not both.
+  A cluster that does both needs two service names.
+- A sensing watch covers your own organization only. Calls still sense a partner's
+  sites, from the first one on, but code that reads a watch does not see them.
+- Nothing makes your own sites cheaper than a partner's. If a partner is a last
+  resort, call it only when your own sites answer `Busy`.
 
 ## See the fleet
 

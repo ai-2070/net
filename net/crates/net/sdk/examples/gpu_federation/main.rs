@@ -23,8 +23,9 @@
 //!
 //! `--chat` replays conversations instead of single requests: every turn repeats
 //! the earlier ones, and a site that still holds a conversation reads only what
-//! is new. Its arms are the spread, sensing, and sensing with a preference for
-//! the site a conversation last ran on.
+//! is new. Its arms add one thing at a time: sensing, a preference for the site
+//! a conversation last ran on, and placing a new conversation on the idle site
+//! that reads its prompt first.
 //!
 //! `model/model.py` runs the same federation in virtual time, for trying a
 //! policy over hundreds of seeds.
@@ -111,6 +112,7 @@ fn sites(ready_within: Duration, uniform: bool) -> Vec<SiteSpec> {
     let site = |name, region, gpu, slots, tokens_per_sec, models| SiteSpec {
         name,
         region,
+        partner: false,
         gpu,
         slots,
         tokens_per_sec,
@@ -395,16 +397,20 @@ async fn chat(args: &Args) -> Result<(), Error> {
         "  {:<22} {:>9} {:>9} {:>9} {:>8} {:>11} {:>6}",
         "arm", "p50", "p95", "p99", "answers", "unanswered", "busy"
     );
-    for (arm, sensing, prefers_home) in [
-        ("spread", false, false),
-        ("sensed", true, false),
-        ("sensed, prefers home", true, true),
+    for (arm, sensing, prefers_home, places_by_reading) in [
+        ("spread", false, false, false),
+        ("sensed", true, false, false),
+        ("+ prefers home", true, true, false),
+        ("+ places by reading", true, true, true),
     ] {
         let sites = sites(DEFAULT_PROVIDER_START_WITHIN, args.uniform);
         let federation =
             Federation::stand_up_apart(sites, &["us", "eu"], args.apart, sensing).await?;
         for ingress in &federation.ingresses {
             ingress.prefers_home.store(prefers_home, Ordering::Relaxed);
+            ingress
+                .places_by_reading
+                .store(places_by_reading, Ordering::Relaxed);
         }
         let load = conversations(args.seed, args.seconds);
         let report = run(arm.to_string(), Arc::new(federation), load).await?;
