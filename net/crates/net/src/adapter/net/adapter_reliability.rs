@@ -78,6 +78,10 @@ impl ReliableLink {
         }
     }
 
+    pub fn session(&self) -> &Arc<NetSession> {
+        &self.session
+    }
+
     pub fn has_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }

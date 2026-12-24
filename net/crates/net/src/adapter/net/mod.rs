@@ -1387,12 +1387,12 @@ impl NetAdapter {
         shutdown: Arc<AtomicBool>,
         shutdown_notify: Arc<Notify>,
         socket: Arc<Socket>,
-        session: Arc<NetSession>,
         inbound: InboundQueues,
         arrivals: Arc<crate::adapter::ArrivalSignal>,
         link: Arc<adapter_reliability::ReliableLink>,
         num_shards: u16,
     ) -> JoinHandle<()> {
+        let session = link.session().clone();
         let mut receiver = transport::BatchedPacketReceiver::new(socket.socket_arc());
 
         tokio::spawn(async move {
@@ -1431,12 +1431,12 @@ impl NetAdapter {
         shutdown: Arc<AtomicBool>,
         shutdown_notify: Arc<Notify>,
         socket: Arc<Socket>,
-        session: Arc<NetSession>,
         inbound: InboundQueues,
         arrivals: Arc<crate::adapter::ArrivalSignal>,
         link: Arc<adapter_reliability::ReliableLink>,
         num_shards: u16,
     ) -> JoinHandle<()> {
+        let session = link.session().clone();
         tokio::spawn(async move {
             let mut receiver = PacketReceiver::new(socket.socket_arc());
 
@@ -1616,7 +1616,6 @@ impl Adapter for NetAdapter {
             self.shutdown.clone(),
             self.shutdown_notify.clone(),
             socket.clone(),
-            session.clone(),
             self.inbound.clone(),
             self.arrivals.clone(),
             link,
