@@ -1,0 +1,873 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The federation itself: sites that front a cluster, and ingresses that call
+//! them. Shared by the `gpu_federation` example and `tests/gpu_federation.rs`.
+//!
+//! A SITE is one Net node in front of one cluster. It serves one protected
+//! streaming service per model (`infer.<model>`) and answers one question per
+//! model: how soon could you start another request? It never exposes a single
+//! GPU; picking one is the cluster scheduler's job, simulated here by
+//! [`Scheduler`].
+//!
+//! An INGRESS is a Net node in the same organization. It makes one
+//! `org.call_streaming` per request and contains no provider selection.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use net_sdk::capabilities::{
+    CapabilityFilter, CapabilitySet, GpuInfo, GpuVendor, HardwareCapabilities, ModelCapability,
+    ResourceLimits,
+};
+use net_sdk::gang::{IslandRecord, UnitSet};
+use net_sdk::identity::Identity;
+use net_sdk::mesh::{Mesh, MeshBuilder};
+use net_sdk::mesh_rpc::ServeHandle;
+use net_sdk::org::types::{
+    CapabilityAuthorityId, DispatcherScope, NodeAuthority, OrgDispatcherGrant, OrgKeypair,
+    OrgMembershipCert, OwnerAudienceCredential,
+};
+use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgStream};
+use net_sdk::sensing::{
+    next_incarnation, CapabilityId, EvaluationRequest, FileIncarnation, ReadinessEvaluation,
+    ReadinessEvaluator, ReadinessRegistration, SensedViability, SensingQuery, SensingWatch,
+    START_BOUND_EXCEEDED,
+};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Certificates live for the length of a run.
+const CREDENTIAL_TTL_SECS: u64 = 3600;
+/// How long bring-up may take before it is reported as a failure.
+const SETTLE: Duration = Duration::from_secs(45);
+/// `NotReady` reason: the queue is full.
+const REASON_FULL: u16 = 1;
+/// `NotReady` reason: the wait is longer than this site advertises.
+const REASON_QUEUEING: u16 = 2;
+/// Prompt processing before the first token, once a slot is free.
+const PREFILL: Duration = Duration::from_millis(20);
+/// Tokens per streamed item.
+const TOKENS_PER_CHUNK: u32 = 8;
+
+/// The service name a model is served under.
+pub fn service(model: &str) -> String {
+    format!("infer.{model}")
+}
+
+/// The capability that service is discovered and sensed as.
+fn capability(model: &str) -> String {
+    format!("nrpc:{}", service(model))
+}
+
+// ---------------------------------------------------------------------------
+// Wire types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferRequest {
+    pub tokens_in: u32,
+    pub tokens_out: u32,
+}
+
+/// One streamed item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InferEvent {
+    /// The queue is full and no work was done, so the caller may call again.
+    Busy { site: String },
+    /// The next tokens.
+    Tokens { count: u32 },
+    /// The end of a complete answer.
+    Done { site: String, tokens_out: u32 },
+}
+
+/// What a site hands to the provider's own billing. Net settles nothing.
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageRecord {
+    pub site: String,
+    pub model: String,
+    /// The verified caller entity, hex.
+    pub caller: String,
+    pub tokens_in: u32,
+    pub tokens_out: u32,
+}
+
+// ---------------------------------------------------------------------------
+// The simulated cluster scheduler
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ModelSpec {
+    pub name: &'static str,
+    /// `None`: already loaded. `Some(d)`: loading it takes `d`.
+    pub cold: Option<Duration>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SiteSpec {
+    pub name: &'static str,
+    pub region: &'static str,
+    pub gpu: &'static str,
+    /// Concurrent requests the pool runs.
+    pub slots: usize,
+    pub tokens_per_sec: u32,
+    /// Requests that may wait for a slot before the site answers `Busy`.
+    pub queue: usize,
+    /// The longest wait this site still calls ready.
+    ///
+    /// A change between ready and not ready reaches every ingress at once. A
+    /// changed estimate waits for the ingress's next sample, up to two seconds
+    /// later. A site that stays "ready" while its queue grows therefore keeps
+    /// attracting requests on an old estimate, so keep this short.
+    pub ready_within: Duration,
+    pub models: Vec<ModelSpec>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Load {
+    Cold(Duration),
+    ReadyAt(Instant),
+}
+
+struct SchedulerState {
+    /// When each slot is free again.
+    free_at: Vec<Instant>,
+    /// Start instants of admitted requests that have not started.
+    waiting: Vec<Instant>,
+    models: HashMap<&'static str, Load>,
+    peak_waiting: usize,
+}
+
+/// A FIFO scheduler with fixed slots and a fixed token rate.
+///
+/// Service time is known at admission, so a request's start is decided then
+/// and no queue has to be run. A caller that hangs up keeps its reservation.
+pub struct Scheduler {
+    tokens_per_sec: u32,
+    queue: usize,
+    state: Mutex<SchedulerState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    pub start: Instant,
+    pub finish: Instant,
+}
+
+impl Scheduler {
+    pub fn new(spec: &SiteSpec, now: Instant) -> Self {
+        let models = spec
+            .models
+            .iter()
+            .map(|m| (m.name, m.cold.map(Load::Cold).unwrap_or(Load::ReadyAt(now))))
+            .collect();
+        Self {
+            tokens_per_sec: spec.tokens_per_sec,
+            queue: spec.queue,
+            state: Mutex::new(SchedulerState {
+                free_at: vec![now; spec.slots],
+                waiting: Vec::new(),
+                models,
+                peak_waiting: 0,
+            }),
+        }
+    }
+
+    /// When a request admitted at `now` would start, and on which slot.
+    /// `None` when the queue is full or the model is not offered.
+    fn plan(
+        &self,
+        state: &mut SchedulerState,
+        model: &str,
+        now: Instant,
+    ) -> Option<(Instant, usize)> {
+        state.waiting.retain(|start| *start > now);
+        let model_ready = match *state.models.get(model)? {
+            Load::Cold(load) => now + load,
+            Load::ReadyAt(at) => at,
+        };
+        let (slot, free) = state
+            .free_at
+            .iter()
+            .copied()
+            .enumerate()
+            .min_by_key(|(_, at)| *at)?;
+        let start = free.max(model_ready).max(now);
+        (start <= now || state.waiting.len() < self.queue).then_some((start, slot))
+    }
+
+    /// How long a new request would wait. `None` when it would be refused.
+    pub fn estimate(&self, model: &str, now: Instant) -> Option<Duration> {
+        let mut state = self.state.lock();
+        self.plan(&mut state, model, now)
+            .map(|(start, _)| start.saturating_duration_since(now))
+    }
+
+    /// Admit a request, or `None` when the queue is full.
+    pub fn admit(&self, model: &'static str, tokens_out: u32, now: Instant) -> Option<Ticket> {
+        let mut state = self.state.lock();
+        let (start, slot) = self.plan(&mut state, model, now)?;
+        let generate =
+            Duration::from_secs_f64(f64::from(tokens_out) / f64::from(self.tokens_per_sec));
+        let finish = start + PREFILL + generate;
+        state.free_at[slot] = finish;
+        if let Some(Load::Cold(load)) = state.models.get(model).copied() {
+            state.models.insert(model, Load::ReadyAt(now + load));
+        }
+        if start > now {
+            state.waiting.push(start);
+            state.peak_waiting = state.peak_waiting.max(state.waiting.len());
+        }
+        Some(Ticket { start, finish })
+    }
+
+    /// Unload a model, as the cluster might to make room. The next request
+    /// for it waits `load`.
+    pub fn evict(&self, model: &'static str, load: Duration) {
+        self.state.lock().models.insert(model, Load::Cold(load));
+    }
+
+    /// Busy slots as a fraction of all slots.
+    pub fn load(&self, now: Instant) -> f32 {
+        let state = self.state.lock();
+        let busy = state.free_at.iter().filter(|at| **at > now).count();
+        busy as f32 / state.free_at.len().max(1) as f32
+    }
+
+    pub fn peak_waiting(&self) -> usize {
+        self.state.lock().peak_waiting
+    }
+
+    /// Models that are loaded right now.
+    fn warm(&self, now: Instant) -> Vec<String> {
+        let state = self.state.lock();
+        let mut warm: Vec<String> = state
+            .models
+            .iter()
+            .filter(|(_, load)| matches!(load, Load::ReadyAt(at) if *at <= now))
+            .map(|(name, _)| format!("model:{name}"))
+            .collect();
+        warm.sort();
+        warm
+    }
+}
+
+/// Answers "could you start this within the asked bound?" from the scheduler's
+/// state at the moment the answer is signed.
+struct Readiness {
+    scheduler: Arc<Scheduler>,
+    model: &'static str,
+    ready_within: Duration,
+}
+
+impl ReadinessEvaluator for Readiness {
+    fn evaluate(&self, request: &EvaluationRequest<'_>) -> ReadinessEvaluation {
+        let Some(wait) = self.scheduler.estimate(self.model, Instant::now()) else {
+            return ReadinessEvaluation::NotReady {
+                reason: REASON_FULL,
+            };
+        };
+        match request.work_latency.provider_start_within {
+            Some(bound) if wait > bound => ReadinessEvaluation::NotReady {
+                reason: START_BOUND_EXCEEDED,
+            },
+            _ if wait > self.ready_within => ReadinessEvaluation::NotReady {
+                reason: REASON_QUEUEING,
+            },
+            _ => ReadinessEvaluation::Ready {
+                estimated_start: Some(wait),
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The organization
+// ---------------------------------------------------------------------------
+
+/// Issues every member's credentials. In production this is `net org` and
+/// `net node adopt`, run by an operator; no node holds the organization key.
+pub struct Org {
+    keypair: OrgKeypair,
+    audience: OwnerAudienceCredential,
+    psk: [u8; 32],
+    dir: tempfile::TempDir,
+}
+
+struct Member {
+    mesh: Mesh,
+    identity: Identity,
+}
+
+impl Org {
+    pub fn new() -> Result<Self, Error> {
+        let keypair = OrgKeypair::generate();
+        let audience = OwnerAudienceCredential::generate(keypair.org_id());
+        Ok(Self {
+            keypair,
+            audience,
+            psk: rand::random(),
+            dir: tempfile::tempdir()?,
+        })
+    }
+
+    /// A node adopted into the organization, not yet started.
+    async fn member(&self, name: &str, sensing: bool) -> Result<Member, Error> {
+        let dir: PathBuf = self.dir.path().join(name);
+        let identity = Identity::generate();
+        let entity = identity.entity_id().clone();
+        let cert =
+            OrgMembershipCert::try_issue(&self.keypair, entity.clone(), 1, CREDENTIAL_TTL_SECS)?;
+        NodeAuthority::adopt_with_audience(&dir, cert, &entity, 0, None, &self.audience)?;
+
+        let mut builder = MeshBuilder::new("127.0.0.1:0", &self.psk)?.identity(identity.clone());
+        if sensing {
+            // Readiness is ordered by a boot counter that has to outlive the
+            // process, so it comes from a file.
+            let mut boot = FileIncarnation::new(self.dir.path().join(format!("{name}.boot")));
+            builder = builder
+                .enable_sensing()
+                .sensing_incarnation(next_incarnation(&mut boot)?);
+        }
+        let mesh = builder.build().await?;
+        mesh.install_org_authority(&dir)?;
+        Ok(Member { mesh, identity })
+    }
+
+    /// The credentials that let a member call the organization's services.
+    fn caller_credentials(&self, identity: &Identity) -> Result<OrgCredentials, Error> {
+        let entity = identity.entity_id().clone();
+        let membership =
+            OrgMembershipCert::try_issue(&self.keypair, entity.clone(), 1, CREDENTIAL_TTL_SECS)?;
+        let dispatcher = OrgDispatcherGrant::try_issue(
+            &self.keypair,
+            entity,
+            DispatcherScope::Any,
+            CREDENTIAL_TTL_SECS,
+        )?;
+        Ok(OrgCredentials::new(membership, dispatcher, vec![], vec![])?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Site
+// ---------------------------------------------------------------------------
+
+struct SiteShared {
+    spec: SiteSpec,
+    scheduler: Arc<Scheduler>,
+    readiness: OnceLock<Vec<ReadinessRegistration>>,
+    usage: Mutex<Vec<UsageRecord>>,
+    served: Mutex<u64>,
+    refused: Mutex<u64>,
+}
+
+impl SiteShared {
+    /// Tell sensing that the scheduler's state moved. One pool serves every
+    /// model, so all of them are affected.
+    fn changed(&self) {
+        for registration in self.readiness.get().into_iter().flatten() {
+            registration.changed();
+        }
+    }
+}
+
+pub struct Site {
+    mesh: Arc<Mesh>,
+    shared: Arc<SiteShared>,
+    _serves: Vec<ServeHandle>,
+    pool_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Site {
+    async fn stand_up(org: &Org, spec: SiteSpec) -> Result<Self, Error> {
+        let member = org.member(spec.name, true).await?;
+        let shared = Arc::new(SiteShared {
+            scheduler: Arc::new(Scheduler::new(&spec, Instant::now())),
+            spec,
+            readiness: OnceLock::new(),
+            usage: Mutex::new(Vec::new()),
+            served: Mutex::new(0),
+            refused: Mutex::new(0),
+        });
+
+        let sensing = member.mesh.sensing()?;
+        let mut readiness = Vec::new();
+        let mut serves = Vec::new();
+        for model in shared.spec.models.iter().map(|m| m.name) {
+            readiness.push(sensing.provide(
+                CapabilityId::new(capability(model)),
+                Arc::new(Readiness {
+                    scheduler: shared.scheduler.clone(),
+                    model,
+                    ready_within: shared.spec.ready_within,
+                }),
+            )?);
+            let site = shared.clone();
+            serves.push(member.mesh.serve_org_streaming(
+                &service(model),
+                OrgAccess::SameOrg,
+                move |caller: OrgCaller, request: InferRequest, sink| {
+                    let site = site.clone();
+                    async move { infer(site, model, caller, request, sink).await }
+                },
+            )?);
+        }
+        let _ = shared.readiness.set(readiness);
+        Ok(Self {
+            mesh: Arc::new(member.mesh),
+            shared,
+            _serves: serves,
+            pool_task: None,
+        })
+    }
+
+    /// The static facts, on the public plane: region, GPU class, request
+    /// slots, models. Nothing here changes with load.
+    fn public_capabilities(&self) -> CapabilitySet {
+        let spec = &self.shared.spec;
+        let hardware =
+            HardwareCapabilities::new().with_gpu(GpuInfo::new(GpuVendor::Nvidia, spec.gpu, 80));
+        spec.models.iter().fold(
+            CapabilitySet::new()
+                .with_hardware(hardware)
+                .with_limits(ResourceLimits::new().with_max_concurrent(spec.slots as u32))
+                .with_region_scope(spec.region),
+            |caps, model| {
+                caps.add_tag(format!("model:{}", model.name)).add_model(
+                    ModelCapability::new(model.name, "demo")
+                        .with_tokens_per_sec(spec.tokens_per_sec)
+                        .with_loaded(model.cold.is_none()),
+                )
+            },
+        )
+    }
+
+    /// Republish the GPU pool every second. Records expire after 30 s.
+    fn publish_pool(&mut self) {
+        let mesh = self.mesh.clone();
+        let shared = self.shared.clone();
+        self.pool_task = Some(tokio::spawn(async move {
+            loop {
+                let now = Instant::now();
+                let record = IslandRecord {
+                    // One pool per node here, so the node id names it.
+                    id: mesh.node_id(),
+                    units: UnitSet::new((0..shared.spec.slots as u32).collect()),
+                    host: mesh.node_id(),
+                    capabilities: shared.scheduler.warm(now),
+                    load: shared.scheduler.load(now),
+                    p50_latency_us: PREFILL.as_micros() as u32,
+                };
+                if let Err(error) = mesh.publish_island_topology(record).await {
+                    eprintln!("{}: pool not published: {error}", shared.spec.name);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }));
+    }
+
+    pub fn spec(&self) -> &SiteSpec {
+        &self.shared.spec
+    }
+
+    pub fn node_id(&self) -> u64 {
+        self.mesh.node_id()
+    }
+
+    /// The order an unsensed call considers providers in.
+    pub fn entity_bytes(&self) -> [u8; 32] {
+        *self.mesh.node().entity_id().as_bytes()
+    }
+
+    pub fn scheduler(&self) -> &Scheduler {
+        &self.shared.scheduler
+    }
+
+    /// Take capacity out from under the mesh, as local work on the cluster
+    /// would, and announce the change.
+    pub fn occupy(&self, model: &'static str, tokens: u32) -> Option<Ticket> {
+        let ticket = self.shared.scheduler.admit(model, tokens, Instant::now());
+        self.shared.changed();
+        ticket
+    }
+
+    /// [`Scheduler::evict`], announced.
+    pub fn evict(&self, model: &'static str, load: Duration) {
+        self.shared.scheduler.evict(model, load);
+        self.shared.changed();
+    }
+
+    pub fn usage(&self) -> Vec<UsageRecord> {
+        self.shared.usage.lock().clone()
+    }
+
+    pub fn served(&self) -> u64 {
+        *self.shared.served.lock()
+    }
+
+    pub fn refused(&self) -> u64 {
+        *self.shared.refused.lock()
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        if let Some(task) = self.pool_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Serve one request: admit, wait for the slot, stream, record usage.
+async fn infer(
+    site: Arc<SiteShared>,
+    model: &'static str,
+    caller: OrgCaller,
+    request: InferRequest,
+    sink: net_sdk::mesh_rpc::ResponseSinkTyped<InferEvent>,
+) -> Result<(), String> {
+    let name = site.spec.name.to_string();
+    let Some(ticket) = site
+        .scheduler
+        .admit(model, request.tokens_out, Instant::now())
+    else {
+        *site.refused.lock() += 1;
+        return sink.send_wait(&InferEvent::Busy { site: name }).await;
+    };
+    site.changed();
+    // The slot is reserved until `finish` even if the caller hangs up, so the
+    // edge for its release must not depend on this handler surviving.
+    let release = site.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep_until(ticket.start.into()).await;
+        release.changed();
+        tokio::time::sleep_until(ticket.finish.into()).await;
+        release.changed();
+    });
+
+    let chunk =
+        Duration::from_secs_f64(f64::from(TOKENS_PER_CHUNK) / f64::from(site.spec.tokens_per_sec));
+    let mut at = ticket.start + PREFILL;
+    let mut left = request.tokens_out;
+    while left > 0 {
+        tokio::time::sleep_until(at.into()).await;
+        let count = left.min(TOKENS_PER_CHUNK);
+        sink.send_wait(&InferEvent::Tokens { count }).await?;
+        left -= count;
+        at += chunk;
+    }
+    *site.served.lock() += 1;
+    site.usage.lock().push(UsageRecord {
+        site: name.clone(),
+        model: model.to_string(),
+        caller: caller
+            .entity
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        tokens_in: request.tokens_in,
+        tokens_out: request.tokens_out,
+    });
+    sink.send_wait(&InferEvent::Done {
+        site: name,
+        tokens_out: request.tokens_out,
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Ingress
+// ---------------------------------------------------------------------------
+
+/// How one request ended.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    /// `None` when every attempt found a full site.
+    pub site: Option<String>,
+    /// From the request's arrival to its first token, refusals included.
+    pub first_token: Option<Duration>,
+    pub busy: u32,
+}
+
+const INCOMPLETE: &str = "the stream ended before the answer was complete";
+
+/// An answer that has begun. Dropping it cancels the call at the site.
+pub struct Answer {
+    first: Option<InferEvent>,
+    stream: OrgStream<InferEvent>,
+    busy: u32,
+    done: bool,
+}
+
+impl Answer {
+    /// The next item. `None` only after `Done`: a stream that stops early is
+    /// an error, never a short answer.
+    pub async fn next(&mut self) -> Option<Result<InferEvent, Error>> {
+        if self.done {
+            return None;
+        }
+        let event = match self.first.take() {
+            Some(first) => Ok(first),
+            None => match self.stream.next().await {
+                Some(event) => event.map_err(Error::from),
+                None => Err(INCOMPLETE.into()),
+            },
+        };
+        self.done = !matches!(event, Ok(InferEvent::Tokens { .. }));
+        Some(event)
+    }
+}
+
+pub struct Ingress {
+    mesh: Mesh,
+    client: OrgClient,
+    sensing: bool,
+    /// Open for the whole run, so readiness is already flowing when the first
+    /// request arrives.
+    watches: Mutex<Vec<SensingWatch>>,
+}
+
+impl Ingress {
+    pub fn node(&self) -> &Mesh {
+        &self.mesh
+    }
+
+    /// One call, one provider, no selection here.
+    pub async fn call(
+        &self,
+        model: &str,
+        request: &InferRequest,
+    ) -> Result<Vec<InferEvent>, Error> {
+        let mut stream = self
+            .client
+            .call_streaming::<_, InferEvent>(&service(model), request)
+            .await?;
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event?);
+        }
+        Ok(events)
+    }
+
+    /// Place a request and return once an answer has begun. A `Busy` answer
+    /// means no work was done, so the request may be placed again; once an
+    /// answer has begun it never is. `Err(busy)` in the inner result: every
+    /// attempt found a full site.
+    pub async fn open(
+        &self,
+        model: &str,
+        request: &InferRequest,
+        attempts: u32,
+        backoff: Duration,
+    ) -> Result<Result<Answer, u32>, Error> {
+        let mut busy = 0;
+        while busy < attempts {
+            let mut stream = self
+                .client
+                .call_streaming::<_, InferEvent>(&service(model), request)
+                .await?;
+            match stream.next().await {
+                Some(Ok(InferEvent::Busy { .. })) => {
+                    busy += 1;
+                    tokio::time::sleep(backoff).await;
+                }
+                Some(Ok(first)) => {
+                    return Ok(Ok(Answer {
+                        first: Some(first),
+                        stream,
+                        busy,
+                        done: false,
+                    }))
+                }
+                Some(Err(error)) => return Err(error.into()),
+                None => return Err(INCOMPLETE.into()),
+            }
+        }
+        Ok(Err(busy))
+    }
+
+    /// Serve one user request to the end.
+    pub async fn infer(
+        &self,
+        model: &str,
+        request: &InferRequest,
+        attempts: u32,
+        backoff: Duration,
+    ) -> Result<Outcome, Error> {
+        let arrived = Instant::now();
+        let mut answer = match self.open(model, request, attempts, backoff).await? {
+            Ok(answer) => answer,
+            Err(busy) => {
+                return Ok(Outcome {
+                    site: None,
+                    first_token: None,
+                    busy,
+                })
+            }
+        };
+        let first_token = Some(arrived.elapsed());
+        let mut site = None;
+        while let Some(event) = answer.next().await {
+            if let InferEvent::Done { site: name, .. } = event? {
+                site = Some(name);
+            }
+        }
+        Ok(Outcome {
+            site,
+            first_token,
+            busy: answer.busy,
+        })
+    }
+
+    /// The sites `model`'s next sensed call would prefer, best first.
+    /// Empty without sensing.
+    pub fn ranked(&self, model: &str) -> Result<Vec<u64>, Error> {
+        let wanted = capability(model);
+        for watch in self.watches.lock().iter_mut() {
+            if watch.capability() == wanted {
+                return Ok(watch.snapshot()?.ranked().to_vec());
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Whether this ingress sees and can call every one of `sites` for
+    /// `model`, and has a readiness verdict from each when it senses.
+    fn settled(&self, model: &str, sites: &[u64]) -> Result<bool, Error> {
+        let node = self.mesh.node();
+        let authority = CapabilityAuthorityId::for_tag(&capability(model));
+        let discovered: Vec<u64> = node
+            .owner_private_capability_providers(&authority)
+            .into_iter()
+            .map(|row| row.provider.node_id())
+            .collect();
+        let callable = sites
+            .iter()
+            .all(|id| discovered.contains(id) && node.peer_entity_id(*id).is_some());
+        // The operator's view: the site's public facts, not needed to call it.
+        let public = self
+            .mesh
+            .find_nodes(&CapabilityFilter::new().require_tag(format!("model:{model}")));
+        if !callable || !sites.iter().all(|id| public.contains(id)) {
+            return Ok(false);
+        }
+        if !self.sensing {
+            return Ok(true);
+        }
+        let mut watches = self.watches.lock();
+        let wanted = capability(model);
+        if !watches.iter().any(|w| w.capability() == wanted) {
+            watches.push(
+                self.mesh
+                    .sensing()?
+                    .watch(SensingQuery::new(wanted.clone()))?,
+            );
+        }
+        let Some(watch) = watches.iter_mut().find(|w| w.capability() == wanted) else {
+            return Ok(false);
+        };
+        let snapshot = watch.snapshot()?;
+        Ok(sites.iter().all(|id| {
+            snapshot
+                .provider(*id)
+                .is_some_and(|row| row.viability() != SensedViability::Potential)
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Federation
+// ---------------------------------------------------------------------------
+
+pub struct Federation {
+    pub sites: Vec<Site>,
+    pub ingresses: Vec<Ingress>,
+    _org: Org,
+}
+
+impl Federation {
+    /// Stand up every site and `ingresses` callers, connect each caller to
+    /// each site, and return once every call can be made.
+    pub async fn stand_up(
+        specs: Vec<SiteSpec>,
+        ingresses: usize,
+        sensing: bool,
+    ) -> Result<Self, Error> {
+        let org = Org::new()?;
+        let mut sites = Vec::new();
+        for spec in specs {
+            sites.push(Site::stand_up(&org, spec).await?);
+        }
+        let mut callers = Vec::new();
+        for index in 0..ingresses {
+            let member = org.member(&format!("ingress-{index}"), sensing).await?;
+            // Protected calls need a direct session to the provider.
+            for site in &sites {
+                let address = site.mesh.local_addr().to_string();
+                let (accepted, connected) = tokio::join!(
+                    site.mesh.accept(member.mesh.node_id()),
+                    member
+                        .mesh
+                        .connect(&address, site.mesh.public_key(), site.node_id()),
+                );
+                accepted?;
+                connected?;
+            }
+            let client = member.mesh.org(org.caller_credentials(&member.identity)?)?;
+            callers.push(Ingress {
+                mesh: member.mesh,
+                client,
+                sensing,
+                watches: Mutex::new(Vec::new()),
+            });
+        }
+        for site in &mut sites {
+            site.mesh.start()?;
+            site.mesh
+                .announce_capabilities(site.public_capabilities())
+                .await?;
+            site.publish_pool();
+        }
+        for ingress in &callers {
+            ingress.mesh.start()?;
+            ingress
+                .mesh
+                .announce_capabilities(CapabilitySet::new())
+                .await?;
+        }
+        let federation = Self {
+            sites,
+            ingresses: callers,
+            _org: org,
+        };
+        federation.settle().await?;
+        Ok(federation)
+    }
+
+    async fn settle(&self) -> Result<(), Error> {
+        let mut offers: HashMap<&'static str, Vec<u64>> = HashMap::new();
+        for site in &self.sites {
+            for model in &site.spec().models {
+                offers.entry(model.name).or_default().push(site.node_id());
+            }
+        }
+        let deadline = Instant::now() + SETTLE;
+        for ingress in &self.ingresses {
+            for (model, sites) in &offers {
+                while !ingress.settled(model, sites)? {
+                    if Instant::now() > deadline {
+                        return Err(format!("{model} was not callable at every site").into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+        Ok(())
+    }
+}

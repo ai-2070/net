@@ -214,6 +214,7 @@ cargo run --example hello
 | `channels.rs` | Named pub/sub across two nodes |
 | `nrpc_echo.rs` | Typed request/response over the mesh |
 | `tool_calling.rs` | Two nodes: announce, discover, invoke |
+| `gpu_federation/` | Inference requests routed across clusters by readiness, measured |
 | `stream.rs` | Multi-peer streaming with backpressure |
 | `backpressure.rs` | What drops look like, and how to see them |
 

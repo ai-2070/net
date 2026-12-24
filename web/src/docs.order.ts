@@ -115,6 +115,7 @@ export const DOCS_ORDER: DocsOrderConfig = {
       "nrpc",
       "private-capabilities",
       "protected-streaming",
+      "gpu-federation",
       "mesh-streams",
       // Integrations and agent handoff.
       "wrap-mcp-server",

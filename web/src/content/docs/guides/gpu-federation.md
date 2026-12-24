@@ -1,0 +1,190 @@
+---
+title: GPU Federation
+description: "Route inference requests across clusters and regions: one node per cluster, one service per model, and signed readiness choosing the site."
+---
+
+# GPU Federation
+
+You run inference in several clusters. Each has its own scheduler, and each knows
+when it could start another request. This guide puts one Net node in front of each
+cluster, so a request entering anywhere is streamed from a cluster that is ready
+for it.
+
+Net chooses the **site**. The cluster's own scheduler still chooses the GPU. Net
+does not see individual GPUs, and it does not settle payment: a site writes a
+usage record and your billing reads it.
+
+```text
+serverless endpoint ──HTTPS──▶ ingress node ──org call──▶ site node ──▶ your scheduler
+                                    ◀────────── token stream ──────────
+```
+
+All nodes here belong to one organization. Set that up first with
+[Private capabilities](/docs/guides/private-capabilities). A complete, runnable
+version of this page is `sdk/examples/gpu_federation` in the repository.
+
+## A site
+
+Build the node with sensing on. Readiness is ordered by a boot counter, so the
+counter has to come from a file that survives restarts:
+
+```rust
+use net_sdk::sensing::{next_incarnation, FileIncarnation};
+
+let mut boot = FileIncarnation::new("/var/lib/net/sensing.boot");
+let mesh = MeshBuilder::new("0.0.0.0:7000", &psk)?
+    .identity(identity)
+    .enable_sensing()
+    .sensing_incarnation(next_incarnation(&mut boot)?)
+    .build()
+    .await?;
+mesh.install_org_authority(Path::new("/etc/net/authority"))?;
+```
+
+Serve **one service per model**. Readiness is tracked per capability, so this makes
+it a fact about one model at one site:
+
+```rust
+mesh.serve_org_streaming("infer.llama-70b", OrgAccess::SameOrg,
+    move |caller: OrgCaller, request: InferRequest, sink| {
+        let cluster = cluster.clone();
+        async move {
+            let Some(job) = cluster.admit(&request) else {
+                // Nothing ran, so the caller may safely place the call again.
+                return sink.send_wait(&InferEvent::Busy).await;
+            };
+            // Stream tokens, then record usage for billing.
+            job.stream_to(sink, caller.entity).await
+        }
+    })?;
+```
+
+Then answer the readiness question from your scheduler's state:
+
+```rust
+struct Readiness { cluster: Arc<Cluster> }
+
+impl ReadinessEvaluator for Readiness {
+    fn evaluate(&self, _request: &EvaluationRequest<'_>) -> ReadinessEvaluation {
+        match self.cluster.estimated_wait("llama-70b") {
+            Some(wait) if wait <= Duration::from_millis(50) =>
+                ReadinessEvaluation::Ready { estimated_start: Some(wait) },
+            _ => ReadinessEvaluation::NotReady { reason: 1 },
+        }
+    }
+}
+
+let readiness = mesh.sensing()?.provide(
+    CapabilityId::new("nrpc:infer.llama-70b"),
+    Arc::new(Readiness { cluster }),
+)?;
+
+// Whenever a slot frees, the queue grows, or a model finishes loading:
+readiness.changed();
+```
+
+`evaluate` must be quick and must not block. Keep `readiness` alive: dropping it
+withdraws the answer.
+
+### Keep the ready threshold short
+
+A change between ready and not ready reaches callers at once. A changed
+`estimated_start` waits for the caller's next sample, up to two seconds later. A
+site that stays ready while its queue grows keeps attracting requests on an old
+estimate. Turn not-ready as soon as requests start to wait. In the example,
+thresholds from 20 to 200 ms worked; 500 ms and above sent too much to one site.
+
+Not ready is advice, not a refusal. If every site is not ready, calls still go
+out, so a site must be able to answer `Busy`.
+
+## An ingress
+
+The ingress is an ordinary node in the same organization, also built with
+`enable_sensing()`. Connect it to every site it may call: protected calls need a
+direct session. Then make one call per request:
+
+```rust
+let org = mesh.org(credentials)?;
+
+let mut tokens = org
+    .call_streaming::<_, InferEvent>("infer.llama-70b", &request)
+    .await?;
+while let Some(event) = tokens.next().await {
+    forward(event?).await?;
+}
+```
+
+There is no provider selection in this code. The call orders the sites by
+readiness and route, picks one, and stays with it for the whole stream. It is
+never retried for you. Place it again only after `Busy`, and never after the first
+token.
+
+One ingress senses at most 32 sites per model. Further sites stay callable but
+have no readiness.
+
+### An HTTP endpoint for serverless functions
+
+A serverless function cannot hold mesh sessions, so let the ingress process serve
+HTTP and make the call on its behalf. `examples/gpu-federation` is an OpenAI-style
+endpoint that does this. Three details matter in your own:
+
+- Wait for the first item before you send the status line. If every site answers
+  `Busy`, you can still return a clean `503`.
+- Tie the call to the response body. When the client hangs up, dropping the stream
+  cancels the call at the site.
+- If a stream fails after the first token, report the error in the stream. Never
+  end it as if the answer were complete.
+
+## When it helps
+
+The example replays the same load with sensing off and on. With sensing off, a
+call compares two sites by how many calls this ingress already has open there.
+
+| Sites | Sensing off, p95 | Sensing on, p95 |
+| --- | --- | --- |
+| Uneven sizes, one cold model | 1137–1214 ms | 257–433 ms |
+| Six identical, warm sites | 265–304 ms | 371–447 ms |
+
+The figures are time to first token on simulated clusters, all on one machine.
+Read them for direction, not as a benchmark.
+
+- **Turn sensing on** when sites differ in size, speed or loaded models, or when
+  several ingresses share them.
+- **Leave it off** when the sites are interchangeable. The default already
+  spreads load well and reacts faster.
+
+## See the fleet
+
+Routing uses only the readiness above. For an operator's view, announce the facts
+that rarely change on the public plane. Any node on the mesh can read them:
+
+```rust
+mesh.announce_capabilities(
+    CapabilitySet::new()
+        .with_hardware(hardware)
+        .with_limits(ResourceLimits::new().with_max_concurrent(64))
+        .with_region_scope("us-east")
+        .add_tag("model:llama-70b"),
+).await?;
+```
+
+`capability_capacity_ranking` then groups sites by region and sums their request
+slots. Do not put load in the capability set; announcements are limited to one
+every ten seconds. Publish live load per GPU pool with `publish_island_topology`
+instead, as in [Gang scheduler](/docs/guides/gang-scheduler).
+
+## Run the example
+
+From `net/crates/net`:
+
+```bash
+cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation
+cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation -- --uniform
+```
+
+Each run takes about 40 seconds. For the HTTP endpoint:
+
+```bash
+cd examples/gpu-federation
+NET_INGRESS_KEY=local-key cargo run
+```
