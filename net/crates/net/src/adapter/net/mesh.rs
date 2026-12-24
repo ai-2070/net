@@ -40704,8 +40704,9 @@ impl MeshNode {
         }
     }
 
-    /// Measure new sessions now instead of at the next heartbeat. A few
-    /// rounds: the other side may not be reading its socket yet.
+    /// Measure new sessions now instead of at the next heartbeat. Always a few
+    /// rounds: the other side may not be reading its socket yet, and a sample
+    /// taken while either side is starting reads long.
     fn probe_new_direct_rtts(&self) {
         if !self.config.enable_sensing_coalescing {
             return;
@@ -40722,17 +40723,6 @@ impl MeshNode {
                     node.probe_direct_rtts().await;
                 }
                 tokio::time::sleep(super::behavior::direct_rtt::PROBE_GAP).await;
-                let Some(node) = node.upgrade() else {
-                    return;
-                };
-                let rtts = &node.proximity_graph.direct_rtts;
-                if node
-                    .peers
-                    .iter()
-                    .all(|peer| rtts.get(&node_id_to_graph_id(*peer.key())).is_some())
-                {
-                    return;
-                }
             }
         });
     }
