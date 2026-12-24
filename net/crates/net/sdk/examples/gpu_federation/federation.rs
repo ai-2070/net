@@ -855,6 +855,10 @@ pub struct Answer {
 /// ten thousand.
 const ASSUMED_PROMPT_SPEED: f64 = 3_000.0;
 
+/// The reading time from which a conversation stays with a site that is not
+/// ready. Found with `model/model.py`; anything up to two seconds is close.
+const WORTH_INSISTING: Duration = Duration::from_millis(500);
+
 /// Where a conversation last ran, and how much of it is cached there. The
 /// site may have evicted it since, and does not say so.
 #[derive(Clone, Copy)]
@@ -945,15 +949,18 @@ impl Ingress {
         }
         let mut client = self.client.clone();
         if let Some(home) = home {
+            let saved = f64::from(home.tokens.min(request.tokens_in)) / ASSUMED_PROMPT_SPEED;
+            let saved = Duration::from_secs_f64(saved);
             // Sites that announce no speed: worth waiting at home for as long
             // as reading it again would take at a middling one.
-            let saved = if reading.is_empty() {
-                f64::from(home.tokens.min(request.tokens_in)) / ASSUMED_PROMPT_SPEED
+            let head_start = if reading.is_empty() {
+                saved
             } else {
-                0.0
+                Duration::ZERO
             };
-            client = client.preferring(home.site, Duration::from_secs_f64(saved));
-            if self.insists.load(Ordering::Relaxed) {
+            client = client.preferring(home.site, head_start);
+            // A short chat is read again sooner than a full queue moves.
+            if saved >= WORTH_INSISTING && self.insists.load(Ordering::Relaxed) {
                 client = client.insisting();
             }
         }

@@ -345,7 +345,7 @@ async fn a_conversation_leaves_a_site_that_is_not_ready_only_for_an_idle_one() {
         let ingress = &federation.ingresses[0];
         ingress.insists.store(insists, Ordering::Relaxed);
         let turn = InferRequest {
-            tokens_in: 1_500,
+            tokens_in: 1_600,
             tokens_out: 8,
             conversation: Some(1),
         };
