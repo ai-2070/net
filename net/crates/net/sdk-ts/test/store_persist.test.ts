@@ -92,6 +92,9 @@ describe('persistStore', () => {
     // Async advances: each tick's snapshot runs on the snapshotter's
     // serialized promise chain.
     await vi.advanceTimersByTimeAsync(1000);
+    // The first snapshot is followed by a retention sweep, on a native thread
+    // the fake clock does not wait for. A flush runs after it.
+    expect(await saving.flush()).toBe(false);
     await vi.advanceTimersByTimeAsync(1000); // unchanged: nothing
     store.set({ ships: {}, tick: 1 });
     await vi.advanceTimersByTimeAsync(1000);
