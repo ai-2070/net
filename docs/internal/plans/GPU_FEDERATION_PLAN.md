@@ -312,6 +312,34 @@ it. Nearest-region routing carries 30, and regional balancers that share load
 data and know each site's size and speed carry 40. The next step that
 suggests is to weigh open calls by site capacity.
 
+### Prompt cache (2026-12-24)
+
+`OrgClient::preferring(node, head_start)` gives one provider a head start in
+the sensed order. The ingress sets it to the time that reading the known part
+of the prompt again would take, for the site a conversation last ran on.
+
+The virtual-time model now lives in `sdk/examples/gpu_federation/model/` and
+has conversations and per-site caches. With 80 ms between regions, 60 seeds,
+p50 / p95 in ms and the share of prompt tokens reused:
+
+| Policy | Demo load | 1.4 times the load |
+|---|---|---|
+| Net, no preference | 768 / 5960, 45% | 1284 / 6527, 37% |
+| **Net, head start = re-reading cost** | **66 / 946, 88%** | 190 / 2282, 82% |
+| Net, pinned | 65 / 1489, 88% | 140 / 1853, 86% |
+| Regional balancers, sticky, 1 s polls | 70 / 1301, 89% | 139 / 1736, 86% |
+| Nearest region, sticky | 64 / 1416, 88% | 115 / 2393, 84% |
+
+- The strength hardly matters between 0.5 and 4 times the real cost.
+- A pin is worse until the sites are overloaded, and better after. The
+  preference is lost when a site turns not ready. Keeping it past that point
+  helped under overload and cost p95 below it, so it was left out.
+- Live, three seeds: p95 3889 ms without the preference, 700 ms with it.
+
+The p99 is still several seconds everywhere: a long first prompt has no cache
+to return to, and may land on a slow site. Sending long prompts to sites that
+read fast is the next thing to try.
+
 **Stage 3 — docs. Done.**
 
 - A guide at `web/src/content/docs/guides/gpu-federation.md` and an entry in

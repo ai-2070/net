@@ -232,6 +232,21 @@ pub struct OrgStream<Resp> {
     _in_flight: OrgCallInFlight,
 }
 
+impl<Resp> OrgStream<Resp> {
+    /// The node id of the provider this call went to. Pass it to
+    /// [`OrgClient::preferring`] to bring the next call back.
+    pub fn provider_node_id(&self) -> u64 {
+        self._in_flight.provider()
+    }
+}
+
+impl OrgStreamRaw {
+    /// [`OrgStream::provider_node_id`].
+    pub fn provider_node_id(&self) -> u64 {
+        self._in_flight.provider()
+    }
+}
+
 impl<Resp: DeserializeOwned + Unpin> futures::Stream for OrgStream<Resp> {
     type Item = Result<Resp, OrgSdkError>;
 
@@ -1182,7 +1197,9 @@ impl OrgClient {
         let mut take = |projection: OrgSensedProjection| {
             // Among near-ties this node's own open calls decide; the rule is
             // core's, like the bucket permutation below.
-            viable.extend(projection.viable_by_load(|id| self.node.org_call_in_flight(id)));
+            viable.extend(
+                projection.viable_for_call(|id| self.node.org_call_in_flight(id), self.prefer),
+            );
             not_ready.extend_from_slice(projection.non_viable());
         };
         // The owner plane first, then each SENSE grant's plane (OLB-6, D6.7).
@@ -1540,6 +1557,11 @@ impl OrgClient {
             .collect();
         if pool.is_empty() {
             return self.select_candidate(capability, candidates, considered);
+        }
+        if let Some((preferred, _)) = self.prefer {
+            if let Some(candidate) = pool.iter().find(|c| c.provider.node_id() == preferred) {
+                return Ok(candidate);
+            }
         }
         let loads: Vec<u32> = pool
             .iter()

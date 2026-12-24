@@ -15,6 +15,7 @@
 pub mod federation;
 
 use std::convert::Infallible;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -72,6 +73,9 @@ struct ChatRequest {
     model: String,
     messages: Vec<Message>,
     max_tokens: Option<u32>,
+    /// OpenAI's field for requests that share a prompt's beginning. They go to
+    /// the site that last read it, if it is not too busy.
+    prompt_cache_key: Option<String>,
     #[serde(default)]
     stream: bool,
 }
@@ -198,6 +202,11 @@ async fn chat(
     let request = InferRequest {
         tokens_in: words as u32,
         tokens_out: max_tokens,
+        conversation: chat.prompt_cache_key.map(|key| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish()
+        }),
     };
 
     // The status line is sent only once a site has started, so a full

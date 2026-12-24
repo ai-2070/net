@@ -71,8 +71,13 @@ fn capability(model: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferRequest {
+    /// The whole prompt: every earlier turn of a conversation is in it.
     pub tokens_in: u32,
     pub tokens_out: u32,
+    /// Turns of one conversation share this. A site that still holds the
+    /// conversation reads only what is new.
+    #[serde(default)]
+    pub conversation: Option<u64>,
 }
 
 /// One streamed item.
@@ -127,6 +132,18 @@ pub struct SiteSpec {
     pub models: Vec<ModelSpec>,
 }
 
+impl SiteSpec {
+    /// Prompt tokens read per second. Reading is far faster than writing.
+    fn prompt_tokens_per_sec(&self) -> u32 {
+        25 * self.tokens_per_sec
+    }
+
+    /// Conversation tokens the site can keep.
+    fn cache_tokens(&self) -> usize {
+        25_000 * self.slots
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Load {
     Cold(Duration),
@@ -140,6 +157,8 @@ struct SchedulerState {
     waiting: Vec<Instant>,
     models: HashMap<&'static str, Load>,
     peak_waiting: usize,
+    /// Conversations held, the least recently used first, with their tokens.
+    cache: Vec<(u64, u32)>,
 }
 
 /// A FIFO scheduler with fixed slots and a fixed token rate.
@@ -148,6 +167,8 @@ struct SchedulerState {
 /// and no queue has to be run. A caller that hangs up keeps its reservation.
 pub struct Scheduler {
     tokens_per_sec: u32,
+    prompt_tokens_per_sec: u32,
+    cache_tokens: usize,
     queue: usize,
     state: Mutex<SchedulerState>,
 }
@@ -155,6 +176,8 @@ pub struct Scheduler {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket {
     pub start: Instant,
+    /// When the prompt has been read and the first token is out.
+    pub first_token: Instant,
     pub finish: Instant,
 }
 
@@ -167,12 +190,15 @@ impl Scheduler {
             .collect();
         Self {
             tokens_per_sec: spec.tokens_per_sec,
+            prompt_tokens_per_sec: spec.prompt_tokens_per_sec(),
+            cache_tokens: spec.cache_tokens(),
             queue: spec.queue,
             state: Mutex::new(SchedulerState {
                 free_at: vec![now; spec.slots],
                 waiting: Vec::new(),
                 models,
                 peak_waiting: 0,
+                cache: Vec::new(),
             }),
         }
     }
@@ -207,13 +233,29 @@ impl Scheduler {
             .map(|(start, _)| start.saturating_duration_since(now))
     }
 
-    /// Admit a request, or `None` when the queue is full.
+    /// [`Self::admit_request`] for one without a conversation.
     pub fn admit(&self, model: &'static str, tokens_out: u32, now: Instant) -> Option<Ticket> {
+        let request = InferRequest {
+            tokens_in: 0,
+            tokens_out,
+            conversation: None,
+        };
+        self.admit_request(model, &request, now)
+    }
+
+    /// Admit a request, or `None` when the queue is full.
+    pub fn admit_request(
+        &self,
+        model: &'static str,
+        request: &InferRequest,
+        now: Instant,
+    ) -> Option<Ticket> {
         let mut state = self.state.lock();
         let (start, slot) = self.plan(&mut state, model, now)?;
         let generate =
-            Duration::from_secs_f64(f64::from(tokens_out) / f64::from(self.tokens_per_sec));
-        let finish = start + PREFILL + generate;
+            Duration::from_secs_f64(f64::from(request.tokens_out) / f64::from(self.tokens_per_sec));
+        let first_token = start + self.read_prompt(&mut state, request);
+        let finish = first_token + generate;
         state.free_at[slot] = finish;
         if let Some(Load::Cold(load)) = state.models.get(model).copied() {
             state.models.insert(model, Load::ReadyAt(now + load));
@@ -222,7 +264,30 @@ impl Scheduler {
             state.waiting.push(start);
             state.peak_waiting = state.peak_waiting.max(state.waiting.len());
         }
-        Some(Ticket { start, finish })
+        Some(Ticket {
+            start,
+            first_token,
+            finish,
+        })
+    }
+
+    /// The time to read `request`'s prompt, less what is cached of it. The
+    /// conversation, answer included, is the most recently used from here on.
+    fn read_prompt(&self, state: &mut SchedulerState, request: &InferRequest) -> Duration {
+        let Some(conversation) = request.conversation else {
+            return PREFILL;
+        };
+        let held = state.cache.iter().position(|(id, _)| *id == conversation);
+        let cached = held.map_or(0, |at| state.cache.remove(at).1);
+        let unread = request.tokens_in.saturating_sub(cached);
+        let tokens = request.tokens_in.saturating_add(request.tokens_out);
+        state.cache.push((conversation, tokens));
+        let total = |cache: &[(u64, u32)]| cache.iter().map(|(_, t)| *t as usize).sum::<usize>();
+        while state.cache.len() > 1 && total(&state.cache) > self.cache_tokens {
+            state.cache.remove(0);
+        }
+        PREFILL / 2
+            + Duration::from_secs_f64(f64::from(unread) / f64::from(self.prompt_tokens_per_sec))
     }
 
     /// Unload a model, as the cluster might to make room. The next request
@@ -635,7 +700,7 @@ async fn infer(
     let name = site.spec.name.to_string();
     let Some(ticket) = site
         .scheduler
-        .admit(model, request.tokens_out, Instant::now())
+        .admit_request(model, &request, Instant::now())
     else {
         *site.refused.lock() += 1;
         return sink.send_wait(&InferEvent::Busy { site: name }).await;
@@ -653,7 +718,7 @@ async fn infer(
 
     let chunk =
         Duration::from_secs_f64(f64::from(TOKENS_PER_CHUNK) / f64::from(site.spec.tokens_per_sec));
-    let mut at = ticket.start + PREFILL;
+    let mut at = ticket.first_token;
     let mut left = request.tokens_out;
     while left > 0 {
         tokio::time::sleep_until(at.into()).await;
@@ -706,6 +771,19 @@ pub struct Answer {
     done: bool,
 }
 
+/// The prompt speed an ingress reckons with, in tokens a second. It does not
+/// know a site's own; an estimate is enough to tell a few hundred tokens from
+/// ten thousand.
+const ASSUMED_PROMPT_SPEED: f64 = 3_000.0;
+
+/// Where a conversation last ran, and how much of it is cached there. The
+/// site may have evicted it since, and does not say so.
+#[derive(Clone, Copy)]
+struct Home {
+    site: u64,
+    tokens: u32,
+}
+
 impl Answer {
     /// The next item. `None` only after `Done`: a stream that stops early is
     /// an error, never a short answer.
@@ -732,6 +810,10 @@ pub struct Ingress {
     /// Open for the whole run, so readiness is already flowing when the first
     /// request arrives.
     watches: Mutex<Vec<SensingWatch>>,
+    /// Grows with every conversation. A real ingress drops the old ones.
+    homes: Mutex<HashMap<u64, Home>>,
+    /// Whether a conversation prefers the site it last ran on.
+    pub prefers_home: AtomicBool,
 }
 
 impl Ingress {
@@ -768,9 +850,21 @@ impl Ingress {
         backoff: Duration,
     ) -> Result<Result<Answer, u32>, Error> {
         let mut busy = 0;
+        let home = request
+            .conversation
+            .filter(|_| self.prefers_home.load(Ordering::Relaxed))
+            .and_then(|conversation| self.homes.lock().get(&conversation).copied());
+        let client = match home {
+            // Worth waiting there for as long as reading it again would take.
+            Some(home) => {
+                let saved = f64::from(home.tokens.min(request.tokens_in)) / ASSUMED_PROMPT_SPEED;
+                self.client
+                    .preferring(home.site, Duration::from_secs_f64(saved))
+            }
+            None => self.client.clone(),
+        };
         while busy < attempts {
-            let mut stream = self
-                .client
+            let mut stream = client
                 .call_streaming::<_, InferEvent>(&service(model), request)
                 .await?;
             match stream.next().await {
@@ -779,12 +873,19 @@ impl Ingress {
                     tokio::time::sleep(backoff).await;
                 }
                 Some(Ok(first)) => {
+                    if let Some(conversation) = request.conversation {
+                        let home = Home {
+                            site: stream.provider_node_id(),
+                            tokens: request.tokens_in + request.tokens_out,
+                        };
+                        self.homes.lock().insert(conversation, home);
+                    }
                     return Ok(Ok(Answer {
                         first: Some(first),
                         stream,
                         busy,
                         done: false,
-                    }))
+                    }));
                 }
                 Some(Err(error)) => return Err(error.into()),
                 None => return Err(INCOMPLETE.into()),
@@ -948,6 +1049,8 @@ impl Federation {
                 client,
                 sensing,
                 watches: Mutex::new(Vec::new()),
+                homes: Mutex::new(HashMap::new()),
+                prefers_home: AtomicBool::new(true),
             });
         }
         for site in &mut sites {

@@ -639,7 +639,7 @@ What landed:
     **Relaxed for near-ties (owner decision, 2026-12-24):** among viable
     providers within 50 ms of the best cost, the one with the fewest of this
     node's open calls is tried first
-    (`OrgSensedProjection::viable_by_load`, `SENSED_NEAR_TIE`). Equal loads
+    (`OrgSensedProjection::viable_for_call`, `SENSED_NEAR_TIE`). Equal loads
     keep the sensed rank, a clear winner is never passed over, and the
     all-not-ready order is unchanged. Reason and measurements:
     `GPU_FEDERATION_PLAN.md`. Witness:

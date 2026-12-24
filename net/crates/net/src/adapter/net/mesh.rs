@@ -10603,6 +10603,13 @@ pub struct OrgCallInFlight {
     provider: u64,
 }
 
+impl OrgCallInFlight {
+    /// The node id of the provider the call went to.
+    pub fn provider(&self) -> u64 {
+        self.provider
+    }
+}
+
 impl Drop for OrgCallInFlight {
     fn drop(&mut self) {
         if let dashmap::mapref::entry::Entry::Occupied(mut entry) = self.map.entry(self.provider) {

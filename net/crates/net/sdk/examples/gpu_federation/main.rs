@@ -18,7 +18,16 @@
 //! cargo run ... --example gpu_federation -- --seed 2 --seconds 10 --ready-ms 50
 //! cargo run ... --example gpu_federation -- --uniform
 //! cargo run ... --example gpu_federation -- --apart-ms 80
+//! cargo run ... --example gpu_federation -- --chat --seconds 20
 //! ```
+//!
+//! `--chat` replays conversations instead of single requests: every turn repeats
+//! the earlier ones, and a site that still holds a conversation reads only what
+//! is new. Its arms are the spread, sensing, and sensing with a preference for
+//! the site a conversation last ran on.
+//!
+//! `model/model.py` runs the same federation in virtual time, for trying a
+//! policy over hundreds of seeds.
 //!
 //! `--uniform` makes the six sites identical and fully warm, which is the best
 //! case for the spread. The run takes about 40 seconds. The seed fixes the requests; timings still
@@ -30,6 +39,7 @@
 mod federation;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +64,7 @@ struct Args {
     ready: Duration,
     uniform: bool,
     apart: Duration,
+    chat: bool,
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -63,12 +74,20 @@ fn parse_args() -> Result<Args, Error> {
         ready: Duration::from_millis(50),
         uniform: false,
         apart: Duration::ZERO,
+        chat: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
-        if flag == "--uniform" {
-            args.uniform = true;
-            continue;
+        match flag.as_str() {
+            "--uniform" => {
+                args.uniform = true;
+                continue;
+            }
+            "--chat" => {
+                args.chat = true;
+                continue;
+            }
+            _ => {}
         }
         let value: u64 = it
             .next()
@@ -127,7 +146,14 @@ fn sites(ready_within: Duration, uniform: bool) -> Vec<SiteSpec> {
     ]
 }
 
+/// The turns that follow a conversation's first request.
+struct Turns {
+    /// `(think time, new prompt tokens, answer tokens)`.
+    next: Vec<(Duration, u32, u32)>,
+}
+
 struct Arrival {
+    turns: Turns,
     at: Duration,
     ingress: usize,
     model: &'static str,
@@ -149,6 +175,7 @@ fn arrivals(seed: u64, seconds: u64) -> Vec<Arrival> {
             return arrivals;
         }
         arrivals.push(Arrival {
+            turns: Turns { next: Vec::new() },
             at: Duration::from_secs_f64(at),
             // Two users in three are near the first region.
             ingress: usize::from(rng.random_range(0..3) == 0),
@@ -156,6 +183,51 @@ fn arrivals(seed: u64, seconds: u64) -> Vec<Arrival> {
             request: InferRequest {
                 tokens_in: rng.random_range(16..512),
                 tokens_out: rng.random_range(32..=128),
+                conversation: None,
+            },
+        });
+    }
+}
+
+/// Three conversations a second: three chats to one agent session. A chat
+/// starts short and waits for its reader. An agent starts with a long context
+/// and answers at once.
+fn conversations(seed: u64, seconds: u64) -> Vec<Arrival> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let wait = |rng: &mut StdRng, mean: f64| {
+        Duration::from_secs_f64(-(1.0 - rng.random_range(0.0..1.0_f64)).ln() * mean)
+    };
+    let mut at = Duration::ZERO;
+    let mut arrivals = Vec::new();
+    loop {
+        at += wait(&mut rng, 1.0 / 3.0);
+        if at.as_secs() >= seconds {
+            return arrivals;
+        }
+        let agent = rng.random_range(0..4) == 0;
+        let (first, turns, think) = if agent {
+            (6_000..24_000, 5..15, 0.5)
+        } else {
+            (200..2_000, 2..9, 4.0)
+        };
+        let next = (0..rng.random_range(turns))
+            .map(|_| {
+                (
+                    wait(&mut rng, think),
+                    rng.random_range(20..300),
+                    rng.random_range(32..=128),
+                )
+            })
+            .collect();
+        arrivals.push(Arrival {
+            turns: Turns { next },
+            at,
+            ingress: usize::from(rng.random_range(0..3) == 0),
+            model: MODELS[usize::from(rng.random_range(0..4) == 0)],
+            request: InferRequest {
+                tokens_in: rng.random_range(first),
+                tokens_out: rng.random_range(32..=128),
+                conversation: Some(arrivals.len() as u64),
             },
         });
     }
@@ -200,14 +272,26 @@ async fn run(
         let federation = federation.clone();
         calls.spawn(async move {
             tokio::time::sleep_until(started + arrival.at).await;
-            federation.ingresses[arrival.ingress]
-                .infer(arrival.model, &arrival.request, ATTEMPTS, BACKOFF)
-                .await
+            let ingress = &federation.ingresses[arrival.ingress];
+            let mut request = arrival.request;
+            let ask = |request| async move {
+                ingress
+                    .infer(arrival.model, &request, ATTEMPTS, BACKOFF)
+                    .await
+            };
+            let mut outcomes = vec![ask(request.clone()).await?];
+            for (think, new, answer) in arrival.turns.next {
+                tokio::time::sleep(think).await;
+                request.tokens_in += request.tokens_out + new;
+                request.tokens_out = answer;
+                outcomes.push(ask(request.clone()).await?);
+            }
+            Ok::<_, Error>(outcomes)
         });
     }
     let mut outcomes: Vec<Outcome> = Vec::new();
     while let Some(outcome) = calls.join_next().await {
-        outcomes.push(outcome??);
+        outcomes.extend(outcome??);
     }
     let mut first_token: Vec<Duration> = outcomes.iter().filter_map(|o| o.first_token).collect();
     first_token.sort();
@@ -299,9 +383,51 @@ fn print_usage(federation: &Federation) {
     }
 }
 
+/// `--chat`: what remembering a conversation's site is worth.
+async fn chat(args: &Args) -> Result<(), Error> {
+    println!(
+        "seed {}: {} conversations started over {} s, replayed per arm\n",
+        args.seed,
+        conversations(args.seed, args.seconds).len(),
+        args.seconds
+    );
+    println!(
+        "  {:<22} {:>9} {:>9} {:>9} {:>8} {:>11} {:>6}",
+        "arm", "p50", "p95", "p99", "answers", "unanswered", "busy"
+    );
+    for (arm, sensing, prefers_home) in [
+        ("spread", false, false),
+        ("sensed", true, false),
+        ("sensed, prefers home", true, true),
+    ] {
+        let sites = sites(DEFAULT_PROVIDER_START_WITHIN, args.uniform);
+        let federation =
+            Federation::stand_up_apart(sites, &["us", "eu"], args.apart, sensing).await?;
+        for ingress in &federation.ingresses {
+            ingress.prefers_home.store(prefers_home, Ordering::Relaxed);
+        }
+        let load = conversations(args.seed, args.seconds);
+        let report = run(arm.to_string(), Arc::new(federation), load).await?;
+        println!(
+            "  {:<22} {:>9} {:>9} {:>9} {:>8} {:>11} {:>6}",
+            report.arm,
+            report.percentile(0.50),
+            report.percentile(0.95),
+            report.percentile(0.99),
+            report.first_token.len(),
+            report.unanswered,
+            report.busy
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args = parse_args()?;
+    if args.chat {
+        return chat(&args).await;
+    }
     let slow = DEFAULT_PROVIDER_START_WITHIN;
     let arms = [
         ("spread".to_string(), slow, false),
