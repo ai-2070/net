@@ -125,7 +125,9 @@ pub use controller::{
     ResolvedCandidates, TagAssertion,
 };
 
-pub use delivery::{Attestation, Delivery, SensingConsumer, SensingRelay};
+pub use delivery::{
+    Attestation, DeliveredReadiness, Delivery, SensingConsumer, SensingRelay, ESTIMATE_EDGE,
+};
 
 pub use emitter::{
     DueBeat, OriginEmitter, StreamRefusal, MAX_LIVE_SENSING_STREAMS, MAX_STREAM_SLOTS,

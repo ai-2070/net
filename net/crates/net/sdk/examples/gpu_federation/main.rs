@@ -8,10 +8,10 @@
 //!
 //! 1. **spread**: sensing off. A call compares two random sites by how many
 //!    calls this ingress has open there.
-//! 2. **sensed, 2 s**: sites publish readiness, and call themselves ready for
-//!    as long as a caller's default bound allows.
+//! 2. **sensed, 2 s**: sites publish readiness and an estimated wait, and call
+//!    themselves ready for as long as a caller's default bound allows.
 //! 3. **sensed, short**: the same, but a site stops being ready as soon as
-//!    requests start to queue.
+//!    requests start to queue, so its estimate is lost when all sites are busy.
 //!
 //! ```text
 //! cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation
@@ -163,6 +163,7 @@ struct Report {
     first_token: Vec<Duration>,
     unanswered: usize,
     busy: u32,
+    readiness_signed: u64,
     served: BTreeMap<&'static str, (u64, usize)>,
 }
 
@@ -182,6 +183,14 @@ async fn run(
     load: Vec<Arrival>,
 ) -> Result<Report, Error> {
     let started = tokio::time::Instant::now();
+    let signed = || {
+        federation
+            .sites
+            .iter()
+            .map(|s| s.readiness_signed())
+            .sum::<u64>()
+    };
+    let signed_before = signed();
     let mut calls = tokio::task::JoinSet::new();
     for arrival in load {
         let federation = federation.clone();
@@ -203,6 +212,7 @@ async fn run(
         unanswered: outcomes.len() - first_token.len(),
         first_token,
         busy: outcomes.iter().map(|o| o.busy).sum(),
+        readiness_signed: signed() - signed_before,
         served: federation
             .sites
             .iter()
@@ -333,18 +343,19 @@ async fn main() -> Result<(), Error> {
 
     println!("\nTime to first token, from arrival:");
     println!(
-        "  {:<16} {:>8} {:>8} {:>8} {:>11} {:>6}",
-        "arm", "p50", "p95", "p99", "unanswered", "busy"
+        "  {:<16} {:>8} {:>8} {:>8} {:>11} {:>6} {:>9}",
+        "arm", "p50", "p95", "p99", "unanswered", "busy", "signed"
     );
     for report in &reports {
         println!(
-            "  {:<16} {:>8} {:>8} {:>8} {:>11} {:>6}",
+            "  {:<16} {:>8} {:>8} {:>8} {:>11} {:>6} {:>9}",
             report.arm,
             report.percentile(0.50),
             report.percentile(0.95),
             report.percentile(0.99),
             report.unanswered,
-            report.busy
+            report.busy,
+            report.readiness_signed
         );
     }
     println!("\nRequests served / peak queue, per site:");

@@ -57,7 +57,7 @@ use std::time::Duration;
 use super::super::super::identity::{EntityError, EntityId, EntityKeypair};
 use super::super::capability::Signature64;
 use super::continuity::AttestedStatus;
-use super::delivery::Attestation;
+use super::delivery::{Attestation, DeliveredReadiness};
 use super::evaluator::StatusReason;
 use super::frames::SensingInterestFrame;
 use super::identity::{
@@ -245,6 +245,14 @@ pub struct ReadinessAttestation {
 }
 
 impl ReadinessAttestation {
+    /// What a downstream learns about readiness from this attestation.
+    pub fn readiness(&self) -> DeliveredReadiness {
+        DeliveredReadiness {
+            status: self.status,
+            estimated_start: self.estimated_start,
+        }
+    }
+
     /// The signable fields of this attestation (everything except
     /// the signature).
     pub fn unsigned(&self) -> UnsignedAttestation {

@@ -67,7 +67,7 @@ struct Readiness { cluster: Arc<Cluster> }
 impl ReadinessEvaluator for Readiness {
     fn evaluate(&self, _request: &EvaluationRequest<'_>) -> ReadinessEvaluation {
         match self.cluster.estimated_wait("llama-70b") {
-            Some(wait) if wait <= Duration::from_millis(50) =>
+            Some(wait) if wait <= DEFAULT_PROVIDER_START_WITHIN =>
                 ReadinessEvaluation::Ready { estimated_start: Some(wait) },
             _ => ReadinessEvaluation::NotReady { reason: 1 },
         }
@@ -86,13 +86,17 @@ readiness.changed();
 `evaluate` must be quick and must not block. Keep `readiness` alive: dropping it
 withdraws the answer.
 
-### Keep the ready threshold short
+### Report an honest wait
 
-A change between ready and not ready reaches callers at once. A changed
-`estimated_start` waits for the caller's next sample, up to two seconds later. A
-site that stays ready while its queue grows keeps attracting requests on an old
-estimate. Turn not-ready as soon as requests start to wait. In the example,
-thresholds from 20 to 200 ms worked; 500 ms and above sent too much to one site.
+Callers rank ready sites by `estimated_start` plus the route to them. A site turning
+ready or not ready reaches them at once, and so does an estimate that moved by 50 ms
+or more. Signal every scheduler change with `changed()`; smaller moves are held
+until the next two-second sample.
+
+Say ready for as long as a caller would accept the wait. The example uses the same
+two seconds a call asks for by default. A site that says not ready early gives up
+its estimate, and when every site is busy the caller can no longer tell which queue
+is shortest.
 
 Not ready is advice, not a refusal. If every site is not ready, calls still go
 out, so a site must be able to answer `Busy`.
@@ -138,20 +142,21 @@ endpoint that does this. Three details matter in your own:
 ## When it helps
 
 The example replays the same load with sensing off and on. With sensing off, a
-call compares two sites by how many calls this ingress already has open there.
+call compares two sites by how many calls this ingress already has open there. With
+sensing on, those open calls decide only between sites whose waits are within 50 ms
+of the best.
 
 | Sites | Sensing off, p95 | Sensing on, p95 |
 | --- | --- | --- |
-| Uneven sizes, one cold model | 1137–1214 ms | 257–433 ms |
-| Six identical, warm sites | 265–304 ms | 371–447 ms |
+| Uneven sizes, one cold model | 1185 ms | 210 ms |
+| Six identical, warm sites | 257 ms | 143 ms |
 
-The figures are time to first token on simulated clusters, all on one machine.
-Read them for direction, not as a benchmark.
+The figures are time to first token on simulated clusters, all on one machine,
+averaged over six runs. Single runs vary a lot. Read them for direction, not as a
+benchmark.
 
-- **Turn sensing on** when sites differ in size, speed or loaded models, or when
-  several ingresses share them.
-- **Leave it off** when the sites are interchangeable. The default already
-  spreads load well and reacts faster.
+Turn sensing on when sites differ in size, speed or loaded models, or when several
+ingresses share them. Between interchangeable sites it still helps, but less.
 
 ## See the fleet
 

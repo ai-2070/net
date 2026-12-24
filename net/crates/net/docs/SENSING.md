@@ -242,6 +242,11 @@ node for it stream `ProviderUnknown { TemporarilyUnevaluable }`, which
 projects `Unknown`. "Targeted but cannot answer" beats both a false
 `Ready` and a global `NotReady`.
 
+Two kinds of change are delivered at once instead of at the consumer's sample
+interval: a different status, and a start estimate that moved by 50 ms or more
+(`ESTIMATE_EDGE`) from what that consumer was last told. The cadence floor still
+bounds the rate.
+
 The state edge is a **wake, never a value**. A woken beat carries
 whatever the evaluator reads at beat time, so publish the new state
 *before* announcing the edge — an edge announced first simply re-signs
