@@ -198,6 +198,58 @@ async fn a_partner_takes_the_overflow_and_is_sensed_like_our_own() {
     assert_eq!(*caller, ours.usage()[0].caller, "the same ingress node");
 }
 
+/// Our site is ready but has a queue; the partner's is idle. Ours is called
+/// anyway, unless the ingress puts a price on the partner that the queue
+/// exceeds. A conversation cached at the partner goes back there under a price,
+/// where otherwise our ready site takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_relieves_a_queue_that_costs_more_than_its_price() {
+    let mut specs = vec![site("ours", 1, 4), site("partner", 1, 4)];
+    specs[1].partner = true;
+    let federation = Federation::stand_up(specs, 1, true)
+        .await
+        .expect("stand up");
+    let ingress = &federation.ingresses[0];
+    ingress.call(MODEL, &request()).await.expect("call");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let ms = Duration::from_millis;
+    for (price, expected) in [
+        (None, "ours"),
+        (Some(ms(5_000)), "ours"),
+        (Some(ms(200)), "partner"),
+    ] {
+        *ingress.partner_charge.lock() = price;
+        // 1.5 s of work, so inside the two-second start bound: ready.
+        let held = federation.sites[0].occupy(MODEL, 150).expect("room");
+        tokio::time::sleep(ms(200)).await;
+        let events = ingress.call(MODEL, &request()).await.expect("call");
+        assert_eq!(answered_by(&events), expected, "{price:?}");
+        tokio::time::sleep_until(held.finish.into()).await;
+        tokio::time::sleep(ms(400)).await;
+    }
+
+    // Cached at the partner, and both idle.
+    let turn = InferRequest {
+        tokens_in: 6_000,
+        tokens_out: 8,
+        conversation: Some(1),
+    };
+    let ask = || async {
+        let outcome = ingress.infer(MODEL, &turn, 1, Duration::ZERO).await;
+        tokio::time::sleep(ms(400)).await;
+        outcome.expect("answered").site
+    };
+    let held = federation.sites[0].occupy(MODEL, 150).expect("room");
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(ask().await.as_deref(), Some("partner"), "ours queues");
+    tokio::time::sleep_until(held.finish.into()).await;
+    tokio::time::sleep(ms(400)).await;
+    assert_eq!(ask().await.as_deref(), Some("partner"), "cached there");
+    *ingress.partner_charge.lock() = None;
+    assert_eq!(ask().await.as_deref(), Some("ours"), "ours come first");
+}
+
 /// A slow site next door and a fast one 100 ms away, both idle. A long prompt
 /// travels, because the fast site has it read a second sooner. A short one
 /// stays, because the trip costs more than it saves. Without placing, distance

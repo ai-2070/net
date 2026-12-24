@@ -822,6 +822,19 @@ impl Drop for SectionSpan<'_> {
     }
 }
 
+/// A provider one call may choose, as [`OrgClient::charging`] sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OrgProvider {
+    /// The provider's node.
+    pub node_id: u64,
+    /// The organization that owns it.
+    pub organization: OrgId,
+}
+
+pub(crate) type ProviderCharge =
+    Arc<dyn Fn(OrgProvider) -> std::time::Duration + Send + Sync + 'static>;
+
 /// A credential set bound to a live mesh — the caller half of the org facade.
 ///
 /// Obtained from [`Mesh::org`]. Cloning shares one audience lease rather than
@@ -845,6 +858,9 @@ pub struct OrgClient {
     /// See [`OrgClient::preferring`].
     #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
     pub(crate) prefer: Option<(u64, std::time::Duration)>,
+    /// See [`OrgClient::charging`].
+    #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+    pub(crate) charge: Option<ProviderCharge>,
     /// Dropped with the last clone; releases the consumer-audience references.
     pub(crate) _lease: Arc<AudienceLeaseGuard>,
     /// Instrumented builds only: the provider the last planned call selected,
@@ -880,11 +896,56 @@ impl OrgClient {
     /// readiness evidence there is nothing to weigh, and the provider is chosen
     /// if it can be reached.
     ///
+    /// The head start counts among the providers that are weighed together: one
+    /// organization's, or every organization's under [`Self::charging`]. So a
+    /// partner's provider does not pass our own ready ones by this alone.
+    ///
     /// Take `node_id` from the call that filled the cache:
     /// `OrgStream::provider_node_id`.
     pub fn preferring(&self, node_id: u64, head_start: std::time::Duration) -> Self {
         Self {
             prefer: Some((node_id, head_start)),
+            ..self.clone()
+        }
+    }
+
+    /// This client, weighing the providers of every organization together, with
+    /// `charge` added to what each would cost.
+    ///
+    /// Without this, a ready provider of our own organization always comes
+    /// before a partner's, however long its queue. With it, a call goes to the
+    /// provider whose round trip, wait and charge add up to the least. So the
+    /// charge is a price in time: with 500 ms on a partner's providers, one of
+    /// them is called once our own would start half a second later.
+    ///
+    /// ```no_run
+    /// # fn example(org: net_sdk::org::OrgClient) {
+    /// use std::time::Duration;
+    /// let ours = org.acting_org();
+    /// let org = org.charging(move |provider| {
+    ///     if provider.organization == ours {
+    ///         Duration::ZERO
+    ///     } else {
+    ///         Duration::from_millis(500)
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    ///
+    /// It only orders providers the call is authorized to use: no charge, however
+    /// high, excludes one. A partner's providers are weighed only under a grant
+    /// with the SENSE right; without it they keep coming after the ready ones.
+    /// With no readiness evidence at all, the call goes to the least charged
+    /// provider that can be reached.
+    ///
+    /// `charge` runs on every call, once per provider, so it must be quick and
+    /// must not block.
+    pub fn charging(
+        &self,
+        charge: impl Fn(OrgProvider) -> std::time::Duration + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            charge: Some(Arc::new(charge)),
             ..self.clone()
         }
     }
@@ -1338,6 +1399,7 @@ impl OrgClient {
             grants,
             acting_org,
             prefer: None,
+            charge: None,
             skew_secs: authority.config.verification_skew_secs,
             _lease: Arc::new(AudienceLeaseGuard::new(node.clone(), grant_ids)),
             #[cfg(all(feature = "cortex", any(test, feature = "fixtures")))]

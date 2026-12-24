@@ -75,7 +75,7 @@ pub use fixtures::{
 };
 
 mod client;
-pub use client::OrgClient;
+pub use client::{OrgClient, OrgProvider};
 
 /// The call and serve verbs ride the nRPC surface, so they need `cortex`;
 /// binding (`mesh.org`) does not and stays available without it.

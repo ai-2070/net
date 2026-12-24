@@ -883,9 +883,27 @@ pub struct Ingress {
     /// Whether a new conversation goes to the idle site that answers its
     /// prompt first ([`Self::fastest_reader`]).
     pub places_by_reading: AtomicBool,
+    /// What using a partner's site is worth in time. `None`: our own ready
+    /// sites always come first, however long they queue.
+    pub partner_charge: Mutex<Option<Duration>>,
 }
 
 impl Ingress {
+    /// The client every call goes through, with the partner's price on it.
+    fn client(&self) -> OrgClient {
+        let Some(price) = *self.partner_charge.lock() else {
+            return self.client.clone();
+        };
+        let ours = self.client.acting_org();
+        self.client.charging(move |site| {
+            if site.organization == ours {
+                Duration::ZERO
+            } else {
+                price
+            }
+        })
+    }
+
     pub fn node(&self) -> &Mesh {
         &self.mesh
     }
@@ -897,7 +915,7 @@ impl Ingress {
         request: &InferRequest,
     ) -> Result<Vec<InferEvent>, Error> {
         let mut stream = self
-            .client
+            .client()
             .call_streaming::<_, InferEvent>(&service(model), request)
             .await?;
         let mut events = Vec::new();
@@ -927,12 +945,12 @@ impl Ingress {
             // Worth waiting there for as long as reading it again would take.
             Some(home) => {
                 let saved = f64::from(home.tokens.min(request.tokens_in)) / ASSUMED_PROMPT_SPEED;
-                self.client
+                self.client()
                     .preferring(home.site, Duration::from_secs_f64(saved))
             }
             None => match self.fastest_reader(model, request)? {
-                Some((site, head_start)) => self.client.preferring(site, head_start),
-                None => self.client.clone(),
+                Some((site, head_start)) => self.client().preferring(site, head_start),
+                None => self.client(),
             },
         };
         while busy < attempts {
@@ -1210,6 +1228,7 @@ impl Federation {
                 homes: Mutex::new(HashMap::new()),
                 prefers_home: AtomicBool::new(true),
                 places_by_reading: AtomicBool::new(true),
+                partner_charge: Mutex::new(None),
             });
         }
         for site in &mut sites {

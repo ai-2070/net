@@ -374,9 +374,14 @@ What a federation of several organizations still lacks:
    a name can be served once per node. A cluster that serves its own users and
    lends spare capacity needs two service names, and its scheduler's readiness
    under both.
-2. **Own sites first.** Costs are route and wait only, so a partner's idle
-   site beats an own site with a short queue. `preferring` names one provider.
-   A cost per provider would cover this, the head start and price.
+2. **Weighing a partner against our own. Done.** Our own ready sites always
+   come first, because each organization's sites are ranked separately and
+   taken in turn. So a partner could not relieve a queue shorter than the 2 s
+   start bound, and a conversation cached at a partner left it as soon as one
+   of our sites was ready. (An earlier version of this section claimed the
+   opposite, that a partner's idle site beats our queue. It never did.)
+   `OrgClient::charging` adds a price in time per provider and ranks all
+   organizations together. Without it the order is unchanged.
 3. **Watching a partner.** `SensingClient::watch` is own-organization only, so
    the placement of long prompts never considers a partner's site.
 

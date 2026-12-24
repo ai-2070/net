@@ -221,14 +221,33 @@ the partner's sites are ranked by their live readiness like your own. Without it
 are tried in a fixed order, however busy they are. See
 [Private capabilities](/docs/guides/private-capabilities) for grants and keys.
 
+**Your own ready sites come first**, however long they queue. A partner is called
+once none of yours can start within the bound. To use it sooner, put a price on it.
+The price is in time, and is added to the partner's round trip and wait:
+
+```rust
+let ours = org.acting_org();
+let org = org.charging(move |site| {
+    if site.organization == ours {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(500)
+    }
+});
+```
+
+Here a partner's site takes a call once your own would start half a second later.
+All sites are then weighed together, so `preferring` can also bring a conversation
+back to a partner. The closure sees each site's node id, so it can price single
+sites too.
+
 Three limits to plan for:
 
 - One service name on a node serves its own organization or grant holders, not both.
   A cluster that does both needs two service names.
 - A sensing watch covers your own organization only. Calls still sense a partner's
   sites, from the first one on, but code that reads a watch does not see them.
-- Nothing makes your own sites cheaper than a partner's. If a partner is a last
-  resort, call it only when your own sites answer `Busy`.
+- Placing long prompts by a watch therefore considers your own sites only.
 
 ## See the fleet
 
