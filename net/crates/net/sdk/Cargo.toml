@@ -488,6 +488,12 @@ required-features = ["net", "cortex"]
 name = "tool_calling"
 required-features = ["net", "macros"]
 
+# GPU federation: sites that front a cluster, regional ingresses, and signed
+# readiness choosing the site for each inference stream.
+[[example]]
+name = "gpu_federation"
+required-features = ["net", "cortex"]
+
 # OSDK-L X2 — generate a live cross-org call scenario (adopted authorities,
 # credential bytes, 0600 audience-secret files, and a manifest.json) that a
 # harness in any language loads. Needs `net` for the issuance + adoption

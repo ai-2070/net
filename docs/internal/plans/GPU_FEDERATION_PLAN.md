@@ -86,10 +86,19 @@ and arrives a little late. The demo measures that trade.
   offers. Sensing is keyed by capability, so this makes readiness a fact
   about one (site, model) pair. One `infer` service with a model argument
   would give one readiness value for the whole site.
-- **Readiness.** For each served model the site holds a `ValueReadiness` and
-  calls `set` when its scheduler's state changes: a slot frees, the queue
+- **Readiness.** For each served model the site registers a
+  `ReadinessEvaluator` that reads the scheduler when an answer is signed, and
+  calls `changed()` when the scheduler's state moves: a slot frees, the queue
   grows, a model finishes loading. `estimated_start` is the scheduler's own
-  estimate of the wait. A full queue is `NotReady`.
+  estimate of the wait. A full queue is `NotReady`. (`provide_value` does the
+  same from a stored value and is what the language bindings use.)
+- **A short ready threshold.** A change between ready and not ready reaches
+  every ingress at once. A changed *estimate* waits for the ingress's next
+  sample, up to two seconds later (`sensing/delivery.rs`, "a status edge is
+  never held"). So a site that stays ready while its queue grows keeps
+  attracting requests on an old estimate. A site therefore answers
+  `NotReady` once the wait passes its own `ready_within`, well under the
+  two-second bound callers ask. Stage 2 measures the difference.
 - **Cold models.** A model that is offered but not loaded reports its load
   time as `estimated_start`. Under the default two-second start bound
   (`DEFAULT_PROVIDER_START_WITHIN`, `sdk/src/sensing/consumer.rs:392`) that
@@ -176,7 +185,9 @@ includes the same module.
   step), so the new test needs no pin. Its ordering claims mean it belongs
   in the zero-retry list of `.config/nextest.toml`.
 
-**Stage 1 — the routing core and its witness.**
+**Stage 1 — the routing core and its witness. Done.** Six witnesses, 15 of 15
+stress iterations with no retries. Finding: estimates travel on the two-second
+sample, status changes do not; "A short ready threshold" above follows from it.
 
 - The simulated scheduler and the site and ingress wiring, in the example.
 - `sdk/tests/gpu_federation.rs`: three sites, real signed readiness.
