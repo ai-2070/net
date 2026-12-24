@@ -134,7 +134,7 @@ pub struct GapReport {
     pub ranges: Vec<(u64, u64)>,
 }
 
-/// How long after a first resend without any answer a session
+/// How long an answer is owed before a session
 /// [is silent](NetSession::is_silent). Longer than a round trip to anywhere.
 pub const SILENT_AFTER: Duration = Duration::from_millis(500);
 
@@ -189,9 +189,9 @@ pub struct NetSession {
     /// still speaking on this session?", which is what tells a live peer
     /// from one that restarted and abandoned it.
     last_inbound: AtomicU64,
-    /// When this side first resent a packet since `last_inbound`; older than
-    /// that when it has not. See [`Self::is_silent`].
-    resending_since: AtomicU64,
+    /// Since when the far end owes an answer; older than `last_inbound` when
+    /// it owes none. See [`Self::is_silent`].
+    answer_owed_since: AtomicU64,
     /// Thread-local pool for zero-contention hot path. The single
     /// authoritative source of TX-side AEAD encryptions for this
     /// session — see the `tx_key` comment above for the
@@ -404,7 +404,7 @@ impl NetSession {
             last_activity: AtomicU64::new(current_timestamp()),
             // The handshake that created the session was itself inbound.
             last_inbound: AtomicU64::new(current_timestamp()),
-            resending_since: AtomicU64::new(0),
+            answer_owed_since: AtomicU64::new(0),
             thread_local_pool,
             default_reliable,
             active: AtomicBool::new(true),
@@ -2942,23 +2942,25 @@ impl NetSession {
         self.last_activity.store(now, Ordering::Release);
     }
 
-    /// Record that a packet had to be resent for want of an answer.
-    pub fn note_resend(&self) {
-        if self.resending_since.load(Ordering::Acquire) <= self.last_inbound.load(Ordering::Acquire)
+    /// Record that the far end owes an answer now: a packet had to be resent,
+    /// or a probe was sent.
+    pub fn note_awaiting_answer(&self) {
+        if self.answer_owed_since.load(Ordering::Acquire)
+            <= self.last_inbound.load(Ordering::Acquire)
         {
-            self.resending_since
+            self.answer_owed_since
                 .store(current_timestamp(), Ordering::Release);
         }
     }
 
-    /// Is the far end leaving us without an answer: a packet was resent
-    /// [`SILENT_AFTER`] ago, and nothing at all has arrived since?
+    /// Is the far end leaving us without an answer: one has been owed for
+    /// [`SILENT_AFTER`], and nothing at all has arrived since?
     ///
     /// A hint that comes seconds before the session gives up on anything, and
     /// that the next inbound packet takes back. Good for choosing someone else
     /// first, not for ending what is under way. An idle session is not silent.
     pub fn is_silent(&self) -> bool {
-        let since = self.resending_since.load(Ordering::Acquire);
+        let since = self.answer_owed_since.load(Ordering::Acquire);
         since > self.last_inbound.load(Ordering::Acquire)
             && current_timestamp().saturating_sub(since) >= SILENT_AFTER.as_nanos() as u64
     }
@@ -5066,21 +5068,21 @@ mod tests {
         assert!(!session.is_silent());
 
         // One resend may be a lost packet.
-        session.note_resend();
+        session.note_awaiting_answer();
         assert!(!session.is_silent());
 
         // Later resends do not restart the wait.
         let long_enough = ago(SILENT_AFTER);
         session
-            .resending_since
+            .answer_owed_since
             .store(long_enough, Ordering::Release);
-        session.note_resend();
+        session.note_awaiting_answer();
         assert!(session.is_silent());
 
         // Any packet takes it back, and the next resend starts anew.
         session.note_inbound();
         assert!(!session.is_silent());
-        session.note_resend();
+        session.note_awaiting_answer();
         assert!(!session.is_silent());
     }
 

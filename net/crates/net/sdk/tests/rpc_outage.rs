@@ -208,3 +208,37 @@ async fn a_dead_host_costs_the_next_callers_little() {
         }
     }
 }
+
+/// The site vanishes while it reads the prompt. The request had arrived, so
+/// nothing is resent and only asking can tell.
+///
+/// RED against waiting out the three missed heartbeats (15 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_leaves_a_host_that_dies_over_its_prompt() {
+    let sites = vec![site("a"), site("b")];
+    let apart = Duration::from_millis(20);
+    let federation = Federation::stand_up_apart(sites, &["here"], apart, true)
+        .await
+        .expect("stand up");
+    // 4 s of reading, at 2500 tokens a second.
+    let request = InferRequest {
+        tokens_in: 10_000,
+        conversation: Some(1),
+        ..request(8)
+    };
+    let cut = async {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let busy = |s: &&federation::Site| s.scheduler().load(Instant::now()) > 0.0;
+        let site = federation.sites.iter().find(busy).expect("one is reading");
+        federation.cut(site.node_id(), true);
+        site.spec().name
+    };
+    let backoff = Duration::from_millis(50);
+    let ask = federation.ingresses[0].infer(MODEL, &request, 5, backoff);
+    let (dead, outcome) = tokio::join!(cut, ask);
+    let outcome = outcome.expect("no error reaches the user");
+    assert_ne!(outcome.site.expect("served"), dead);
+    // 1.5 s wasted, 1.5 s to notice, 4 s to read it again, and room.
+    let first_token = outcome.first_token.expect("begun");
+    assert!(first_token < Duration::from_secs(9), "{first_token:?}");
+}

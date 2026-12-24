@@ -9477,6 +9477,11 @@ impl RpcClientPending {
         }
     }
 
+    /// The nodes that calls are waiting on.
+    pub(crate) fn called_nodes(&self) -> std::collections::HashSet<u64> {
+        self.senders.iter().map(|entry| entry.value().0).collect()
+    }
+
     /// End every call to a node that `is_quiet`.
     pub(crate) fn fail_quiet(&self, is_quiet: impl Fn(u64) -> bool) {
         // Collected first: `is_quiet` reads the peer table, which must not
