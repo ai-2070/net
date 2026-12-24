@@ -38,6 +38,7 @@ fn site(name: &'static str, slots: usize, queue: usize) -> SiteSpec {
     SiteSpec {
         name,
         region: "test",
+        partner: false,
         gpu: "H100",
         slots,
         tokens_per_sec: 100,
@@ -158,6 +159,43 @@ async fn a_changed_estimate_reaches_the_ingress_at_once() {
         .await
         .expect("call");
     assert_eq!(answered_by(&events), sites[1].spec().name);
+}
+
+/// Our site, and one of a partner organization that granted us its model. The
+/// partner's is sensed like ours: it takes the call when ours is full, and is
+/// left alone when it is the busy one. Each site bills the calls it served, and
+/// a partner sees which of our nodes called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_takes_the_overflow_and_is_sensed_like_our_own() {
+    let mut specs = vec![site("ours", 1, 4), site("partner", 1, 4)];
+    specs[1].partner = true;
+    let federation = Federation::stand_up(specs, 1, true)
+        .await
+        .expect("stand up");
+    let ingress = &federation.ingresses[0];
+    let [ours, partner] = &federation.sites[..] else {
+        panic!("two sites");
+    };
+    // Sensing a partner starts with the first call.
+    ingress.call(MODEL, &request()).await.expect("call");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    for (full, expected) in [(ours, "partner"), (partner, "ours")] {
+        // 4 s of work: not ready until 2 s are left.
+        let held = full.occupy(MODEL, 400).expect("idle");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = full.served();
+        for _ in 0..3 {
+            let events = ingress.call(MODEL, &request()).await.expect("call");
+            assert_eq!(answered_by(&events), expected);
+        }
+        assert_eq!(full.served(), before, "the busy site was left alone");
+        tokio::time::sleep_until(held.finish.into()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(partner.usage().len() >= 3, "{:?}", partner.usage());
+    let caller = &partner.usage()[0].caller;
+    assert_eq!(*caller, ours.usage()[0].caller, "the same ingress node");
 }
 
 /// A slow site next door and a fast one 100 ms away, both idle. A long prompt

@@ -360,6 +360,26 @@ Live, 80 ms between regions, mean of four seeds, p50 / p95 / p99 in ms:
 What is left of the p99 is reading itself: 24,000 tokens take 4.8 s on the
 fastest site.
 
+### Across organizations (2026-12-24)
+
+The plan left this out because the SDK was thought not to express granted
+sensing. It does: an `OrgClient` bound with a SENSE grant ranks the issuer's
+sites by readiness, with no other change. The live test
+`a_partner_takes_the_overflow_and_is_sensed_like_our_own` covers a full site
+of ours, a full site of the partner's, and who is billed.
+
+What a federation of several organizations still lacks:
+
+1. **One name for both audiences.** `OrgAccess` is `SameOrg` or `Granted`, and
+   a name can be served once per node. A cluster that serves its own users and
+   lends spare capacity needs two service names, and its scheduler's readiness
+   under both.
+2. **Own sites first.** Costs are route and wait only, so a partner's idle
+   site beats an own site with a short queue. `preferring` names one provider.
+   A cost per provider would cover this, the head start and price.
+3. **Watching a partner.** `SensingClient::watch` is own-organization only, so
+   the placement of long prompts never considers a partner's site.
+
 **Stage 3 — docs. Done.**
 
 - A guide at `web/src/content/docs/guides/gpu-federation.md` and an entry in
@@ -380,8 +400,8 @@ fastest site.
 
 ## Not in this plan
 
-- Cross-organization routing. Granted sensing exists in core and the SDK
-  cannot express it.
+- Cross-organization routing was left out at first; see "Across
+  organizations".
 - Any change to `AXIS_SCHEMA`, the wire format, or a binding.
 - A `net_sdk::inference` module. If Stage 2 shows the composition is worth
   packaging, that is a separate plan, SDK first and bindings forwarding to
