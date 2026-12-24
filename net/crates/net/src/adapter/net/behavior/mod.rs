@@ -30,6 +30,7 @@ pub mod dataforts_capabilities;
 #[cfg(feature = "meshos")]
 pub mod deck;
 pub mod diff;
+pub(crate) mod direct_rtt;
 pub mod fold;
 pub mod gang;
 pub mod group;

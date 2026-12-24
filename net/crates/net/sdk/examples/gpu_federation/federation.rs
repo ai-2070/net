@@ -353,6 +353,79 @@ impl Org {
 }
 
 // ---------------------------------------------------------------------------
+// Distance
+// ---------------------------------------------------------------------------
+
+/// A UDP link to `target` that holds every datagram for `one_way`, in both
+/// directions. Everything here shares one machine, so distance between
+/// regions has to be made. Serves one client, the first to send.
+struct SlowLink {
+    address: std::net::SocketAddr,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl SlowLink {
+    async fn open(target: std::net::SocketAddr, one_way: Duration) -> Result<Self, Error> {
+        let near = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+        let far = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+        far.connect(target).await?;
+        let address = near.local_addr()?;
+        let client = Arc::new(OnceLock::new());
+        let mut tasks = Vec::new();
+        for outbound in [true, false] {
+            let (held, mut due) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+            let (from, to) = if outbound {
+                (near.clone(), far.clone())
+            } else {
+                (far.clone(), near.clone())
+            };
+            let learned = client.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut buffer = vec![0u8; 65_536];
+                loop {
+                    // An error here is a peer that is not up yet or is gone.
+                    let Ok((size, source)) = from.recv_from(&mut buffer).await else {
+                        continue;
+                    };
+                    if outbound {
+                        let _ = learned.set(source);
+                    }
+                    if held
+                        .send((Instant::now() + one_way, buffer[..size].to_vec()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }));
+            let client = client.clone();
+            tasks.push(tokio::spawn(async move {
+                // One delay for all, so arrival order is delivery order.
+                while let Some((at, datagram)) = due.recv().await {
+                    tokio::time::sleep_until(at.into()).await;
+                    let _ = if outbound {
+                        to.send(&datagram).await
+                    } else if let Some(client) = client.get() {
+                        to.send_to(&datagram, client).await
+                    } else {
+                        continue;
+                    };
+                }
+            }));
+        }
+        Ok(Self { address, tasks })
+    }
+}
+
+impl Drop for SlowLink {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Site
 // ---------------------------------------------------------------------------
 
@@ -769,6 +842,9 @@ impl Ingress {
         if !self.sensing {
             return Ok(true);
         }
+        if !sites.iter().all(|id| node.direct_round_trip(*id).is_some()) {
+            return Ok(false);
+        }
         let mut watches = self.watches.lock();
         let wanted = capability(model);
         if !watches.iter().any(|w| w.capability() == wanted) {
@@ -797,6 +873,7 @@ impl Ingress {
 pub struct Federation {
     pub sites: Vec<Site>,
     pub ingresses: Vec<Ingress>,
+    _links: Vec<SlowLink>,
     _org: Org,
 }
 
@@ -808,17 +885,35 @@ impl Federation {
         ingresses: usize,
         sensing: bool,
     ) -> Result<Self, Error> {
+        Self::stand_up_apart(specs, &vec![""; ingresses], Duration::ZERO, sensing).await
+    }
+
+    /// [`Self::stand_up`] with one ingress in each of `regions`, and a round
+    /// trip of `apart` between an ingress and every site of another region.
+    pub async fn stand_up_apart(
+        specs: Vec<SiteSpec>,
+        regions: &[&str],
+        apart: Duration,
+        sensing: bool,
+    ) -> Result<Self, Error> {
         let org = Org::new()?;
         let mut sites = Vec::new();
         for spec in specs {
             sites.push(Site::stand_up(&org, spec).await?);
         }
         let mut callers = Vec::new();
-        for index in 0..ingresses {
+        let mut links = Vec::new();
+        for (index, region) in regions.iter().enumerate() {
             let member = org.member(&format!("ingress-{index}"), sensing).await?;
             // Protected calls need a direct session to the provider.
             for site in &sites {
-                let address = site.mesh.local_addr().to_string();
+                let mut address = site.mesh.local_addr();
+                if !apart.is_zero() && site.spec().region != *region {
+                    let link = SlowLink::open(address, apart / 2).await?;
+                    address = link.address;
+                    links.push(link);
+                }
+                let address = address.to_string();
                 let (accepted, connected) = tokio::join!(
                     site.mesh.accept(member.mesh.node_id()),
                     member
@@ -853,6 +948,7 @@ impl Federation {
         let federation = Self {
             sites,
             ingresses: callers,
+            _links: links,
             _org: org,
         };
         federation.settle().await?;

@@ -143,9 +143,7 @@ and arrives a little late. The demo measures that trade.
   decision below.
 - **Multi-GPU encoding stays deferred** (`docs/CAPABILITIES_SCHEMA.md:77`).
   This plan does not touch it.
-- **Loopback has no distance.** In one process every route estimate is the
-  same, so the demo cannot show proximity until latency is injected
-  (Stage 4).
+- **Loopback has no distance.** `--apart-ms` injects it.
 
 ## The demo
 
@@ -288,6 +286,32 @@ between identical sites, and a site no longer needs a short ready threshold:
 the default two-second bound is the better setting, because a site that says
 "not ready" gives up its estimate.
 
+**3. The distance to a site is measured.** Every direct peer used to count as
+50 ms away: the proximity graph takes no latency sample for the edge to a
+direct peer, so `org.call` could not tell the next room from another
+continent. The node now times the session probe (`0x0A03`), which every
+current peer already answers, so there is no wire change
+(`behavior/direct_rtt.rs`). Sensing leader election still uses the graph's own
+samples, because its members must compare the same figures.
+
+Live, 80 ms between an ingress and the other region's sites, mean of six
+seeds, sensing on with the two-second bound, p50 / p95 / p99 in ms:
+
+| | Uneven | Identical |
+|---|---|---|
+| Flat 50 ms per site | 91 / 317 / 760 | 68 / 292 / 468 |
+| Measured | 23 / 336 / 639 | 23 / 275 / 490 |
+| Sensing off | 106 / 1211 / 1824 | 105 / 327 / 450 |
+
+The median request no longer crosses regions for nothing. The tail is
+unchanged within noise: at this load some requests have to cross.
+
+The virtual-time model, with the same 80 ms, puts the load Net carries with
+p95 under 250 ms at 30 requests a second without the measurement and 35 with
+it. Nearest-region routing carries 30, and regional balancers that share load
+data and know each site's size and speed carry 40. The next step that
+suggests is to weigh open calls by site capacity.
+
 **Stage 3 — docs. Done.**
 
 - A guide at `web/src/content/docs/guides/gpu-federation.md` and an entry in
@@ -303,7 +327,7 @@ the default two-second bound is the better setting, because a site that says
   so usage records name the ingress, not the end user. Per-caller identity
   belongs to `SERVERLESS_CAPABILITY_INTEGRATION_PLAN.md`, a draft with open
   gates that this does not depend on.
-- Injected inter-region latency, so the route estimate matters.
+- **Done.** Injected inter-region latency (`--apart-ms`).
 - A coalesced watch for more sites than the exact bound.
 
 ## Not in this plan

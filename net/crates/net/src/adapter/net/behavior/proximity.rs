@@ -568,6 +568,9 @@ pub struct ProximityGraph {
     /// When admission last reclaimed expired dedup entries (SEL-03).
     /// Throttles that sweep to once per quarter `dedup_timeout`.
     dedup_reclaimed_at: parking_lot::Mutex<Option<Instant>>,
+    /// Round trips measured to direct peers. Kept apart from `edges`: those
+    /// are one-way samples other nodes' views are compared with.
+    pub(crate) direct_rtts: super::direct_rtt::DirectRtts,
 }
 
 /// Proximity graph statistics
@@ -608,6 +611,7 @@ impl ProximityGraph {
             local_load_level: AtomicU64::new(0),
             stats: ProximityStats::default(),
             dedup_reclaimed_at: parking_lot::Mutex::new(None),
+            direct_rtts: super::direct_rtt::DirectRtts::default(),
         }
     }
 

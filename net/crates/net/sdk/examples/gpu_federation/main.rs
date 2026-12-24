@@ -17,12 +17,13 @@
 //! cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation
 //! cargo run ... --example gpu_federation -- --seed 2 --seconds 10 --ready-ms 50
 //! cargo run ... --example gpu_federation -- --uniform
+//! cargo run ... --example gpu_federation -- --apart-ms 80
 //! ```
 //!
 //! `--uniform` makes the six sites identical and fully warm, which is the best
 //! case for the spread. The run takes about 40 seconds. The seed fixes the requests; timings still
-//! vary a little from run to run. Everything shares one machine, so no arm
-//! shows the distance between regions.
+//! vary a little from run to run. Everything shares one machine; `--apart-ms`
+//! sets the round trip between an ingress and the sites of the other region.
 
 // `tests/gpu_federation.rs` drives the parts this binary does not.
 #[allow(dead_code)]
@@ -52,6 +53,7 @@ struct Args {
     seconds: u64,
     ready: Duration,
     uniform: bool,
+    apart: Duration,
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -60,6 +62,7 @@ fn parse_args() -> Result<Args, Error> {
         seconds: 10,
         ready: Duration::from_millis(50),
         uniform: false,
+        apart: Duration::ZERO,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -74,6 +77,7 @@ fn parse_args() -> Result<Args, Error> {
         match flag.as_str() {
             "--seed" => args.seed = value,
             "--seconds" => args.seconds = value.max(1),
+            "--apart-ms" => args.apart = Duration::from_millis(value),
             "--ready-ms" => args.ready = Duration::from_millis(value),
             _ => return Err(format!("unknown flag {flag}").into()),
         }
@@ -319,8 +323,15 @@ async fn main() -> Result<(), Error> {
     let last = arms.len() - 1;
     for (index, (arm, ready_within, sensing)) in arms.into_iter().enumerate() {
         // A fresh federation per arm: no arm inherits another's warm models.
-        let federation =
-            Arc::new(Federation::stand_up(sites(ready_within, args.uniform), 2, sensing).await?);
+        let federation = Arc::new(
+            Federation::stand_up_apart(
+                sites(ready_within, args.uniform),
+                &["us", "eu"],
+                args.apart,
+                sensing,
+            )
+            .await?,
+        );
         if index == 0 {
             print_capacity(&federation);
         }
