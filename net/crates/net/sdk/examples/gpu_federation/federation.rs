@@ -28,7 +28,7 @@ use net_sdk::capabilities::{
 use net_sdk::gang::{IslandRecord, UnitSet};
 use net_sdk::identity::Identity;
 use net_sdk::mesh::{Mesh, MeshBuilder};
-use net_sdk::mesh_rpc::ServeHandle;
+use net_sdk::mesh_rpc::{RpcError, ServeHandle};
 use net_sdk::mesh_rpc_resilience::default_retryable;
 use net_sdk::org::types::{
     CapabilityAuthorityId, DispatcherScope, GrantRights, GrantTargetScope, NodeAuthority,
@@ -855,6 +855,15 @@ pub struct Answer {
     done: bool,
 }
 
+/// How long opening a call may take before the request is placed again.
+const OPEN_WITHIN: Duration = Duration::from_secs(2);
+
+/// Whether another site may do better after this failure. `NoRoute` is final
+/// for a caller that names its provider; here the next attempt picks another.
+fn may_place_again(error: &RpcError) -> bool {
+    default_retryable(error) || matches!(error, RpcError::NoRoute { .. })
+}
+
 /// The prompt speed an ingress reckons with, in tokens a second. It does not
 /// know a site's own; an estimate is enough to tell a few hundred tokens from
 /// ten thousand.
@@ -1043,14 +1052,23 @@ impl Ingress {
             .conversation
             .filter(|_| self.prefers_home.load(Ordering::Relaxed))
             .and_then(|conversation| self.homes.lock().get(&conversation).copied());
+        let service = service(model);
         for attempt in 1..=attempts {
-            let opened = self
-                .client(model, request, home, &failed)
-                .call_streaming::<_, InferEvent>(&service(model), request)
-                .await;
+            let client = self.client(model, request, home, &failed);
+            let opening = client.call_streaming::<_, InferEvent>(&service, request);
+            // Opening takes one or two round trips. A site that needs longer
+            // is silent by now, so the next attempt goes elsewhere.
+            let opened = if attempt < attempts {
+                match tokio::time::timeout(OPEN_WITHIN, opening).await {
+                    Ok(opened) => opened,
+                    Err(_) => continue,
+                }
+            } else {
+                opening.await
+            };
             let mut stream = match opened {
                 Ok(stream) => stream,
-                Err(OrgSdkError::Rpc(error)) if attempt < attempts && default_retryable(&error) => {
+                Err(OrgSdkError::Rpc(error)) if attempt < attempts && may_place_again(&error) => {
                     tokio::time::sleep(backoff).await;
                     continue;
                 }
@@ -1086,7 +1104,7 @@ impl Ingress {
                     }));
                 }
                 Some(Err(OrgSdkError::Rpc(error)))
-                    if attempt < attempts && default_retryable(&error) =>
+                    if attempt < attempts && may_place_again(&error) =>
                 {
                     failed.push(site);
                     home = home.filter(|home| home.site != site);

@@ -242,3 +242,29 @@ async fn a_request_leaves_a_host_that_dies_over_its_prompt() {
     let first_token = outcome.first_token.expect("begun");
     assert!(first_token < Duration::from_secs(9), "{first_token:?}");
 }
+
+/// The first call an ingress ever makes to a site finds it dead. Before the
+/// request is sent, the caller subscribes to the site's replies.
+///
+/// RED against waiting 5 s for that and reporting "no route" to the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_call_moves_on_from_a_dead_host() {
+    let sites = vec![site("a"), site("b")];
+    let apart = Duration::from_millis(20);
+    let federation = Federation::stand_up_apart(sites, &["here"], apart, true)
+        .await
+        .expect("stand up");
+    let ingress = &federation.ingresses[0];
+    let dead = ingress.ranked(MODEL).expect("sensing")[0];
+    federation.cut(dead, true);
+    let backoff = Duration::from_millis(50);
+    let outcome = ingress.infer(MODEL, &request(8), 5, backoff).await;
+    let outcome = outcome.expect("no error reaches the user");
+    let served = outcome.site.expect("served");
+    let by = federation.sites.iter().find(|s| s.spec().name == served);
+    assert_ne!(by.expect("a known site").node_id(), dead);
+    let first_token = outcome.first_token.expect("begun");
+    // RED only if the dead site was tried at all.
+    assert!(first_token > Duration::from_secs(1), "{first_token:?}");
+    assert!(first_token < Duration::from_secs(4), "{first_token:?}");
+}

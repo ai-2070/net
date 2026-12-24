@@ -38798,7 +38798,10 @@ impl MeshNode {
     /// peer never does, and must not look dead for it.
     #[cfg(feature = "cortex")]
     fn ask_quiet_providers(self: &Arc<Self>, asked: &mut HashMap<u64, std::time::Instant>) {
-        let waiting_on = self.rpc_client_pending.called_nodes();
+        let mut waiting_on = self.rpc_client_pending.called_nodes();
+        // The first call to a provider subscribes to its replies before it is
+        // pending, which can hang on a dead host just as well.
+        waiting_on.extend(self.org_call_in_flight.iter().map(|entry| *entry.key()));
         asked.retain(|peer, _| waiting_on.contains(peer));
         for peer in waiting_on {
             let answers_in_time = self
