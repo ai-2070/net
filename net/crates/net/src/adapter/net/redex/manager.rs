@@ -1676,6 +1676,40 @@ mod tests {
         assert_eq!(f2.len(), 1);
     }
 
+    /// A sweep that is slow on one file (it rewrites the file on disk) does
+    /// not hold up opening others.
+    #[test]
+    fn a_slow_sweep_does_not_hold_up_opens() {
+        let r = Arc::new(Redex::new());
+        let cfg = RedexFileConfig::default().with_retention_max_events(1);
+        let slow = r.open_file(&cn("slow"), cfg).unwrap();
+        let held = slow.hold_state_lock_for_test();
+        let sweeper = std::thread::spawn({
+            let r = r.clone();
+            move || r.sweep_retention()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // Enough names to reach every shard of the file map.
+        let (opened, all_opened) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn({
+            let r = r.clone();
+            move || {
+                for i in 0..2_000 {
+                    r.open_file(&cn(&format!("other-{i}")), RedexFileConfig::default())
+                        .unwrap();
+                }
+                let _ = opened.send(());
+            }
+        });
+        let outcome = all_opened.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(!sweeper.is_finished(), "precondition: still sweeping");
+        drop(held);
+        sweeper.join().unwrap();
+        opener.join().unwrap();
+        outcome.expect("opens waited for the sweep");
+    }
+
     #[test]
     fn test_regression_concurrent_first_open_does_not_double_build() {
         // Regression: `open_file` ran `build_file` outside any lock and

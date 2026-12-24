@@ -662,6 +662,60 @@ async fn fetch_dir_failure_preserves_existing_dest() {
     );
 }
 
+/// A directory fetch that its caller drops stops: no chunk stays requested
+/// and the temp tree is removed. The files used to be fetched to the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_fetch_stops_and_removes_its_temp_tree() {
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_b, &node_a).await;
+    let a_id = node_a.node_id();
+    let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
+    node_a.serve_blob_transfer(adapter_a.clone());
+    let engine_b =
+        node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
+
+    let src = TempDir::new("src");
+    for i in 0..400 {
+        write(src.path(), &format!("f{i}.bin"), &vec![i as u8; 20_000 + i]);
+    }
+    let manifest = store_dir(&adapter_a, src.path()).await.expect("store");
+    let parent = TempDir::new("parent");
+    let dest = parent.path().join("dest");
+
+    let fetch = {
+        let (node_b, dest) = (node_b.clone(), dest.clone());
+        tokio::spawn(async move { fetch_dir(&node_b, a_id, &manifest, &dest, 2).await })
+    };
+    while temp_orphans(parent.path(), "dest").is_empty() {
+        assert!(!fetch.is_finished(), "precondition: caught under way");
+        tokio::task::yield_now().await;
+    }
+    // From here on nothing is answered, so the files under way stay so.
+    node_a.block_peer(node_b.local_addr());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine_b.list_pending().is_empty() {
+        assert!(Instant::now() < deadline, "precondition: files requested");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    fetch.abort();
+    assert!(fetch.await.unwrap_err().is_cancelled());
+
+    // Well inside the 15 s a chunk waits for a silent holder.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(engine_b.list_pending().is_empty() && temp_orphans(parent.path(), "dest").is_empty()) {
+        assert!(
+            Instant::now() < deadline,
+            "still going: {} requested, temp trees {:?}",
+            engine_b.list_pending().len(),
+            temp_orphans(parent.path(), "dest"),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!dest.exists());
+}
+
 /// A failure when `dest` did not exist must not leave `dest` (nor any
 /// temp orphan) behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

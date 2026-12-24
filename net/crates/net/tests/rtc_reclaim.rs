@@ -404,3 +404,26 @@ async fn every_one_of_several_deferred_closes_is_re_delivered() {
         "and no mark may be left standing afterwards"
     );
 }
+
+/// A peer that vanishes without closing (a closed tab, a lost network) gives
+/// its slot back once ICE has lost it for the grace period, not when the
+/// sweep of silent peers gets to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vanished_peer_s_slot_is_freed_when_ice_loses_it() {
+    let (a, b) = pair().await;
+    open_rtc_channel(&a, &b).await.expect("datachannel");
+    let live = || a.rtc_driver().expect("driver").transport().live_peers();
+    assert_eq!(live(), 1);
+
+    b.rtc_driver().expect("driver").hooks().set_stall_loop(true);
+    let since = std::time::Instant::now();
+    assert!(
+        wait_for(|| live() == 0, Duration::from_secs(60)).await,
+        "the vanished peer still holds its slot"
+    );
+    let took = since.elapsed();
+    assert!(
+        took >= Duration::from_secs(15),
+        "a path that may still return was given up after {took:?}"
+    );
+}

@@ -2443,6 +2443,9 @@ mod tests {
             .await
             .expect("device got the stream")
             .unwrap();
+        for end in [&joiner, &at_device] {
+            assert!(end.nodelay().unwrap(), "small writes are sent at once");
+        }
         joiner.write_all(b"to device").await.unwrap();
         let mut buf = [0u8; 9];
         at_device.read_exact(&mut buf).await.unwrap();
@@ -2683,6 +2686,9 @@ mod tests {
             .await
             .expect("device got the stream")
             .unwrap();
+        for end in [&joiner, &at_device] {
+            assert!(end.nodelay().unwrap(), "small writes are sent at once");
+        }
         joiner.write_all(b"to device").await.unwrap();
         let mut buf = [0u8; 9];
         at_device.read_exact(&mut buf).await.unwrap();
