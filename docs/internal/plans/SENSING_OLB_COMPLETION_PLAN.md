@@ -636,6 +636,14 @@ What landed:
     signed exact lane decides over the sensed order through
     `select_candidate`, exactly as signed. Load spreading never overrides it,
     including when nothing is viable (review fix, 2026-11-22).
+    **Relaxed for near-ties (owner decision, 2026-12-24):** among viable
+    providers within 50 ms of the best cost, the one with the fewest of this
+    node's open calls is tried first
+    (`OrgSensedProjection::viable_by_load`, `SENSED_NEAR_TIE`). Equal loads
+    keep the sensed rank, a clear winner is never passed over, and the
+    all-not-ready order is unchanged. Reason and measurements:
+    `GPU_FEDERATION_PLAN.md`. Witness:
+    `open_calls_choose_between_near_ties_and_never_past_a_clear_winner`.
   - Only a **genuinely unsensed** call (an inert binding, a sensing
     fallback, or no evidence at all) goes to `OrgClient::select_spread`,
     which chooses among the direct candidates.

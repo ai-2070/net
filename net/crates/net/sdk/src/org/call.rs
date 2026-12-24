@@ -10,7 +10,8 @@
 //! → private verified discovery owner plane (SameOrg) + granted planes
 //! → classify by plane          same-org ⇒ no grant; cross-org ⇒ grant required
 //! → exact grant matching       the complete authority relation, INVOKE
-//! → deterministic selection    lowest provider EntityId
+//! → selection                  sensed order when there is readiness evidence,
+//!                              otherwise spread by this node's open calls
 //! → canonical OrgProofIntent   all nine fields
 //! → exact-target protected call  core call() pins/mints/digests/signs
 //! → coarse denial decoding     0x0009 → OrgSdkError::AdmissionDenied
@@ -1035,8 +1036,9 @@ impl OrgClient {
                 // runs strictly BEFORE the final currentness comparison below,
                 // which still gates the mint.
                 let outcome = self.apply_sensed_order(capability, sensed, capture, &mut candidates);
-                // Whenever sensing produced ANY verdict, the signed exact lane
-                // decides over the sensed order, unchanged. Only a genuinely
+                // Whenever sensing produced ANY verdict, the exact lane decides
+                // over the sensed order. That order already ranks near-tied
+                // viable providers by this node's open calls. Only a genuinely
                 // unsensed call (inert, a fallback, or no evidence at all) is
                 // spread within the same authorized, directly reachable pool
                 // (Phase 4).
@@ -1178,7 +1180,9 @@ impl OrgClient {
         let mut viable: Vec<u64> = Vec::new();
         let mut not_ready: Vec<u64> = Vec::new();
         let mut take = |projection: OrgSensedProjection| {
-            viable.extend_from_slice(projection.viable());
+            // Among near-ties this node's own open calls decide; the rule is
+            // core's, like the bucket permutation below.
+            viable.extend(projection.viable_by_load(|id| self.node.org_call_in_flight(id)));
             not_ready.extend_from_slice(projection.non_viable());
         };
         // The owner plane first, then each SENSE grant's plane (OLB-6, D6.7).
@@ -2150,8 +2154,8 @@ fn sensing_planning_seam() {
 #[derive(Debug, Default)]
 pub(crate) struct SensedOutcome {
     /// Sensing produced at least one verdict (viable or not-ready) for this
-    /// call's candidates. The signed exact lane then decides over the sensed
-    /// order, exactly as before Phase 4; load spreading never overrides it.
+    /// call's candidates. The exact lane then decides over the sensed order;
+    /// the unsensed power-of-two spread never replaces it.
     pub(crate) evidence: bool,
 }
 

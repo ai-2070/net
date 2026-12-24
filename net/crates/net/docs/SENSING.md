@@ -571,6 +571,11 @@ not-ready ones. Nothing is ever removed.
 - `DaemonRuntime::place_sensed` / `place_migration_sensed`: compute
   placement. Placement vetoes stay final.
 
+`OrgClient::call` reads its own retained demand instead of a snapshot, with the
+same classes and one refinement: viable providers within 50 ms of the best cost
+are near-ties, and the one with the fewest calls open from this node goes first.
+Equal counts keep the rank.
+
 **The value-backed provider.** A synchronous evaluator runs on the
 attestation path, and that is a poor fit for a language binding. So
 `mesh.sensing()?.provide_value(cap, ReadinessValue::Ready { .. })` returns a

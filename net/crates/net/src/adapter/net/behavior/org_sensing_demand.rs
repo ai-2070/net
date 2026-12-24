@@ -137,6 +137,14 @@ const SENSING_WORK_LATENCY: sensing::WorkLatencyEnvelope =
 /// demand impossible on any node configured with a shorter horizon.
 const SENSING_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How close two viable providers' costs must be for the caller's own load to
+/// choose between them ([`OrgSensedProjection::viable_by_load`]).
+///
+/// 50 ms is the default attestation cadence floor
+/// (`MeshNodeConfig::attestation_cadence_floor`): estimates cannot be fresher
+/// than that, so a smaller difference says little.
+pub const SENSED_NEAR_TIE: Duration = Duration::from_millis(50);
+
 /// How many times a convergence will re-derive its facts when the authority
 /// view moves underneath it.
 ///
@@ -262,6 +270,38 @@ impl OrgSensedProjection {
     /// deterministic tie-break.
     pub fn viable(&self) -> &[u64] {
         &self.viable
+    }
+
+    /// [`Self::viable`], with near-ties ordered by the caller's own load.
+    ///
+    /// The providers whose cost (route estimate plus estimated start) is
+    /// within [`SENSED_NEAR_TIE`] of the best are reordered by `load`, fewest
+    /// first; equal loads keep the sensed rank. Everyone else follows in rank
+    /// order. So a flat load signal changes nothing, and a provider that is
+    /// clearly better is never passed over.
+    ///
+    /// Without this, every call between two attestations goes to the one
+    /// best-ranked provider, however many this node has already sent it.
+    pub fn viable_by_load(&self, load: impl Fn(u64) -> u32) -> Vec<u64> {
+        let cost = |id: u64| {
+            self.rows.iter().find(|row| row.provider == id).map(|row| {
+                row.route_estimate
+                    .saturating_add(row.estimated_start.unwrap_or(Duration::ZERO))
+            })
+        };
+        let mut order = self.viable.clone();
+        let Some(best) = order.first().and_then(|id| cost(*id)) else {
+            return order;
+        };
+        // `viable` is in cost order, so the near-ties are its prefix.
+        let limit = best.saturating_add(SENSED_NEAR_TIE);
+        let near = order
+            .iter()
+            .take_while(|id| cost(**id).is_some_and(|cost| cost <= limit))
+            .count();
+        // Cached: `load` is live, and a key that moved mid-sort is no order.
+        order[..near].sort_by_cached_key(|id| load(*id));
+        order
     }
 
     /// Providers with no viability verdict: `Unknown` evidence, or a `Ready`
@@ -4713,5 +4753,46 @@ mod tests {
         let _ = node.try_release_sensing_interest_lease(taken);
         drop(demand);
         drop(family);
+    }
+
+    /// The near-tie rule on plain data: load decides inside the band, ties
+    /// keep the rank, and a provider past the band never moves.
+    #[test]
+    fn load_reorders_only_near_tied_viable_providers() {
+        let row = |provider, start_ms| OrgSensedRow {
+            provider,
+            readiness: sensing::ProjectedReadiness::Ready,
+            estimated_start: Some(Duration::from_millis(start_ms)),
+            route_estimate: Duration::from_millis(5),
+        };
+        let projection = OrgSensedProjection {
+            rows: vec![row(4, 0), row(3, 20), row(2, 50), row(1, 51)],
+            viable: vec![4, 3, 2, 1],
+            potential: vec![],
+            non_viable: vec![],
+        };
+        let order = |loads: [u32; 4]| projection.viable_by_load(|id| loads[id as usize - 1]);
+        // `loads` is indexed by provider: [1, 2, 3, 4].
+        assert_eq!(order([0, 0, 0, 0]), [4, 3, 2, 1], "flat keeps the rank");
+        assert_eq!(order([9, 9, 9, 9]), [4, 3, 2, 1], "flat at any height");
+        assert_eq!(order([0, 0, 0, 1]), [3, 2, 4, 1], "the idle near-ties lead");
+        assert_eq!(
+            order([0, 1, 2, 3]),
+            [2, 3, 4, 1],
+            "50 ms is inside the band"
+        );
+        assert_eq!(
+            order([0, 5, 5, 5]),
+            [4, 3, 2, 1],
+            "51 ms is outside it, however idle"
+        );
+
+        let nothing = OrgSensedProjection {
+            rows: vec![],
+            viable: vec![],
+            potential: vec![],
+            non_viable: vec![],
+        };
+        assert!(nothing.viable_by_load(|_| 0).is_empty());
     }
 }

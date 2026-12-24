@@ -247,9 +247,21 @@ What this says:
 These are simulated clusters on one machine. The direction should carry over;
 the numbers should not be quoted as a product claim.
 
-A possible follow-up in the core, not proposed here: use the caller's own
-in-flight count to break ties among sites the snapshot ranks as ready. That
-would address both the lag and the uniform case.
+### Follow-up in the core
+
+The owner asked for two fixes on 2026-12-24, each on its own branch.
+
+**1. Near-ties go to the site with the fewest open calls.** Among viable
+sites within 50 ms of the best cost, `org.call` now tries the one with the
+fewest of this ingress's own calls open. This relaxes a signed rule; the
+decision is recorded in `SENSING_OLB_COMPLETION_PLAN.md` B.5. The results
+above predate it.
+
+Live p95 with a 50 ms threshold, mean of three seeds: 341 ms on uneven sites
+(413 ms before) and 192 ms on identical ones (428 ms before, two seeds). The
+runs are noisy: one arm ranged from 66 to 600 ms. A virtual-time model of the
+same benchmark over 300 seeds agrees on size and direction: 440 to 350 ms,
+and 432 to 174 ms.
 
 **Stage 3 — docs. Done.**
 
