@@ -14,6 +14,7 @@
 //! * a conversation returns to the site that has it cached, up to a point;
 //! * a changed estimate reaches the ingress at once;
 //! * a site that queues past its own threshold is left at once;
+//! * a site can withdraw a model and offer it again without failing a request;
 //! * a busy answer did no work, and a second call then succeeds;
 //! * without sensing, a full site is still called: the contrast that makes the
 //!   first witness mean something.
@@ -328,6 +329,79 @@ async fn a_long_prompt_goes_to_a_partner_that_is_worth_its_price() {
     }
 }
 
+/// The site that holds a conversation is too busy to be ready. The follow-up
+/// waits there while the other site is busy too, and leaves once that one is
+/// idle. Without insisting it leaves at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conversation_leaves_a_site_that_is_not_ready_only_for_an_idle_one() {
+    let ms = Duration::from_millis;
+    for (insists, other_busy, stays) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let federation = Federation::stand_up(vec![site("a", 1, 4), site("b", 1, 4)], 1, true)
+            .await
+            .expect("stand up");
+        let ingress = &federation.ingresses[0];
+        ingress.insists.store(insists, Ordering::Relaxed);
+        let turn = InferRequest {
+            tokens_in: 1_600,
+            tokens_out: 8,
+            conversation: Some(1),
+        };
+        let ask = || async {
+            let outcome = ingress.infer(MODEL, &turn, 1, Duration::ZERO).await;
+            outcome.expect("answered").site.expect("served")
+        };
+        let home = ask().await;
+        tokio::time::sleep(ms(300)).await;
+        for site in &federation.sites {
+            // 3 s: past the two-second bound. 1 s: ready, with a wait.
+            let tokens = if site.spec().name == home { 300 } else { 100 };
+            if site.spec().name == home || other_busy {
+                site.occupy(MODEL, tokens).expect("idle");
+            }
+        }
+        tokio::time::sleep(ms(300)).await;
+        assert_eq!(ask().await == home, stays, "{insists} {other_busy}");
+    }
+}
+
+/// A site shuts down with a request in its queue. No token was sent, so the
+/// ingress places the request again and the user sees only a delay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_request_moves_on_when_its_site_shuts_down() {
+    let ms = Duration::from_millis;
+    for (attempts, served_by) in [(1, None), (3, Some("b"))] {
+        let federation = Federation::stand_up(vec![site("a", 1, 4), site("b", 1, 4)], 1, true)
+            .await
+            .expect("stand up");
+        // 1 s of work at a, 1.6 s at b: the request queues at a.
+        federation.sites[0].occupy(MODEL, 100).expect("idle");
+        federation.sites[1].occupy(MODEL, 160).expect("idle");
+        tokio::time::sleep(ms(300)).await;
+        let request = InferRequest {
+            tokens_in: 1,
+            tokens_out: 8,
+            conversation: None,
+        };
+        let stop = async {
+            tokio::time::sleep(ms(300)).await;
+            assert_eq!(federation.sites[0].scheduler().peak_waiting(), 1);
+            let a = federation.sites[0].node().node();
+            net::adapter::Adapter::shutdown(a.as_ref()).await
+        };
+        let ask = federation.ingresses[0].infer(MODEL, &request, attempts, ms(50));
+        let (stopped, outcome) = tokio::join!(stop, ask);
+        stopped.expect("shut down");
+        assert_eq!(
+            outcome.ok().and_then(|outcome| outcome.site).as_deref(),
+            served_by
+        );
+    }
+}
+
 /// A slow site next door and a fast one 100 ms away, both idle. A long prompt
 /// travels, because the fast site has it read a second sooner. A short one
 /// stays, because the trip costs more than it saves. Without placing, distance
@@ -606,4 +680,51 @@ fn the_scheduler_queues_refuses_and_loads() {
         scheduler.estimate("cold", loading.finish),
         Some(Duration::ZERO)
     );
+}
+
+/// A site takes a model down under traffic and brings it back. The other site
+/// is full, so requests keep trying this one until its service is gone: they
+/// may be told that everything is busy, and never fail.
+///
+/// RED against returning the refusal of a service that is already gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_model_fails_no_request_and_can_return() {
+    let specs = vec![site("a", 32, 8), site("b", 1, 0)];
+    let federation = Federation::stand_up(specs, 1, true).await.unwrap();
+    let ingress = &federation.ingresses[0];
+    federation.sites[1].occupy(MODEL, 6_000);
+    let traffic = async {
+        let mut calls = Vec::new();
+        for turn in 0..300u32 {
+            calls.push(async move {
+                tokio::time::sleep(Duration::from_millis(4) * turn).await;
+                ingress
+                    .infer(MODEL, &request(), 5, Duration::from_millis(20))
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        }
+        futures::future::join_all(calls).await
+    };
+    let swap = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        federation.sites[0].withdraw(MODEL).await.unwrap();
+    };
+    let (answers, ()) = tokio::join!(traffic, swap);
+    let served = answers
+        .into_iter()
+        .filter(|answer| answer.as_ref().expect("no request fails").site.is_some());
+    assert!(served.count() > 0);
+
+    let back = federation.offer(&federation.sites[0], MODEL).await;
+    back.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let served = ingress.infer(MODEL, &request(), 1, Duration::ZERO).await;
+        if served.is_ok_and(|outcome| outcome.site.as_deref() == Some("a")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the model never came back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

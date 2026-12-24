@@ -651,6 +651,8 @@ struct UnackedPacket {
     /// How many times it timed out. A resend that a NACK asked for is not
     /// counted: the peer is there, and the count decides when it is not.
     retries: u8,
+    /// How many resends were reported lost and repeated for it.
+    resends_lost: u8,
     /// How many times the RTO is doubled for the current wait: what the
     /// stream had backed off to when the packet was sent, and one more for
     /// each timeout since.
@@ -799,8 +801,9 @@ pub struct ReliableStream {
     /// already reacted to the gap at `r` (resent + one window cut) and are
     /// awaiting its repair; further NACKs at `next_expected <= r` are
     /// duplicates (the receiver re-NACKs every tick, faster than one RTT
-    /// on a high-RTT link) and must be ignored so they don't re-resend,
-    /// re-halve the window, or bump `retries` toward a spurious give-up.
+    /// on a high-RTT link) and must not re-resend, re-halve the window, or
+    /// bump `retries` toward a spurious give-up. They still count for what
+    /// they add: a hole not resent yet, or a resend that is overdue.
     /// Cleared (`None`) once a cumulative ack advances past `r`.
     recover: Option<u64>,
     /// When [`ReliabilityMode::take_backed_off`] last returned packets;
@@ -1012,9 +1015,14 @@ impl ReliableStream {
             lost: false,
             first_sent_at: None,
             retries: 0,
+            resends_lost: 0,
             backoff: self.backoff,
         });
     }
+
+    /// How many lost resends of one packet are repeated because the receiver
+    /// reports it missing still. After that only the timeout repeats it.
+    const MAX_REPORTED_RESENDS: u8 = 4;
 
     /// Packets this stream owns a retransmit slot for: registered and
     /// unacknowledged, plus admitted and not registered yet.
@@ -1504,7 +1512,7 @@ impl ReliabilityMode for ReliableStream {
     }
 
     fn on_nack(&mut self, nack: &NackPayload) -> Vec<Arc<RetransmitDescriptor>> {
-        // Fast-recovery dedup (T-1): react to a loss episode only once.
+        // Fast-recovery dedup (T-1): react to each loss only once.
         // The receiver re-NACKs a persistent gap every tick (25 ms),
         // which on a link with RTT > tick arrives several times before
         // the first retransmit can return. Without this guard each
@@ -1512,15 +1520,16 @@ impl ReliabilityMode for ReliableStream {
         // amplification), halve the window again (collapsing it far below what
         // one loss warrants), and bump `retries` — tripping a spurious
         // give-up + StreamReset while the retransmit is still in flight.
-        // We react when `next_expected` advances past the recover point
-        // (a genuinely new gap) and ignore duplicates for the same/older
-        // head gap; a lost retransmit is then recovered by the RTO-paced
-        // timeout path, not by the NACK flood.
+        //
+        // While the head gap is the same, two kinds of packet are news: one
+        // never sent again, which is a second hole behind the first, and one
+        // whose resend has been out for longer than the path takes. Both used
+        // to wait for the timeout, which doubles each time, with everything
+        // behind them held back: seconds, on a link that loses a tenth.
         let new_loss = self.recover.is_none_or(|r| nack.next_expected > r);
-        if !new_loss {
-            return Vec::new();
+        if new_loss {
+            self.recover = Some(nack.next_expected);
         }
-        self.recover = Some(nack.next_expected);
 
         // A resend younger than a round trip may still be on its way. Every
         // NACK lists up to 64 packets behind the first gap, and while that
@@ -1564,10 +1573,19 @@ impl ReliabilityMode for ReliableStream {
                 if unacked.seq() != missing_seq {
                     continue;
                 }
-                if !unacked.lost
-                    && (unacked.first_sent_at.is_none()
-                        || now.duration_since(unacked.sent_at) >= round_trip)
-                {
+                let since_sent = now.duration_since(unacked.sent_at);
+                let was_resent = unacked.first_sent_at.is_some();
+                // A packet that never gets through, while the reports of it
+                // do, must run into the timeout in the end: that one gives up.
+                let due = !was_resent
+                    || if new_loss {
+                        since_sent >= round_trip
+                    } else {
+                        since_sent >= self.rto.max(round_trip)
+                            && unacked.resends_lost < Self::MAX_REPORTED_RESENDS
+                    };
+                if !unacked.lost && due {
+                    unacked.resends_lost += u8::from(was_resent && !new_loss);
                     unacked.lost = true;
                     self.share.lose(unacked.bytes);
                     lost += unacked.bytes;
@@ -2557,6 +2575,47 @@ mod tests {
             assert!(s.on_nack(&nack).iter().any(|d| d.seq == 9));
             std::thread::sleep(rto);
         }
+    }
+
+    /// The resend of the packet that everything waits for is lost as well. The
+    /// receiver's reports get it sent again after one timeout, not two, and
+    /// not without end: a packet that never fits must still be given up on.
+    #[test]
+    fn a_lost_resend_of_the_head_is_repeated_on_report() {
+        let rto = Duration::from_millis(40);
+        let mut s = ReliableStream::with_settings(rto, 1000, 3);
+        for seq in 0..10u64 {
+            s.on_send(descriptor(seq, Bytes::from_static(b"x")));
+        }
+        let nack = NackPayload {
+            next_expected: 3,
+            missing_bitmap: 0,
+        };
+        assert_eq!(s.on_nack(&nack).len(), 1);
+        assert!(s.on_nack(&nack).is_empty(), "it may still arrive");
+        for _ in 0..ReliableStream::MAX_REPORTED_RESENDS {
+            std::thread::sleep(rto);
+            assert_eq!(s.on_nack(&nack).len(), 1);
+            assert_eq!(s.pending[3].retries, 0, "the peer is there");
+        }
+        std::thread::sleep(rto);
+        assert!(s.on_nack(&nack).is_empty(), "left to the timeout");
+    }
+
+    /// A second packet is lost while the first is being repaired.
+    #[test]
+    fn a_hole_behind_the_head_is_repaired_at_once() {
+        let mut s = ReliableStream::with_settings(Duration::from_millis(40), 1000, 3);
+        for seq in 0..10u64 {
+            s.on_send(descriptor(seq, Bytes::from_static(b"x")));
+        }
+        let nack = |missing_bitmap| NackPayload {
+            next_expected: 3,
+            missing_bitmap,
+        };
+        assert_eq!(s.on_nack(&nack(0)).len(), 1);
+        let resent: Vec<u64> = s.on_nack(&nack(1 << 3)).iter().map(|d| d.seq).collect();
+        assert_eq!(resent, [7]);
     }
 
     #[test]

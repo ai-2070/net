@@ -457,8 +457,8 @@ pub struct ServeHandle {
     mesh: Arc<MeshNode>,
     /// The registration's live PROTECTED stream calls (§2.2 of the
     /// org-streaming plan). Drop retires exactly these records
-    /// (`ServeHandleDropped` — the terminal they emit is `Cancelled`,
-    /// per §2.2's queued-data table). Q3/C9: protected-only on handle
+    /// (`ServeHandleDropped` — the terminal they emit is `Internal`, so the
+    /// caller may retry elsewhere). Q3/C9: protected-only on handle
     /// drop — PUBLIC calls are not in this set and keep their
     /// documented outstanding-call behavior). `None` only for the unary
     /// registration (E1.8: unary owns no streaming records); every
@@ -1713,6 +1713,9 @@ async fn admit_and_dispatch_protected(
     // E1.2: the PROVIDER must itself hold the capability. `has_local_capability`
     // (not `may_execute`) — the caller's authorization is the org proof, never
     // the announcement allow-list.
+    // `Unavailable`, not `Denied`: the service was withdrawn while this request
+    // was on its way, which says nothing of the caller, and another provider
+    // may serve it.
     if !crate::adapter::net::behavior::fold::capability_bridge::has_local_capability(
         mesh.capability_fold(),
         mesh.node_id(),
@@ -1725,7 +1728,7 @@ async fn admit_and_dispatch_protected(
             claimed_origin,
             call_id,
             from_node,
-            CoarseAdmissionReason::Denied,
+            CoarseAdmissionReason::Unavailable,
         );
         return;
     }
@@ -2047,7 +2050,7 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
             claimed_origin,
             call_id,
             from_node,
-            CoarseAdmissionReason::Denied,
+            CoarseAdmissionReason::Unavailable,
         );
         return;
     }
@@ -2676,8 +2679,7 @@ fn connection_lost(resp: &RpcResponsePayload) -> Option<RpcError> {
 /// caller's terminal seams (the [`RpcStream`] / [`DuplexStream`] terminal
 /// arms and client-streaming `finish`): a terminal carrying the core's
 /// retirement codes classifies by CAUSE — `Timeout` (0x0003, the deadline)
-/// → [`RpcError::Timeout`], `Cancelled` (0x0005: cancel incl.
-/// `ServeHandleDropped` / `SessionReplaced`, §2.2's table) →
+/// → [`RpcError::Timeout`], `Cancelled` (0x0005: the caller's CANCEL) →
 /// [`RpcError::Cancelled`] — and every other non-`Ok` status stays
 /// [`RpcError::ServerError`] with its wire status and diagnostic verbatim
 /// (a genuine remote error). Those codes are produced by

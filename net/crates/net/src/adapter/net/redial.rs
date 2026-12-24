@@ -182,6 +182,24 @@ impl Redial {
         }
     }
 
+    /// Check the kept peers now rather than on the next tick if one of them
+    /// `is_silent` that was not in `known`, which is brought up to date.
+    pub(super) fn wake_for_silent(
+        &self,
+        known: &mut std::collections::HashSet<u64>,
+        is_silent: impl Fn(u64) -> bool,
+    ) {
+        let silent: std::collections::HashSet<u64> = self
+            .kept_peers()
+            .into_iter()
+            .filter(|id| is_silent(*id))
+            .collect();
+        if !silent.is_subset(known) {
+            self.wake.notify_one();
+        }
+        *known = silent;
+    }
+
     /// Take `node_id`'s cue if it is about `session_id`.
     fn take_cue(&self, node_id: u64, session_id: u64) -> bool {
         let mut cued = self.cued.lock();
@@ -642,6 +660,7 @@ impl MeshNode {
         let probes = session.peer_answers_probe();
         let cued = self.redial.take_cue(node_id, session_id);
         let suspect = cued
+            || session.is_silent()
             || (heartbeats
                 && (matches!(
                     self.failure_detector.status(node_id),

@@ -563,7 +563,7 @@ impl ServeRegistry {
 
     /// Stop serving a service: its live calls retire
     /// [`StreamTerminalReason::ServeHandleDropped`] (their callers see
-    /// `Cancelled`), exactly one terminal each.
+    /// `Internal`), exactly one terminal each.
     pub fn unserve(&mut self, service: &str) -> usize {
         self.services.remove(service);
         self.handlers.remove(service);

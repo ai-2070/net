@@ -15,6 +15,8 @@ What it copies, and from where. Change them together:
   * when a readiness change is delivered: `DeliveredReadiness::is_edge_after`
     and `ESTIMATE_EDGE` in `src/adapter/net/behavior/sensing/delivery.rs`
   * near-ties: `OrgSensedProjection::viable_for_call`
+  * what the shipped ingress charges, and when it stays: `Ingress::client` in
+    `../federation.rs`, `OrgClient::insisting`
   * the unsensed spread: `p2c_spread_choice` in `sdk/src/org/call.rs`
 
 What it simplifies:
@@ -42,6 +44,7 @@ START_BOUND = 2.0  # a longer wait than this reads as not ready
 NEAR_TIE = 0.050  # SENSED_NEAR_TIE
 HOP = 0.002  # delivery inside a region
 BACKOFF, ATTEMPTS = 0.050, 5
+WORTH_INSISTING = 0.5  # seconds of reading
 
 
 @dataclass(frozen=True)
@@ -188,6 +191,7 @@ class Policy:
     central: bool = False
     speed: float = 3_000.0  # the prompt speed an ingress assumes
     places: bool = False  # a new conversation: the idle site that reads it first
+    shipped: bool = False  # `Ingress::client` in `../federation.rs`
 
 
 @dataclass
@@ -317,8 +321,26 @@ class Run:
         if policy.kind == "spread":
             return self.spread(able, calls)
         ready = [i for i in able if self.view[ingress, i, request.model][0]]
+        told = lambda i: self.view[ingress, i, request.model][1]
+        if policy.shipped and last in able and last not in ready:
+            idle = any(told(i) == 0 for i in ready)
+            if not idle and request.prompt / policy.speed >= WORTH_INSISTING:
+                return last
         if not ready:
             return able[0]
+        if policy.shipped and request.prompt:
+            # Reading time at an idle site, the slowest one's at a busy site,
+            # nothing at the site that has the conversation.
+            reading = {i: request.prompt / spec(i).prompt_speed for i in able}
+            slowest = max(reading.values())
+
+            def cost(i):
+                read = 0.0 if i == last else reading[i] if told(i) == 0 else slowest
+                return told(i) + 2 * self.one_way(ingress, i) + read
+
+            best = min(map(cost, ready))
+            near = [i for i in ready if cost(i) <= best + NEAR_TIE]
+            return min(near, key=lambda i: (calls[i], cost(i), i))
         if policy.places and last is None and request.prompt:
             idle = [i for i in ready if self.view[ingress, i, request.model][1] == 0]
             if idle:
@@ -418,6 +440,7 @@ POLICIES = [
     Policy("Net, prefer 1", "net", prefer=1.0),
     Policy("Net, prefer 1, places", "net", prefer=1.0, places=True),
     Policy("Net, prefer 4", "net", prefer=4.0),
+    Policy("Net, as shipped", "net", shipped=True),
     Policy("Net, pinned", "net", pin=True),
     Policy("perfect router", "perfect"),
 ]

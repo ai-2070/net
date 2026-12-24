@@ -121,8 +121,8 @@ while let Some(event) = tokens.next().await {
 
 There is no provider selection in this code. The call orders the sites by
 readiness and route, picks one, and stays with it for the whole stream. It is
-never retried for you. Place it again only after `Busy`, and never after the first
-token.
+never retried for you. Place it again after `Busy` or a failure, but never after the
+first token.
 
 One ingress senses at most 32 sites per model. Further sites stay callable but
 have no readiness.
@@ -147,6 +147,10 @@ let home = tokens.provider_node_id(); // for the next turn
 The site is chosen unless another could start sooner by more than the head start. A
 long document goes back and waits; a short chat moves on when its site is busy. This
 is not a pin: a site that is gone or not ready is passed over.
+
+For a long prompt, add `.insisting()`. The call then keeps to a site that is too busy
+to be ready, unless another one is idle. Moving to a second busy site would make it
+read the whole prompt again while everyone there waits.
 
 An estimate of the prompt speed is enough. In the example, half to four times the
 real value gave nearly the same result. The site does not say when it evicts a
@@ -176,6 +180,46 @@ slower.
 
 `charging` ranks every organization's sites together. If partners lend you sites, add
 their [price](#overflow-to-a-partner) in the same closure.
+
+### Survive a site that disappears
+
+A site that shuts down ends its calls with an error that says so. One that loses
+power or its link says nothing. Net notices that packets to it go unanswered, and
+from then on new calls try every other site first.
+
+A request that was already sent there is yours to place again, as long as no token
+has arrived. The site may have done part of the work, which costs GPU time and
+changes no answer. `peer_is_silent` tells you within about two seconds, long before
+the call itself ends:
+
+```rust
+let site = tokens.provider_node_id();
+tokio::select! {
+    first = tokens.next() => { /* the answer has begun */ }
+    () = until_silent(mesh.node(), site) => { /* place it again */ }
+}
+```
+
+`until_silent` polls `node.peer_is_silent(site)`. It needs `enable_sensing()` to
+notice a site that had already accepted the request.
+
+When you place a request again, pass the sites that failed it to
+`org.avoiding(&failed)`. A site's last readiness answer can outlive it by seconds,
+and this puts it last whatever it said.
+
+### Let sites restart and change models
+
+Call `mesh.keep_attached(site)` on the ingress for every site it dials. A site that
+restarts does not know its callers, so they have to dial it again. They do so about
+a second after it is back.
+
+To take a model down, first answer "not ready" and refuse new requests, let the
+running ones finish, then drop the `ServeHandle`. A request that was on its way is
+refused as `Unavailable` or `NotFound`, and is safe to place at another site.
+
+If a model only reloads, keep its service up and answer "not ready" meanwhile. That
+reaches callers at once. Dropping and serving it again is an announcement, and a node
+sends at most four of those in quick succession, then one every 10 seconds.
 
 ### An HTTP endpoint for serverless functions
 

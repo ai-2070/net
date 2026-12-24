@@ -3916,8 +3916,8 @@ fn dx_request_flags_ok(flags: u16) -> bool {
 /// table + §2.1's `Timeout` vs `CredentialExpired` split + §2.8's "no
 /// synthetic success"). `Completed` carries the handler's own result
 /// verbatim; every retirement maps onto the frozen wire vocabulary —
-/// `Timeout` (C7), `Cancelled` (incl. `ServeHandleDropped` /
-/// `SessionReplaced`, per §2.2's table), `AdmissionDenied` + coarse
+/// `Timeout` (C7), `Cancelled` (the caller's own CANCEL only), `Internal`
+/// (`ServeHandleDropped` / `SessionReplaced`), `AdmissionDenied` + coarse
 /// byte (`CredentialExpired` / `Revoked` / `AuthorityUnavailable` →
 /// `Denied`, `ResourceExhausted` → `Unavailable`), `Internal` for a
 /// failed pump.
@@ -3938,19 +3938,21 @@ fn stream_terminal_payload(reason: &StreamTerminalReason) -> RpcResponsePayload 
                 body: Bytes::from(message.clone()),
             }
         }
-        StreamTerminalReason::Cancelled | StreamTerminalReason::ServeHandleDropped => {
-            RpcResponsePayload {
-                status: RpcStatus::Cancelled,
-                headers: vec![],
-                body: Bytes::from_static(
-                    b"server observed CANCEL during streaming handler execution",
-                ),
-            }
-        }
-        StreamTerminalReason::SessionReplaced => RpcResponsePayload {
+        StreamTerminalReason::Cancelled => RpcResponsePayload {
             status: RpcStatus::Cancelled,
             headers: vec![],
-            body: Bytes::from_static(b"peer session replaced"),
+            body: Bytes::from_static(b"server observed CANCEL during streaming handler execution"),
+        },
+        // Not `Cancelled`: the caller asked for neither, and would not retry.
+        StreamTerminalReason::ServeHandleDropped => RpcResponsePayload {
+            status: RpcStatus::Internal,
+            headers: vec![],
+            body: Bytes::from_static(b"the service stopped; the call may have run"),
+        },
+        StreamTerminalReason::SessionReplaced => RpcResponsePayload {
+            status: RpcStatus::Internal,
+            headers: vec![],
+            body: Bytes::from_static(b"peer session replaced; the call may have run"),
         },
         StreamTerminalReason::Timeout => RpcResponsePayload {
             status: RpcStatus::Timeout,
@@ -9473,6 +9475,11 @@ impl RpcClientPending {
         for call_id in calls {
             self.lose(call_id, node, "the connection lost part of the call");
         }
+    }
+
+    /// The nodes that calls are waiting on.
+    pub(crate) fn called_nodes(&self) -> std::collections::HashSet<u64> {
+        self.senders.iter().map(|entry| entry.value().0).collect()
     }
 
     /// End every call to a node that `is_quiet`.

@@ -119,6 +119,14 @@ const RETRANSMIT_TICK: Duration = Duration::from_millis(25);
 #[cfg(feature = "cortex")]
 const RPC_PENDING_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How long a peer that owes us a reply may say nothing before it is asked
+/// whether it is there ([`MeshNode::ask_quiet_providers`]), and how often it
+/// is asked again.
+#[cfg(feature = "cortex")]
+const RPC_QUIET_BEFORE_ASKING: Duration = Duration::from_secs(1);
+#[cfg(feature = "cortex")]
+const RPC_ASK_AGAIN: Duration = Duration::from_millis(250);
+
 /// How long [`MeshNode::shutdown`] waits for one background task,
 /// first for it to finish and then again for a cancellation to land.
 ///
@@ -38759,7 +38767,10 @@ impl MeshNode {
         let peers = self.peers.clone();
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
+        let self_weak = self.self_weak.clone();
         tokio::spawn(async move {
+            let mut asked: HashMap<u64, std::time::Instant> = HashMap::new();
+            let mut silent = std::collections::HashSet::new();
             while !shutdown.load(Ordering::Acquire) {
                 tokio::select! {
                     _ = tokio::time::sleep(RPC_PENDING_CHECK_INTERVAL) => {}
@@ -38773,8 +38784,61 @@ impl MeshNode {
                         .get(&node)
                         .is_some_and(|peer| peer.session.heard_within(quiet_after))
                 });
+                if let Some(node) = self_weak.get().and_then(std::sync::Weak::upgrade) {
+                    node.ask_quiet_providers(&mut asked);
+                    // Silent may mean restarted: find out, and dial it again.
+                    node.redial
+                        .wake_for_silent(&mut silent, |peer| node.peer_is_silent(peer));
+                }
             }
         })
+    }
+
+    /// Probe each peer that a call is waiting on and that has gone quiet, so
+    /// [`Self::peer_is_silent`] learns of a host that vanished with the request
+    /// already delivered: nothing is resent then, and nothing else would tell.
+    ///
+    /// Only peers that answered a round-trip probe before are asked. A browser
+    /// peer never does, and must not look dead for it.
+    #[cfg(feature = "cortex")]
+    fn ask_quiet_providers(self: &Arc<Self>, asked: &mut HashMap<u64, std::time::Instant>) {
+        let mut waiting_on = self.rpc_client_pending.called_nodes();
+        // The first call to a provider subscribes to its replies before it is
+        // pending, which can hang on a dead host just as well.
+        waiting_on.extend(self.org_call_in_flight.iter().map(|entry| *entry.key()));
+        asked.retain(|peer, _| waiting_on.contains(peer));
+        for peer in waiting_on {
+            let answers_in_time = self
+                .direct_round_trip(peer)
+                .is_some_and(|round_trip| 2 * round_trip < net_wire::session::SILENT_AFTER);
+            let asked_lately = asked
+                .get(&peer)
+                .is_some_and(|at| at.elapsed() < RPC_ASK_AGAIN);
+            if !answers_in_time || asked_lately {
+                continue;
+            }
+            let Some(session) = self.peers.get(&peer).map(|p| Arc::clone(&p.session)) else {
+                continue;
+            };
+            let mut nonce = [0u8; 8];
+            if session.heard_within(RPC_QUIET_BEFORE_ASKING) || getrandom::fill(&mut nonce).is_err()
+            {
+                continue;
+            }
+            asked.insert(peer, std::time::Instant::now());
+            session.note_awaiting_answer();
+            let node = Arc::clone(self);
+            tokio::spawn(async move {
+                Self::send_session_probe(
+                    &node.dispatch_ctx(),
+                    peer,
+                    session.session_id(),
+                    super::handshake_payload::ProbeKind::Probe,
+                    u64::from_le_bytes(nonce),
+                )
+                .await;
+            });
+        }
     }
 
     /// Timeout-driven retransmit (STREAM_RETRANSMIT D-4). Every
@@ -38823,6 +38887,7 @@ impl MeshNode {
                 for peer in peers.iter() {
                     let due = peer.value().session.collect_timed_out_retransmits();
                     if !due.is_empty() {
+                        peer.value().session.note_awaiting_answer();
                         work.push((
                             peer.value().wire_route(local_id),
                             peer.value().session.clone(),
@@ -40778,6 +40843,14 @@ impl MeshNode {
                 tokio::time::sleep(super::behavior::direct_rtt::PROBE_GAP).await;
             }
         });
+    }
+
+    /// Whether `peer` is leaving this node's packets unanswered
+    /// ([`NetSession::is_silent`]). `false` without a session.
+    pub fn peer_is_silent(&self, peer: u64) -> bool {
+        self.peers
+            .get(&peer)
+            .is_some_and(|peer| peer.session.is_silent())
     }
 
     /// The measured round trip to a peer this node has a session with.

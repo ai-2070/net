@@ -1011,6 +1011,12 @@ impl OrgClient {
         .into())
     }
 
+    /// Whether to call `node_id` only when no other provider is left: it
+    /// answers nothing, or the caller is [`Self::avoiding`] it.
+    fn is_last_resort(&self, node_id: u64) -> bool {
+        self.avoid.contains(&node_id) || self.node.peer_is_silent(node_id)
+    }
+
     /// ONE derivation over ONE capture: candidates, selection, the final
     /// coherent authority comparison, and — only if that comparison holds — the
     /// derivation's result.
@@ -1051,6 +1057,9 @@ impl OrgClient {
                 // runs strictly BEFORE the final currentness comparison below,
                 // which still gates the mint.
                 let outcome = self.apply_sensed_order(capability, sensed, capture, &mut candidates);
+                // A provider that vanished keeps its last verdict until the
+                // sensing window ends, so one that answers nothing goes last.
+                candidates.sort_by_key(|c| self.is_last_resort(c.provider.node_id()));
                 // Whenever sensing produced ANY verdict, the exact lane decides
                 // over the sensed order. That order already ranks near-tied
                 // viable providers by this node's open calls. Only a genuinely
@@ -1232,6 +1241,17 @@ impl OrgClient {
             // core's, like the bucket permutation below.
             viable.extend(plane.viable_for_call(|id| self.node.org_call_in_flight(id), charge));
             not_ready.extend_from_slice(plane.non_viable());
+        }
+        if let Some((preferred, _)) = self.prefer.filter(|_| self.insist) {
+            let idle = planes.iter().any(|plane| {
+                plane.rows().iter().any(|row| {
+                    row.estimated_start == Some(Duration::ZERO) && viable.contains(&row.provider)
+                })
+            });
+            if !idle && not_ready.contains(&preferred) {
+                not_ready.retain(|id| *id != preferred);
+                viable.insert(0, preferred);
+            }
         }
         if candidates.len() < 2 || (viable.is_empty() && not_ready.is_empty()) {
             return SensedOutcome::default();
@@ -1598,6 +1618,10 @@ impl OrgClient {
             .collect();
         if pool.is_empty() {
             return self.select_candidate(capability, candidates, considered);
+        }
+        let last = |c: &&AuthorizedOrgCandidate| self.is_last_resort(c.provider.node_id());
+        if !pool.iter().all(last) {
+            pool.retain(|c| !last(c));
         }
         if let Some((preferred, _)) = self.prefer {
             if let Some(candidate) = pool.iter().find(|c| c.provider.node_id() == preferred) {

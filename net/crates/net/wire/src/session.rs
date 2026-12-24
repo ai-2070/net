@@ -134,6 +134,10 @@ pub struct GapReport {
     pub ranges: Vec<(u64, u64)>,
 }
 
+/// How long an answer is owed before a session
+/// [is silent](NetSession::is_silent). Longer than a round trip to anywhere.
+pub const SILENT_AFTER: Duration = Duration::from_millis(500);
+
 /// Session state after handshake completion.
 pub struct NetSession {
     /// Session ID (derived from handshake)
@@ -185,6 +189,9 @@ pub struct NetSession {
     /// still speaking on this session?", which is what tells a live peer
     /// from one that restarted and abandoned it.
     last_inbound: AtomicU64,
+    /// Since when the far end owes an answer; older than `last_inbound` when
+    /// it owes none. See [`Self::is_silent`].
+    answer_owed_since: AtomicU64,
     /// Thread-local pool for zero-contention hot path. The single
     /// authoritative source of TX-side AEAD encryptions for this
     /// session — see the `tx_key` comment above for the
@@ -397,6 +404,7 @@ impl NetSession {
             last_activity: AtomicU64::new(current_timestamp()),
             // The handshake that created the session was itself inbound.
             last_inbound: AtomicU64::new(current_timestamp()),
+            answer_owed_since: AtomicU64::new(0),
             thread_local_pool,
             default_reliable,
             active: AtomicBool::new(true),
@@ -2934,6 +2942,29 @@ impl NetSession {
         self.last_activity.store(now, Ordering::Release);
     }
 
+    /// Record that the far end owes an answer now: a packet had to be resent,
+    /// or a probe was sent.
+    pub fn note_awaiting_answer(&self) {
+        if self.answer_owed_since.load(Ordering::Acquire)
+            <= self.last_inbound.load(Ordering::Acquire)
+        {
+            self.answer_owed_since
+                .store(current_timestamp(), Ordering::Release);
+        }
+    }
+
+    /// Is the far end leaving us without an answer: one has been owed for
+    /// [`SILENT_AFTER`], and nothing at all has arrived since?
+    ///
+    /// A hint that comes seconds before the session gives up on anything, and
+    /// that the next inbound packet takes back. Good for choosing someone else
+    /// first, not for ending what is under way. An idle session is not silent.
+    pub fn is_silent(&self) -> bool {
+        let since = self.answer_owed_since.load(Ordering::Acquire);
+        since > self.last_inbound.load(Ordering::Acquire)
+            && current_timestamp().saturating_sub(since) >= SILENT_AFTER.as_nanos() as u64
+    }
+
     /// Has the far end sent an authenticated packet within `window`?
     pub fn heard_within(&self, window: Duration) -> bool {
         let last = self.last_inbound.load(Ordering::Acquire);
@@ -5023,6 +5054,36 @@ mod tests {
             parse_prefix(buf).expect("a sealed envelope parses");
             u64::from_le_bytes(buf[10..18].try_into().expect("8 bytes"))
         }
+    }
+
+    #[test]
+    fn a_session_is_silent_only_while_a_resend_goes_unanswered() {
+        let peer = PeerAddr::Udp("127.0.0.1:9999".parse().unwrap());
+        let session = NetSession::new(test_keys(), peer, 4, false);
+        let ago = |by: Duration| current_timestamp() - by.as_nanos() as u64;
+
+        // Idle for a minute, with nothing asked.
+        let minute_ago = ago(Duration::from_secs(60));
+        session.last_inbound.store(minute_ago, Ordering::Release);
+        assert!(!session.is_silent());
+
+        // One resend may be a lost packet.
+        session.note_awaiting_answer();
+        assert!(!session.is_silent());
+
+        // Later resends do not restart the wait.
+        let long_enough = ago(SILENT_AFTER);
+        session
+            .answer_owed_since
+            .store(long_enough, Ordering::Release);
+        session.note_awaiting_answer();
+        assert!(session.is_silent());
+
+        // Any packet takes it back, and the next resend starts anew.
+        session.note_inbound();
+        assert!(!session.is_silent());
+        session.note_awaiting_answer();
+        assert!(!session.is_silent());
     }
 
     #[test]
