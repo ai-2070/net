@@ -593,7 +593,7 @@ fn retransmit_descriptor(
 /// application as a whole event. The channel hash is sticky on a pooled
 /// builder, so it is cleared when absent. And without its subprotocol a
 /// control message would arrive as stream data.
-fn rebuild_packet(
+pub(super) fn rebuild_packet(
     builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
     d: &super::RetransmitDescriptor,
 ) -> Bytes {
@@ -1138,7 +1138,7 @@ fn build_session_control_events(
 /// exceeds the budget still gets its own chunk — `build_subprotocol`
 /// enforces the hard cap — but the fixed-schema control frames here
 /// are all far below it.
-fn pack_control_events(events: &[Bytes]) -> Vec<std::ops::Range<usize>> {
+pub(super) fn pack_control_events(events: &[Bytes]) -> Vec<std::ops::Range<usize>> {
     let mut chunks: Vec<std::ops::Range<usize>> = Vec::new();
     let mut start = 0usize;
     let mut acc = 0usize;

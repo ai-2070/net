@@ -820,3 +820,161 @@ mod unit {
         assert!(keypair.private.iter().any(|&b| b != 0));
     }
 }
+
+/// A UDP path to `to` that loses every `lose`-th datagram, both ways, once
+/// the handshake is through. `0` loses none. The flag cuts it altogether.
+async fn lossy_path(to: SocketAddr, lose: u64) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = front.local_addr().unwrap();
+    let cut = Arc::new(AtomicBool::new(false));
+    let is_cut = cut.clone();
+    tokio::spawn(async move {
+        let (mut client, mut seen) = (None, 0u64);
+        let (mut up, mut down) = (vec![0u8; 65_536], vec![0u8; 65_536]);
+        loop {
+            let (up_len, down_len) = tokio::select! {
+                Ok((n, from)) = front.recv_from(&mut up) => {
+                    client = Some(from);
+                    (n, 0)
+                }
+                Ok((n, _)) = back.recv_from(&mut down) => (0, n),
+                else => continue,
+            };
+            seen += 1;
+            if is_cut.load(Ordering::Relaxed) || (lose > 0 && seen > 6 && seen % lose == 0) {
+                continue;
+            }
+            if up_len > 0 {
+                let _ = back.send_to(&up[..up_len], to).await;
+            } else if let Some(client) = client {
+                let _ = front.send_to(&down[..down_len], client).await;
+            }
+        }
+    });
+    (addr, cut)
+}
+
+/// Two connected adapters, the first sending to the second over a
+/// [`lossy_path`].
+async fn connected_over(
+    lose: u64,
+    sender: ReliabilityConfig,
+    receiver: ReliabilityConfig,
+) -> (
+    net::adapter::net::NetAdapter,
+    net::adapter::net::NetAdapter,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (port1, port2) = find_available_ports().await;
+    let (mut from, mut to) = create_config_pair(port1, port2);
+    let (path, cut) = lossy_path(to.bind_addr, lose).await;
+    from.peer_addr = path;
+    from.default_reliability = sender;
+    to.default_reliability = receiver;
+    let mut from = net::adapter::net::NetAdapter::new(from).unwrap();
+    let mut to = net::adapter::net::NetAdapter::new(to).unwrap();
+    let (a, b) = tokio::join!(from.init(), to.init());
+    a.expect("sender init");
+    b.expect("receiver init");
+    (from, to, cut)
+}
+
+fn numbered_batch(numbers: std::ops::Range<u64>, padding: usize) -> Arc<Batch> {
+    let padding = "x".repeat(padding);
+    let events = numbers
+        .map(|i| InternalEvent::from_value(serde_json::json!({"n": i, "p": padding}), i, 0))
+        .collect();
+    Arc::new(Batch {
+        shard_id: 0,
+        events,
+        sequence_start: 0,
+        process_nonce: batch_process_nonce(),
+    })
+}
+
+/// Poll shard 0 until `count` events came, and return their numbers.
+async fn numbers_received(adapter: &net::adapter::net::NetAdapter, count: usize) -> Vec<u64> {
+    let mut numbers = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while numbers.len() < count && tokio::time::Instant::now() < deadline {
+        let polled = adapter.poll_shard(0, None, 1_000).await.expect("poll");
+        for event in &polled.events {
+            let value: serde_json::Value = serde_json::from_slice(&event.raw).unwrap();
+            numbers.push(value["n"].as_u64().unwrap());
+        }
+        if polled.events.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    numbers
+}
+
+/// A shard used to stop for good after 128 packets, as nothing acknowledged
+/// them. Many small batches and one far larger than the retransmit window get
+/// through, over a path that loses one datagram in ten, once each and in
+/// order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reliable_shard_delivers_everything_in_order_over_a_lossy_path() {
+    let full = ReliabilityConfig::Full;
+    let (sender, receiver, _cut) = connected_over(10, full, full).await;
+    let sending = async {
+        for i in 0..400 {
+            sender.on_batch(numbered_batch(i..i + 1, 0)).await.unwrap();
+        }
+        // About 400 packets of 8 KiB.
+        sender
+            .on_batch(numbered_batch(400..3_600, 1_000))
+            .await
+            .unwrap();
+        sender.flush().await.expect("everything acknowledged");
+    };
+    let (_, numbers) = tokio::join!(sending, numbers_received(&receiver, 3_600));
+    assert_eq!(numbers, (0..3_600).collect::<Vec<_>>());
+    sender.shutdown().await.unwrap();
+    receiver.shutdown().await.unwrap();
+}
+
+/// The sender's setting decides: a receiver left at the default acknowledges
+/// what a reliable sender sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_at_the_default_acknowledges_a_reliable_sender() {
+    let (light, none) = (ReliabilityConfig::Light, ReliabilityConfig::None);
+    let (sender, receiver, _cut) = connected_over(10, light, none).await;
+    for i in 0..400 {
+        sender.on_batch(numbered_batch(i..i + 1, 0)).await.unwrap();
+    }
+    sender.flush().await.expect("everything acknowledged");
+    let numbers = numbers_received(&receiver, 400).await;
+    assert_eq!(numbers, (0..400).collect::<Vec<_>>());
+    sender.shutdown().await.unwrap();
+    receiver.shutdown().await.unwrap();
+}
+
+/// A peer that is gone is reported. Neither a flush nor a batch that finds
+/// the window full waits for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_stops_acknowledging_is_an_error() {
+    let full = ReliabilityConfig::Full;
+    let (sender, receiver, cut) = connected_over(0, full, full).await;
+    sender.on_batch(numbered_batch(0..1, 0)).await.unwrap();
+    sender.flush().await.expect("acknowledged");
+    assert!(sender.is_healthy().await);
+
+    cut.store(true, std::sync::atomic::Ordering::Relaxed);
+    let too_much = async {
+        for i in 0..200 {
+            sender.on_batch(numbered_batch(i..i + 1, 0)).await?;
+        }
+        Ok::<_, net::error::AdapterError>(())
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(60), too_much).await;
+    refused
+        .expect("an answer")
+        .expect_err("nobody acknowledged");
+    sender.flush().await.expect_err("events were lost");
+    assert!(!sender.is_healthy().await);
+    sender.shutdown().await.unwrap();
+    receiver.shutdown().await.unwrap();
+}

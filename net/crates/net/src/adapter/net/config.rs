@@ -12,9 +12,11 @@ pub enum ReliabilityConfig {
     /// Fire-and-forget: no reliability, maximum throughput
     #[default]
     None,
-    /// Lightweight reliability: 32-packet window, selective NACK
+    /// Every event is delivered once and in order. A lost packet is sent
+    /// again; a full window makes a batch wait. A peer that stops
+    /// acknowledging ends the connection with an error after several seconds.
     Light,
-    /// Full reliability: unbounded retransmit, ordered delivery
+    /// The same as [`Self::Light`]: the two do not differ today.
     Full,
 }
 
