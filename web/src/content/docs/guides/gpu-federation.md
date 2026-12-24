@@ -155,13 +155,27 @@ conversation, so an old one can return to a site that has to read it all again.
 ### Place a long first prompt
 
 A new conversation has no cache to return to, and a site twice as fast reads a long
-prompt in half the time. Among the sites that are **idle**, take the one with the
-least round trip plus reading time, and steer the call there with `preferring`. A
-sensing watch gives `estimated_start` and `route_estimate` per site, and
-`capabilities_of` the speed each one announces.
+prompt in half the time. Charge each **idle** site the time it would take to read
+this one, and every other site the slowest of those times:
 
-Do this only among idle sites. When none has a free slot, fast sites are needed for
-the conversations they already hold, and placing by speed makes everyone slower.
+```rust
+// Per site, from the speed it announces (`capabilities_of`).
+let reading: HashMap<u64, Duration> = reading_times(&prompt);
+let slowest = reading.values().max().copied().unwrap_or_default();
+let org = org.charging(move |site| {
+    let idle = site.estimated_start == Some(Duration::ZERO);
+    let time = reading.get(&site.node_id).filter(|_| idle);
+    time.copied().unwrap_or(slowest)
+});
+```
+
+The round trip is already in the cost, so a near site wins unless a far one saves
+more than the trip. Only idle sites differ. When none has a free slot, fast sites are
+needed for the conversations they already hold, and placing by speed makes everyone
+slower.
+
+`charging` ranks every organization's sites together. If partners lend you sites, add
+their [price](#overflow-to-a-partner) in the same closure.
 
 ### An HTTP endpoint for serverless functions
 
@@ -242,11 +256,8 @@ All sites are then weighed together, so `preferring` can also bring a conversati
 back to a partner. The closure sees each site's node id, so it can price single
 sites too.
 
-Two limits to plan for:
-
-- A sensing watch covers your own organization only. Calls still sense a partner's
-  sites, from the first one on, but code that reads a watch does not see them.
-- Placing long prompts by a watch therefore considers your own sites only.
+A sensing watch covers your own organization only. Calls sense a partner's sites
+from the first one on, but code that reads a watch does not see them.
 
 ## See the fleet
 

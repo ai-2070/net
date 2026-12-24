@@ -55,9 +55,6 @@ const REASON_QUEUEING: u16 = 2;
 const PREFILL: Duration = Duration::from_millis(20);
 /// How much faster a site reads a prompt than it writes an answer.
 const READS_FASTER: u32 = 25;
-/// Costs closer than this count as equal in an org call
-/// (`SENSED_NEAR_TIE` in the core), so a head start has to exceed it.
-const NEAR_TIE: Duration = Duration::from_millis(50);
 /// Tokens per streamed item.
 const TOKENS_PER_CHUNK: u32 = 8;
 
@@ -869,6 +866,10 @@ impl Answer {
     }
 }
 
+/// The price of a partner's site when none is set: more than any wait, so ours
+/// come first as they do without charging.
+const LAST_RESORT: Duration = Duration::from_secs(3_600);
+
 /// The region of an ingress that belongs to the partner organization. It holds
 /// no grants, so only the partner's sites will serve it.
 pub const PARTNER: &str = "partner";
@@ -877,6 +878,8 @@ pub struct Ingress {
     mesh: Mesh,
     /// Its organization is the partner's.
     partner: bool,
+    /// The sites it has a session with.
+    sites: Vec<u64>,
     client: OrgClient,
     sensing: bool,
     /// Open for the whole run, so readiness is already flowing when the first
@@ -886,8 +889,8 @@ pub struct Ingress {
     homes: Mutex<HashMap<u64, Home>>,
     /// Whether a conversation prefers the site it last ran on.
     pub prefers_home: AtomicBool,
-    /// Whether a new conversation goes to the idle site that answers its
-    /// prompt first ([`Self::fastest_reader`]).
+    /// Whether a new conversation goes to the idle site that would have read
+    /// its prompt first, the trip there included.
     pub places_by_reading: AtomicBool,
     /// What using a partner's site is worth in time. `None`: our own ready
     /// sites always come first, however long they queue.
@@ -895,18 +898,42 @@ pub struct Ingress {
 }
 
 impl Ingress {
-    /// The client every call goes through, with the partner's price on it.
-    fn client(&self) -> OrgClient {
-        let Some(price) = *self.partner_charge.lock() else {
+    /// The client for one call: the partner's price, and for a new
+    /// conversation the time each idle site would take to read its prompt.
+    ///
+    /// Busy sites are all charged the slowest reading time. So an idle site
+    /// comes first, and when none is idle the reading speed decides nothing:
+    /// the fast sites are needed for the conversations they already hold, and
+    /// sending every long prompt there made all of them worse
+    /// (`model/model.py`).
+    fn client(&self, model: &str, placing: Option<&InferRequest>) -> OrgClient {
+        let price = *self.partner_charge.lock();
+        let reading: HashMap<u64, Duration> = placing
+            .filter(|_| self.places_by_reading.load(Ordering::Relaxed))
+            .map(|request| {
+                let known = self.sites.iter().filter_map(|site| {
+                    let speed = f64::from(self.announced_speed(*site, model)?);
+                    let time = f64::from(request.tokens_in) / (speed * f64::from(READS_FASTER));
+                    Some((*site, Duration::from_secs_f64(time)))
+                });
+                known.collect()
+            })
+            .unwrap_or_default();
+        if price.is_none() && reading.is_empty() {
             return self.client.clone();
-        };
+        }
         let ours = self.client.acting_org();
+        let price = price.unwrap_or(LAST_RESORT);
+        let slowest = reading.values().max().copied().unwrap_or_default();
         self.client.charging(move |site| {
-            if site.organization == ours {
+            let price = if site.organization == ours {
                 Duration::ZERO
             } else {
                 price
-            }
+            };
+            let idle = site.estimated_start == Some(Duration::ZERO);
+            let read = reading.get(&site.node_id).filter(|_| idle);
+            price + read.copied().unwrap_or(slowest)
         })
     }
 
@@ -921,7 +948,7 @@ impl Ingress {
         request: &InferRequest,
     ) -> Result<Vec<InferEvent>, Error> {
         let mut stream = self
-            .client()
+            .client(model, None)
             .call_streaming::<_, InferEvent>(&service(model), request)
             .await?;
         let mut events = Vec::new();
@@ -951,13 +978,10 @@ impl Ingress {
             // Worth waiting there for as long as reading it again would take.
             Some(home) => {
                 let saved = f64::from(home.tokens.min(request.tokens_in)) / ASSUMED_PROMPT_SPEED;
-                self.client()
+                self.client(model, None)
                     .preferring(home.site, Duration::from_secs_f64(saved))
             }
-            None => match self.fastest_reader(model, request)? {
-                Some((site, head_start)) => self.client().preferring(site, head_start),
-                None => self.client(),
-            },
+            None => self.client(model, request.conversation.map(|_| request)),
         };
         while busy < attempts {
             let mut stream = client
@@ -1021,50 +1045,6 @@ impl Ingress {
             first_token,
             busy: answer.busy,
         })
-    }
-
-    /// The idle site that would have read a new conversation's prompt first,
-    /// the trip there included, and the head start that takes the call to it.
-    ///
-    /// Only among idle sites. When none has a slot free, the fast ones are
-    /// needed for the conversations they already hold: sending every long
-    /// prompt there made all of them worse (`model/model.py`).
-    fn fastest_reader(
-        &self,
-        model: &str,
-        request: &InferRequest,
-    ) -> Result<Option<(u64, Duration)>, Error> {
-        if request.conversation.is_none() || !self.places_by_reading.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let wanted = capability(model);
-        let mut watches = self.watches.lock();
-        let Some(watch) = watches.iter_mut().find(|w| w.capability() == wanted) else {
-            return Ok(None);
-        };
-        // `(trip, reading time, site)` of every idle site whose speed is known.
-        let mut idle = Vec::new();
-        for site in watch.snapshot()?.providers() {
-            let (Some(Duration::ZERO), Some(trip)) =
-                (site.estimated_start(), site.route_estimate())
-            else {
-                continue;
-            };
-            let Some(speed) = self.announced_speed(site.node_id(), model) else {
-                continue;
-            };
-            let speed = f64::from(speed) * f64::from(READS_FASTER);
-            let reading = Duration::from_secs_f64(f64::from(request.tokens_in) / speed);
-            idle.push((trip, reading, site.node_id()));
-        }
-        let first = idle
-            .iter()
-            .min_by_key(|(trip, reading, id)| (*trip + *reading, *id));
-        let slowest = idle.iter().map(|(_, reading, _)| *reading).max();
-        Ok(first.zip(slowest).map(|((_, reading, site), slowest)| {
-            // What it saves against any other idle site, and past a near-tie.
-            (*site, slowest - *reading + 2 * NEAR_TIE)
-        }))
     }
 
     /// The tokens a second a site announces for `model`.
@@ -1236,6 +1216,7 @@ impl Federation {
             callers.push(Ingress {
                 mesh: member.mesh,
                 partner: is_partner,
+                sites: sites.iter().map(Site::node_id).collect(),
                 client,
                 sensing,
                 watches: Mutex::new(Vec::new()),
