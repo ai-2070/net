@@ -28,12 +28,12 @@ use net_sdk::capabilities::{
 use net_sdk::gang::{IslandRecord, UnitSet};
 use net_sdk::identity::Identity;
 use net_sdk::mesh::{Mesh, MeshBuilder};
-use net_sdk::mesh_rpc::{RpcError, ServeHandle};
+use net_sdk::mesh_rpc::{RpcError, RpcStatus, ServeHandle};
 use net_sdk::mesh_rpc_resilience::default_retryable;
 use net_sdk::org::types::{
-    CapabilityAuthorityId, DispatcherScope, GrantRights, GrantTargetScope, NodeAuthority,
-    OrgAudienceSecret, OrgCapabilityGrant, OrgDispatcherGrant, OrgKeypair, OrgMembershipCert,
-    OwnerAudienceCredential,
+    CapabilityAuthorityId, CoarseAdmissionReason, DispatcherScope, GrantRights, GrantTargetScope,
+    NodeAuthority, OrgAudienceSecret, OrgCapabilityGrant, OrgDispatcherGrant, OrgKeypair,
+    OrgMembershipCert, OwnerAudienceCredential,
 };
 use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgSdkError, OrgStream};
 use net_sdk::sensing::{
@@ -313,6 +313,17 @@ impl Scheduler {
     /// for it waits `load`.
     pub fn evict(&self, model: &'static str, load: Duration) {
         self.state.lock().models.insert(model, Load::Cold(load));
+    }
+
+    /// Take requests for `model` from here on, once it has loaded.
+    pub fn offer(&self, model: &ModelSpec, now: Instant) {
+        let load = model.cold.map_or(Load::ReadyAt(now), Load::Cold);
+        self.state.lock().models.insert(model.name, load);
+    }
+
+    /// Refuse every new request for `model`. Those admitted run on.
+    pub fn withdraw(&self, model: &str) {
+        self.state.lock().models.remove(model);
     }
 
     /// Busy slots as a fraction of all slots.
@@ -596,7 +607,10 @@ impl Drop for SlowLink {
 struct SiteShared {
     spec: SiteSpec,
     scheduler: Arc<Scheduler>,
-    readiness: OnceLock<Vec<ReadinessRegistration>>,
+    /// Per model on offer.
+    readiness: Mutex<HashMap<&'static str, ReadinessRegistration>>,
+    /// Requests being served, per model.
+    active: Mutex<HashMap<&'static str, usize>>,
     usage: Mutex<Vec<UsageRecord>>,
     served: Mutex<u64>,
     refused: Mutex<u64>,
@@ -606,7 +620,7 @@ impl SiteShared {
     /// Tell sensing that the scheduler's state moved. One pool serves every
     /// model, so all of them are affected.
     fn changed(&self) {
-        for registration in self.readiness.get().into_iter().flatten() {
+        for registration in self.readiness.lock().values() {
             registration.changed();
         }
     }
@@ -615,7 +629,8 @@ impl SiteShared {
 pub struct Site {
     mesh: Arc<Mesh>,
     shared: Arc<SiteShared>,
-    _serves: Vec<ServeHandle>,
+    access: OrgAccess,
+    serves: Mutex<HashMap<&'static str, ServeHandle>>,
     pool_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -638,46 +653,75 @@ impl Site {
         let shared = Arc::new(SiteShared {
             scheduler: Arc::new(Scheduler::new(&spec, Instant::now())),
             spec,
-            readiness: OnceLock::new(),
+            readiness: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashMap::new()),
             usage: Mutex::new(Vec::new()),
             served: Mutex::new(0),
             refused: Mutex::new(0),
         });
 
-        let sensing = member.mesh.sensing()?;
-        let mut readiness = Vec::new();
-        let mut serves = Vec::new();
-        for model in shared.spec.models.iter().map(|m| m.name) {
-            readiness.push(sensing.provide(
-                CapabilityId::new(capability(model)),
-                Arc::new(Readiness {
-                    scheduler: shared.scheduler.clone(),
-                    model,
-                    ready_within: shared.spec.ready_within,
-                }),
-            )?);
-            let site = shared.clone();
-            serves.push(member.mesh.serve_org_streaming(
-                &service(model),
-                access,
-                move |caller: OrgCaller, request: InferRequest, sink| {
-                    let site = site.clone();
-                    async move { infer(site, model, caller, request, sink).await }
-                },
-            )?);
-            // Only now: the audience is sealed for services already served.
-            if let Some(model) = grants.get(model).filter(|_| access != OrgAccess::SameOrg) {
-                let node = member.mesh.node();
-                node.install_provider_grant_audience(model.grant.clone(), model.key()?)?;
-            }
-        }
-        let _ = shared.readiness.set(readiness);
-        Ok(Self {
+        let site = Self {
             mesh: Arc::new(member.mesh),
             shared,
-            _serves: serves,
+            access,
+            serves: Mutex::new(HashMap::new()),
             pool_task: None,
-        })
+        };
+        for model in &site.shared.spec.models {
+            site.serve(model.name, grants)?;
+        }
+        Ok(site)
+    }
+
+    fn serve(
+        &self,
+        model: &'static str,
+        grants: &HashMap<&'static str, Shared>,
+    ) -> Result<(), Error> {
+        let readiness = self.mesh.sensing()?.provide(
+            CapabilityId::new(capability(model)),
+            Arc::new(Readiness {
+                scheduler: self.shared.scheduler.clone(),
+                model,
+                ready_within: self.shared.spec.ready_within,
+            }),
+        )?;
+        self.shared.readiness.lock().insert(model, readiness);
+        let site = self.shared.clone();
+        let serve = self.mesh.serve_org_streaming(
+            &service(model),
+            self.access,
+            move |caller: OrgCaller, request: InferRequest, sink| {
+                let site = site.clone();
+                async move { infer(site, model, caller, request, sink).await }
+            },
+        )?;
+        self.serves.lock().insert(model, serve);
+        // Only now: the audience is sealed for services already served.
+        if let Some(model) = grants
+            .get(model)
+            .filter(|_| self.access != OrgAccess::SameOrg)
+        {
+            let node = self.mesh.node();
+            node.install_provider_grant_audience(model.grant.clone(), model.key()?)?;
+        }
+        Ok(())
+    }
+
+    /// Stop offering `model`: refuse new requests, finish those under way,
+    /// then take the service down.
+    pub async fn withdraw(&self, model: &'static str) -> Result<(), Error> {
+        self.shared.scheduler.withdraw(model);
+        self.shared.changed();
+        while self.shared.active.lock().get(model).is_some_and(|n| *n > 0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.serves.lock().remove(model);
+        self.shared.readiness.lock().remove(model);
+        self.mesh
+            .announce_capabilities(self.public_capabilities())
+            .await?;
+        Ok(())
     }
 
     /// The static facts, on the public plane: region, GPU class, request
@@ -686,7 +730,9 @@ impl Site {
         let spec = &self.shared.spec;
         let hardware =
             HardwareCapabilities::new().with_gpu(GpuInfo::new(GpuVendor::Nvidia, spec.gpu, 80));
-        spec.models.iter().fold(
+        let offered = self.serves.lock();
+        let models = spec.models.iter().filter(|m| offered.contains_key(m.name));
+        models.fold(
             CapabilitySet::new()
                 .with_hardware(hardware)
                 .with_limits(ResourceLimits::new().with_max_concurrent(spec.slots as u32))
@@ -804,6 +850,22 @@ impl Drop for Site {
     }
 }
 
+/// Counts a request as being served for as long as it lives.
+struct Active(Arc<SiteShared>, &'static str);
+
+impl Active {
+    fn new(site: Arc<SiteShared>, model: &'static str) -> Self {
+        *site.active.lock().entry(model).or_default() += 1;
+        Self(site, model)
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        *self.0.active.lock().entry(self.1).or_default() -= 1;
+    }
+}
+
 /// Serve one request: admit, wait for the slot, stream, record usage.
 async fn infer(
     site: Arc<SiteShared>,
@@ -831,6 +893,7 @@ async fn infer(
 
     let chunk =
         Duration::from_secs_f64(f64::from(TOKENS_PER_CHUNK) / f64::from(site.spec.tokens_per_sec));
+    let _active = Active::new(site.clone(), model);
     let mut at = ticket.first_token;
     let mut left = request.tokens_out;
     while left > 0 {
@@ -893,10 +956,20 @@ pub struct Answer {
 /// How long opening a call may take before the request is placed again.
 const OPEN_WITHIN: Duration = Duration::from_secs(2);
 
-/// Whether another site may do better after this failure. `NoRoute` is final
-/// for a caller that names its provider; here the next attempt picks another.
-fn may_place_again(error: &RpcError) -> bool {
-    default_retryable(error) || matches!(error, RpcError::NoRoute { .. })
+/// Whether another site may do better after this failure. Some are final for a
+/// caller that names its provider; here the next attempt picks another. The
+/// last two are a site that has just withdrawn the model.
+fn may_place_again(error: &OrgSdkError) -> bool {
+    match error {
+        OrgSdkError::Rpc(error) => {
+            default_retryable(error)
+                || matches!(error, RpcError::NoRoute { .. })
+                || matches!(error, RpcError::ServerError { status, .. }
+                    if *status == RpcStatus::NotFound.to_wire())
+        }
+        OrgSdkError::AdmissionDenied(reason) => *reason == CoarseAdmissionReason::Unavailable,
+        _ => false,
+    }
 }
 
 /// The prompt speed an ingress reckons with, in tokens a second. It does not
@@ -1006,7 +1079,7 @@ impl Ingress {
                 }
             }
         }
-        let mut client = self.client.clone();
+        let mut client = self.client.avoiding(failed);
         if let Some(home) = home {
             let saved = f64::from(home.tokens.min(request.tokens_in)) / ASSUMED_PROMPT_SPEED;
             let saved = Duration::from_secs_f64(saved);
@@ -1023,22 +1096,18 @@ impl Ingress {
                 client = client.insisting();
             }
         }
-        if price.is_none() && reading.is_empty() && failed.is_empty() {
+        if price.is_none() && reading.is_empty() {
             return client;
         }
         let ours = client.acting_org();
         let price = price.unwrap_or(LAST_RESORT);
         let slowest = reading.values().max().copied().unwrap_or_default();
-        let failed = failed.to_vec();
         client.charging(move |site| {
-            let mut price = if site.organization == ours {
+            let price = if site.organization == ours {
                 Duration::ZERO
             } else {
                 price
             };
-            if failed.contains(&site.node_id) {
-                price += 2 * LAST_RESORT;
-            }
             if home.is_some_and(|home| home.site == site.node_id) {
                 return price;
             }
@@ -1104,12 +1173,12 @@ impl Ingress {
             };
             let mut stream = match opened {
                 Ok(stream) => stream,
-                Err(OrgSdkError::Rpc(error)) if attempt < attempts && may_place_again(&error) => {
+                Err(error) if attempt < attempts && may_place_again(&error) => {
                     tokio::time::sleep(backoff).await;
                     continue;
                 }
                 // The sites that answered are full, and only a dead one is left.
-                Err(OrgSdkError::Rpc(error)) if busy > 0 && may_place_again(&error) => break,
+                Err(error) if busy > 0 && may_place_again(&error) => break,
                 Err(error) => return Err(error.into()),
             };
             let site = stream.provider_node_id();
@@ -1141,13 +1210,11 @@ impl Ingress {
                         done: false,
                     }));
                 }
-                Some(Err(OrgSdkError::Rpc(error)))
-                    if attempt < attempts && may_place_again(&error) =>
-                {
+                Some(Err(error)) if attempt < attempts && may_place_again(&error) => {
                     failed.push(site);
                     home = home.filter(|home| home.site != site);
                 }
-                Some(Err(OrgSdkError::Rpc(error))) if busy > 0 && may_place_again(&error) => break,
+                Some(Err(error)) if busy > 0 && may_place_again(&error) => break,
                 Some(Err(error)) => return Err(error.into()),
                 None => return Err(INCOMPLETE.into()),
             }
@@ -1458,6 +1525,17 @@ impl Federation {
             ingress.sites.lock().push(id);
         }
         Ok(site)
+    }
+
+    /// Have `site` offer a model of its spec that it withdrew.
+    pub async fn offer(&self, site: &Site, model: &'static str) -> Result<(), Error> {
+        let spec = site.spec().models.iter().find(|m| m.name == model);
+        let spec = spec.ok_or("the site has no such model")?;
+        site.shared.scheduler.offer(spec, Instant::now());
+        site.serve(model, &self.shared)?;
+        let public = site.public_capabilities();
+        site.mesh.announce_capabilities(public).await?;
+        Ok(())
     }
 
     /// Cut (or restore) every delayed link to `site`. Only links that

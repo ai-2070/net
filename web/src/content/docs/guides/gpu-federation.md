@@ -203,6 +203,24 @@ tokio::select! {
 `until_silent` polls `node.peer_is_silent(site)`. It needs `enable_sensing()` to
 notice a site that had already accepted the request.
 
+When you place a request again, pass the sites that failed it to
+`org.avoiding(&failed)`. A site's last readiness answer can outlive it by seconds,
+and this puts it last whatever it said.
+
+### Let sites restart and change models
+
+Call `mesh.keep_attached(site)` on the ingress for every site it dials. A site that
+restarts does not know its callers, so they have to dial it again. They do so about
+a second after it is back.
+
+To take a model down, first answer "not ready" and refuse new requests, let the
+running ones finish, then drop the `ServeHandle`. A request that was on its way is
+refused as `Unavailable` or `NotFound`, and is safe to place at another site.
+
+If a model only reloads, keep its service up and answer "not ready" meanwhile. That
+reaches callers at once. Dropping and serving it again is an announcement, and a node
+sends at most four of those in quick succession, then one every 10 seconds.
+
 ### An HTTP endpoint for serverless functions
 
 A serverless function cannot hold mesh sessions, so let the ingress process serve

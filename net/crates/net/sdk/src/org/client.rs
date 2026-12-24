@@ -865,6 +865,9 @@ pub struct OrgClient {
     /// See [`OrgClient::insisting`].
     #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
     pub(crate) insist: bool,
+    /// See [`OrgClient::avoiding`].
+    #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+    pub(crate) avoid: Vec<u64>,
     /// See [`OrgClient::charging`].
     #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
     pub(crate) charge: Option<ProviderCharge>,
@@ -930,6 +933,18 @@ impl OrgClient {
     pub fn insisting(&self) -> Self {
         Self {
             insist: true,
+            ..self.clone()
+        }
+    }
+
+    /// This client, calling one of `node_ids` only when no other provider can
+    /// be reached, whatever each says of its readiness and whatever it costs.
+    ///
+    /// For placing a request again after a provider failed it: its last
+    /// readiness answer can outlive it by seconds.
+    pub fn avoiding(&self, node_ids: &[u64]) -> Self {
+        Self {
+            avoid: node_ids.to_vec(),
             ..self.clone()
         }
     }
@@ -1426,6 +1441,7 @@ impl OrgClient {
             prefer: None,
             charge: None,
             insist: false,
+            avoid: Vec::new(),
             skew_secs: authority.config.verification_skew_secs,
             _lease: Arc::new(AudienceLeaseGuard::new(node.clone(), grant_ids)),
             #[cfg(all(feature = "cortex", any(test, feature = "fixtures")))]

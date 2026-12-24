@@ -14,6 +14,7 @@
 //! * a conversation returns to the site that has it cached, up to a point;
 //! * a changed estimate reaches the ingress at once;
 //! * a site that queues past its own threshold is left at once;
+//! * a site can withdraw a model and offer it again without failing a request;
 //! * a busy answer did no work, and a second call then succeeds;
 //! * without sensing, a full site is still called: the contrast that makes the
 //!   first witness mean something.
@@ -674,4 +675,51 @@ fn the_scheduler_queues_refuses_and_loads() {
         scheduler.estimate("cold", loading.finish),
         Some(Duration::ZERO)
     );
+}
+
+/// A site takes a model down under traffic and brings it back. The other site
+/// is full, so requests keep trying this one until its service is gone: they
+/// may be told that everything is busy, and never fail.
+///
+/// RED against returning the refusal of a service that is already gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_model_fails_no_request_and_can_return() {
+    let specs = vec![site("a", 32, 8), site("b", 1, 0)];
+    let federation = Federation::stand_up(specs, 1, true).await.unwrap();
+    let ingress = &federation.ingresses[0];
+    federation.sites[1].occupy(MODEL, 6_000);
+    let traffic = async {
+        let mut calls = Vec::new();
+        for turn in 0..300u32 {
+            calls.push(async move {
+                tokio::time::sleep(Duration::from_millis(4) * turn).await;
+                ingress
+                    .infer(MODEL, &request(), 5, Duration::from_millis(20))
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        }
+        futures::future::join_all(calls).await
+    };
+    let swap = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        federation.sites[0].withdraw(MODEL).await.unwrap();
+    };
+    let (answers, ()) = tokio::join!(traffic, swap);
+    let served = answers
+        .into_iter()
+        .filter(|answer| answer.as_ref().expect("no request fails").site.is_some());
+    assert!(served.count() > 0);
+
+    let back = federation.offer(&federation.sites[0], MODEL).await;
+    back.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let served = ingress.infer(MODEL, &request(), 1, Duration::ZERO).await;
+        if served.is_ok_and(|outcome| outcome.site.as_deref() == Some("a")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the model never came back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

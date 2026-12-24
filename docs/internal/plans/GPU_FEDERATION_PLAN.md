@@ -412,6 +412,29 @@ more than 1.5 s:
 - A provider that stops says so (`Internal`, retryable). It used to report
   `Cancelled`, which reads as the caller's own doing and is never retried.
 
+### Sites that restart, join or change models (2026-12-24)
+
+Measured with a request every 100 to 125 ms while the only other site was full.
+
+| Event | Before | Now |
+|---|---|---|
+| A site restarts (crash or clean stop, down 1 to 8 s) | called again 9 to 19 s after it is up | 1.0 to 1.2 s |
+| A new site joins | 0.6 s | 0.6 s |
+| A site withdraws a model | requests in flight to it failed | none fails |
+
+- A restarted node knows none of its callers, and only they can dial it. The
+  redial supervisor waited for three missed heartbeats. It now checks a silent
+  peer at once.
+- A service withdrawn while a request is on its way answered `Denied`, a
+  verdict on the caller. It now answers `Unavailable`.
+- `OrgClient::avoiding` puts a provider last whatever it said of its readiness.
+  A charge could not: a site that says it is not ready still ranked below one
+  whose last answer was merely out of date.
+- Not fixed: a node may announce four changes at once and then one per 10 s
+  (`announce_burst`, `min_announce_interval`). A site that withdraws and offers
+  models several times within seconds is seen late. Keeping the service up and
+  answering "not ready" while a model reloads needs no announcement.
+
 ### Across organizations (2026-12-24)
 
 The plan left this out because the SDK was thought not to express granted

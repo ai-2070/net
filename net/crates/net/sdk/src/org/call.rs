@@ -1011,6 +1011,12 @@ impl OrgClient {
         .into())
     }
 
+    /// Whether to call `node_id` only when no other provider is left: it
+    /// answers nothing, or the caller is [`Self::avoiding`] it.
+    fn is_last_resort(&self, node_id: u64) -> bool {
+        self.avoid.contains(&node_id) || self.node.peer_is_silent(node_id)
+    }
+
     /// ONE derivation over ONE capture: candidates, selection, the final
     /// coherent authority comparison, and — only if that comparison holds — the
     /// derivation's result.
@@ -1053,7 +1059,7 @@ impl OrgClient {
                 let outcome = self.apply_sensed_order(capability, sensed, capture, &mut candidates);
                 // A provider that vanished keeps its last verdict until the
                 // sensing window ends, so one that answers nothing goes last.
-                candidates.sort_by_key(|c| self.node.peer_is_silent(c.provider.node_id()));
+                candidates.sort_by_key(|c| self.is_last_resort(c.provider.node_id()));
                 // Whenever sensing produced ANY verdict, the exact lane decides
                 // over the sensed order. That order already ranks near-tied
                 // viable providers by this node's open calls. Only a genuinely
@@ -1613,9 +1619,9 @@ impl OrgClient {
         if pool.is_empty() {
             return self.select_candidate(capability, candidates, considered);
         }
-        let silent = |c: &&AuthorizedOrgCandidate| self.node.peer_is_silent(c.provider.node_id());
-        if !pool.iter().all(silent) {
-            pool.retain(|c| !silent(c));
+        let last = |c: &&AuthorizedOrgCandidate| self.is_last_resort(c.provider.node_id());
+        if !pool.iter().all(last) {
+            pool.retain(|c| !last(c));
         }
         if let Some((preferred, _)) = self.prefer {
             if let Some(candidate) = pool.iter().find(|c| c.provider.node_id() == preferred) {

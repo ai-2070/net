@@ -1713,6 +1713,9 @@ async fn admit_and_dispatch_protected(
     // E1.2: the PROVIDER must itself hold the capability. `has_local_capability`
     // (not `may_execute`) — the caller's authorization is the org proof, never
     // the announcement allow-list.
+    // `Unavailable`, not `Denied`: the service was withdrawn while this request
+    // was on its way, which says nothing of the caller, and another provider
+    // may serve it.
     if !crate::adapter::net::behavior::fold::capability_bridge::has_local_capability(
         mesh.capability_fold(),
         mesh.node_id(),
@@ -1725,7 +1728,7 @@ async fn admit_and_dispatch_protected(
             claimed_origin,
             call_id,
             from_node,
-            CoarseAdmissionReason::Denied,
+            CoarseAdmissionReason::Unavailable,
         );
         return;
     }
@@ -2047,7 +2050,7 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
             claimed_origin,
             call_id,
             from_node,
-            CoarseAdmissionReason::Denied,
+            CoarseAdmissionReason::Unavailable,
         );
         return;
     }
