@@ -38770,6 +38770,7 @@ impl MeshNode {
         let self_weak = self.self_weak.clone();
         tokio::spawn(async move {
             let mut asked: HashMap<u64, std::time::Instant> = HashMap::new();
+            let mut silent = std::collections::HashSet::new();
             while !shutdown.load(Ordering::Acquire) {
                 tokio::select! {
                     _ = tokio::time::sleep(RPC_PENDING_CHECK_INTERVAL) => {}
@@ -38785,6 +38786,9 @@ impl MeshNode {
                 });
                 if let Some(node) = self_weak.get().and_then(std::sync::Weak::upgrade) {
                     node.ask_quiet_providers(&mut asked);
+                    // Silent may mean restarted: find out, and dial it again.
+                    node.redial
+                        .wake_for_silent(&mut silent, |peer| node.peer_is_silent(peer));
                 }
             }
         })

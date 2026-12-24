@@ -12,7 +12,8 @@
 //!   again right after the link returns;
 //! * a dead host ends the open call long before its deadline;
 //! * a host that shuts down says so, and does not blame the caller;
-//! * a dead host costs its next callers under two seconds, and none an error.
+//! * a dead host costs its next callers under two seconds, and none an error;
+//! * a host that comes back is called again within seconds, as is a new one.
 
 #![cfg(all(feature = "net", feature = "cortex"))]
 
@@ -267,4 +268,58 @@ async fn a_first_call_moves_on_from_a_dead_host() {
     // RED only if the dead site was tried at all.
     assert!(first_token > Duration::from_secs(1), "{first_token:?}");
     assert!(first_token < Duration::from_secs(4), "{first_token:?}");
+}
+
+/// How long after `up` the site called `name` serves a request.
+async fn served_after(federation: &Federation, name: &str, up: Instant) -> Duration {
+    let request = request(8);
+    while up.elapsed() < Duration::from_secs(20) {
+        let ingress = &federation.ingresses[0];
+        let served = tokio::time::timeout(
+            Duration::from_secs(2),
+            ingress.infer(MODEL, &request, 1, Duration::ZERO),
+        );
+        if let Ok(Ok(outcome)) = served.await {
+            if outcome.site.as_deref() == Some(name) {
+                return up.elapsed();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{name} was never called");
+}
+
+/// The only site vanishes and its process is replaced. The replacement knows
+/// none of its callers, so they have to notice and dial it.
+///
+/// RED against redialing after three missed heartbeats (9 to 19 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_host_is_called_again_within_seconds() {
+    let (federation, answer, _) = streaming().await;
+    drop(answer);
+    federation.cut(federation.sites[0].node_id(), true);
+    for _ in 0..4 {
+        // Callers are what notices.
+        let request = request(8);
+        let call = federation.ingresses[0].infer(MODEL, &request, 1, Duration::ZERO);
+        let _ = tokio::time::timeout(Duration::from_millis(500), call).await;
+    }
+    let up = Instant::now();
+    let _site = federation.bring_up(site("a")).await.expect("restart");
+    let took = served_after(&federation, "a", up).await;
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+/// A site that joins a federation whose only other site is full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_host_is_called_within_seconds() {
+    let (federation, answer, _) = streaming().await;
+    drop(answer);
+    for _ in 0..16 {
+        federation.sites[0].occupy(MODEL, 6_000);
+    }
+    let up = Instant::now();
+    let _site = federation.bring_up(site("b")).await.expect("join");
+    let took = served_after(&federation, "b", up).await;
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }

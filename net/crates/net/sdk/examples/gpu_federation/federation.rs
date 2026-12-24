@@ -380,6 +380,8 @@ pub struct Org {
     audience: OwnerAudienceCredential,
     psk: [u8; 32],
     dir: tempfile::TempDir,
+    /// Every member so far. A real node loads its own identity from disk.
+    members: Mutex<HashMap<String, Identity>>,
 }
 
 /// What a partner hands over to share one model: the grant, and the key that
@@ -409,17 +411,30 @@ impl Org {
             audience,
             psk: rand::random(),
             dir: tempfile::tempdir()?,
+            members: Mutex::new(HashMap::new()),
         })
     }
 
-    /// A node adopted into the organization, not yet started.
+    /// A node adopted into the organization, not yet started. The same name
+    /// again is the same node after a restart.
     async fn member(&self, name: &str, sensing: bool) -> Result<Member, Error> {
         let dir: PathBuf = self.dir.path().join(name);
-        let identity = Identity::generate();
-        let entity = identity.entity_id().clone();
-        let cert =
-            OrgMembershipCert::try_issue(&self.keypair, entity.clone(), 1, CREDENTIAL_TTL_SECS)?;
-        NodeAuthority::adopt_with_audience(&dir, cert, &entity, 0, None, &self.audience)?;
+        let known = self.members.lock().get(name).cloned();
+        let identity = if let Some(identity) = known {
+            identity
+        } else {
+            let identity = Identity::generate();
+            let entity = identity.entity_id().clone();
+            let cert = OrgMembershipCert::try_issue(
+                &self.keypair,
+                entity.clone(),
+                1,
+                CREDENTIAL_TTL_SECS,
+            )?;
+            NodeAuthority::adopt_with_audience(&dir, cert, &entity, 0, None, &self.audience)?;
+            self.members.lock().insert(name.into(), identity.clone());
+            identity
+        };
 
         let mut builder = MeshBuilder::new("127.0.0.1:0", &self.psk)?.identity(identity.clone());
         if sensing {
@@ -490,6 +505,8 @@ impl Org {
 struct SlowLink {
     /// The site it leads to.
     site: u64,
+    /// The end that faces it.
+    far: Arc<tokio::net::UdpSocket>,
     /// While set, every datagram is lost: a dead host or a cut cable.
     cut: Arc<AtomicBool>,
     address: std::net::SocketAddr,
@@ -556,6 +573,7 @@ impl SlowLink {
         }
         Ok(Self {
             site,
+            far,
             cut,
             address,
             tasks,
@@ -681,6 +699,23 @@ impl Site {
                 )
             },
         )
+    }
+
+    async fn start(&mut self) -> Result<(), Error> {
+        self.mesh.start()?;
+        let public = self.public_capabilities();
+        self.mesh.announce_capabilities(public).await?;
+        self.publish_pool();
+        Ok(())
+    }
+
+    /// Shut down the way a process does that was asked to.
+    pub async fn stop(&self) -> Result<(), Error> {
+        if let Some(task) = &self.pool_task {
+            task.abort();
+        }
+        net::adapter::Adapter::shutdown(self.mesh.node().as_ref()).await?;
+        Ok(())
     }
 
     /// Republish the GPU pool every second. Records expire after 30 s.
@@ -912,8 +947,9 @@ pub struct Ingress {
     mesh: Mesh,
     /// Its organization is the partner's.
     partner: bool,
+    region: String,
     /// The sites it has a session with.
-    sites: Vec<u64>,
+    sites: Mutex<Vec<u64>>,
     client: OrgClient,
     sensing: bool,
     /// Open for the whole run, so readiness is already flowing when the first
@@ -962,7 +998,7 @@ impl Ingress {
         };
         let mut reading = HashMap::new();
         if request.conversation.is_some() && reads.load(Ordering::Relaxed) {
-            for site in &self.sites {
+            for site in self.sites.lock().iter() {
                 if let Some(speed) = self.announced_speed(*site, model) {
                     let speed = f64::from(speed) * f64::from(READS_FASTER);
                     let time = Duration::from_secs_f64(f64::from(request.tokens_in) / speed);
@@ -1037,8 +1073,8 @@ impl Ingress {
     /// be placed again, up to `attempts` times in all: after `Busy`, and after
     /// a site that stopped or answers nothing. That one may have done part of the
     /// work, which costs GPU time and changes no answer. Once an answer has
-    /// begun it never is. `Err(busy)` in the inner result: the last attempt
-    /// found a full site too.
+    /// begun it never is. `Err(busy)` in the inner result: no attempt found a
+    /// free site, and at least one found a full one.
     pub async fn open(
         &self,
         model: &str,
@@ -1072,6 +1108,8 @@ impl Ingress {
                     tokio::time::sleep(backoff).await;
                     continue;
                 }
+                // The sites that answered are full, and only a dead one is left.
+                Err(OrgSdkError::Rpc(error)) if busy > 0 && may_place_again(&error) => break,
                 Err(error) => return Err(error.into()),
             };
             let site = stream.provider_node_id();
@@ -1109,6 +1147,7 @@ impl Ingress {
                     failed.push(site);
                     home = home.filter(|home| home.site != site);
                 }
+                Some(Err(OrgSdkError::Rpc(error))) if busy > 0 && may_place_again(&error) => break,
                 Some(Err(error)) => return Err(error.into()),
                 None => return Err(INCOMPLETE.into()),
             }
@@ -1124,7 +1163,7 @@ impl Ingress {
         let other = |id: &u64| {
             *id != site && !node.peer_is_silent(*id) && self.announced_speed(*id, model).is_some()
         };
-        while !(node.peer_is_silent(site) && self.sites.iter().any(other)) {
+        while !(node.peer_is_silent(site) && self.sites.lock().iter().any(other)) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -1268,8 +1307,11 @@ impl Ingress {
 pub struct Federation {
     pub sites: Vec<Site>,
     pub ingresses: Vec<Ingress>,
-    links: Vec<SlowLink>,
-    _orgs: [Org; 2],
+    links: Mutex<Vec<SlowLink>>,
+    apart: Duration,
+    /// What the partner shares with us.
+    shared: HashMap<&'static str, Shared>,
+    orgs: [Org; 2],
 }
 
 impl Federation {
@@ -1337,6 +1379,8 @@ impl Federation {
                 );
                 accepted?;
                 connected?;
+                // Dial it again whenever it restarts or drops out.
+                member.mesh.keep_attached(site.node_id());
             }
             let client = member
                 .mesh
@@ -1344,7 +1388,8 @@ impl Federation {
             callers.push(Ingress {
                 mesh: member.mesh,
                 partner: is_partner,
-                sites: sites.iter().map(Site::node_id).collect(),
+                region: (*region).into(),
+                sites: Mutex::new(sites.iter().map(Site::node_id).collect()),
                 client,
                 sensing,
                 watches: Mutex::new(Vec::new()),
@@ -1356,11 +1401,7 @@ impl Federation {
             });
         }
         for site in &mut sites {
-            site.mesh.start()?;
-            site.mesh
-                .announce_capabilities(site.public_capabilities())
-                .await?;
-            site.publish_pool();
+            site.start().await?;
         }
         for ingress in &callers {
             ingress.mesh.start()?;
@@ -1372,17 +1413,57 @@ impl Federation {
         let federation = Self {
             sites,
             ingresses: callers,
-            links,
-            _orgs: [org, partner],
+            links: Mutex::new(links),
+            apart,
+            shared,
+            orgs: [org, partner],
         };
         federation.settle().await?;
         Ok(federation)
     }
 
+    /// Bring a site up while everything else runs. A new name joins: every
+    /// ingress dials it. A name seen before is that site after a restart, at
+    /// its old address, and the ingresses are left to notice.
+    pub async fn bring_up(&self, spec: SiteSpec) -> Result<Site, Error> {
+        let org = &self.orgs[usize::from(spec.partner)];
+        let returns = org.members.lock().contains_key(spec.name);
+        let region = spec.region;
+        let mut site = Site::stand_up(org, spec, &self.shared).await?;
+        let (id, address) = (site.node_id(), site.mesh.local_addr());
+        if returns {
+            let mut ends = Vec::new();
+            for link in self.links.lock().iter().filter(|link| link.site == id) {
+                ends.push((link.far.clone(), link.cut.clone()));
+            }
+            for (far, cut) in ends {
+                far.connect(address).await?;
+                cut.store(false, Ordering::Relaxed);
+            }
+            site.start().await?;
+            return Ok(site);
+        }
+        site.start().await?;
+        for ingress in &self.ingresses {
+            let mut address = address;
+            if !self.apart.is_zero() && ingress.region != region {
+                let link = SlowLink::open(id, address, self.apart / 2).await?;
+                address = link.address;
+                self.links.lock().push(link);
+            }
+            let address = address.to_string();
+            let key = site.mesh.public_key();
+            ingress.mesh.connect_via(&address, key, id).await?;
+            ingress.mesh.keep_attached(id);
+            ingress.sites.lock().push(id);
+        }
+        Ok(site)
+    }
+
     /// Cut (or restore) every delayed link to `site`. Only links that
     /// [`Self::stand_up_apart`] put a delay on can be cut.
     pub fn cut(&self, site: u64, cut: bool) {
-        for link in self.links.iter().filter(|link| link.site == site) {
+        for link in self.links.lock().iter().filter(|link| link.site == site) {
             link.cut.store(cut, Ordering::Relaxed);
         }
     }
