@@ -328,6 +328,45 @@ async fn a_long_prompt_goes_to_a_partner_that_is_worth_its_price() {
     }
 }
 
+/// The site that holds a conversation is too busy to be ready. The follow-up
+/// waits there while the other site is busy too, and leaves once that one is
+/// idle. Without insisting it leaves at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conversation_leaves_a_site_that_is_not_ready_only_for_an_idle_one() {
+    let ms = Duration::from_millis;
+    for (insists, other_busy, stays) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let federation = Federation::stand_up(vec![site("a", 1, 4), site("b", 1, 4)], 1, true)
+            .await
+            .expect("stand up");
+        let ingress = &federation.ingresses[0];
+        ingress.insists.store(insists, Ordering::Relaxed);
+        let turn = InferRequest {
+            tokens_in: 1_500,
+            tokens_out: 8,
+            conversation: Some(1),
+        };
+        let ask = || async {
+            let outcome = ingress.infer(MODEL, &turn, 1, Duration::ZERO).await;
+            outcome.expect("answered").site.expect("served")
+        };
+        let home = ask().await;
+        tokio::time::sleep(ms(300)).await;
+        for site in &federation.sites {
+            // 3 s: past the two-second bound. 1 s: ready, with a wait.
+            let tokens = if site.spec().name == home { 300 } else { 100 };
+            if site.spec().name == home || other_busy {
+                site.occupy(MODEL, tokens).expect("idle");
+            }
+        }
+        tokio::time::sleep(ms(300)).await;
+        assert_eq!(ask().await == home, stays, "{insists} {other_busy}");
+    }
+}
+
 /// A slow site next door and a fast one 100 ms away, both idle. A long prompt
 /// travels, because the fast site has it read a second sooner. A short one
 /// stays, because the trip costs more than it saves. Without placing, distance

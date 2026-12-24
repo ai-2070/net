@@ -25,7 +25,8 @@
 //! the earlier ones, and a site that still holds a conversation reads only what
 //! is new. Its arms add one thing at a time: sensing, a preference for the site
 //! a conversation last ran on, and placing a new conversation on the idle site
-//! that reads its prompt first.
+//! that reads its prompt first, and staying with a site that is too busy to be
+//! ready. `--load 140` is where the last one starts to matter.
 //!
 //! `model/model.py` runs the same federation in virtual time, for trying a
 //! policy over hundreds of seeds.
@@ -66,6 +67,8 @@ struct Args {
     uniform: bool,
     apart: Duration,
     chat: bool,
+    /// Load of `--chat`, in percent of three conversations a second.
+    load: u64,
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -76,6 +79,7 @@ fn parse_args() -> Result<Args, Error> {
         uniform: false,
         apart: Duration::ZERO,
         chat: false,
+        load: 100,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -96,6 +100,7 @@ fn parse_args() -> Result<Args, Error> {
             .parse()?;
         match flag.as_str() {
             "--seed" => args.seed = value,
+            "--load" => args.load = value.max(1),
             "--seconds" => args.seconds = value.max(1),
             "--apart-ms" => args.apart = Duration::from_millis(value),
             "--ready-ms" => args.ready = Duration::from_millis(value),
@@ -191,10 +196,10 @@ fn arrivals(seed: u64, seconds: u64) -> Vec<Arrival> {
     }
 }
 
-/// Three conversations a second: three chats to one agent session. A chat
+/// Three conversations a second at a `load` of 100: three chats to one agent session. A chat
 /// starts short and waits for its reader. An agent starts with a long context
 /// and answers at once.
-fn conversations(seed: u64, seconds: u64) -> Vec<Arrival> {
+fn conversations(seed: u64, seconds: u64, load: u64) -> Vec<Arrival> {
     let mut rng = StdRng::seed_from_u64(seed);
     let wait = |rng: &mut StdRng, mean: f64| {
         Duration::from_secs_f64(-(1.0 - rng.random_range(0.0..1.0_f64)).ln() * mean)
@@ -202,7 +207,7 @@ fn conversations(seed: u64, seconds: u64) -> Vec<Arrival> {
     let mut at = Duration::ZERO;
     let mut arrivals = Vec::new();
     loop {
-        at += wait(&mut rng, 1.0 / 3.0);
+        at += wait(&mut rng, 100.0 / (3 * load) as f64);
         if at.as_secs() >= seconds {
             return arrivals;
         }
@@ -488,7 +493,7 @@ async fn chat(args: &Args) -> Result<(), Error> {
     println!(
         "seed {}: {} conversations started over {} s, replayed per arm\n",
         args.seed,
-        conversations(args.seed, args.seconds).len(),
+        conversations(args.seed, args.seconds, args.load).len(),
         args.seconds
     );
     println!(
@@ -498,22 +503,24 @@ async fn chat(args: &Args) -> Result<(), Error> {
     // The arms run side by side, each on a federation of its own: they mostly
     // sleep, and one after the other would take four times as long.
     let mut arms = Vec::new();
-    for (arm, sensing, prefers_home, places_by_reading) in [
-        ("spread", false, false, false),
-        ("sensed", true, false, false),
-        ("+ prefers home", true, true, false),
-        ("+ places by reading", true, true, true),
+    for (arm, sensing, prefers_home, places_by_reading, insists) in [
+        ("spread", false, false, false, false),
+        ("sensed", true, false, false, false),
+        ("+ prefers home", true, true, false, false),
+        ("+ places by reading", true, true, true, false),
+        ("+ insists on home", true, true, true, true),
     ] {
         let sites = sites(DEFAULT_PROVIDER_START_WITHIN, args.uniform);
         let federation =
             Federation::stand_up_apart(sites, &["us", "eu"], args.apart, sensing).await?;
         for ingress in &federation.ingresses {
             ingress.prefers_home.store(prefers_home, Ordering::Relaxed);
+            ingress.insists.store(insists, Ordering::Relaxed);
             ingress
                 .places_by_reading
                 .store(places_by_reading, Ordering::Relaxed);
         }
-        let load = conversations(args.seed, args.seconds);
+        let load = conversations(args.seed, args.seconds, args.load);
         arms.push(tokio::spawn(run(
             arm.to_string(),
             Arc::new(federation),

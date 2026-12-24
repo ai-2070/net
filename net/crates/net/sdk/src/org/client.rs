@@ -862,6 +862,9 @@ pub struct OrgClient {
     /// See [`OrgClient::preferring`].
     #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
     pub(crate) prefer: Option<(u64, std::time::Duration)>,
+    /// See [`OrgClient::insisting`].
+    #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+    pub(crate) insist: bool,
     /// See [`OrgClient::charging`].
     #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
     pub(crate) charge: Option<ProviderCharge>,
@@ -909,6 +912,24 @@ impl OrgClient {
     pub fn preferring(&self, node_id: u64, head_start: std::time::Duration) -> Self {
         Self {
             prefer: Some((node_id, head_start)),
+            ..self.clone()
+        }
+    }
+
+    /// This client, keeping to the [`Self::preferring`] provider when that one
+    /// says it is not ready, unless another ready provider is idle.
+    ///
+    /// For a provider that is worth asking again because it holds state, such
+    /// as a cached prompt. Leaving it for another busy provider makes that one
+    /// do the work over, and everyone queued there waits for it. Under heavy
+    /// load that costs more than it saves.
+    ///
+    /// The call may be refused by the provider's own handler, so be ready to
+    /// call again. A provider with no current readiness evidence is not kept
+    /// to: it may be gone. Without `preferring` this changes nothing.
+    pub fn insisting(&self) -> Self {
+        Self {
+            insist: true,
             ..self.clone()
         }
     }
@@ -1404,6 +1425,7 @@ impl OrgClient {
             acting_org,
             prefer: None,
             charge: None,
+            insist: false,
             skew_secs: authority.config.verification_skew_secs,
             _lease: Arc::new(AudienceLeaseGuard::new(node.clone(), grant_ids)),
             #[cfg(all(feature = "cortex", any(test, feature = "fixtures")))]

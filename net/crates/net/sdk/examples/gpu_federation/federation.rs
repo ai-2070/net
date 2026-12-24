@@ -905,6 +905,9 @@ pub struct Ingress {
     homes: Mutex<HashMap<u64, Home>>,
     /// Whether a conversation prefers the site it last ran on.
     pub prefers_home: AtomicBool,
+    /// Whether it stays there when that site is too busy to be ready, unless
+    /// another is idle.
+    pub insists: AtomicBool,
     /// Whether a new conversation goes to the idle site that would have read
     /// its prompt first, the trip there included.
     pub places_by_reading: AtomicBool,
@@ -994,8 +997,14 @@ impl Ingress {
             // Worth waiting there for as long as reading it again would take.
             Some(home) => {
                 let saved = f64::from(home.tokens.min(request.tokens_in)) / ASSUMED_PROMPT_SPEED;
-                self.client(model, None)
-                    .preferring(home.site, Duration::from_secs_f64(saved))
+                let client = self
+                    .client(model, None)
+                    .preferring(home.site, Duration::from_secs_f64(saved));
+                if self.insists.load(Ordering::Relaxed) {
+                    client.insisting()
+                } else {
+                    client
+                }
             }
             None => self.client(model, request.conversation.map(|_| request)),
         };
@@ -1251,6 +1260,7 @@ impl Federation {
                 watches: Mutex::new(Vec::new()),
                 homes: Mutex::new(HashMap::new()),
                 prefers_home: AtomicBool::new(true),
+                insists: AtomicBool::new(true),
                 places_by_reading: AtomicBool::new(true),
                 partner_charge: Mutex::new(None),
             });

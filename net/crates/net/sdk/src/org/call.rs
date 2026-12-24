@@ -1233,6 +1233,17 @@ impl OrgClient {
             viable.extend(plane.viable_for_call(|id| self.node.org_call_in_flight(id), charge));
             not_ready.extend_from_slice(plane.non_viable());
         }
+        if let Some((preferred, _)) = self.prefer.filter(|_| self.insist) {
+            let idle = planes.iter().any(|plane| {
+                plane.rows().iter().any(|row| {
+                    row.estimated_start == Some(Duration::ZERO) && viable.contains(&row.provider)
+                })
+            });
+            if !idle && not_ready.contains(&preferred) {
+                not_ready.retain(|id| *id != preferred);
+                viable.insert(0, preferred);
+            }
+        }
         if candidates.len() < 2 || (viable.is_empty() && not_ready.is_empty()) {
             return SensedOutcome::default();
         }
