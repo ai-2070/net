@@ -1,0 +1,228 @@
+# GPU federation for inference
+
+## Status
+
+**Proposed 2026-12-24. Nothing here is built.** Source was read at
+`bd1a801b4` (`master`); no build or test was run. Paths are relative to
+`net/crates/net/` unless they start with `docs/`. Items marked *unverified*
+were not read far enough to state as fact, and Stage 0 settles them.
+
+Owner decisions already taken (2026-12-24):
+
+- **Single organization.** Cross-fleet routing is out of this plan.
+- **No per-GPU detail in the capability schema.** Choosing a GPU inside a
+  datacenter is the job of that datacenter's own scheduler, a layer below
+  Net. GPU pools are modelled as islands.
+- **No settlement.** Billing is the cloud provider's. Net emits usage
+  records and nothing else. `net-payments` is not involved.
+
+## Goal
+
+Route an inference request to the site that can start it soonest, across
+datacenters, without the caller naming a site. Show it working in a demo
+that measures the gain.
+
+The request path this plan assumes:
+
+```text
+serverless endpoint ──HTTPS──▶ ingress (a Net node, one per region)
+ingress ── org.call_streaming("infer.<model>") ──▶ site (a Net node)
+site ── local scheduler ──▶ a GPU          (not Net's concern)
+site ── token stream ──▶ ingress ──▶ endpoint
+```
+
+## The layering
+
+A **site** is one Net node that fronts one cluster and its scheduler
+(Kubernetes, Slurm, a Triton or vLLM fleet). It tells the mesh three things:
+
+1. which models the cluster serves,
+2. what GPU pools it has, and
+3. how soon it could start a new request for each model.
+
+It never announces an individual GPU's queue. Net picks the site; the site's
+scheduler picks the GPU.
+
+This granularity also fits a limit in the substrate. An exact sensing watch
+covers a bounded provider population per capability (32, as
+`MAX_COALESCED_TOP` is documented to equal it, `sdk/src/sensing/consumer.rs`;
+*unverified* against the constant itself). Thirty-two sites per model per
+ingress is workable. Thirty-two GPUs is not.
+
+## What is reused
+
+Every row was read at the cited line.
+
+| Need | Existing surface | Source |
+|---|---|---|
+| Serve a model as a protected streaming service | `Mesh::serve_org_streaming` | `sdk/src/org/serve.rs:265` |
+| Call it without naming a provider | `OrgClient::call_streaming` | `sdk/src/org/call.rs:733` |
+| Order candidates by readiness | The same call plans through `SensedSelection` and `apply_sensed_order` | `sdk/src/org/call.rs:963`, `:1171` |
+| Publish readiness from a value | `SensingClient::provide_value`, `ReadinessValue::Ready { estimated_start }` | `sdk/src/sensing/value.rs:167`, `:41` |
+| Turn sensing on and sign under a boot epoch | `MeshBuilder::enable_sensing`, `sensing_incarnation`; `FileIncarnation` | `sdk/src/mesh.rs:486`, `:503` |
+| Describe a GPU pool with live load | `IslandRecord { units, capabilities, load, p50_latency_us }`, `Mesh::publish_island_topology` | `src/adapter/net/behavior/fold/island.rs:112`, `sdk/src/mesh.rs:1851` |
+| Announce models and GPU class | `software.model.*`, `hardware.gpu.*` tags; each model is its own signed entry | `docs/CAPABILITIES_SCHEMA.md`, `docs/BEHAVIOR.md` |
+| Operator view of capacity | `Mesh::capability_capacity_ranking` | `sdk/src/mesh.rs:2064` |
+| One shared owner audience across members | `NodeAuthority::adopt_with_audience` | `src/adapter/net/behavior/org_authority.rs:781` |
+
+The important consequence: **the ingress needs no selector of its own.**
+`OrgClient::call_streaming` already applies the sensed order beneath the
+call. Without sensing it selects deterministically by lowest provider
+`EntityId`, so every request goes to the same site. That contrast is the
+demo.
+
+## Design
+
+### Site
+
+- **Service per model.** A site serves `infer.<model>` for each model it
+  offers. Sensing is keyed by capability, so this makes readiness a fact
+  about one (site, model) pair. One `infer` service with a model argument
+  would give one readiness value for the whole site.
+- **Readiness.** For each served model the site holds a `ValueReadiness` and
+  calls `set` when its scheduler's state changes: a slot frees, the queue
+  grows, a model finishes loading. `estimated_start` is the scheduler's own
+  estimate of the wait. A full queue is `NotReady`.
+- **Cold models.** A model that is offered but not loaded reports its load
+  time as `estimated_start`. Under the default two-second start bound
+  (`DEFAULT_PROVIDER_START_WITHIN`, `sdk/src/sensing/consumer.rs:392`) that
+  reads as not ready, so warm sites are preferred and the cold one is still
+  eligible when nothing else is.
+- **Pools.** One island per GPU pool, republished on each heartbeat with
+  `load`, `p50_latency_us` and the models warm on it. Records expire after
+  30 s. The demo publishes and displays them; routing does not read them.
+- **Static facts.** Model list and GPU class go in the capability set. They
+  change rarely, which suits the 10 s announce ceiling. Load never goes
+  there.
+- **Usage.** On stream end the site writes one record: model, tokens in and
+  out, the caller entity from `OrgCaller`, the site. The provider's billing
+  reads that log.
+
+### Ingress
+
+- A Net node in the same organization with a dispatcher grant.
+- Holds a direct session to every site it may call. Protected RPC is
+  direct-session-only.
+- One call per request: `org.call_streaming("infer.<model>", &request)`.
+  The provider is pinned for the stream and the call is never retried.
+- A site that is full answers with a typed "busy" as the first stream item
+  and does no work. The ingress may then place a new call, because nothing
+  ran. After the first token it never does.
+
+### Known limits
+
+- **Stale readiness can herd.** Between two attestations every request from
+  an ingress may go to the same best-ranked site. Whether the caller's own
+  in-flight count (`begin_org_call`, `sdk/src/org/call.rs:569`) feeds the
+  order is *unverified*. The demo measures this instead of assuming it.
+- **Readiness is one number.** There is no queue depth, free KV-cache, or
+  session affinity for prompt-cache reuse.
+- **Private services are not in the public fold.** `serve_org` announces on
+  the owner-private plane, so `capability_capacity_ranking` sees only what a
+  site also announces publicly. The model list and GPU class would be public
+  on the mesh. On a mesh closed by its PSK that is acceptable; it is a
+  decision below.
+- **Multi-GPU encoding stays deferred** (`docs/CAPABILITIES_SCHEMA.md:77`).
+  This plan does not touch it.
+- **Loopback has no distance.** In one process every route estimate is the
+  same, so the demo cannot show proximity until latency is injected
+  (Stage 4).
+
+## The demo
+
+One Rust example, `sdk/examples/gpu_federation.rs`, all nodes in one process
+over loopback UDP.
+
+- **Topology.** One organization, two regions, three sites in each, one
+  ingress per region.
+- **Simulated scheduler per site.** Fixed slots, tokens per second, a FIFO
+  queue, and a model-load delay. It streams fake tokens at its rate.
+- **Models.** One served everywhere, one served by a subset with one site
+  cold.
+- **Load.** Open-loop arrivals with a burst, the same seed for each arm.
+- **Arms.** Sensing off (the deterministic order) and sensing on.
+- **Output.** Time to first token at p50 and p99, requests per site, peak
+  queue per site, busy refusals, and a capacity table from the public fold.
+
+The example stands its nodes up itself, following
+`sdk/tests/org_exact_sensing.rs`. The cluster harness
+(`sdk/src/testing/cluster.rs`) does not appear to provision identities or
+org authority (*unverified* past its header).
+
+## Stages
+
+**Stage 0 — settle the unverified items.** No code.
+
+- Are the issuance types (`OrgKeypair`, `OrgMembershipCert`,
+  `OrgDispatcherGrant`, `NodeAuthority`) reachable without the `fixtures`
+  feature? This decides the example's `required-features`.
+- Does the caller's in-flight count affect the sensed order, and how often
+  is readiness re-attested between state edges?
+- The exact sensed-population bound.
+- How the capability fold's `region` is set, for a by-region capacity view.
+- Whether `sdk/tests/*.rs` are discovered automatically in CI or pinned by
+  name.
+
+**Stage 1 — the routing core and its witness.**
+
+- The simulated scheduler and the site and ingress wiring, in the example.
+- `sdk/tests/gpu_federation.rs`: three sites, real signed readiness.
+  Witnesses: a stream reaches a ready site and not a full one; of two ready
+  sites the lower estimate wins; a busy refusal does no work and a second
+  call succeeds; with sensing off the order is the deterministic one.
+- Exit: the witness passes under nextest with `--retries 0`.
+
+**Stage 2 — the measured demo.**
+
+- Both arms, the load generator, the printed report, islands and the
+  capacity table, usage records.
+- Exit: the report is reproducible from a seed and the numbers are written
+  into this plan, including the herding result.
+
+**Stage 3 — docs.**
+
+- A guide at `web/src/content/docs/guides/gpu-federation.md` and an entry in
+  the example list. `bun run check` from `web/`.
+
+**Stage 4 — optional, each needs its own go-ahead.**
+
+- An HTTP ingress with an OpenAI-style streaming endpoint. It lives outside
+  the SDK crate: axum is in the graph only behind `rtc-bootstrap`, which
+  brings WebRTC. It should later converge with
+  `SERVERLESS_CAPABILITY_INTEGRATION_PLAN.md`, which is a draft with open
+  gates and is not a dependency here.
+- Injected inter-region latency, so the route estimate matters.
+- A coalesced watch for more sites than the exact bound.
+
+## Not in this plan
+
+- Cross-organization routing. Granted sensing exists in core and the SDK
+  cannot express it.
+- Any change to `AXIS_SCHEMA`, the wire format, or a binding.
+- A `net_sdk::inference` module. If Stage 2 shows the composition is worth
+  packaging, that is a separate plan, SDK first and bindings forwarding to
+  it.
+- Gang claims for jobs that span GPU pools. Inference requests here take no
+  exclusive claim.
+- Retries, hedging, or speculative duplicate calls.
+
+## Decisions for the owner
+
+1. **What a site is.** One Net node per cluster (recommended), or one per
+   rack. Per rack multiplies the sensed population and moves Net toward the
+   scheduler's job.
+2. **Public static facts.** Announce model list and GPU class on the public
+   plane (recommended, the capacity view needs it), or keep everything
+   owner-private and drop the capacity table from the demo.
+3. **Baseline arm.** Both arms on the organization path (recommended), or
+   add round-robin over a public service as a third reference. The third arm
+   uses a different authorization path, so it compares less cleanly.
+4. **Home of the example.** `sdk/examples/` (recommended), or a new
+   workspace member if the simulator grows.
+
+## Verification
+
+Per `AGENTS.md`: `cargo check` as the inner loop, the new test binary alone
+under nextest with `--no-tests=fail --retries 0`, then the pre-push
+checklist once, including `cargo doc -p net-mesh-sdk` with the CI feature
+list.
