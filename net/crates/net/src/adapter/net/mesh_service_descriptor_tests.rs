@@ -203,6 +203,7 @@ async fn a_private_services_descriptor_never_reaches_the_plaintext_set() {
     for (service, visibility) in [
         ("owned", CapabilityVisibility::OwnerScoped),
         ("granted", CapabilityVisibility::GrantedAudience),
+        ("both", CapabilityVisibility::OwnerAndGranted),
     ] {
         provider
             .rpc_local_services

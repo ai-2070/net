@@ -370,10 +370,13 @@ of ours, a full site of the partner's, and who is billed.
 
 What a federation of several organizations still lacks:
 
-1. **One name for both audiences.** `OrgAccess` is `SameOrg` or `Granted`, and
-   a name can be served once per node. A cluster that serves its own users and
-   lends spare capacity needs two service names, and its scheduler's readiness
-   under both.
+1. **One name for both audiences. Done (owner decision, 2026-12-24).**
+   `OrgAccess` was `SameOrg` or `Granted`, and a name can be served once per
+   node, so a cluster that lends spare capacity needed two service names.
+   `OrgAccess::SameOrgOrGranted` serves both. A call with a grant is held to
+   every `CrossOrgGranted` check and one without to every `OwnerDelegated`
+   check. Rust only so far: the C, Go, Python and TypeScript bindings do not
+   offer it.
 2. **Weighing a partner against our own. Done.** Our own ready sites always
    come first, because each organization's sites are ranked separately and
    taken in turn. So a partner could not relieve a queue shorter than the 2 s

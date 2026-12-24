@@ -2865,6 +2865,9 @@ impl Mesh {
                         self.node().serve_rpc_owner_scoped(service, handler, policy)
                     }
                     OrgAccess::Granted => self.node().serve_rpc_granted(service, handler, policy),
+                    OrgAccess::SameOrgOrGranted => self
+                        .node()
+                        .serve_rpc_owner_or_granted(service, handler, policy),
                 }
             }
         }

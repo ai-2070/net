@@ -6025,6 +6025,30 @@ impl MeshNode {
         )
     }
 
+    /// Register a unary RPC handler for this node's own organization AND holders of
+    /// a capability grant its owner issued: [`Self::serve_rpc_owner_scoped`]
+    /// and [`Self::serve_rpc_granted`] under one name. Announced only in
+    /// the encrypted owner and grant audiences, never in the clear. A call that
+    /// carries a grant is admitted as [`OrgAdmission::CrossOrgGranted`], one
+    /// that does not as [`OrgAdmission::OwnerDelegated`]. REQUIRES an installed
+    /// node authority. Until a provider grant is installed, only the own
+    /// organization can discover it.
+    pub fn serve_rpc_owner_or_granted<H: RpcHandler>(
+        self: &Arc<Self>,
+        service: &str,
+        handler: Arc<H>,
+        provider_policy: OrgProviderPolicy,
+    ) -> Result<ServeHandle, ServeError> {
+        if self.node_authority().is_none() {
+            return Err(ServeError::ProtectedAuthorityRequired(service.to_string()));
+        }
+        self.serve_rpc_unary_impl(
+            service,
+            handler,
+            ProtectedAdmission::OwnerOrGranted { provider_policy },
+        )
+    }
+
     /// Shared unary serve implementation for the public [`Self::serve_rpc`] and
     /// protected [`Self::serve_rpc_protected`] wrappers. The bridge branches on
     /// the captured [`RegisteredRpcService`]'s admission mode: public runs the
@@ -6249,6 +6273,13 @@ impl MeshNode {
             ProtectedAdmission::Granted { provider_policy } => {
                 RegisteredRpcService::granted(registration_id, Arc::from(service), provider_policy)
             }
+            ProtectedAdmission::OwnerOrGranted { provider_policy } => {
+                RegisteredRpcService::owner_or_granted(
+                    registration_id,
+                    Arc::from(service),
+                    provider_policy,
+                )
+            }
             // D7: subnet-exported — an org-protected registration bound to
             // one exact declared crossing, captured immutably.
             ProtectedAdmission::SubnetExported {
@@ -6383,7 +6414,9 @@ impl MeshNode {
                             }
                         }
                     }
-                    OrgAdmission::OwnerDelegated | OrgAdmission::CrossOrgGranted => {
+                    OrgAdmission::OwnerDelegated
+                    | OrgAdmission::CrossOrgGranted
+                    | OrgAdmission::OwnerOrGranted => {
                         // E1.2: the org-admission gate. Verifies the proof,
                         // hands the fold the admitted REQUEST (handler runs with
                         // `RpcContext::org_admission = Some(..)`), or unicasts an
@@ -6546,6 +6579,31 @@ impl MeshNode {
             handler,
             RpcCallShape::ServerStreaming,
             ProtectedAdmission::Granted { provider_policy },
+        )
+    }
+
+    /// Register a server-streaming RPC handler for this node's own organization AND holders of
+    /// a capability grant its owner issued: [`Self::serve_rpc_owner_scoped_streaming`]
+    /// and [`Self::serve_rpc_granted_streaming`] under one name. Announced only in
+    /// the encrypted owner and grant audiences, never in the clear. A call that
+    /// carries a grant is admitted as [`OrgAdmission::CrossOrgGranted`], one
+    /// that does not as [`OrgAdmission::OwnerDelegated`]. REQUIRES an installed
+    /// node authority. Until a provider grant is installed, only the own
+    /// organization can discover it.
+    pub fn serve_rpc_owner_or_granted_streaming<H: RpcStreamingHandler>(
+        self: &Arc<Self>,
+        service: &str,
+        handler: Arc<H>,
+        provider_policy: OrgProviderPolicy,
+    ) -> Result<ServeHandle, ServeError> {
+        if self.node_authority().is_none() {
+            return Err(ServeError::ProtectedAuthorityRequired(service.to_string()));
+        }
+        self.serve_rpc_streaming_impl(
+            service,
+            handler,
+            RpcCallShape::ServerStreaming,
+            ProtectedAdmission::OwnerOrGranted { provider_policy },
         )
     }
 
@@ -6821,6 +6879,13 @@ impl MeshNode {
             ProtectedAdmission::Granted { provider_policy } => {
                 RegisteredRpcService::granted(registration_id, Arc::from(service), provider_policy)
             }
+            ProtectedAdmission::OwnerOrGranted { provider_policy } => {
+                RegisteredRpcService::owner_or_granted(
+                    registration_id,
+                    Arc::from(service),
+                    provider_policy,
+                )
+            }
             ProtectedAdmission::SubnetExported {
                 admission,
                 export,
@@ -6936,7 +7001,9 @@ impl MeshNode {
                             }
                         }
                     }
-                    OrgAdmission::OwnerDelegated | OrgAdmission::CrossOrgGranted => {
+                    OrgAdmission::OwnerDelegated
+                    | OrgAdmission::CrossOrgGranted
+                    | OrgAdmission::OwnerOrGranted => {
                         // E1.2 + contract 5 (slice 1.5): the org-admission
                         // gate at the fold-drive seam — §3's exact-incarnation
                         // transaction runs synchronously in THIS bridge
@@ -7056,6 +7123,30 @@ impl MeshNode {
             service,
             handler,
             ProtectedAdmission::Granted { provider_policy },
+        )
+    }
+
+    /// Register a client-streaming RPC handler for this node's own organization AND holders of
+    /// a capability grant its owner issued: [`Self::serve_rpc_owner_scoped_client_stream`]
+    /// and [`Self::serve_rpc_granted_client_stream`] under one name. Announced only in
+    /// the encrypted owner and grant audiences, never in the clear. A call that
+    /// carries a grant is admitted as [`OrgAdmission::CrossOrgGranted`], one
+    /// that does not as [`OrgAdmission::OwnerDelegated`]. REQUIRES an installed
+    /// node authority. Until a provider grant is installed, only the own
+    /// organization can discover it.
+    pub fn serve_rpc_owner_or_granted_client_stream<H: RpcClientStreamingHandler>(
+        self: &Arc<Self>,
+        service: &str,
+        handler: Arc<H>,
+        provider_policy: OrgProviderPolicy,
+    ) -> Result<ServeHandle, ServeError> {
+        if self.node_authority().is_none() {
+            return Err(ServeError::ProtectedAuthorityRequired(service.to_string()));
+        }
+        self.serve_rpc_client_stream_impl(
+            service,
+            handler,
+            ProtectedAdmission::OwnerOrGranted { provider_policy },
         )
     }
 
@@ -7310,6 +7401,13 @@ impl MeshNode {
             ProtectedAdmission::Granted { provider_policy } => {
                 RegisteredRpcService::granted(registration_id, Arc::from(service), provider_policy)
             }
+            ProtectedAdmission::OwnerOrGranted { provider_policy } => {
+                RegisteredRpcService::owner_or_granted(
+                    registration_id,
+                    Arc::from(service),
+                    provider_policy,
+                )
+            }
             ProtectedAdmission::SubnetExported {
                 admission,
                 export,
@@ -7425,7 +7523,9 @@ impl MeshNode {
                             }
                         }
                     }
-                    OrgAdmission::OwnerDelegated | OrgAdmission::CrossOrgGranted => {
+                    OrgAdmission::OwnerDelegated
+                    | OrgAdmission::CrossOrgGranted
+                    | OrgAdmission::OwnerOrGranted => {
                         // E1.2 + contract 5 (Stage 2 slice 2.2): the
                         // org-admission gate at the fold-drive seam — §3's
                         // exact-incarnation transaction runs synchronously in
@@ -7681,6 +7781,30 @@ impl MeshNode {
         )
     }
 
+    /// Register a duplex RPC handler for this node's own organization AND holders of
+    /// a capability grant its owner issued: [`Self::serve_rpc_owner_scoped_duplex`]
+    /// and [`Self::serve_rpc_granted_duplex`] under one name. Announced only in
+    /// the encrypted owner and grant audiences, never in the clear. A call that
+    /// carries a grant is admitted as [`OrgAdmission::CrossOrgGranted`], one
+    /// that does not as [`OrgAdmission::OwnerDelegated`]. REQUIRES an installed
+    /// node authority. Until a provider grant is installed, only the own
+    /// organization can discover it.
+    pub fn serve_rpc_owner_or_granted_duplex<H: RpcDuplexHandler>(
+        self: &Arc<Self>,
+        service: &str,
+        handler: Arc<H>,
+        provider_policy: OrgProviderPolicy,
+    ) -> Result<ServeHandle, ServeError> {
+        if self.node_authority().is_none() {
+            return Err(ServeError::ProtectedAuthorityRequired(service.to_string()));
+        }
+        self.serve_rpc_duplex_impl(
+            service,
+            handler,
+            ProtectedAdmission::OwnerOrGranted { provider_policy },
+        )
+    }
+
     /// Shared duplex serve implementation for the public
     /// [`Self::serve_rpc_duplex`] and the protected
     /// [`Self::serve_rpc_owner_scoped_duplex`] /
@@ -7925,6 +8049,13 @@ impl MeshNode {
             ProtectedAdmission::Granted { provider_policy } => {
                 RegisteredRpcService::granted(registration_id, Arc::from(service), provider_policy)
             }
+            ProtectedAdmission::OwnerOrGranted { provider_policy } => {
+                RegisteredRpcService::owner_or_granted(
+                    registration_id,
+                    Arc::from(service),
+                    provider_policy,
+                )
+            }
             ProtectedAdmission::SubnetExported {
                 admission,
                 export,
@@ -8038,7 +8169,9 @@ impl MeshNode {
                             }
                         }
                     }
-                    OrgAdmission::OwnerDelegated | OrgAdmission::CrossOrgGranted => {
+                    OrgAdmission::OwnerDelegated
+                    | OrgAdmission::CrossOrgGranted
+                    | OrgAdmission::OwnerOrGranted => {
                         // E1.2 + contract 5 (Stage 2 slice 2.2): the
                         // org-admission gate at the fold-drive seam — §3's
                         // exact-incarnation transaction runs synchronously in
@@ -10812,6 +10945,9 @@ enum ProtectedAdmission {
     /// [`OrgAdmission::CrossOrgGranted`] invocation authority, and an explicit
     /// provider policy.
     Granted { provider_policy: OrgProviderPolicy },
+    /// Both of the above under one name: `OwnerAndGranted` visibility and
+    /// [`OrgAdmission::OwnerOrGranted`] invocation authority.
+    OwnerOrGranted { provider_policy: OrgProviderPolicy },
     /// SUBNET_AUTH_PLAN.md D7: an org-protected registration additionally
     /// bound to ONE exact declared subnet crossing. Dispatch revalidates
     /// the binding against live gateway/boundary/epoch state per call,
@@ -10844,6 +10980,7 @@ impl ProtectedAdmission {
             }
             Self::OwnerScoped { .. } => CapabilityVisibility::OwnerScoped,
             Self::Granted { .. } => CapabilityVisibility::GrantedAudience,
+            Self::OwnerOrGranted { .. } => CapabilityVisibility::OwnerAndGranted,
             #[cfg(test)]
             Self::ProtectedRedWitnessDisabled { .. } => CapabilityVisibility::Public,
         }
@@ -10882,6 +11019,7 @@ impl ProtectedAdmission {
             Self::Protected { .. }
             | Self::OwnerScoped { .. }
             | Self::Granted { .. }
+            | Self::OwnerOrGranted { .. }
             | Self::SubnetExported { .. } => ResponseRouteFallback::DirectOnly,
             // The RED negative control must route exactly like the protected
             // registration it is the control FOR, or the witness would differ

@@ -50,7 +50,7 @@ provider's own knowledge — its identity, its *proven* owner org (read from the
 installed authority scaffold, **never from fold state**), the service invoked,
 and the call actually received.
 
-`OrgAdmission` has three modes:
+`OrgAdmission` has four modes:
 
 - **`PublicAuthenticated`** — pre-org behaviour; routed through `may_execute`
   rather than handled here.
@@ -61,6 +61,11 @@ and the call actually received.
   provider's owner issued. The grant's issuer must be my owner, its grantee the
   caller's org, its rights ⊇ INVOKE, its capability the invoked one, and its
   target must cover exactly me.
+- **`OwnerOrGranted`** — one service for both kinds of caller. The proof decides
+  per call: with a capability grant it is held to every `CrossOrgGranted` check,
+  without one to every `OwnerDelegated` check. It admits the union of the two and
+  nothing else. The service is announced in the owner audience and in the grant
+  audiences, each sealed separately.
 
 The checks run in a fixed order, and the order is the security argument:
 

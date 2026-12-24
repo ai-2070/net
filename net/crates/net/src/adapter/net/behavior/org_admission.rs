@@ -76,6 +76,12 @@ pub enum OrgAdmission {
     /// The caller's org holds a cross-org capability grant issued
     /// by the provider's owner org.
     CrossOrgGranted,
+    /// Either of the two above, decided per call by the proof: one that
+    /// carries a capability grant is held to every
+    /// [`Self::CrossOrgGranted`] check, one that does not to every
+    /// [`Self::OwnerDelegated`] check. It admits exactly the union, and no
+    /// call that neither mode would admit.
+    OwnerOrGranted,
 }
 
 /// A distinguishable admission-denial reason (§2.4). The cortex
@@ -532,7 +538,9 @@ pub fn verify_org_admission(
 ) -> Result<Admitted, AdmissionDenied> {
     // 1. Only org-protected modes reach the engine.
     match ctx.mode {
-        OrgAdmission::OwnerDelegated | OrgAdmission::CrossOrgGranted => {}
+        OrgAdmission::OwnerDelegated
+        | OrgAdmission::CrossOrgGranted
+        | OrgAdmission::OwnerOrGranted => {}
         OrgAdmission::PublicAuthenticated => return Err(AdmissionDenied::NotOrgProtected),
     }
 
@@ -625,8 +633,16 @@ pub fn verify_org_admission(
         return Err(AdmissionDenied::ActingOrgMismatch);
     }
 
-    // 6. Mode checks.
-    match ctx.mode {
+    // 6. Mode checks. A registration that takes both kinds of caller holds
+    //    each call to ONE of the two modes, whole. The caller picks which by
+    //    attaching a grant or not, and gains nothing by picking wrong: without
+    //    one it must act for my owner, with one the grant must be good.
+    let mode = match ctx.mode {
+        OrgAdmission::OwnerOrGranted if cap_grant.is_some() => OrgAdmission::CrossOrgGranted,
+        OrgAdmission::OwnerOrGranted => OrgAdmission::OwnerDelegated,
+        mode => mode,
+    };
+    match mode {
         OrgAdmission::OwnerDelegated => {
             // Same-org: the caller acts for MY owner, and there is
             // no cross-org capability grant.
@@ -666,6 +682,7 @@ pub fn verify_org_admission(
             }
         }
         OrgAdmission::PublicAuthenticated => unreachable!("filtered in step 1"),
+        OrgAdmission::OwnerOrGranted => unreachable!("resolved to one of the two above"),
     }
 
     // 7. Dispatcher grant scope: it must empower THIS caller to act
@@ -1592,6 +1609,70 @@ mod tests {
             admit(&ctx, &proof, &replay),
             Err(AdmissionDenied::UnexpectedCapabilityGrant)
         );
+    }
+
+    /// The combined mode is the union of the two and nothing more: every
+    /// verdict on a proof with a grant is the cross-org verdict, and on one
+    /// without a grant the owner verdict, refusal reason included.
+    #[test]
+    fn owner_or_granted_holds_each_call_to_exactly_one_mode() {
+        let floors = OrgRevocationState::empty();
+        let verdict = |mut ctx: AdmissionContext<'_>, mode, proof: &OrgCallProof| {
+            ctx.mode = mode;
+            admit(&ctx, proof, &AdmissionReplayGuard::with_defaults()).map(|a| a.acting_org)
+        };
+        let both = OrgAdmission::OwnerOrGranted;
+        let owner = owner_delegated_proof();
+        let granted = cross_org_proof();
+        assert_eq!(
+            verdict(owner_ctx(&floors), both, &owner),
+            Ok(org_b().org_id())
+        );
+        assert_eq!(
+            verdict(cross_org_ctx(&floors), both, &granted),
+            Ok(org_a().org_id())
+        );
+
+        // The grant removed: a foreign caller is not one of ours.
+        let mut stripped = granted.clone();
+        stripped.capability_grant = None;
+        assert_eq!(
+            verdict(cross_org_ctx(&floors), both, &stripped),
+            Err(AdmissionDenied::GranteeMismatch)
+        );
+        // One of ours attaching a grant made out to someone else.
+        let mut borrowed = owner.clone();
+        borrowed.capability_grant = granted.capability_grant.clone();
+        assert_eq!(
+            verdict(owner_ctx(&floors), both, &borrowed),
+            Err(AdmissionDenied::GranteeMismatch)
+        );
+        // Every way a call can miss its provider reads as the single mode reads it.
+        for (proof, single) in [
+            (&owner, OrgAdmission::OwnerDelegated),
+            (&stripped, OrgAdmission::OwnerDelegated),
+            (&granted, OrgAdmission::CrossOrgGranted),
+            (&borrowed, OrgAdmission::CrossOrgGranted),
+        ] {
+            let other_cap = CapabilityAuthorityId::for_tag("nrpc:something.else");
+            for spoil in 0..4 {
+                let ctx = || {
+                    let mut ctx = cross_org_ctx(&floors);
+                    match spoil {
+                        0 => {}
+                        1 => ctx.provider_owner_org = org_a().org_id(),
+                        2 => ctx.invoked_capability = other_cap,
+                        _ => ctx.request_digest = [0xEE; 32],
+                    }
+                    ctx
+                };
+                assert_eq!(
+                    verdict(ctx(), both, proof),
+                    verdict(ctx(), single, proof),
+                    "{single:?}, spoiled {spoil}"
+                );
+            }
+        }
     }
 
     #[test]

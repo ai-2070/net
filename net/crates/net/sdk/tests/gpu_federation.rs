@@ -28,7 +28,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use federation::{
-    Federation, InferEvent, InferRequest, Ingress, ModelSpec, Scheduler, Site, SiteSpec,
+    Federation, InferEvent, InferRequest, Ingress, ModelSpec, Scheduler, Site, SiteSpec, PARTNER,
 };
 
 const MODEL: &str = "small";
@@ -248,6 +248,49 @@ async fn a_partner_relieves_a_queue_that_costs_more_than_its_price() {
     assert_eq!(ask().await.as_deref(), Some("partner"), "cached there");
     *ingress.partner_charge.lock() = None;
     assert_eq!(ask().await.as_deref(), Some("ours"), "ours come first");
+}
+
+/// A partner's site serves its own members and ours under one name. Ours call
+/// it under the grant. The partner's call it as members, hold no grant, and
+/// never reach our site, idle as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_serves_its_own_members_and_ours_under_one_name() {
+    let mut specs = vec![site("ours", 1, 4), site("partner", 1, 4)];
+    specs[1].partner = true;
+    let regions = ["", PARTNER];
+    let federation = Federation::stand_up_apart(specs, &regions, Duration::ZERO, true)
+        .await
+        .expect("stand up");
+    let [us, them] = &federation.ingresses[..] else {
+        panic!("two ingresses");
+    };
+    let [ours, partner] = &federation.sites[..] else {
+        panic!("two sites");
+    };
+    us.call(MODEL, &request()).await.expect("call");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Both sites sense for their callers: ours is busy, so we overflow.
+    let held = ours.occupy(MODEL, 400).expect("idle");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let events = us.call(MODEL, &request()).await.expect("granted");
+    assert_eq!(answered_by(&events), "partner");
+    let events = them.call(MODEL, &request()).await.expect("member");
+    assert_eq!(answered_by(&events), "partner");
+    let callers: Vec<_> = partner.usage().iter().map(|u| u.caller.clone()).collect();
+    assert_eq!(callers.len(), 2);
+    assert_ne!(callers[0], callers[1], "each caller is billed as itself");
+    tokio::time::sleep_until(held.finish.into()).await;
+
+    // Now theirs is busy and ours idle, which only we can use.
+    partner.occupy(MODEL, 400).expect("idle");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = ours.served();
+    let events = us.call(MODEL, &request()).await.expect("ours");
+    assert_eq!(answered_by(&events), "ours");
+    let events = them.call(MODEL, &request()).await.expect("queues");
+    assert_eq!(answered_by(&events), "partner");
+    assert_eq!(ours.served(), before + 1, "our site served only us");
 }
 
 /// A slow site next door and a fast one 100 ms away, both idle. A long prompt
