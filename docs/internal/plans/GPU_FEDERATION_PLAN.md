@@ -360,6 +360,58 @@ Live, 80 ms between regions, mean of four seeds, p50 / p95 / p99 in ms:
 What is left of the p99 is reading itself: 24,000 tokens take 4.8 s on the
 fastest site.
 
+### Under heavy load (2026-12-24)
+
+Three rules for a conversation that comes back, all in `Ingress::client`:
+
+- It stays with its site when that one is too busy to be ready, unless another
+  is idle (`OrgClient::insisting`). Another busy site would read the whole
+  prompt again while everyone there queues.
+- An idle site is charged its real reading time, not that of a middling one.
+- Below half a second of reading it does not insist.
+
+Model, p95 / p99 in ms and unanswered, 48 seeds (`model/model.py latency
+--scale`):
+
+| Load | Regional LBs, sticky | Net before | Net as shipped |
+|---|---|---|---|
+| 1 | 1293 / 5549 / 0.1% | 629 / 4108 / 0.0% | 566 / 4071 / 0.0% |
+| 1.4 | 1736 / 5627 / 0.5% | 1872 / 5415 / 0.8% | 1378 / 4920 / 0.3% |
+| 1.8 | 3021 / 7083 / 4.1% | 4779 / 8703 / 7.6% | 3007 / 6758 / 3.8% |
+
+Live at 1.6 times the load (`--chat --apart-ms 80 --load 160 --seconds 40`, four
+seeds a run): p95 about 3600 to 2500 ms, p99 7500 to 5900 ms, unanswered 85 to
+39 of 1,362. The same policy varies by some 250 ms in p95 from run to run, so
+live runs show the sum of the rules and not each one's share.
+
+Tried in the model and left out:
+
+- Queueing long prompts at a fast site instead of an idle slow one: better p99
+  in overload, worse p95 at every load and threshold.
+- Sites telling the ingress what they evicted: 3% of p99 at best, once the
+  notice has to travel with the next answer.
+- A longer start bound than 2 s; leaving a site after a refusal; other choices
+  when no site is ready; growing backoff and more attempts. Same or worse.
+
+The "perfect router" places each request where that one starts first. It is no
+bound under load: it moves conversations away from their caches.
+
+### When a site vanishes (2026-12-24)
+
+One of two sites cut off without a word, a request every 250 ms: 45 of 240 failed
+or waited 3 to 11 s. The last readiness report stayed valid for about 8 s, and the
+failed request stream then refused calls at once. Now none fails and none takes
+more than 1.5 s:
+
+- A session is *silent* when an answer has been owed for half a second and nothing
+  at all has arrived (`NetSession::is_silent`). A resend owes one, and so does a
+  probe, sent while a call is pending and the peer has been quiet for a second.
+- `org.call` tries silent providers last. It never ends a call for it.
+- The ingress places a request again until the first token: after a site that
+  stopped, failed or went silent. After the first token an error is final.
+- A provider that stops says so (`Internal`, retryable). It used to report
+  `Cancelled`, which reads as the caller's own doing and is never retried.
+
 ### Across organizations (2026-12-24)
 
 The plan left this out because the SDK was thought not to express granted
@@ -420,7 +472,8 @@ What a federation of several organizations still lacks:
   it.
 - Gang claims for jobs that span GPU pools. Inference requests here take no
   exclusive claim.
-- Retries, hedging, or speculative duplicate calls.
+- Hedging or speculative duplicate calls. (Retries before the first token came
+  in later; see "When a site vanishes".)
 
 ## Decisions for the owner
 
