@@ -131,10 +131,46 @@ async fn run_transfer_stdin(
     .expect("spawn_blocking")
 }
 
+/// A way to `holder` that lets a client attach and nothing more: once the
+/// holder has answered, what the client sends is lost. Serves one client.
+async fn deaf_after_attach(holder: &Mesh) -> std::net::SocketAddr {
+    let holder = holder.local_addr();
+    let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = front.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut client, mut answered) = (None, false);
+        let (mut from_client, mut from_holder) = (vec![0u8; 65_536], vec![0u8; 65_536]);
+        loop {
+            // An error is a client that has exited: Windows reports it here.
+            tokio::select! {
+                Ok((n, from)) = front.recv_from(&mut from_client) => {
+                    client = Some(from);
+                    if !answered {
+                        let _ = back.send_to(&from_client[..n], holder).await;
+                    }
+                }
+                Ok((n, _)) = back.recv_from(&mut from_holder) => {
+                    if let Some(client) = client {
+                        answered = true;
+                        let _ = front.send_to(&from_holder[..n], client).await;
+                    }
+                }
+                else => {}
+            }
+        }
+    });
+    addr
+}
+
 fn attach(holder: &Mesh) -> Vec<String> {
+    attach_through(holder, holder.local_addr())
+}
+
+fn attach_through(holder: &Mesh, addr: std::net::SocketAddr) -> Vec<String> {
     vec![
         "--node-addr".into(),
-        holder.local_addr().to_string(),
+        addr.to_string(),
         "--node-pubkey".into(),
         hex::encode(holder.public_key()),
         "--node-id".into(),
@@ -186,7 +222,7 @@ async fn recv_blob_fetches_byte_for_byte() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recv_blob_deadline_preserves_destination_after_attachment() {
-    // A real mesh handshake succeeds, but this peer installs no blob engine.
+    // A real mesh handshake succeeds, but the holder never hears the request.
     // The partial file proves the CLI passed attachment and reached receive.
     let holder = MeshBuilder::new("127.0.0.1:0", &psk())
         .unwrap()
@@ -210,7 +246,7 @@ async fn recv_blob_deadline_preserves_destination_after_attachment() {
             "--timeout".into(),
             budget.into(),
         ];
-        args.extend(attach(&holder));
+        args.extend(attach_through(&holder, deaf_after_attach(&holder).await));
         let (code, stdout, stderr) = run_transfer(&home, args).await;
         assert_eq!(code, 7, "{stderr}");
         assert!(stdout.is_empty());

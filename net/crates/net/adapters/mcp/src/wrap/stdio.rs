@@ -53,7 +53,8 @@ pub struct StdioMcpClient {
 /// One framed message for the writer task, and where it reports the write.
 struct Frame {
     line: String,
-    written: oneshot::Sender<std::io::Result<()>>,
+    /// `None`: nobody waits for it, and it is written all the same.
+    written: Option<oneshot::Sender<std::io::Result<()>>>,
 }
 
 /// Frames queued ahead of the writer. Small: each caller waits for its own
@@ -122,7 +123,10 @@ impl Inner {
     async fn write_line(&self, line: String) -> Result<(), McpError> {
         let (written, outcome) = oneshot::channel();
         self.frames
-            .send(Frame { line, written })
+            .send(Frame {
+                line,
+                written: Some(written),
+            })
             .await
             .map_err(|_| stdin_closed())?;
         match outcome.await {
@@ -329,8 +333,9 @@ impl StdioMcpClient {
         // times out or drops the call before or after it was written. Only
         // a reply or the connection's end used to.
         let _slot = PendingSlot {
-            pending: &self.inner.pending,
+            inner: &self.inner,
             id,
+            cancellable: method == spec::method::TOOLS_CALL,
         };
 
         let req = JsonRpcRequest::new(id, method, params);
@@ -353,13 +358,29 @@ impl StdioMcpClient {
 /// future ends, however it ends (MCP-05). The reader removes an answered
 /// entry first; removing an absent id is a no-op.
 struct PendingSlot<'a> {
-    pending: &'a PendingTable,
+    inner: &'a Inner,
     id: i64,
+    /// Tell the server when the request is given up unanswered, so it can
+    /// stop the work. Tool calls only: `initialize` may not be cancelled,
+    /// and the rest are short.
+    cancellable: bool,
 }
 
 impl Drop for PendingSlot<'_> {
     fn drop(&mut self) {
-        self.pending.lock().waiting.remove(&self.id);
+        let unanswered = self.inner.pending.lock().waiting.remove(&self.id).is_some();
+        if !(unanswered && self.cancellable) {
+            return;
+        }
+        let params = serde_json::json!({ "requestId": self.id });
+        let note = JsonRpcNotification::new(spec::method::CANCELLED, Some(params));
+        if let Ok(line) = serde_json::to_string(&note) {
+            // Best effort: a full queue means the server is not reading.
+            let _ = self.inner.frames.try_send(Frame {
+                line,
+                written: None,
+            });
+        }
     }
 }
 
@@ -390,7 +411,7 @@ fn stdin_closed() -> McpError {
 /// for good and every later write fails.
 async fn write_loop<W: AsyncWrite + Unpin>(mut stdin: W, mut frames: mpsc::Receiver<Frame>) {
     while let Some(Frame { line, written }) = frames.recv().await {
-        if written.is_closed() {
+        if written.as_ref().is_some_and(oneshot::Sender::is_closed) {
             continue;
         }
         let result = async {
@@ -400,7 +421,9 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut stdin: W, mut frames: mpsc::Recei
         }
         .await;
         let failed = result.is_err();
-        let _ = written.send(result);
+        if let Some(written) = written {
+            let _ = written.send(result);
+        }
         if failed {
             break;
         }
@@ -792,6 +815,10 @@ mod transport_tests {
         // Every line the server reads is one whole JSON message.
         let first = server.read_request().await;
         assert_eq!(first["method"], spec::method::TOOLS_CALL);
+        // The server is told that the call it was cut off from is off.
+        let cancelled = server.read_request().await;
+        assert_eq!(cancelled["method"], spec::method::CANCELLED);
+        assert_eq!(cancelled["params"]["requestId"], first["id"]);
         let second = server.read_request().await;
         assert_eq!(second["method"], spec::method::TOOLS_LIST);
         server.answer(&second).await;

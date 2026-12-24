@@ -186,6 +186,14 @@ const TUNNEL_FRAME_MAX: usize = u16::MAX as usize;
 /// semantics: a slow stream loses datagrams, it never stalls the relay).
 const TUNNEL_QUEUE: usize = 1_024;
 
+/// Turn Nagle's algorithm off. The frames are datagrams: held back until the
+/// previous one is acknowledged, a small one waits a round trip and the far
+/// end's delayed acknowledgement on each leg.
+fn send_at_once(stream: &TcpStream) {
+    // Best effort: a stream that refuses still works, only slower.
+    let _ = stream.set_nodelay(true);
+}
+
 /// Read one `u16`-length-prefixed frame; `None` at end of stream, on error,
 /// or on a zero-length frame.
 pub(crate) async fn read_tunnel_frame<R: tokio::io::AsyncRead + Unpin>(
@@ -202,7 +210,12 @@ pub(crate) async fn read_tunnel_frame<R: tokio::io::AsyncRead + Unpin>(
     Some(frame)
 }
 
+/// How long one frame may take to write to a tunnel before it is given up.
+const TUNNEL_WRITE_WAIT: Duration = Duration::from_secs(10);
+
 /// Write one frame (`u16` length + bytes); frames over the limit are dropped.
+/// Fails after [`TUNNEL_WRITE_WAIT`], which ends the tunnel: its owner never
+/// writes again after an error, so a cut frame is not continued.
 pub(crate) async fn write_tunnel_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &[u8],
@@ -213,7 +226,10 @@ pub(crate) async fn write_tunnel_frame<W: tokio::io::AsyncWrite + Unpin>(
     let mut out = Vec::with_capacity(2 + frame.len());
     out.extend_from_slice(&(frame.len() as u16).to_be_bytes());
     out.extend_from_slice(frame);
-    writer.write_all(&out).await
+    match tokio::time::timeout(TUNNEL_WRITE_WAIT, writer.write_all(&out)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+    }
 }
 
 /// Why the relay refused a request. Deliberately coarse.
@@ -1093,7 +1109,10 @@ impl BlindRelay {
                 Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             };
             let stream = match accepted {
-                Ok((stream, _)) => stream,
+                Ok((stream, _)) => {
+                    send_at_once(&stream);
+                    stream
+                }
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
@@ -1519,6 +1538,7 @@ impl RelayClient {
         let relay = self.relay;
         let stream = tokio::time::timeout(TUNNEL_CONNECT_WAIT, async {
             let mut stream = TcpStream::connect(relay).await?;
+            send_at_once(&stream);
             let mut preamble = [0u8; splice::PREAMBLE_LEN];
             preamble[0] = splice::TUNNEL;
             stream.write_all(&preamble).await?;
@@ -1683,6 +1703,7 @@ async fn splice_request(
 ) -> Result<TcpStream, RelayError> {
     let exchange = async {
         let mut stream = TcpStream::connect(relay).await?;
+        send_at_once(&stream);
         let mut preamble = [0u8; splice::PREAMBLE_LEN];
         preamble[0] = kind;
         preamble[1..].copy_from_slice(&id);
@@ -2422,6 +2443,9 @@ mod tests {
             .await
             .expect("device got the stream")
             .unwrap();
+        for end in [&joiner, &at_device] {
+            assert!(end.nodelay().unwrap(), "small writes are sent at once");
+        }
         joiner.write_all(b"to device").await.unwrap();
         let mut buf = [0u8; 9];
         at_device.read_exact(&mut buf).await.unwrap();
@@ -2662,6 +2686,9 @@ mod tests {
             .await
             .expect("device got the stream")
             .unwrap();
+        for end in [&joiner, &at_device] {
+            assert!(end.nodelay().unwrap(), "small writes are sent at once");
+        }
         joiner.write_all(b"to device").await.unwrap();
         let mut buf = [0u8; 9];
         at_device.read_exact(&mut buf).await.unwrap();

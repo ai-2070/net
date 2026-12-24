@@ -43,15 +43,59 @@ fn force_post_rename(path: &Path) {
     FORCE_POST_RENAME.lock().push(path.to_path_buf());
 }
 
+/// A restored snapshot: its state stands before everything in the log.
+const RESTORED: u8 = 1;
+/// A checkpoint the store took of its own log (`checkpoint_own`), which may
+/// have been trimmed below it. A version that does not know this one refuses
+/// to open the store, and so does not take the trimmed log for all of it.
+const OWN: u8 = 2;
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Checkpoint {
     version: u8,
     origin: u64,
     pub state: Vec<u8>,
     pub last_seq: Option<u64>,
+    /// Follows the rest in the file for [`OWN`] only.
+    #[serde(skip)]
+    log: Option<(u64, Vec<u64>)>,
 }
 
-fn path(
+impl Checkpoint {
+    pub(super) fn own(
+        origin: u64,
+        state: Vec<u8>,
+        last_seq: Option<u64>,
+        next_app_seq: u64,
+        deleted: Vec<u64>,
+    ) -> Self {
+        Self {
+            version: OWN,
+            origin,
+            state,
+            last_seq,
+            log: Some((next_app_seq, deleted)),
+        }
+    }
+
+    pub(super) fn is_own(&self) -> bool {
+        self.version == OWN
+    }
+
+    pub(super) fn origin(&self) -> u64 {
+        self.origin
+    }
+
+    /// Above every `seq_or_ts` in the log up to here, and the ids it deleted.
+    pub(super) fn facts(&self) -> (u64, std::collections::BTreeSet<u64>) {
+        match &self.log {
+            Some((next_app_seq, deleted)) => (*next_app_seq, deleted.iter().copied().collect()),
+            None => (0, Default::default()),
+        }
+    }
+}
+
+pub(super) fn path(
     redex: &Redex,
     name: &ChannelName,
     config: &RedexFileConfig,
@@ -91,9 +135,13 @@ pub(super) fn load(
     if bytes.len() as u64 > MAX_BYTES {
         return Err(RedexError::Decode("CortEX checkpoint exceeds size ceiling".into()).into());
     }
-    let checkpoint: Checkpoint = postcard::from_bytes(&bytes)
-        .map_err(|e| RedexError::Decode(format!("CortEX checkpoint: {e}")))?;
-    if checkpoint.version != 1 || checkpoint.origin != origin {
+    let undecodable = |e| RedexError::Decode(format!("CortEX checkpoint: {e}"));
+    let (mut checkpoint, rest): (Checkpoint, _) =
+        postcard::take_from_bytes(&bytes).map_err(undecodable)?;
+    // A store's own checkpoint serves every origin, as its log does.
+    if checkpoint.version == OWN {
+        checkpoint.log = Some(postcard::from_bytes(rest).map_err(undecodable)?);
+    } else if checkpoint.version != RESTORED || checkpoint.origin != origin {
         return Err(
             RedexError::Decode("CortEX checkpoint version or origin mismatch".into()).into(),
         );
@@ -123,13 +171,26 @@ pub(super) fn store(
         .next_seq()
         .checked_sub(1);
     let last_seq = last_seq.zip(tail).map(|(source, dest)| source.min(dest));
-    let bytes = postcard::to_allocvec(&Checkpoint {
-        version: 1,
-        origin,
-        state: state.to_vec(),
-        last_seq,
-    })
-    .map_err(|e| RedexError::Encode(format!("CortEX checkpoint: {e}")))?;
+    write(
+        &path,
+        &Checkpoint {
+            version: RESTORED,
+            origin,
+            state: state.to_vec(),
+            last_seq,
+            log: None,
+        },
+    )?;
+    Ok(last_seq)
+}
+
+/// Replace the checkpoint at `path`. An error may leave either in place.
+pub(super) fn write(path: &Path, checkpoint: &Checkpoint) -> Result<(), CortexAdapterError> {
+    let unencodable = |e| RedexError::Encode(format!("CortEX checkpoint: {e}"));
+    let mut bytes = postcard::to_allocvec(checkpoint).map_err(unencodable)?;
+    if let Some(log) = &checkpoint.log {
+        bytes = postcard::to_extend(log, bytes).map_err(unencodable)?;
+    }
     if bytes.len() as u64 > MAX_BYTES {
         return Err(RedexError::Encode("CortEX checkpoint exceeds size ceiling".into()).into());
     }
@@ -144,8 +205,7 @@ pub(super) fn store(
     // temp, the `MOVEFILE_WRITE_THROUGH` publish
     // (`rename_write_through`), the parent-directory fsync on BOTH
     // platforms, and the pre/post-rename phase split.
-    publish(&path, &bytes).map_err(wall_uncertain)?;
-    Ok(last_seq)
+    publish(path, &bytes).map_err(wall_uncertain)
 }
 
 /// Durable publish of the checkpoint envelope, with the fail-closed

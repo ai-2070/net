@@ -133,8 +133,7 @@ pub trait ReplicationDispatcher: Send + Sync {
 }
 
 /// RTT-lookup function the election uses. Production routes
-/// through `ProximityGraph::nearest_rtt(|n| n.node_id ==
-/// graph_id_of(node))`; unit tests pass a static closure.
+/// through `ProximityGraph::rtt_to`; unit tests pass a static closure.
 pub type RttLookup = Arc<dyn Fn(NodeId) -> Option<Duration> + Send + Sync>;
 
 /// Sync, non-blocking router the mesh's inbound dispatch hot path
@@ -1232,6 +1231,10 @@ async fn resolve_placement(
         return true;
     }
     resolver.ensure_candidate().await;
+    match resolver.take_refusals() {
+        0 => {}
+        refusals => coordinator.metrics().add_candidacy_refused(refusals),
+    }
     let resolved = resolver.resolve();
     let selected = resolved.contains(&inputs.self_node_id);
     let full = resolved.len() >= resolver.factor();

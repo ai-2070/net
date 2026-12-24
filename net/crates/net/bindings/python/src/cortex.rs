@@ -1072,9 +1072,9 @@ impl PyRedexFile {
 
     /// Explicit fsync. Always fsyncs regardless of configured policy;
     /// no-op on heap-only files.
-    fn sync(&self) -> PyResult<()> {
-        self.inner
-            .sync()
+    fn sync(&self, py: Python<'_>) -> PyResult<()> {
+        // Without the GIL: this waits for the disk.
+        py.detach(|| self.inner.sync())
             .map_err(|e| RedexError::new_err(format!("sync: {}", e)))
     }
 
@@ -1101,12 +1101,11 @@ impl PyRedexFile {
     /// next `__next__` call with `StopIteration`. On a file from
     /// `Redex.greedy_cache_for` this is a no-op: the cached file belongs
     /// to the greedy runtime and stays open.
-    fn close(&self) -> PyResult<()> {
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
         if self.cache_view {
             return Ok(());
         }
-        self.inner
-            .close()
+        py.detach(|| self.inner.close())
             .map_err(|e| RedexError::new_err(format!("close: {}", e)))
     }
 }
@@ -1276,9 +1275,9 @@ impl PyAsyncRedexFile {
         self.inner.len()
     }
 
-    fn sync(&self) -> PyResult<()> {
-        self.inner
-            .sync()
+    fn sync(&self, py: Python<'_>) -> PyResult<()> {
+        // Without the GIL: this waits for the disk.
+        py.detach(|| self.inner.sync())
             .map_err(|e| RedexError::new_err(format!("sync: {}", e)))
     }
 
@@ -1299,9 +1298,8 @@ impl PyAsyncRedexFile {
         })
     }
 
-    fn close(&self) -> PyResult<()> {
-        self.inner
-            .close()
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.inner.close())
             .map_err(|e| RedexError::new_err(format!("close: {}", e)))
     }
 

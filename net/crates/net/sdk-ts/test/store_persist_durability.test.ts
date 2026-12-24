@@ -28,6 +28,7 @@ function deferred(): Deferred {
 function fakeFile() {
   const appended: Buffer[] = [];
   const syncs: Deferred[] = [];
+  const sweeps = { count: 0 };
   let failAppends = 0;
   const file = {
     append(payload: Buffer): bigint {
@@ -43,12 +44,17 @@ function fakeFile() {
       syncs.push(d);
       return d.promise;
     },
+    sweepRetention(): Promise<void> {
+      sweeps.count += 1;
+      return Promise.resolve();
+    },
     readRange: () => [],
   };
   return {
     file: file as unknown as RedexFile,
     appended,
     syncs,
+    sweeps,
     failNextAppends: (n: number) => {
       failAppends = n;
     },
@@ -197,6 +203,18 @@ describe('persistStore close retry (TSDK-07)', () => {
     // unsaved document. Before the fix close() stopped the timer first.
     await vi.advanceTimersByTimeAsync(1000);
     expect(f.appended).toHaveLength(1);
+    await saving.close();
+  });
+
+  it('sweeps the file with the first snapshot and every sixteenth after it', async () => {
+    const f = fakeFile();
+    const s = store({ n: 0 });
+    const saving = persistStore(s, { file: f.file, intervalMs: 0, sync: false });
+    for (let n = 1; n <= 17; n += 1) {
+      s.set({ n });
+      expect(await saving.flush()).toBe(true);
+      expect(f.sweeps.count).toBe(n < 17 ? 1 : 2);
+    }
     await saving.close();
   });
 

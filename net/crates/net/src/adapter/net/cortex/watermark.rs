@@ -32,7 +32,8 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::super::redex::{RedexError, RedexEvent, RedexFold};
+use super::super::redex::{RedexError, RedexEvent, RedexFold, REDEX_ENTRY_SIZE};
+use super::checkpoint_own::LogFacts;
 use super::meta::{EventMeta, EVENT_META_SIZE};
 
 /// Wraps `inner: F` and updates a shared `Arc<AtomicU64>` watermark
@@ -46,8 +47,13 @@ pub(super) struct WatermarkingFold<S, F> {
     inner: F,
     app_seq: Arc<AtomicU64>,
     origin_hash: u64,
+    /// What to keep for the store's checkpoints, and how to tell a deletion.
+    log: Option<(Arc<LogFacts>, DeletedId)>,
     _state: PhantomData<fn(&mut S)>,
 }
+
+/// The id that an event (its dispatch and its body) deletes.
+type DeletedId = fn(u8, &[u8]) -> Option<u64>;
 
 impl<S, F> WatermarkingFold<S, F> {
     pub(super) fn new(inner: F, app_seq: Arc<AtomicU64>, origin_hash: u64) -> Self {
@@ -55,8 +61,14 @@ impl<S, F> WatermarkingFold<S, F> {
             inner,
             app_seq,
             origin_hash,
+            log: None,
             _state: PhantomData,
         }
+    }
+
+    pub(super) fn with_facts(mut self, facts: Arc<LogFacts>, deleted_id: DeletedId) -> Self {
+        self.log = Some((facts, deleted_id));
+        self
     }
 }
 
@@ -67,6 +79,9 @@ where
     fn apply(&mut self, ev: &RedexEvent, state: &mut S) -> Result<(), RedexError> {
         // Inner fold owns the user-visible state-update semantics.
         let inner_result = self.inner.apply(ev, state);
+        if let Some((facts, _)) = &self.log {
+            facts.folded((ev.payload.len() + REDEX_ENTRY_SIZE) as u64);
+        }
 
         // The watermark advances on a successful apply AND on a
         // recoverable `Decode` error for a same-origin event. The
@@ -106,6 +121,16 @@ where
         let Some(meta) = EventMeta::from_bytes(&ev.payload[..EVENT_META_SIZE]) else {
             return inner_result;
         };
+        if let Some((facts, deleted_id)) = &self.log {
+            if meta.seq_or_ts != u64::MAX {
+                facts.assigned(meta.seq_or_ts + 1);
+            }
+            if inner_result.is_ok() {
+                if let Some(id) = deleted_id(meta.dispatch, &ev.payload[EVENT_META_SIZE..]) {
+                    facts.deleted(id);
+                }
+            }
+        }
         if meta.origin_hash != self.origin_hash {
             return inner_result;
         }

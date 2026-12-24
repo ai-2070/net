@@ -597,6 +597,11 @@ struct PendingMembership {
     deadline: clock::Deadline,
 }
 
+/// How often a leaf tells its peers that it is still there. An anchor calls
+/// a peer failed after 90 s of silence and removes it from every channel, and
+/// recovery does not bring its subscriptions back.
+const KEEPALIVE_INTERVAL: core::time::Duration = core::time::Duration::from_secs(20);
+
 /// The leaf.
 pub struct LeafNode {
     identity: LeafIdentity,
@@ -682,6 +687,8 @@ pub struct LeafNode {
     part_serve_budget: Map<NodeId, TokenBucket>,
     /// The monotonic origin the parts path measures its windows from.
     mono_epoch: Instant,
+    /// When every session is next sent a heartbeat.
+    next_keepalive: Instant,
     /// Own parts an announce could not send yet because the peer's
     /// stream credit ran out mid-burst (`0x0C05` is credit-gated like
     /// any non-feedback stream). Sent in order as credit returns, from
@@ -863,6 +870,7 @@ impl LeafNode {
             part_verify_budget: Map::new(),
             part_serve_budget: Map::new(),
             mono_epoch: clock::now(),
+            next_keepalive: clock::now() + KEEPALIVE_INTERVAL,
             pending_parts: VecDeque::new(),
             part_marks: Map::new(),
             peer_rtc_addr: Map::new(),
@@ -1784,6 +1792,7 @@ impl LeafNode {
         self.sweep_provisional(now);
         self.sweep_handshakes(now);
         self.sweep_memberships(now);
+        self.keep_sessions_alive(now);
         self.drive_reliability();
         // The org-scoped halves sweep their ABSOLUTE deadlines on the
         // wall clock (§4.5: a frozen tab's ticker stopping extends
@@ -1796,6 +1805,21 @@ impl LeafNode {
         self.pump_org_frames();
         self.tick_capability_parts(now);
         expired.len()
+    }
+
+    /// Send each session a heartbeat every [`KEEPALIVE_INTERVAL`].
+    fn keep_sessions_alive(&mut self, now: Instant) {
+        if now < self.next_keepalive {
+            return;
+        }
+        self.next_keepalive = now + KEEPALIVE_INTERVAL;
+        let peers: Vec<NodeId> = self.sessions.peers().collect();
+        for peer in peers {
+            if let Some(session) = self.sessions.get(peer) {
+                let packet = session.wire().build_heartbeat();
+                self.outbound.push_back(Outbound { peer, packet });
+            }
+        }
     }
 
     /// The parts path's clock reading: monotonic ms since this node
@@ -6367,6 +6391,34 @@ mod tests {
     }
 
     /// Move everything `from` has queued into `to`.
+    /// An idle node still speaks before its peers call it failed (90 s at an
+    /// anchor), and only as often as that needs.
+    #[test]
+    fn an_idle_node_sends_heartbeats() {
+        let (mut a, mut b) = pair();
+        let (aid, start) = (a.node_id(), clock::now());
+        a.take_outbound();
+        a.tick(start);
+        assert!(a.take_outbound().is_empty(), "not due yet");
+
+        let due = start + KEEPALIVE_INTERVAL + core::time::Duration::from_secs(1);
+        a.tick(due);
+        let beats: Vec<_> = a
+            .take_outbound()
+            .into_iter()
+            .filter(|out| {
+                net_wire::protocol::NetHeader::from_bytes(&out.packet)
+                    .is_some_and(|h| h.flags.is_heartbeat())
+            })
+            .collect();
+        assert_eq!(beats.len(), 1, "one for the one session");
+        b.on_datagram(aid, beats[0].packet.clone(), due);
+        assert!(delivered(&mut b).is_empty(), "nothing for the application");
+
+        a.tick(due);
+        assert!(a.take_outbound().is_empty(), "and not again until due");
+    }
+
     fn pump(from: &mut LeafNode, to: &mut LeafNode) -> usize {
         let id = from.node_id();
         let out = from.take_outbound();

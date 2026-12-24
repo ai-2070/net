@@ -4854,7 +4854,31 @@ struct RegistryRecord {
     on_retire: Option<Arc<dyn Fn(StreamTerminalReason) + Send + Sync>>,
     /// Queued items whose byte permits this record still tracks (§2.7 —
     /// retirement consumes whatever has not been taken by a consumer).
-    queued: Vec<Arc<SharedPermit>>,
+    queued: QueuedItems,
+}
+
+/// The items a protected call has queued.
+///
+/// Consuming an item empties its permit but does not tell this list, so the
+/// spent ones are dropped as the list grows: whenever it reaches twice what
+/// was live the last time. A long stream used to keep one for every chunk it
+/// had ever carried.
+#[derive(Default)]
+struct QueuedItems {
+    items: Vec<Arc<SharedPermit>>,
+    prune_at: usize,
+}
+
+impl QueuedItems {
+    const MIN_PRUNE: usize = 64;
+
+    fn push(&mut self, item: Arc<SharedPermit>) {
+        if self.items.len() >= self.prune_at.max(Self::MIN_PRUNE) {
+            self.items.retain(|item| !item.is_consumed());
+            self.prune_at = self.items.len() * 2;
+        }
+        self.items.push(item);
+    }
 }
 
 /// The per-item §2.3 verdict (the model's `CommitVerdict`).
@@ -5384,7 +5408,7 @@ impl ProtectedCallRegistry {
                 terminal: None,
                 signal: Arc::new(StreamRetireSignal::new()),
                 on_retire: None,
-                queued: Vec::new(),
+                queued: QueuedItems::default(),
             },
         );
         let epoch_at_reserve = inner.authority_epoch;
@@ -5748,7 +5772,7 @@ impl ProtectedCallRegistry {
         }
         record.phase = RegistryPhase::Terminal;
         record.terminal = Some(reason.clone());
-        let queued = std::mem::take(&mut record.queued);
+        let queued = std::mem::take(&mut record.queued).items;
         let signal = Arc::clone(&record.signal);
         let on_retire = record.on_retire.clone();
         // Explicit releases, not guessed subtraction: each queued item's
@@ -5825,7 +5849,7 @@ impl ProtectedCallRegistry {
         }
         // Queued items the removed call still owned: their permits are
         // consumed here, not guessed at.
-        for item in &record.queued {
+        for item in &record.queued.items {
             if let Some(permit) = item.take() {
                 permit.release();
             }
@@ -5870,13 +5894,14 @@ impl ProtectedCallRegistry {
     // §2.7 — queue ownership
     // ----------------------------------------------------------------
 
-    /// How many items the call still owns.
+    /// How many items the call still tracks: the ones it owns, and some
+    /// already consumed that have not been dropped yet.
     pub fn queued_items(&self, key: &ProtectedCallKey) -> usize {
         self.inner
             .lock()
             .records
             .get(key)
-            .map_or(0, |r| r.queued.len())
+            .map_or(0, |r| r.queued.items.len())
     }
 
     /// Retirement/removal consumes every item the call still owns.
@@ -5891,7 +5916,7 @@ impl ProtectedCallRegistry {
         if record.incarnation != incarnation {
             return 0;
         }
-        let items = std::mem::take(&mut record.queued);
+        let items = std::mem::take(&mut record.queued).items;
         drop(inner);
         let mut released = 0;
         for item in items {
@@ -15449,6 +15474,40 @@ mod tests {
         assert!(registry.retire(&key, second_incarnation, StreamTerminalReason::Timeout));
         assert!(registry.complete(&key, second_incarnation));
         assert_eq!(registry.removals(&key, second_incarnation), 1);
+    }
+
+    /// The list of queued items follows what is live, not what has passed:
+    /// spent entries go, and a live one stays however many came after it.
+    #[test]
+    fn spent_queued_items_are_dropped_and_live_ones_kept() {
+        let item = |spent: bool| {
+            let budgets = ByteBudgets::new(ByteLimits::q1_defaults()).expect("limits validate");
+            let permit = budgets
+                .reserve(
+                    ProtectedCallKey {
+                        caller: EntityId::from_bytes([1; 32]),
+                        call_id: 1,
+                    },
+                    1,
+                    ByteDirection::Request,
+                    1,
+                )
+                .expect("room for one byte");
+            let shared = SharedPermit::new(permit);
+            if spent {
+                shared.take().expect("first to take").release();
+            }
+            shared
+        };
+        let mut queued = QueuedItems::default();
+        let live = item(false);
+        queued.push(Arc::clone(&live));
+        for _ in 0..1_000 {
+            queued.push(item(true));
+        }
+        assert!(queued.items.len() <= QueuedItems::MIN_PRUNE + 1);
+        assert!(queued.items.iter().any(|i| Arc::ptr_eq(i, &live)));
+        live.take().expect("still held").release();
     }
 
     /// Grant revocation reaches live calls through the store's grant

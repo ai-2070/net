@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use super::super::channel::ChannelName;
 use super::super::redex::{
-    Redex, RedexError, RedexEvent, RedexFile, RedexFileConfig, RedexFold, WriteToken,
+    LogReader, Redex, RedexError, RedexEvent, RedexFile, RedexFileConfig, RedexFold, WriteToken,
 };
 use super::config::{CortexAdapterConfig, FoldErrorPolicy, StartPosition};
 use super::envelope::IntoRedexPayload;
@@ -70,6 +70,18 @@ pub struct CortexAdapter<State> {
     /// outlived every owner, kept the file, the state and the change
     /// sender alive, and went on folding; watch streams never ended.
     _owner: Arc<ExternalOwner<State>>,
+}
+
+impl<State: Send + Sync> LogReader for AdapterInner<State> {
+    fn reads_from(&self) -> Option<u64> {
+        if self.closed.load(Ordering::Acquire) || !self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(match self.folded_through_seq.load(Ordering::Acquire) {
+            u64::MAX => self.start_seq,
+            folded => folded + 1,
+        })
+    }
 }
 
 /// See [`CortexAdapter::_owner`].
@@ -893,6 +905,10 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
             ryw_metrics: RywMetricsAtomic::default(),
         });
 
+        let reader: Arc<dyn LogReader> = inner.clone();
+        file.register_reader(Arc::downgrade(&reader));
+        drop(reader);
+
         let policy = adapter_config.on_fold_error;
         let inner_task = inner.clone();
 
@@ -1174,6 +1190,30 @@ where
         postcard::from_bytes(state_bytes).map_err(|e| {
             CortexAdapterError::Redex(RedexError::Encode(format!("deserialize snapshot: {}", e)))
         })
+    }
+
+    /// [`Self::snapshot`] for a checkpoint that the log is trimmed below,
+    /// with what `with` reads while the fold stands still. `None` when nothing
+    /// was folded, or an event was skipped: its log entry is all there is of
+    /// it.
+    #[cfg(feature = "cortex")]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn checkpoint_state<R>(
+        &self,
+        with: impl FnOnce() -> R,
+    ) -> Result<Option<(Vec<u8>, u64, R)>, CortexAdapterError>
+    where
+        State: Serialize,
+    {
+        let state = self.inner.state.read();
+        let applied = self.inner.applied_through_seq.load(Ordering::Acquire);
+        if applied == u64::MAX || Some(applied) != self.folded_through_seq() {
+            return Ok(None);
+        }
+        let bytes = postcard::to_allocvec(&*state).map_err(|e| {
+            CortexAdapterError::Redex(RedexError::Encode(format!("snapshot serialize: {}", e)))
+        })?;
+        Ok(Some((bytes, applied, with())))
     }
 
     /// [`Self::open_from_snapshot`] with the state already decoded.

@@ -883,6 +883,68 @@ async fn a_slow_restore_does_not_stop_the_node_from_receiving() {
     assert_eq!(target_rt.daemon_count(), 1);
 }
 
+/// A counter whose `snapshot` takes its time.
+struct SlowToSnapshot(CounterDaemon);
+
+impl MeshDaemon for SlowToSnapshot {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn requirements(&self) -> CapabilityFilter {
+        self.0.requirements()
+    }
+    fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, CoreDaemonError> {
+        self.0.process(event)
+    }
+    fn snapshot(&self) -> Option<Bytes> {
+        std::thread::sleep(Duration::from_millis(2_000));
+        self.0.snapshot()
+    }
+    fn restore(&mut self, state: Bytes) -> Result<(), CoreDaemonError> {
+        self.0.restore(state)
+    }
+}
+
+/// A node goes on sending heartbeats while a daemon of its own takes a
+/// snapshot. The check on migrations waits for the snapshot, and used to run
+/// on the task that sends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_snapshot_does_not_stop_the_node_s_heartbeats() {
+    let slow = || Box::new(SlowToSnapshot(CounterDaemon { count: 0 })) as Box<dyn MeshDaemon>;
+    let (source_rt, target_rt) = fast_pair(slow, counter_factory()).await;
+    let identity = Identity::generate();
+    let daemon = source_rt
+        .spawn("counter", identity.clone(), DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .register_migration_target_identity("counter", identity, DaemonHostConfig::default())
+        .expect("target identity");
+    let source = source_rt.mesh().inner().node_id();
+    let target = target_rt.mesh().inner().node_id();
+    let starting = {
+        let source_rt = source_rt.clone();
+        tokio::spawn(async move {
+            source_rt
+                .start_migration(daemon.origin_hash, source, target)
+                .await
+        })
+    };
+    sleep(Duration::from_millis(1_500)).await;
+    assert!(!starting.is_finished(), "precondition: still in snapshot()");
+    assert!(
+        target_rt
+            .mesh()
+            .peer_heard_within(source, Duration::from_millis(900)),
+        "the source sent nothing while its daemon took a snapshot"
+    );
+    let migration = starting.await.unwrap().expect("start");
+    tokio::time::timeout(Duration::from_secs(20), migration.wait())
+        .await
+        .expect("wait returns")
+        .expect("migrates");
+}
+
 /// Events keep arriving from two senders while the daemon moves. Each one that
 /// was accepted counts where the daemon ends up, and those that were not say
 /// so.

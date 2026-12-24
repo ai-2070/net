@@ -30,6 +30,7 @@
 
 use std::time::Duration;
 
+use net::adapter::net::behavior::capability::CapabilitySet;
 use net::adapter::net::{MeshNodeConfig, SocketBufferConfig};
 
 mod common;
@@ -92,4 +93,25 @@ async fn peers_map_evicts_permanently_failed_peer() {
         "A's peer_addr(B) must be None after eviction; got {:?}",
         a.peer_addr(b_id),
     );
+}
+
+/// What we send to a dead peer does not keep it. Eviction went by a clock
+/// that our own sends reset, and announcements go to every peer in the map,
+/// so one repeated within the eviction threshold (150 s against 900 s at
+/// the defaults) kept every departed peer for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn announcing_to_a_dead_peer_does_not_keep_it() {
+    let cfg = config().with_capability_reannounce_interval(Duration::from_millis(500));
+    let a = build_node_with(cfg).await;
+    let b = build_node_with(config()).await;
+    connect_pair(&a, &b).await;
+    a.start();
+    b.start();
+    a.announce_capabilities(CapabilitySet::new().add_tag("probe"))
+        .await
+        .expect("announce");
+
+    chaos_one_sided_block(&a, &b);
+    await_peer_failed(&a, b.node_id(), Duration::from_secs(3)).await;
+    await_peer_count(&a, 0, Duration::from_secs(12)).await;
 }

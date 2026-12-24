@@ -1,7 +1,7 @@
 //! `RedexFile` — the append / tail / read_range primitive.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use futures::Stream;
@@ -35,6 +35,12 @@ struct TailWatcher {
     from_seq: u64,
     /// Channel back to the subscriber. Bounded — see [`TAIL_BUFFER_SIZE`].
     sender: mpsc::Sender<Result<RedexEvent, RedexError>>,
+}
+
+/// A fold that follows a file, and needs what it has not folded yet.
+pub(crate) trait LogReader: Send + Sync {
+    /// The first event it still needs. `None` once it has stopped.
+    fn reads_from(&self) -> Option<u64>;
 }
 
 /// Mutable state: index, parallel timestamps, segment, and live
@@ -104,6 +110,9 @@ struct RedexFileInner {
     next_seq: AtomicU64,
     state: Mutex<FileState>,
     closed: AtomicBool,
+    readers: Mutex<Vec<Weak<dyn LogReader>>>,
+    /// See [`RedexFile::checkpoint_lock`].
+    checkpoint_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "redex-disk")]
     disk: Option<Arc<DiskSegment>>,
     /// Shutdown signal for whichever background fsync task this file
@@ -173,6 +182,8 @@ impl RedexFile {
                     watchers: Vec::new(),
                 }),
                 closed: AtomicBool::new(false),
+                readers: Mutex::default(),
+                checkpoint_lock: Arc::default(),
                 #[cfg(test)]
                 injected_sync_failures: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "redex-disk")]
@@ -429,6 +440,8 @@ impl RedexFile {
                 next_seq: AtomicU64::new(next_seq),
                 state: Mutex::new(state),
                 closed: AtomicBool::new(false),
+                readers: Mutex::default(),
+                checkpoint_lock: Arc::default(),
                 #[cfg(test)]
                 injected_sync_failures: std::sync::atomic::AtomicU32::new(0),
                 disk: Some(disk),
@@ -1646,13 +1659,66 @@ impl RedexFile {
             return Ok(());
         }
         let now = now_ns();
-        let mut state = self.inner.state.lock();
+        let state = self.inner.state.lock();
         // PERSIST-06: a closed file's on-disk state is final (close
         // synced it); retention must not compact it afterwards.
         if self.inner.closed.load(Ordering::Acquire) {
             return Ok(());
         }
         let drop = compute_eviction_count(&state.index, &state.timestamps, now, cfg);
+        self.evict_front(state, drop)
+    }
+
+    /// Held by who opens a typed store on this file, until it follows the
+    /// log, and by who takes a checkpoint of one and trims the log below it.
+    pub(crate) fn checkpoint_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner.checkpoint_lock.clone()
+    }
+
+    /// Keep what `reader` still needs from [`Self::trim_folded_below`].
+    pub(crate) fn register_reader(&self, reader: Weak<dyn LogReader>) {
+        let mut readers = self.inner.readers.lock();
+        readers.retain(|reader| reader.strong_count() > 0);
+        readers.push(reader);
+    }
+
+    /// Whether every event from `seq` on is still here.
+    pub(crate) fn holds_from(&self, seq: u64) -> bool {
+        let state = self.inner.state.lock();
+        match state.index.first() {
+            Some(first) => first.seq <= seq,
+            None => self.inner.next_seq.load(Ordering::Acquire) <= seq,
+        }
+    }
+
+    /// Drop every event below `seq` that no fold on this file still needs.
+    /// The next sequence stays what it was.
+    pub(crate) fn trim_folded_below(&self, seq: u64) -> Result<(), RedexError> {
+        let needed = self
+            .inner
+            .readers
+            .lock()
+            .iter()
+            .filter_map(|reader| {
+                // Upgraded for as long as it takes to ask.
+                reader.upgrade()?.reads_from()
+            })
+            .min();
+        let below = needed.map_or(seq, |needed| needed.min(seq));
+        let state = self.inner.state.lock();
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let drop = state.index.partition_point(|e| e.seq < below);
+        self.evict_front(state, drop)
+    }
+
+    /// Drop the oldest `drop` entries, on disk and in memory.
+    fn evict_front(
+        &self,
+        mut state: parking_lot::MutexGuard<'_, FileState>,
+        drop: usize,
+    ) -> Result<(), RedexError> {
         if drop == 0 {
             return Ok(());
         }
@@ -4550,10 +4616,10 @@ mod tests {
     fn sweep_retention_must_use_build_then_swap() {
         let src = include_str!("file.rs");
 
-        // Locate `pub fn try_sweep_retention` (the body; `sweep_retention`
-        // is a logging wrapper around it) and the next sibling
+        // Locate `fn evict_front` (what `sweep_retention` drops entries
+        // with) and the next sibling
         // `fn ` after it — that's our scope.
-        let header = "pub fn try_sweep_retention(";
+        let header = "fn evict_front(";
         let start = src.find(header).expect("sweep_retention must exist");
         let body_start = start + header.len();
         let next_fn = src[body_start..]

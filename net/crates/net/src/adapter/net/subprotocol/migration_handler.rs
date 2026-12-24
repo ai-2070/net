@@ -10,7 +10,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
-use crate::adapter::net::compute::migration_target::RestoreContext;
+use crate::adapter::net::compute::migration_target::{RestoreContext, RestoredCopy, SnapshotId};
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
 use crate::adapter::net::compute::snapshot_proof::now_us;
 use crate::adapter::net::compute::{
@@ -414,6 +414,10 @@ fn ask_to_join(
     }
     Ok(())
 }
+
+/// How long a restored copy waits for the next message of its migration. Far
+/// past any orchestrator that is still sending one.
+const ORPHAN_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// What `restored` knows a dated snapshot by.
 fn restored_key(daemon_origin: u64, proof: &SnapshotProof) -> Option<(u64, u64, [u8; 32])> {
@@ -1471,6 +1475,12 @@ impl MigrationSubprotocolHandler {
                 "migration given up: its orchestrator failed; the daemon goes on here",
             );
         }
+        for daemon_origin in self.target_handler.abandon_orphans(ORPHAN_AGE) {
+            tracing::warn!(
+                origin = format!("{daemon_origin:#x}"),
+                "restored copy dropped: nothing more was heard of its migration",
+            );
+        }
         let mut to_send = Vec::new();
         for check in self.orchestrator.check_progress(failed) {
             match check {
@@ -1790,7 +1800,7 @@ impl MigrationSubprotocolHandler {
         let source_node = self.orchestrator.source_node(daemon_origin);
         let source_node = source_node.unwrap_or(from_node);
 
-        // If this origin is already under migration here, the source is
+        // If this very snapshot was restored here, the source is
         // retrying because our earlier `RestoreComplete` didn't make it
         // back. Don't touch the already-restored daemon; just re-emit
         // `RestoreComplete` so the orchestrator can advance. This also
@@ -1798,7 +1808,34 @@ impl MigrationSubprotocolHandler {
         // registration must survive until the migration is truly complete
         // (`ActivateAck`), not just until the first locally-successful
         // restore.
-        if !self.target_handler.is_migrating(daemon_origin) {
+        //
+        // Another snapshot is another attempt: the last one ended without
+        // this node hearing of it, and its copy lacks what the daemon has
+        // done since.
+        let id = SnapshotId {
+            digest: match &proof {
+                Some(proof) => proof.digest,
+                None => *blake3::hash(&assembled_bytes).as_bytes(),
+            },
+            signed_at_us: proof
+                .as_ref()
+                .and_then(|proof| proof.date.as_ref())
+                .map(|date| date.signed_at_us),
+        };
+        let copy = self.target_handler.make_way(
+            daemon_origin,
+            &id,
+            snapshot.through_seq,
+            orchestrator_node,
+        );
+        if copy == RestoredCopy::Newer {
+            tracing::debug!(
+                origin = format!("{daemon_origin:#x}"),
+                "late snapshot ignored: the copy here is ahead of it",
+            );
+            return Ok(None);
+        }
+        if copy != RestoredCopy::Same {
             let inputs = match self.target_handler.factories().construct(daemon_origin) {
                 Some(i) => i,
                 None => {
@@ -1856,6 +1893,7 @@ impl MigrationSubprotocolHandler {
                 )?));
             }
 
+            self.target_handler.note_snapshot(daemon_origin, id);
             if let Some(key) = proof
                 .as_ref()
                 .and_then(|proof| restored_key(daemon_origin, proof))
@@ -2194,9 +2232,13 @@ mod tests {
         fn requirements(&self) -> CapabilityFilter {
             CapabilityFilter::default()
         }
-        fn process(&mut self, _event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+        fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
             self.value += 1;
-            Ok(vec![])
+            Ok(if &event.payload[..] == b"answer" {
+                vec![Bytes::from_static(b"answered")]
+            } else {
+                vec![]
+            })
         }
         fn snapshot(&self) -> Option<Bytes> {
             Some(Bytes::from(self.value.to_le_bytes().to_vec()))
@@ -3095,6 +3137,112 @@ mod tests {
         assert_eq!(net.live_on(), [SOURCE]);
         let failures = net.failures.lock();
         assert!(failures[0].to_string().contains("kept the daemon"));
+    }
+
+    /// An attempt whose end the target did not hear of leaves its copy there.
+    /// The next attempt restores what the daemon is by then. It used to go on
+    /// with that copy: the source gave its daemon up, and it was live nowhere.
+    #[test]
+    fn a_retry_does_not_go_on_with_the_copy_of_the_last_attempt() {
+        for orchestrator in [SOURCE, 0x3333] {
+            for events in [0, 1, 3] {
+                let case = format!("from {orchestrator:#x}, {events} events between");
+                let mut net = left_behind(orchestrator);
+                for _ in 0..events {
+                    let source = &net.nodes[&SOURCE].1;
+                    source.deliver(net.origin, &event(0xA)).unwrap();
+                }
+                net.start(orchestrator);
+                net.run_until_over(orchestrator);
+                assert_eq!(*net.failures.lock(), [], "{case}");
+                assert_eq!(net.live_on(), [TARGET], "{case}");
+                assert_eq!(value(&net, TARGET), 100 + events, "{case}");
+            }
+        }
+    }
+
+    /// A migration that ended with `TARGET` still holding its copy.
+    fn left_behind(orchestrator: u64) -> Net {
+        let mut net = Net::new(orchestrator, |kind, _| {
+            [wire::MSG_RESTORE_COMPLETE, wire::MSG_FAILED].contains(&kind)
+        });
+        net.start(orchestrator);
+        let timeout = Duration::from_millis(20);
+        net.orchestrator(orchestrator)
+            .set_progress_timeout(net.origin, timeout);
+        net.run_until_over(orchestrator);
+        assert_eq!(net.live_on(), [SOURCE]);
+        assert!(net.nodes[&TARGET]
+            .0
+            .target_handler()
+            .is_migrating(net.origin));
+        // The source hears of it later.
+        let _ = net.nodes[&SOURCE].0.source_handler().abort(net.origin);
+        net.failures.lock().clear();
+        net.lose = Box::new(|_, _| false);
+        net
+    }
+
+    /// A target of an older version goes on with the old copy. The source is
+    /// then not told to give its daemon up.
+    #[test]
+    fn a_target_behind_the_snapshot_does_not_get_the_daemon() {
+        let mut net = left_behind(0x3333);
+        let source = net.nodes[&SOURCE].1.clone();
+        // The daemon answers it, which moves its position on.
+        let mut asked = event(0xA);
+        asked.payload = Bytes::from_static(b"answer");
+        source.deliver(net.origin, &asked).unwrap();
+        let target = net.nodes[&TARGET].0.target_handler().clone();
+        let origin = net.origin;
+        // What such a target does: it takes any snapshot for the one it has.
+        net.lose = Box::new(move |kind, _| {
+            if kind == wire::MSG_SNAPSHOT_READY {
+                target.pretend_restored_from_any(origin);
+            }
+            false
+        });
+        net.start(0x3333);
+        net.run_until_over(0x3333);
+        assert_eq!(net.live_on(), [SOURCE]);
+        assert_eq!(value(&net, SOURCE), 101);
+        let why = net.failures.lock()[0].to_string();
+        assert!(why.contains("copy from an earlier attempt"), "{why}");
+    }
+
+    /// A snapshot that was signed before the one restored here comes too late.
+    #[test]
+    fn an_older_snapshot_does_not_replace_a_newer_copy() {
+        let net = left_behind(0x3333);
+        let target = net.nodes[&TARGET].0.target_handler();
+        let id = |digest, signed_at_us| SnapshotId {
+            digest: [digest; 32],
+            signed_at_us: Some(signed_at_us),
+        };
+        target.note_snapshot(net.origin, id(1, 100));
+        let arrives = |id, from| target.make_way(net.origin, &id, 0, from);
+        assert_eq!(arrives(id(2, 99), 0x3333), RestoredCopy::Newer);
+        assert_eq!(arrives(id(1, 100), 0x3333), RestoredCopy::Same);
+        assert!(target.is_migrating(net.origin));
+        assert_eq!(arrives(id(2, 101), 0x3333), RestoredCopy::Discarded);
+        assert!(!net.nodes[&TARGET].1.contains(net.origin));
+        assert_eq!(arrives(id(2, 101), 0x3333), RestoredCopy::None);
+    }
+
+    /// A copy nobody asks for any more goes, unless the source may have
+    /// handed over to it.
+    #[test]
+    fn a_copy_left_behind_does_not_stay_for_ever() {
+        let net = left_behind(0x3333);
+        let target = net.nodes[&TARGET].0.target_handler();
+        assert!(target.abandon_orphans(Duration::from_secs(60)).is_empty());
+        assert!(target.defer_activation_unless_replayed(net.origin, u64::MAX));
+        assert!(target.abandon_orphans(Duration::ZERO).is_empty());
+
+        let net = left_behind(0x3333);
+        let target = net.nodes[&TARGET].0.target_handler();
+        assert_eq!(target.abandon_orphans(Duration::ZERO), [net.origin]);
+        assert!(!net.nodes[&TARGET].1.contains(net.origin));
     }
 
     /// A daemon whose state no target would accept.

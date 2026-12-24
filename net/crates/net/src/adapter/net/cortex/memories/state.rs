@@ -1,12 +1,15 @@
 //! `MemoriesState` — the materialized view held behind the
 //! `CortexAdapter<MemoriesState>`'s `RwLock`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::super::checkpoint_own::StoredState;
+use super::dispatch::DISPATCH_MEMORY_DELETED;
 use super::filter::MemoriesFilter;
+use super::types::MemoryDeletedPayload;
 use super::types::{Memory, MemoryId};
 
 /// Materialized view over the memories log.
@@ -30,6 +33,22 @@ use super::types::{Memory, MemoryId};
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct MemoriesState {
     pub(super) memories: HashMap<MemoryId, Arc<Memory>>,
+}
+
+impl StoredState for MemoriesState {
+    fn deleted_id(dispatch: u8, tail: &[u8]) -> Option<u64> {
+        if dispatch != DISPATCH_MEMORY_DELETED {
+            return None;
+        }
+        postcard::from_bytes::<MemoryDeletedPayload>(tail)
+            .ok()
+            .map(|p| p.id)
+    }
+
+    fn overlay(&mut self, newer: Self, deleted: &BTreeSet<u64>) {
+        self.memories.retain(|id, _| !deleted.contains(id));
+        self.memories.extend(newer.memories);
+    }
 }
 
 impl MemoriesState {

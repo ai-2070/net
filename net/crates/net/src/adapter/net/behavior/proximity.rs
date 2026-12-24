@@ -1109,9 +1109,7 @@ impl ProximityGraph {
     /// Available + non-available nodes are both considered — the
     /// caller's predicate decides which subset matters.
     ///
-    /// Direct lookup variant: pass `|n| n.node_id == target` to
-    /// fetch the RTT to a specific candidate (used by the
-    /// placement tie-breaker).
+    /// For one known node, [`Self::rtt_to`] looks it up instead.
     pub fn nearest_rtt(&self, predicate: impl Fn(&ProximityNode) -> bool) -> Option<Duration> {
         self.nodes
             .iter()
@@ -1119,6 +1117,14 @@ impl ProximityGraph {
             .map(|r| r.latency_us)
             .min()
             .map(Duration::from_micros)
+    }
+
+    /// The measured RTT to one node, by key: [`Self::nearest_rtt`] scans
+    /// every node to answer the same question.
+    pub fn rtt_to(&self, node_id: &NodeId) -> Option<Duration> {
+        self.nodes
+            .get(node_id)
+            .map(|n| Duration::from_micros(n.latency_us))
     }
 
     /// Find k best nodes for a capability filter

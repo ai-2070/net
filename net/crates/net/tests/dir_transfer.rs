@@ -662,6 +662,60 @@ async fn fetch_dir_failure_preserves_existing_dest() {
     );
 }
 
+/// A directory fetch that its caller drops stops: no chunk stays requested
+/// and the temp tree is removed. The files used to be fetched to the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_fetch_stops_and_removes_its_temp_tree() {
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_b, &node_a).await;
+    let a_id = node_a.node_id();
+    let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
+    node_a.serve_blob_transfer(adapter_a.clone());
+    let engine_b =
+        node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
+
+    let src = TempDir::new("src");
+    for i in 0..400 {
+        write(src.path(), &format!("f{i}.bin"), &vec![i as u8; 20_000 + i]);
+    }
+    let manifest = store_dir(&adapter_a, src.path()).await.expect("store");
+    let parent = TempDir::new("parent");
+    let dest = parent.path().join("dest");
+
+    let fetch = {
+        let (node_b, dest) = (node_b.clone(), dest.clone());
+        tokio::spawn(async move { fetch_dir(&node_b, a_id, &manifest, &dest, 2).await })
+    };
+    while temp_orphans(parent.path(), "dest").is_empty() {
+        assert!(!fetch.is_finished(), "precondition: caught under way");
+        tokio::task::yield_now().await;
+    }
+    // From here on nothing is answered, so the files under way stay so.
+    node_a.block_peer(node_b.local_addr());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine_b.list_pending().is_empty() {
+        assert!(Instant::now() < deadline, "precondition: files requested");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    fetch.abort();
+    assert!(fetch.await.unwrap_err().is_cancelled());
+
+    // Well inside the 15 s a chunk waits for a silent holder.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(engine_b.list_pending().is_empty() && temp_orphans(parent.path(), "dest").is_empty()) {
+        assert!(
+            Instant::now() < deadline,
+            "still going: {} requested, temp trees {:?}",
+            engine_b.list_pending().len(),
+            temp_orphans(parent.path(), "dest"),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!dest.exists());
+}
+
 /// A failure when `dest` did not exist must not leave `dest` (nor any
 /// temp orphan) behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1168,7 +1222,8 @@ async fn a_chunk_fetch_from_a_silent_holder_fails_on_the_idle_limit() {
     let node_a = build_node().await;
     let node_b = build_node().await;
     handshake(&node_b, &node_a).await;
-    // A serves nothing: no blob-transfer engine, so it drops the request.
+    // A does not hear the request.
+    node_a.block_peer(node_b.local_addr());
     let adapter_b = Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new())));
     node_b.serve_blob_transfer(adapter_b);
 
@@ -1197,7 +1252,8 @@ async fn a_holder_that_gives_up_resets_the_requester_s_fetch_at_once() {
     let node_b = build_node().await;
     handshake(&node_b, &node_a).await;
     let (a_id, b_id) = (node_a.node_id(), node_b.node_id());
-    // A serves nothing, so the request goes unanswered until A gives up.
+    // A does not hear the request, so it goes unanswered until A gives up.
+    node_a.block_peer(node_b.local_addr());
     let engine_b =
         node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
 
@@ -1216,6 +1272,10 @@ async fn a_holder_that_gives_up_resets_the_requester_s_fetch_at_once() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
+
+    // Time for the request to be sent and lost: B does not repeat it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    node_a.unblock_peer(&node_b.local_addr());
 
     // A opens its send half of that stream and gives up on it.
     node_a

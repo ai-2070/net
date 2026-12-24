@@ -54,6 +54,7 @@ pub use config::{FsyncPolicy, RedexFileConfig};
 pub use entry::{RedexEntry, RedexFlags, REDEX_ENTRY_SIZE};
 pub use error::RedexError;
 pub use event::RedexEvent;
+pub(crate) use file::LogReader;
 pub use file::RedexFile;
 pub use fold::RedexFold;
 pub use index::{IndexOp, IndexStart, RedexIndex};

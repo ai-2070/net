@@ -692,6 +692,7 @@ pub async fn fetch_dir_with(
     let dest = dest.to_path_buf();
     // Reconstruct into a sibling temp dir, then install it atomically.
     let work = alloc_temp_dir(&dest).await?;
+    let mut unfinished = UnfinishedTree(Some(work.clone()));
     let stats = match reconstruct_tree(node, source, &manifest, &work, options).await {
         Ok(stats) => stats,
         Err(e) => {
@@ -699,13 +700,44 @@ pub async fn fetch_dir_with(
             // the unique, `.`-prefixed name keeps an orphan (if removal
             // also fails) from colliding with a future run and visible to
             // operators. `dest` was never touched.
-            let work = work.clone();
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&work)).await;
+            unfinished.0 = None;
+            let _ = tokio::task::spawn_blocking(move || remove_tree(&work)).await;
             return Err(e);
         }
     };
+    unfinished.0 = None;
     install_tree(work, dest).await?;
     Ok(stats)
+}
+
+/// The temp tree of a fetch still under way. A caller that drops the fetch
+/// (a timeout, an abort) leaves no other owner to remove it.
+struct UnfinishedTree(Option<PathBuf>);
+
+impl Drop for UnfinishedTree {
+    fn drop(&mut self) {
+        let Some(work) = self.0.take() else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || remove_tree(&work));
+            }
+            Err(_) => remove_tree(&work),
+        }
+    }
+}
+
+/// Remove a fetch's temp tree, best effort. More than one attempt, because a
+/// file write already on the blocking pool cannot be called off and may land
+/// in the tree while it is being removed.
+fn remove_tree(work: &Path) {
+    for _ in 0..5 {
+        match std::fs::remove_dir_all(work) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => return,
+        }
+    }
 }
 
 /// Reconstruct the manifest's tree under `root` (a temp dir). Pass 1
@@ -776,7 +808,9 @@ async fn reconstruct_tree(
     };
     let budget = u32::try_from(inflight).unwrap_or(u32::MAX);
     let byte_sem = Arc::new(tokio::sync::Semaphore::new(budget as usize));
-    let mut tasks = Vec::new();
+    // A set, not plain handles: dropping it, as an error or a cancelled
+    // caller does, stops the files still being fetched.
+    let mut tasks = tokio::task::JoinSet::new();
     for entry in &manifest.entries {
         let EntryKind::File { mode, blob } = &entry.kind else {
             continue;
@@ -792,7 +826,7 @@ async fn reconstruct_tree(
         let sem = sem.clone();
         let byte_sem = byte_sem.clone();
         let mode = *mode;
-        tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             // The semaphores live for the whole reconstruction and are
             // never closed, so `acquire` can't actually fail here — map
             // the impossible error to a typed failure rather than panic.
@@ -828,21 +862,23 @@ async fn reconstruct_tree(
                     Ok::<u64, DirError>(len)
                 }
             }
-        }));
+        });
     }
-    for task in tasks {
-        match task.await {
+    while let Some(done) = tasks.join_next().await {
+        let failed = match done {
             Ok(Ok(n)) => {
                 stats.files += 1;
                 stats.bytes += n;
+                continue;
             }
-            Ok(Err(e)) => return Err(e),
-            Err(join) => {
-                return Err(DirError::Blob(BlobError::Backend(format!(
-                    "dir fetch task panicked: {join}"
-                ))))
-            }
-        }
+            Ok(Err(e)) => e,
+            Err(join) => DirError::Blob(BlobError::Backend(format!(
+                "dir fetch task panicked: {join}"
+            ))),
+        };
+        // Stopped before the caller removes the tree they write to.
+        tasks.shutdown().await;
+        return Err(failed);
     }
 
     // Pass 3: symlinks last (targets may be files just written).

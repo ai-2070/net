@@ -50,6 +50,12 @@ struct TargetMigrationState {
     /// pre-empt by walking the map on every insert.
     pending_bytes: usize,
     started_at: Instant,
+    /// The snapshot it was restored from, once noted.
+    snapshot: Option<SnapshotId>,
+    #[cfg(test)]
+    any_snapshot: bool,
+    /// When a message last moved it on.
+    touched_at: Instant,
 }
 
 /// Maximum bytes worth of out-of-order events the target will
@@ -64,7 +70,38 @@ const MAX_PENDING_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// the orchestrator's wire-decode path (1_000_000).
 const MAX_PENDING_EVENTS: usize = 1_000_000;
 
+/// Which snapshot of a daemon one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotId {
+    /// BLAKE3 of its bytes.
+    pub digest: [u8; 32],
+    /// When the daemon signed it, if it says.
+    pub signed_at_us: Option<u64>,
+}
+
+/// How an arriving snapshot stands to the copy already restored here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoredCopy {
+    /// Nothing is being migrated here.
+    None,
+    /// It was restored from this very snapshot: the answer got lost.
+    Same,
+    /// The copy was left behind by an attempt that has ended, and is gone.
+    Discarded,
+    /// The copy is past that snapshot, or its source may have handed over to
+    /// it: it stays.
+    Newer,
+}
+
 impl TargetMigrationState {
+    /// Whether the source may have given its own copy up, which would make
+    /// this the only one.
+    fn may_be_handed_over(&self) -> bool {
+        self.phase == MigrationPhase::Cutover
+            || self.deferred_activation.is_some()
+            || !self.pending_events.is_empty()
+    }
+
     /// Insert a pending event after checking the per-daemon byte
     /// + count caps. Caller surfaces `MigrationError::BufferFull`
     ///   to the wire so the source can back off rather than wedging
@@ -289,10 +326,92 @@ impl MigrationTargetHandler {
                 changed_subscriptions: Vec::new(),
                 pending_bytes: 0,
                 started_at: Instant::now(),
+                snapshot: None,
+                #[cfg(test)]
+                any_snapshot: false,
+                touched_at: Instant::now(),
             }),
         );
 
         Ok(())
+    }
+
+    /// Note which snapshot the copy of `daemon_origin` was restored from.
+    pub fn note_snapshot(&self, daemon_origin: u64, snapshot: SnapshotId) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            entry.lock().snapshot = Some(snapshot);
+        }
+    }
+
+    /// Make way for a snapshot that reaches `through`, sent by
+    /// `orchestrator_node`, if the copy here is from an earlier attempt.
+    ///
+    /// An attempt can end without this node hearing of it. Its copy lacks what
+    /// the daemon has done since, so a later attempt must not go on with it.
+    /// The position does not tell them apart: it counts what the daemon has
+    /// sent, not what it has taken in.
+    pub fn make_way(
+        &self,
+        daemon_origin: u64,
+        snapshot: &SnapshotId,
+        through: u64,
+        orchestrator_node: u64,
+    ) -> RestoredCopy {
+        use dashmap::mapref::entry::Entry;
+        let Entry::Occupied(entry) = self.migrations.entry(daemon_origin) else {
+            return RestoredCopy::None;
+        };
+        {
+            let mut state = entry.get().lock();
+            #[cfg(test)]
+            if state.any_snapshot {
+                return RestoredCopy::Same;
+            }
+            let restored = state.snapshot;
+            if restored.is_some_and(|it| it.digest == snapshot.digest)
+                && state.orchestrator_node == orchestrator_node
+            {
+                state.touched_at = Instant::now();
+                return RestoredCopy::Same;
+            }
+            let signed_before = restored
+                .and_then(|it| it.signed_at_us)
+                .zip(snapshot.signed_at_us)
+                .is_some_and(|(restored, arriving)| arriving <= restored);
+            if state.may_be_handed_over() || signed_before || through < state.replayed_through {
+                return RestoredCopy::Newer;
+            }
+        }
+        // While the entry is held, as `complete` might make the copy live.
+        let _ = self.daemon_registry.unregister(daemon_origin);
+        entry.remove();
+        RestoredCopy::Discarded
+    }
+
+    /// Test-only: act as a version that takes every snapshot for the one its
+    /// copy is from.
+    #[cfg(test)]
+    pub(crate) fn pretend_restored_from_any(&self, daemon_origin: u64) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            entry.lock().any_snapshot = true;
+        }
+    }
+
+    /// Drop the copies that nothing has moved on for `idle`: their migration
+    /// has ended without this node hearing of it. One that the source may have
+    /// handed over to stays. Returns the daemons concerned.
+    pub fn abandon_orphans(&self, idle: Duration) -> Vec<u64> {
+        let mut orphans = Vec::new();
+        self.migrations.retain(|origin, entry| {
+            let state = entry.get_mut();
+            let orphan = !state.may_be_handed_over() && state.touched_at.elapsed() >= idle;
+            if orphan {
+                let _ = self.daemon_registry.unregister(*origin);
+                orphans.push(*origin);
+            }
+            !orphan
+        });
+        orphans
     }
 
     /// Recorded orchestrator for an active or recently-completed
@@ -380,6 +499,7 @@ impl MigrationTargetHandler {
             return Ok(state.replayed_through);
         }
         state.phase = MigrationPhase::Replay;
+        state.touched_at = Instant::now();
 
         // Insert into BTreeMap for ordered replay, with per-daemon
         // byte + count caps. A source that ships more than the cap

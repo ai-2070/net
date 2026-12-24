@@ -21,7 +21,9 @@
  * "changed" is one comparison), and again on `close()` / `flush()`. Keep the
  * file's retention small (`retentionMaxEvents`): only the newest snapshot is
  * ever read back, and older ones are only a fallback if the newest does not
- * validate.
+ * validate. RedEX applies retention only when a file is swept, so
+ * `persistStore` sweeps it now and then: the file holds the retained
+ * snapshots and up to 16 more.
  *
  * `restoreStore` reads the retained snapshots newest first and returns the
  * first whose id and version match the definition AND that passes its
@@ -90,6 +92,11 @@ export interface RestoredStore<S> {
 const KIND = 'net-store-snapshot';
 const FORMAT = 1;
 
+/** Snapshots from one retention sweep to the next. A sweep rewrites what it
+ *  keeps, so it does not follow every snapshot; the first of a run is swept,
+ *  so that a host restarted often is swept too. */
+const SWEEP_EVERY = 16;
+
 interface SnapshotFrame {
   readonly k: typeof KIND;
   readonly v: typeof FORMAT;
@@ -146,6 +153,15 @@ export function persistStore<S>(store: PersistableStore<S>, options: PersistStor
     if (sync) await file.sync();
     saved = state;
     snapshots += 1;
+    // The snapshot is saved whatever becomes of this: a sweep that fails is
+    // reported and tried again with a later one.
+    if (snapshots % SWEEP_EVERY === 1) {
+      try {
+        await file.sweepRetention();
+      } catch (error) {
+        options.onError?.(error);
+      }
+    }
     return true;
   };
 

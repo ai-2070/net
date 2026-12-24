@@ -30,6 +30,7 @@
 //! adapter.init().await?;
 //! ```
 
+mod adapter_reliability;
 mod batch {
     //! Re-export shim: the wire module lives in `net-mesh-wire`
     //! since Stage 2. Keeps `crate::adapter::net::batch::*` resolving.
@@ -807,6 +808,8 @@ pub struct NetAdapter {
     /// [`Self::responder_handshake_counters`] so the drain is
     /// observable rather than inferred from a missing failure.
     responder_handshakes: ResponderHandshakeCounters,
+    /// Acknowledgements and retransmission, once connected.
+    link: Option<Arc<adapter_reliability::ReliableLink>>,
 }
 
 impl NetAdapter {
@@ -829,6 +832,7 @@ impl NetAdapter {
             initialized: AtomicBool::new(false),
             handshake_pacer: parking_lot::Mutex::new(HandshakePacer::with_defaults()),
             responder_handshakes: ResponderHandshakeCounters::default(),
+            link: None,
         })
     }
 
@@ -1186,17 +1190,20 @@ impl NetAdapter {
     }
 
     /// Process a single received packet: parse, decrypt, and queue events.
+    /// Returns what the peer is owed for it.
     fn process_packet(
         data: Bytes,
         source: std::net::SocketAddr,
         session: &NetSession,
         inbound: &InboundQueues,
         num_shards: u16,
-    ) {
+    ) -> adapter_reliability::Feedback {
+        let nothing = adapter_reliability::Feedback::default();
+        let datagram_len = data.len() as u64;
         // Parse packet
         let mut parsed = match ParsedPacket::parse(data, PeerAddr::Udp(source)) {
             Some(p) => p,
-            None => return,
+            None => return nothing,
         };
 
         // Reject packets whose actual payload size doesn't match the declared
@@ -1206,17 +1213,17 @@ impl NetAdapter {
             && !parsed.header.flags.is_heartbeat()
             && !parsed.is_valid_length()
         {
-            return;
+            return nothing;
         }
 
         // Skip handshake packets in the data path (handled during init)
         if parsed.header.flags.is_handshake() {
-            return;
+            return nothing;
         }
 
         // Validate session before any state mutation (including touch)
         if parsed.header.session_id != session.session_id() {
-            return;
+            return nothing;
         }
 
         // Heartbeats are AEAD-tagged: the empty payload encrypts to
@@ -1239,7 +1246,7 @@ impl NetAdapter {
             if PeerAddr::Udp(source) == session.peer_addr() {
                 session.verify_and_touch_heartbeat(&parsed);
             }
-            return;
+            return nothing;
         }
 
         // Decrypt payload. Per crypto-session perf #128, route
@@ -1260,25 +1267,46 @@ impl NetAdapter {
         let decrypted = match rx_cipher.decrypt_to_bytes(counter, &aad, payload) {
             Ok(d) => {
                 if !rx_cipher.try_admit_rx_counter(counter) {
-                    return;
+                    return nothing;
                 }
                 session.note_inbound();
                 d
             }
-            Err(_) => return,
+            Err(_) => return nothing,
         };
 
-        // Parse events
-        let events = EventFrame::read_events(decrypted, parsed.header.event_count);
+        // Stream control rides the session, not a shard.
+        if let Some(feedback) = adapter_reliability::on_control(
+            session,
+            parsed.header.subprotocol_id,
+            parsed.header.event_count,
+            &decrypted,
+        ) {
+            session.touch();
+            return feedback;
+        }
 
-        // Update stream state
         let stream_id = parsed.header.stream_id;
+        let seq = parsed.header.sequence;
         let shard_id = if num_shards > 0 {
             (stream_id % num_shards as u64) as u16
         } else {
             0
         };
+        let queue_events = |payload: Bytes, seq: u64, event_count: u16| {
+            use std::fmt::Write;
+            let events = EventFrame::read_events(payload, event_count);
+            let queue = inbound.entry(shard_id).or_default();
+            for (i, event_data) in events.into_iter().enumerate() {
+                let mut event_id = String::with_capacity(24);
+                let _ = write!(event_id, "{}:{}", seq, i);
+                queue.push(StoredEvent::new(event_id, event_data, seq, shard_id));
+            }
+        };
 
+        // Update stream state. Whether a stream is reliable is the sender's to
+        // say, packet by packet, whatever this side's own default is.
+        let reliable = parsed.header.flags.contains(PacketFlags::RELIABLE);
         // Previously the boolean result of `r.on_receive(seq)` was
         // discarded — a duplicate (NACK retransmit, rebroadcast,
         // etc.) returned `false` but the events were still queued for
@@ -1291,37 +1319,57 @@ impl NetAdapter {
         // `session.touch()` (the peer is alive) but skip the queue
         // step entirely — the original delivery already queued the
         // events.
-        let is_fresh = {
-            let stream = session.get_or_create_stream(stream_id);
+        let accepted_by = {
+            let stream = if reliable {
+                let boundary = parsed.header.flags.is_mode_boundary().then_some(seq);
+                session.get_or_create_stream_for_packet(stream_id, true, boundary)
+            } else {
+                session.get_or_create_stream(stream_id)
+            };
+            // Accepting a packet acknowledges it, and the sender then forgets
+            // it. So one that would have to wait for others, with no room to
+            // keep it, is not accepted.
+            let no_room = reliable
+                && seq > stream.with_reliability(|r| r.rx_ack_seq())
+                && !stream.has_reorder_room(decrypted.len());
             // `with_reliability` always invokes the closure (it
             // locks an internal `Mutex<Box<dyn ReliabilityMode>>`).
             // For streams without a meaningful reliability mode the
             // implementation returns `true` for every `on_receive`,
             // matching the historical "always queue" behavior.
-            let fresh = stream.with_reliability(|r| r.on_receive(parsed.header.sequence));
-            stream.update_rx_seq(parsed.header.sequence);
-            fresh
+            let fresh = !no_room && stream.with_reliability(|r| r.on_receive(seq));
+            fresh.then(|| {
+                stream.update_rx_seq(seq);
+                if reliable {
+                    stream.on_bytes_consumed(datagram_len);
+                }
+                net_wire::session::StreamLifetime {
+                    session_id: session.session_id(),
+                    epoch: stream.epoch(),
+                }
+            })
         };
 
-        if is_fresh {
-            // Queue events for poll_shard
-            let queue = inbound.entry(shard_id).or_default();
-            let seq = parsed.header.sequence;
-            for (i, event_data) in events.into_iter().enumerate() {
-                use std::fmt::Write;
-                let mut event_id = String::with_capacity(24);
-                let _ = write!(event_id, "{}:{}", seq, i);
-                queue.push(StoredEvent::new(event_id, event_data, seq, shard_id));
+        match accepted_by {
+            // In order: held until everything before it has been queued.
+            Some(lifetime) if reliable => {
+                let frame = net_wire::session::HeldFrame { parsed, decrypted };
+                session.hold_in_order_frame(stream_id, seq, lifetime, frame);
+                while let Some(next) = session.take_in_order_frame(stream_id) {
+                    let header = &next.parsed.header;
+                    queue_events(next.decrypted, header.sequence, header.event_count);
+                }
             }
-        } else {
-            tracing::debug!(
-                seq = parsed.header.sequence,
-                stream_id,
-                "Dropping duplicate packet"
-            );
+            Some(_) => queue_events(decrypted, seq, parsed.header.event_count),
+            None => tracing::debug!(seq, stream_id, "Dropping duplicate packet"),
         }
 
         session.touch();
+        adapter_reliability::Feedback {
+            // A duplicate as well: it says that the acknowledgement was lost.
+            owed: reliable.then_some(stream_id),
+            ..nothing
+        }
     }
 
     /// Spawn receiver task.
@@ -1339,11 +1387,12 @@ impl NetAdapter {
         shutdown: Arc<AtomicBool>,
         shutdown_notify: Arc<Notify>,
         socket: Arc<Socket>,
-        session: Arc<NetSession>,
         inbound: InboundQueues,
         arrivals: Arc<crate::adapter::ArrivalSignal>,
+        link: Arc<adapter_reliability::ReliableLink>,
         num_shards: u16,
     ) -> JoinHandle<()> {
+        let session = link.session().clone();
         let mut receiver = transport::BatchedPacketReceiver::new(socket.socket_arc());
 
         tokio::spawn(async move {
@@ -1352,7 +1401,9 @@ impl NetAdapter {
                     result = receiver.recv() => {
                         match result {
                             Ok((data, source)) => {
-                                Self::process_packet(data, source, &session, &inbound, num_shards);
+                                link.received(Self::process_packet(
+                                    data, source, &session, &inbound, num_shards,
+                                ));
                                 arrivals.signal();
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
@@ -1380,11 +1431,12 @@ impl NetAdapter {
         shutdown: Arc<AtomicBool>,
         shutdown_notify: Arc<Notify>,
         socket: Arc<Socket>,
-        session: Arc<NetSession>,
         inbound: InboundQueues,
         arrivals: Arc<crate::adapter::ArrivalSignal>,
+        link: Arc<adapter_reliability::ReliableLink>,
         num_shards: u16,
     ) -> JoinHandle<()> {
+        let session = link.session().clone();
         tokio::spawn(async move {
             let mut receiver = PacketReceiver::new(socket.socket_arc());
 
@@ -1396,7 +1448,9 @@ impl NetAdapter {
                     result = receiver.recv() => {
                         match result {
                             Ok((data, source)) => {
-                                Self::process_packet(data, source, &session, &inbound, num_shards);
+                                link.received(Self::process_packet(
+                                    data, source, &session, &inbound, num_shards,
+                                ));
                                 arrivals.signal();
                             }
                             Err(e) => {
@@ -1459,6 +1513,47 @@ impl NetAdapter {
             }
         })
     }
+
+    /// Send packets under the one admission taken for them (WIRE-02): their
+    /// sequences, retransmit slots, the stream's effective mode and its
+    /// boundary. No DashMap lock is held across the sends.
+    async fn send_admitted(
+        session: &NetSession,
+        socket: &Socket,
+        peer_addr: std::net::SocketAddr,
+        stream_id: u64,
+        packets: &[(Vec<Bytes>, u32)],
+        mut ticket: net_wire::session::TxTicket,
+    ) -> Result<(), AdapterError> {
+        // Thread-local pool with counter-based nonces — zero contention
+        let pool = session.thread_local_pool();
+        let mut builder = pool.get();
+
+        for (events, bytes) in packets {
+            let (seq, flags) = (ticket.seq(), ticket.flags());
+            let packet = builder.build(stream_id, seq, events, flags);
+            socket
+                .send_to(&packet, peer_addr)
+                .await
+                .map_err(|e| AdapterError::Connection(format!("send failed: {}", e)))?;
+            // Tracked with PRE-encryption inputs: the receiver's replay
+            // window rejects a retransmit that carries a stale wire
+            // counter, so the retransmit driver rebuilds it.
+            ticket.commit(*bytes, || {
+                std::sync::Arc::new(reliability::RetransmitDescriptor {
+                    seq,
+                    stream_id,
+                    events: events.clone(),
+                    flags,
+                    // This path splits a BATCH across packets and never
+                    // fragments one event.
+                    fragment: None,
+                    header: None,
+                })
+            });
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1504,14 +1599,26 @@ impl Adapter for NetAdapter {
         // Store in session manager for health checks (same Arc as the active session)
         self.session_manager.set_session_arc(session.clone());
 
+        let link = Arc::new(adapter_reliability::ReliableLink::new(
+            session.clone(),
+            self.config.default_reliability.is_reliable(),
+        ));
+        self.link = Some(link.clone());
+
         // Spawn background tasks
+        let link_task = tokio::spawn(link.clone().run(
+            socket.clone(),
+            actual_peer,
+            self.shutdown.clone(),
+            self.shutdown_notify.clone(),
+        ));
         let recv_task = Self::spawn_receiver(
             self.shutdown.clone(),
             self.shutdown_notify.clone(),
             socket.clone(),
-            session.clone(),
             self.inbound.clone(),
             self.arrivals.clone(),
+            link,
             self.config.num_shards,
         );
 
@@ -1528,6 +1635,7 @@ impl Adapter for NetAdapter {
             let mut tasks = self.tasks.lock().await;
             tasks.push(recv_task);
             tasks.push(heartbeat_task);
+            tasks.push(link_task);
         }
 
         self.initialized.store(true, Ordering::Release);
@@ -1562,40 +1670,20 @@ impl Adapter for NetAdapter {
         if batch.events.is_empty() {
             return Ok(());
         }
-        // One admission for the whole batch (WIRE-02): sequences, retransmit
-        // slots, the stream's effective mode and its boundary. No DashMap
-        // lock is held across the sends below.
         let packets = mesh::batch_packets(batch.events.iter().map(|e| e.raw.clone()));
-        let mut ticket = mesh::admit_batch(session, stream_id, &packets)?;
-
-        // Thread-local pool with counter-based nonces — zero contention
-        let pool = session.thread_local_pool();
-        let mut builder = pool.get();
-
-        for (events, bytes) in &packets {
-            let (seq, flags) = (ticket.seq(), ticket.flags());
-            let packet = builder.build(stream_id, seq, events, flags);
-            socket
-                .send_to(&packet, peer_addr)
-                .await
-                .map_err(|e| AdapterError::Connection(format!("send failed: {}", e)))?;
-            // Tracked with PRE-encryption inputs: the receiver's replay
-            // window rejects a retransmit that carries a stale wire
-            // counter, so the retransmit driver rebuilds it.
-            ticket.commit(*bytes, || {
-                std::sync::Arc::new(reliability::RetransmitDescriptor {
-                    seq,
-                    stream_id,
-                    events: events.clone(),
-                    flags,
-                    // This path splits a BATCH across packets and never
-                    // fragments one event.
-                    fragment: None,
-                    header: None,
-                })
-            });
+        // A reliable batch goes out as fast as the peer acknowledges it, a
+        // part at a time, so it may be larger than the retransmit window.
+        // One cut short (the caller's timeout, a dead peer) has been sent in
+        // part, and a caller that repeats it sends that part twice.
+        if let (true, Some(link)) = (self.config.default_reliability.is_reliable(), &self.link) {
+            for part in adapter_reliability::ReliableLink::parts(&packets) {
+                let ticket = link.admit(stream_id, part).await?;
+                Self::send_admitted(session, socket, peer_addr, stream_id, part, ticket).await?;
+            }
+        } else {
+            let ticket = mesh::admit_batch(session, stream_id, &packets)?;
+            Self::send_admitted(session, socket, peer_addr, stream_id, &packets, ticket).await?;
         }
-        drop(builder);
 
         session.touch();
 
@@ -1609,24 +1697,18 @@ impl Adapter for NetAdapter {
     async fn poll_shard(
         &self,
         shard_id: u16,
-        from_id: Option<&str>,
+        // Not a filter. Popping hands each event over once, and an id does
+        // not say which of the sender's shards it came from: each numbers
+        // its packets from zero, and all of them share this queue.
+        _from_id: Option<&str>,
         limit: usize,
     ) -> Result<ShardPollResult, AdapterError> {
         let mut events = Vec::with_capacity(limit);
 
         if let Some(queue) = self.inbound.get(&shard_id) {
             while events.len() < limit {
-                if let Some(event) = queue.pop() {
-                    if from_id.is_none() || event_id_gt(&event.id, from_id.unwrap_or("")) {
-                        events.push(event);
-                    }
-                    // Events at or before the cursor have already been
-                    // consumed — drop them instead of requeuing. Requeuing
-                    // caused unbounded memory growth because these events
-                    // can never pass an advancing cursor.
-                } else {
-                    break;
-                }
+                let Some(event) = queue.pop() else { break };
+                events.push(event);
             }
         }
 
@@ -1650,9 +1732,14 @@ impl Adapter for NetAdapter {
     }
 
     async fn flush(&self) -> Result<(), AdapterError> {
-        // For reliable streams, wait for all pending ACKs
-        // Currently a no-op since we're fire-and-forget by default
-        Ok(())
+        // Reliable: wait until the peer has everything. Otherwise nothing
+        // says whether it does.
+        match &self.link {
+            Some(link) if self.config.default_reliability.is_reliable() => {
+                link.acknowledged().await
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn shutdown(&self) -> Result<(), AdapterError> {
@@ -1683,7 +1770,9 @@ impl Adapter for NetAdapter {
     }
 
     async fn is_healthy(&self) -> bool {
-        self.initialized.load(Ordering::Acquire) && self.session_manager.check_session()
+        self.initialized.load(Ordering::Acquire)
+            && self.session_manager.check_session()
+            && !self.link.as_ref().is_some_and(|link| link.has_failed())
     }
 }
 
@@ -1693,24 +1782,6 @@ impl std::fmt::Debug for NetAdapter {
             .field("config", &self.config)
             .field("initialized", &self.initialized.load(Ordering::Relaxed))
             .finish()
-    }
-}
-
-/// Compare two event IDs numerically.
-///
-/// IDs are formatted as `"seq:idx"`. Lexicographic comparison is wrong for
-/// numeric values (e.g. `"9:0" > "10:0"` lexicographically). This function
-/// parses the components and compares numerically, falling back to string
-/// comparison only if parsing fails.
-fn event_id_gt(a: &str, b: &str) -> bool {
-    fn parse_id(id: &str) -> Option<(u64, u64)> {
-        let (seq, idx) = id.split_once(':')?;
-        Some((seq.parse().ok()?, idx.parse().ok()?))
-    }
-
-    match (parse_id(a), parse_id(b)) {
-        (Some(a), Some(b)) => a > b,
-        _ => a > b, // fallback to lexicographic
     }
 }
 
@@ -1857,42 +1928,6 @@ mod tests {
 
         let result = NetAdapter::new(config);
         assert!(result.is_err());
-    }
-
-    // Regression: event_id_gt used lexicographic comparison, so "9:0" > "10:0"
-    // was true (wrong). Now uses numeric comparison (BUGS_4 #2).
-    #[test]
-    fn test_event_id_gt_numeric_ordering() {
-        // Basic ordering
-        assert!(event_id_gt("2:0", "1:0"));
-        assert!(!event_id_gt("1:0", "2:0"));
-        assert!(!event_id_gt("1:0", "1:0"));
-
-        // The critical case: double-digit seq must compare correctly
-        assert!(event_id_gt("10:0", "9:0"));
-        assert!(event_id_gt("100:0", "99:0"));
-        assert!(!event_id_gt("9:0", "10:0"));
-
-        // Index comparison within same sequence
-        assert!(event_id_gt("5:2", "5:1"));
-        assert!(!event_id_gt("5:1", "5:2"));
-
-        // Large sequences
-        assert!(event_id_gt("1000000:0", "999999:0"));
-    }
-
-    // Regression: poll_shard used to destructively pop events that didn't
-    // pass the cursor filter, causing permanent data loss (BUGS_4 #1).
-    // This is tested indirectly via event_id_gt since poll_shard requires
-    // a full adapter setup, but the non-destructive requeue logic is
-    // verified by the SegQueue re-push in the implementation.
-    #[test]
-    fn test_event_id_gt_edge_cases() {
-        // Empty strings
-        assert!(event_id_gt("1:0", ""));
-        // Malformed IDs fall back to string comparison
-        assert!(event_id_gt("b", "a"));
-        assert!(!event_id_gt("a", "b"));
     }
 
     /// Regression: packets built by PacketBuilder must survive process_packet.
@@ -2167,57 +2202,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_poll_shard_cursor_drops_consumed_events() {
-        // Verify that poll_shard with a cursor drops events at or before
-        // the cursor (they've already been consumed) and returns only
-        // events after the cursor. The queue should be empty afterward —
-        // no unbounded requeue growth.
-        use std::sync::Arc;
-
-        let (init_keys, resp_keys) = make_session_keys();
-
-        let resp_session = Arc::new(NetSession::new(
-            resp_keys,
-            PeerAddr::Udp("127.0.0.1:5000".parse().unwrap()),
-            4,
-            false,
-        ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
-        let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-
-        // Send 3 packets (sequences 0, 1, 2), each with 1 event
-        let mut builder = PacketBuilder::new(&init_keys.tx_key, init_keys.session_id);
-        for seq in 0..3u64 {
-            let events = vec![Bytes::from(format!("event-{}", seq))];
-            let packet = builder.build(0, seq, &events, PacketFlags::NONE);
-            NetAdapter::process_packet(packet, source, &resp_session, &inbound, 1);
+    /// Sender shards number their packets independently and all land in one
+    /// queue here, so a cursor from one of them says nothing about another's
+    /// events. Judging by it dropped every event of a slower shard.
+    #[tokio::test]
+    async fn poll_shard_returns_every_queued_event_whatever_the_cursor() {
+        let adapter = NetAdapter::new(NetAdapterConfig::initiator(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:9999".parse().unwrap(),
+            [0x42u8; 32],
+            [0x24u8; 32],
+        ))
+        .unwrap();
+        for id in ["1000:0", "3:0", "4:0"] {
+            adapter.inbound.entry(0).or_default().push(StoredEvent::new(
+                id.to_string(),
+                Bytes::from_static(b"x"),
+                0,
+                0,
+            ));
         }
-
-        let queue = inbound.get(&0u16).unwrap();
-        assert_eq!(queue.len(), 3);
-
-        // Simulate poll_shard with cursor "0:0" — drops event 0:0,
-        // returns events 1:0 and 2:0
-        let from_id = "0:0";
-        let mut events = Vec::new();
-        while events.len() < 10 {
-            if let Some(event) = queue.pop() {
-                if event_id_gt(&event.id, from_id) {
-                    events.push(event);
-                }
-                // Events at/before cursor are dropped (not requeued)
-            } else {
-                break;
-            }
-        }
-
-        assert_eq!(events.len(), 2, "should get 2 events after cursor 0:0");
-        assert_eq!(events[0].id, "1:0");
-        assert_eq!(events[1].id, "2:0");
-
-        // Queue should be empty — consumed events are dropped, not requeued
-        assert_eq!(queue.len(), 0, "queue should be empty after poll drains it");
+        let first = adapter.poll_shard(0, None, 1).await.unwrap();
+        assert_eq!(first.next_id.as_deref(), Some("1000:0"));
+        assert!(first.has_more);
+        let rest = adapter
+            .poll_shard(0, first.next_id.as_deref(), 10)
+            .await
+            .unwrap();
+        let ids: Vec<_> = rest.events.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["3:0", "4:0"]);
+        assert!(!rest.has_more);
     }
 
     #[test]

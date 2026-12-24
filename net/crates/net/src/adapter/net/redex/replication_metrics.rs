@@ -33,6 +33,7 @@
 //! | `dataforts_replication_election_thrash_total` | counter | `channel` |
 //! | `dataforts_replication_witness_withdrawals_total` | counter | `channel` |
 //! | `dataforts_replication_divergence_detected_total` | counter | `channel` |
+//! | `dataforts_replication_candidacy_refused_total` | counter | `channel` |
 //!
 //! Lag gauge is split by `role` so a single channel's
 //! leader-side-view-of-lag and replica-side-view-of-lag are
@@ -108,6 +109,10 @@ pub struct ChannelMetricsAtomic {
     /// Cumulative times this node's replica log was found diverged
     /// from its leader's and the replica quarantined (REPL-07).
     pub divergence_detected_total: AtomicU64,
+    /// Cumulative times this node could not advertise itself as a replica
+    /// candidate, because its capability set may not grow. The channel is not
+    /// replicated here meanwhile.
+    pub candidacy_refused_total: AtomicU64,
 }
 
 impl Default for ChannelMetricsAtomic {
@@ -131,6 +136,7 @@ impl ChannelMetricsAtomic {
             witness_withdrawals_total: AtomicU64::new(0),
             announce_divergence_total: AtomicU64::new(0),
             divergence_detected_total: AtomicU64::new(0),
+            candidacy_refused_total: AtomicU64::new(0),
         }
     }
 
@@ -184,6 +190,12 @@ impl ChannelMetricsAtomic {
     pub fn incr_divergence_detected(&self) {
         self.divergence_detected_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count `refusals` of this node's replica candidacy.
+    pub fn add_candidacy_refused(&self, refusals: u64) {
+        self.candidacy_refused_total
+            .fetch_add(refusals, Ordering::Relaxed);
     }
 
     /// Bump the election-thrash counter when an election fires
@@ -299,6 +311,7 @@ impl ReplicationMetricsRegistry {
                 witness_withdrawals_total: m.witness_withdrawals_total.load(Ordering::Relaxed),
                 announce_divergence_total: m.announce_divergence_total.load(Ordering::Relaxed),
                 divergence_detected_total: m.divergence_detected_total.load(Ordering::Relaxed),
+                candidacy_refused_total: m.candidacy_refused_total.load(Ordering::Relaxed),
             });
         }
         // Stable order — the snapshot's serialized form (and
@@ -364,6 +377,10 @@ pub struct ChannelMetrics {
     /// leader's (REPL-07). Non-zero means an operator must rebuild that
     /// replica's log.
     pub divergence_detected_total: u64,
+    /// Cumulative times this node could not advertise itself as a replica
+    /// candidate, because its capability set may not grow (8,192 tags). While
+    /// it rises, the channel is not replicated here.
+    pub candidacy_refused_total: u64,
 }
 
 /// Read-side snapshot of every tracked channel, sorted by channel
@@ -453,6 +470,7 @@ impl ReplicationMetricsSnapshot {
             bump("witness_withdrawals_total", c.witness_withdrawals_total);
             bump("announce_divergence_total", c.announce_divergence_total);
             bump("divergence_detected_total", c.divergence_detected_total);
+            bump("candidacy_refused_total", c.candidacy_refused_total);
         }
         totals
     }
@@ -502,6 +520,12 @@ const COUNTER_DESCRIPTORS: &[(&str, &str, CounterGetter)] = &[
         "Times a replica found its log diverged from the leader's and was quarantined.",
         "dataforts_replication_divergence_detected_total",
         |c| c.divergence_detected_total,
+    ),
+    (
+        "Times this node could not advertise itself as a replica candidate because its capability \
+         set is full; the channel is not replicated here while it rises.",
+        "dataforts_replication_candidacy_refused_total",
+        |c| c.candidacy_refused_total,
     ),
 ];
 
@@ -759,6 +783,7 @@ mod tests {
             "dataforts_replication_witness_withdrawals_total",
             "dataforts_replication_announce_divergence_total",
             "dataforts_replication_divergence_detected_total",
+            "dataforts_replication_candidacy_refused_total",
         ] {
             assert!(
                 text.contains(name),
@@ -781,8 +806,8 @@ mod tests {
         // HELP + TYPE blocks per metric.
         let help_lines = text.matches("# HELP ").count();
         let type_lines = text.matches("# TYPE ").count();
-        assert_eq!(help_lines, 9, "expected 9 HELP lines, got {help_lines}");
-        assert_eq!(type_lines, 9, "expected 9 TYPE lines, got {type_lines}");
+        assert_eq!(help_lines, 10, "expected 10 HELP lines, got {help_lines}");
+        assert_eq!(type_lines, 10, "expected 10 TYPE lines, got {type_lines}");
     }
 
     #[test]

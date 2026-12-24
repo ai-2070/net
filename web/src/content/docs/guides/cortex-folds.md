@@ -583,6 +583,12 @@ captured in one binding restores in any other. Encode and decode run in tens of
 microseconds at the 1k-entry scale; the bundle is 60–70% smaller than the
 equivalent JSON.
 
+A persistent tasks or memories store also does this for itself. About every
+64 MiB of events it writes a checkpoint next to its log, resumes from that on the
+next open, and drops the log below it. So the log of a persistent store is not a
+full history of it: tailing `cortex/tasks` from 0 reports lag once a checkpoint was
+taken. Keep your own channel for events you need to read again.
+
 ## The two domain models that ship
 
 CortEX comes with two reference folds: tasks and memories. Tasks model long-running workloads with an explicit lifecycle (`Pending`, `Completed`); memories model durable observations a daemon needs across restarts. Both are useful out of the box, and both are worked examples of how to write your own fold.

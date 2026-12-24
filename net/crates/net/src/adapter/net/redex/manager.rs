@@ -903,7 +903,7 @@ impl Redex {
                     // bytes of a 32-byte proximity NodeId.
                     let mut graph_id = [0u8; 32];
                     graph_id[0..8].copy_from_slice(&node.to_le_bytes());
-                    proximity.nearest_rtt(|n| n.node_id == graph_id)
+                    proximity.rtt_to(&graph_id)
                 }
             },
         );
@@ -1273,8 +1273,10 @@ impl Redex {
     /// compaction fails is logged and skipped; use
     /// [`Self::try_sweep_retention`] to learn about it.
     pub fn sweep_retention(&self) {
-        for entry in self.files.iter() {
-            entry.value().sweep_retention();
+        // Over a snapshot: a sweep may rewrite the file on disk, and doing
+        // that inside the map's iterator held up opens and closes.
+        for file in self.open_files() {
+            file.sweep_retention();
         }
     }
 
@@ -1284,10 +1286,10 @@ impl Redex {
     /// second one is not lost. See [`RedexFile::try_sweep_retention`].
     pub fn try_sweep_retention(&self) -> Result<(), RedexError> {
         let mut first: Option<RedexError> = None;
-        for entry in self.files.iter() {
-            if let Err(e) = entry.value().try_sweep_retention() {
+        for file in self.open_files() {
+            if let Err(e) = file.try_sweep_retention() {
                 tracing::warn!(
-                    channel = %entry.key().as_str(),
+                    channel = %file.name().as_str(),
                     error = %e,
                     "redex try_sweep_retention: disk compaction failed; \
                      the file's retention cap is still unapplied"
@@ -1672,6 +1674,40 @@ mod tests {
         r.sweep_retention();
         assert_eq!(f1.len(), 1);
         assert_eq!(f2.len(), 1);
+    }
+
+    /// A sweep that is slow on one file (it rewrites the file on disk) does
+    /// not hold up opening others.
+    #[test]
+    fn a_slow_sweep_does_not_hold_up_opens() {
+        let r = Arc::new(Redex::new());
+        let cfg = RedexFileConfig::default().with_retention_max_events(1);
+        let slow = r.open_file(&cn("slow"), cfg).unwrap();
+        let held = slow.hold_state_lock_for_test();
+        let sweeper = std::thread::spawn({
+            let r = r.clone();
+            move || r.sweep_retention()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // Enough names to reach every shard of the file map.
+        let (opened, all_opened) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn({
+            let r = r.clone();
+            move || {
+                for i in 0..2_000 {
+                    r.open_file(&cn(&format!("other-{i}")), RedexFileConfig::default())
+                        .unwrap();
+                }
+                let _ = opened.send(());
+            }
+        });
+        let outcome = all_opened.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(!sweeper.is_finished(), "precondition: still sweeping");
+        drop(held);
+        sweeper.join().unwrap();
+        opener.join().unwrap();
+        outcome.expect("opens waited for the sweep");
     }
 
     #[test]

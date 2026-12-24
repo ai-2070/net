@@ -593,7 +593,7 @@ fn retransmit_descriptor(
 /// application as a whole event. The channel hash is sticky on a pooled
 /// builder, so it is cleared when absent. And without its subprotocol a
 /// control message would arrive as stream data.
-fn rebuild_packet(
+pub(super) fn rebuild_packet(
     builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
     d: &super::RetransmitDescriptor,
 ) -> Bytes {
@@ -1138,7 +1138,7 @@ fn build_session_control_events(
 /// exceeds the budget still gets its own chunk — `build_subprotocol`
 /// enforces the hard cap — but the fixed-schema control frames here
 /// are all far below it.
-fn pack_control_events(events: &[Bytes]) -> Vec<std::ops::Range<usize>> {
+pub(super) fn pack_control_events(events: &[Bytes]) -> Vec<std::ops::Range<usize>> {
     let mut chunks: Vec<std::ops::Range<usize>> = Vec::new();
     let mut start = 0usize;
     let mut acc = 0usize;
@@ -1196,7 +1196,11 @@ async fn emit_control_chunks(
             PacketFlags::NONE,
             subprotocol_id,
         );
-        if sink.send(&route.frame(&packet), route.addr).await.is_ok() {
+        if sink
+            .send_unless_stuck(&route.frame(&packet), route.addr)
+            .await
+            .is_ok()
+        {
             ControlPlaneStats::record_packet(packets_ctr, events_ctr, chunk.len());
         }
     }
@@ -3195,6 +3199,15 @@ impl ForwardedAppPackets {
             .get(&(src_id, dest_id))
             .map(|forwarded| *forwarded)
             .unwrap_or(0)
+    }
+}
+
+/// Clears its flag however the work it marks ends, a panic included.
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -16358,6 +16371,10 @@ pub struct MeshNode {
     #[cfg(feature = "dataforts")]
     blob_transfer_engine:
         Arc<parking_lot::RwLock<Option<Arc<super::dataforts::blob::transfer::BlobTransferEngine>>>>,
+    /// The peer that last served a discovered chunk (`0`: none yet). A
+    /// blob's chunks are usually together, so discovery asks it first.
+    #[cfg(feature = "dataforts")]
+    last_blob_holder: AtomicU64,
     /// Monotonic version counter used when stamping our own
     /// announcements. `CapabilityIndex::index` skips older versions,
     /// so this must move forward across restarts if the caller wants
@@ -18247,6 +18264,8 @@ impl MeshNode {
             greedy_observer: Arc::new(parking_lot::RwLock::new(None)),
             #[cfg(feature = "dataforts")]
             blob_transfer_engine: Arc::new(parking_lot::RwLock::new(None)),
+            #[cfg(feature = "dataforts")]
+            last_blob_holder: AtomicU64::new(0),
             capability_version: Arc::new(AtomicU64::new(0)),
             local_subnet,
             local_subnet_policy,
@@ -37073,7 +37092,7 @@ impl MeshNode {
         // a `TransferControl::Request` initiating an on-demand fetch.
         // The engine spawns a serving task that streams the chunk back
         // on the requester's transfer stream-id. `None` engine = this
-        // node doesn't serve transfers = drop. The bulk DATA does NOT
+        // node doesn't serve transfers = answer `NotFound`. The bulk DATA does NOT
         // ride this subprotocol — it rides reliable event-plane streams
         // and is diverted to the engine by `is_transfer_stream_id` in
         // `process_local_packet` (so it gets in-order retransmit).
@@ -37083,14 +37102,20 @@ impl MeshNode {
             if events.is_empty() {
                 return;
             }
-            let engine_guard = ctx.blob_transfer_engine.read();
-            let Some(engine) = engine_guard.as_ref() else {
-                return;
-            };
             if from_node == 0 {
                 return;
             }
             let stream_id = parsed.header.stream_id;
+            let engine_guard = ctx.blob_transfer_engine.read();
+            let Some(engine) = engine_guard.as_ref() else {
+                let node = ctx.self_weak.get().and_then(std::sync::Weak::upgrade);
+                if let (Some(node), Some(payload)) = (node, events.first()) {
+                    super::dataforts::blob::transfer::refuse_request(
+                        node, from_node, stream_id, payload,
+                    );
+                }
+                return;
+            };
             for payload in events {
                 engine.on_request(from_node, stream_id, &payload);
             }
@@ -38946,6 +38971,7 @@ impl MeshNode {
         let local_node_id = self.node_id;
         let interval = self.config.heartbeat_interval;
         let migration_handler = self.migration_handler.clone();
+        let migration_check = Arc::new(AtomicBool::new(false));
         let self_weak = self.self_weak.clone();
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
@@ -39059,25 +39085,39 @@ impl MeshNode {
                             .collect();
                         for (peer_addr, session, provisional) in snapshot {
                             let packet = session.build_heartbeat();
-                            let _ = sink.send(&packet, peer_addr).await;
+                            let _ = sink.send_unless_stuck(&packet, peer_addr).await;
                             if provisional {
                                 // No pingwave to an unenrolled peer:
                                 // a topology beacon is participation.
                                 continue;
                             }
                             // Pingwave (raw UDP — not encrypted, topology is public)
-                            let _ = sink.send(&pw_bytes, peer_addr).await;
+                            let _ = sink.send_unless_stuck(&pw_bytes, peer_addr).await;
                         }
 
                         // A migration nobody answers ends here, or has its
                         // pending message repeated.
+                        //
+                        // Off this task: the check waits for a record that a
+                        // starting or ending migration holds across the
+                        // daemon's own `snapshot()`, and every heartbeat
+                        // would wait with it. One check at a time.
                         if let Some(handler) = migration_handler.load_full() {
-                            let outbound = handler.check_progress(&|node| {
-                                failure_detector.status(node) == NodeStatus::Failed
-                            });
-                            let node = self_weak.get().and_then(std::sync::Weak::upgrade);
-                            if let Some(node) = node {
-                                node.queue_migration(outbound, 0);
+                            if !migration_check.swap(true, Ordering::AcqRel) {
+                                let running = ClearOnDrop(migration_check.clone());
+                                let failure_detector = failure_detector.clone();
+                                let self_weak = self_weak.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let _running = running;
+                                    let outbound = handler.check_progress(&|node| {
+                                        failure_detector.status(node) == NodeStatus::Failed
+                                    });
+                                    let node =
+                                        self_weak.get().and_then(std::sync::Weak::upgrade);
+                                    if let Some(node) = node {
+                                        node.queue_migration(outbound, 0);
+                                    }
+                                });
                             }
                         }
 
@@ -39664,8 +39704,11 @@ impl MeshNode {
                                             dead_peer_timeout
                                         }
                                     };
-                                    info.session
-                                        .is_timed_out(timeout)
+                                    // By what the peer SENT. The session's
+                                    // activity clock also counts our own
+                                    // sends, and announcements go to failed
+                                    // peers too, so it never ran out.
+                                    (!info.session.heard_within(timeout))
                                         .then(|| info.session.session_id())
                                 }
                                 None => None,
@@ -55445,7 +55488,11 @@ impl MeshNode {
         // `NotFound` long before this fires.
         const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-        let candidates: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
+        let mut candidates: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
+        let last = self.last_blob_holder.load(Ordering::Relaxed);
+        if let Some(at) = candidates.iter().position(|peer| *peer == last) {
+            candidates.swap(0, at);
+        }
         if candidates.is_empty() {
             return Err(BlobError::NotFound(format!(
                 "blob transfer: no connected peers to discover mesh://{}",
@@ -55460,7 +55507,10 @@ impl MeshNode {
             .await
             {
                 // First holder to serve the verified bytes wins.
-                Ok(Ok(bytes)) => return Ok(bytes),
+                Ok(Ok(bytes)) => {
+                    self.last_blob_holder.store(peer, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
                 // Peer doesn't have it / transient error / went silent —
                 // try the next candidate.
                 Ok(Err(_)) | Err(_) => continue,
@@ -55693,7 +55743,7 @@ impl MeshNode {
                 Some(std::time::Duration::ZERO)
             } else {
                 let graph_id = node_id_to_graph_id(node);
-                proximity.nearest_rtt(|n| n.node_id == graph_id)
+                proximity.rtt_to(&graph_id)
             }
         };
         holders.sort_by(|&a, &b| {

@@ -1297,3 +1297,71 @@ async fn a_publications_offers_follow_its_tool_set_and_lifetime() {
         host.shutdown().await.ok();
     }
 }
+
+/// A tool that never answers, and says when its call is dropped.
+#[derive(Default)]
+struct Stuck {
+    started: AtomicUsize,
+    dropped: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ToolInvoker for Stuck {
+    async fn call_tool(
+        &self,
+        _name: &str,
+        _arguments: serde_json::Value,
+    ) -> Result<CallToolResult, McpError> {
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let _dropped = CountDrop(Arc::clone(&self.dropped));
+        self.started.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+/// A caller that gives a call up ends it on the provider: the invoker's call
+/// is dropped, which is what makes the stdio client tell the wrapped server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_the_caller_gives_up_is_dropped_on_the_provider() {
+    let caller = Arc::new(build_mesh(&[0x5Fu8; 32]).await);
+    let host = Arc::new(build_mesh(&[0x5Fu8; 32]).await);
+    handshake(&caller, &host).await;
+    let host_id = host.inner().node_id();
+    let tools = Arc::new(Stuck::default());
+    let _publication = ServerPublisher::new(Arc::clone(&host))
+        .publish_tools(
+            &local_tools(),
+            Arc::clone(&tools) as Arc<dyn ToolInvoker>,
+            ctx(),
+            WrapConfig::owner_only(hermes_impl(), caller.origin_hash()),
+        )
+        .await
+        .expect("publish");
+    let announced = || fully_announced(&caller, host_id, "echo");
+    assert!(wait_until(announced, Duration::from_secs(5)).await);
+
+    let call = {
+        let caller = Arc::clone(&caller);
+        tokio::spawn(async move {
+            let args = Bytes::from_static(b"{}");
+            caller
+                .call(host_id, "echo", args, CallOptions::default())
+                .await
+        })
+    };
+    let started = || tools.started.load(Ordering::SeqCst) == 1;
+    assert!(wait_until(started, Duration::from_secs(5)).await);
+    assert_eq!(tools.dropped.load(Ordering::SeqCst), 0);
+
+    call.abort();
+    let dropped = || tools.dropped.load(Ordering::SeqCst) == 1;
+    assert!(
+        wait_until(dropped, Duration::from_secs(5)).await,
+        "the tool goes on running for a caller that has left"
+    );
+}
