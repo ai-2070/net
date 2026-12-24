@@ -32,7 +32,7 @@ use net_sdk::org::types::{
     CapabilityAuthorityId, DispatcherScope, NodeAuthority, OrgDispatcherGrant, OrgKeypair,
     OrgMembershipCert, OwnerAudienceCredential,
 };
-use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials};
+use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgStream};
 use net_sdk::sensing::{
     next_incarnation, CapabilityId, EvaluationRequest, FileIncarnation, ReadinessEvaluation,
     ReadinessEvaluator, ReadinessRegistration, SensedViability, SensingQuery, SensingWatch,
@@ -595,6 +595,35 @@ pub struct Outcome {
     pub busy: u32,
 }
 
+const INCOMPLETE: &str = "the stream ended before the answer was complete";
+
+/// An answer that has begun. Dropping it cancels the call at the site.
+pub struct Answer {
+    first: Option<InferEvent>,
+    stream: OrgStream<InferEvent>,
+    busy: u32,
+    done: bool,
+}
+
+impl Answer {
+    /// The next item. `None` only after `Done`: a stream that stops early is
+    /// an error, never a short answer.
+    pub async fn next(&mut self) -> Option<Result<InferEvent, Error>> {
+        if self.done {
+            return None;
+        }
+        let event = match self.first.take() {
+            Some(first) => Ok(first),
+            None => match self.stream.next().await {
+                Some(event) => event.map_err(Error::from),
+                None => Err(INCOMPLETE.into()),
+            },
+        };
+        self.done = !matches!(event, Ok(InferEvent::Tokens { .. }));
+        Some(event)
+    }
+}
+
 pub struct Ingress {
     mesh: Mesh,
     client: OrgClient,
@@ -626,8 +655,44 @@ impl Ingress {
         Ok(events)
     }
 
-    /// Serve one user request. A `Busy` answer means no work was done, so it
-    /// may be placed again; once a token has arrived it never is.
+    /// Place a request and return once an answer has begun. A `Busy` answer
+    /// means no work was done, so the request may be placed again; once an
+    /// answer has begun it never is. `Err(busy)` in the inner result: every
+    /// attempt found a full site.
+    pub async fn open(
+        &self,
+        model: &str,
+        request: &InferRequest,
+        attempts: u32,
+        backoff: Duration,
+    ) -> Result<Result<Answer, u32>, Error> {
+        let mut busy = 0;
+        while busy < attempts {
+            let mut stream = self
+                .client
+                .call_streaming::<_, InferEvent>(&service(model), request)
+                .await?;
+            match stream.next().await {
+                Some(Ok(InferEvent::Busy { .. })) => {
+                    busy += 1;
+                    tokio::time::sleep(backoff).await;
+                }
+                Some(Ok(first)) => {
+                    return Ok(Ok(Answer {
+                        first: Some(first),
+                        stream,
+                        busy,
+                        done: false,
+                    }))
+                }
+                Some(Err(error)) => return Err(error.into()),
+                None => return Err(INCOMPLETE.into()),
+            }
+        }
+        Ok(Err(busy))
+    }
+
+    /// Serve one user request to the end.
     pub async fn infer(
         &self,
         model: &str,
@@ -636,38 +701,27 @@ impl Ingress {
         backoff: Duration,
     ) -> Result<Outcome, Error> {
         let arrived = Instant::now();
-        let mut busy = 0;
-        while busy < attempts {
-            let mut stream = self
-                .client
-                .call_streaming::<_, InferEvent>(&service(model), request)
-                .await?;
-            let mut first_token = None;
-            while let Some(event) = stream.next().await {
-                match event? {
-                    InferEvent::Busy { .. } => break,
-                    InferEvent::Tokens { .. } => {
-                        first_token.get_or_insert_with(|| arrived.elapsed());
-                    }
-                    InferEvent::Done { site, .. } => {
-                        return Ok(Outcome {
-                            site: Some(site),
-                            first_token,
-                            busy,
-                        });
-                    }
-                }
+        let mut answer = match self.open(model, request, attempts, backoff).await? {
+            Ok(answer) => answer,
+            Err(busy) => {
+                return Ok(Outcome {
+                    site: None,
+                    first_token: None,
+                    busy,
+                })
             }
-            if first_token.is_some() {
-                return Err("the stream ended before the answer was complete".into());
+        };
+        let first_token = Some(arrived.elapsed());
+        let mut site = None;
+        while let Some(event) = answer.next().await {
+            if let InferEvent::Done { site: name, .. } = event? {
+                site = Some(name);
             }
-            busy += 1;
-            tokio::time::sleep(backoff).await;
         }
         Ok(Outcome {
-            site: None,
-            first_token: None,
-            busy,
+            site,
+            first_token,
+            busy: answer.busy,
         })
     }
 

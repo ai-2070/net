@@ -122,6 +122,19 @@ token.
 One ingress senses at most 32 sites per model. Further sites stay callable but
 have no readiness.
 
+### An HTTP endpoint for serverless functions
+
+A serverless function cannot hold mesh sessions, so let the ingress process serve
+HTTP and make the call on its behalf. `examples/gpu-federation` is an OpenAI-style
+endpoint that does this. Three details matter in your own:
+
+- Wait for the first item before you send the status line. If every site answers
+  `Busy`, you can still return a clean `503`.
+- Tie the call to the response body. When the client hangs up, dropping the stream
+  cancels the call at the site.
+- If a stream fails after the first token, report the error in the stream. Never
+  end it as if the answer were complete.
+
 ## When it helps
 
 The example replays the same load with sensing off and on. With sensing off, a
@@ -169,4 +182,9 @@ cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation
 cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation -- --uniform
 ```
 
-Each run takes about 40 seconds.
+Each run takes about 40 seconds. For the HTTP endpoint:
+
+```bash
+cd examples/gpu-federation
+NET_INGRESS_KEY=local-key cargo run
+```

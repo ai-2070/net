@@ -2,8 +2,8 @@
 
 ## Status
 
-**Approved 2026-12-24. Stages 0 to 3 are done; Stage 4 is optional and has not
-been started.** The owner started the work without choosing on the four
+**Approved 2026-12-24. Stages 0 to 3 are done, and so is the HTTP ingress of
+Stage 4. The rest of Stage 4 has not been started.** The owner started the work without choosing on the four
 decisions at the end, so the recommended option applies to each. The Stage 0
 findings corrected one claim of the first draft (the baseline). Source was
 read at `bd1a801b4` (`master`). Paths are relative to `net/crates/net/`
@@ -258,11 +258,14 @@ would address both the lag and the uniform case.
 
 **Stage 4 — optional, each needs its own go-ahead.**
 
-- An HTTP ingress with an OpenAI-style streaming endpoint. It lives outside
-  the SDK crate: axum is in the graph only behind `rtc-bootstrap`, which
-  brings WebRTC. It should later converge with
-  `SERVERLESS_CAPABILITY_INTEGRATION_PLAN.md`, which is a draft with open
-  gates and is not a dependency here.
+- **Done.** An HTTP ingress with an OpenAI-style streaming endpoint, in
+  `examples/gpu-federation`. It is its own workspace, like
+  `examples/browser-demo/host`: axum is in the SDK's graph only behind
+  `rtc-bootstrap`, which brings WebRTC. Clients authenticate with one shared
+  key and the call runs under the ingress node's own organization identity,
+  so usage records name the ingress, not the end user. Per-caller identity
+  belongs to `SERVERLESS_CAPABILITY_INTEGRATION_PLAN.md`, a draft with open
+  gates that this does not depend on.
 - Injected inter-region latency, so the route estimate matters.
 - A coalesced watch for more sites than the exact bound.
 

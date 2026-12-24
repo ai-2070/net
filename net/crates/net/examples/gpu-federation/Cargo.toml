@@ -1,0 +1,31 @@
+[package]
+name = "net-gpu-federation-ingress"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "An OpenAI-style HTTP endpoint in front of a GPU federation ingress node."
+license = "MIT OR Apache-2.0"
+
+# Its own workspace root, like `examples/browser-demo/host`: a demo binary that
+# happens to live inside the `net-mesh` directory. It keeps the HTTP server out
+# of the SDK's dependency graph.
+[workspace]
+
+[[bin]]
+name = "net-gpu-ingress"
+path = "src/main.rs"
+
+[dependencies]
+net-mesh-sdk = { path = "../../sdk", default-features = false, features = ["net", "cortex"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+futures = "0.3"
+parking_lot = "0.13"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", default-features = false, features = ["util"] }
