@@ -112,6 +112,7 @@ fn sites(ready_within: Duration, uniform: bool) -> Vec<SiteSpec> {
     let site = |name, region, gpu, slots, tokens_per_sec, models| SiteSpec {
         name,
         region,
+        partner: false,
         gpu,
         slots,
         tokens_per_sec,

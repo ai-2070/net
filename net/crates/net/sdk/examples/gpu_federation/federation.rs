@@ -30,8 +30,9 @@ use net_sdk::identity::Identity;
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_rpc::ServeHandle;
 use net_sdk::org::types::{
-    CapabilityAuthorityId, DispatcherScope, NodeAuthority, OrgDispatcherGrant, OrgKeypair,
-    OrgMembershipCert, OwnerAudienceCredential,
+    CapabilityAuthorityId, DispatcherScope, GrantRights, GrantTargetScope, NodeAuthority,
+    OrgAudienceSecret, OrgCapabilityGrant, OrgDispatcherGrant, OrgKeypair, OrgMembershipCert,
+    OwnerAudienceCredential,
 };
 use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgStream};
 use net_sdk::sensing::{
@@ -122,6 +123,9 @@ pub struct ModelSpec {
 pub struct SiteSpec {
     pub name: &'static str,
     pub region: &'static str,
+    /// The site belongs to a partner organization, which grants ours the use
+    /// of its models.
+    pub partner: bool,
     pub gpu: &'static str,
     /// Concurrent requests the pool runs.
     pub slots: usize,
@@ -368,6 +372,19 @@ pub struct Org {
     dir: tempfile::TempDir,
 }
 
+/// What a partner hands over to share one model: the grant, and the key that
+/// opens the announcements of whoever serves under it.
+struct Shared {
+    grant: OrgCapabilityGrant,
+    key: [u8; OrgAudienceSecret::ENCODED_SIZE],
+}
+
+impl Shared {
+    fn key(&self) -> Result<OrgAudienceSecret, Error> {
+        Ok(OrgAudienceSecret::decode_config(&self.key)?)
+    }
+}
+
 struct Member {
     mesh: Mesh,
     identity: Identity,
@@ -408,8 +425,36 @@ impl Org {
         Ok(Member { mesh, identity })
     }
 
-    /// The credentials that let a member call the organization's services.
-    fn caller_credentials(&self, identity: &Identity) -> Result<OrgCredentials, Error> {
+    /// Let `partner` discover, call and sense `model` on every site this
+    /// organization shares it from.
+    fn share(&self, model: &str, partner: &Org) -> Result<Shared, Error> {
+        let rights = GrantRights::DISCOVER
+            .union(GrantRights::INVOKE)
+            // Without this, the partner's calls take our sites in a fixed
+            // order, however busy they are.
+            .union(GrantRights::SENSE);
+        let (grant, key) = OrgCapabilityGrant::try_issue(
+            &self.keypair,
+            partner.keypair.org_id(),
+            CapabilityAuthorityId::for_tag(&capability(model)),
+            rights,
+            GrantTargetScope::AnyNodeOwnedBy(self.keypair.org_id()),
+            CREDENTIAL_TTL_SECS,
+        )?;
+        let key = key.ok_or("a grant to discover comes with a key")?;
+        Ok(Shared {
+            grant,
+            key: key.encode_config(),
+        })
+    }
+
+    /// The credentials that let a member call the organization's services, and
+    /// those `shared` with it.
+    fn caller_credentials(
+        &self,
+        identity: &Identity,
+        shared: &HashMap<&'static str, Shared>,
+    ) -> Result<OrgCredentials, Error> {
         let entity = identity.entity_id().clone();
         let membership =
             OrgMembershipCert::try_issue(&self.keypair, entity.clone(), 1, CREDENTIAL_TTL_SECS)?;
@@ -419,7 +464,9 @@ impl Org {
             DispatcherScope::Any,
             CREDENTIAL_TTL_SECS,
         )?;
-        Ok(OrgCredentials::new(membership, dispatcher, vec![], vec![])?)
+        let grants = shared.values().map(|s| s.grant.clone()).collect();
+        let keys = shared.values().map(Shared::key).collect::<Result<_, _>>()?;
+        Ok(OrgCredentials::new(membership, dispatcher, grants, keys)?)
     }
 }
 
@@ -545,7 +592,16 @@ pub struct Site {
 }
 
 impl Site {
-    async fn stand_up(org: &Org, spec: SiteSpec) -> Result<Self, Error> {
+    async fn stand_up(
+        org: &Org,
+        spec: SiteSpec,
+        grants: &HashMap<&'static str, Shared>,
+    ) -> Result<Self, Error> {
+        let access = if spec.partner {
+            OrgAccess::Granted
+        } else {
+            OrgAccess::SameOrg
+        };
         let member = org.member(spec.name, true).await?;
         let shared = Arc::new(SiteShared {
             scheduler: Arc::new(Scheduler::new(&spec, Instant::now())),
@@ -571,12 +627,17 @@ impl Site {
             let site = shared.clone();
             serves.push(member.mesh.serve_org_streaming(
                 &service(model),
-                OrgAccess::SameOrg,
+                access,
                 move |caller: OrgCaller, request: InferRequest, sink| {
                     let site = site.clone();
                     async move { infer(site, model, caller, request, sink).await }
                 },
             )?);
+            // Only now: the audience is sealed for services already served.
+            if let Some(model) = grants.get(model).filter(|_| access == OrgAccess::Granted) {
+                let node = member.mesh.node();
+                node.install_provider_grant_audience(model.grant.clone(), model.key()?)?;
+            }
         }
         let _ = shared.readiness.set(readiness);
         Ok(Self {
@@ -1012,9 +1073,16 @@ impl Ingress {
     fn settled(&self, model: &str, sites: &[u64]) -> Result<bool, Error> {
         let node = self.mesh.node();
         let authority = CapabilityAuthorityId::for_tag(&capability(model));
+        let granted = self
+            .client
+            .grants()
+            .iter()
+            .filter(|grant| grant.capability == authority)
+            .flat_map(|grant| node.granted_capability_providers(&grant.grant_id));
         let discovered: Vec<u64> = node
             .owner_private_capability_providers(&authority)
             .into_iter()
+            .chain(granted)
             .map(|row| row.provider.node_id())
             .collect();
         let callable = sites
@@ -1046,7 +1114,14 @@ impl Ingress {
             return Ok(false);
         };
         let snapshot = watch.snapshot()?;
-        Ok(sites.iter().all(|id| {
+        // A watch covers our own organization. A partner's site is sensed by
+        // the call itself, which starts with the first one.
+        let ours: Vec<u64> = node
+            .owner_private_capability_providers(&authority)
+            .into_iter()
+            .map(|row| row.provider.node_id())
+            .collect();
+        Ok(sites.iter().filter(|id| ours.contains(id)).all(|id| {
             snapshot
                 .provider(*id)
                 .is_some_and(|row| row.viability() != SensedViability::Potential)
@@ -1062,7 +1137,7 @@ pub struct Federation {
     pub sites: Vec<Site>,
     pub ingresses: Vec<Ingress>,
     links: Vec<SlowLink>,
-    _org: Org,
+    _orgs: [Org; 2],
 }
 
 impl Federation {
@@ -1085,9 +1160,22 @@ impl Federation {
         sensing: bool,
     ) -> Result<Self, Error> {
         let org = Org::new()?;
+        let mut partner = Org::new()?;
+        // One mesh, so one network key. It admits a node to the network and
+        // says nothing about what it may call.
+        partner.psk = org.psk;
+        let mut shared = HashMap::new();
+        for spec in specs.iter().filter(|spec| spec.partner) {
+            for model in &spec.models {
+                if !shared.contains_key(model.name) {
+                    shared.insert(model.name, partner.share(model.name, &org)?);
+                }
+            }
+        }
         let mut sites = Vec::new();
         for spec in specs {
-            sites.push(Site::stand_up(&org, spec).await?);
+            let owner = if spec.partner { &partner } else { &org };
+            sites.push(Site::stand_up(owner, spec, &shared).await?);
         }
         let mut callers = Vec::new();
         let mut links = Vec::new();
@@ -1111,7 +1199,9 @@ impl Federation {
                 accepted?;
                 connected?;
             }
-            let client = member.mesh.org(org.caller_credentials(&member.identity)?)?;
+            let client = member
+                .mesh
+                .org(org.caller_credentials(&member.identity, &shared)?)?;
             callers.push(Ingress {
                 mesh: member.mesh,
                 client,
@@ -1140,7 +1230,7 @@ impl Federation {
             sites,
             ingresses: callers,
             links,
-            _org: org,
+            _orgs: [org, partner],
         };
         federation.settle().await?;
         Ok(federation)

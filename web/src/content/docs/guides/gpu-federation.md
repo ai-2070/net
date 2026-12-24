@@ -206,6 +206,30 @@ four runs:
 | + a conversation prefers its site | 62 ms | 850 ms | 5332 ms |
 | + a new one goes to the fastest idle reader | 64 ms | 446 ms | 3894 ms |
 
+## Overflow to a partner
+
+Another organization can lend you its sites. It serves the same service name with
+`OrgAccess::Granted` and issues yours a grant for that capability:
+
+```bash
+net-mesh org grant-capability ... --discover --invoke --sense --audience-out <PATH>
+```
+
+Bind the grant into the ingress's credentials, connect to the partner's sites, and
+the same `call_streaming` covers both organizations. **Ask for `--sense`.** With it,
+the partner's sites are ranked by their live readiness like your own. Without it they
+are tried in a fixed order, however busy they are. See
+[Private capabilities](/docs/guides/private-capabilities) for grants and keys.
+
+Three limits to plan for:
+
+- One service name on a node serves its own organization or grant holders, not both.
+  A cluster that does both needs two service names.
+- A sensing watch covers your own organization only. Calls still sense a partner's
+  sites, from the first one on, but code that reads a watch does not see them.
+- Nothing makes your own sites cheaper than a partner's. If a partner is a last
+  resort, call it only when your own sites answer `Busy`.
+
 ## See the fleet
 
 Routing uses only the readiness above. For an operator's view, announce the facts

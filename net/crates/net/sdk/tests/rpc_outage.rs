@@ -33,6 +33,7 @@ async fn streaming() -> (Federation, Answer, u32) {
     let site = SiteSpec {
         name: "a",
         region: "far",
+        partner: false,
         gpu: "H100",
         slots: 8,
         tokens_per_sec: 100,
