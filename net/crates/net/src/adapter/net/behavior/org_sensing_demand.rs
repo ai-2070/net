@@ -138,7 +138,7 @@ const SENSING_WORK_LATENCY: sensing::WorkLatencyEnvelope =
 const SENSING_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How close two viable providers' costs must be for the caller's own load to
-/// choose between them ([`OrgSensedProjection::viable_by_load`]).
+/// choose between them ([`OrgSensedProjection::viable_for_call`]).
 ///
 /// 50 ms is the default attestation cadence floor
 /// (`MeshNodeConfig::attestation_cadence_floor`): estimates cannot be fresher
@@ -272,28 +272,52 @@ impl OrgSensedProjection {
         &self.viable
     }
 
-    /// [`Self::viable`], with near-ties ordered by the caller's own load.
+    /// [`Self::viable`] in the order one call should try them: by cost (route
+    /// estimate plus estimated start), with near-ties ordered by the caller's
+    /// own load.
     ///
-    /// The providers whose cost (route estimate plus estimated start) is
-    /// within [`SENSED_NEAR_TIE`] of the best are reordered by `load`, fewest
-    /// first; equal loads keep the sensed rank. Everyone else follows in rank
-    /// order. So a flat load signal changes nothing, and a provider that is
-    /// clearly better is never passed over.
-    ///
+    /// The providers whose cost is within [`SENSED_NEAR_TIE`] of the best are
+    /// reordered by `load`, fewest first; equal loads keep the sensed rank.
+    /// Everyone else follows in rank order. So a flat load signal changes
+    /// nothing, and a provider that is clearly better is never passed over.
     /// Without this, every call between two attestations goes to the one
     /// best-ranked provider, however many this node has already sent it.
-    pub fn viable_by_load(&self, load: impl Fn(u64) -> u32) -> Vec<u64> {
+    ///
+    /// `prefer` names a provider and the head start it gets: what the call
+    /// saves there, a cached prompt for example. It is tried first unless
+    /// another is cheaper by more than that. A provider that is not viable
+    /// gains nothing by it.
+    pub fn viable_for_call(
+        &self,
+        load: impl Fn(u64) -> u32,
+        prefer: Option<(u64, Duration)>,
+    ) -> Vec<u64> {
         let cost = |id: u64| {
             self.rows.iter().find(|row| row.provider == id).map(|row| {
-                row.route_estimate
-                    .saturating_add(row.estimated_start.unwrap_or(Duration::ZERO))
+                let cost = row
+                    .route_estimate
+                    .saturating_add(row.estimated_start.unwrap_or(Duration::ZERO));
+                match prefer {
+                    // Charged to the others, because a cost cannot go below
+                    // zero: the head start would shrink to the wait it met.
+                    Some((preferred, head_start)) if preferred != id => {
+                        cost.saturating_add(head_start)
+                    }
+                    _ => cost,
+                }
             })
         };
         let mut order = self.viable.clone();
+        if let Some((preferred, _)) = prefer {
+            if order.contains(&preferred) {
+                // Stable, so the others keep the rank they had.
+                order.sort_by_cached_key(|id| cost(*id));
+            }
+        }
         let Some(best) = order.first().and_then(|id| cost(*id)) else {
             return order;
         };
-        // `viable` is in cost order, so the near-ties are its prefix.
+        // In cost order, so the near-ties are its prefix.
         let limit = best.saturating_add(SENSED_NEAR_TIE);
         let near = order
             .iter()
@@ -4771,7 +4795,7 @@ mod tests {
             potential: vec![],
             non_viable: vec![],
         };
-        let order = |loads: [u32; 4]| projection.viable_by_load(|id| loads[id as usize - 1]);
+        let order = |loads: [u32; 4]| projection.viable_for_call(|id| loads[id as usize - 1], None);
         // `loads` is indexed by provider: [1, 2, 3, 4].
         assert_eq!(order([0, 0, 0, 0]), [4, 3, 2, 1], "flat keeps the rank");
         assert_eq!(order([9, 9, 9, 9]), [4, 3, 2, 1], "flat at any height");
@@ -4793,6 +4817,34 @@ mod tests {
             potential: vec![],
             non_viable: vec![],
         };
-        assert!(nothing.viable_by_load(|_| 0).is_empty());
+        assert!(nothing.viable_for_call(|_| 0, None).is_empty());
+        let prefer = Some((4, Duration::from_secs(1)));
+        assert!(nothing.viable_for_call(|_| 0, prefer).is_empty());
+
+        // A head start, on costs of 5, 25, 55 and 56 ms.
+        let preferring = |id, head_start_ms, loads: [u32; 4]| {
+            let prefer = Some((id, Duration::from_millis(head_start_ms)));
+            projection.viable_for_call(|id| loads[id as usize - 1], prefer)
+        };
+        assert_eq!(
+            preferring(1, 200, [9, 0, 0, 0]),
+            [1, 4, 3, 2],
+            "worth more than any difference, load included"
+        );
+        assert_eq!(
+            preferring(1, 10, [0, 0, 0, 0]),
+            [4, 3, 1, 2],
+            "worth less than the wait: the cheaper ones stay ahead"
+        );
+        assert_eq!(
+            preferring(1, 10, [0, 9, 9, 9]),
+            [1, 4, 3, 2],
+            "but it is a near-tie now, and those go by load"
+        );
+        assert_eq!(
+            preferring(7, 200, [0, 0, 0, 0]),
+            [4, 3, 2, 1],
+            "a provider that is not viable changes nothing"
+        );
     }
 }

@@ -10,6 +10,7 @@
 //!   without sensing;
 //! * of two ready sites, the lower estimated start wins;
 //! * a nearer site wins until its queue costs more than the trip;
+//! * a conversation returns to the site that has it cached, up to a point;
 //! * a changed estimate reaches the ingress at once;
 //! * a site that queues past its own threshold is left at once;
 //! * a busy answer did no work, and a second call then succeeds;
@@ -22,6 +23,7 @@
 #[allow(dead_code)]
 mod federation;
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use federation::{
@@ -51,6 +53,7 @@ fn request() -> InferRequest {
     InferRequest {
         tokens_in: 16,
         tokens_out: 16,
+        conversation: None,
     }
 }
 
@@ -154,6 +157,83 @@ async fn a_changed_estimate_reaches_the_ingress_at_once() {
         .await
         .expect("call");
     assert_eq!(answered_by(&events), sites[1].spec().name);
+}
+
+/// A conversation goes back to the site that has it cached, past an idle site
+/// that call order or readiness would have chosen, and leaves once the wait
+/// there costs more than reading the prompt again. Without the preference the
+/// follow-up goes to the idle site.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conversation_returns_to_its_site_until_the_wait_costs_more() {
+    let federation = Federation::stand_up(vec![site("a", 1, 4), site("b", 1, 4)], 1, true)
+        .await
+        .expect("stand up");
+    let ingress = &federation.ingresses[0];
+    // 3,000 tokens: worth one second to the ingress, and 1.2 s at a site.
+    let turn = |tokens_in| InferRequest {
+        tokens_in,
+        tokens_out: 8,
+        conversation: Some(7),
+    };
+    let ask = |request: InferRequest| async move {
+        let started = Instant::now();
+        let outcome = ingress
+            .infer(MODEL, &request, 1, Duration::ZERO)
+            .await
+            .expect("answered");
+        assert!(outcome.first_token.is_some_and(|t| t <= started.elapsed()));
+        (outcome.site.expect("served"), outcome.first_token.unwrap())
+    };
+    let (home, first) = ask(turn(3_000)).await;
+    assert!(first >= Duration::from_secs(1), "nothing cached: {first:?}");
+    let of = |name: &str| federation.sites.iter().find(|s| s.spec().name == name);
+    let home_site = of(&home).expect("a site");
+    let other = federation.sites.iter().find(|s| s.spec().name != home);
+    let other = other.expect("two sites");
+
+    // 0.5 s of work at home, less than the prompt is worth.
+    home_site.occupy(MODEL, 48).expect("room");
+    until_ranked(&federation, &[other.node_id(), home_site.node_id()]).await;
+    let (site, first) = ask(turn(3_100)).await;
+    assert_eq!(site, home, "the cache is worth the wait");
+    assert!(first < Duration::from_secs(1), "and was used: {first:?}");
+
+    // 1.8 s of work, more than it is worth. The rank does not change with it,
+    // so there is nothing to wait for but the update, 50 ms at most apart.
+    home_site.occupy(MODEL, 178).expect("room");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (site, _) = ask(turn(3_200)).await;
+    assert_eq!(site, other.spec().name, "the wait costs more");
+
+    // The control: back at the other site now, and told not to prefer it.
+    ingress.prefers_home.store(false, Ordering::Relaxed);
+    until_ranked_first(&federation, home_site.node_id(), || {
+        other.occupy(MODEL, 48);
+    })
+    .await;
+    let (site, _) = ask(turn(3_300)).await;
+    assert_eq!(site, home, "without the preference readiness decides");
+}
+
+/// Keep `busy` occupied until the first ingress ranks `wanted` first.
+async fn until_ranked_first(federation: &Federation, wanted: u64, occupy: impl Fn()) {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        occupy();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if federation.ingresses[0]
+            .ranked(MODEL)
+            .expect("ranked")
+            .first()
+            == Some(&wanted)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{wanted:x} was never ranked first"
+        );
+    }
 }
 
 /// Two regions 160 ms apart, a site and an ingress in each. Each ingress calls

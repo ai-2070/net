@@ -127,6 +127,31 @@ token.
 One ingress senses at most 32 sites per model. Further sites stay callable but
 have no readiness.
 
+### Return a conversation to its cache
+
+Every turn of a chat repeats the earlier ones. A site that still holds the
+conversation reads only what is new, so remember where each one last ran and give
+that site a head start:
+
+```rust
+// What reading the known part of the prompt again would cost elsewhere.
+let head_start = Duration::from_secs_f64(known_tokens as f64 / 3_000.0);
+
+let mut tokens = org
+    .preferring(home, head_start)
+    .call_streaming::<_, InferEvent>("infer.llama-70b", &request)
+    .await?;
+let home = tokens.provider_node_id(); // for the next turn
+```
+
+The site is chosen unless another could start sooner by more than the head start. A
+long document goes back and waits; a short chat moves on when its site is busy. This
+is not a pin: a site that is gone or not ready is passed over.
+
+An estimate of the prompt speed is enough. In the example, half to four times the
+real value gave nearly the same result. The site does not say when it evicts a
+conversation, so an old one can return to a site that has to read it all again.
+
 ### An HTTP endpoint for serverless functions
 
 A serverless function cannot hold mesh sessions, so let the ingress process serve
@@ -159,6 +184,16 @@ benchmark.
 Turn sensing on when sites differ in size, speed or loaded models, or when several
 ingresses share them. Between interchangeable sites it still helps, but less.
 
+For chats and agents, returning to the cache matters more than anything above. The
+same simulated sites, with conversations and 80 ms between regions, averaged over
+three runs:
+
+| Routing | p50 | p95 |
+| --- | --- | --- |
+| Sensing off | 407 ms | 6873 ms |
+| Sensing on | 90 ms | 3889 ms |
+| Sensing on, conversation prefers its site | 63 ms | 700 ms |
+
 ## See the fleet
 
 Routing uses only the readiness above. For an operator's view, announce the facts
@@ -184,14 +219,16 @@ instead, as in [Gang scheduler](/docs/guides/gang-scheduler).
 From `net/crates/net`:
 
 ```bash
-cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation
-cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation -- --uniform
-cargo run -p net-mesh-sdk --features net,cortex --example gpu_federation -- --apart-ms 80
+cd sdk
+cargo run --features net,cortex --example gpu_federation
+cargo run --features net,cortex --example gpu_federation -- --uniform
+cargo run --features net,cortex --example gpu_federation -- --apart-ms 80
+cargo run --features net,cortex --example gpu_federation -- --chat --seconds 20
 ```
 
 Each run takes about 40 seconds. For the HTTP endpoint:
 
 ```bash
-cd examples/gpu-federation
+cd ../examples/gpu-federation
 NET_INGRESS_KEY=local-key cargo run
 ```

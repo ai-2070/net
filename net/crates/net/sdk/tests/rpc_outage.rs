@@ -66,6 +66,7 @@ fn request(tokens_out: u32) -> InferRequest {
     InferRequest {
         tokens_in: 1,
         tokens_out,
+        conversation: None,
     }
 }
 

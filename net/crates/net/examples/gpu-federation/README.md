@@ -29,6 +29,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ## What it does
 
 - `POST /v1/chat/completions`, streaming or whole, and `GET /v1/models`.
+- `prompt_cache_key`: requests with the same key go back to the site that last
+  read the prompt, unless waiting there costs more than reading it again.
 - Every site full: `503` with `Retry-After`, sent before any body.
 - The client hangs up: the call is cancelled at the site and not billed.
 - A failure after the first token: an `error` event and no `[DONE]`.

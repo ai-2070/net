@@ -842,6 +842,9 @@ pub struct OrgClient {
     /// Clock-skew tolerance from the installed authority — the same tolerance
     /// the provider applies, so local temporal checks agree with remote ones.
     pub(crate) skew_secs: u64,
+    /// See [`OrgClient::preferring`].
+    #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+    pub(crate) prefer: Option<(u64, std::time::Duration)>,
     /// Dropped with the last clone; releases the consumer-audience references.
     pub(crate) _lease: Arc<AudienceLeaseGuard>,
     /// Instrumented builds only: the provider the last planned call selected,
@@ -863,6 +866,27 @@ impl OrgClient {
     /// The entity this client calls as (the mesh's durable identity).
     pub fn caller(&self) -> &net::adapter::net::identity::EntityId {
         self.caller.entity_id()
+    }
+
+    /// This client, giving the provider with `node_id` a head start in every
+    /// call it makes.
+    ///
+    /// `head_start` is what the call saves by going there: the time to read a
+    /// prompt again that this provider still has cached, for example. The
+    /// provider is chosen unless another could start sooner by more than that,
+    /// so a queue that costs more than it saves sends the call elsewhere. It
+    /// is a preference and never an authorization or a pin. A provider that is
+    /// gone, not authorized or not ready is passed over as usual. Without
+    /// readiness evidence there is nothing to weigh, and the provider is chosen
+    /// if it can be reached.
+    ///
+    /// Take `node_id` from the call that filled the cache:
+    /// `OrgStream::provider_node_id`.
+    pub fn preferring(&self, node_id: u64, head_start: std::time::Duration) -> Self {
+        Self {
+            prefer: Some((node_id, head_start)),
+            ..self.clone()
+        }
     }
 
     /// The held cross-org capability grants.
@@ -1313,6 +1337,7 @@ impl OrgClient {
             dispatcher,
             grants,
             acting_org,
+            prefer: None,
             skew_secs: authority.config.verification_skew_secs,
             _lease: Arc::new(AudienceLeaseGuard::new(node.clone(), grant_ids)),
             #[cfg(all(feature = "cortex", any(test, feature = "fixtures")))]
