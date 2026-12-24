@@ -32,8 +32,9 @@ use net_wire::cap_part::{
 use net_wire::channel::membership::{self, MembershipMsg, SUBPROTOCOL_CHANNEL_MEMBERSHIP};
 use net_wire::route_codec::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use net_wire::stream_window::{
-    StreamAckRanges, StreamNack, StreamReset, StreamWindow, SUBPROTOCOL_STREAM_ACK,
-    SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_WINDOW,
+    StreamAckRanges, StreamNack, StreamReset, StreamResetAck, StreamWindow, SUBPROTOCOL_STREAM_ACK,
+    SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_RESET_ACK,
+    SUBPROTOCOL_STREAM_WINDOW,
 };
 
 use crate::announce::{SUBPROTOCOL_CAPABILITY_ANN, SUBPROTOCOL_FOLD};
@@ -74,6 +75,8 @@ pub enum Subprotocol {
     StreamNack,
     /// `0x0B02` — sender → receiver stream reset.
     StreamReset,
+    /// `0x0B04` — receiver → sender: a stream reset was applied.
+    StreamResetAck,
     /// `0x0B03` — receiver → sender SACK ranges.
     StreamAck,
     /// `0x0C00` — a signed capability announcement.
@@ -99,6 +102,7 @@ impl Subprotocol {
             SUBPROTOCOL_STREAM_WINDOW => Some(Self::StreamWindow),
             SUBPROTOCOL_STREAM_NACK => Some(Self::StreamNack),
             SUBPROTOCOL_STREAM_RESET => Some(Self::StreamReset),
+            SUBPROTOCOL_STREAM_RESET_ACK => Some(Self::StreamResetAck),
             SUBPROTOCOL_STREAM_ACK => Some(Self::StreamAck),
             SUBPROTOCOL_CAPABILITY_ANN => Some(Self::CapabilityAnnouncement),
             SUBPROTOCOL_CAPABILITY_PART => Some(Self::CapabilityPart),
@@ -117,6 +121,7 @@ impl Subprotocol {
             Self::StreamWindow => SUBPROTOCOL_STREAM_WINDOW,
             Self::StreamNack => SUBPROTOCOL_STREAM_NACK,
             Self::StreamReset => SUBPROTOCOL_STREAM_RESET,
+            Self::StreamResetAck => SUBPROTOCOL_STREAM_RESET_ACK,
             Self::StreamAck => SUBPROTOCOL_STREAM_ACK,
             Self::CapabilityAnnouncement => SUBPROTOCOL_CAPABILITY_ANN,
             Self::CapabilityPart => SUBPROTOCOL_CAPABILITY_PART,
@@ -141,6 +146,8 @@ pub enum Decoded {
     StreamNack(StreamNack),
     /// A stream the sender gave up on.
     StreamReset(StreamReset),
+    /// A stream reset acknowledgement.
+    StreamResetAck(StreamResetAck),
     /// SACK ranges.
     StreamAck(StreamAckRanges),
     /// A signed announcement, still unverified — verification is the
@@ -252,6 +259,9 @@ pub fn decode(subprotocol: Subprotocol, payload: Bytes) -> Result<Decoded> {
         Subprotocol::StreamNack => StreamNack::decode(&payload)
             .map(Decoded::StreamNack)
             .map_err(|e| LeafError::Wire(format!("stream nack: {e}"))),
+        Subprotocol::StreamResetAck => StreamResetAck::decode(&payload)
+            .map(Decoded::StreamResetAck)
+            .map_err(|e| LeafError::Wire(format!("stream reset ack: {e}"))),
         Subprotocol::StreamReset => StreamReset::decode(&payload)
             .map(Decoded::StreamReset)
             .map_err(|e| LeafError::Wire(format!("stream reset: {e}"))),
@@ -338,6 +348,7 @@ mod tests {
             (0x0B00, Subprotocol::StreamWindow),
             (0x0B01, Subprotocol::StreamNack),
             (0x0B02, Subprotocol::StreamReset),
+            (0x0B04, Subprotocol::StreamResetAck),
             (0x0B03, Subprotocol::StreamAck),
             (0x0C00, Subprotocol::CapabilityAnnouncement),
             (0x0C05, Subprotocol::CapabilityPart),
@@ -501,7 +512,10 @@ mod tests {
             Ok(Decoded::StreamNack(nack))
         );
 
-        let reset = StreamReset { stream_id: 9 };
+        let reset = StreamReset {
+            stream_id: 9,
+            resume_at: 3,
+        };
         assert_eq!(
             dispatch_event(0x0B02, Bytes::copy_from_slice(&reset.encode()), &c),
             Ok(Decoded::StreamReset(reset))

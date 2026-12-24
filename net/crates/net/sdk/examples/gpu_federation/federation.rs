@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -360,12 +361,21 @@ impl Org {
 /// directions. Everything here shares one machine, so distance between
 /// regions has to be made. Serves one client, the first to send.
 struct SlowLink {
+    /// The site it leads to.
+    site: u64,
+    /// While set, every datagram is lost: a dead host or a cut cable.
+    cut: Arc<AtomicBool>,
     address: std::net::SocketAddr,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl SlowLink {
-    async fn open(target: std::net::SocketAddr, one_way: Duration) -> Result<Self, Error> {
+    async fn open(
+        site: u64,
+        target: std::net::SocketAddr,
+        one_way: Duration,
+    ) -> Result<Self, Error> {
+        let cut = Arc::new(AtomicBool::new(false));
         let near = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
         let far = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
         far.connect(target).await?;
@@ -399,10 +409,14 @@ impl SlowLink {
                 }
             }));
             let client = client.clone();
+            let lost = cut.clone();
             tasks.push(tokio::spawn(async move {
                 // One delay for all, so arrival order is delivery order.
                 while let Some((at, datagram)) = due.recv().await {
                     tokio::time::sleep_until(at.into()).await;
+                    if lost.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let _ = if outbound {
                         to.send(&datagram).await
                     } else if let Some(client) = client.get() {
@@ -413,7 +427,12 @@ impl SlowLink {
                 }
             }));
         }
-        Ok(Self { address, tasks })
+        Ok(Self {
+            site,
+            cut,
+            address,
+            tasks,
+        })
     }
 }
 
@@ -550,7 +569,7 @@ impl Site {
             .node()
             .sensing_counters()
             .attestations_emitted
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
     }
 
     pub fn spec(&self) -> &SiteSpec {
@@ -873,7 +892,7 @@ impl Ingress {
 pub struct Federation {
     pub sites: Vec<Site>,
     pub ingresses: Vec<Ingress>,
-    _links: Vec<SlowLink>,
+    links: Vec<SlowLink>,
     _org: Org,
 }
 
@@ -909,7 +928,7 @@ impl Federation {
             for site in &sites {
                 let mut address = site.mesh.local_addr();
                 if !apart.is_zero() && site.spec().region != *region {
-                    let link = SlowLink::open(address, apart / 2).await?;
+                    let link = SlowLink::open(site.node_id(), address, apart / 2).await?;
                     address = link.address;
                     links.push(link);
                 }
@@ -948,11 +967,19 @@ impl Federation {
         let federation = Self {
             sites,
             ingresses: callers,
-            _links: links,
+            links,
             _org: org,
         };
         federation.settle().await?;
         Ok(federation)
+    }
+
+    /// Cut (or restore) every delayed link to `site`. Only links that
+    /// [`Self::stand_up_apart`] put a delay on can be cut.
+    pub fn cut(&self, site: u64, cut: bool) {
+        for link in self.links.iter().filter(|link| link.site == site) {
+            link.cut.store(cut, Ordering::Relaxed);
+        }
     }
 
     async fn settle(&self) -> Result<(), Error> {

@@ -9319,14 +9319,32 @@ fn local_cancellation_payload() -> RpcResponsePayload {
     }
 }
 
-/// SDK-2 follow-up: `true` when `resp` is the terminal
-/// [`PendingEntry::cancel_locally`] synthesizes (see
-/// [`LOCAL_CANCEL_MARKER`]) — a caller-side cancellation, not a
-/// server-issued terminal.
+/// Marks the terminal this side makes up when the connection lost a call.
+const CONNECTION_LOST_MARKER: &str = "nrpc-connection-lost";
+
+fn connection_lost_payload(why: &'static str) -> RpcResponsePayload {
+    RpcResponsePayload {
+        status: RpcStatus::Internal,
+        headers: vec![(CONNECTION_LOST_MARKER.to_string(), b"1".to_vec())],
+        body: Bytes::from(format!("{why}; it may have run")),
+    }
+}
+
+fn has_marker(resp: &RpcResponsePayload, marker: &str) -> bool {
+    resp.headers.iter().any(|(name, _)| name == marker)
+}
+
+/// `true` when `resp` says the connection lost the call
+/// ([`RpcClientPending::fail_stream`], [`RpcClientPending::fail_quiet`]).
+pub(crate) fn is_connection_lost(resp: &RpcResponsePayload) -> bool {
+    has_marker(resp, CONNECTION_LOST_MARKER)
+}
+
+/// SDK-2 follow-up: `true` when `resp` is a terminal this side made up
+/// ([`PendingEntry::end_locally`]), so the server's call may still be live
+/// and is owed a CANCEL.
 pub(crate) fn is_local_cancellation(resp: &RpcResponsePayload) -> bool {
-    resp.headers
-        .iter()
-        .any(|(name, _)| name == LOCAL_CANCEL_MARKER)
+    has_marker(resp, LOCAL_CANCEL_MARKER) || is_connection_lost(resp)
 }
 
 impl PendingEntry {
@@ -9337,21 +9355,29 @@ impl PendingEntry {
     /// transfer observationally identical to a completed one (SS/DX), or
     /// as a truncated transport (CS `finish`'s dropped terminal sender).
     fn cancel_locally(self) {
+        // Unary has no stream terminal to shape: dropping the
+        // oneshot is the existing signal, and the unary caller's own
+        // `select!` cancel arm (biased) resolves
+        // `RpcError::Cancelled` ahead of the dropped sender.
+        if !matches!(self, PendingEntry::Unary { .. }) {
+            self.end_locally(local_cancellation_payload());
+        }
+    }
+
+    /// Deliver `resp`, made up on this side, as the call's terminal.
+    fn end_locally(self, resp: RpcResponsePayload) {
         match self {
-            // Unary has no stream terminal to shape: dropping the
-            // oneshot is the existing signal, and the unary caller's own
-            // `select!` cancel arm (biased) resolves
-            // `RpcError::Cancelled` ahead of the dropped sender.
-            PendingEntry::Unary { .. } => {}
+            PendingEntry::Unary { tx, .. } => {
+                let _ = tx.send(resp);
+            }
             PendingEntry::Streaming(tx) => {
-                let _ = tx.send(StreamItem::Error(local_cancellation_payload()));
+                let _ = tx.send(StreamItem::Error(resp));
             }
             PendingEntry::Duplex {
                 chunks_tx,
                 send_terminal,
                 ..
             } => {
-                let resp = local_cancellation_payload();
                 send_terminal.latch(&resp);
                 let _ = chunks_tx.send(StreamItem::Error(resp));
             }
@@ -9360,7 +9386,6 @@ impl PendingEntry {
                 send_terminal,
                 ..
             } => {
-                let resp = local_cancellation_payload();
                 send_terminal.latch(&resp);
                 let _ = terminal_tx.send(resp);
             }
@@ -9400,7 +9425,14 @@ pub struct RpcClientPending {
     /// (loopback tests + paths with no session).
     senders: dashmap::DashMap<u64, (super::super::behavior::placement::NodeId, PendingEntry)>,
     fragment_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// `(request stream, reply stream)` of each call, for
+    /// [`Self::fail_stream`]. An entry can outlive its call for a while.
+    streams: dashmap::DashMap<u64, (u64, u64)>,
 }
+
+/// How many entries of ended calls [`RpcClientPending::streams`] may keep
+/// before they are cleared out.
+const ENDED_STREAMS_KEPT: usize = 256;
 
 /// Cap on entries inspected per [`RpcClientPending::sweep_stranded_unary`],
 /// which runs inside a call's registration.
@@ -9412,6 +9444,59 @@ impl RpcClientPending {
         Self {
             senders: dashmap::DashMap::new(),
             fragment_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            streams: dashmap::DashMap::new(),
+        }
+    }
+
+    /// Record which streams `call_id`'s frames ride. Call it after registering
+    /// the call and before sending the request.
+    pub(crate) fn bind_streams(&self, call_id: u64, request: u64, reply: u64) {
+        if self.streams.len() >= 2 * self.senders.len() + ENDED_STREAMS_KEPT {
+            self.streams.retain(|id, _| self.senders.contains_key(id));
+        }
+        self.streams.insert(call_id, (request, reply));
+    }
+
+    /// End every call to `node` that rides `stream_id`: frames on it were
+    /// lost for good. Which calls they belonged to is not known, so a call
+    /// that lost nothing ends too, with an error that says it may have run.
+    pub(crate) fn fail_stream(&self, node: u64, stream_id: u64) {
+        let calls: Vec<u64> = self
+            .streams
+            .iter()
+            .filter(|entry| {
+                let (request, reply) = *entry.value();
+                request == stream_id || reply == stream_id
+            })
+            .map(|entry| *entry.key())
+            .collect();
+        for call_id in calls {
+            self.lose(call_id, node, "the connection lost part of the call");
+        }
+    }
+
+    /// End every call to a node that `is_quiet`.
+    pub(crate) fn fail_quiet(&self, is_quiet: impl Fn(u64) -> bool) {
+        // Collected first: `is_quiet` reads the peer table, which must not
+        // happen under a shard lock of this map.
+        let calls: Vec<u64> = self.streams.iter().map(|entry| *entry.key()).collect();
+        for call_id in calls {
+            let Some(node) = self.senders.get(&call_id).map(|entry| entry.value().0) else {
+                continue;
+            };
+            if is_quiet(node) {
+                self.lose(call_id, node, "the provider stopped answering");
+            }
+        }
+    }
+
+    fn lose(&self, call_id: u64, node: u64, why: &'static str) {
+        let removed = self
+            .senders
+            .remove_if(&call_id, |_, (target, _)| *target == node);
+        if let Some((_, (_, entry))) = removed {
+            self.streams.remove(&call_id);
+            entry.end_locally(connection_lost_payload(why));
         }
     }
 

@@ -2662,6 +2662,16 @@ fn spawn_grant_publish(grant: RpcStreamGrant, amount: u32) {
     });
 }
 
+/// The error for a call the connection lost, `None` for any other terminal.
+/// Not a `ServerError`: no server said this.
+fn connection_lost(resp: &RpcResponsePayload) -> Option<RpcError> {
+    crate::adapter::net::cortex::rpc::is_connection_lost(resp).then(|| {
+        RpcError::Transport(AdapterError::Connection(
+            String::from_utf8_lossy(&resp.body).into_owned(),
+        ))
+    })
+}
+
 /// SDK-1 — ONE deterministic classification per retirement cause at the
 /// caller's terminal seams (the [`RpcStream`] / [`DuplexStream`] terminal
 /// arms and client-streaming `finish`): a terminal carrying the core's
@@ -2676,6 +2686,9 @@ fn spawn_grant_publish(grant: RpcStreamGrant, amount: u32) {
 /// `map_rpc_error` surfaces the documented `Rpc(Timeout)` / `Rpc(Cancelled)`
 /// without ever rewriting a `ServerError`.
 fn classify_stream_terminal(resp: RpcResponsePayload, elapsed_ms: u64) -> RpcError {
+    if let Some(lost) = connection_lost(&resp) {
+        return lost;
+    }
     match resp.status {
         RpcStatus::Timeout => RpcError::Timeout { elapsed_ms },
         RpcStatus::Cancelled => RpcError::Cancelled,
@@ -7533,6 +7546,7 @@ impl MeshNode {
         let pending = self.rpc_client_pending();
         let (terminal_rx, grant_rx, send_terminal) =
             pending.register_client_streaming_latched(call_id, target_node_id);
+        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
 
         // Build the header set + flags we'll queue for the initial
         // REQUEST (deferred to the first send / finish).
@@ -8153,6 +8167,7 @@ impl MeshNode {
         let pending = self.rpc_client_pending();
         let (chunks_rx, grant_rx, send_terminal) =
             pending.register_duplex_latched(call_id, target_node_id);
+        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
 
         let mut initial_flags = FLAG_RPC_CLIENT_STREAMING_REQUEST | FLAG_RPC_STREAMING_RESPONSE;
         let mut initial_headers: Vec<(String, Vec<u8>)> = Vec::new();
@@ -8290,6 +8305,7 @@ impl MeshNode {
         // gate rejects RESPONSE frames whose from_node doesn't
         // match, so a leaked call_id alone can't spoof a reply.
         let rx = pending.register_streaming(call_id, target_node_id);
+        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
 
         // Build the REQUEST: STREAMING_RESPONSE flag plus optional
         // trace-context headers / propagate-trace flag, same as
@@ -9180,6 +9196,7 @@ impl MeshNode {
                     reason: "RPC target session retired before dispatch".into(),
                 })?;
         let rx = pending.register_large(call_id, target_node_id, expected_session);
+        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
 
         // Install the RAII cleanup IMMEDIATELY after registration and
         // BEFORE the publish await below (review finding 1): a future
@@ -9463,11 +9480,11 @@ impl MeshNode {
                     capability: service.to_string(),
                 });
             }
-            Err(RpcError::ServerError {
+            Err(connection_lost(&resp).unwrap_or(RpcError::ServerError {
                 status,
                 message,
                 headers: resp.headers,
-            })
+            }))
         }
     }
 

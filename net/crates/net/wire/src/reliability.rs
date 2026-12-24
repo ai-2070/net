@@ -267,6 +267,11 @@ pub trait ReliabilityMode: Send + Sync {
     /// delivery, so there is nothing to retract.
     fn abandon_send(&mut self) {}
 
+    /// Sender-side: the peer has acknowledged a reset, so everything sent
+    /// before it is written off on both sides and the send half may go on.
+    /// Default no-op.
+    fn resume_send(&mut self) {}
+
     /// Sender-side: this lifetime's send half is over — it gave up on a
     /// sequence ([`Self::abandoned_seq`]) or was abandoned on purpose
     /// ([`Self::abandon_send`]). Unlike the taken-and-cleared give-up
@@ -1689,6 +1694,20 @@ impl ReliabilityMode for ReliableStream {
 
     fn send_failed(&self) -> bool {
         self.send_abandoned || self.abandoned_seq.is_some()
+    }
+
+    fn resume_send(&mut self) {
+        // What is still pending was sent before the reset, so the receiver
+        // drops it: give its bytes back to the path and forget it.
+        let bytes: u64 = self.pending.drain(..).map(|unacked| unacked.bytes).sum();
+        self.share.forget(bytes, 0);
+        self.failed = false;
+        self.send_abandoned = false;
+        self.abandoned_seq = None;
+        self.recover = None;
+        self.last_sacked.clear();
+        self.last_backed_off_resend = None;
+        self.backoff = 0;
     }
 
     #[inline]

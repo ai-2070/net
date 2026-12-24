@@ -1330,9 +1330,9 @@ use super::subnet::{
     SubnetRevocationFloor, SubnetSubjectFloor, VerifiedGatewayContextSet, VerifiedSubnetContext,
 };
 use super::subprotocol::stream_window::{
-    StreamAckRanges, StreamNack, StreamReset, StreamWindow, MAX_ACK_RANGES, STREAM_WINDOW_SIZE,
-    SUBPROTOCOL_STREAM_ACK, SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET,
-    SUBPROTOCOL_STREAM_WINDOW,
+    StreamAckRanges, StreamNack, StreamReset, StreamResetAck, StreamWindow, MAX_ACK_RANGES,
+    STREAM_WINDOW_SIZE, SUBPROTOCOL_STREAM_ACK, SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET,
+    SUBPROTOCOL_STREAM_RESET_ACK, SUBPROTOCOL_STREAM_WINDOW,
 };
 use super::subprotocol::MigrationSubprotocolHandler;
 use super::transport::{
@@ -3464,6 +3464,8 @@ struct DispatchCtx {
     sensing_interest_table: Arc<parking_lot::Mutex<sensing::InterestTable>>,
     /// SI-2a: sensing-plane counters. See the matching field on
     /// `MeshNode`.
+    #[cfg(feature = "cortex")]
+    rpc_client_pending: Arc<crate::adapter::net::cortex::RpcClientPending>,
     sensing_counters: Arc<sensing::SensingCounters>,
     /// SI-2a: over-cap refusal tally. See the matching field on
     /// `MeshNode`.
@@ -5807,6 +5809,8 @@ pub(super) struct RpcRoute {
     /// `reply_channel.hash()` — pre-computed for the reply
     /// subscription check.
     pub reply_hash: ChannelHash,
+    /// The stream the target's replies ride.
+    pub reply_stream_id: u64,
 }
 
 /// Replace a zero `Duration` with a 1 s floor.
@@ -32304,6 +32308,8 @@ impl MeshNode {
             sensing_interest_ttl: self.config.sensing_interest_ttl,
             sensing_interest_table: self.sensing_interest_table.clone(),
             sensing_counters: self.sensing_counters.clone(),
+            #[cfg(feature = "cortex")]
+            rpc_client_pending: self.rpc_client_pending.clone(),
             sensing_over_cap: self.sensing_over_cap.clone(),
             oversized_announcement_drops: self.oversized_announcement_drops.clone(),
             sensing_local_root: self.sensing_local_root,
@@ -36684,10 +36690,19 @@ impl MeshNode {
                 // predecessor's leftovers on the same id.
                 #[cfg(feature = "webrtc")]
                 let reset_epoch = session.try_stream(reset.stream_id).map(|s| s.epoch());
-                session.reset_rx_stream(reset.stream_id);
-                // WIRE-11: the reset is the fresh receive half a latched
-                // receive half was waiting for.
-                session.clear_recv_failed(reset.stream_id);
+                // WIRE-11: this also clears a latched receive half; the
+                // reset is the fresh one it was waiting for.
+                if !session.apply_stream_reset(reset) {
+                    // A repeat: acknowledged again, and nothing else.
+                    continue;
+                }
+                // Replies the peer sent on this stream are gone, and nothing
+                // says of which calls.
+                #[cfg(feature = "cortex")]
+                if let Some(from_node) = Self::rpc_session_peer(session, ctx) {
+                    ctx.rpc_client_pending
+                        .fail_stream(from_node, reset.stream_id);
+                }
                 // **NR6:** the reset ends that stream's RECEIVE
                 // lifetime, so its partial fragment groups end with
                 // it. Leave them and a delayed old tail completes a
@@ -36707,6 +36722,16 @@ impl MeshNode {
                         std::time::Instant::now(),
                     );
                 }
+            }
+            return;
+        }
+
+        if parsed.header.subprotocol_id == SUBPROTOCOL_STREAM_RESET_ACK {
+            let events = EventFrame::read_events(decrypted, parsed.header.event_count);
+            for ack in events.iter().filter_map(|e| StreamResetAck::decode(e).ok()) {
+                session.on_stream_reset_ack(ack);
+                ctx.tx_progress
+                    .advanced(session.session_id(), ack.stream_id);
             }
             return;
         }
@@ -38390,6 +38415,7 @@ impl MeshNode {
             net_wire::stream_window::SUBPROTOCOL_STREAM_WINDOW,
             net_wire::stream_window::SUBPROTOCOL_STREAM_NACK,
             net_wire::stream_window::SUBPROTOCOL_STREAM_RESET,
+            net_wire::stream_window::SUBPROTOCOL_STREAM_RESET_ACK,
             net_wire::stream_window::SUBPROTOCOL_STREAM_ACK,
             super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_ANN,
             super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_PART,
@@ -38473,6 +38499,7 @@ impl MeshNode {
             net_wire::stream_window::SUBPROTOCOL_STREAM_WINDOW
                 | net_wire::stream_window::SUBPROTOCOL_STREAM_NACK
                 | net_wire::stream_window::SUBPROTOCOL_STREAM_RESET
+                | net_wire::stream_window::SUBPROTOCOL_STREAM_RESET_ACK
                 | net_wire::stream_window::SUBPROTOCOL_STREAM_ACK
         )
     }
@@ -38661,9 +38688,14 @@ impl MeshNode {
     /// End unary calls whose session has gone, every
     /// [`RPC_PENDING_CHECK_INTERVAL`]. One pass over the pending calls for
     /// the node, where each call used to arm a timer of its own.
+    ///
+    /// Also ends every call to a peer that has said nothing for three
+    /// heartbeats: a dead host sends no reset, and a stream's caller would
+    /// otherwise wait out its whole deadline.
     #[cfg(feature = "cortex")]
     fn spawn_rpc_pending_loop(&self) -> JoinHandle<()> {
         let pending = self.rpc_client_pending.clone();
+        let quiet_after = self.session_rotation_defer_window();
         let peers = self.peers.clone();
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
@@ -38676,6 +38708,11 @@ impl MeshNode {
                 }
                 pending
                     .retire_unary(|node, session| Self::holds_live_session(&peers, node, session));
+                pending.fail_quiet(|node| {
+                    !peers
+                        .get(&node)
+                        .is_some_and(|peer| peer.session.heard_within(quiet_after))
+                });
             }
         })
     }
@@ -38695,6 +38732,8 @@ impl MeshNode {
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
         let control_stats = self.control_stats.clone();
+        #[cfg(feature = "cortex")]
+        let rpc_client_pending = self.rpc_client_pending.clone();
         // R-4/R-5 proactive SACK-range emission gate inputs.
         let ack_ranges_enabled = self.config.enable_stream_ack_ranges;
         let ack_cache = self.ack_ranges_peer_cache.clone();
@@ -38756,24 +38795,43 @@ impl MeshNode {
                 // leave the SENDER waiting on data it has already
                 // discarded its copy of. One egress, one frame type:
                 // the peer's read fails fast either way.
-                let mut resets: Vec<(WireRoute, Arc<NetSession>, Vec<u64>)> = Vec::new();
+                //
+                // The sender gives up because the link is down, so one copy
+                // would go down with it: it is repeated until acknowledged.
+                type Resets = (
+                    WireRoute,
+                    Arc<NetSession>,
+                    Vec<StreamReset>,
+                    Vec<StreamResetAck>,
+                );
+                let mut resets: Vec<Resets> = Vec::new();
+                #[cfg(feature = "cortex")]
+                let mut lost_requests: Vec<(u64, u64)> = Vec::new();
                 for peer in peers.iter() {
-                    let mut failed = peer.value().session.take_failed_stream_ids();
+                    let session = &peer.value().session;
+                    let mut failed = session.take_failed_stream_ids();
                     // WIRE-12: the send half is over for good on this
                     // session. Admission and opens read the latch.
                     for stream_id in &failed {
-                        peer.value().session.latch_send_failed(*stream_id);
+                        session.latch_send_failed(*stream_id);
                     }
-                    for stream_id in peer.value().session.take_receive_terminals() {
+                    for stream_id in session.take_receive_terminals() {
                         if !failed.contains(&stream_id) {
                             failed.push(stream_id);
                         }
                     }
-                    if !failed.is_empty() {
+                    for stream_id in failed {
+                        session.begin_stream_reset(stream_id);
+                        #[cfg(feature = "cortex")]
+                        lost_requests.push((*peer.key(), stream_id));
+                    }
+                    let (due, acks) = (session.take_due_resets(), session.take_reset_acks());
+                    if !due.is_empty() || !acks.is_empty() {
                         resets.push((
                             peer.value().wire_route(local_id),
-                            peer.value().session.clone(),
-                            failed,
+                            Arc::clone(session),
+                            due,
+                            acks,
                         ));
                     }
                 }
@@ -38793,17 +38851,25 @@ impl MeshNode {
                         });
                     }
                 }
-                for (addr, session, failed) in resets {
+                // Requests this node sent on a failed stream may never have
+                // arrived, and an upload would go on with a hole in it.
+                #[cfg(feature = "cortex")]
+                for (node, stream_id) in lost_requests {
+                    rpc_client_pending.fail_stream(node, stream_id);
+                }
+                for (addr, session, due, acks) in resets {
                     let pool = session.thread_local_pool();
                     let mut builder = pool.get();
                     // B-3: all failed streams of a session share one
                     // reset packet (plus payload-budget spill); the
                     // receive path iterates every event in the frame.
-                    let reset_events: Vec<Bytes> = failed
-                        .into_iter()
-                        .map(|stream_id| {
-                            Bytes::copy_from_slice(&StreamReset { stream_id }.encode())
-                        })
+                    let reset_events: Vec<Bytes> = due
+                        .iter()
+                        .map(|reset| Bytes::copy_from_slice(&reset.encode()))
+                        .collect();
+                    let ack_events: Vec<Bytes> = acks
+                        .iter()
+                        .map(|ack| Bytes::copy_from_slice(&ack.encode()))
                         .collect();
                     emit_control_chunks(
                         &sink,
@@ -38812,6 +38878,17 @@ impl MeshNode {
                         addr,
                         &reset_events,
                         SUBPROTOCOL_STREAM_RESET,
+                        &control_stats.reset_packets_sent,
+                        &control_stats.reset_events_sent,
+                    )
+                    .await;
+                    emit_control_chunks(
+                        &sink,
+                        &mut builder,
+                        &session,
+                        addr,
+                        &ack_events,
+                        SUBPROTOCOL_STREAM_RESET_ACK,
                         &control_stats.reset_packets_sent,
                         &control_stats.reset_events_sent,
                     )
@@ -40522,6 +40599,7 @@ impl MeshNode {
             request_channel,
             request_channel_hash,
             request_stream_id,
+            reply_stream_id: Self::publish_stream_id(&ChannelId::new(reply_channel.clone())),
             reply_channel,
             reply_hash,
         })
@@ -52456,6 +52534,11 @@ impl MeshNode {
         // `DEFAULT_STREAM_WINDOW_BYTES` so publish traffic rides
         // the same v2 byte-credit window as `send_on_stream`.
         session.open_stream_with(stream_id, reliable, 1);
+        if reliable {
+            // Every call of a service shares this stream, so one outage must
+            // not end it for the rest of the session.
+            session.resume_after_reset(stream_id);
+        }
 
         // Credit, sequence, retransmit slot, effective mode and boundary are
         // one admission (`NetSession::admit_tx`): a publish used to take
@@ -68871,7 +68954,10 @@ mod stream_ack_batching_tests {
     #[test]
     fn full_reset_chunk_roundtrips_as_one_packet() {
         let resets: Vec<StreamReset> = (0..RESET_EVENTS_PER_PACKET as u64)
-            .map(|i| StreamReset { stream_id: i })
+            .map(|i| StreamReset {
+                stream_id: i,
+                resume_at: i + 1,
+            })
             .collect();
         let recovered = roundtrip_full_chunk(
             resets.iter().map(|r| r.encode().to_vec()).collect(),

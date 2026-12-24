@@ -246,9 +246,9 @@ impl ReliableLink {
                  acknowledged; nothing more is sent on this shard"
             );
             self.session.latch_send_failed(stream_id);
-            control
-                .reset
-                .push(Bytes::copy_from_slice(&StreamReset { stream_id }.encode()));
+            control.reset.push(Bytes::copy_from_slice(
+                &self.session.stream_reset(stream_id).encode(),
+            ));
             self.failed.store(true, Ordering::Release);
             self.progress.notify_waiters();
         }
@@ -378,7 +378,7 @@ pub(super) fn on_control(
                     stream_id = reset.stream_id,
                     "the peer gave up sending on this shard; events were lost"
                 );
-                session.reset_rx_stream(reset.stream_id);
+                session.apply_stream_reset(reset);
             }
         }
         _ => return None,

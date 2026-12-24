@@ -269,6 +269,8 @@ Two modes implementing the `ReliabilityMode` trait:
 
 `ReliableStream` uses selective NACKs: the receiver identifies missing sequence numbers and sends a `NackPayload` listing gaps. The sender retransmits only the missing packets. Timeout-driven retransmission handles lost NACKs.
 
+**When a sender gives up.** After its last resend times out, a sender stops, normally because the link is down. It then repeats a `StreamReset` naming the next sequence it will use until the receiver acknowledges it, so the receiver learns of the loss within about half a second of the link returning. An application stream stays failed for that session. The streams that carry nRPC requests and replies resume at the named sequence, because every call of a service shares one. The calls that were open on such a stream end with `RpcError::Transport`: part of them was lost, and they may have run. A caller also ends its calls to a peer that has been silent for three heartbeats.
+
 ## Adaptive Batching
 
 `AdaptiveBatcher` dynamically sizes packet batches based on observed latency and queue depth.
