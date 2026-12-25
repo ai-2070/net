@@ -107,6 +107,22 @@ describe('Redex replication', () => {
     await n.shutdown();
   });
 
+  it('peerSyncBytesPerS reaches the channel config, and is checked', async () => {
+    const n = await node();
+    const redex = new Redex();
+    redex.enableReplication(n);
+    try {
+      const replication = { placement: 'pinned', pinnedNodes: [n.nodeId()] };
+      const at = (peerSyncBytesPerS: bigint) => ({ replication: { ...replication, peerSyncBytesPerS } });
+      expect(() => redex.openFile('sdk/repl-rate', at(0n))).toThrow(/peer_sync_bytes_per_s 0 below/);
+      redex.openFile('sdk/repl-rate', at(262_144n));
+      expect(() => redex.openFile('sdk/repl-rate', { replication })).toThrow(/different/);
+    } finally {
+      await redex.disableReplication();
+      await n.shutdown();
+    }
+  });
+
   it('quietWhenIdle reaches the channel config', async () => {
     const n = await node();
     const redex = new Redex();

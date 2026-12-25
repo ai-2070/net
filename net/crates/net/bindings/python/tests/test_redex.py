@@ -363,6 +363,30 @@ def test_disable_replication_stops_every_channel_runtime():
         mesh.shutdown()
 
 
+def test_peer_sync_rate_reaches_the_channel_config():
+    """As below, and a rate under one sync window is refused."""
+    mesh = net.NetMesh("127.0.0.1:0", "7b" * 32)
+    r = Redex()
+    try:
+        r.enable_replication(mesh)
+        kwargs = dict(
+            replication=True,
+            replication_placement="pinned",
+            replication_pinned_nodes=[mesh.node_id],
+        )
+        rate = "replication_peer_sync_bytes_per_s"
+        with pytest.raises(net.RedexError, match="peer_sync_bytes_per_s 0 below"):
+            r.open_file("py/rate", **{rate: 0}, **kwargs)
+        r.open_file("py/rate", **{rate: 262_144}, **kwargs)
+        with pytest.raises(net.RedexError, match="different"):
+            r.open_file("py/rate", **kwargs)
+        with pytest.raises(net.RedexError, match=rate):
+            r.open_file("py/rate-stray", **{rate: 262_144})
+    finally:
+        r.disable_replication()
+        mesh.shutdown()
+
+
 def test_quiet_when_idle_reaches_the_channel_config():
     """A reopen must bring the config the channel was opened with, so a
     dropped switch would make the two configs the same."""

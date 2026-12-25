@@ -135,6 +135,38 @@ func TestRedexReplicationQuietWhenIdleReachesTheConfig(t *testing.T) {
 	}
 }
 
+// PeerSyncBytesPerS reaches the channel's config, and a rate under one sync
+// window is refused.
+func TestRedexReplicationPeerSyncRateReachesTheConfig(t *testing.T) {
+	a, _, cleanup := meshHandshakePair(t)
+	defer cleanup()
+	r := NewRedex("")
+	defer r.Free()
+	if err := r.EnableReplication(a); err != nil {
+		t.Fatalf("EnableReplication: %v", err)
+	}
+	defer r.DisableReplication()
+
+	open := func(name string, rate uint64) error {
+		f, err := r.OpenFile(name, &RedexFileConfig{
+			Replication: &RedexReplicationConfig{Factor: 1, PeerSyncBytesPerS: rate},
+		})
+		if err == nil {
+			t.Cleanup(func() { f.Close() })
+		}
+		return err
+	}
+	if err := open("go/repl/low", 262143); err == nil {
+		t.Fatal("a rate under one window was accepted")
+	}
+	if err := open("go/repl/rate", 262144); err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	if err := open("go/repl/rate", 0); err == nil {
+		t.Fatal("a reopen without the rate was accepted: the setting was dropped")
+	}
+}
+
 // The data-arrival witness: written on A, read back on B.
 func TestRedexReplicationCarriesDataBetweenNodes(t *testing.T) {
 	a, b, cleanup := meshHandshakePair(t)

@@ -702,6 +702,10 @@ pub struct ReplicationConfigJs {
     /// silence, so this is for channels written once or rarely.
     /// Defaults to `false`; blob chunk channels always have it on.
     pub quiet_when_idle: Option<bool>,
+    /// The most catch-up data this node sends one peer, in bytes per
+    /// second, for all its channels with the same value together. At least
+    /// 262144 (one 256 KiB window). Defaults to 125000000 (1 Gbit/s).
+    pub peer_sync_bytes_per_s: Option<BigInt>,
 }
 
 /// JS-side config for `Redex.enableGravityForGreedy`. Locked
@@ -887,6 +891,10 @@ fn resolve_replication_config(cfg: ReplicationConfigJs) -> Result<InnerReplicati
     }
     if let Some(quiet) = cfg.quiet_when_idle {
         out = out.with_quiet_when_idle(quiet);
+    }
+    if let Some(rate) = cfg.peer_sync_bytes_per_s {
+        let rate = redex_bigint_u64("replication.peer_sync_bytes_per_s", rate)?;
+        out = out.with_peer_sync_bytes_per_s(rate);
     }
     // Validate fail-fast so a malformed config can't reach
     // `open_file`. The core revalidates there too, but the

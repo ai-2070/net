@@ -1149,6 +1149,10 @@ struct RedexReplicationConfigJson {
     /// Heartbeat every 20 intervals while nothing changes
     /// (`ReplicationConfig::quiet_when_idle`). Default `false`.
     quiet_when_idle: Option<bool>,
+    /// The most catch-up data sent to one peer, in bytes per second
+    /// (`ReplicationConfig::peer_sync_bytes_per_s`). At least 262144.
+    /// Default 125000000.
+    peer_sync_bytes_per_s: Option<u64>,
 }
 
 impl RedexReplicationConfigJson {
@@ -1195,6 +1199,9 @@ impl RedexReplicationConfigJson {
         }
         if let Some(quiet) = self.quiet_when_idle {
             cfg = cfg.with_quiet_when_idle(quiet);
+        }
+        if let Some(rate) = self.peer_sync_bytes_per_s {
+            cfg = cfg.with_peer_sync_bytes_per_s(rate);
         }
         cfg.validate().map_err(|_| "replication config invalid")?;
         Ok(cfg)

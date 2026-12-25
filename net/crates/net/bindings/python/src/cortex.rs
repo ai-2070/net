@@ -371,6 +371,7 @@ impl PyRedex {
         replication_budget_fraction = None,
         replication_placement_metadata = None,
         replication_quiet_when_idle = None,
+        replication_peer_sync_bytes_per_s = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn open_file(
@@ -394,6 +395,7 @@ impl PyRedex {
         replication_budget_fraction: Option<f64>,
         replication_placement_metadata: Option<std::collections::HashMap<String, String>>,
         replication_quiet_when_idle: Option<bool>,
+        replication_peer_sync_bytes_per_s: Option<u64>,
     ) -> PyResult<PyRedexFile> {
         let channel = ChannelName::new(name).map_err(|e| RedexError::new_err(format!("{}", e)))?;
         let mut cfg = RedexFileConfig {
@@ -463,6 +465,10 @@ impl PyRedex {
                     "replication_quiet_when_idle",
                     replication_quiet_when_idle.is_some(),
                 ),
+                (
+                    "replication_peer_sync_bytes_per_s",
+                    replication_peer_sync_bytes_per_s.is_some(),
+                ),
             ];
             let first_set = stray.iter().find(|(_, set)| *set).map(|(n, _)| *n);
             if let Some(name) = first_set {
@@ -483,6 +489,7 @@ impl PyRedex {
                 replication_budget_fraction,
                 replication_placement_metadata,
                 replication_quiet_when_idle,
+                replication_peer_sync_bytes_per_s,
             )?);
         }
         // Opening can spawn: a replicated channel's runtime, or an
@@ -879,6 +886,7 @@ fn build_replication_config(
     budget_fraction: Option<f64>,
     placement_metadata: Option<std::collections::HashMap<String, String>>,
     quiet_when_idle: Option<bool>,
+    peer_sync_bytes_per_s: Option<u64>,
 ) -> PyResult<InnerReplicationConfig> {
     let mut out = InnerReplicationConfig::new();
     if let Some(f) = factor {
@@ -952,6 +960,9 @@ fn build_replication_config(
     }
     if let Some(quiet) = quiet_when_idle {
         out = out.with_quiet_when_idle(quiet);
+    }
+    if let Some(rate) = peer_sync_bytes_per_s {
+        out = out.with_peer_sync_bytes_per_s(rate);
     }
     out.validate()
         .map_err(|e| RedexError::new_err(format!("replication config invalid: {e}")))?;
