@@ -246,7 +246,7 @@ impl StreamQueue {
     fn push(&self, packet: QueuedPacket) -> Result<(), QueuedPacket> {
         let counted = self
             .len
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |len| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |len| {
                 (len < self.capacity).then_some(len + 1)
             });
         if counted.is_err() {

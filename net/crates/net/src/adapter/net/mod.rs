@@ -1966,7 +1966,6 @@ mod tests {
     #[test]
     fn test_build_then_process_packet_roundtrip() {
         use crate::adapter::net::crypto::{NoiseHandshake, StaticKeypair};
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         // Perform a real handshake to get matching keys
@@ -2038,7 +2037,6 @@ mod tests {
 
     #[test]
     fn test_process_packet_rejects_truncated_packet() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2067,7 +2065,6 @@ mod tests {
 
     #[test]
     fn test_process_packet_rejects_tampered_payload() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2097,7 +2094,6 @@ mod tests {
 
     #[test]
     fn test_process_packet_rejects_wrong_session_id() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2127,7 +2123,6 @@ mod tests {
 
     #[test]
     fn test_process_packet_multi_packet_batch_all_events_arrive() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2186,7 +2181,6 @@ mod tests {
 
     #[test]
     fn test_build_then_process_packet_both_directions() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2406,7 +2400,6 @@ mod tests {
     /// layer's check stops the duplicate.)
     #[test]
     fn process_packet_drops_duplicates_per_reliability_decision() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2473,7 +2466,6 @@ mod tests {
     #[test]
     fn heartbeat_is_aead_authenticated() {
         use crate::adapter::net::pool::PacketBuilder;
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
