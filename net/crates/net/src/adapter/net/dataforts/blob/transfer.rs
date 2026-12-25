@@ -160,7 +160,7 @@ const DATA_FRAME_BYTES: usize = 8000;
 /// Upper bound the receiver accepts for a chunk's `total_len`, so a
 /// misbehaving holder can't claim a huge length and OOM the buffer.
 /// Generous above the 4 MiB single-chunk max.
-const TRANSFER_MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const TRANSFER_MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How long a requester waits for a transfer to complete before giving
 /// up (and letting the caller retry another holder).

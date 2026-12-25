@@ -3604,6 +3604,12 @@ impl BlobAdapter for MeshBlobAdapter {
         &["mesh"]
     }
 
+    /// What one chunk transfer between nodes carries: a larger single chunk
+    /// could be read here and by no peer.
+    fn max_single_blob_bytes(&self) -> Option<u64> {
+        Some(super::transfer::TRANSFER_MAX_CHUNK_BYTES)
+    }
+
     async fn store(&self, blob_ref: &BlobRef, bytes: &[u8]) -> Result<(), BlobError> {
         let result = match blob_ref {
             BlobRef::Small { hash, size, .. } => {

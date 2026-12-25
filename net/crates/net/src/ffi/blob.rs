@@ -1399,6 +1399,9 @@ pub unsafe extern "C" fn net_mesh_blob_adapter_store(
 /// `store` remains the path for writing under a ref minted
 /// elsewhere.
 ///
+/// Over 16 MiB, the most a peer can fetch as one chunk, the ref is a
+/// manifest of 4 MiB chunks, for which [`net_blob_ref_hash`] fails.
+///
 /// Returns `0` on success (caller frees `*out_ref` via
 /// [`net_blob_free_buffer`]), `NET_ERR_BLOB_*` on adapter-side
 /// error, `NET_ERR_BLOB_UNSUPPORTED_SCHEME` when the URI's scheme
