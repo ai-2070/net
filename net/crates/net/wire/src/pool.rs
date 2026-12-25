@@ -693,7 +693,7 @@ impl std::fmt::Debug for PooledBuilder<'_> {
 use std::cell::RefCell;
 use std::sync::Weak;
 
-/// Per-pool TLS entry. The `Weak<()>` is a liveness witness for
+/// One pool's builders on one thread. The `Weak<()>` is a liveness witness for
 /// the owning `ThreadLocalPool` instance: when the pool is
 /// dropped, its `Arc<()>` reaches strong-count 0, the weak fails
 /// to upgrade, and the TLS slot is reaped on the next access by
@@ -702,13 +702,25 @@ use std::sync::Weak;
 /// mesh rebuild) would leak `local_capacity × num_threads`
 /// `PacketBuilder` slots — ~16 KB each — for every dropped
 /// pool, OOMing in proportion to lifetime peer-churn count.
-type LocalBuildersEntry = (Weak<()>, Vec<PacketBuilder>);
+struct LocalBuilders {
+    owner: Weak<()>,
+    builders: Vec<PacketBuilder>,
+    /// Whether the pool was used since the last reap.
+    used: bool,
+}
+
+/// How many pools keep builders on one thread. The others keep theirs in
+/// their shared queue, which all threads take from: a node has a pool for each
+/// session, and with thousands of them, every worker thread that ever built a
+/// packet for one, a heartbeat for instance, would keep a buffer of
+/// [`PACKET_BUFFER_CAPACITY`] for it.
+const MAX_LOCAL_POOLS: usize = 64;
 
 thread_local! {
     /// Thread-local cache of fast packet builders, keyed by a unique pool ID
     /// to prevent cross-pool contamination when multiple `ThreadLocalPool`
     /// instances exist (which may use different encryption keys).
-    static LOCAL_BUILDERS: RefCell<std::collections::HashMap<u64, LocalBuildersEntry>> =
+    static LOCAL_BUILDERS: RefCell<std::collections::HashMap<u64, LocalBuilders>> =
         RefCell::new(std::collections::HashMap::new());
 
     /// Per-thread counter that gates the dead-entry reap walk on
@@ -730,9 +742,11 @@ thread_local! {
 /// reclaimed quickly (~ms at packet rates), large enough that the
 /// atomic walk vanishes from the hot path. A bursty workload may
 /// briefly hold a few dead entries; each is one `Weak<()>` +
-/// `Vec<PacketBuilder>` slot capped at `local_capacity * 2`, so the
-/// peak hold-over is bounded by `live_pool_count` worth of
-/// slots — same order as the steady-state cache.
+/// `Vec<PacketBuilder>` slot capped at `local_capacity * 2`, and there
+/// are at most [`MAX_LOCAL_POOLS`] of them.
+///
+/// The walk also drops the entries of pools not used since the last one, so
+/// the places on a thread go to the sessions that it sends for now.
 const REAP_INTERVAL: u32 = 4096;
 
 /// Increment the per-thread reap counter and, on every Nth call,
@@ -742,14 +756,14 @@ const REAP_INTERVAL: u32 = 4096;
 /// thread holds 1–2 entries so the work is small even when it
 /// fires — the win is moving it off the hot per-call path.
 #[inline]
-fn maybe_reap_dead_pools(pools: &mut std::collections::HashMap<u64, LocalBuildersEntry>) {
+fn maybe_reap_dead_pools(pools: &mut std::collections::HashMap<u64, LocalBuilders>) {
     let should_reap = LOCAL_REAP_COUNTER.with(|c| {
         let next = c.get().wrapping_add(1);
         c.set(next);
         next.is_multiple_of(REAP_INTERVAL)
     });
     if should_reap {
-        pools.retain(|_, (weak, _)| weak.strong_count() > 0);
+        pools.retain(|_, local| std::mem::take(&mut local.used) && local.owner.strong_count() > 0);
     }
 }
 
@@ -784,7 +798,7 @@ pub struct ThreadLocalPool {
     /// as a `Weak<()>`; when this `Arc<()>` is dropped (the pool
     /// itself drops), every thread's stale entry's `Weak` fails
     /// to upgrade and the entry is reaped on the next TLS
-    /// access. See `LocalBuildersEntry` for the full rationale.
+    /// access. See `LocalBuilders` for the full rationale.
     alive: Arc<()>,
     /// Shared fallback pool
     shared: ArrayQueue<PacketBuilder>,
@@ -869,10 +883,13 @@ impl ThreadLocalPool {
             // reaped on the next access by any pool, just not
             // necessarily *this* one.
             maybe_reap_dead_pools(&mut pools);
-            let entry = pools
-                .entry(self.pool_id)
-                .or_insert_with(|| (Arc::downgrade(&self.alive), Vec::new()));
-            let pool = &mut entry.1;
+            // A pool without a place on this thread takes from the shared
+            // queue directly.
+            let mut none = Vec::new();
+            let (pool, local_capacity) = match self.local_builders(&mut pools) {
+                Some(local) => (&mut local.builders, self.local_capacity),
+                None => (&mut none, 1),
+            };
 
             // Fast path: pop from local cache (no atomics)
             if let Some(mut builder) = pool.pop() {
@@ -888,7 +905,7 @@ impl ThreadLocalPool {
             }
 
             // Slow path: refill from shared pool
-            let refill_count = self.local_capacity.min(self.shared.len());
+            let refill_count = local_capacity.min(self.shared.len());
             for _ in 0..refill_count {
                 if let Some(b) = self.shared.pop() {
                     pool.push(b);
@@ -918,10 +935,33 @@ impl ThreadLocalPool {
         })
     }
 
+    /// This pool's builders on this thread, unless [`MAX_LOCAL_POOLS`]
+    /// others have the places.
+    #[inline]
+    fn local_builders<'a>(
+        &self,
+        pools: &'a mut std::collections::HashMap<u64, LocalBuilders>,
+    ) -> Option<&'a mut LocalBuilders> {
+        use std::collections::hash_map::Entry;
+        let full = pools.len() >= MAX_LOCAL_POOLS;
+        let local = match pools.entry(self.pool_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(_) if full => return None,
+            Entry::Vacant(entry) => entry.insert(LocalBuilders {
+                owner: Arc::downgrade(&self.alive),
+                builders: Vec::new(),
+                used: true,
+            }),
+        };
+        local.used = true;
+        Some(local)
+    }
+
     /// Release a builder back to the pool.
     ///
     /// Keeps builders in the thread-local cache up to `local_capacity * 2`,
-    /// then returns excess to the shared pool.
+    /// if the pool has a place on this thread, then returns excess to the
+    /// shared pool.
     #[inline]
     pub fn release(&self, mut builder: PacketBuilder) {
         // Update key/session if changed
@@ -939,17 +979,12 @@ impl ThreadLocalPool {
             // fix every release ran a `HashMap::retain` —
             // perf #32.
             maybe_reap_dead_pools(&mut pools);
-            let entry = pools
-                .entry(self.pool_id)
-                .or_insert_with(|| (Arc::downgrade(&self.alive), Vec::new()));
-            let pool = &mut entry.1;
-
-            if pool.len() < self.local_capacity * 2 {
-                // Keep in local cache
-                pool.push(builder);
-            } else {
-                // Return excess to shared pool
-                let _ = self.shared.push(builder);
+            match self.local_builders(&mut pools) {
+                Some(local) if local.builders.len() < self.local_capacity * 2 => {
+                    local.builders.push(builder);
+                }
+                // Dropped if the shared pool is full as well.
+                _ => drop(self.shared.push(builder)),
             }
         })
     }
@@ -1161,6 +1196,33 @@ mod tests {
         assert_eq!(shared.available(), 0);
         drop((shared.get(), shared.get(), shared.get()));
         assert_eq!(shared.available(), 2);
+    }
+
+    /// Many sessions do not each keep builders on every thread, and a session
+    /// that goes quiet makes room for another.
+    #[test]
+    fn a_thread_keeps_builders_for_so_many_sessions_only() {
+        let pools: Vec<_> = (0..200)
+            .map(|id| ThreadLocalPool::new(8, &[7; 32], id))
+            .collect();
+        let kept_here = || {
+            LOCAL_BUILDERS.with(|local| {
+                let local = local.borrow();
+                local.values().map(|l| l.builders.len()).sum::<usize>()
+            })
+        };
+        for _ in 0..3 {
+            pools.iter().for_each(|pool| drop(pool.get()));
+        }
+        assert_eq!(kept_here(), MAX_LOCAL_POOLS);
+        let shared: usize = pools.iter().map(ThreadLocalPool::shared_available).sum();
+        assert_eq!(shared, 200 - MAX_LOCAL_POOLS, "one each, used again");
+
+        // Only the last one sends now, and gets a place.
+        for _ in 0..2 * REAP_INTERVAL {
+            drop(pools[199].get());
+        }
+        assert_eq!((kept_here(), pools[199].shared_available()), (1, 0));
     }
 
     #[test]
