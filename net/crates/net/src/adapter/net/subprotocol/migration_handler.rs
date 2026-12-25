@@ -948,7 +948,7 @@ impl MigrationSubprotocolHandler {
                     Some(target) if target != self.local_node_id => {
                         let large = self.orchestrator.large_moves();
                         // It says which limit it has, so it knows the message.
-                        if let Err(e) = large.check_accepted(snapshot.total_len, target) {
+                        if let Err(e) = large.check_accepted(snapshot.encoded_len(), target) {
                             let reason =
                                 crate::adapter::net::compute::MigrationFailureReason::StateFailed(
                                     e.to_string(),
