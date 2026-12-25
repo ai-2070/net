@@ -39,8 +39,8 @@ use net_sdk::org::types::{
 use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgDuplexCall, OrgSdkError};
 use net_sdk::sensing::{
     next_incarnation, CapabilityId, EvaluationRequest, FileIncarnation, ReadinessEvaluation,
-    ReadinessEvaluator, ReadinessRegistration, SensedViability, SensingQuery, SensingWatch,
-    START_BOUND_EXCEEDED,
+    ReadinessEvaluator, ReadinessRegistration, SensedProvider, SensedViability, SensingQuery,
+    SensingWatch, START_BOUND_EXCEEDED,
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -803,6 +803,9 @@ struct SiteShared {
     backend: Option<Arc<dyn Backend>>,
     /// Per model on offer.
     readiness: Mutex<HashMap<&'static str, ReadinessRegistration>>,
+    /// Held while a request is checked and admitted, or two that arrive
+    /// together both find the last slot free.
+    door: Mutex<()>,
     /// Requests being served, per model.
     active: Mutex<HashMap<&'static str, usize>>,
     usage: Mutex<Vec<UsageRecord>>,
@@ -817,6 +820,30 @@ impl SiteShared {
             Some(backend) => backend.estimate(model),
             None => self.pools.get(model)?.estimate(model, Instant::now()),
         }
+    }
+
+    /// Take a request in with `admit`, or say why not: `Later` when it would
+    /// wait longer than its caller's `patience`, `Busy` when `admit` refuses.
+    fn admit<T>(
+        &self,
+        model: &str,
+        patience: Option<Duration>,
+        admit: impl FnOnce() -> Option<T>,
+    ) -> Result<T, InferEvent> {
+        let site = || self.spec.name.to_string();
+        let _door = self.door.lock();
+        let wait = self.wait(model);
+        if let (Some(wait), Some(patience)) = (wait, patience) {
+            if wait > patience {
+                let wait_ms = wait.as_millis() as u32;
+                let site = site();
+                return Err(InferEvent::Later { site, wait_ms });
+            }
+        }
+        admit().ok_or_else(|| {
+            *self.refused.lock() += 1;
+            InferEvent::Busy { site: site() }
+        })
     }
 
     /// Tell sensing that the state of every pool moved.
@@ -912,6 +939,7 @@ impl Site {
             backend,
             spec,
             readiness: Mutex::new(HashMap::new()),
+            door: Mutex::new(()),
             active: Mutex::new(HashMap::new()),
             usage: Mutex::new(Vec::new()),
             served: Mutex::new(0),
@@ -962,19 +990,11 @@ impl Site {
                 let site = site.clone();
                 async move {
                     let (request, patience) = Upload::join(items).await?;
-                    let wait = site.wait(model);
-                    if let (Some(wait), Some(patience)) = (wait, patience) {
-                        if wait > patience {
-                            let later = InferEvent::Later {
-                                site: site.spec.name.into(),
-                                wait_ms: wait.as_millis() as u32,
-                            };
-                            return sink.send_wait(&later).await;
-                        }
-                    }
                     match site.backend.clone() {
-                        Some(backend) => relay(site, backend, model, caller, request, sink).await,
-                        None => infer(site, model, caller, request, sink).await,
+                        Some(backend) => {
+                            relay(site, backend, model, caller, request, patience, sink).await
+                        }
+                        None => infer(site, model, caller, request, patience, sink).await,
                     }
                 }
             },
@@ -1161,13 +1181,15 @@ async fn infer(
     model: &'static str,
     caller: OrgCaller,
     request: InferRequest,
+    patience: Option<Duration>,
     sink: net_sdk::mesh_rpc::ResponseSinkTyped<InferEvent>,
 ) -> Result<(), String> {
     let name = site.spec.name.to_string();
     let arrived = Instant::now();
-    let Some(ticket) = site.pools[model].admit_request(model, &request, arrived) else {
-        *site.refused.lock() += 1;
-        return sink.send_wait(&InferEvent::Busy { site: name }).await;
+    let admit = || site.pools[model].admit_request(model, &request, arrived);
+    let ticket = match site.admit(model, patience, admit) {
+        Ok(ticket) => ticket,
+        Err(refusal) => return sink.send_wait(&refusal).await,
     };
     site.pool_changed(model);
     // The slot is reserved until `finish` even if the caller hangs up, so the
@@ -1219,15 +1241,16 @@ async fn relay(
     model: &'static str,
     caller: OrgCaller,
     request: InferRequest,
+    patience: Option<Duration>,
     sink: net_sdk::mesh_rpc::ResponseSinkTyped<InferEvent>,
 ) -> Result<(), String> {
     let name = site.spec.name.to_string();
     // Before `pieces`, so it is dropped after: the slot is free by then.
     let _changed = ChangedOnDrop(site.clone());
     let _active = Active::new(site.clone(), model);
-    let Some(mut pieces) = backend.run(model, &request) else {
-        *site.refused.lock() += 1;
-        return sink.send_wait(&InferEvent::Busy { site: name }).await;
+    let mut pieces = match site.admit(model, patience, || backend.run(model, &request)) {
+        Ok(pieces) => pieces,
+        Err(refusal) => return sink.send_wait(&refusal).await,
     };
     site.changed();
     while let Some(piece) = pieces.next().await {
@@ -1307,13 +1330,13 @@ impl Placed {
         client: OrgClient,
         service: &str,
         request: &InferRequest,
-        patience: impl Fn(u64) -> Option<Duration>,
+        patience: &HashMap<u64, Duration>,
     ) -> Result<Self, OrgSdkError> {
         let mut unsent = Upload::split(request);
         unsent.reverse();
         let mut call = client.call_duplex(service).await?;
         if let Some(mut first) = unsent.pop() {
-            let patience = patience(call.provider_node_id());
+            let patience = patience.get(&call.provider_node_id());
             first.patience_ms = patience.map(|patience| patience.as_millis() as u32);
             call.send(&first).await?;
         }
@@ -1602,7 +1625,7 @@ impl Ingress {
         request: &InferRequest,
     ) -> Result<Vec<InferEvent>, Error> {
         let client = self.client(model, request, None, &[], &HashMap::new());
-        let mut stream = Placed::open(client, &service(model), request, |_| None).await?;
+        let mut stream = Placed::open(client, &service(model), request, &HashMap::new()).await?;
         let mut events = Vec::new();
         while let Some(event) = stream.next().await {
             events.push(event?);
@@ -1634,11 +1657,13 @@ impl Ingress {
         for attempt in 1..=attempts {
             let client = self.client(model, request, home, &failed, &told);
             // The last attempt takes whatever wait it finds.
-            let patience = |site| {
-                let checks = attempt < attempts && self.checks.load(Ordering::Relaxed);
-                checks.then(|| self.patience(site, model, &told)).flatten()
+            let checks = attempt < attempts && self.checks.load(Ordering::Relaxed);
+            let patience = if checks {
+                self.patience(model, &told)
+            } else {
+                HashMap::new()
             };
-            let opening = Placed::open(client, &service, request, patience);
+            let opening = Placed::open(client, &service, request, &patience);
             // Opening takes one or two round trips. A site that needs longer
             // is silent by now, so the next attempt goes elsewhere.
             let opened = if attempt < attempts {
@@ -1705,17 +1730,24 @@ impl Ingress {
         Ok(Err(busy))
     }
 
-    /// How long a request may wait at `site`: what was last heard, and the
-    /// time that asking somewhere else instead would take.
-    fn patience(&self, site: u64, model: &str, told: &HashMap<u64, Duration>) -> Option<Duration> {
+    /// How long a request placed now may wait at each site: what was last
+    /// heard, and the time that asking somewhere else instead would take.
+    /// Taken before the choice, or an update between the two would have the
+    /// request accept a wait it was not placed for.
+    fn patience(&self, model: &str, told: &HashMap<u64, Duration>) -> HashMap<u64, Duration> {
         let wanted = capability(model);
         let mut watches = self.watches.lock();
-        let watch = watches.iter_mut().find(|w| w.capability() == wanted)?;
-        let snapshot = watch.snapshot().ok()?;
-        let expected = snapshot.provider(site)?.estimated_start()?;
-        let expected = told.get(&site).copied().unwrap_or_default().max(expected);
-        let trip = self.mesh.node().direct_round_trip(site)?;
-        Some(expected + trip + PATIENCE)
+        let watch = watches.iter_mut().find(|w| w.capability() == wanted);
+        let Some(Ok(snapshot)) = watch.map(|w| w.snapshot()) else {
+            return HashMap::new();
+        };
+        let patience = |site: &SensedProvider| {
+            let expected = site.estimated_start()?;
+            let told = told.get(&site.node_id()).copied().unwrap_or_default();
+            let trip = self.mesh.node().direct_round_trip(site.node_id())?;
+            Some((site.node_id(), expected.max(told) + trip + PATIENCE))
+        };
+        snapshot.providers().iter().filter_map(patience).collect()
     }
 
     /// Resolves once `site` answers nothing and another site could take its
