@@ -272,6 +272,23 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         if handle.is_cancelled() {
             return Err(MeshError::QueryCancelled);
         }
+        // An aggregate over one read runs where the data is: its groups
+        // come back instead of every row.
+        if let Some(targets) = aggregate_targets(&plan.root) {
+            let pushed = self
+                .dispatch(plan.clone(), targets, handle.clone(), options)
+                .await?;
+            match drain_rows(pushed.rows).await {
+                // Its executor takes reads only. Fetch the rows.
+                Err(MeshError::PlannerError { .. }) => {}
+                Err(e) => return Err(e),
+                Ok(rows) => {
+                    let rows = rows.into_iter().map(Ok).collect();
+                    let rows = stream_results_cancellable(rows, handle.clone());
+                    return Ok(RunningQuery { handle, rows });
+                }
+            }
+        }
         // Phase B-4 scope: atomic root operators dispatch to
         // remote target_nodes. LineageEmit is a planner-only
         // leaf (walk happened at plan time, no remote work);
@@ -330,7 +347,17 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         }
 
         let targets = plan.root.target_nodes.clone();
+        self.dispatch(plan, targets, handle, options).await
+    }
 
+    /// Have one of `targets` run the whole `plan`, the first that answers.
+    async fn dispatch(
+        &self,
+        plan: ExecutionPlan,
+        targets: Vec<u64>,
+        handle: QueryHandle,
+        options: ExecuteOptions,
+    ) -> Result<RunningQuery, MeshError> {
         // Empty targets: legal "no holders" result. Emit an
         // empty stream (matches the local executor's behavior
         // for an unknown chain).
@@ -764,6 +791,29 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
             rows: rows_out,
         })
     }
+}
+
+/// The nodes that can run the aggregate `node` by themselves: those that hold
+/// the one range it reads. `None` for any other operator.
+///
+/// Not over a `Filter`: a predicate cannot be read back from the wire form of
+/// a request. A `Filter` or a `Window` is not run remotely either; the latter
+/// puts all rows of a bucket in one, which may not fit a response frame.
+fn aggregate_targets(node: &super::planner::OperatorNode) -> Option<Vec<u64>> {
+    let (OperatorPlan::AggregateCount { input, .. }
+    | OperatorPlan::AggregateNumeric { input, .. }
+    | OperatorPlan::AggregateReduction { input, .. }
+    | OperatorPlan::AggregateDistinct { input, .. }) = &node.operator
+    else {
+        return None;
+    };
+    let reads = matches!(
+        input.operator,
+        OperatorPlan::AtRead { .. }
+            | OperatorPlan::BetweenRead { .. }
+            | OperatorPlan::LatestRead { .. }
+    );
+    (reads && !input.target_nodes.is_empty()).then(|| input.target_nodes.clone())
 }
 
 /// Maximum bytes a single federated drain will accumulate before
@@ -2301,6 +2351,95 @@ mod tests {
                 let _held = &release;
                 response
             })))
+        }
+    }
+
+    /// Notes what each request asks for, and refuses aggregates if told to.
+    struct Recording {
+        inner: LoopbackTransport,
+        aggregates: Mutex<Vec<bool>>,
+        refuse: bool,
+    }
+
+    #[async_trait]
+    impl MeshDbTransport for Recording {
+        async fn send(
+            &self,
+            node: u64,
+            request: MeshDbRequest,
+        ) -> Result<ResponseStream, TransportError> {
+            if let MeshDbRequest::Execute { call_id, plan, .. } = &request {
+                let aggregate = aggregate_targets(&plan.root).is_some();
+                self.aggregates.lock().unwrap().push(aggregate);
+                if aggregate && self.refuse {
+                    let error = MeshError::PlannerError {
+                        detail: "reads only".into(),
+                    };
+                    let call_id = *call_id;
+                    let answer = MeshDbResponse::Error { call_id, error };
+                    return Ok(Box::pin(futures::stream::iter([answer])));
+                }
+            }
+            self.inner.send(node, request).await
+        }
+    }
+
+    /// An aggregate over a remote chain is computed by a node that holds it.
+    /// One whose executor does not do that is asked for the rows.
+    #[tokio::test]
+    async fn an_aggregate_runs_where_the_data_is() {
+        use super::super::query::{AggregateRowPayload, AggregateValue, NumericAggregateKind};
+        let count = |input| OperatorPlan::AggregateCount {
+            input,
+            group_by: None,
+        };
+        let sum = |input| OperatorPlan::AggregateNumeric {
+            input,
+            group_by: None,
+            field_path: "seq".into(),
+            kind: NumericAggregateKind::Sum,
+        };
+        for refuse in [false, true] {
+            for (operator, expected) in [
+                (
+                    &count as &dyn Fn(Box<OperatorNode>) -> OperatorPlan,
+                    AggregateValue::Count(3),
+                ),
+                (&sum, AggregateValue::Sum(6.0)),
+            ] {
+                let inner = LoopbackTransport::new();
+                inner.register(
+                    0xB,
+                    local_executor_with(&[(7, 1, b"a"), (7, 2, b"b"), (7, 3, b"c")]),
+                );
+                let transport = Arc::new(Recording {
+                    inner,
+                    aggregates: Mutex::default(),
+                    refuse,
+                });
+                let fed = FederatedMeshQueryExecutor::new(transport.clone());
+                // The first holder cannot be reached.
+                let read = Box::new(plan_between(7, 1, 10, vec![0xA, 0xB]).root);
+                let plan = ExecutionPlan {
+                    root: OperatorNode {
+                        operator: operator(read),
+                        target_nodes: vec![],
+                        cost: CostEstimate::default(),
+                    },
+                    total_cost: CostEstimate::default(),
+                };
+                let rows = collect_rows(fed.execute(plan).await.unwrap().rows).await;
+                assert_eq!(rows.len(), 1);
+                let payload = &rows[0].as_ref().unwrap().payload;
+                let row: AggregateRowPayload = postcard::from_bytes(payload).unwrap();
+                assert_eq!(row.value, expected);
+                let asked: &[bool] = if refuse {
+                    &[true, true, false, false]
+                } else {
+                    &[true, true]
+                };
+                assert_eq!(*transport.aggregates.lock().unwrap(), asked);
+            }
         }
     }
 
