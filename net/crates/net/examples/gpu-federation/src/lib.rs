@@ -327,7 +327,7 @@ async fn collect(
             InferEvent::Chunk { site, data, .. } => {
                 whole = Some(relayed(&head, &site, &data).map_err(upstream)?);
             }
-            InferEvent::Busy { .. } | InferEvent::Rejected { .. } => {
+            InferEvent::Busy { .. } | InferEvent::Later { .. } | InferEvent::Rejected { .. } => {
                 return Err(upstream("refused after the answer began".into()));
             }
         }
@@ -406,7 +406,12 @@ fn stream(head: Head, answer: Answer) -> Response {
                 }
                 // The status is already sent. Report the failure in the stream and
                 // leave out `[DONE]`, so it cannot pass for a complete answer.
-                Some(Ok(InferEvent::Busy { .. } | InferEvent::Rejected { .. })) | None => (
+                Some(Ok(
+                    InferEvent::Busy { .. }
+                    | InferEvent::Later { .. }
+                    | InferEvent::Rejected { .. },
+                ))
+                | None => (
                     Event::default().data(
                         upstream("the answer stopped early".into())
                             .body()

@@ -865,3 +865,47 @@ async fn a_cold_model_is_loaded_where_that_is_quickest_and_only_once() {
         assert_eq!(answers, (name.to_string(), name.to_string()));
     }
 }
+
+/// Two ingresses that pick the same idle site at the same moment: the second
+/// request is turned away on arrival and served by the other site at once,
+/// not queued behind the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_would_wait_longer_than_expected_goes_elsewhere() {
+    // Both want the one that reads a long prompt faster.
+    let mut fast = site("a", 1, 4);
+    fast.tokens_per_sec *= 4;
+    let sites = vec![(fast, None), (site("b", 1, 4), None)];
+    let apart = Duration::from_millis(40);
+    let federation = Federation::stand_up_with(sites, &["x", "y"], apart, true)
+        .await
+        .unwrap();
+    let ask = |ingress: usize, conversation: u64| {
+        let ingress = &federation.ingresses[ingress];
+        async move {
+            let mut request = request();
+            request.tokens_in = 2_000;
+            request.tokens_out = 100;
+            request.conversation = Some(conversation);
+            let answer = ingress.infer(MODEL, &request, 3, Duration::ZERO).await;
+            answer.unwrap()
+        }
+    };
+    let moved = || -> u64 {
+        let each = federation.ingresses.iter();
+        each.map(|i| i.moved_on.load(Ordering::Relaxed)).sum()
+    };
+    for round in 0..12 {
+        let (one, other) = tokio::join!(ask(0, 2 * round), ask(1, 2 * round + 1));
+        for outcome in [&one, &other] {
+            let waited = outcome.waited;
+            assert!(waited < Duration::from_millis(200), "{round}: {waited:?}");
+        }
+        assert_ne!(one.site, other.site, "{round}");
+        // On a slow machine the second may hear of the first in time.
+        if moved() > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    panic!("they never picked the same site");
+}

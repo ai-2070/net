@@ -35,6 +35,13 @@
 //! cargo run --release ... --example gpu_federation -- --fleet 20x50 --pool-per-model
 //! ```
 //!
+//! With `--busy 80` it measures how often several ingresses pick the same site
+//! at once, at 80% of what the fleet can do:
+//!
+//! ```text
+//! cargo run --release ... --example gpu_federation -- --fleet 10x1 --busy 80 --apart-ms 40
+//! ```
+//!
 //! `model/model.py` runs the same federation in virtual time, for trying a
 //! policy over hundreds of seeds.
 //!
@@ -81,6 +88,7 @@ struct Args {
     loss: u64,
     fleet: Option<fleet::Fleet>,
     pool_per_model: bool,
+    busy: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -95,6 +103,7 @@ fn parse_args() -> Result<Args, Error> {
         loss: 0,
         fleet: None,
         pool_per_model: false,
+        busy: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -125,6 +134,7 @@ fn parse_args() -> Result<Args, Error> {
         match flag.as_str() {
             "--seed" => args.seed = value,
             "--load" => args.load = value.max(1),
+            "--busy" => args.busy = Some(value),
             "--loss" => args.loss = value,
             "--seconds" => args.seconds = value.max(1),
             "--apart-ms" => args.apart = Duration::from_millis(value),
@@ -531,12 +541,13 @@ async fn chat(args: &Args) -> Result<(), Error> {
     // The arms run side by side, each on a federation of its own: they mostly
     // sleep, and one after the other would take four times as long.
     let mut arms = Vec::new();
-    for (arm, sensing, prefers_home, places_by_reading, insists) in [
-        ("spread", false, false, false, false),
-        ("sensed", true, false, false, false),
-        ("+ prefers home", true, true, false, false),
-        ("+ places by reading", true, true, true, false),
-        ("+ insists on home", true, true, true, true),
+    for (arm, sensing, prefers_home, places_by_reading, insists, checks) in [
+        ("spread", false, false, false, false, false),
+        ("sensed", true, false, false, false, false),
+        ("+ prefers home", true, true, false, false, false),
+        ("+ places by reading", true, true, true, false, false),
+        ("+ insists on home", true, true, true, true, false),
+        ("+ checks on arrival", true, true, true, true, true),
     ] {
         let sites = sites(DEFAULT_PROVIDER_START_WITHIN, args.uniform);
         let federation =
@@ -545,6 +556,7 @@ async fn chat(args: &Args) -> Result<(), Error> {
         for ingress in &federation.ingresses {
             ingress.prefers_home.store(prefers_home, Ordering::Relaxed);
             ingress.insists.store(insists, Ordering::Relaxed);
+            ingress.checks.store(checks, Ordering::Relaxed);
             ingress
                 .places_by_reading
                 .store(places_by_reading, Ordering::Relaxed);
@@ -583,6 +595,9 @@ async fn main() -> Result<(), Error> {
     let args = parse_args()?;
     if let Some(mut fleet) = args.fleet {
         fleet.pool_per_model = args.pool_per_model;
+        if let Some(percent) = args.busy {
+            return fleet::busy(&fleet, percent, args.apart, args.seed, args.seconds).await;
+        }
         return fleet::run(&fleet, args.seed, args.seconds).await;
     }
     if args.chat {
