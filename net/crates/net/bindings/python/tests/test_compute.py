@@ -394,6 +394,58 @@ def test_counter_snapshot_then_spawn_from_snapshot_restores_state() -> None:
         mesh.shutdown()
 
 
+class ChunkedDaemon:
+    """Has its state in pieces only."""
+
+    def __init__(self, state: bytes = b"") -> None:
+        self.state = state
+
+    def process(self, event: CausalEvent) -> list[bytes]:
+        return [self.state]
+
+    def snapshot_chunk(self, offset: int) -> bytes | None:
+        return self.state[offset : offset + 3] or None
+
+    def restore_chunk(self, chunk: bytes, offset: int, total: int) -> None:
+        assert offset == len(self.state) and offset + len(chunk) <= total
+        self.state += chunk
+
+
+def test_a_state_in_chunks_survives_a_snapshot() -> None:
+    mesh = _mesh()
+    rt = DaemonRuntime(mesh)
+    try:
+        states = [b"ten bytes.", b""]
+        rt.register_factory("chunked", lambda: ChunkedDaemon(states.pop(0)))
+        rt.start()
+        ident = Identity.generate()
+        handle = rt.spawn("chunked", ident)
+        snap = rt.snapshot(handle.origin_hash)
+        assert snap is not None
+        rt.stop(handle.origin_hash)
+        restored = rt.spawn_from_snapshot("chunked", ident, snap)
+        event = CausalEvent(ident.origin_hash, 1, b"")
+        assert rt.deliver(restored.origin_hash, event) == [b"ten bytes."]
+    finally:
+        rt.shutdown()
+        mesh.shutdown()
+
+
+def test_migration_limits_are_checked_and_set_before_start() -> None:
+    mesh = _mesh()
+    rt = DaemonRuntime(mesh)
+    try:
+        with pytest.raises(DaemonError, match="chunk_dir"):
+            rt.set_migration_limits(max_log_bytes=1 << 30)
+        rt.set_migration_limits()
+        rt.start()
+        with pytest.raises(DaemonError, match="before start"):
+            rt.set_migration_limits()
+    finally:
+        rt.shutdown()
+        mesh.shutdown()
+
+
 def test_snapshot_of_stateless_daemon_returns_none() -> None:
     mesh = _mesh()
     rt = DaemonRuntime(mesh)

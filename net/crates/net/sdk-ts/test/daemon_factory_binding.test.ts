@@ -22,7 +22,12 @@ vi.mock('@net-mesh/core', () => ({
 }));
 
 import { bindDaemonObject, setNapiMesh } from '../src/_internal';
-import { DaemonError, DaemonRuntime, type CausalEvent } from '../src/compute';
+import {
+  DaemonError,
+  DaemonRuntime,
+  type CausalEvent,
+  type StateChunk,
+} from '../src/compute';
 
 class Counter {
   readonly name = 'counter';
@@ -59,6 +64,23 @@ describe('registerFactory native adapter', () => {
     expect(out[0].toString()).toBe('1');
     expect(callDetached<Buffer>(flat.snapshot).toString()).toBe('1');
     expect(flat.restore).toBeUndefined();
+  });
+
+  it('hands native the chunk methods of a daemon with a large state', () => {
+    class Chunked extends Counter {
+      snapshotChunk(offset: number): Buffer | null {
+        return this.snapshot().subarray(offset);
+      }
+      restoreChunk({ chunk }: StateChunk): void {
+        this.count = Number(chunk.toString());
+      }
+    }
+    const rt = runtime();
+    rt.registerFactory('chunked', () => new Chunked());
+    const flat = registered.get('chunked')!();
+    callDetached(flat.restoreChunk, { chunk: Buffer.from('7'), offset: 0, total: 1 });
+    expect(callDetached<Buffer>(flat.snapshotChunk, 0).toString()).toBe('7');
+    expect(callDetached<Buffer>(flat.snapshotChunk, 1)).toHaveLength(0);
   });
 
   it('rejects an async factory on the native path with a named DaemonError', () => {

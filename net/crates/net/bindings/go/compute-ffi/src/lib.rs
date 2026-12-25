@@ -42,7 +42,10 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use net::adapter::net::behavior::capability::CapabilityFilter;
 use net::adapter::net::channel::ChannelConfigRegistry;
-use net::adapter::net::compute::{DaemonError as CoreDaemonError, DaemonHostConfig, MeshDaemon};
+use net::adapter::net::compute::{
+    read_state, restore_pieces, write_pieces, DaemonError as CoreDaemonError, DaemonHostConfig,
+    MeshDaemon, MigrationLimits,
+};
 use net::adapter::net::state::causal::CausalEvent;
 use net::adapter::net::MeshNode;
 use net_sdk::compute::{
@@ -415,6 +418,60 @@ pub extern "C" fn net_compute_runtime_start(
         let inner = h.inner.clone();
         let res = block_on(async move { inner.start().await });
         match res {
+            Ok(()) => NET_COMPUTE_OK,
+            Err(e) => {
+                write_err(err_out, &e.to_string());
+                NET_COMPUTE_ERR_CALL_FAILED
+            }
+        }
+    })
+}
+
+/// Let daemons with more than 64 MiB of state move to or from this node. To be
+/// called before [`net_compute_runtime_start`], which announces the limits.
+///
+/// Sizes are in bytes, and 0 is the default. `chunk_dir` is `chunk_dir_len`
+/// bytes of UTF-8, or NULL for none. On failure, writes a heap-allocated
+/// `char*` detail to `*err_out` (caller frees with
+/// [`net_compute_free_cstring`]) and returns [`NET_COMPUTE_ERR_CALL_FAILED`].
+#[no_mangle]
+pub extern "C" fn net_compute_runtime_set_migration_limits(
+    handle: *mut DaemonRuntimeHandle,
+    max_snapshot_bytes: u64,
+    max_inflight_bytes: u64,
+    max_log_bytes: u64,
+    chunk_dir: *const c_char,
+    chunk_dir_len: usize,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(NET_COMPUTE_ERR_NULL, {
+        // SAFETY: the caller passes a live handle or NULL.
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return NET_COMPUTE_ERR_NULL;
+        };
+        let mut limits = MigrationLimits::new();
+        if max_snapshot_bytes != 0 {
+            limits = limits.with_max_snapshot_bytes(max_snapshot_bytes);
+        }
+        if max_inflight_bytes != 0 {
+            limits = limits.with_max_inflight_bytes(max_inflight_bytes);
+        }
+        if max_log_bytes != 0 {
+            limits = limits.with_max_log_bytes(max_log_bytes);
+        }
+        if !chunk_dir.is_null() {
+            // `slice::from_raw_parts` requires `len <= isize::MAX`.
+            if chunk_dir_len > isize::MAX as usize {
+                return NET_COMPUTE_ERR_NULL;
+            }
+            // SAFETY: the caller passes `chunk_dir_len` readable bytes.
+            let dir = unsafe { std::slice::from_raw_parts(chunk_dir as *const u8, chunk_dir_len) };
+            let Ok(dir) = std::str::from_utf8(dir) else {
+                return NET_COMPUTE_ERR_INVALID_UTF8;
+            };
+            limits = limits.with_chunk_dir(dir);
+        }
+        match h.inner.set_migration_limits(limits) {
             Ok(()) => NET_COMPUTE_OK,
             Err(e) => {
                 write_err(err_out, &e.to_string());
@@ -920,6 +977,62 @@ pub extern "C" fn net_compute_set_dispatcher(
 // processing.
 // =========================================================================
 
+/// C-ABI: the piece of the daemon's state that begins at `offset`, of any
+/// length, in a buffer that the consumer allocates as for [`SnapshotFn`]. NULL
+/// at the end. Called until then, for a move that may be larger than 64 MiB. A
+/// daemon that does not have its state in pieces returns NULL at once, and is
+/// asked for a [`SnapshotFn`] snapshot.
+pub type SnapshotChunkFn = unsafe extern "C" fn(
+    daemon_id: u64,
+    offset: u64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int;
+
+/// C-ABI: take the next piece of the daemon's state, which has `total` bytes.
+/// The first call has no piece, and asks whether the daemon takes any: it
+/// returns [`NET_COMPUTE_CHUNKS_UNSUPPORTED`] if not, and [`RestoreFn`] gets the
+/// whole state.
+pub type RestoreChunkFn = unsafe extern "C" fn(
+    daemon_id: u64,
+    chunk_ptr: *const u8,
+    chunk_len: usize,
+    offset: u64,
+    total: u64,
+) -> c_int;
+
+/// What a [`RestoreChunkFn`] returns for a daemon that only restores its state
+/// as a whole.
+pub const NET_COMPUTE_CHUNKS_UNSUPPORTED: c_int = 1;
+
+static CHUNK_DISPATCHER: OnceLock<(SnapshotChunkFn, RestoreChunkFn)> = OnceLock::new();
+
+/// Install the optional dispatcher for daemons that give and take their state in
+/// pieces. Without it every daemon does so as a whole. The first call wins.
+///
+/// # Safety
+///
+/// Both MUST have C linkage, MUST live for the remaining lifetime of the
+/// process, and MUST follow the contracts of [`SnapshotChunkFn`] and
+/// [`RestoreChunkFn`]. Passing NULL returns `NET_COMPUTE_ERR_NULL`.
+#[no_mangle]
+pub extern "C" fn net_compute_set_chunk_dispatcher(
+    snapshot_chunk: Option<SnapshotChunkFn>,
+    restore_chunk: Option<RestoreChunkFn>,
+) -> c_int {
+    ffi_guard!(NET_COMPUTE_ERR_NULL, {
+        if !callback_free_registered() {
+            warn_missing_callback_free("the chunk dispatcher");
+            return NET_COMPUTE_ERR_NULL;
+        }
+        let (Some(snapshot_chunk), Some(restore_chunk)) = (snapshot_chunk, restore_chunk) else {
+            return NET_COMPUTE_ERR_NULL;
+        };
+        let _ = CHUNK_DISPATCHER.set((snapshot_chunk, restore_chunk));
+        NET_COMPUTE_OK
+    })
+}
+
 /// C-ABI: the consumer side declares the per-daemon capability
 /// sets. Called once per `GoBridge` construction; the bridge
 /// stores the parsed sets and uses them to override
@@ -1365,6 +1478,72 @@ impl MeshDaemon for GoBridge {
             )));
         }
         Ok(())
+    }
+
+    fn write_snapshot(&self, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
+        let Some((snapshot_chunk, _)) = CHUNK_DISPATCHER.get().copied() else {
+            return Ok(false);
+        };
+        let daemon_id = self.daemon_id;
+        write_pieces(out, |offset| {
+            let mut ptr = CallbackPtr(std::ptr::null_mut());
+            let mut len: usize = 0;
+            // SAFETY: the dispatcher follows the contract of `SnapshotChunkFn`,
+            // and both out-parameters outlive the call.
+            let code = run_go_callback(|| unsafe {
+                snapshot_chunk(daemon_id, offset, ptr.slot(), &mut len)
+            });
+            let ptr = ptr.0;
+            // `slice::from_raw_parts` requires `len <= isize::MAX`.
+            let usable = code == Some(NET_COMPUTE_OK) && len <= isize::MAX as usize;
+            let piece = (!ptr.is_null() && usable).then(|| {
+                // SAFETY: the callback says that there are `len` bytes there.
+                Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) })
+            });
+            if !ptr.is_null() {
+                free_callback_buffer(ptr as *mut std::ffi::c_void);
+            }
+            if usable {
+                Ok(piece)
+            } else {
+                Err(std::io::Error::other(format!(
+                    "Go snapshot-chunk callback failed: {code:?}"
+                )))
+            }
+        })
+    }
+
+    fn restore_from(
+        &mut self,
+        state: &mut dyn std::io::Read,
+        len: u64,
+    ) -> std::result::Result<(), CoreDaemonError> {
+        let daemon_id = self.daemon_id;
+        let put = |chunk: &[u8], offset: u64| {
+            let (_, restore_chunk) = CHUNK_DISPATCHER.get().copied()?;
+            // SAFETY: the dispatcher follows the contract of `RestoreChunkFn`,
+            // and the piece outlives the call.
+            run_go_callback(|| unsafe {
+                restore_chunk(daemon_id, chunk.as_ptr(), chunk.len(), offset, len)
+            })
+        };
+        let failed = |code: Option<c_int>| {
+            CoreDaemonError::RestoreFailed(format!("Go restore-chunk callback failed: {code:?}"))
+        };
+        if CHUNK_DISPATCHER.get().is_some() {
+            match put(&[], 0) {
+                Some(NET_COMPUTE_OK) => {
+                    return restore_pieces(state, |chunk, offset| match put(chunk, offset) {
+                        Some(NET_COMPUTE_OK) => Ok(()),
+                        code => Err(failed(code)),
+                    });
+                }
+                Some(NET_COMPUTE_CHUNKS_UNSUPPORTED) => {}
+                code => return Err(failed(code)),
+            }
+        }
+        let state = read_state(state, len)?;
+        self.restore(state)
     }
 }
 

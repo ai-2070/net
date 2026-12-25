@@ -12,6 +12,36 @@ import (
 	"testing"
 )
 
+// Go implements these, so a change of one breaks it at run time and not when
+// it is built.
+func TestChunkDispatcherPrototypes(t *testing.T) {
+	want := []string{
+		"typedef int (*net_compute_snapshot_chunk_fn)( uint64_t daemon_id, uint64_t offset, " +
+			"uint8_t** out_ptr, size_t* out_len);",
+		"typedef int (*net_compute_restore_chunk_fn)( uint64_t daemon_id, " +
+			"const uint8_t* chunk_ptr, size_t chunk_len, uint64_t offset, uint64_t total);",
+		"int net_compute_set_chunk_dispatcher( net_compute_snapshot_chunk_fn snapshot_chunk, " +
+			"net_compute_restore_chunk_fn restore_chunk);",
+		"int net_compute_runtime_set_migration_limits( net_compute_runtime_t* handle, " +
+			"uint64_t max_snapshot_bytes, uint64_t max_inflight_bytes, uint64_t max_log_bytes, " +
+			"const char* chunk_dir, size_t chunk_dir_len, char** err_out);",
+		"#define NET_COMPUTE_CHUNKS_UNSUPPORTED 1",
+	}
+	shipped := filepath.Join("..", "net", "crates", "net", "include", "net.go.h")
+	for _, path := range []string{"net.h", shipped} {
+		header, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flat := strings.Join(strings.Fields(string(header)), " ")
+		for _, declaration := range want {
+			if !strings.Contains(flat, declaration) {
+				t.Errorf("%s does not have\n  %s", path, declaration)
+			}
+		}
+	}
+}
+
 func TestStartMigrationPrototypes(t *testing.T) {
 	want := map[string]string{
 		"net_compute_start_migration": "net_compute_runtime_t* runtime, " +

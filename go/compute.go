@@ -200,6 +200,51 @@ func NewDaemonRuntime(mesh *MeshNode) (*DaemonRuntime, error) {
 	return rt, nil
 }
 
+// MigrationLimits says how large a daemon a node lets move, and what it spends
+// on that. Zero values are the defaults.
+type MigrationLimits struct {
+	// MaxSnapshotBytes is the largest snapshot this node accepts: 64 MiB, the
+	// default, to 4 GiB.
+	MaxSnapshotBytes uint64
+	// MaxInflightBytes is the most that the large snapshots on their way to
+	// this node may add up to. By default as much as one of them.
+	MaxInflightBytes uint64
+	// MaxLogBytes is the most that the log of what a daemon does during its
+	// move may take: 64 MiB, the default, to 4 GiB.
+	MaxLogBytes uint64
+	// ChunkDir is where the encrypted chunks of large snapshots are kept while
+	// a daemon moves. A directory for this alone. Large moves need one on the
+	// source and on the target.
+	ChunkDir string
+}
+
+// SetMigrationLimits lets daemons with more than 64 MiB of state move to or
+// from this node. Call it before Start, which announces the limits. Fails if
+// they cannot be used.
+func (rt *DaemonRuntime) SetMigrationLimits(limits MigrationLimits) error {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.handle == nil {
+		return ErrRuntimeShutDown
+	}
+	var dir *C.char
+	if limits.ChunkDir != "" {
+		dir = C.CString(limits.ChunkDir)
+		defer C.free(unsafe.Pointer(dir))
+	}
+	var errOut *C.char
+	code := C.net_compute_runtime_set_migration_limits(
+		rt.handle,
+		C.uint64_t(limits.MaxSnapshotBytes),
+		C.uint64_t(limits.MaxInflightBytes),
+		C.uint64_t(limits.MaxLogBytes),
+		dir,
+		C.size_t(len(limits.ChunkDir)),
+		&errOut,
+	)
+	return computeErr(code, errOut)
+}
+
 // Start transitions the runtime to Ready and installs the migration
 // subprotocol handler on the underlying mesh. Idempotent on an
 // already-ready runtime; returns an error if the runtime has been

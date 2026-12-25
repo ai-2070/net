@@ -89,6 +89,15 @@ class MeshDaemon(Protocol):
     - ``snapshot() -> bytes | None``: serialize state, for snapshots and
       migration. A daemon without it is stateless.
     - ``restore(state: bytes) -> None``: rebuild state from a snapshot.
+    - ``snapshot_chunk(offset: int) -> bytes | None``: the piece of the state
+      that begins at ``offset``, of any length, or ``None`` at the end. For a
+      state that is too large to have in one piece. Used instead of
+      ``snapshot`` for a move to a node that accepts more than 64 MiB; the
+      daemon processes nothing until the last piece is written.
+    - ``restore_chunk(chunk: bytes, offset: int, total: int) -> None``: take the
+      next piece of the state, which has ``total`` bytes. Used instead of
+      ``restore`` for such a move. A daemon with only the two chunk methods
+      uses them for every snapshot.
     - ``required_capabilities`` / ``optional_capabilities``: capability
       dicts used for placement.
 
@@ -146,6 +155,29 @@ class DaemonRuntime:
     def native(self) -> Any:
         """The wheel's ``net.DaemonRuntime``."""
         return self._native
+
+    def set_migration_limits(
+        self,
+        *,
+        max_snapshot_bytes: Optional[int] = None,
+        max_inflight_bytes: Optional[int] = None,
+        max_log_bytes: Optional[int] = None,
+        chunk_dir: Optional[str] = None,
+    ) -> None:
+        """Let daemons with more than 64 MiB of state move to or from this
+        node. Call it before :meth:`start`, which announces the limits.
+
+        ``max_snapshot_bytes`` is the largest snapshot this node accepts (up
+        to 4 GiB), ``max_inflight_bytes`` the most for all of them at once (one
+        full snapshot), and ``max_log_bytes`` the most for what a daemon does
+        during its move. Large moves need ``chunk_dir`` on both nodes: a
+        directory for this alone, where encrypted chunks are kept meanwhile."""
+        self._native.set_migration_limits(
+            max_snapshot_bytes=max_snapshot_bytes,
+            max_inflight_bytes=max_inflight_bytes,
+            max_log_bytes=max_log_bytes,
+            chunk_dir=chunk_dir,
+        )
 
     def start(self) -> None:
         """Become ``Ready`` and install the migration handler. Idempotent."""

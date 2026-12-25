@@ -34,7 +34,10 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use crate::async_bridge::attach_off_worker;
 use crate::runtime_guard::GuardedRuntime;
 use net::adapter::net::behavior::capability::{CapabilityFilter, CapabilitySet};
-use net::adapter::net::compute::{DaemonError as CoreDaemonError, DaemonHostConfig, MeshDaemon};
+use net::adapter::net::compute::{
+    read_state, restore_pieces, write_pieces, DaemonError as CoreDaemonError, DaemonHostConfig,
+    MeshDaemon, MigrationLimits,
+};
 use net::adapter::net::state::causal::{CausalEvent, CausalLink};
 use net_sdk::compute::{
     DaemonError as SdkDaemonError, DaemonHandle as SdkDaemonHandle,
@@ -295,6 +298,29 @@ fn daemon_host_config_from_dict(config: Option<&Bound<'_, PyDict>>) -> PyResult<
     Ok(cfg)
 }
 
+/// The limits from keyword arguments. What is `None` has its default.
+fn migration_limits(
+    max_snapshot_bytes: Option<u64>,
+    max_inflight_bytes: Option<u64>,
+    max_log_bytes: Option<u64>,
+    chunk_dir: Option<std::path::PathBuf>,
+) -> MigrationLimits {
+    let mut limits = MigrationLimits::new();
+    if let Some(bytes) = max_snapshot_bytes {
+        limits = limits.with_max_snapshot_bytes(bytes);
+    }
+    if let Some(bytes) = max_inflight_bytes {
+        limits = limits.with_max_inflight_bytes(bytes);
+    }
+    if let Some(bytes) = max_log_bytes {
+        limits = limits.with_max_log_bytes(bytes);
+    }
+    if let Some(dir) = chunk_dir {
+        limits = limits.with_chunk_dir(dir);
+    }
+    limits
+}
+
 // =========================================================================
 // PyDaemonHandle — returned by `spawn` / `spawn_from_snapshot`
 // =========================================================================
@@ -391,6 +417,28 @@ impl PyDaemonRuntime {
             runtime,
             factories: Arc::new(DashMap::new()),
         })
+    }
+
+    /// Let daemons with more than 64 MiB of state move to or from this node.
+    /// Call it before `start`, which announces the limits. Raises if they
+    /// cannot be used.
+    #[pyo3(signature = (*, max_snapshot_bytes=None, max_inflight_bytes=None, max_log_bytes=None, chunk_dir=None))]
+    fn set_migration_limits(
+        &self,
+        max_snapshot_bytes: Option<u64>,
+        max_inflight_bytes: Option<u64>,
+        max_log_bytes: Option<u64>,
+        chunk_dir: Option<std::path::PathBuf>,
+    ) -> PyResult<()> {
+        let limits = migration_limits(
+            max_snapshot_bytes,
+            max_inflight_bytes,
+            max_log_bytes,
+            chunk_dir,
+        );
+        self.inner
+            .set_migration_limits(limits)
+            .map_err(|e| daemon_err(e.to_string()))
     }
 
     /// Transition to `Ready`. Installs the migration subprotocol
@@ -978,6 +1026,8 @@ struct PyDaemonBridge {
     process: Py<PyAny>,
     snapshot: Option<Py<PyAny>>,
     restore: Option<Py<PyAny>>,
+    snapshot_chunk: Option<Py<PyAny>>,
+    restore_chunk: Option<Py<PyAny>>,
     /// Phase 6 of `CAPABILITY_SYSTEM_SDK_PLAN.md`: hard placement
     /// requirements declared by the Python daemon's
     /// `required_capabilities` attribute. Static — captured once at
@@ -1033,7 +1083,17 @@ impl MeshDaemon for PyDaemonBridge {
     /// current state. Returns `None` if no snapshot callable
     /// was registered, or if the callable returned `None`.
     fn snapshot(&self) -> Option<Bytes> {
-        let snapshot = self.snapshot.as_ref()?;
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            // One that only gives its state in pieces.
+            let mut state = Vec::new();
+            return match self.write_snapshot(&mut state) {
+                Ok(written) => written.then(|| state.into()),
+                Err(e) => {
+                    eprintln!("PyDaemonBridge::snapshot: {e}; treating as None");
+                    None
+                }
+            };
+        };
         attach_off_worker(|py| -> Option<Bytes> {
             match snapshot.call0(py) {
                 Ok(ret) => {
@@ -1064,6 +1124,9 @@ impl MeshDaemon for PyDaemonBridge {
     /// propagate as `CoreDaemonError::RestoreFailed`.
     fn restore(&mut self, state: Bytes) -> std::result::Result<(), CoreDaemonError> {
         let Some(restore) = self.restore.as_ref() else {
+            if self.restore_chunk.is_some() {
+                return self.restore_from(&mut state.as_ref(), state.len() as u64);
+            }
             return Ok(());
         };
         attach_off_worker(|py| -> std::result::Result<(), CoreDaemonError> {
@@ -1077,6 +1140,50 @@ impl MeshDaemon for PyDaemonBridge {
             Ok(())
         })
     }
+
+    /// The Python `snapshot_chunk(offset)`, called until it has nothing more.
+    fn write_snapshot(&self, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
+        let Some(snapshot_chunk) = self.snapshot_chunk.as_ref() else {
+            return Ok(false);
+        };
+        write_pieces(out, |offset| {
+            attach_off_worker(|py| -> PyResult<Option<Bytes>> {
+                let piece = snapshot_chunk.call1(py, (offset,))?.into_bound(py);
+                if piece.is_none() {
+                    return Ok(None);
+                }
+                let piece = piece.cast_into::<PyBytes>()?;
+                Ok(Some(Bytes::copy_from_slice(piece.as_bytes())))
+            })
+            .map_err(|e| std::io::Error::other(format!("snapshot_chunk raised: {e}")))
+        })
+    }
+
+    /// The Python `restore_chunk(chunk, offset, total)`, or without one
+    /// `restore` with all of the state.
+    fn restore_from(
+        &mut self,
+        state: &mut dyn std::io::Read,
+        len: u64,
+    ) -> std::result::Result<(), CoreDaemonError> {
+        let Some(restore_chunk) = self.restore_chunk.as_ref() else {
+            let state = read_state(state, len)?;
+            return self.restore(state);
+        };
+        restore_pieces(state, |piece, offset| {
+            attach_off_worker(|py| {
+                let args = (PyBytes::new(py, piece), offset, len);
+                restore_chunk.call1(py, args).map(|_| ())
+            })
+            .map_err(|e| CoreDaemonError::RestoreFailed(format!("restore_chunk raised: {e}")))
+        })
+    }
+}
+
+/// A method that a daemon may have, or not, or have as `None`.
+fn optional_method(py: Python<'_>, instance: &Py<PyAny>, name: &str) -> Option<Py<PyAny>> {
+    let method = instance.getattr(py, name).ok()?;
+    (!method.is_none(py)).then_some(method)
 }
 
 /// Parse the Python return value of `process` into `Vec<Bytes>`.
@@ -1180,6 +1287,8 @@ fn build_bridge_inline(
         process,
         snapshot,
         restore,
+        snapshot_chunk: optional_method(py, &instance, "snapshot_chunk"),
+        restore_chunk: optional_method(py, &instance, "restore_chunk"),
         required_capabilities,
         optional_capabilities,
     }))
@@ -1290,6 +1399,8 @@ fn build_bridge_from_factory(
             process,
             snapshot,
             restore,
+            snapshot_chunk: optional_method(py, &instance, "snapshot_chunk"),
+            restore_chunk: optional_method(py, &instance, "restore_chunk"),
             required_capabilities,
             optional_capabilities,
         })
@@ -1431,6 +1542,28 @@ impl PyAsyncDaemonRuntime {
             return Err(daemon_err(e.to_string()));
         }
         Ok(())
+    }
+
+    /// Let daemons with more than 64 MiB of state move to or from this node.
+    /// Call it before `start`, which announces the limits. Raises if they
+    /// cannot be used.
+    #[pyo3(signature = (*, max_snapshot_bytes=None, max_inflight_bytes=None, max_log_bytes=None, chunk_dir=None))]
+    fn set_migration_limits(
+        &self,
+        max_snapshot_bytes: Option<u64>,
+        max_inflight_bytes: Option<u64>,
+        max_log_bytes: Option<u64>,
+        chunk_dir: Option<std::path::PathBuf>,
+    ) -> PyResult<()> {
+        let limits = migration_limits(
+            max_snapshot_bytes,
+            max_inflight_bytes,
+            max_log_bytes,
+            chunk_dir,
+        );
+        self.inner
+            .set_migration_limits(limits)
+            .map_err(|e| daemon_err(e.to_string()))
     }
 
     /// Transition to `Ready`. Returns an awaitable.

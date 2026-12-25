@@ -92,7 +92,7 @@ The daemon goes on working at its source until the cutover, and callers get its 
 
 Channels that the daemon subscribes to or leaves through `DaemonRuntime` during the move are logged with the events, and the target brings the publishers in line when it goes live. Before the source stops the daemon, it has the target join the channels that were added, and waits up to ten seconds for that, so that nothing published meanwhile is missed. A target or orchestrator that runs version 0.50 or older does not do this: it joins when the daemon is live there.
 
-If the target could not reach the daemon's state that way, the source refuses the cutover: the migration fails and the daemon stays where it was. That happens when an event over 7,000 bytes or more than 64 MiB of events arrived during the move, when a standby group replaced the daemon's state meanwhile, or when events arrived and the target runs a version that cannot replay them.
+If the target could not reach the daemon's state that way, the source refuses the cutover: the migration fails and the daemon stays where it was. That happens when an event over 7,000 bytes or more than 64 MiB of events (`max_log_bytes`, see [Large daemons](#large-daemons)) arrived during the move, when a standby group replaced the daemon's state meanwhile, or when events arrived and the target runs a version that cannot replay them.
 
 ### Migration Orchestrator
 
@@ -184,10 +184,13 @@ This is a deployment control, not a transferable authority: it cannot express de
 |---------|-----------|---------|
 | `TakeSnapshot` | Orchestrator → Source | Request snapshot |
 | `SnapshotReady` | Source → Orchestrator → Target | Snapshot data (chunked for large snapshots) |
+| `SnapshotByRef` | Source → Orchestrator → Target | Instead of `SnapshotReady` over 64 MiB: what to fetch from the source |
+| `SnapshotProgress` | Source or Target → Orchestrator | A large snapshot or log has come further |
 | `RestoreComplete` | Target → Orchestrator | Daemon restored |
 | `BufferedEvents` | Orchestrator → Target | Events to replay |
 | `ReplayComplete` | Target → Orchestrator | Replay done |
 | `CutoverNotify` | Orchestrator → Source | Stop writes |
+| `LogByRef` | Source → Target | Instead of the last events if they are over 64 MiB: what to fetch from the source |
 | `CleanupComplete` | Source → Orchestrator | Source cleaned up |
 | `ActivateTarget` | Orchestrator → Target | Go live — drain remaining events and become authoritative |
 | `ActivateAck` | Target → Orchestrator | Activation complete; migration terminus |
@@ -202,10 +205,32 @@ Snapshots larger than 7,000 bytes (fitting within the 8,192-byte MTU) are automa
 | Constraint | Limit | Source |
 |---|---|---|
 | `MAX_SNAPSHOT_CHUNK_SIZE` | 7,000 bytes per chunk | Wire overhead + 8,192-byte MTU |
-| `MAX_SNAPSHOT_SIZE` | 64 MiB | What a target buffers of one snapshot, `MAX_PENDING_REASSEMBLY_BYTES` |
-| `StateSnapshot` wire format | ~4 GB | `state_len: u32` in `to_bytes()` |
+| `MAX_SNAPSHOT_SIZE` | 64 MiB | The most that is sent in messages, and the default of `max_snapshot_bytes` |
+| `MAX_LARGE_SNAPSHOT_SIZE` | 4 GiB | The most that `max_snapshot_bytes` can be set to |
 
-A larger snapshot is refused at the source with `MigrationError::SnapshotTooLarge`, before anything is sent. Chunks are single datagrams that are not resent, so on a lossy link a snapshot of many chunks can still fail to arrive; bound the wait with `MigrationHandle::wait_with_timeout`.
+A snapshot larger than the target accepts is refused at the source with `MigrationError::SnapshotTooLarge`, before anything is sent.
+
+### Large daemons
+
+A daemon with more than 64 MiB of state can move if the operators of both nodes allow it, with `DaemonRuntime::set_migration_limits` before `start()`:
+
+| Limit | Default | What it is |
+|---|---|---|
+| `max_snapshot_bytes` | 64 MiB | The largest snapshot this node accepts, up to 4 GiB |
+| `max_inflight_bytes` | one full snapshot | The most that all large snapshots on their way to this node add up to |
+| `max_log_bytes` | 64 MiB | The most that the log of what a daemon does during its move may take, up to 4 GiB. The smaller of the source's and the target's counts |
+| `chunk_dir` | none | A directory for large moves alone. Needed on the source and on the target |
+
+The bindings have the same method (`setMigrationLimits`, `set_migration_limits`, `SetMigrationLimits`, `net_compute_runtime_set_migration_limits`). It needs the `dataforts` feature on both nodes.
+
+The source writes such a snapshot to `chunk_dir` in encrypted chunks of 4 MiB, and the target fetches them from there. The key is random for each snapshot and sealed to the target, so another peer that learns the hash of a chunk reads only ciphertext. The daemon signs what is to be fetched, for this target and this orchestrator, and the target checks that and its limits before it reserves or fetches anything.
+
+- The source has to have a session with the target that the source opened, because it needs the target's key. The daemon has to run with its private key.
+- The disk of each node needs room for the state, and for the log if that is allowed to be large.
+- The chunks are deleted when the daemon is live on the target. After a move that failed they stay for ten minutes: if the daemon has not changed, the next attempt fetches only what is missing.
+- The daemon stands still from the cutover until the target has fetched and replayed the log.
+
+Without more, a move needs the size of the state again in memory at each end. A daemon that cannot afford that implements `MeshDaemon::write_snapshot` and `restore_from`, and is never asked for all of a large state at once. In the bindings these are `snapshotChunk` and `restoreChunk` (`snapshot_chunk` and `restore_chunk` in Python, `DaemonChunkSnapshotter` and `DaemonChunkRestorer` in Go), which give and take a piece at a time. The daemon processes nothing while it writes, which for a large state is as long as the disk takes. One that knows about how large it is should say so in `snapshot_size_hint` (Rust), so that a move which the target would refuse does not cost it a snapshot.
 
 ### Capability Advertisement
 

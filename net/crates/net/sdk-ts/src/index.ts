@@ -301,8 +301,10 @@ export type {
   DaemonHostConfig,
   DaemonStats,
   MigrationPhase,
+  MigrationLimits,
   MigrationOptions,
   MigrationErrorKind,
+  StateChunk,
 } from './compute';
 
 // MeshDB (causal-chain query layer).

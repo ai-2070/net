@@ -125,6 +125,14 @@ A migration that makes no progress for 60 seconds fails by itself. A daemon whos
 `start_migration_with` in Rust and Python, `startMigrationWith` in TypeScript and
 `StartMigrationWith` in Go.
 
+A daemon can move with up to 64 MiB of state. For more, up to 4 GiB, set the
+migration limits on both runtimes before `start()`: a larger `max_snapshot_bytes` on
+the target, and a `chunk_dir` on both, where encrypted chunks of the snapshot are
+kept during the move. The method is `set_migration_limits` in Rust and Python,
+`setMigrationLimits` in TypeScript and `SetMigrationLimits` in Go. A daemon that is
+too busy for its events to fit in 64 MiB during the move needs a larger
+`max_log_bytes` on both nodes too.
+
 An operator can also abort a migration in flight: `AdminEvent::KillMigration`
 is the Deck-side proposal that cancels one by id (`IceCommands.killMigration` in
 TypeScript, `IceCommands.kill_migration` in Python). See

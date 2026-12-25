@@ -97,3 +97,14 @@ def test_compute_names_are_exported() -> None:
         assert hasattr(compute, name), name
     for name in ("DaemonRuntime", "MeshDaemon", "MigrationPhase", "MigrationErrorKind"):
         assert name in net_sdk.__all__, name
+
+
+def test_migration_limits_forward_as_keywords(rt) -> None:
+    wrapper, native_rt, _, _ = rt
+    wrapper.set_migration_limits(max_snapshot_bytes=1 << 30, chunk_dir="/moves")
+    native_rt.set_migration_limits.assert_called_once_with(
+        max_snapshot_bytes=1 << 30,
+        max_inflight_bytes=None,
+        max_log_bytes=None,
+        chunk_dir="/moves",
+    )

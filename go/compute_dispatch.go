@@ -31,6 +31,9 @@ extern int bridgeProcess(uint64_t daemon_id, uint64_t origin_hash, uint64_t sequ
                          net_compute_outputs_t* outputs);
 extern int bridgeSnapshot(uint64_t daemon_id, uint8_t** out_ptr, size_t* out_len);
 extern int bridgeRestore(uint64_t daemon_id, const uint8_t* state, size_t state_len);
+extern int bridgeSnapshotChunk(uint64_t daemon_id, uint64_t offset, uint8_t** out_ptr, size_t* out_len);
+extern int bridgeRestoreChunk(uint64_t daemon_id, const uint8_t* chunk, size_t chunk_len,
+                              uint64_t offset, uint64_t total);
 extern void bridgeFree(uint64_t daemon_id);
 extern int bridgeFactory(uint64_t runtime_id, const char* kind_ptr, size_t kind_len, uint64_t* out_daemon_id);
 */
@@ -70,6 +73,26 @@ type DaemonSnapshotter interface {
 // bindings.
 type DaemonRestorer interface {
 	Restore(state []byte) error
+}
+
+// DaemonChunkSnapshotter is for a daemon with too much state to have in one
+// piece. It is used instead of DaemonSnapshotter for a move to a node that
+// accepts more than 64 MiB (DaemonRuntime.SetMigrationLimits). The daemon
+// processes nothing until the last piece is written. A daemon without
+// DaemonSnapshotter is asked for its pieces wherever a snapshot is needed.
+type DaemonChunkSnapshotter interface {
+	// SnapshotChunk returns the piece of the state that begins at offset, of
+	// any length up to 2 GiB, and nothing at the end.
+	SnapshotChunk(offset uint64) ([]byte, error)
+}
+
+// DaemonChunkRestorer is the other end of DaemonChunkSnapshotter. Without it
+// such a move uses DaemonRestorer, with a state of up to 2 GiB; and without
+// DaemonRestorer, this gets every state.
+type DaemonChunkRestorer interface {
+	// RestoreChunk takes the next piece of the state, which begins at offset
+	// and has total bytes in all. The pieces come in order.
+	RestoreChunk(chunk []byte, offset, total uint64) error
 }
 
 // CausalEvent is the event delivered to a daemon's `Process`.
@@ -365,14 +388,15 @@ func goComputeSnapshot(daemonID C.uint64_t, outPtr **C.uint8_t, outLen *C.size_t
 		*outLen = 0
 		return -1
 	}
-	snapper, ok := d.(DaemonSnapshotter)
-	if !ok {
-		// Daemon is stateless — not an error, just empty output.
-		*outPtr = nil
-		*outLen = 0
-		return C.NET_COMPUTE_OK
+	var state []byte
+	var err error
+	switch snapper := d.(type) {
+	case DaemonSnapshotter:
+		state, err = snapper.Snapshot()
+	case DaemonChunkSnapshotter:
+		state, err = snapshotInChunks(snapper)
 	}
-	state, err := snapper.Snapshot()
+	// A daemon that is neither is stateless: not an error, just empty output.
 	if err != nil {
 		*outPtr = nil
 		*outLen = 0
@@ -409,8 +433,9 @@ func goComputeRestore(daemonID C.uint64_t, statePtr *C.uint8_t, stateLen C.size_
 	if d == nil {
 		return -1
 	}
-	restorer, ok := d.(DaemonRestorer)
-	if !ok {
+	restorer, whole := d.(DaemonRestorer)
+	chunks, inChunks := d.(DaemonChunkRestorer)
+	if !whole && !inChunks {
 		// No restore method — silently succeed. Matches the
 		// Node / Python semantics: absent `restore` = ignore state.
 		return C.NET_COMPUTE_OK
@@ -419,7 +444,96 @@ func goComputeRestore(daemonID C.uint64_t, statePtr *C.uint8_t, stateLen C.size_
 	if !okLen {
 		return -1
 	}
-	if err := restorer.Restore(state); err != nil {
+	var err error
+	if whole {
+		err = restorer.Restore(state)
+	} else if len(state) > 0 {
+		err = chunks.RestoreChunk(state, 0, uint64(len(state)))
+	}
+	if err != nil {
+		return -1
+	}
+	return C.NET_COMPUTE_OK
+}
+
+// snapshotInChunks is the whole state of a daemon that only gives it in pieces.
+func snapshotInChunks(d DaemonChunkSnapshotter) ([]byte, error) {
+	var state []byte
+	for {
+		chunk, err := d.SnapshotChunk(uint64(len(state)))
+		if err != nil || len(chunk) == 0 {
+			return state, err
+		}
+		state = append(state, chunk...)
+	}
+}
+
+//export goComputeSnapshotChunk
+func goComputeSnapshotChunk(daemonID C.uint64_t, offset C.uint64_t, outPtr **C.uint8_t, outLen *C.size_t) (code C.int) {
+	// The same order as in goComputeSnapshot, for the same reasons.
+	defer func() {
+		if recoverCallback("compute.SnapshotChunk", recover()) {
+			if outPtr != nil {
+				*outPtr = nil
+			}
+			if outLen != nil {
+				*outLen = 0
+			}
+			code = -1
+		}
+	}()
+	*outPtr = nil
+	*outLen = 0
+	d := lookupDaemon(uint64(daemonID))
+	if d == nil {
+		return -1
+	}
+	snapper, ok := d.(DaemonChunkSnapshotter)
+	if !ok {
+		return C.NET_COMPUTE_OK
+	}
+	chunk, err := snapper.SnapshotChunk(uint64(offset))
+	if err != nil {
+		return -1
+	}
+	if len(chunk) == 0 {
+		return C.NET_COMPUTE_OK
+	}
+	buf := C.malloc(C.size_t(len(chunk)))
+	if buf == nil {
+		return -1
+	}
+	C.memcpy(buf, unsafe.Pointer(&chunk[0]), C.size_t(len(chunk)))
+	*outPtr = (*C.uint8_t)(buf)
+	*outLen = C.size_t(len(chunk))
+	return C.NET_COMPUTE_OK
+}
+
+//export goComputeRestoreChunk
+func goComputeRestoreChunk(daemonID C.uint64_t, chunkPtr *C.uint8_t, chunkLen C.size_t,
+	offset C.uint64_t, total C.uint64_t,
+) (code C.int) {
+	defer func() {
+		if recoverCallback("compute.RestoreChunk", recover()) {
+			code = -1
+		}
+	}()
+	d := lookupDaemon(uint64(daemonID))
+	if d == nil {
+		return -1
+	}
+	restorer, ok := d.(DaemonChunkRestorer)
+	if !ok {
+		return C.NET_COMPUTE_CHUNKS_UNSUPPORTED
+	}
+	if chunkLen == 0 {
+		return C.NET_COMPUTE_OK
+	}
+	chunk, okLen := goBytesChecked(chunkPtr, chunkLen)
+	if !okLen {
+		return -1
+	}
+	if err := restorer.RestoreChunk(chunk, uint64(offset), uint64(total)); err != nil {
 		return -1
 	}
 	return C.NET_COMPUTE_OK
@@ -492,5 +606,12 @@ func init() {
 		// Panic is appropriate here — without the dispatcher,
 		// nothing on the compute surface will work.
 		panic("net: failed to install compute dispatcher")
+	}
+	code = C.net_compute_set_chunk_dispatcher(
+		C.net_compute_snapshot_chunk_fn(C.bridgeSnapshotChunk),
+		C.net_compute_restore_chunk_fn(C.bridgeRestoreChunk),
+	)
+	if code != C.NET_COMPUTE_OK {
+		panic("net: failed to install the compute chunk dispatcher")
 	}
 }

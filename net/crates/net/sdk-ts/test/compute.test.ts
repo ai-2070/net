@@ -616,6 +616,41 @@ describe('DaemonRuntime (Stage 3 sub-step 4: snapshot + restore round-trip)', ()
     expect(out[0].readUInt32LE(0)).toBe(4);
   });
 
+  it('a state in chunks survives a snapshot', async () => {
+    const mesh = await buildMesh();
+    cleanups.push(() => mesh.shutdown());
+    const rt = DaemonRuntime.create(mesh);
+    cleanups.push(() => rt.shutdown());
+    // The first has a state, and the second gets it.
+    const states = [Buffer.from('ten bytes.'), Buffer.alloc(0)];
+    rt.registerFactory('chunked', () => {
+      let state = states.shift()!;
+      return {
+        name: 'chunked',
+        process: () => [state],
+        snapshotChunk: (offset) => state.subarray(offset, offset + 3),
+        restoreChunk: ({ chunk, offset, total }) => {
+          expect(offset).toBe(state.length);
+          expect(total).toBe(10);
+          state = Buffer.concat([state, chunk]);
+        },
+      };
+    });
+    expect(() => rt.setMigrationLimits({ maxLogBytes: 1n << 30n })).toThrow(DaemonError);
+    rt.setMigrationLimits({});
+    await rt.start();
+    expect(() => rt.setMigrationLimits({})).toThrow(/before start/);
+
+    const id = Identity.generate();
+    const handle = await rt.spawn('chunked', id);
+    const snap = await rt.snapshot(handle.originHash);
+    await rt.stop(handle.originHash);
+    const restored = await rt.spawnFromSnapshot('chunked', id, snap!);
+    const event = { originHash: id.originHash, sequence: 1n, payload: Buffer.alloc(0) };
+    const out = await rt.deliver(restored.originHash, event);
+    expect(out[0].toString()).toBe('ten bytes.');
+  });
+
   it('snapshot of a stateless daemon returns null', async () => {
     const mesh = await buildMesh();
     cleanups.push(() => mesh.shutdown());

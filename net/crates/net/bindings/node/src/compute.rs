@@ -48,7 +48,10 @@ use std::time::Duration;
 const DEFAULT_CALLBACK_TIMEOUT_MS: u32 = 60_000;
 
 use net::adapter::net::behavior::capability::{CapabilityFilter, CapabilitySet};
-use net::adapter::net::compute::{DaemonError as CoreDaemonError, DaemonHostConfig, MeshDaemon};
+use net::adapter::net::compute::{
+    read_state, restore_pieces, write_pieces, DaemonError as CoreDaemonError, DaemonHostConfig,
+    MeshDaemon, MigrationLimits,
+};
 use net::adapter::net::state::causal::CausalEvent;
 use net_sdk::compute::{
     DaemonError as SdkDaemonError, DaemonHandle as SdkDaemonHandle,
@@ -220,7 +223,87 @@ type RestoreTsfn = napi::threadsafe_function::ThreadsafeFunction<
     false,
 >;
 
-/// Extracted TSFNs for the three daemon methods. Produced by the
+/// `snapshotChunk` TSFN: the piece of the state at an offset, or `null` at its
+/// end.
+type SnapshotChunkTsfn =
+    napi::threadsafe_function::ThreadsafeFunction<f64, Option<Buffer>, f64, napi::Status, false>;
+
+/// `restoreChunk` TSFN: takes the next piece of the state.
+type RestoreChunkTsfn = napi::threadsafe_function::ThreadsafeFunction<
+    StateChunkJs,
+    napi::threadsafe_function::UnknownReturnValue,
+    StateChunkJs,
+    napi::Status,
+    false,
+>;
+
+/// A piece of a daemon's state, given to its `restoreChunk`.
+#[napi(object)]
+pub struct StateChunkJs {
+    /// The bytes.
+    pub chunk: Buffer,
+    /// Where in the state they belong. The pieces come in order.
+    pub offset: f64,
+    /// How long the whole state is.
+    pub total: f64,
+}
+
+/// How large a daemon a node lets move, and what it spends on that. All sizes
+/// are in bytes. What is absent has its default.
+#[napi(object)]
+pub struct MigrationLimitsJs {
+    /// The largest snapshot this node accepts: 64 MiB, the default, to 4 GiB.
+    pub max_snapshot_bytes: Option<BigInt>,
+    /// The most that the large snapshots on their way to this node may add up
+    /// to. By default as much as one of them.
+    pub max_inflight_bytes: Option<BigInt>,
+    /// The most that the log of what a daemon does during its move may take:
+    /// 64 MiB, the default, to 4 GiB.
+    pub max_log_bytes: Option<BigInt>,
+    /// Where the encrypted chunks of large snapshots are kept while a daemon
+    /// moves. A directory for this alone.
+    pub chunk_dir: Option<String>,
+}
+
+/// Call `tsfn` on the JS thread and wait for what it returns, for at most
+/// `timeout`.
+fn call_and_wait<A: 'static, R: 'static>(
+    tsfn: &napi::threadsafe_function::ThreadsafeFunction<A, R, A, napi::Status, false>,
+    args: A,
+    what: &str,
+    timeout: Duration,
+) -> std::result::Result<R, String>
+where
+    A: napi::bindgen_prelude::JsValuesTupleIntoVec,
+    R: napi::bindgen_prelude::FromNapiValue + Send,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<R>>(1);
+    let status = tsfn.call_with_return_value(
+        args,
+        napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
+        move |ret: Result<R>, _env| {
+            let _ = tx.send(ret);
+            Ok(())
+        },
+    );
+    if status != napi::Status::Ok {
+        return Err(format!("threadsafe_function enqueue failed: {status:?}"));
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(returned)) => Ok(returned),
+        Ok(Err(e)) => Err(format!("JS `{what}` threw: {e}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "JS `{what}` callback did not respond within {} ms (possible re-entrant deadlock or \
+             blocked Node main thread)",
+            timeout.as_millis(),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("JS `{what}` callback channel disconnected"))
+        }
+    }
+}
+
+/// Extracted TSFNs for the daemon methods. Produced by the
 /// factory TSFN on every invocation — napi-rs calls our
 /// [`FromNapiValue`] impl on the Node main thread, which pulls
 /// the `process` / `snapshot` / `restore` function properties off
@@ -242,6 +325,8 @@ pub struct DaemonBridgeTsfns {
     process: ProcessTsfn,
     snapshot: Option<SnapshotTsfn>,
     restore: Option<RestoreTsfn>,
+    snapshot_chunk: Option<SnapshotChunkTsfn>,
+    restore_chunk: Option<RestoreChunkTsfn>,
     /// Phase G slice 2 (`CAPABILITY_SYSTEM_PLAN.md`): hard
     /// placement requirements declared at factory time. `None` →
     /// no requirements (daemon runs anywhere). Static — captured
@@ -306,6 +391,18 @@ impl napi::bindgen_prelude::FromNapiValue for DaemonBridgeTsfns {
             None => None,
         };
 
+        let snapshot_chunk_fn: Option<Function<'_, f64, Option<Buffer>>> =
+            obj.get_named_property("snapshotChunk")?;
+        let snapshot_chunk = snapshot_chunk_fn
+            .map(|f| f.build_threadsafe_function().build())
+            .transpose()?;
+        let restore_chunk_fn: Option<
+            Function<'_, StateChunkJs, napi::threadsafe_function::UnknownReturnValue>,
+        > = obj.get_named_property("restoreChunk")?;
+        let restore_chunk = restore_chunk_fn
+            .map(|f| f.build_threadsafe_function().build())
+            .transpose()?;
+
         // Phase G slice 2: read optional capability declarations.
         // Both fields accept the standard `CapabilitySetJs` POJO
         // shape (the same `tags` / `metadata` payload the rest of
@@ -330,6 +427,8 @@ impl napi::bindgen_prelude::FromNapiValue for DaemonBridgeTsfns {
             process,
             snapshot,
             restore,
+            snapshot_chunk,
+            restore_chunk,
             required_capabilities,
             optional_capabilities,
         })
@@ -388,6 +487,30 @@ impl DaemonRuntime {
             inner: Arc::new(sdk_rt),
             factories: Arc::new(DashMap::new()),
         })
+    }
+
+    /// Let daemons with more than 64 MiB of state move to or from this
+    /// node. Call it before `start()`, which announces the limits. Throws
+    /// if they cannot be used, for instance because the module was built
+    /// without the `dataforts` feature.
+    #[napi]
+    pub fn set_migration_limits(&self, limits: MigrationLimitsJs) -> Result<()> {
+        let mut set = MigrationLimits::new();
+        if let Some(bytes) = limits.max_snapshot_bytes {
+            set = set.with_max_snapshot_bytes(daemon_bigint_u64("maxSnapshotBytes", bytes)?);
+        }
+        if let Some(bytes) = limits.max_inflight_bytes {
+            set = set.with_max_inflight_bytes(daemon_bigint_u64("maxInflightBytes", bytes)?);
+        }
+        if let Some(bytes) = limits.max_log_bytes {
+            set = set.with_max_log_bytes(daemon_bigint_u64("maxLogBytes", bytes)?);
+        }
+        if let Some(dir) = limits.chunk_dir {
+            set = set.with_chunk_dir(dir);
+        }
+        self.inner
+            .set_migration_limits(set)
+            .map_err(|e| daemon_err(e.to_string()))
     }
 
     /// Transition to `Ready`. Installs the migration subprotocol
@@ -570,6 +693,10 @@ impl DaemonRuntime {
         snapshot: Option<Function<'_, (), Option<Buffer>>>,
         restore: Option<Function<'_, Buffer, napi::threadsafe_function::UnknownReturnValue>>,
         config: Option<DaemonHostConfigJs>,
+        snapshot_chunk: Option<Function<'_, f64, Option<Buffer>>>,
+        restore_chunk: Option<
+            Function<'_, StateChunkJs, napi::threadsafe_function::UnknownReturnValue>,
+        >,
     ) -> Result<napi::bindgen_prelude::PromiseRaw<'env, DaemonHandle>> {
         // Guard: kind must have been registered. Registration is
         // the TS API's contract for "the target knows about this
@@ -595,6 +722,13 @@ impl DaemonRuntime {
             None => None,
         };
 
+        let snapshot_chunk = snapshot_chunk
+            .map(|f| f.build_threadsafe_function().build())
+            .transpose()?;
+        let restore_chunk = restore_chunk
+            .map(|f| f.build_threadsafe_function().build())
+            .transpose()?;
+
         let sdk_identity = identity.to_sdk_identity();
         let callback_timeout = config
             .as_ref()
@@ -612,6 +746,8 @@ impl DaemonRuntime {
             process: process_tsfn,
             snapshot: snapshot_tsfn,
             restore: restore_tsfn,
+            snapshot_chunk,
+            restore_chunk,
             callback_timeout,
             // Local-spawn path: empty caps. Factory-path daemons
             // pick up declarations from the factory return value.
@@ -716,6 +852,10 @@ impl DaemonRuntime {
         snapshot: Option<Function<'_, (), Option<Buffer>>>,
         restore: Option<Function<'_, Buffer, napi::threadsafe_function::UnknownReturnValue>>,
         config: Option<DaemonHostConfigJs>,
+        snapshot_chunk: Option<Function<'_, f64, Option<Buffer>>>,
+        restore_chunk: Option<
+            Function<'_, StateChunkJs, napi::threadsafe_function::UnknownReturnValue>,
+        >,
     ) -> Result<napi::bindgen_prelude::PromiseRaw<'env, DaemonHandle>> {
         if !self.factories.contains_key(&kind) {
             return Err(daemon_err(format!(
@@ -741,6 +881,13 @@ impl DaemonRuntime {
             None => None,
         };
 
+        let snapshot_chunk = snapshot_chunk
+            .map(|f| f.build_threadsafe_function().build())
+            .transpose()?;
+        let restore_chunk = restore_chunk
+            .map(|f| f.build_threadsafe_function().build())
+            .transpose()?;
+
         let sdk_identity = identity.to_sdk_identity();
         let callback_timeout = config
             .as_ref()
@@ -758,6 +905,8 @@ impl DaemonRuntime {
             process: process_tsfn,
             snapshot: snapshot_tsfn,
             restore: restore_tsfn,
+            snapshot_chunk,
+            restore_chunk,
             callback_timeout,
             // Local-spawn path: empty caps. Factory-path daemons
             // pick up declarations from the factory return value.
@@ -1389,6 +1538,8 @@ struct EventDispatchBridge {
     process: ProcessTsfn,
     snapshot: Option<SnapshotTsfn>,
     restore: Option<RestoreTsfn>,
+    snapshot_chunk: Option<SnapshotChunkTsfn>,
+    restore_chunk: Option<RestoreChunkTsfn>,
     /// Bounded wait applied to every `rx.recv_timeout(...)` below.
     /// See [`DEFAULT_CALLBACK_TIMEOUT_MS`] for why this exists.
     callback_timeout: Duration,
@@ -1510,7 +1661,17 @@ impl MeshDaemon for EventDispatchBridge {
     /// error propagation should rely on [`Self::restore`] round-
     /// trips to catch corrupted state.
     fn snapshot(&self) -> Option<Bytes> {
-        let tsfn = self.snapshot.as_ref()?;
+        let Some(tsfn) = self.snapshot.as_ref() else {
+            // One that only gives its state in pieces.
+            let mut state = Vec::new();
+            return match self.write_snapshot(&mut state) {
+                Ok(written) => written.then(|| state.into()),
+                Err(e) => {
+                    eprintln!("EventDispatchBridge::snapshot: {e}");
+                    None
+                }
+            };
+        };
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<Buffer>>>(1);
         let status = tsfn.call_with_return_value(
             (),
@@ -1560,6 +1721,9 @@ impl MeshDaemon for EventDispatchBridge {
     fn restore(&mut self, state: Bytes) -> std::result::Result<(), CoreDaemonError> {
         let tsfn = match self.restore.as_ref() {
             Some(t) => t,
+            None if self.restore_chunk.is_some() => {
+                return self.restore_from(&mut state.as_ref(), state.len() as u64);
+            }
             None => return Ok(()),
         };
         let buf = Buffer::from(state.as_ref());
@@ -1594,6 +1758,41 @@ impl MeshDaemon for EventDispatchBridge {
                 "JS `restore` threw: {e}"
             ))),
         }
+    }
+
+    /// The JS `snapshotChunk(offset)`, called until it has nothing more.
+    fn write_snapshot(&self, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
+        let Some(tsfn) = self.snapshot_chunk.as_ref() else {
+            return Ok(false);
+        };
+        write_pieces(out, |offset| {
+            let piece = call_and_wait(tsfn, offset as f64, "snapshotChunk", self.callback_timeout);
+            let piece = piece.map_err(std::io::Error::other)?;
+            Ok(piece.map(|piece| Bytes::copy_from_slice(piece.as_ref())))
+        })
+    }
+
+    /// The JS `restoreChunk(piece)`, or without one `restore` with all of the
+    /// state.
+    fn restore_from(
+        &mut self,
+        state: &mut dyn std::io::Read,
+        len: u64,
+    ) -> std::result::Result<(), CoreDaemonError> {
+        let Some(tsfn) = self.restore_chunk.as_ref() else {
+            let state = read_state(state, len)?;
+            return self.restore(state);
+        };
+        restore_pieces(state, |piece, offset| {
+            let piece = StateChunkJs {
+                chunk: Buffer::from(piece),
+                offset: offset as f64,
+                total: len as f64,
+            };
+            call_and_wait(tsfn, piece, "restoreChunk", self.callback_timeout)
+                .map(|_| ())
+                .map_err(CoreDaemonError::RestoreFailed)
+        })
     }
 }
 
@@ -1720,6 +1919,8 @@ fn build_bridge_from_tsfn(factory: Arc<FactoryTsfn>, kind: String) -> Box<dyn Me
             process: tsfns.process,
             snapshot: tsfns.snapshot,
             restore: tsfns.restore,
+            snapshot_chunk: tsfns.snapshot_chunk,
+            restore_chunk: tsfns.restore_chunk,
             callback_timeout: factory_timeout,
             // Phase 6 SDK plan: capabilities declared by the JS
             // factory flow through. None → empty default (run

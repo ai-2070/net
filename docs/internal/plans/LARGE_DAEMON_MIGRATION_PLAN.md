@@ -152,6 +152,11 @@ restored with the state in its place, as before. With a large one it is empty, a
 the state is not in memory. Neither is right, and the runtime logs a warning in
 both cases.
 
+The bindings give and take the state a piece at a time, by offset
+(`snapshotChunk(offset)`, `restoreChunk(...)`), rather than with a stream object of
+each language. That needs no handle that lives only as long as a call. A daemon
+with only these two is asked for its pieces wherever a whole snapshot is needed.
+
 ## Limits
 
 Set with `MigrationLimits`, on `DaemonRuntime::set_migration_limits`.
