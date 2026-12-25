@@ -1006,8 +1006,14 @@ mod tests {
                 Some(1 << 30)
             );
         }
-        assert_eq!(limit_in_tag("net.compute.migration_stream@1"), None);
-        assert_eq!(limit_in_tag("net.compute.max_snapshot@many"), None);
+        assert_eq!(
+            limit_in_tag("net.compute.migration_stream@1", MAX_SNAPSHOT_TAG_PREFIX),
+            None
+        );
+        assert_eq!(
+            limit_in_tag("net.compute.max_snapshot@many", MAX_SNAPSHOT_TAG_PREFIX),
+            None
+        );
     }
 
     #[cfg(feature = "dataforts")]
