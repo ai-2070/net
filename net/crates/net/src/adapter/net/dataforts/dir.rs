@@ -35,9 +35,11 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 
+use super::blob::fetch::{
+    fetch_blob, fetch_chunk_with_retry, BlobSource, MAX_BLOB_CHUNKS_IN_FLIGHT,
+};
 use super::blob::{
     chunk_payload, BlobAdapter, BlobError, BlobRef, ChunkRef, ChunkedPayload, Encoding,
     MeshBlobAdapter, BLOB_CHUNK_SIZE_BYTES,
@@ -99,24 +101,13 @@ const STORE_INFLIGHT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 /// (~4 MB/s on loopback) while many small files ran 16 wide. The
 /// aggregate byte budget still bounds the total, so this only lets a big
 /// file use the parallelism a directory of small files already gets.
-pub const MAX_CHUNKS_IN_FLIGHT_PER_FILE: usize = 8;
+pub const MAX_CHUNKS_IN_FLIGHT_PER_FILE: usize = MAX_BLOB_CHUNKS_IN_FLIGHT;
 
 /// The largest directory manifest [`fetch_dir`] materializes (BLOB-11).
 /// The manifest is fetched whole into memory before it is decoded, so a
 /// reference advertising more is refused before anything is requested.
 /// 64 MiB holds a manifest of several hundred thousand entries.
 pub const MAX_DIR_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
-
-/// How many times a chunk fetch is attempted before the directory fetch
-/// fails. Chunks are content-addressed, so a retry is always safe; it
-/// rides out a holder that gave up on one stream under backpressure.
-/// Only that failure is retried (see [`fetch_chunk_with_retry`]).
-const CHUNK_FETCH_ATTEMPTS: usize = 3;
-
-/// Pause before retrying a chunk whose holder gave up, multiplied by the
-/// attempt number. The holder gave up because it was overloaded, so
-/// asking again at once would only meet the same full window.
-const CHUNK_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Tuning for [`fetch_dir_with`]. `Default` is what [`fetch_dir`] uses.
 #[derive(Debug, Clone, Copy)]
@@ -685,7 +676,7 @@ pub async fn fetch_dir_with(
 ) -> Result<DirStats, DirError> {
     // BLOB-11: bounded before anything is fetched or allocated.
     check_dir_manifest_ref(manifest_ref)?;
-    let manifest_bytes = transfer_fetch_blob(node, source, manifest_ref).await?;
+    let manifest_bytes = fetch_blob(node, BlobSource::Holder(source), manifest_ref).await?;
     let manifest = DirManifest::decode(&manifest_bytes)?;
     check_unique_entry_paths(&manifest.entries)?;
 
@@ -849,7 +840,7 @@ async fn reconstruct_tree(
                             "dir fetch: byte semaphore closed".into(),
                         ))
                     })?;
-                    let bytes = transfer_fetch_blob(&node, source, &blob_ref).await?;
+                    let bytes = fetch_blob(&node, BlobSource::Holder(source), &blob_ref).await?;
                     let len = bytes.len() as u64;
                     // Offload only large writes (T-3); small files write inline.
                     if len > BLOCKING_FS_THRESHOLD {
@@ -1047,36 +1038,6 @@ async fn install_tree(work: PathBuf, dest: PathBuf) -> Result<(), DirError> {
     .map_err(|e| DirError::Io(std::io::Error::other(e)))?
 }
 
-/// Fetch a whole blob (all of its chunks) from `source` over the
-/// transfer transport and return the reassembled bytes. A `Small` blob
-/// is one chunk (its content hash); a `Manifest` is its ordered chunk
-/// list. Each chunk is BLAKE3-verified by `transfer_fetch_chunk`; the
-/// concatenation order is the manifest order.
-async fn transfer_fetch_blob(
-    node: &Arc<MeshNode>,
-    source: u64,
-    blob_ref: &BlobRef,
-) -> Result<bytes::Bytes, DirError> {
-    match blob_ref {
-        BlobRef::Small { hash, .. } => fetch_chunk_with_retry(node, source, *hash).await,
-        BlobRef::Manifest { chunks, .. } => {
-            // BLOB-11: grow with verified bytes. Reserving the advertised
-            // total up front asked the allocator for up to 16 GiB on the
-            // say-so of an unverified reference, before its first chunk
-            // was fetched or checked.
-            let mut buf = BytesMut::with_capacity(initial_blob_capacity(blob_ref.size()));
-            for chunk in chunks {
-                let bytes = fetch_chunk_with_retry(node, source, chunk.hash).await?;
-                buf.put_slice(&bytes);
-            }
-            Ok(buf.freeze())
-        }
-        BlobRef::Tree { .. } => Err(DirError::Blob(BlobError::Backend(
-            "dir transfer: BlobRef::Tree not supported by the directory wrapper".into(),
-        ))),
-    }
-}
-
 /// Refuse a directory-manifest reference that could make the fetch
 /// materialize more than [`MAX_DIR_MANIFEST_BYTES`] (BLOB-11). Bounded by
 /// whichever is larger of the reference's cached total and the sum of its
@@ -1097,43 +1058,6 @@ pub fn check_dir_manifest_ref(manifest_ref: &BlobRef) -> Result<(), DirError> {
         )));
     }
     Ok(())
-}
-
-/// The buffer reserved before a multi-chunk blob's first chunk arrives:
-/// at most one chunk, whatever the reference advertises (BLOB-11).
-fn initial_blob_capacity(advertised: u64) -> usize {
-    advertised.min(BLOB_CHUNK_SIZE_BYTES) as usize
-}
-
-/// Fetch one chunk, attempting it up to [`CHUNK_FETCH_ATTEMPTS`] times
-/// in all. Chunks are content-addressed (BLAKE3-verified on arrival), so
-/// a retry can never produce different bytes.
-///
-/// Only a holder that gave up mid-chunk is retried, after a short
-/// backoff: it has the chunk and was overloaded. Every other failure
-/// fails at once — a `NotFound` or a hash mismatch won't change, and a
-/// holder that went silent has already cost one full idle timeout, so
-/// waiting out two more would only delay the error.
-async fn fetch_chunk_with_retry(
-    node: &Arc<MeshNode>,
-    source: u64,
-    hash: [u8; 32],
-) -> Result<bytes::Bytes, DirError> {
-    let mut attempt = 1;
-    loop {
-        match node.transfer_fetch_chunk(source, hash).await {
-            Ok(bytes) => return Ok(bytes),
-            Err(e)
-                if attempt < CHUNK_FETCH_ATTEMPTS
-                    && super::blob::transfer::is_holder_gave_up(&e) =>
-            {
-                tracing::debug!(error = %e, attempt, "dir fetch: holder gave up on a chunk, retrying");
-                tokio::time::sleep(CHUNK_RETRY_BACKOFF * attempt as u32).await;
-                attempt += 1;
-            }
-            Err(e) => return Err(DirError::Blob(e)),
-        }
-    }
 }
 
 /// Stream a multi-chunk leaf to `path`, with up to
@@ -1186,7 +1110,8 @@ async fn fetch_blob_to_file(
                         "dir fetch: byte semaphore closed".into(),
                     ))
                 })?;
-                let bytes = fetch_chunk_with_retry(&node, source, chunk.hash).await?;
+                let declared = Some(u64::from(chunk.size));
+                let bytes = fetch_chunk_with_retry(&node, source, chunk.hash, declared).await?;
                 Ok::<_, DirError>((bytes, permit))
             }
         })
@@ -1583,17 +1508,10 @@ fn hex(hash: &[u8; 32]) -> String {
 mod tests {
     use super::*;
 
-    /// BLOB-11: an unverified reference's advertised size is never
-    /// reserved up front, and a directory manifest larger than the bound
-    /// is refused before any fetch.
+    /// BLOB-11: a directory manifest larger than the bound is refused
+    /// before any fetch.
     #[tokio::test]
     async fn an_advertised_manifest_size_is_not_trusted_before_verification() {
-        assert_eq!(
-            initial_blob_capacity(16 * 1024 * 1024 * 1024),
-            BLOB_CHUNK_SIZE_BYTES as usize
-        );
-        assert_eq!(initial_blob_capacity(10), 10);
-
         let chunk = ChunkRef {
             hash: [0xB1; 32],
             size: BLOB_CHUNK_SIZE_BYTES as u32,

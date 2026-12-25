@@ -55805,7 +55805,8 @@ impl MeshNode {
         // Our half of the pair's id space (BLOB-01): the holder fetching
         // from us at the same moment cannot pick this id.
         let stream_id = super::dataforts::blob::next_transfer_stream_id_to(self.node_id(), holder);
-        self.transfer_fetch_chunk_on(holder, stream_id, hash).await
+        self.transfer_fetch_chunk_on(holder, stream_id, hash, None)
+            .await
     }
 
     /// Whether the holder a chunk is being fetched from on `stream_id` has
@@ -55819,12 +55820,13 @@ impl MeshNode {
     }
 
     /// [`Self::transfer_fetch_chunk`] on a stream id the caller allocated
-    /// for `holder`.
+    /// for `holder`, refusing a chunk that is not `declared_len` long.
     pub(crate) async fn transfer_fetch_chunk_on(
         self: &Arc<Self>,
         holder: u64,
         stream_id: u64,
         hash: [u8; 32],
+        declared_len: Option<u64>,
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
         use super::dataforts::blob::transfer::{TransferControl, SEND_RETRIES};
         use super::dataforts::blob::BlobError;
@@ -55834,6 +55836,9 @@ impl MeshNode {
         })?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         engine.register_pending(stream_id, holder, hash, tx);
+        if let Some(len) = declared_len {
+            engine.expect_len(stream_id, len);
+        }
         // BLOB-02: the registration is owned by this call however it
         // ends. Cleanup used to run only in the result and timeout arms,
         // so a caller that dropped the future (discovery's 10 s probe
@@ -55947,6 +55952,16 @@ impl MeshNode {
         self: &Arc<Self>,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
+        self.transfer_fetch_chunk_discovered_of(hash, None).await
+    }
+
+    /// [`Self::transfer_fetch_chunk_discovered`], refusing a chunk that is
+    /// not `declared_len` long.
+    pub(crate) async fn transfer_fetch_chunk_discovered_of(
+        self: &Arc<Self>,
+        hash: [u8; 32],
+        declared_len: Option<u64>,
+    ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
         use super::dataforts::blob::BlobError;
 
         let mut candidates: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
@@ -55961,17 +55976,16 @@ impl MeshNode {
         if let Some(at) = known {
             candidates.swap(0, at);
         }
-        let found =
-            super::dataforts::blob::fetch::discover_chunk(self, candidates, known.is_some(), hash)
-                .await;
-        if let Some((holder, bytes)) = found {
-            self.last_blob_holder.store(holder, Ordering::Relaxed);
-            return Ok(bytes);
-        }
-        Err(BlobError::NotFound(format!(
-            "blob transfer: no connected peer served mesh://{}",
-            Self::blob_hex(&hash)
-        )))
+        let (holder, bytes) = super::dataforts::blob::fetch::discover_chunk(
+            self,
+            candidates,
+            known.is_some(),
+            hash,
+            declared_len,
+        )
+        .await?;
+        self.last_blob_holder.store(holder, Ordering::Relaxed);
+        Ok(bytes)
     }
 }
 

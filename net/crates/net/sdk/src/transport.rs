@@ -47,8 +47,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
-use futures::Stream;
+use bytes::Bytes;
+use futures::{Stream, TryStreamExt};
+use net::adapter::net::dataforts::blob::fetch::{self, BlobSource};
 
 use crate::mesh::Mesh;
 
@@ -260,8 +261,9 @@ pub fn serve_blob_transfer_rpc_with_policy(
 /// ordered chunk list, concatenated in manifest order. [`BlobRef::Tree`]
 /// is not supported by this wrapper (use the substrate tree walk).
 ///
-/// Each chunk is fetched over the reliable, fair-scheduled stream
-/// transport; verification is enforced by the substrate, so a hash
+/// Up to eight chunks (32 MiB) are fetched at once, each over the reliable,
+/// fair-scheduled stream transport, and one whose holder gave up under load
+/// is asked for again; verification is enforced by the substrate, so a hash
 /// disagreement surfaces as [`TransferError::HashMismatch`] rather than
 /// returning suspect bytes.
 pub async fn fetch_blob(
@@ -269,102 +271,36 @@ pub async fn fetch_blob(
     source: u64,
     blob_ref: &BlobRef,
 ) -> Result<Bytes, TransferError> {
-    let node = mesh.node();
-    match blob_ref {
-        BlobRef::Small { hash, .. } => Ok(node.transfer_fetch_chunk(source, *hash).await?),
-        BlobRef::Manifest {
-            chunks, total_size, ..
-        } => {
-            let mut buf = BytesMut::with_capacity(initial_blob_capacity(*total_size));
-            for chunk in chunks {
-                let bytes = node.transfer_fetch_chunk(source, chunk.hash).await?;
-                check_chunk_len(chunk.hash, chunk.size, &bytes)?;
-                buf.extend_from_slice(&bytes);
-            }
-            Ok(buf.freeze())
-        }
-        BlobRef::Tree { .. } => Err(TransferError::Substrate(
-            "BlobRef::Tree not supported by the transport wrapper".into(),
-        )),
-    }
-}
-
-/// Refuse a manifest chunk whose verified bytes are not the length the
-/// manifest declares for it.
-///
-/// The transfer verifies each chunk against its hash, not against the
-/// manifest's `ChunkRef::size`, so a structurally valid manifest whose size
-/// claims disagree with the stored content (a one-byte last chunk over
-/// two-byte content) used to come back as a successful fetch of a blob with
-/// a different layout. The core's own manifest fetch already refuses this;
-/// these wrappers now do too (bug audit 2026-11-14 SDKX-01).
-fn check_chunk_len(hash: [u8; 32], declared: u32, bytes: &Bytes) -> Result<(), TransferError> {
-    if bytes.len() as u64 == u64::from(declared) {
-        return Ok(());
-    }
-    Err(TransferError::Substrate(format!(
-        "chunk {} fetched size {} != declared {}",
-        hex32(&hash),
-        bytes.len(),
-        declared
-    )))
-}
-
-/// Initial buffer for a manifest fetch. The manifest's `total_size` is a
-/// CLAIM until the chunks verify: reserving it up front let a fabricated
-/// manifest (up to the 16 GiB decode cap) abort the process before the first
-/// chunk-hash check could fail the fetch (SDK audit 2026-10-11). Reserve at
-/// most 8 MiB and let the buffer grow with verified chunks.
-fn initial_blob_capacity(total_size: u64) -> usize {
-    const MAX_UPFRONT: u64 = 8 * 1024 * 1024;
-    total_size.min(MAX_UPFRONT) as usize
+    Ok(fetch::fetch_blob(mesh.node(), BlobSource::Holder(source), blob_ref).await?)
 }
 
 /// Like [`fetch_blob`], but discovers the holder among connected peers
-/// instead of the caller naming one. Probes peers in turn; the first to
-/// serve the verified bytes wins. Returns [`TransferError::AllPeersFailed`]
+/// instead of the caller naming one. Probes a few peers at a time; the first
+/// to serve the verified bytes wins. Returns [`TransferError::AllPeersFailed`]
 /// if no connected peer has the content.
 ///
-/// Per-chunk discovery is more expensive than a known-source fetch
-/// (each chunk re-probes), so prefer [`fetch_blob`] when the holder is
+/// Discovery is more expensive than a known-source fetch (each chunk starts
+/// with the peer that served the last one, and asks the others if that one
+/// lacks it), so prefer [`fetch_blob`] when the holder is
 /// known (e.g. directory transfer pulls from a single source).
 pub async fn fetch_blob_discovered(
     mesh: &Mesh,
     blob_ref: &BlobRef,
 ) -> Result<Bytes, TransferError> {
-    let node = mesh.node();
-    let discovered = |hash: [u8; 32]| async move {
-        node.transfer_fetch_chunk_discovered(hash)
-            .await
-            .map_err(|e| match e {
-                // Discovery returns NotFound when no peer served it;
-                // re-tag as AllPeersFailed so the caller can distinguish.
-                BlobError::NotFound(m) => TransferError::AllPeersFailed(m),
-                other => other.into(),
-            })
-    };
-    match blob_ref {
-        BlobRef::Small { hash, .. } => discovered(*hash).await,
-        BlobRef::Manifest {
-            chunks, total_size, ..
-        } => {
-            let mut buf = BytesMut::with_capacity(initial_blob_capacity(*total_size));
-            for chunk in chunks {
-                let bytes = discovered(chunk.hash).await?;
-                check_chunk_len(chunk.hash, chunk.size, &bytes)?;
-                buf.extend_from_slice(&bytes);
-            }
-            Ok(buf.freeze())
-        }
-        BlobRef::Tree { .. } => Err(TransferError::Substrate(
-            "BlobRef::Tree not supported by the transport wrapper".into(),
-        )),
-    }
+    fetch::fetch_blob(mesh.node(), BlobSource::AnyPeer, blob_ref)
+        .await
+        .map_err(|e| match e {
+            // Discovery returns NotFound when no peer served it;
+            // re-tag as AllPeersFailed so the caller can distinguish.
+            BlobError::NotFound(m) => TransferError::AllPeersFailed(m),
+            other => other.into(),
+        })
 }
 
 /// Stream a blob from `source` chunk-by-chunk: each yielded item is one
 /// verified chunk's bytes in manifest order, so a large blob is consumed
-/// incrementally without buffering the whole payload in memory.
+/// incrementally without buffering the whole payload in memory. Up to eight
+/// chunks (32 MiB) are fetched ahead of the consumer.
 ///
 /// A [`BlobRef::Small`] yields a single item; a [`BlobRef::Manifest`]
 /// yields one item per chunk. [`BlobRef::Tree`] yields a single
@@ -375,54 +311,8 @@ pub fn fetch_blob_stream(
     source: u64,
     blob_ref: &BlobRef,
 ) -> impl Stream<Item = Result<Bytes, TransferError>> {
-    let node = mesh.node().clone();
-    // Resolve the ordered per-chunk hash list (or a terminal error for
-    // the unsupported Tree case) eagerly, then fetch lazily as the
-    // consumer polls. `unfold` carries the remaining-chunks iterator as
-    // its state so a fetch only happens on demand, and so an error can
-    // be surfaced AND end the stream (a `take_while` would drop the
-    // error item; `then` alone would keep fetching after it).
-    // A manifest chunk carries its declared size, checked like the
-    // buffered fetch does (SDKX-01); a Small reference has no per-chunk
-    // claim.
-    type Item = Result<([u8; 32], Option<u32>), TransferError>;
-    let items: Vec<Item> = match blob_ref {
-        BlobRef::Small { hash, .. } => vec![Ok((*hash, None))],
-        BlobRef::Manifest { chunks, .. } => {
-            chunks.iter().map(|c| Ok((c.hash, Some(c.size)))).collect()
-        }
-        BlobRef::Tree { .. } => vec![Err(TransferError::Substrate(
-            "BlobRef::Tree not supported by the transport wrapper".into(),
-        ))],
-    };
-    futures::stream::unfold(items.into_iter(), move |mut remaining| {
-        let node = node.clone();
-        async move {
-            let next = remaining.next()?; // exhausted → end the stream
-            let out = match next {
-                Ok((hash, declared)) => node
-                    .transfer_fetch_chunk(source, hash)
-                    .await
-                    .map_err(TransferError::from)
-                    .and_then(|bytes| {
-                        if let Some(declared) = declared {
-                            check_chunk_len(hash, declared, &bytes)?;
-                        }
-                        Ok(bytes)
-                    }),
-                Err(e) => Err(e),
-            };
-            // First error terminates the stream after it's surfaced:
-            // once a chunk fails the blob can't be completed, so drop the
-            // rest and fetch nothing further.
-            let rest = if out.is_err() {
-                Vec::<Item>::new().into_iter()
-            } else {
-                remaining
-            };
-            Some((out, rest))
-        }
-    })
+    fetch::fetch_blob_chunks(mesh.node(), BlobSource::Holder(source), blob_ref)
+        .map_err(TransferError::from)
 }
 
 // ── Directory fetch ─────────────────────────────────────────────────
@@ -459,14 +349,6 @@ fn hex32(hash: &[u8; 32]) -> String {
 
 #[cfg(test)]
 mod tests {
-
-    /// SDK audit 2026-10-11: a manifest's claimed size is never reserved
-    /// wholesale before its chunks verify.
-    #[test]
-    fn blob_fetch_never_reserves_a_claimed_16_gib() {
-        assert_eq!(super::initial_blob_capacity(1024), 1024);
-        assert_eq!(super::initial_blob_capacity(16 << 30), 8 * 1024 * 1024);
-    }
 
     use super::*;
 

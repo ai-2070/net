@@ -23,7 +23,8 @@ pub mod conformance;
 pub mod dispatch;
 pub mod erasure;
 pub mod error;
-pub(crate) mod fetch;
+/// Fetching whole blobs from peers.
+pub mod fetch;
 pub mod fs;
 pub mod mesh;
 pub mod metrics;
@@ -112,6 +113,7 @@ pub use dispatch::{
     classify_payload, publish_blob, publish_blob_ref, resolve_payload, EventPayload,
 };
 pub use error::BlobError;
+pub use fetch::{fetch_blob, fetch_blob_chunks, BlobSource, MAX_BLOB_CHUNKS_IN_FLIGHT};
 pub use fs::FileSystemAdapter;
 pub use mesh::{
     store_blob_reader, MeshBlobAdapter, OverflowConfig, RepairReport, DEFAULT_BLOB_HEAT_HALF_LIFE,

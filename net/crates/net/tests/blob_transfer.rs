@@ -263,6 +263,45 @@ async fn silent_peers_do_not_hold_up_discovery() {
     );
 }
 
+/// A whole blob is fetched several chunks at a time and arrives in order,
+/// from a named holder and from whichever peer has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_blob_is_fetched_several_chunks_at_a_time() {
+    use net::adapter::net::dataforts::blob::{fetch_blob, publish_blob_ref, BlobSource};
+
+    let (holder, fetcher) = (build_node().await, build_node().await);
+    handshake(&fetcher, &holder).await;
+    let store = Arc::new(MeshBlobAdapter::new("h", Arc::new(Redex::new())));
+    holder.serve_blob_transfer(store.clone());
+    let engine =
+        fetcher.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("f", Arc::new(Redex::new()))));
+
+    // Every chunk differs, and the last is short.
+    let bytes: Vec<u8> = (0..18u32 * 1024 * 256 + 7)
+        .flat_map(|n| n.to_le_bytes())
+        .collect();
+    let blob_ref = publish_blob_ref(&*store, "mesh://whole", &bytes)
+        .await
+        .expect("publish");
+    assert_eq!(blob_ref.chunks().len(), 5);
+
+    for source in [BlobSource::Holder(holder.node_id()), BlobSource::AnyPeer] {
+        let mut most = 0;
+        let fetch = fetch_blob(&fetcher, source, &blob_ref);
+        tokio::pin!(fetch);
+        let got = loop {
+            tokio::select! {
+                got = &mut fetch => break got,
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                    most = most.max(engine.list_pending().len());
+                }
+            }
+        };
+        assert!(got.expect("fetch") == bytes, "{source:?}: wrong bytes");
+        assert!(most > 1, "{source:?}: {most} chunk at a time");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_fetch_chunk_not_found() {
     let node_a = build_node().await;

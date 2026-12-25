@@ -26,10 +26,9 @@ use pyo3::types::PyBytes;
 
 use net::adapter::net::dataforts::blob::transfer::{TransferControl, TransferHeader};
 use net::adapter::net::dataforts::blob::{
-    is_transfer_stream_id as core_is_transfer_stream_id,
+    fetch_blob as core_fetch_blob, is_transfer_stream_id as core_is_transfer_stream_id,
     next_transfer_stream_id as core_next_transfer_stream_id,
-    transfer_stream_id as core_transfer_stream_id, BlobError as InnerBlobError,
-    BlobRef as InnerBlobRef,
+    transfer_stream_id as core_transfer_stream_id, BlobError as InnerBlobError, BlobSource,
 };
 use net::adapter::net::dataforts::{
     fetch_dir as core_fetch_dir, store_dir as core_store_dir, DirError as InnerDirError,
@@ -202,32 +201,6 @@ fn next_transfer_stream_id() -> u64 {
 
 // ── Node-driven ops ─────────────────────────────────────────────────
 
-/// Reassemble a whole blob (`Small` = one chunk, `Manifest` = ordered
-/// chunk list) from a known `holder` over the transfer transport.
-async fn fetch_blob_bytes(
-    node: &Arc<MeshNode>,
-    holder: u64,
-    blob_ref: &InnerBlobRef,
-) -> Result<Vec<u8>, InnerBlobError> {
-    match blob_ref {
-        InnerBlobRef::Small { hash, .. } => {
-            Ok(node.transfer_fetch_chunk(holder, *hash).await?.to_vec())
-        }
-        InnerBlobRef::Manifest {
-            chunks, total_size, ..
-        } => {
-            let mut buf = Vec::with_capacity(*total_size as usize);
-            for chunk in chunks {
-                buf.extend_from_slice(&node.transfer_fetch_chunk(holder, chunk.hash).await?);
-            }
-            Ok(buf)
-        }
-        InnerBlobRef::Tree { .. } => Err(InnerBlobError::Backend(
-            "transfer: BlobRef::Tree not supported by the transport bindings".into(),
-        )),
-    }
-}
-
 /// Install the blob-transfer engine on `mesh` over `adapter`. Required
 /// before the node can serve chunks OR fetch. Idempotent.
 #[pyfunction]
@@ -250,7 +223,13 @@ fn fetch_blob<'py>(
     let rt = mesh.runtime_arc();
     let blob_ref = blob_ref.as_inner().clone();
     let bytes = py
-        .detach(move || rt.block_on(fetch_blob_bytes(&node, holder_id, &blob_ref)))
+        .detach(move || {
+            rt.block_on(core_fetch_blob(
+                &node,
+                BlobSource::Holder(holder_id),
+                &blob_ref,
+            ))
+        })
         .map_err(map_blob_err)?;
     Ok(PyBytes::new(py, &bytes))
 }
@@ -265,30 +244,8 @@ fn fetch_blob_discovered<'py>(
     let node = mesh.node_arc_clone()?;
     let rt = mesh.runtime_arc();
     let blob_ref = blob_ref.as_inner().clone();
-    // Per-chunk discovery for Small/Manifest; Tree is unsupported here.
-    let result: Result<Vec<u8>, InnerBlobError> = py.detach(move || {
-        rt.block_on(async move {
-            match &blob_ref {
-                InnerBlobRef::Small { hash, .. } => {
-                    Ok(node.transfer_fetch_chunk_discovered(*hash).await?.to_vec())
-                }
-                InnerBlobRef::Manifest {
-                    chunks, total_size, ..
-                } => {
-                    let mut buf = Vec::with_capacity(*total_size as usize);
-                    for chunk in chunks {
-                        buf.extend_from_slice(
-                            &node.transfer_fetch_chunk_discovered(chunk.hash).await?,
-                        );
-                    }
-                    Ok(buf)
-                }
-                InnerBlobRef::Tree { .. } => Err(InnerBlobError::Backend(
-                    "transfer: BlobRef::Tree not supported by the transport bindings".into(),
-                )),
-            }
-        })
-    });
+    let result =
+        py.detach(move || rt.block_on(core_fetch_blob(&node, BlobSource::AnyPeer, &blob_ref)));
     let bytes = result.map_err(map_discovered_blob_err)?;
     Ok(PyBytes::new(py, &bytes))
 }

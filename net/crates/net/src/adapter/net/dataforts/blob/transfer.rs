@@ -239,6 +239,23 @@ pub(crate) fn is_holder_gave_up(e: &BlobError) -> bool {
     matches!(e, BlobError::Backend(msg) if msg == HOLDER_GAVE_UP)
 }
 
+/// The start of a [`length_mismatch`] message. Matched by
+/// [`is_length_mismatch`] only; keep the two together.
+const LENGTH_MISMATCH: &str = "transfer: wrong length: ";
+
+/// The holder's chunk is not as long as the reference to it says.
+fn length_mismatch(hash: &[u8; 32], actual: u64, declared: u64) -> BlobError {
+    BlobError::Backend(format!(
+        "{LENGTH_MISMATCH}chunk {} fetched size {actual} != declared {declared}",
+        super::hex32(hash)
+    ))
+}
+
+/// Whether a fetch failed because of [`length_mismatch`].
+pub(crate) fn is_length_mismatch(e: &BlobError) -> bool {
+    matches!(e, BlobError::Backend(msg) if msg.starts_with(LENGTH_MISMATCH))
+}
+
 /// Outcome of folding one reassembly event. Hoisted to module scope so
 /// both `on_data` (drives the loop) and `process_event` (folds one
 /// event) share it without re-acquiring the DashMap guard across a
@@ -260,6 +277,9 @@ struct PendingInbound {
     /// which exhausts memory at directory scale).
     holder: u64,
     expected_hash: [u8; 32],
+    /// The length the reference to this chunk declares, if it declares one.
+    /// A holder with another length is refused before it sends the bytes.
+    declared_len: Option<u64>,
     /// `None` until the `TransferHeader` lands; then the declared length.
     total_len: Option<u64>,
     buf: Vec<u8>,
@@ -448,6 +468,7 @@ impl BlobTransferEngine {
             PendingInbound {
                 holder,
                 expected_hash,
+                declared_len: None,
                 total_len: None,
                 buf: Vec::new(),
                 next_seq: 0,
@@ -456,6 +477,14 @@ impl BlobTransferEngine {
                 last_progress: std::time::Instant::now(),
             },
         );
+    }
+
+    /// Refuse the pending transfer on `stream_id` if the chunk is not `len`
+    /// bytes long.
+    pub(crate) fn expect_len(&self, stream_id: u64, len: u64) {
+        if let Some(mut pending) = self.pending.get_mut(&stream_id) {
+            pending.declared_len = Some(len);
+        }
     }
 
     /// How long the pending transfer on `stream_id` has gone without a
@@ -662,6 +691,15 @@ impl BlobTransferEngine {
                     ReassembleStep::Fail(BlobError::Backend(format!(
                         "transfer: total_len {total_len} exceeds cap"
                     )))
+                }
+                Ok(TransferHeader::Found { total_len })
+                    if entry.declared_len.is_some_and(|len| len != total_len) =>
+                {
+                    ReassembleStep::Fail(length_mismatch(
+                        &entry.expected_hash,
+                        total_len,
+                        entry.declared_len.unwrap_or(0),
+                    ))
                 }
                 Ok(TransferHeader::Found { total_len }) => {
                     entry.total_len = Some(total_len);
