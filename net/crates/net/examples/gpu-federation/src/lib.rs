@@ -13,6 +13,7 @@
 #[allow(dead_code)]
 #[path = "../../../sdk/examples/gpu_federation/federation.rs"]
 pub mod federation;
+pub mod nodes;
 pub mod server;
 pub mod wait;
 
@@ -31,7 +32,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use federation::{Answer, Federation, InferEvent, InferRequest};
+use federation::{Answer, Federation, InferEvent, InferRequest, Ingress};
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_TOKENS: u32 = 64;
@@ -40,10 +41,24 @@ const MAX_TOKENS: u32 = 32_768;
 const ATTEMPTS: u32 = 5;
 const BACKOFF: Duration = Duration::from_millis(50);
 
+/// The ingress node this endpoint fronts.
+enum Front {
+    /// One of a federation that runs in this process.
+    Of(Arc<Federation>, usize),
+    Alone(Box<Ingress>),
+}
+
+impl Front {
+    fn ingress(&self) -> &Ingress {
+        match self {
+            Self::Of(federation, index) => &federation.ingresses[*index],
+            Self::Alone(ingress) => ingress,
+        }
+    }
+}
+
 struct App {
-    federation: Arc<Federation>,
-    /// Which of the federation's ingress nodes this endpoint fronts.
-    ingress: usize,
+    front: Front,
     models: Vec<String>,
     api_key: String,
 }
@@ -58,13 +73,21 @@ pub fn router(federation: Arc<Federation>, ingress: usize, api_key: String) -> R
         .collect();
     models.sort();
     models.dedup();
+    routes(Front::Of(federation, ingress), models, api_key)
+}
+
+/// [`router`] for an ingress whose sites run elsewhere, offering `models`.
+pub fn router_for(ingress: Ingress, models: Vec<String>, api_key: String) -> Router {
+    routes(Front::Alone(Box::new(ingress)), models, api_key)
+}
+
+fn routes(front: Front, models: Vec<String>, api_key: String) -> Router {
     Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(Arc::new(App {
-            federation,
-            ingress,
+            front,
             models,
             api_key,
         }))
@@ -224,7 +247,9 @@ async fn chat(
 
     // The status line is sent only once a site has started, so a full
     // federation is a clean 503 and not a broken stream.
-    let answer = app.federation.ingresses[app.ingress]
+    let answer = app
+        .front
+        .ingress()
         .open(&chat.model, &request, ATTEMPTS, BACKOFF)
         .await
         .map_err(upstream)?

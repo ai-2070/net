@@ -49,8 +49,55 @@ the model's name and `system_fingerprint`.
   none, so send it nothing else.
 - Set `NET_SERVER_KEY` if the servers want an API key. URLs are plain `http`.
 
-Every Net node still runs in this one process, which reaches the servers over
-HTTP.
+Every Net node runs in this one process, which reaches the servers over HTTP. To
+have Net carry the traffic between machines, read on.
+
+## On separate machines
+
+A site runs next to its server and reaches it on `localhost`, so the server need
+not be open to the network. The ingress runs anywhere that reaches the sites.
+
+1. Build once per operating system with `cargo build --release`. The program is
+   `target/release/net-gpu-ingress`. On Windows, Rust needs the Visual Studio C++
+   build tools.
+
+2. On one machine, create the organization. Give each site the address that the
+   ingress will reach it at, with a free UDP port:
+
+   ```sh
+   net-gpu-ingress init nodes pc-4090=192.168.1.20:7000 pc-4080=192.168.1.21:7000
+   ```
+
+   It writes `pc-4090.json`, `pc-4080.json` and `ingress.json` into `nodes`. **Each
+   file is a secret**: whoever holds it is that node. Copy each to its machine, into
+   a folder only you can read, and delete the original.
+
+3. On each server's machine, start its site. In PowerShell on Windows, the first
+   line opens the port once, as administrator:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "Net site" -Direction Inbound -Protocol UDP -LocalPort 7000 -Action Allow -Profile Private
+   .\net-gpu-ingress.exe site pc-4090.json --model qwen --gpu "RTX 4090" --server http://localhost:8000 Qwen/Qwen3-8B 16
+   ```
+
+4. Start the ingress:
+
+   ```powershell
+   $env:NET_INGRESS_KEY = "local-key"
+   .\net-gpu-ingress.exe ingress ingress.json --model qwen
+   ```
+
+Start them in any order: the ingress keeps dialing, and uses a site once it
+answers. Until then a request gets `502`. Any of them can restart.
+
+- Each node keeps its state in a folder beside its file, such as
+  `pc-4090.state`. Keep the two together.
+- When a machine's address changes, edit it in `ingress.json`. A host name works
+  too.
+- The files are good for 30 days. After that, or to add a site, run `init` into a
+  new folder and replace all of them.
+- If a site is never used, check that its network is set to Private in Windows,
+  and that the port in `ingress.json` is the one it printed.
 
 ## What it does
 
@@ -66,4 +113,4 @@ HTTP.
 - Without `--server` the clusters are simulated: the text is filler and prompt
   tokens are counted as words.
 - One shared key and no TLS. Put it behind your own gateway.
-- The site list is fixed at start.
+- The site list is fixed at start. On separate machines, `init` fixes it.
