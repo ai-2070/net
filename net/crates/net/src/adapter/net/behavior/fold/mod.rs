@@ -414,6 +414,14 @@ impl<K: FoldKind> Fold<K> {
         *self.change_tx.borrow()
     }
 
+    /// [`Self::change_generation`] without the refreshes: what
+    /// [`Self::subscribe_content_changes`] carries. For a cache of
+    /// something computed from the payloads alone.
+    #[inline]
+    pub fn content_generation(&self) -> u64 {
+        *self.content_tx.borrow()
+    }
+
     /// Apply a verified signed announcement to the fold.
     ///
     /// Rejects the wire-format `generation == 0` sentinel, then

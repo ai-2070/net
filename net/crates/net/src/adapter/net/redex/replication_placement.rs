@@ -114,9 +114,9 @@ pub struct MeshReplicaPlacement {
     /// The replica artifact's capabilities: `placement_metadata` as its
     /// metadata, which the colocation and intent axes read.
     artifact_caps: CapabilitySet,
-    /// The set last resolved, and the capability fold's change generation it
-    /// was resolved at. Every input is in the fold, so it stands until the
-    /// fold changes.
+    /// The set last resolved, and the capability fold's content generation it
+    /// was resolved at. Every input is in an announcement's payload, so it
+    /// stands until one of those changes. Keep-alives do not count.
     resolved: parking_lot::Mutex<Option<(u64, Vec<NodeId>)>>,
     /// When to try to advertise again, after the mesh refused.
     retry_at: parking_lot::Mutex<Option<tokio::time::Instant>>,
@@ -191,7 +191,7 @@ impl ReplicaSetResolver for MeshReplicaPlacement {
     fn resolve(&self) -> Vec<NodeId> {
         // Read before resolving: a change that lands meanwhile is then seen
         // as one, next time.
-        let generation = self.mesh.capability_fold().change_generation();
+        let generation = self.mesh.capability_fold().content_generation();
         let mut resolved = self.resolved.lock();
         if let Some((at, set)) = resolved.as_ref() {
             if *at == generation {
@@ -342,8 +342,13 @@ mod tests {
         assert_eq!(resolver.resolve(), resolver.resolve_now());
 
         // With the fold untouched, the answer is the remembered one.
-        let at = mesh.capability_fold().change_generation();
+        let at = mesh.capability_fold().content_generation();
         *resolver.resolved.lock() = Some((at, vec![7]));
+        assert_eq!(resolver.resolve(), vec![7]);
+        // A keep-alive renews an announcement and changes nothing in it.
+        let before = mesh.capability_fold().change_generation();
+        mesh.reannounce_current_capabilities().await.unwrap();
+        assert!(mesh.capability_fold().change_generation() > before);
         assert_eq!(resolver.resolve(), vec![7]);
 
         resolver.withdraw_candidate().await;

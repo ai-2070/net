@@ -55034,6 +55034,12 @@ impl MeshNode {
         self.user_caps.read().clone().unwrap_or_default()
     }
 
+    /// Whether the user-supplied baseline carries `tag`.
+    fn advertises_tag(&self, tag: &Tag) -> bool {
+        let caps = self.user_caps.read();
+        caps.as_ref().is_some_and(|caps| caps.tags.contains(tag))
+    }
+
     /// Advertise that this node holds the causal chain identified
     /// by `origin_hash` up to and including `tip_seq`. Emits the
     /// `causal:<hex>:<tip_seq>` reserved tag and re-broadcasts the
@@ -55115,11 +55121,12 @@ impl MeshNode {
     /// Whether this node's announced capabilities carry the replica-
     /// candidate tag for `channel_id`.
     pub fn advertises_replica_candidate(&self, channel_id: &[u8; 32]) -> bool {
-        let tag = Self::replica_candidate_tag(channel_id);
-        self.user_caps_snapshot()
-            .tags
-            .iter()
-            .any(|t| t.to_string() == tag)
+        // By reference: every channel's resolver asks this every tick, and
+        // each of them has put a tag into the set.
+        let Ok(tag) = Tag::parse(&Self::replica_candidate_tag(channel_id)) else {
+            return false;
+        };
+        self.advertises_tag(&tag)
     }
 
     /// Advertise this node as a replica candidate for `channel_id` and
