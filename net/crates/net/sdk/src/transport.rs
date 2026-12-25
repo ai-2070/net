@@ -102,7 +102,7 @@ pub use net::adapter::net::dataforts::store_blob_reader;
 // (or instead of) reconstructing it — the hook a future directory-sync
 // composition layer builds on.
 pub use net::adapter::net::dataforts::{
-    store_dir, DirEntry, DirManifest, DirStats, EntryKind, DEFAULT_FETCH_CONCURRENCY,
+    hash_dir, store_dir, DirEntry, DirManifest, DirStats, EntryKind, DEFAULT_FETCH_CONCURRENCY,
     DIR_MANIFEST_VERSION,
 };
 // The substrate's directory-error type, surfaced for the `From`

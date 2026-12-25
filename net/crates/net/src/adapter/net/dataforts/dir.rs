@@ -42,7 +42,7 @@ use super::blob::fetch::{
 };
 use super::blob::{
     chunk_payload, BlobAdapter, BlobError, BlobRef, ChunkRef, ChunkedPayload, Encoding,
-    MeshBlobAdapter, BLOB_CHUNK_SIZE_BYTES,
+    MeshBlobAdapter, BLOB_CHUNK_SIZE_BYTES, BLOB_REF_MAX_SIZE,
 };
 use crate::adapter::net::MeshNode;
 
@@ -86,13 +86,10 @@ const BLOCKING_FS_THRESHOLD: u64 = 256 * 1024;
 pub const DEFAULT_INFLIGHT_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
 /// Byte budget for [`store_dir`]. Deliberately NOT
-/// [`DEFAULT_INFLIGHT_BUDGET_BYTES`]: the store reserves at most one chunk
-/// per file (the same [`in_flight_byte_permits`] as the fetch side) but
-/// reads each file WHOLE before chunking it, so this budget bounds how
-/// many large files are resident at once, not their bytes. At 8 MiB that
-/// is two files past the chunk size, as before the fetch budget was
-/// raised; tying the two together let `store_dir` hold four times as many
-/// whole large files in memory.
+/// [`DEFAULT_INFLIGHT_BUDGET_BYTES`]: nothing here waits for the network. A
+/// file reserves its size, or one chunk if it is larger, which is what is
+/// in memory of it at any time. At 8 MiB two files past the chunk size are
+/// read at once.
 const STORE_INFLIGHT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
 /// How many of ONE file's chunks may be in flight at once in
@@ -313,6 +310,83 @@ fn read_and_hash(path: &Path) -> Result<(BlobRef, bytes::Bytes), DirError> {
     Ok((blob_ref, bytes))
 }
 
+/// Run blocking file work on the blocking pool.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, DirError> {
+    let done = tokio::task::spawn_blocking(work).await;
+    Ok(done.map_err(std::io::Error::other)??)
+}
+
+/// [`read_and_hash`] for a file over one chunk, `len` bytes long when it was
+/// listed: it is read, hashed and stored in `adapter`, if there is one, a
+/// chunk at a time. The reference is the same.
+async fn store_large_file(
+    adapter: Option<&MeshBlobAdapter>,
+    path: PathBuf,
+    len: u64,
+) -> Result<BlobRef, DirError> {
+    use std::io::Read as _;
+
+    let check_size = |size: u64| {
+        if size > BLOB_REF_MAX_SIZE {
+            return Err(BlobError::Decode(format!(
+                "file size {size} exceeds cap {BLOB_REF_MAX_SIZE}"
+            )));
+        }
+        Ok(())
+    };
+    check_size(len)?;
+    let mut file = blocking(move || std::fs::File::open(path)).await?;
+    let mut whole = blake3::Hasher::new();
+    let mut chunks: Vec<ChunkRef> = Vec::new();
+    let mut size = 0u64;
+    loop {
+        let read = blocking(move || {
+            let mut bytes = Vec::with_capacity(BLOB_CHUNK_SIZE_BYTES as usize);
+            (&mut file)
+                .take(BLOB_CHUNK_SIZE_BYTES)
+                .read_to_end(&mut bytes)?;
+            whole.update(&bytes);
+            let hash: [u8; 32] = blake3::hash(&bytes).into();
+            Ok((file, whole, hash, bytes::Bytes::from(bytes)))
+        });
+        let (hash, bytes);
+        (file, whole, hash, bytes) = read.await?;
+        if bytes.is_empty() && !chunks.is_empty() {
+            break;
+        }
+        size += bytes.len() as u64;
+        check_size(size)?;
+        if let Some(adapter) = adapter {
+            adapter.store_chunk_prehashed_shared(&hash, &bytes).await?;
+        }
+        chunks.push(ChunkRef {
+            hash,
+            size: bytes.len() as u32,
+        });
+        if (bytes.len() as u64) < BLOB_CHUNK_SIZE_BYTES {
+            break;
+        }
+    }
+    if let Some(adapter) = adapter {
+        adapter.metrics().record_store(size);
+    }
+    let hash: [u8; 32] = whole.finalize().into();
+    let uri = format!("mesh://{}", hex(&hash));
+    // The file may have shrunk since it was listed.
+    if chunks.len() == 1 {
+        return Ok(BlobRef::small(uri, hash, size));
+    }
+    Ok(BlobRef::manifest(uri, Encoding::Replicated, chunks)?)
+}
+
+/// The [`BlobRef`] that [`store_dir`] would return for `root`, without
+/// storing anything.
+pub async fn hash_dir(root: &Path) -> Result<BlobRef, DirError> {
+    store_tree(None, root).await
+}
+
 /// Walk `root` and store every file as content-addressed blob(s) in
 /// `adapter`, returning the [`BlobRef`] of the directory manifest. The
 /// manifest itself is stored as a blob, so the returned `BlobRef` is
@@ -321,7 +395,14 @@ fn read_and_hash(path: &Path) -> Result<(BlobRef, bytes::Bytes), DirError> {
 /// Symlinks are recorded by target (not followed). Empty directories
 /// are recorded. Entries are sorted by path for a deterministic
 /// manifest. Non-regular, non-dir, non-symlink nodes are skipped.
+///
+/// A file is read a chunk at a time, however large it is.
 pub async fn store_dir(adapter: &MeshBlobAdapter, root: &Path) -> Result<BlobRef, DirError> {
+    store_tree(Some(adapter), root).await
+}
+
+/// [`store_dir`], or [`hash_dir`] without an `adapter`.
+async fn store_tree(adapter: Option<&MeshBlobAdapter>, root: &Path) -> Result<BlobRef, DirError> {
     // Directory traversal (`read_dir` + `symlink_metadata`, recursive) is
     // blocking FS — run it on the blocking pool so it doesn't stall an
     // async executor thread at node_modules scale (T-3). Deterministic
@@ -422,14 +503,21 @@ pub async fn store_dir(adapter: &MeshBlobAdapter, root: &Path) -> Result<BlobRef
                         "dir store: byte semaphore closed".into(),
                     ))
                 })?;
-                let (blob_ref, bytes) = if meta.len() > BLOCKING_FS_THRESHOLD {
-                    tokio::task::spawn_blocking(move || read_and_hash(&abs))
-                        .await
-                        .map_err(|e| DirError::Io(std::io::Error::other(e)))??
+                let blob_ref = if meta.len() > BLOB_CHUNK_SIZE_BYTES {
+                    store_large_file(adapter, abs, meta.len()).await?
                 } else {
-                    read_and_hash(&abs)?
+                    let (blob_ref, bytes) = if meta.len() > BLOCKING_FS_THRESHOLD {
+                        tokio::task::spawn_blocking(move || read_and_hash(&abs))
+                            .await
+                            .map_err(|e| DirError::Io(std::io::Error::other(e)))??
+                    } else {
+                        read_and_hash(&abs)?
+                    };
+                    if let Some(adapter) = adapter {
+                        adapter.store_prehashed(&blob_ref, &bytes).await?;
+                    }
+                    blob_ref
                 };
-                adapter.store_prehashed(&blob_ref, &bytes).await?;
                 return Ok(Some(DirEntry {
                     path: rel,
                     kind: EntryKind::File {
@@ -492,7 +580,9 @@ pub async fn store_dir(adapter: &MeshBlobAdapter, root: &Path) -> Result<BlobRef
     let mhash: [u8; 32] = blake3::hash(&manifest_bytes).into();
     let manifest_ref =
         chunked.into_blob_ref(format!("mesh://{}", hex(&mhash)), Encoding::Replicated)?;
-    adapter.store(&manifest_ref, &manifest_bytes).await?;
+    if let Some(adapter) = adapter {
+        adapter.store(&manifest_ref, &manifest_bytes).await?;
+    }
     Ok(manifest_ref)
 }
 
@@ -1507,6 +1597,35 @@ fn hex(hash: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file over one chunk is stored under the reference its bytes have
+    /// when chunked in one piece, and hashing a directory gives the reference
+    /// that storing it does.
+    #[tokio::test]
+    async fn large_files_are_stored_under_the_same_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk = BLOB_CHUNK_SIZE_BYTES as usize;
+        let redex = Arc::new(crate::adapter::net::redex::Redex::new());
+        let adapter = MeshBlobAdapter::new("dir", redex);
+        for (name, len) in [("whole", 2 * chunk), ("part", 2 * chunk + 9)] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let expected = read_and_hash(&path).unwrap().0;
+            let stored = store_large_file(Some(&adapter), path.clone(), len as u64);
+            assert_eq!(stored.await.unwrap(), expected);
+            assert_eq!(adapter.fetch(&expected).await.unwrap(), bytes);
+        }
+        std::fs::write(dir.path().join("small"), b"small").unwrap();
+
+        // One that is no longer over one chunk when it is read.
+        let shrunk = store_large_file(None, dir.path().join("small"), 9 << 20);
+        let small = read_and_hash(&dir.path().join("small")).unwrap().0;
+        assert_eq!(shrunk.await.unwrap(), small);
+
+        let hashed = hash_dir(dir.path()).await.unwrap();
+        assert_eq!(hashed, store_dir(&adapter, dir.path()).await.unwrap());
+    }
 
     /// BLOB-11: a directory manifest larger than the bound is refused
     /// before any fetch.

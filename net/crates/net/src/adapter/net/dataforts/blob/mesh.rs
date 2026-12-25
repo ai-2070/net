@@ -2916,6 +2916,17 @@ impl MeshBlobAdapter {
         self.store_chunk_with_lock(hash, bytes, None).await
     }
 
+    /// [`Self::store_chunk_prehashed`] for bytes that are refcounted, so
+    /// that storing them on disk does not copy them first.
+    pub(crate) async fn store_chunk_prehashed_shared(
+        &self,
+        hash: &[u8; 32],
+        bytes: &Bytes,
+    ) -> Result<(), BlobError> {
+        self.store_chunk_with_lock(hash, bytes, Some(bytes.clone()))
+            .await
+    }
+
     /// Body shared by `store_chunk` (verifying) and
     /// `store_chunk_prehashed` (trusts caller): per-hash lock acquire,
     /// run `store_chunk_locked`, best-effort lock-entry cleanup.
@@ -2967,10 +2978,7 @@ impl MeshBlobAdapter {
         bytes: &Bytes,
     ) -> Result<(), BlobError> {
         match blob {
-            BlobRef::Small { hash, .. } => {
-                self.store_chunk_with_lock(hash, bytes, Some(bytes.clone()))
-                    .await?
-            }
+            BlobRef::Small { hash, .. } => self.store_chunk_prehashed_shared(hash, bytes).await?,
             BlobRef::Manifest { chunks, .. } => self.store_manifest_chunks(chunks, bytes).await?,
             BlobRef::Tree { .. } => return self.store(blob, bytes).await,
         }
@@ -3004,8 +3012,7 @@ impl MeshBlobAdapter {
         }
         let mut futs = futures::stream::iter(items.into_iter().map(
             |(hash, chunk): ([u8; 32], Bytes)| async move {
-                self.store_chunk_with_lock(&hash, &chunk, Some(chunk.clone()))
-                    .await
+                self.store_chunk_prehashed_shared(&hash, &chunk).await
             },
         ))
         .buffer_unordered(MANIFEST_STORE_CONCURRENCY);
