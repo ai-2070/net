@@ -12,6 +12,12 @@
 //! is backpressure too and no grant follows it. Every waiter therefore
 //! keeps its timed backoff, and the signal only ends a wait early.
 //!
+//! A signal wakes one of a stream's waiters, the one that waited longest, and
+//! that one wakes the next when it is done. What a grant frees is mostly room
+//! for one packet or a few, and waking all had each of them try for it. One
+//! that is refused again keeps the signal to itself, and is the last in line
+//! for the next.
+//!
 //! `net-mesh-wire` owns the window but is tokio-free, so this lives in the
 //! core, beside the ingress arms that apply grants and acks.
 
@@ -21,10 +27,17 @@ use std::time::Duration;
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
-use tokio::sync::watch;
+use tokio::sync::Notify;
 
 /// `(session_id, stream_id)`: a window belongs to one session incarnation.
 type Key = (u64, u64);
+
+/// One stream that senders wait on, and how many of them there are.
+#[derive(Default)]
+struct Watched {
+    moved: Arc<Notify>,
+    waiters: usize,
+}
 
 /// The streams some sender is currently waiting on.
 #[derive(Default)]
@@ -33,7 +46,7 @@ pub(super) struct TxProgress {
     /// on the ingress task for every grant — return after one load when
     /// nobody waits, which is the common case.
     waiting: AtomicUsize,
-    streams: DashMap<Key, watch::Sender<()>>,
+    streams: DashMap<Key, Watched>,
 }
 
 impl TxProgress {
@@ -43,11 +56,11 @@ impl TxProgress {
     pub(super) fn watch(self: &Arc<Self>, session_id: u64, stream_id: u64) -> TxProgressWaiter {
         let key = (session_id, stream_id);
         self.waiting.fetch_add(1, Ordering::SeqCst);
-        let rx = self
-            .streams
-            .entry(key)
-            .or_insert_with(|| watch::Sender::new(()))
-            .subscribe();
+        let moved = {
+            let mut watched = self.streams.entry(key).or_default();
+            watched.waiters += 1;
+            Arc::clone(&watched.moved)
+        };
         // Pairs with the fence in `advanced`: either that call sees this
         // waiter, or the retry that follows this call sees the window that
         // call had already moved.
@@ -55,7 +68,7 @@ impl TxProgress {
         TxProgressWaiter {
             progress: Arc::clone(self),
             key,
-            rx: Some(rx),
+            moved,
         }
     }
 
@@ -67,8 +80,9 @@ impl TxProgress {
         if self.waiting.load(Ordering::SeqCst) == 0 {
             return;
         }
-        if let Some(tx) = self.streams.get(&(session_id, stream_id)) {
-            tx.send_replace(());
+        if let Some(watched) = self.streams.get(&(session_id, stream_id)) {
+            // Kept for the next to wait if none is waiting right now.
+            watched.moved.notify_one();
         }
     }
 
@@ -79,17 +93,16 @@ impl TxProgress {
 }
 
 /// One sender's registration; dropping it (a cancelled send included) ends
-/// the watch.
+/// the watch, and wakes the next.
 pub(super) struct TxProgressWaiter {
     progress: Arc<TxProgress>,
     key: Key,
-    /// `None` only inside `Drop`.
-    rx: Option<watch::Receiver<()>>,
+    moved: Arc<Notify>,
 }
 
 impl TxProgressWaiter {
-    /// Wait until the stream's window moves or `limit` passes. `true` when
-    /// it moved.
+    /// Wait until the stream's window has moved and it is this one's turn,
+    /// or `limit` passes. `true` for the former.
     pub(super) async fn wait(&mut self, limit: Duration) -> bool {
         self.wait_until(tokio::time::Instant::now() + limit).await
     }
@@ -97,25 +110,26 @@ impl TxProgressWaiter {
     /// [`Self::wait`] with an absolute limit, so a caller can spend one
     /// backoff step across several wakeups.
     pub(super) async fn wait_until(&mut self, limit: tokio::time::Instant) -> bool {
-        let Some(rx) = self.rx.as_mut() else {
-            return false;
-        };
-        // The sender stays in the map while any receiver exists, so
-        // `changed` cannot report it closed.
-        tokio::time::timeout_at(limit, rx.changed()).await.is_ok()
+        // One that is dropped after the signal reached it hands it on.
+        tokio::time::timeout_at(limit, self.moved.notified())
+            .await
+            .is_ok()
     }
 }
 
 impl Drop for TxProgressWaiter {
     fn drop(&mut self) {
-        // The receiver goes first, so the last waiter out sees a count of
-        // zero. Checked under the entry's lock, which `watch` also takes: a
-        // new waiter either subscribed before this (and the entry stays) or
-        // inserts a fresh one after it.
-        drop(self.rx.take());
-        if let Entry::Occupied(entry) = self.progress.streams.entry(self.key) {
-            if entry.get().receiver_count() == 0 {
+        // Counted under the entry's lock, which `watch` also takes: a new
+        // waiter either joined before this (and the entry stays) or inserts a
+        // fresh one after it.
+        if let Entry::Occupied(mut entry) = self.progress.streams.entry(self.key) {
+            entry.get_mut().waiters -= 1;
+            if entry.get().waiters == 0 {
                 entry.remove();
+            } else {
+                // Its send went through, or it gave up: either way what is
+                // left of the window is the next one's to try.
+                entry.get().moved.notify_one();
             }
         }
         self.progress.waiting.fetch_sub(1, Ordering::SeqCst);
@@ -216,13 +230,60 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn every_waiter_on_a_stream_wakes() {
+    async fn waiters_on_a_stream_wake_in_turn() {
         let progress = Arc::new(TxProgress::default());
         let mut a = progress.watch(1, 2);
         let mut b = progress.watch(1, 2);
         progress.advanced(1, 2);
         assert!(a.wait(LONG).await);
+        let short = Duration::from_millis(5);
+        assert!(!b.wait(short).await, "a has not tried yet");
+        drop(a);
         assert!(b.wait(LONG).await);
+    }
+
+    /// Each window update has the refused senders try once between them, not
+    /// once each, and one that opens the window for all is passed along.
+    #[tokio::test(start_paused = true)]
+    async fn a_window_update_does_not_wake_every_waiter() {
+        const SENDERS: usize = 64;
+        let progress = Arc::new(TxProgress::default());
+        let room = Arc::new(AtomicUsize::new(0));
+        let tries = Arc::new(AtomicUsize::new(0));
+        let senders: Vec<_> = (0..SENDERS)
+            .map(|_| {
+                let mut waiter = progress.watch(1, 2);
+                let (room, tries) = (Arc::clone(&room), Arc::clone(&tries));
+                tokio::spawn(async move {
+                    loop {
+                        assert!(waiter.wait(LONG).await, "forgotten");
+                        tries.fetch_add(1, Ordering::SeqCst);
+                        let took = room
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                        if took.is_ok() {
+                            return;
+                        }
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..SENDERS / 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            room.fetch_add(1, Ordering::SeqCst);
+            progress.advanced(1, 2);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let tried = tries.load(Ordering::SeqCst);
+        assert!(
+            tried <= SENDERS,
+            "{tried} tries for {} packets",
+            SENDERS / 2
+        );
+        room.fetch_add(SENDERS / 2, Ordering::SeqCst);
+        progress.advanced(1, 2);
+        for sender in senders {
+            sender.await.unwrap();
+        }
     }
 
     /// Nothing is left behind, and one waiter leaving does not end the

@@ -348,6 +348,9 @@ impl PyRedex {
     /// must have called `enable_replication(mesh)` first; otherwise
     /// the call raises `RedexError`. See `CONFIG_REPLICATION.md`
     /// for the full operator surface.
+    ///
+    /// Opening a persistent file reads and checks what is on disk; the
+    /// GIL is released meanwhile.
     #[pyo3(signature = (
         name,
         *,
@@ -371,6 +374,7 @@ impl PyRedex {
     #[allow(clippy::too_many_arguments)]
     fn open_file(
         &self,
+        py: Python<'_>,
         name: &str,
         persistent: bool,
         fsync_every_n: Option<u64>,
@@ -481,10 +485,11 @@ impl PyRedex {
         // Opening can spawn: a replicated channel's runtime, or an
         // interval fsync task. The Python thread has no reactor.
         let runtime = self.spawn_runtime()?;
-        let _enter = runtime.enter();
-        let file = self
-            .inner
-            .open_file(&channel, cfg)
+        let file = py
+            .detach(|| {
+                let _enter = runtime.enter();
+                self.inner.open_file(&channel, cfg)
+            })
             .map_err(|e| RedexError::new_err(format!("open_file: {}", e)))?;
         Ok(PyRedexFile {
             inner: Arc::new(file),

@@ -296,7 +296,11 @@ impl HeatRegistry {
         let mut out = Vec::new();
         for (channel, counter) in self.counters.iter_mut() {
             counter.decay_to(now);
-            let decision = super::should_emit_heat(counter.rate, counter.last_emitted, policy);
+            let decision = super::policy::withdraw_unshown(
+                super::should_emit_heat(counter.rate, counter.last_emitted, policy),
+                policy.normalize_rate_for_wire(counter.rate),
+                counter.last_emitted,
+            );
             // D-17: candidate/commit split. Pre-fix `tick` mutated
             // `last_emitted` inline, before the async sink had
             // confirmed the announcement. One transient sink error
@@ -582,7 +586,12 @@ impl BlobHeatRegistry {
                 // computes against the durable state cleanly.
                 continue;
             }
-            let decision = super::should_emit_heat(counter.rate, counter.last_emitted, policy);
+            // A blob's heat goes out as it is, a chain's normalized.
+            let decision = super::policy::withdraw_unshown(
+                super::should_emit_heat(counter.rate, counter.last_emitted, policy),
+                counter.rate,
+                counter.last_emitted,
+            );
             // D-17 candidate/commit split: see `HeatRegistry::tick`
             // for the rationale. `last_emitted` mutates only after
             // the sink confirms via `commit_emissions`.
@@ -919,6 +928,45 @@ mod tests {
         let emissions = r.tick(&policy, later);
         assert_eq!(emissions.len(), 1);
         assert_eq!(emissions[0].1, HeatEmission::Withdraw);
+    }
+
+    /// Something read once is announced, cools through the rates the tag can
+    /// show, and is withdrawn once. Halving on towards zero, which takes
+    /// about a day at the default half-life, is not announced.
+    #[test]
+    fn cooling_heat_is_withdrawn_when_the_tag_would_read_zero() {
+        let base = t0();
+        let half_life = Duration::from_secs(60);
+        let policy = super::super::DataGravityPolicy::default();
+        let mut chains = HeatRegistry::new();
+        let mut blobs = BlobHeatRegistry::new();
+        chains.entry_mut(channel(1), half_life, base).bump(base);
+        blobs.entry_mut(hash(1), half_life, base).bump(base);
+
+        let (mut chain, mut blob) = (Vec::new(), Vec::new());
+        for minute in 0..100 {
+            let now = base + half_life * minute;
+            let emissions = chains.tick(&policy, now);
+            chains.commit_emissions(&emissions);
+            chain.extend(emissions.into_iter().map(|(_, emission)| emission));
+            let emissions = blobs.tick(&policy, now);
+            blobs.commit_emissions(&emissions);
+            blob.extend(emissions.into_iter().map(|(_, emission)| emission));
+        }
+        for (what, sent) in [("chain", &chain), ("blob", &blob)] {
+            assert!(sent.len() <= 9, "{what}: {sent:?}");
+            let withdrawals = sent.iter().filter(|e| **e == HeatEmission::Withdraw);
+            assert_eq!(withdrawals.count(), 1, "{what}: {sent:?}");
+            assert_eq!(sent.last(), Some(&HeatEmission::Withdraw), "{what}");
+        }
+
+        // Read again, it is announced again.
+        let later = base + half_life * 101;
+        chains.entry_mut(channel(1), half_life, later).bump(later);
+        assert!(matches!(
+            chains.tick(&policy, later)[..],
+            [(_, HeatEmission::Emit { .. })]
+        ));
     }
 
     #[test]

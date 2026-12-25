@@ -1086,6 +1086,13 @@ func WatchTools(
 		return nil, nil, nil, parseRpcError(readCError(openErr))
 	}
 
+	// The watcher goroutine holds the place until it ends.
+	if err := waitingStreams.enter(); err != nil {
+		C.net_rpc_watch_tools_close(wh)
+		C.net_rpc_watch_tools_free(wh)
+		return nil, nil, nil, err
+	}
+
 	changeCh := make(chan ToolListChange, 16)
 	errCh := make(chan error, 4)
 	// Closed by the watcher goroutine once it stops touching `wh`.
@@ -1114,6 +1121,7 @@ func WatchTools(
 
 	go func() {
 		defer close(watcherDone)
+		defer waitingStreams.leave()
 		defer close(changeCh)
 		defer close(errCh)
 		for {

@@ -2096,7 +2096,9 @@ int net_mesh_blob_adapter_store(
 /* Mint a content address for `data` (BLAKE3), store it through the
  * adapter, and write the encoded BlobRef to (*out_ref, *out_ref_len) for
  * the caller to free via net_blob_free_buffer. This is the producer
- * half: net_mesh_blob_adapter_store needs an already-encoded ref. */
+ * half: net_mesh_blob_adapter_store needs an already-encoded ref.
+ * Over 16 MiB, the most a peer can fetch as one chunk, the ref is a
+ * manifest of 4 MiB chunks, for which net_blob_ref_hash fails. */
 int net_mesh_blob_adapter_publish(
     const net_mesh_blob_adapter_t* handle,
     const uint8_t* uri_ptr,

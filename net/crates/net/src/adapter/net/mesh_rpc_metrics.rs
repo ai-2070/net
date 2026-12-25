@@ -130,6 +130,11 @@ pub struct ServiceMetricsAtomic {
     /// BEFORE capability admission, response-cache mutation, or fold execution,
     /// so the fold never runs under an origin the packet did not authenticate.
     pub packet_origin_mismatch_dropped_total: AtomicU64,
+    /// Inbound frames dropped because the service's queue was full. The
+    /// transport had acknowledged them, so nothing resends them: a REQUEST
+    /// is answered `Backpressure`, and any other frame leaves a gap in its
+    /// call.
+    pub inbound_queue_full_total: AtomicU64,
 }
 
 impl ServiceMetricsAtomic {
@@ -155,6 +160,7 @@ impl ServiceMetricsAtomic {
             capability_denied_total: AtomicU64::new(0),
             relayed_flow_controlled_rejected_total: AtomicU64::new(0),
             packet_origin_mismatch_dropped_total: AtomicU64::new(0),
+            inbound_queue_full_total: AtomicU64::new(0),
         }
     }
 
@@ -358,6 +364,7 @@ impl RpcMetricsRegistry {
                 packet_origin_mismatch_dropped_total: m
                     .packet_origin_mismatch_dropped_total
                     .load(Ordering::Relaxed),
+                inbound_queue_full_total: m.inbound_queue_full_total.load(Ordering::Relaxed),
             });
         }
         services.sort_by(|a, b| a.service.cmp(&b.service));
@@ -463,6 +470,10 @@ pub struct ServiceMetrics {
     /// packet origin != the payload (EventMeta) origin (a forged payload
     /// origin). Dropped before capability admission, cache mutation, or fold.
     pub packet_origin_mismatch_dropped_total: u64,
+    /// Inbound frames dropped because the service's queue was full. A
+    /// REQUEST among them was answered `Backpressure`; any other frame left
+    /// a gap in its call.
+    pub inbound_queue_full_total: u64,
 }
 
 impl RpcMetricsSnapshot {
@@ -716,6 +727,20 @@ impl RpcMetricsSnapshot {
                 "nrpc_packet_origin_mismatch_dropped_total{{service=\"{}\"}} {}",
                 escape_label(&s.service),
                 s.packet_origin_mismatch_dropped_total
+            );
+        }
+
+        // inbound_queue_full_total — frames dropped at a full service queue.
+        out.push_str(
+            "# HELP nrpc_inbound_queue_full_total Inbound frames dropped because the service's queue was full.\n",
+        );
+        out.push_str("# TYPE nrpc_inbound_queue_full_total counter\n");
+        for s in &self.services {
+            let _ = writeln!(
+                out,
+                "nrpc_inbound_queue_full_total{{service=\"{}\"}} {}",
+                escape_label(&s.service),
+                s.inbound_queue_full_total
             );
         }
 
@@ -1036,6 +1061,7 @@ mod tests {
         let m = r.for_service("upload");
         m.packet_origin_mismatch_dropped_total
             .fetch_add(5, Ordering::Relaxed);
+        m.inbound_queue_full_total.fetch_add(6, Ordering::Relaxed);
         let snap = r.snapshot();
         assert_eq!(snap.services[0].packet_origin_mismatch_dropped_total, 5);
         let txt = snap.prometheus_text();
@@ -1043,6 +1069,8 @@ mod tests {
             txt.contains("nrpc_packet_origin_mismatch_dropped_total{service=\"upload\"} 5"),
             "prometheus output must surface the counter; got:\n{txt}",
         );
+        assert_eq!(snap.services[0].inbound_queue_full_total, 6);
+        assert!(txt.contains("nrpc_inbound_queue_full_total{service=\"upload\"} 6"));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_rpc::{CallOptionsTyped, Codec, RpcError};
-use net_sdk::mesh_rpc_resilience::{default_retryable, RetryPolicy};
+use net_sdk::mesh_rpc_resilience::{default_breaker_failure, default_retryable, RetryPolicy};
 use serde::{Deserialize, Serialize};
 
 async fn two_meshes(psk: &[u8; 32]) -> (Mesh, Mesh, std::net::SocketAddr) {
@@ -336,6 +336,55 @@ async fn codec_decode_failure_is_not_retried() {
     );
 }
 
+/// Every attempt shares the call's deadline, so none starts past it: the
+/// provider that was too slow once is not asked twice more. Failure-mode audit
+/// issue 137.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passed_deadline_is_not_retried() {
+    use net_sdk::mesh_rpc::{
+        CallOptions, RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload, RpcStatus,
+    };
+    struct Slow(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl RpcHandler for Slow {
+        async fn call(&self, _ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(RpcResponsePayload {
+                status: RpcStatus::Ok,
+                headers: vec![],
+                body: Default::default(),
+            })
+        }
+    }
+    let psk = [0x42u8; 32];
+    let (caller, server, addr_server) = two_meshes(&psk).await;
+    handshake(&caller, &server, addr_server).await;
+    let started = Arc::new(AtomicUsize::new(0));
+    let _serve = server
+        .serve_rpc("slow", Arc::new(Slow(Arc::clone(&started))))
+        .expect("serve_rpc");
+    let error = caller
+        .call_with_retry(
+            server.inner().node_id(),
+            "slow",
+            bytes::Bytes::new(),
+            CallOptions {
+                deadline: Some(std::time::Instant::now() + Duration::from_millis(400)),
+                ..Default::default()
+            },
+            &RetryPolicy {
+                initial_backoff: Duration::from_millis(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("the handler outlasts the deadline");
+    assert!(matches!(error, RpcError::Timeout { .. }), "{error:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(started.load(Ordering::SeqCst), 1, "handler starts");
+}
+
 /// `default_retryable` correctly classifies each `RpcError` shape.
 #[test]
 fn default_retryable_classifies_canonical_errors() {
@@ -396,4 +445,13 @@ fn default_retryable_classifies_canonical_errors() {
         direction: net_sdk::mesh_rpc::CodecDirection::Decode,
         message: "trailing garbage".into(),
     }));
+    // The handler ran and only its reply was lost: calling again runs it
+    // again. It still says something about the provider's health.
+    let reply_lost = RpcError::ServerError {
+        status: RpcStatus::Backpressure.to_wire(),
+        message: String::new(),
+        headers: vec![("nrpc-handler-ran".into(), b"1".to_vec())],
+    };
+    assert!(!default_retryable(&reply_lost));
+    assert!(default_breaker_failure(&reply_lost));
 }
