@@ -3084,16 +3084,16 @@ impl MeshBlobAdapter {
     /// Operator-driven Reed-Solomon repair sweep over the chunks
     /// reachable from `blob_ref`. Walks the manifest tree,
     /// inspects each `ErasureLeaf` stripe, and for any RS stripe
-    /// that has at least one missing data chunk:
+    /// that has at least one missing chunk, data or parity:
     ///
     /// 1. Fetch every surviving chunk (data + parity) of the
     ///    stripe.
     /// 2. If `>= k` shards survive, run RS reconstruction.
-    /// 3. Re-store each previously-missing data chunk under its
+    /// 3. Re-store each previously-missing chunk under its
     ///    original content-addressed hash.
     ///
-    /// Stripes that are already healthy (every data chunk present)
-    /// are skipped without I/O on the parity side. Stripes that
+    /// Stripes that are already healthy (every chunk present)
+    /// are read and left alone. Stripes that
     /// have fewer than `k` survivors are counted as unrecoverable
     /// — `repair_blob` does NOT error on unrecoverable stripes;
     /// it records them in the report so the operator can take
@@ -3296,7 +3296,7 @@ impl MeshBlobAdapter {
         // treated as missing (the substrate refuses to feed
         // corrupt data into the reconstruction matrix).
         let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total);
-        let mut missing_data_indices: Vec<usize> = Vec::new();
+        let mut missing: Vec<usize> = Vec::new();
         let mut surviving = 0usize;
         for (i, chunk) in stripe.chunks.iter().enumerate() {
             match self.fetch_chunk(&chunk.hash).await {
@@ -3317,21 +3317,16 @@ impl MeshBlobAdapter {
                     }
                     // Hash mismatch — treat as missing.
                     shards.push(None);
-                    if i < k_usize {
-                        missing_data_indices.push(i);
-                    }
+                    missing.push(i);
                 }
                 Err(_) => {
                     shards.push(None);
-                    if i < k_usize {
-                        missing_data_indices.push(i);
-                    }
+                    missing.push(i);
                 }
             }
         }
 
-        if missing_data_indices.is_empty() {
-            // Healthy stripe — no data chunks missing.
+        if missing.is_empty() {
             report.stripes_already_healthy = report.stripes_already_healthy.saturating_add(1);
             return Ok(());
         }
@@ -3371,7 +3366,7 @@ impl MeshBlobAdapter {
 
         // Encoder construction + reconstruction failures are
         // structural problems with the stripe (e.g. RsParams the
-        // backend rejects, or reconstruct_data refusing because of
+        // backend rejects, or reconstruct refusing because of
         // a malformed shard set). Treat as unrecoverable so a
         // single broken stripe doesn't abort the whole blob.
         let encoder = match self.get_or_build_rs_encoder(k, m) {
@@ -3385,27 +3380,27 @@ impl MeshBlobAdapter {
                 return Ok(());
             }
         };
-        if let Err(e) = encoder.reconstruct_data(&mut shards) {
+        if let Err(e) = encoder.reconstruct(&mut shards) {
             tracing::warn!(
                 error = ?e,
-                "repair: reconstruct_data failed — recording stripe as unrecoverable",
+                "repair: reconstruct failed — recording stripe as unrecoverable",
             );
             report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
             return Ok(());
         }
 
-        // Re-store every missing data shard under its original
+        // Re-store every missing shard under its original
         // content-addressed hash. The reconstructed bytes are
         // padded to shard_len; trim to the chunk's pre-padding
         // logical size before persisting so the on-disk byte
         // count matches what the original store path wrote.
         let mut chunks_restored = 0u64;
-        for &idx in &missing_data_indices {
+        for &idx in &missing {
             let chunk_ref = &stripe.chunks[idx];
             let Some(bytes) = shards[idx].as_ref() else {
                 tracing::warn!(
                     idx,
-                    "repair: data shard still missing post-reconstruct — recording stripe as unrecoverable",
+                    "repair: shard still missing post-reconstruct — recording stripe as unrecoverable",
                 );
                 report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
                 return Ok(());
@@ -3466,16 +3461,16 @@ pub struct RepairReport {
     /// Total RS stripes inspected (sum of the disjoint outcome
     /// counts below).
     pub stripes_walked: u64,
-    /// Stripes that already had every data chunk present — no
-    /// reconstruction needed, no I/O on the parity side.
+    /// Stripes that already had every chunk present, data and
+    /// parity — no reconstruction needed.
     pub stripes_already_healthy: u64,
-    /// Stripes that had at least one missing data chunk AND
-    /// enough survivors (>= k) to reconstruct. Re-storing the
-    /// missing data succeeded.
+    /// Stripes that had at least one missing chunk, data or
+    /// parity, AND enough survivors (>= k) to reconstruct.
+    /// Re-storing what was missing succeeded.
     pub stripes_repaired: u64,
-    /// Sum of data chunks re-stored across `stripes_repaired`.
-    /// Equals total missing-data-chunk count across recoverable
-    /// stripes.
+    /// Sum of chunks re-stored across `stripes_repaired`, data and
+    /// parity. Equals the total missing-chunk count across
+    /// recoverable stripes.
     pub chunks_restored: u64,
     /// Stripes where fewer than `k` shards survive — repair is
     /// fundamentally impossible without operator action (restore
@@ -7320,6 +7315,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fetched, payload);
+    }
+
+    /// The chunks of the one stripe `blob_ref` consists of.
+    async fn only_stripe(
+        adapter: &MeshBlobAdapter,
+        blob_ref: &BlobRef,
+    ) -> super::super::blob_tree::StripeBlock {
+        let mut hash = *blob_ref.tree_root_hash().unwrap();
+        loop {
+            let bytes = adapter.fetch_chunk(&hash).await.unwrap();
+            match TreeNode::decode(&bytes).unwrap() {
+                TreeNode::Internal { children } => hash = children[0].0,
+                TreeNode::ErasureLeaf { mut stripes } => {
+                    assert_eq!(stripes.len(), 1);
+                    return stripes.remove(0);
+                }
+                TreeNode::Leaf { .. } => panic!("RS path should not emit Leaf nodes"),
+            }
+        }
+    }
+
+    /// A stripe that lost its parity reads fine but has nothing left to
+    /// lose: repair restores the parity, alone or together with data.
+    #[tokio::test]
+    async fn repair_blob_restores_missing_parity() {
+        let adapter = make_adapter();
+        let chunk_size: u32 = 4 * 1024;
+        // The last chunk is short, so its shard is padded.
+        let payload = deterministic_bytes(0xF7, chunk_size as usize * 4 - 100);
+        let blob_ref = adapter
+            .store_stream_tree_rs_internal(
+                stream_one(payload.clone()),
+                ChunkingStrategy::Fixed { size: chunk_size },
+                super::super::erasure::RsParams { k: 4, m: 2 },
+            )
+            .await
+            .unwrap();
+        let stripe = only_stripe(&adapter, &blob_ref).await;
+
+        for lost in [[4, 5], [0, 5], [2, 3]] {
+            for idx in lost {
+                adapter
+                    .delete_chunk(&stripe.chunks[idx].hash)
+                    .await
+                    .unwrap();
+            }
+            let report = adapter.repair_blob(&blob_ref).await.unwrap();
+            assert_eq!(report.stripes_repaired, 1, "lost {lost:?}");
+            assert_eq!(report.chunks_restored, 2, "lost {lost:?}");
+            for chunk in &stripe.chunks {
+                let bytes = adapter.fetch_chunk(&chunk.hash).await.unwrap();
+                assert_eq!(bytes.len(), chunk.size as usize);
+            }
+            let again = adapter.repair_blob(&blob_ref).await.unwrap();
+            assert_eq!(again.stripes_already_healthy, 1);
+        }
     }
 
     /// Repair on an already-healthy RS blob is a no-op: every
