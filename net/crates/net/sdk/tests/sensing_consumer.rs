@@ -721,12 +721,10 @@ fn try_acquire_local_interest(node: &Arc<MeshNode>, provider: u64) -> Option<Sen
 /// exact-provider acquisition meets the production `NodeAtCapacity` refusal.
 fn fill_sensing_capacity(node: &Arc<MeshNode>) -> Vec<SensingLeaseTicket> {
     let mut tickets = Vec::new();
-    for provider in 1..=512u64 {
-        match try_acquire_local_interest(node, u64::MAX - provider) {
-            Some(ticket) => tickets.push(ticket),
-            // Capacity reached: that is the point.
-            None => break,
-        }
+    // To the refusal, whatever the bound is: a count that stops short of it
+    // leaves room, and then nothing here is refused.
+    while let Some(ticket) = try_acquire_local_interest(node, u64::MAX - 1 - tickets.len() as u64) {
+        tickets.push(ticket);
     }
     assert!(
         !tickets.is_empty(),
