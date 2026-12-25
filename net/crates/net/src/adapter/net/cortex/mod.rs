@@ -18,6 +18,7 @@
 //! - **CortEX / NetDB** (outside this crate) query that state.
 
 mod adapter;
+mod change_log;
 #[cfg(feature = "cortex")]
 mod checkpoint;
 #[cfg(feature = "cortex")]

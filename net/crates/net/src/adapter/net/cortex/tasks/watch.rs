@@ -145,9 +145,9 @@ impl TasksWatcher {
             spec.order_by = Some(OrderBy::IdAsc);
         }
 
-        let initial = {
+        let (initial, mut seen) = {
             let guard = state.read();
-            spec.execute(&guard)
+            (spec.execute(&guard), guard.changes.count())
         };
         let (tx, rx) = watch::channel(initial.clone());
 
@@ -176,11 +176,17 @@ impl TasksWatcher {
                                 break;
                             }
                         }
+                        // The query runs over the whole store, so only
+                        // for a change that can alter its result.
                         let current = {
                             let guard = state.read();
-                            spec.execute(&guard)
+                            let matches = |id| guard.tasks.get(&id).is_some_and(|row| spec.matches(row));
+                            let shown = last.iter().map(|row| row.id);
+                            let affected = guard.changes.affects(seen, matches, shown);
+                            seen = guard.changes.count();
+                            affected.then(|| spec.execute(&guard))
                         };
-                        if current != last {
+                        if let Some(current) = current.filter(|current| *current != last) {
                             if tx.send(current.clone()).is_err() {
                                 return;
                             }
@@ -202,6 +208,76 @@ impl TasksWatcher {
 mod tests {
     use super::*;
 
+    /// Audit issue 149. Whenever the change log says that a query need not
+    /// run again, running it gives what it gave before, for every order and
+    /// with rows past the limit; and it does say so.
+    #[test]
+    fn a_skipped_query_would_have_changed_nothing() {
+        let mut state = TasksState::new();
+        let orders = [
+            OrderBy::IdAsc,
+            OrderBy::IdDesc,
+            OrderBy::UpdatedAsc,
+            OrderBy::CreatedDesc,
+        ];
+        let mut watchers: Vec<_> = (0..16u64)
+            .map(|i| {
+                let spec = TasksFilterSpec {
+                    status: (i % 2 == 0).then_some(TaskStatus::Pending),
+                    id_in: (i % 3 == 0).then(|| (i..i + 6).collect()),
+                    created_after_ns: (i % 5 == 0).then_some(500),
+                    order_by: Some(orders[i as usize % 4]),
+                    limit: (i % 4 != 1).then_some(3),
+                    ..Default::default()
+                };
+                (spec, 0u64, Vec::new())
+            })
+            .collect();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut skipped = 0;
+        for now in 0..2_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let id = (rng >> 8) % 24;
+            state.changes.note(id);
+            match rng % 4 {
+                0 => drop(state.tasks.remove(&id)),
+                1 => {
+                    if let Some(task) = state.tasks.get_mut(&id) {
+                        task.status = TaskStatus::Completed;
+                        task.updated_ns = now;
+                    }
+                }
+                _ => {
+                    let task = Task {
+                        id,
+                        title: String::new(),
+                        status: TaskStatus::Pending,
+                        created_ns: now,
+                        updated_ns: now,
+                    };
+                    state.tasks.insert(id, task);
+                }
+            }
+            for (i, (spec, seen, last)) in watchers.iter_mut().enumerate() {
+                // Some watchers see several changes at a time.
+                if now % (1 + i as u64 % 3) != 0 {
+                    continue;
+                }
+                let matches = |id| state.tasks.get(&id).is_some_and(|t| spec.matches(t));
+                let shown = last.iter().map(|t: &Task| t.id);
+                let affected = state.changes.affects(*seen, matches, shown);
+                let current = spec.execute(&state);
+                assert!(affected || current == *last, "watcher {i} at {now}");
+                skipped += usize::from(!affected);
+                *seen = state.changes.count();
+                *last = current;
+            }
+        }
+        assert!(skipped > 5_000, "skipped {skipped}");
+    }
+
     /// PERF_AUDIT §5.6 regression — mirror of
     /// `memories::watch::tests::burst_drain_hitting_end_of_stream_still_delivers_final_state`;
     /// see that test for the full rationale. The tasks watcher's
@@ -216,6 +292,7 @@ mod tests {
 
         // Mutate state AFTER `stream()` computed the initial
         // (empty) snapshot but BEFORE the watcher task first polls.
+        state.write().changes.note(7);
         state.write().tasks.insert(
             7,
             Task {

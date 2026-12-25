@@ -236,22 +236,27 @@ impl HeartbeatTracker {
     /// said it was quiet.
     fn window(&self, peer: &PeerState) -> Duration {
         let threshold = self.silence_threshold();
-        if Self::said_quiet(peer) {
+        if Self::is_flagged_quiet(peer) {
             threshold.saturating_mul(u32::try_from(QUIET_HEARTBEAT_FACTOR).unwrap_or(u32::MAX))
         } else {
             threshold
         }
     }
 
-    fn said_quiet(peer: &PeerState) -> bool {
+    fn is_flagged_quiet(peer: &PeerState) -> bool {
         peer.features & SYNC_FLAG_QUIET != 0
+    }
+
+    /// Whether `peer`'s last heartbeat said it was quiet, however old it is.
+    pub(super) fn said_quiet(&self, peer: NodeId) -> bool {
+        self.peers.get(&peer).is_some_and(Self::is_flagged_quiet)
     }
 
     /// Whether `peer`'s last heartbeat said it was quiet, and that
     /// heartbeat is still within its window.
     pub fn is_quiet(&self, peer: NodeId, now: Instant) -> bool {
         self.peers.get(&peer).is_some_and(|state| {
-            Self::said_quiet(state)
+            Self::is_flagged_quiet(state)
                 && now.saturating_duration_since(state.last_seen) < self.window(state)
         })
     }

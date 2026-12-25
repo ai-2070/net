@@ -13,7 +13,8 @@
 //! the same thing whichever request brought it.
 //!
 //! The subprotocol transport neither retransmits nor paces. The replica does
-//! both: one window of [`RANGE_WINDOW_BYTES`] is outstanding at a time, a gap
+//! both: it asks for one window of [`RANGE_WINDOW_BYTES`] at first, and for more
+//! at a time, up to [`MAX_WINDOWS`], while they arrive whole. A gap
 //! is asked for again as soon as the end of a reply shows it (several at once
 //! if there are several), and a timer covers a reply whose end was lost.
 //!
@@ -25,6 +26,7 @@ use std::collections::btree_map::{BTreeMap, Entry};
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
 use super::file::RedexFile;
@@ -36,10 +38,13 @@ use super::replication_catchup::{
 };
 use crate::adapter::net::behavior::placement::NodeId;
 
-/// The most stream bytes one request may ask for, and what a replica asks for.
-/// About 33 packets: well inside a runtime's priority inbox, and the same
-/// amount the blob transfer engine keeps in flight.
+/// The most stream bytes one request may ask for, and what a replica asks for:
+/// about 33 packets, the same amount the blob transfer engine keeps in flight.
 pub(super) const RANGE_WINDOW_BYTES: u32 = 256 * 1024;
+
+/// The most windows a pull asks for at once: about 100 packets, which a
+/// runtime's priority inbox (128) can hold.
+const MAX_WINDOWS: usize = 3;
 
 /// An event's framing in the stream: `event_seq` and `payload_len`.
 const RECORD_HEADER_BYTES: usize = 8 + 4;
@@ -213,17 +218,32 @@ pub(super) struct RangePull {
     pub(super) prefix_digest: Option<u64>,
     /// The leader's chain digest below `base_seq`.
     pub(super) prev_digest: Option<u64>,
-    /// When to ask again if nothing more arrives.
+    /// When to ask again if nothing more arrives, or if the leader refused.
     pub(super) retry_at: Instant,
+    /// This channel's share of what the node may have in flight at once
+    /// (`NodeLimits`). Held while a window is outstanding.
+    pub(super) turn: Option<OwnedSemaphorePermit>,
+    /// Waiting for a turn. Nothing is asked for until it comes, and
+    /// `retry_at` means nothing.
+    pub(super) queued: bool,
     /// Stream bytes from offset 0, without gaps.
     contiguous: BytesMut,
     /// Parts past a gap, by offset.
     ahead: BTreeMap<u64, Bytes>,
-    /// Where the current window starts and may end.
+    /// Where what is asked for now starts and may end.
     window_start: u64,
     window_end: u64,
-    /// Where the leader said the window's bytes end, once any part arrived.
-    reply_end: Option<u64>,
+    /// Where it does end: at `window_end`, or where a reply fell short of what
+    /// was asked for, which is the end of the leader's log.
+    end: u64,
+    /// The furthest end of a reply that brought bytes.
+    furthest: u64,
+    /// The ranges last asked for, as `(offset, len)`.
+    asked: Vec<(u64, u32)>,
+    /// How many windows to ask for next time, and whether this time nothing
+    /// was lost so far.
+    width: usize,
+    clean: bool,
     /// Where the last range asked for starts. Only the end of that one's
     /// answer shows what is still missing: the answers to the others before
     /// it may be on their way.
@@ -248,30 +268,53 @@ impl RangePull {
             prefix_digest,
             prev_digest: None,
             retry_at: now,
+            turn: None,
+            queued: false,
             contiguous: BytesMut::new(),
             ahead: BTreeMap::new(),
             window_start: 0,
             window_end: u64::from(RANGE_WINDOW_BYTES),
-            reply_end: None,
+            end: u64::from(RANGE_WINDOW_BYTES),
+            furthest: 0,
+            asked: Vec::new(),
+            width: 1,
+            clean: true,
             last_asked: 0,
             progressed: false,
             stalls: 0,
         }
     }
 
-    /// The ranges to ask for now, as `(offset, len)`: the whole window, or
-    /// the gaps in what arrived of it.
+    /// How many windows to go on with.
+    pub(super) fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Go on with `windows` windows from what is here.
+    pub(super) fn open(&mut self, windows: usize) {
+        let have = self.contiguous.len() as u64;
+        self.window_end = have + windows as u64 * u64::from(RANGE_WINDOW_BYTES);
+        self.end = self.window_end;
+        drop(self.ahead.split_off(&self.window_end));
+    }
+
+    /// The ranges to ask for now, as `(offset, len)`, none longer than
+    /// [`RANGE_WINDOW_BYTES`]: everything up to the window's end, or the gaps
+    /// in what arrived of it.
     pub(super) fn requests(&mut self) -> Vec<(u64, u32)> {
-        let window_end = self.reply_end.unwrap_or(self.window_end);
         let mut from = self.contiguous.len() as u64;
         let mut gaps = Vec::new();
         let held = self.ahead.iter().map(|(&at, b)| (at, at + b.len() as u64));
-        for (start, end) in held.chain([(window_end, window_end)]) {
-            if start > from && gaps.len() < MAX_GAP_REQUESTS {
-                gaps.push((from, (start - from) as u32));
+        for (start, end) in held.chain([(self.end, self.end)]) {
+            let start = start.min(self.end);
+            while start > from && gaps.len() < MAX_GAP_REQUESTS {
+                let len = (start - from).min(u64::from(RANGE_WINDOW_BYTES)) as u32;
+                gaps.push((from, len));
+                from += u64::from(len);
             }
             from = from.max(end);
         }
+        self.asked.clone_from(&gaps);
         self.last_asked = gaps.last().map_or(0, |&(offset, _)| offset);
         self.progressed = false;
         gaps
@@ -287,12 +330,20 @@ impl RangePull {
     /// The leader answered, but is out of bandwidth budget for now.
     pub(super) fn refused(&mut self) {
         self.stalls = 0;
+        self.narrow();
     }
 
     /// The timer ran out. `false` once the pull should be given up.
     pub(super) fn stalled(&mut self) -> bool {
         self.stalls += 1;
+        self.narrow();
         self.stalls <= MAX_STALLS
+    }
+
+    /// Something was lost: go on with one window.
+    fn narrow(&mut self) {
+        self.width = 1;
+        self.clean = false;
     }
 
     /// Fold in one part. A part that is not for this stream position, or
@@ -307,15 +358,23 @@ impl RangePull {
             return RangeStep::Wait;
         }
         let ends_reply = end == part.reply_end && part.offset >= self.last_asked;
-        // A request for a gap ends at the gap, so only the furthest end seen
-        // says where the window's bytes do.
-        let reply_end = self.reply_end.unwrap_or(0).max(part.reply_end);
-        self.reply_end = Some(reply_end);
+        if !part.bytes.is_empty() {
+            self.furthest = self.furthest.max(part.reply_end);
+        }
+        // A reply that stops short of its range is the end of the leader's log,
+        // unless there are bytes from further on.
+        let asked = self
+            .asked
+            .iter()
+            .find(|&&(offset, len)| (offset..offset + u64::from(len)).contains(&part.offset));
+        if asked.is_some_and(|&(offset, len)| part.reply_end < offset + u64::from(len)) {
+            self.end = self.end.min(part.reply_end.max(self.furthest));
+        }
         if part.prev_digest.is_some() {
             self.prev_digest = part.prev_digest;
         }
         let had = self.contiguous.len() as u64;
-        if end > had {
+        if end > had && !part.bytes.is_empty() {
             if let Entry::Vacant(slot) = self.ahead.entry(part.offset) {
                 slot.insert(part.bytes);
                 self.progressed = true;
@@ -334,9 +393,10 @@ impl RangePull {
         if have > had {
             self.stalls = 0;
         }
-        if have >= reply_end {
+        if have >= self.end {
             RangeStep::WindowDone
         } else if ends_reply && self.progressed {
+            self.narrow();
             RangeStep::Gap
         } else {
             RangeStep::Wait
@@ -367,9 +427,14 @@ impl RangePull {
         }
         self.base_seq += events.len() as u64;
         self.ahead.clear();
-        self.reply_end = None;
+        self.furthest = 0;
+        self.asked.clear();
         self.window_start = self.contiguous.len() as u64;
-        self.window_end = self.window_start + u64::from(RANGE_WINDOW_BYTES);
+        if self.clean {
+            self.width = (self.width + 1).min(MAX_WINDOWS);
+        }
+        self.clean = true;
+        self.open(1);
         if events.is_empty() {
             Taken::Partial
         } else {
@@ -431,6 +496,16 @@ mod tests {
     /// of each reply arrive. Returns the payloads and the requests it took.
     fn pull_all(
         file: &RedexFile,
+        lossy: impl FnMut(Vec<SyncRangePart>) -> Vec<SyncRangePart>,
+    ) -> (Vec<Bytes>, usize) {
+        pull_all_within(file, 1, lossy)
+    }
+
+    /// [`pull_all`], with as many windows at a time as the pull wants, up to
+    /// `windows`.
+    fn pull_all_within(
+        file: &RedexFile,
+        windows: usize,
         mut lossy: impl FnMut(Vec<SyncRangePart>) -> Vec<SyncRangePart>,
     ) -> (Vec<Bytes>, usize) {
         let mut pull = RangePull::new(1, 7, 0, None, Instant::now());
@@ -447,7 +522,13 @@ mod tests {
                 }
             }
             if step != RangeStep::WindowDone {
-                continue; // a gap, or the timer
+                if step == RangeStep::Wait {
+                    // The timer. This leader never goes away.
+                    pull.stalled();
+                    pull.stalls = 0;
+                    pull.open(pull.width().min(windows));
+                }
+                continue;
             }
             match pull.take_events() {
                 Taken::Events(events) => {
@@ -460,6 +541,7 @@ mod tests {
                 Taken::Nothing => return (out, requests),
                 Taken::Malformed => panic!("malformed"),
             }
+            pull.open(pull.width().min(windows));
         }
         panic!("the pull does not finish");
     }
@@ -525,11 +607,38 @@ mod tests {
         assert!(requests <= total / RANGE_WINDOW_BYTES as usize + 2);
     }
 
+    /// Audit issue 196. While nothing is lost, a pull asks for more windows a
+    /// round trip, and a loss takes it back to one.
+    #[test]
+    fn a_pull_that_loses_nothing_widens() {
+        let log = vec![vec![7u8; 100_000]; 60];
+        let file = file_with(&log);
+        let (got, narrow) = pull_all_within(&file, 1, |parts| parts);
+        assert_eq!(got, log);
+        let (got, wide) = pull_all_within(&file, MAX_WINDOWS, |parts| parts);
+        assert_eq!(got, log);
+        assert!(wide * 2 < narrow, "{wide} round trips against {narrow}");
+
+        let mut pull = RangePull::new(1, 7, 0, None, Instant::now());
+        for width in [2, 3, 3] {
+            for part in serve(&file, &request(&mut pull)) {
+                pull.accept(part);
+            }
+            assert!(matches!(pull.take_events(), Taken::Events(_)));
+            assert_eq!(pull.width(), width);
+            pull.open(width);
+        }
+        assert_eq!(pull.requests().len(), 3, "none longer than a window");
+        pull.stalled();
+        assert_eq!(pull.width(), 1);
+    }
+
     #[test]
     fn loss_reordering_and_duplicates_change_nothing() {
         let log = mixed_log();
         let file = file_with(&log);
-        for seed in 1..=8u64 {
+        for seed in 1..=16u64 {
+            let windows = 1 + (seed % 3) as usize;
             let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut next = move |below: usize| {
                 rng ^= rng << 13;
@@ -537,7 +646,7 @@ mod tests {
                 rng ^= rng << 17;
                 (rng % below as u64) as usize
             };
-            let (got, _) = pull_all(&file, |parts| {
+            let (got, _) = pull_all_within(&file, windows, |parts| {
                 let mut arrived = Vec::new();
                 for part in parts {
                     if next(5) == 0 {
@@ -654,6 +763,7 @@ mod tests {
 
         for (seq, len) in [(1u64, 4u32), (0, CHUNK_MAX_HARD_CEILING_BYTES + 1)] {
             let mut pull = RangePull::new(1, 7, 0, None, Instant::now());
+            pull.requests();
             let mut record = Vec::new();
             record.put_u64_le(seq);
             record.put_u32_le(len);

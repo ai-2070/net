@@ -22,12 +22,14 @@ use super::config::RedexFileConfig;
 use super::error::RedexError;
 use super::file::RedexFile;
 use super::replication::{ChannelId, ReplicaRole};
+use super::replication_batch::BatchingDispatcher;
 use super::replication_budget::BandwidthBudget;
 use super::replication_config::PlacementStrategy;
 use super::replication_coordinator::{ChannelIdentity, ReplicationCoordinator};
+use super::replication_limits::{NodeLimits, LINK_BYTES_PER_S};
 use super::replication_metrics::{ReplicationMetricsRegistry, ReplicationMetricsSnapshot};
 use super::replication_router::RedexReplicationRouter;
-use super::replication_runtime::{spawn_replication_runtime, RuntimeInputs};
+use super::replication_runtime::{spawn_limited_replication_runtime, RuntimeInputs};
 use crate::adapter::net::MeshNode;
 
 #[cfg(feature = "redex-disk")]
@@ -49,6 +51,10 @@ struct ReplicationWiring {
     mesh: Arc<MeshNode>,
     router: Arc<RedexReplicationRouter>,
     metrics: Arc<ReplicationMetricsRegistry>,
+    /// What this manager's channels may do together.
+    limits: Arc<NodeLimits>,
+    /// How this manager's channels send.
+    dispatcher: Arc<BatchingDispatcher>,
 }
 
 /// The chain-tag sink a channel's coordinator uses.
@@ -350,9 +356,11 @@ impl Redex {
             router.clone() as Arc<dyn super::ReplicationInboundRouter>
         );
         *slot = Some(Arc::new(ReplicationWiring {
+            dispatcher: Arc::new(BatchingDispatcher::new(mesh.clone())),
             mesh,
             router,
             metrics,
+            limits: Arc::new(NodeLimits::new()),
         }));
     }
 
@@ -374,7 +382,9 @@ impl Redex {
     /// `Arc<MeshNode>` (Node's) couldn't shut down while the `Redex`
     /// lived.
     pub fn disable_replication(&self) {
-        shut_down_runtimes(self.take_replication());
+        if let Some((handles, _)) = self.take_replication() {
+            shut_down_runtimes(handles);
+        }
     }
 
     /// [`Self::disable_replication`], returning once every channel's
@@ -384,16 +394,25 @@ impl Redex {
     /// whose next step needs the mesh's only reference (the Node
     /// binding's `NetMesh.shutdown`) should await this instead.
     pub async fn disable_replication_and_wait(&self) {
-        for handle in self.take_replication() {
+        let Some((handles, dispatcher)) = self.take_replication() else {
+            return;
+        };
+        for handle in handles {
             handle.cancel().await;
         }
+        dispatcher.close().await;
     }
 
-    /// Uninstall the wiring and hand back the runtimes to shut down.
-    fn take_replication(&self) -> Vec<Arc<super::replication_runtime::ReplicationRuntimeHandle>> {
-        let Some(wiring) = self.replication.write().take() else {
-            return Vec::new();
-        };
+    /// Uninstall the wiring and hand back the runtimes to shut down, and what
+    /// they send through.
+    #[allow(clippy::type_complexity)]
+    fn take_replication(
+        &self,
+    ) -> Option<(
+        Vec<Arc<super::replication_runtime::ReplicationRuntimeHandle>>,
+        Arc<BatchingDispatcher>,
+    )> {
+        let wiring = self.replication.write().take()?;
         let handles: Vec<_> = wiring
             .router
             .snapshot_handles()
@@ -401,8 +420,9 @@ impl Redex {
             .filter_map(|(channel_id, _)| wiring.router.unregister(&channel_id))
             .collect();
         // `ReplicationWiring::drop` uninstalls the router from the mesh.
+        let dispatcher = wiring.dispatcher.clone();
         drop(wiring);
-        handles
+        Some((handles, dispatcher))
     }
 
     /// Install greedy-LRU wiring rooted at `mesh`. Validates the
@@ -867,16 +887,15 @@ impl Redex {
         let background_fraction = cfg.background_fraction;
         // TODO(plan-§6): wire the measured NIC peak from the
         // proximity-graph throughput probe here. Until that
-        // lands, use a 1 Gbps placeholder (125_000_000 B/s).
+        // lands, use a 1 Gbps placeholder (`LINK_BYTES_PER_S`).
         // The fraction arm of `BandwidthBudget::new` scales
         // this down. Operators with >1 Gbps links will see
         // under-utilization when budget_fraction approaches
         // 1.0 until this constant is replaced with the
         // measurement.
-        const NIC_PEAK_BYTES_PER_S: u64 = 125_000_000;
         let budget = Arc::new(Mutex::new(BandwidthBudget::new(
             budget_fraction,
-            NIC_PEAK_BYTES_PER_S,
+            LINK_BYTES_PER_S,
             Instant::now(),
         )));
 
@@ -942,11 +961,12 @@ impl Redex {
             quiet_when_idle,
         };
 
-        let handle = Arc::new(spawn_replication_runtime(
+        let handle = Arc::new(spawn_limited_replication_runtime(
             inputs,
             coordinator,
-            wiring.mesh.clone() as Arc<dyn super::ReplicationDispatcher>,
+            wiring.dispatcher.clone() as Arc<dyn super::ReplicationDispatcher>,
             budget,
+            wiring.limits.clone(),
         ));
 
         // Register on the router; if a prior handle was registered
