@@ -507,13 +507,13 @@ The byte rows take `OrgStreamingHandler` / `OrgClientStreamingHandler` / `OrgDup
 
 ### C (`net_org.h`, `libnet`)
 
-Its own header next to `net_rpc.h`, with an **independently versioned ABI** at `NET_ORG_ABI_VERSION 0x0002`:
+Its own header next to `net_rpc.h`, with an **independently versioned ABI** at `NET_ORG_ABI_VERSION 0x0003`:
 
 ```c
 if (net_org_check_abi_version(NET_ORG_ABI_VERSION) != NET_ORG_OK) abort();
 ```
 
-The check is **exact equality, not `>=`**: an older expectation is refused rather than waved on, so pin the macro from the header you compiled against and hard-fail on mismatch. The `0x0001 → 0x0002` delta *is* the streaming surface — a consumer built against `0x0001` must rebuild.
+The check is **exact equality, not `>=`**: an older expectation is refused rather than waved on, so pin the macro from the header you compiled against and hard-fail on mismatch. The `0x0001 → 0x0002` delta *is* the streaming surface — a consumer built against `0x0001` must rebuild. `0x0003` adds `net_org_prepare`, which readies a service's providers ahead of the first call.
 
 Link `-lnet` and nothing else. The org surface wraps `Arc<MeshNode>` handles minted elsewhere in the same library, and both live in `libnet`:
 

@@ -55,7 +55,7 @@ handle model, and `#include`s it. The subnet-exported *caller* verb, `net_org_ca
 in `net_org.h` because it takes the org client handle.
 
 `net_org.h` carries its own ABI stamp, versioned independently of `net_rpc.h`:
-`NET_ORG_ABI_VERSION` is `0x0002`. Call
+`NET_ORG_ABI_VERSION` is `0x0003`. Call
 `net_org_check_abi_version(NET_ORG_ABI_VERSION)` at init and hard-fail on a
 mismatch — the check is exact equality, so a consumer built against an older
 expectation is refused rather than waved on and must be rebuilt against the current

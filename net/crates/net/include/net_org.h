@@ -121,8 +121,9 @@ extern "C" {
  *            (net_org_set_{streaming,client_streaming,duplex}_handler_
  *            dispatcher), and net_org_serve_{streaming,client_stream,duplex}.
  *            ADDITIVE — every 0x0001 symbol keeps its signature.
+ *   0x0003 — net_org_prepare. ADDITIVE.
  */
-#define NET_ORG_ABI_VERSION 0x0002
+#define NET_ORG_ABI_VERSION 0x0003
 
 /* Returns the ABI version the loaded library was built with. */
 uint32_t net_org_abi_version(void);
@@ -307,6 +308,18 @@ int net_org_call(NetOrgClient* client,
                  const uint8_t* req_ptr, size_t req_len,
                  uint64_t deadline_ms, uint64_t cancel_token,
                  uint8_t** out_resp_ptr, size_t* out_resp_len, char** out_err);
+
+/* Get ready to call a service at every provider net_org_call could pick
+ * now, so that the first call to each does not wait an extra round trip.
+ *
+ * Writes how many are ready to `*out_ready` (may be NULL) and returns
+ * NET_ORG_OK. Calls work without this. Providers come and go, so repeat it
+ * now and then: one that is ready already is sent nothing. On failure
+ * returns the domain code and writes the `org:<domain>:<kind>` wire to
+ * `*out_err`. */
+int net_org_prepare(NetOrgClient* client,
+                    const char* service_ptr, size_t service_len,
+                    size_t* out_ready, char** out_err);
 
 /* Call a subnet-EXPORTED service (SSDK §3.6). Identical contract to
  * net_org_call — bytes in, bytes out, one send, never a retry — but

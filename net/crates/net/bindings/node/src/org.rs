@@ -181,6 +181,22 @@ impl OrgClient {
         Ok(Buffer::from(reply.to_vec()))
     }
 
+    /// Get ready to call `service` at every provider a call could pick now, so
+    /// that the first call to each is as fast as the ones after it. Otherwise
+    /// it first waits a round trip to subscribe to the provider's replies.
+    ///
+    /// Resolves to how many providers are ready. Calls work without this.
+    /// Repeat it now and then: providers come and go, and one that is ready
+    /// already is sent nothing.
+    #[napi]
+    pub async fn prepare(&self, service: String) -> Result<u32> {
+        let client = self.inner.load_full().ok_or_else(|| {
+            Error::from_reason("org:credentials:closed: this OrgClient has been closed")
+        })?;
+        let ready = client.prepare(&service).await.map_err(org_error)?;
+        Ok(u32::try_from(ready).unwrap_or(u32::MAX))
+    }
+
     /// Call a subnet-exported service — bytes in, bytes out
     /// (SSDK §3.6; the typed `callExported` lives in `org.ts` over this).
     ///

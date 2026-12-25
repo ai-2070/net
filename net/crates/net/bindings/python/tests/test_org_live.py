@@ -410,6 +410,7 @@ def test_org_streaming_async_call_and_serve(scenarios, access) -> None:
             async for chunk in stream:
                 chunks.append(chunk)
             await stream.aclose()
+            assert await client.prepare(svc) == 1, "the one provider is ready"
             return chunks
 
         try:
@@ -934,6 +935,8 @@ def test_live_cross_org_call_from_a_generated_scenario(scenarios) -> None:
         try:
             request = json.dumps({"n": 7}).encode("utf-8")
             reply = _converge(pair, sc, svc, lambda: client.call(svc, request))
+            assert client.prepare(svc) == 1, "the one provider is ready"
+            assert client.prepare("no.such.service") == 0
         finally:
             client.close()
             handle.close()

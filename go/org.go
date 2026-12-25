@@ -99,6 +99,10 @@ extern int net_org_call(
     const uint8_t* req_ptr, size_t req_len,
     uint64_t deadline_ms, uint64_t cancel_token,
     uint8_t** out_resp_ptr, size_t* out_resp_len, char** out_err);
+extern int net_org_prepare(
+    NetOrgClient* client,
+    const char* service_ptr, size_t service_len,
+    size_t* out_ready, char** out_err);
 // The subnet-exported caller verb (SSDK §3.6) — same contract as net_org_call,
 // but discovery runs on the PUBLIC plane through the verified ownership
 // projection. Declared here because it takes the org client handle.
@@ -243,7 +247,8 @@ import (
 //     / CallDuplex over the shared net_rpc.h handles, the shape handler
 //     dispatchers + trampolines, and ServeOrgStreaming / ServeOrgClientStream
 //     / ServeOrgDuplex. ADDITIVE.
-const orgABIVersion uint32 = 0x0002
+//   - 0x0003: Prepare. ADDITIVE.
+const orgABIVersion uint32 = 0x0003
 
 func init() {
 	if C.net_org_check_abi_version(C.uint32_t(orgABIVersion)) != C.NET_ORG_OK {
@@ -712,6 +717,34 @@ func (c *OrgClient) CallBytes(ctx context.Context, service string, req []byte) (
 		return nil, err
 	}
 	return readOrgCallResult(ctx, code, outResp, outRespLen, outErr)
+}
+
+// Prepare gets ready to call service at every provider a call could pick now,
+// so that the first call to each does not wait an extra round trip. It returns
+// how many are ready.
+//
+// Calls work without it. Repeat it now and then: providers come and go, and one
+// that is ready already is sent nothing.
+func (c *OrgClient) Prepare(service string) (int, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return 0, err
+	}
+	defer waitingCalls.leave()
+	cService := stringToCBytes(service)
+	defer C.free(cService.ptr)
+
+	var ready C.size_t
+	var outErr *C.char
+	var code C.int
+	if err := c.withHandle(func(h *C.NetOrgClient) {
+		code = C.net_org_prepare(h, (*C.char)(cService.ptr), cService.len, &ready, &outErr)
+	}); err != nil {
+		return 0, err
+	}
+	if code != C.NET_ORG_OK {
+		return 0, orgErrorFromCall(code, outErr)
+	}
+	return int(ready), nil
 }
 
 // CallExportedBytes calls a subnet-EXPORTED service with raw bytes. Identical

@@ -40,7 +40,9 @@ exposed through the `@net-mesh/sdk/org` facade (`OrgClient`, `serveOrgStreaming`
 `serveOrgStreaming` / `serveOrgClientStream` / `serveOrgDuplex` on top; the caller
 binds with `TypedOrgClient` (or the facade's `OrgClient`) and calls `call` /
 `callStreaming` / `callClientStream` / `callDuplex`
-([concepts](/docs/concepts/organizations)). The subnet authority plane
+([concepts](/docs/concepts/organizations)). `prepare(service)` readies its
+providers ahead of the first call, which otherwise waits an extra round trip. The
+subnet authority plane
 ([concepts](/docs/concepts/subnets)) —
 `mesh.serveSubnetExported(service, exportName, handler)` for a provider
 inside a protected subnet, `org.callExported(service, req)` for the caller, and

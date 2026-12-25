@@ -49,10 +49,12 @@ variants. The CLI is optional.
 `net_org.h` carries organization capability auth. Its call verbs are
 `net_org_call` (unary) and `net_org_call_streaming` / `net_org_call_client_stream` /
 `net_org_call_duplex` for the three streaming shapes, plus the subnet-exported
-caller verb `net_org_call_exported`. The provider side registers with
+caller verb `net_org_call_exported`. `net_org_prepare` readies a service's
+providers ahead of the first call, which otherwise waits an extra round trip.
+The provider side registers with
 `net_org_serve` (unary) or `net_org_serve_streaming` / `net_org_serve_client_stream`
 / `net_org_serve_duplex`. The org surface carries its own ABI stamp —
-`NET_ORG_ABI_VERSION` is `0x0002` — so call
+`NET_ORG_ABI_VERSION` is `0x0003` — so call
 `net_org_check_abi_version(NET_ORG_ABI_VERSION)` at init and hard-fail on a
 mismatch, and `#include "net_rpc.h"` beside `net_org.h`, because the streaming
 verbs hand out and drive the shared nRPC handle types.
