@@ -32,7 +32,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use net::adapter::net::behavior::sensing::{
-    decode_attestation, encode_attestation, sign_attestation, verify_attestation, AttestedStatus,
+    decode_attestations, encode_attestation, sign_attestation, verify_attestation, AttestedStatus,
     AudienceScopeCommitment, CanonicalConstraints, CapabilityId, DisclosureClass, Incarnation,
     InterestSpec, ProviderSelector, ReadinessAttestation, ResultMode, StatusReason,
     UnsignedAttestation, WorkLatencyEnvelope, DEFAULT_ATTESTATION_CADENCE_FLOOR,
@@ -141,7 +141,7 @@ fn bench_wire_round_trip(c: &mut Criterion) {
     group.bench_function("encode_decode_round_trip", |b| {
         b.iter(|| {
             let bytes = encode_attestation(black_box(&attestation)).unwrap();
-            decode_attestation(black_box(&bytes)).unwrap()
+            decode_attestations(black_box(&bytes)).unwrap()
         });
     });
     group.finish();
@@ -197,7 +197,7 @@ fn report_cadence_headroom(_c: &mut Criterion) {
     });
     let round_trip_time = median_op_time(|| {
         let bytes = encode_attestation(black_box(&attestation)).unwrap();
-        black_box(decode_attestation(black_box(&bytes)).unwrap());
+        black_box(decode_attestations(black_box(&bytes)).unwrap());
     });
 
     // One (interest × branch) stream at the floor = one attestation

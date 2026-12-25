@@ -1,6 +1,6 @@
 # Live load for large GPU federations
 
-Status: agreed, 2026-12-25; step 1 and the limits of step 2 done. Follows `GPU_FEDERATION_PLAN.md`.
+Status: agreed, 2026-12-25; steps 1 and 2 done. Follows `GPU_FEDERATION_PLAN.md`.
 
 **Goal:** 10 to 20 sites, 20 to 50 models each and a few ingresses, with load pushed as it changes.
 
@@ -26,11 +26,11 @@ Measured with simulated sites and three ingresses, every model on every site:
 ## Steps
 
 1. **Put the scale test in the repo:** start time, updates per second, CPU and time to first token at 4x2, 10x20, 20x20 and 20x50, with one pool per site and with one pool per model. Everything below is judged by it.
-2. **Raise the limits, then sense pools.**
-   - An operator may give every model its own pool, so 20x50 can mean 1,000 pools. An ingress has to watch at least 4,096 pool and site pairs and 512 models. Find what else grows with that number before raising it.
-   - A site declares its GPU pools and which models each serves. A call for a model is ranked by its pool's wait. Models that share a pool then share one update. The model-to-pool map rarely changes, so it goes in the normal private announcement.
-   - An ingress watches only the pools of models it is asked for, and stops when they go unused.
-3. **Send what is loaded with the pool's wait:** loaded, loading or cold per model, as a compact set. The announcement carries each model's usual load time. "Loading" lets other ingresses wait for that copy instead of starting another.
+2. **Raise the limits, then share signatures.** Done.
+   - An operator may give every model its own pool, so 20x50 can mean 1,000 pools. An ingress can watch 4,096 pairs and 512 models.
+   - Updates going to the same watchers at the same time share one packet and one signature, up to 16 at a time. This replaces sensing pools as units, which the first version of this plan had: it needs no model-to-pool map, and it also helps when every model has its own pool.
+   - Still to do: an ingress stops watching models nobody asks for.
+3. **Rank cold models by their load time.** Each model keeps its own wait, and that includes loading, so no separate loaded state is sent. But a model that takes longer to load than the site's bound says only "not ready". It should say how long, so an ingress can pick the quickest site when none is ready.
 4. **Correct for what an update cannot know yet:**
    - An ingress adds the calls it placed since a site's last update to that site's wait.
    - A call carries the wait it was chosen for. A site whose real wait is much longer says so at once, and the ingress picks again. A wrong choice then costs one round trip, not a queue.
@@ -56,28 +56,34 @@ An ingress may now watch 4,096 pairs and hold 512 handles. A site still keeps at
 - **20x50, a pool per model:** sees 3,000 of 3,000 in 2.2 s. 999 idle, 1,129 loaded, 0.94 cores for all 23 nodes. p95 29 ms.
 - **20x50, shared pools:** sees 3,000 of 3,000 in 2.1 s. 995 idle, 7,896 loaded, 2.14 cores. p95 27 ms.
 
-So a pool per model works at full size, and pools as the unit is what shared pools still need: seven times the updates for the same requests.
+## With shared signatures
+
+- **20x20, shared pools:** 47 signatures a second idle, 318 loaded for 3,178 updates. 0.53 cores, was 1.65.
+- **20x50, a pool per model:** 100 idle, 362 loaded for 1,194 updates. 0.57 cores, was 0.94.
+- **20x50, shared pools:** 100 idle, 819 loaded for 8,185 updates. 1.01 cores, was 2.14.
+
+All pairs seen as quickly as before, and p95 is 29 to 30 ms.
 
 ## Care needed
 
 - **Partners.** A partner granted one model may see that pool's wait, which it can see today, but not which other models are loaded.
 - **Lost updates.** One datagram each, repaired by the next sample. Measure at 1 to 3% loss before adding resends.
-- **Wire format.** Steps 2 to 4 change it.
+- **Wire format.** Step 2 changed it: older nodes cannot read these updates, nor newer ones theirs. Steps 3 and 4 will too.
+- **Relays.** A relay that passes on one update of a batch sends up to 15 digests of 32 bytes with it. Ingresses connect to sites directly, so this only affects other uses.
 
 ## Done when
 
 - 20x50 comes up in under 10 s with every pool visible.
-- Updates per second follow the pools whose load changed, not the models. This holds for shared pools and for one pool per model.
+- Signatures per second follow the pools whose load changed, not the models. This holds for shared pools and for one pool per model.
 - An idle pool costs no more than its regular sample.
 - p95 to first token at 20x50 is within 10% of 20x5 at the same load per site.
 - With three ingresses sending bursts, fewer requests queue at a busy site while another is idle.
 
 ## Not in this plan
 
-- **Batched signatures.** `SENSING_ATTESTATION_BATCHING_PLAN.md` found them not worth it with today's signatures, and shared pools need fewer. Look again if one pool per model makes signing or checking a bottleneck.
 - **Zero staleness.** An update from 80 ms away is 40 ms old on arrival. Step 4 makes a wrong choice cheap instead.
 
 ## Decided, 2026-12-25
 
-1. **Pools are the unit, and one pool per model has to work at full size.** So the limits go up as well.
+1. **One pool per model has to work at full size.** So the limits went up, and signatures are shared by watcher, not by pool.
 2. **A cold model is loaded only when that is quicker:** when the wait at every site that has it loaded is longer than the load time.

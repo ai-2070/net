@@ -51,7 +51,19 @@
 //! the real signed-bytes digest, so equivocation detection at the
 //! seq gate keys on exactly what the origin signed.
 
+//!
+//! # Batches
+//!
+//! Updates one origin sends to the same downstreams at the same time
+//! share one frame and one signature, over the list of their
+//! transcript digests ([`sign_attestations`]). A hop that later sends
+//! one of them alone sends the other digests beside it, so the
+//! signature still verifies ([`BatchProof`]). Only updates under one
+//! audience are batched: whoever sees a sibling's digest could have
+//! asked for the sibling.
+
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::super::super::identity::{EntityError, EntityId, EntityKeypair};
@@ -114,6 +126,18 @@ pub const MAX_SENSING_FRAME_BYTES: usize = 4096;
 /// never a silent re-interpretation.
 pub const ATTESTATION_SIG_DOMAIN: &str = "net.sensing.attestation.sig.v1";
 
+/// Domain-separation context for the signature over a batch's
+/// digests, so a batch can never verify as one attestation or the
+/// reverse.
+pub const ATTESTATION_BATCH_SIG_DOMAIN: &str = "net.sensing.attestation.batch.sig.v1";
+
+/// The most attestations under one signature.
+pub const MAX_ATTESTATION_BATCH: usize = 16;
+
+/// The encoded entries one batch may hold, so that its packet fits in
+/// 1,232 bytes and is never fragmented on the way.
+pub(crate) const ATTESTATION_BATCH_BYTES: usize = 960;
+
 /// Why a sensing payload failed the wire codec.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum WireError {
@@ -131,6 +155,13 @@ pub enum WireError {
         /// How many undecoded bytes trailed the object.
         remaining: usize,
     },
+    /// An attestation frame carried no update, more than
+    /// [`MAX_ATTESTATION_BATCH`] entries, or updates that do not share
+    /// one signature.
+    BadBatch {
+        /// How many entries it had.
+        entries: usize,
+    },
 }
 
 impl fmt::Display for WireError {
@@ -145,6 +176,9 @@ impl fmt::Display for WireError {
             Self::Codec(error) => write!(f, "sensing payload codec failure: {error}"),
             Self::TrailingBytes { remaining } => {
                 write!(f, "{remaining} trailing bytes after sensing payload")
+            }
+            Self::BadBatch { entries } => {
+                write!(f, "malformed attestation batch of {entries} entries")
             }
         }
     }
@@ -186,16 +220,170 @@ pub fn decode_interest_frame(bytes: &[u8]) -> Result<SensingInterestFrame, WireE
     decode_strict(bytes)
 }
 
-/// Encode one [`ReadinessAttestation`] as the 0x0C03 payload.
-pub fn encode_attestation(attestation: &ReadinessAttestation) -> Result<Vec<u8>, WireError> {
-    encode_capped(attestation)
+/// The 0x0C03 payload: what a batch's attestations have in common,
+/// then one entry for each, in the order they were signed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AttestationFrame {
+    origin: u64,
+    origin_incarnation: Incarnation,
+    capability_generation: u64,
+    audience_scope: AudienceScopeCommitment,
+    signature: Signature64,
+    entries: Vec<FrameEntry>,
 }
 
-/// Strict-decode one [`ReadinessAttestation`] from a 0x0C03 payload
-/// (size-capped; trailing bytes rejected). Decoding says nothing
-/// about authenticity — [`verify_attestation`] still applies.
-pub fn decode_attestation(bytes: &[u8]) -> Result<ReadinessAttestation, WireError> {
-    decode_strict(bytes)
+#[derive(serde::Serialize, serde::Deserialize)]
+enum FrameEntry {
+    /// An attestation.
+    Update {
+        interest_digest: Digest256,
+        capability_id: CapabilityId,
+        status: AttestedStatus,
+        status_reason: StatusReason,
+        estimated_start: Option<Duration>,
+        seq: u64,
+        promised_cadence: Duration,
+    },
+    /// The transcript digest of one signed in the same batch and not
+    /// sent here.
+    Sibling(Digest256),
+}
+
+/// Encode one [`ReadinessAttestation`] as a 0x0C03 payload. One signed
+/// in a batch takes its siblings' digests along.
+pub fn encode_attestation(attestation: &ReadinessAttestation) -> Result<Vec<u8>, WireError> {
+    encode_attestations(std::slice::from_ref(attestation))
+}
+
+/// Encode attestations signed together ([`sign_attestations`]) as one
+/// 0x0C03 payload.
+pub fn encode_attestations(batch: &[ReadinessAttestation]) -> Result<Vec<u8>, WireError> {
+    let bad = WireError::BadBatch {
+        entries: batch.len(),
+    };
+    let Some(first) = batch.first() else {
+        return Err(bad);
+    };
+    let together = batch
+        .iter()
+        .all(|one| one.signature == first.signature && one.origin == first.origin);
+    if !together || (first.batch.is_none() && batch.len() > 1) {
+        return Err(bad);
+    }
+    let update = |one: &ReadinessAttestation| FrameEntry::Update {
+        interest_digest: one.interest_digest,
+        capability_id: one.capability_id.clone(),
+        status: one.status,
+        status_reason: one.status_reason,
+        estimated_start: one.estimated_start,
+        seq: one.seq,
+        promised_cadence: one.promised_cadence,
+    };
+    let entries = match &first.batch {
+        None => vec![update(first)],
+        Some(proof) => proof
+            .digests
+            .iter()
+            .enumerate()
+            .map(|(position, digest)| {
+                batch
+                    .iter()
+                    .find(|one| {
+                        one.batch
+                            .as_ref()
+                            .is_some_and(|proof| proof.position == position)
+                    })
+                    .map_or(FrameEntry::Sibling(*digest), update)
+            })
+            .collect(),
+    };
+    encode_capped(&AttestationFrame {
+        origin: first.origin,
+        origin_incarnation: first.origin_incarnation,
+        capability_generation: first.capability_generation,
+        audience_scope: first.audience_scope,
+        signature: first.signature,
+        entries,
+    })
+}
+
+/// Strict-decode a 0x0C03 payload (size-capped; trailing bytes
+/// rejected) into its attestations, at least one. Decoding says
+/// nothing about authenticity, but all of them share one signature:
+/// when [`verify_attestation`] accepts one, it accepts every one.
+pub fn decode_attestations(bytes: &[u8]) -> Result<Vec<ReadinessAttestation>, WireError> {
+    let frame: AttestationFrame = decode_strict(bytes)?;
+    let count = frame.entries.len();
+    if count > MAX_ATTESTATION_BATCH {
+        return Err(WireError::BadBatch { entries: count });
+    }
+    let mut digests = Vec::with_capacity(count);
+    let mut updates = Vec::with_capacity(count);
+    for (position, entry) in frame.entries.into_iter().enumerate() {
+        match entry {
+            FrameEntry::Sibling(digest) => digests.push(digest),
+            FrameEntry::Update {
+                interest_digest,
+                capability_id,
+                status,
+                status_reason,
+                estimated_start,
+                seq,
+                promised_cadence,
+            } => {
+                let unsigned = UnsignedAttestation {
+                    interest_digest,
+                    origin: frame.origin,
+                    origin_incarnation: frame.origin_incarnation,
+                    capability_id,
+                    capability_generation: frame.capability_generation,
+                    status,
+                    status_reason,
+                    estimated_start,
+                    seq,
+                    promised_cadence,
+                    audience_scope: frame.audience_scope,
+                };
+                if count > 1 {
+                    digests.push(Digest256::from_bytes(unsigned.transcript_digest()));
+                }
+                updates.push((position, unsigned));
+            }
+        }
+    }
+    if updates.is_empty() {
+        return Err(WireError::BadBatch { entries: count });
+    }
+    let digests: Arc<[Digest256]> = digests.into();
+    Ok(updates
+        .into_iter()
+        .map(|(position, unsigned)| {
+            let batch = (count > 1).then(|| BatchProof {
+                position,
+                digests: digests.clone(),
+            });
+            unsigned.sealed(frame.signature, batch)
+        })
+        .collect())
+}
+
+/// Where an attestation stands in the batch it was signed in.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BatchProof {
+    /// Its place in `digests`.
+    pub position: usize,
+    /// Every transcript digest under the signature, in signed order.
+    pub digests: Arc<[Digest256]>,
+}
+
+/// The 32 bytes signed for a batch of two or more.
+fn batch_digest(digests: &[Digest256]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key(ATTESTATION_BATCH_SIG_DOMAIN);
+    hasher.update(&(digests.len() as u64).to_le_bytes());
+    for digest in digests {
+        hasher.update(digest.as_bytes());
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// The 0x0C03 wire attestation (plan §4.2): one origin-signed
@@ -204,7 +392,7 @@ pub fn decode_attestation(bytes: &[u8]) -> Result<ReadinessAttestation, WireErro
 /// relay-authored envelope metadata, never a field here (§4.4). The
 /// signature binds the §4.2 transcript (module docs) — it proves
 /// authorship, not recency (§4.5).
-#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ReadinessAttestation {
     /// The VALIDATED capability-interest identity this proof
     /// answers (the provider re-derived it before signing —
@@ -240,8 +428,10 @@ pub struct ReadinessAttestation {
     /// be re-homed across audiences.
     pub audience_scope: AudienceScopeCommitment,
     /// ed25519 signature over the 32-byte transcript digest (module
-    /// docs).
+    /// docs), or over the whole batch's when `batch` is set.
     pub signature: Signature64,
+    /// The batch it was signed in; `None` when signed alone.
+    pub batch: Option<BatchProof>,
 }
 
 impl ReadinessAttestation {
@@ -311,6 +501,42 @@ pub struct UnsignedAttestation {
 }
 
 impl UnsignedAttestation {
+    fn sealed(self, signature: Signature64, batch: Option<BatchProof>) -> ReadinessAttestation {
+        let UnsignedAttestation {
+            interest_digest,
+            origin,
+            origin_incarnation,
+            capability_id,
+            capability_generation,
+            status,
+            status_reason,
+            estimated_start,
+            seq,
+            promised_cadence,
+            audience_scope,
+        } = self;
+        ReadinessAttestation {
+            interest_digest,
+            origin,
+            origin_incarnation,
+            capability_id,
+            capability_generation,
+            status,
+            status_reason,
+            estimated_start,
+            seq,
+            promised_cadence,
+            audience_scope,
+            signature,
+            batch,
+        }
+    }
+
+    /// About what this takes in a batch's frame.
+    pub(crate) fn entry_bytes(&self) -> usize {
+        56 + self.capability_id.as_str().len()
+    }
+
     /// The hand-rolled signature transcript (module docs) —
     /// injective by construction: the single variable-width field
     /// (`capability_id`) is length-prefixed; everything else is
@@ -407,6 +633,9 @@ pub enum AttestationSignError {
     /// The keypair refused to sign (public-only keypairs return
     /// [`EntityError::ReadOnly`]).
     Signing(EntityError),
+    /// The attestations differ in origin, boot, generation or
+    /// audience, or are more than [`MAX_ATTESTATION_BATCH`].
+    NotOneBatch,
 }
 
 impl fmt::Display for AttestationSignError {
@@ -418,6 +647,7 @@ impl fmt::Display for AttestationSignError {
                  {keypair:#x}"
             ),
             Self::Signing(error) => write!(f, "attestation signing failed: {error}"),
+            Self::NotOneBatch => f.write_str("attestations cannot share one signature"),
         }
     }
 }
@@ -439,6 +669,8 @@ pub enum AttestationVerifyError {
     /// The signature does not verify over the re-built transcript
     /// (or the entity's public key is invalid).
     Signature(EntityError),
+    /// The attestation is not the one its batch has in its place.
+    NotInBatch,
 }
 
 impl fmt::Display for AttestationVerifyError {
@@ -450,6 +682,7 @@ impl fmt::Display for AttestationVerifyError {
                  {entity:#x}"
             ),
             Self::Signature(error) => write!(f, "attestation signature invalid: {error}"),
+            Self::NotInBatch => f.write_str("attestation is not in the batch that was signed"),
         }
     }
 }
@@ -476,33 +709,63 @@ pub fn sign_attestation(
     let signature = keypair
         .try_sign(&digest)
         .map_err(AttestationSignError::Signing)?;
-    let UnsignedAttestation {
-        interest_digest,
-        origin,
-        origin_incarnation,
-        capability_id,
-        capability_generation,
-        status,
-        status_reason,
-        estimated_start,
-        seq,
-        promised_cadence,
-        audience_scope,
-    } = unsigned;
-    Ok(ReadinessAttestation {
-        interest_digest,
-        origin,
-        origin_incarnation,
-        capability_id,
-        capability_generation,
-        status,
-        status_reason,
-        estimated_start,
-        seq,
-        promised_cadence,
-        audience_scope,
-        signature: Signature64(signature.to_bytes()),
-    })
+    Ok(unsigned.sealed(Signature64(signature.to_bytes()), None))
+}
+
+/// Sign up to [`MAX_ATTESTATION_BATCH`] attestations of one origin,
+/// boot, generation and audience with one signature. One alone is
+/// signed as [`sign_attestation`] does.
+pub fn sign_attestations(
+    keypair: &EntityKeypair,
+    mut unsigned: Vec<UnsignedAttestation>,
+) -> Result<Vec<ReadinessAttestation>, AttestationSignError> {
+    if unsigned.len() == 1 {
+        return unsigned
+            .pop()
+            .into_iter()
+            .map(|one| sign_attestation(keypair, one))
+            .collect();
+    }
+    let shared = |one: &UnsignedAttestation| {
+        (
+            one.origin,
+            one.origin_incarnation,
+            one.capability_generation,
+            one.audience_scope,
+        )
+    };
+    let alike = unsigned
+        .windows(2)
+        .all(|pair| shared(&pair[0]) == shared(&pair[1]));
+    let Some(first) = unsigned.first() else {
+        return Ok(Vec::new());
+    };
+    if !alike || unsigned.len() > MAX_ATTESTATION_BATCH {
+        return Err(AttestationSignError::NotOneBatch);
+    }
+    let keypair_node = keypair.node_id();
+    if first.origin != keypair_node {
+        return Err(AttestationSignError::OriginMismatch {
+            claimed: first.origin,
+            keypair: keypair_node,
+        });
+    }
+    let digests: Arc<[Digest256]> = unsigned
+        .iter()
+        .map(|one| Digest256::from_bytes(one.transcript_digest()))
+        .collect();
+    let signature = keypair
+        .try_sign(&batch_digest(&digests))
+        .map_err(AttestationSignError::Signing)?;
+    let signature = Signature64(signature.to_bytes());
+    Ok(unsigned
+        .into_iter()
+        .enumerate()
+        .map(|(position, one)| {
+            let digests = digests.clone();
+            one.sealed(signature, Some(BatchProof { position, digests }))
+        })
+        .collect())
 }
 
 /// Verify an attestation against the claimed origin's entity
@@ -521,8 +784,18 @@ pub fn verify_attestation(
             entity: entity_node,
         });
     }
+    let own = attestation.transcript_digest();
+    let signed = match &attestation.batch {
+        None => own,
+        Some(proof) => {
+            if proof.digests.get(proof.position).map(Digest256::as_bytes) != Some(&own) {
+                return Err(AttestationVerifyError::NotInBatch);
+            }
+            batch_digest(&proof.digests)
+        }
+    };
     origin_entity
-        .verify_bytes(&attestation.transcript_digest(), &attestation.signature.0)
+        .verify_bytes(&signed, &attestation.signature.0)
         .map_err(AttestationVerifyError::Signature)
 }
 
@@ -738,7 +1011,7 @@ mod tests {
         let attestation = signed();
         let bytes = encode_attestation(&attestation).unwrap();
         assert!(bytes.len() <= MAX_SENSING_FRAME_BYTES);
-        let back = decode_attestation(&bytes).unwrap();
+        let back = decode_attestations(&bytes).unwrap().remove(0);
         assert_eq!(back, attestation);
         // The codec never disturbs the transcript: verification
         // still holds on the decoded copy.
@@ -751,15 +1024,121 @@ mod tests {
         let mut trailing = bytes.clone();
         trailing.push(0xFF);
         assert_eq!(
-            decode_attestation(&trailing),
+            decode_attestations(&trailing),
             Err(WireError::TrailingBytes { remaining: 1 }),
         );
         for cut in 0..bytes.len() {
             assert!(
-                decode_attestation(&bytes[..cut]).is_err(),
+                decode_attestations(&bytes[..cut]).is_err(),
                 "truncation at {cut} must not decode",
             );
         }
+    }
+
+    fn batch(count: u64) -> Vec<ReadinessAttestation> {
+        let keypair = keypair();
+        let unsigned = (0..count)
+            .map(|seq| UnsignedAttestation {
+                interest_digest: Digest256::from_bytes([seq as u8; 32]),
+                capability_id: CapabilityId::new(format!("nrpc:model-{seq:02}")),
+                seq,
+                ..unsigned(keypair.node_id())
+            })
+            .collect();
+        sign_attestations(&keypair, unsigned).unwrap()
+    }
+
+    #[test]
+    fn a_batch_round_trips_whole_and_any_one_of_it_travels_alone() {
+        let entity = keypair().entity_id().clone();
+        let batch = batch(5);
+        assert!(batch.iter().all(|one| one.signature == batch[0].signature));
+        let bytes = encode_attestations(&batch).unwrap();
+        assert_eq!(decode_attestations(&bytes).unwrap(), batch);
+        for one in &batch {
+            let bytes = encode_attestation(one).unwrap();
+            let back = decode_attestations(&bytes).unwrap();
+            assert_eq!(back, std::slice::from_ref(one));
+            verify_attestation(&back[0], &entity).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_changed_update_or_sibling_fails_the_whole_batch() {
+        let entity = keypair().entity_id().clone();
+        // As a hostile relay would: change one update and encode it again,
+        // so the receiver derives the digests from what it was sent.
+        let mut forged = batch(3);
+        forged[1].estimated_start = None;
+        let bytes = encode_attestations(&forged).unwrap();
+        for one in decode_attestations(&bytes).unwrap() {
+            assert!(verify_attestation(&one, &entity).is_err());
+        }
+        // Or one alone, with a sibling's digest replaced.
+        let mut alone = batch(3).remove(0);
+        let proof = alone.batch.as_mut().unwrap();
+        let mut digests = proof.digests.to_vec();
+        digests[2] = Digest256::from_bytes([9; 32]);
+        proof.digests = digests.into();
+        assert!(verify_attestation(&alone, &entity).is_err());
+        // Or claim a place that is another's, or none.
+        for position in [1, 7] {
+            let mut moved = batch(3).remove(0);
+            moved.batch.as_mut().unwrap().position = position;
+            assert_eq!(
+                verify_attestation(&moved, &entity),
+                Err(AttestationVerifyError::NotInBatch)
+            );
+        }
+        // A batch's signature is no single attestation's.
+        let mut single = batch(2).remove(0);
+        single.batch = None;
+        assert!(verify_attestation(&single, &entity).is_err());
+    }
+
+    #[test]
+    fn a_batch_has_one_audience_and_a_bounded_size() {
+        let keypair = keypair();
+        let one = unsigned(keypair.node_id());
+        let mut other = one.clone();
+        other.audience_scope = AudienceScopeCommitment::from_bytes([0xBB; 32]);
+        for refused in [
+            vec![one.clone(), other],
+            vec![one; MAX_ATTESTATION_BATCH + 1],
+        ] {
+            assert_eq!(
+                sign_attestations(&keypair, refused),
+                Err(AttestationSignError::NotOneBatch)
+            );
+        }
+        // Two that were not signed together are not one frame.
+        assert!(encode_attestations(&[signed(), signed()]).is_err());
+        assert!(encode_attestations(&[]).is_err());
+        // The most the emitter puts in one packet stays under the size
+        // that is never fragmented: 1,232 bytes, 84 of them the packet's
+        // own and 4 the event's length.
+        let mut unsigned = Vec::new();
+        let mut bytes = 0;
+        for seq in 0.. {
+            let next = UnsignedAttestation {
+                capability_id: CapabilityId::new(format!("nrpc:infer/model-{seq:03}")),
+                capability_generation: u64::MAX,
+                origin_incarnation: Incarnation::new(u64::MAX),
+                estimated_start: Some(Duration::new(100, 999_999_999)),
+                promised_cadence: Duration::new(1, 999_999_999),
+                seq: 1_000_000 + seq,
+                ..self::unsigned(keypair.node_id())
+            };
+            bytes += next.entry_bytes();
+            if bytes > ATTESTATION_BATCH_BYTES || unsigned.len() == MAX_ATTESTATION_BATCH {
+                break;
+            }
+            unsigned.push(next);
+        }
+        let count = unsigned.len();
+        let batch = sign_attestations(&keypair, unsigned).unwrap();
+        let size = encode_attestations(&batch).unwrap().len();
+        assert!(count >= 10 && size <= 1_144, "{count} updates in {size} B");
     }
 
     #[test]

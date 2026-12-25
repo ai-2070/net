@@ -817,6 +817,7 @@ never load-bearing for any decision.
 | `interests_coalesced` | the subset that JOINED an existing interest row — demand that merged at the leader. `interests_coalesced / interests_registered` is the local coalescing efficacy |
 | `candidate_fanout_total` | sum of resolved active-branch counts across fresh resolutions (the fan-out the leader opened) |
 | `attestations_emitted` | signed origin beats this node's emitter produced — one per branch per tick, **not** multiplied by watchers |
+| `attestation_batches` | signatures made for them. Beats going to the same downstreams, under one audience, at the same time share one signature and one packet, up to 16 at a time |
 | `attestations_forwarded` | signed attestations relayed verbatim to downstreams, counted per forward (fan-out volume) |
 | `attestations_gated` | attestations dropped at the §4.6 observer gate (stale/rewound sequence, duplicate) |
 | `attestations_superseded` | attestations dropped because their `(incarnation, generation)` epoch was globally superseded (a delayed obsolete beat) |

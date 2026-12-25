@@ -776,3 +776,50 @@ async fn an_ingress_sees_every_model_of_a_large_fleet() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// A change in a pool that many models share reaches the ingress for every
+/// one of them, under a few signatures and not one for each model.
+#[tokio::test(flavor = "multi_thread")]
+async fn models_that_share_a_pool_share_its_updates() {
+    let models: Vec<ModelSpec> = (0..24)
+        .map(|i| ModelSpec {
+            name: Box::leak(format!("m{i}").into_boxed_str()),
+            cold: None,
+        })
+        .collect();
+    let mut spec = site("a", 1, 8);
+    spec.models = models.clone();
+    let federation = Federation::assemble(vec![(spec, None)], &[""], Duration::ZERO, true)
+        .await
+        .unwrap();
+    let ingress = &federation.ingresses[0];
+    for model in &models {
+        ingress.watch(model.name).unwrap();
+    }
+    let wait_for = |ready: usize| {
+        let models = &models;
+        async move {
+            let begun = Instant::now();
+            while models.iter().map(|m| ingress.seen(m.name)).sum::<usize>() != ready {
+                assert!(begun.elapsed() < Duration::from_secs(20), "not {ready}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    wait_for(models.len()).await;
+    // Let the schedules fall into step.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let site = &federation.sites[0];
+    let before = (site.readiness_signed(), site.signatures());
+    let answer = ingress.infer("m3", &request(), 1, Duration::ZERO).await;
+    assert!(answer.unwrap().first_token.is_some());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let updates = site.readiness_signed() - before.0;
+    let signatures = site.signatures() - before.1;
+    assert!(updates >= 48, "{updates} updates");
+    assert!(
+        signatures * 4 <= updates,
+        "{signatures} signatures for {updates} updates"
+    );
+    wait_for(models.len()).await;
+}

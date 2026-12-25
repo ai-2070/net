@@ -111,12 +111,14 @@ pub use rendezvous::{
 #[cfg(feature = "redex")]
 pub(crate) use rendezvous::{plan_org_reconciliation, OrgReconcilePlan};
 pub use scope::{validate_subscriber_scope, ScopeError};
+pub(crate) use wire::ATTESTATION_BATCH_BYTES;
 pub use wire::{
-    decode_attestation, decode_interest_frame, encode_attestation, encode_interest_frame,
-    semantic_attestation, sign_attestation, verify_attestation, AttestationBridgeError,
-    AttestationSignError, AttestationVerifyError, ReadinessAttestation, UnsignedAttestation,
-    WireError, ATTESTATION_SIG_DOMAIN, MAX_SENSING_FRAME_BYTES, SENSING_PROVISIONAL_STREAM,
-    SUBPROTOCOL_READINESS_ATTESTATION, SUBPROTOCOL_SENSING_INTEREST,
+    decode_attestations, decode_interest_frame, encode_attestation, encode_attestations,
+    encode_interest_frame, semantic_attestation, sign_attestation, sign_attestations,
+    verify_attestation, AttestationBridgeError, AttestationSignError, AttestationVerifyError,
+    BatchProof, ReadinessAttestation, UnsignedAttestation, WireError, ATTESTATION_BATCH_SIG_DOMAIN,
+    ATTESTATION_SIG_DOMAIN, MAX_ATTESTATION_BATCH, MAX_SENSING_FRAME_BYTES,
+    SENSING_PROVISIONAL_STREAM, SUBPROTOCOL_READINESS_ATTESTATION, SUBPROTOCOL_SENSING_INTEREST,
 };
 
 pub use controller::{

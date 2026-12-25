@@ -288,6 +288,9 @@ pub struct SensingCounters {
     /// downstream by the relay machinery — NOT multiplied by
     /// watchers (the coalescing economic claim, SI-1d).
     pub attestations_emitted: AtomicU64,
+    /// Signatures made for them: beats going to the same downstreams
+    /// at the same time share one.
+    pub attestation_batches: AtomicU64,
     /// Signed attestations this node forwarded VERBATIM as a relay
     /// (plan §4.2 — relays never author), counted per downstream
     /// forward, so the value is fan-out volume.
@@ -707,17 +710,33 @@ impl ReadinessEvaluators {
     /// The returned guard MUST be held for the whole publication. Do not
     /// test currentness, drop the guard, and then publish: that is the
     /// check-then-publish race this method exists to remove.
+    #[cfg(test)]
     pub(crate) fn begin_commit(
         &self,
         capability_id: &CapabilityId,
         evaluated_under: Option<EvaluatorRegistrationId>,
     ) -> Option<EvaluationCommit<'_>> {
+        self.begin_commit_batch(&mut vec![capability_id.clone()], |id| (id, evaluated_under))
+    }
+
+    /// Enter the publication section for beats published together,
+    /// keeping those whose installed registration is EXACTLY the one they
+    /// were evaluated under (`None`: no evaluator). `None` when none is
+    /// left. The guard MUST be held for the whole publication.
+    pub(crate) fn begin_commit_batch<T>(
+        &self,
+        beats: &mut Vec<T>,
+        evaluated: impl Fn(&T) -> (&CapabilityId, Option<EvaluatorRegistrationId>),
+    ) -> Option<EvaluationCommit<'_>> {
         let guard = self.acquire_commit();
-        let current = self
-            .slots
-            .get(capability_id)
-            .map(|slot| slot.registration_id);
-        (current == evaluated_under).then_some(EvaluationCommit { _guard: guard })
+        beats.retain(|beat| {
+            let (capability_id, under) = evaluated(beat);
+            self.slots
+                .get(capability_id)
+                .map(|slot| slot.registration_id)
+                == under
+        });
+        (!beats.is_empty()).then_some(EvaluationCommit { _guard: guard })
     }
 
     /// Run `poke` while holding the publication section, but only if

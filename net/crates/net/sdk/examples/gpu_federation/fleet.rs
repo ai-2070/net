@@ -55,21 +55,23 @@ fn cpu() -> f64 {
     })
 }
 
-/// Updates signed and processor time since the last look.
-struct Cost(Instant, u64, f64);
+/// Updates, signatures and processor time since the last look.
+struct Cost(Instant, u64, u64, f64);
 
 impl Cost {
     fn now(federation: &Federation) -> Self {
-        let signed = federation.sites.iter().map(|s| s.readiness_signed()).sum();
-        Self(Instant::now(), signed, cpu())
+        let updates = federation.sites.iter().map(|s| s.readiness_signed()).sum();
+        let signatures = federation.sites.iter().map(|s| s.signatures()).sum();
+        Self(Instant::now(), updates, signatures, cpu())
     }
 
     fn since(&self, federation: &Federation) -> String {
         let now = Self::now(federation);
         let seconds = (now.0 - self.0).as_secs_f64();
         let updates = (now.1 - self.1) as f64 / seconds;
-        let cores = (now.2 - self.2) / seconds;
-        format!("{updates:5.0} updates/s, {cores:.2} cores")
+        let signatures = (now.2 - self.2) as f64 / seconds;
+        let cores = (now.3 - self.3) / seconds;
+        format!("{updates:5.0} updates/s, {signatures:4.0} signatures/s, {cores:.2} cores")
     }
 }
 
