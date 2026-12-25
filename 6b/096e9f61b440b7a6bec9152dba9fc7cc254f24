@@ -1,0 +1,29 @@
+net/crates/net/sdk/examples/gpu_federation/federation.rs
+  s_77756dea984ca7::t_a626c037a8996b 1525-1534,1563,1567-1576,1596,1965
+  s_77756dea984ca7::t_0576fe3cfa8bfc 1962-1964
+  s_77756dea984ca7::t_2249a3d7fa841e 1966
+  s_77756dea984ca7::t_fce50caf43df92 1961
+net/crates/net/sdk/src/org/call.rs
+  s_77756dea984ca7::t_a626c037a8996b 498-516,518-524
+  s_77756dea984ca7::t_01914263211337 517
+net/crates/net/src/adapter/net/mesh_rpc.rs
+  s_77756dea984ca7::t_a626c037a8996b 9895-9908
+net/crates/net/sdk/tests/gpu_federation.rs
+  s_77756dea984ca7::t_120ffe558be97d 744-766
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6b096e9f61b440b7a6bec9152dba9fc7cc254f24",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
