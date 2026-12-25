@@ -8353,6 +8353,89 @@ fn expire_and_publish_consumer_cells(
     moved
 }
 
+/// An evaluated beat on its way to being signed.
+struct SensingBeat {
+    branch: sensing::ProviderInterestKey,
+    evaluated_under: Option<sensing::EvaluatorRegistrationId>,
+    unsigned: sensing::UnsignedAttestation,
+    /// This node watches the branch itself.
+    local: bool,
+    /// This node's sensing leader has a row on the branch.
+    leader_row: bool,
+}
+
+/// How long an evaluated beat may wait for the others of its wake. Only
+/// evaluators that are slow to answer make it matter.
+const SENSING_BATCH_WAIT: Duration = Duration::from_millis(5);
+
+/// One wake's beats, by the peers they go to and the audience they are for.
+#[derive(Default)]
+struct SensingBatches {
+    open: Vec<SensingBatch>,
+}
+
+struct SensingBatch {
+    peers: Vec<u64>,
+    audience: sensing::AudienceScopeCommitment,
+    since: Instant,
+    bytes: usize,
+    beats: Vec<SensingBeat>,
+}
+
+impl SensingBatches {
+    /// Add a beat, and take the batches that must not wait for more.
+    fn push(
+        &mut self,
+        mut peers: Vec<u64>,
+        beat: SensingBeat,
+    ) -> Vec<(Vec<u64>, Vec<SensingBeat>)> {
+        peers.sort_unstable();
+        let now = Instant::now();
+        let audience = beat.unsigned.audience_scope;
+        let bytes = beat.unsigned.entry_bytes();
+        let mut ready: Vec<SensingBatch> = Vec::new();
+        let fits = |batch: &SensingBatch| {
+            batch.bytes + bytes <= sensing::ATTESTATION_BATCH_BYTES
+                && batch.beats.len() < sensing::MAX_ATTESTATION_BATCH
+        };
+        let same = |batch: &SensingBatch| batch.peers == peers && batch.audience == audience;
+        if let Some(at) = self.open.iter().position(&same) {
+            if !fits(&self.open[at]) {
+                ready.push(self.open.swap_remove(at));
+            }
+        }
+        match self.open.iter_mut().find(|batch| same(batch)) {
+            Some(batch) => {
+                batch.bytes += bytes;
+                batch.beats.push(beat);
+            }
+            None => self.open.push(SensingBatch {
+                peers,
+                audience,
+                since: now,
+                bytes,
+                beats: vec![beat],
+            }),
+        }
+        let mut at = 0;
+        while at < self.open.len() {
+            if now.duration_since(self.open[at].since) >= SENSING_BATCH_WAIT {
+                ready.push(self.open.swap_remove(at));
+            } else {
+                at += 1;
+            }
+        }
+        ready.into_iter().map(|b| (b.peers, b.beats)).collect()
+    }
+
+    fn take(&mut self) -> Vec<(Vec<u64>, Vec<SensingBeat>)> {
+        std::mem::take(&mut self.open)
+            .into_iter()
+            .map(|b| (b.peers, b.beats))
+            .collect()
+    }
+}
+
 /// attestations; the wire form is this hop's latest cache — matched
 /// on (incarnation, seq) so a torn race skips (the next beat
 /// repairs) and "relays forward identical signed bytes" holds for
@@ -31967,6 +32050,160 @@ impl MeshNode {
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
         Some(tokio::spawn(async move {
+            // Phase 2c: the COMMIT SECTION (S0 item 7). Sealing, signing,
+            // and publication all happen while the evaluator registry's
+            // commit mutex is held, and only for the beats whose installed
+            // registration still equals the one the evaluation ran under.
+            // Because install / replace / remove hold the same mutex for
+            // their whole operation, a result computed under a registration
+            // that has since been closed or replaced can never become the
+            // latest observation — and this is a fence, not a
+            // check-then-publish: the currentness decision and the
+            // publication are one critical section.
+            //
+            // Deliberately scoped to LOCAL commit points (`latest` + the
+            // consumer cell). Network fan-out stays outside: no I/O under a
+            // registry lock, and the wire is soft state the plan explicitly
+            // refuses to linearize (§4.3).
+            let publish = |downstreams: Vec<u64>, mut beats: Vec<SensingBeat>| {
+                let now = Instant::now();
+                let signed = {
+                    // A beat whose ownership moved while its evaluator ran
+                    // is dropped: the successor's own beat or state edge
+                    // publishes the truthful answer, and the consumer
+                    // meanwhile holds or expires to Unknown.
+                    let Some(_commit) = evaluators.begin_commit_batch(&mut beats, |beat| {
+                        (&beat.branch.interest.capability_id, beat.evaluated_under)
+                    }) else {
+                        return;
+                    };
+                    let unsigned = beats.iter().map(|beat| beat.unsigned.clone()).collect();
+                    let Ok(signed) = sensing::sign_attestations(&identity, unsigned) else {
+                        return;
+                    };
+                    // SI-7: signed origin beats produced — fanned to every
+                    // downstream below, never multiplied by watcher count
+                    // (the coalescing economic claim).
+                    counters
+                        .attestations_emitted
+                        .fetch_add(signed.len() as u64, Ordering::Relaxed);
+                    counters.attestation_batches.fetch_add(1, Ordering::Relaxed);
+                    for (beat, signed) in beats.iter().zip(&signed) {
+                        // SI-4 review P1: the self-provider Local watch
+                        // consumes the signed beat through the SAME
+                        // attestation + continuity semantics as any
+                        // consumer — the origin's own live stream is
+                        // continuity-bearing by definition. The wire cache
+                        // insert also serves the leader fan-out below, which
+                        // resolves its identical signed bytes from `latest`
+                        // on (incarnation, seq).
+                        if beat.local || beat.leader_row {
+                            observations
+                                .lock()
+                                .latest
+                                .insert(beat.branch.clone(), signed.clone());
+                        }
+                        if !beat.local {
+                            continue;
+                        }
+                        // review-pass-3 §14b: the aggregate read and the cell
+                        // apply are ONE projection transaction, so a lease
+                        // tighten cannot commit in between and be overwritten
+                        // by a stale LOOSER cadence.
+                        //
+                        // Lock order (frozen): commit_mu →
+                        // sensing_local_projection_mu →
+                        // sensing_interest_table → sensing_observations.
+                        let _projection = projection_mu.lock();
+                        let interval = { table.lock().local_consumer_interval(&beat.branch, now) };
+                        if let Some(interval) = interval {
+                            let moved = observations.lock().feed_consumer_cell(
+                                &beat.branch,
+                                signed,
+                                true,
+                                interval,
+                                factor,
+                                now,
+                            );
+                            if moved {
+                                overlay.send_modify(|generation| {
+                                    *generation = generation.wrapping_add(1);
+                                });
+                            }
+                        }
+                    }
+                    // Fixtures-only guard-retention seam, at the END of the
+                    // section: the currentness test, the signature, and the
+                    // whole local publication (`latest` + the consumer cell)
+                    // are all behind us, and `_commit` must still be alive.
+                    // The witness parks here and proves a rival
+                    // replace/remove cannot complete — so releasing the guard
+                    // at ANY earlier point (right after the section opens,
+                    // before signing, or before publication) makes the
+                    // rival's `try_lock` succeed and fails the witness.
+                    #[cfg(any(test, feature = "fixtures"))]
+                    {
+                        let pause = commit_pause.lock().clone();
+                        if let Some(pause) = pause {
+                            pause();
+                        }
+                    }
+                    signed
+                };
+                // SI-4 re-review P0: locally signed beats dispatch three-way
+                // like any delivery — the Leader row hands the beat to the
+                // leader relay, whose fan-out goes out as real frames.
+                #[cfg(feature = "redex")]
+                for (beat, signed) in beats.iter().zip(&signed) {
+                    if !beat.leader_row {
+                        continue;
+                    }
+                    let Ok(semantic) = sensing::semantic_attestation(&beat.branch.interest, signed)
+                    else {
+                        continue;
+                    };
+                    let deliveries = {
+                        let mut slot = sensing_leader.lock();
+                        match slot.as_mut() {
+                            Some(leader) => leader.on_attestation(now, &semantic, true),
+                            None => Vec::new(),
+                        }
+                    };
+                    dispatch_sensing_leader_deliveries(
+                        &sink,
+                        &peers,
+                        &addr_to_node,
+                        &router,
+                        &partition_filter,
+                        local_node_id,
+                        &observations,
+                        &overlay,
+                        factor,
+                        deliveries,
+                        now,
+                    );
+                }
+                if downstreams.is_empty() {
+                    return;
+                }
+                let Ok(bytes) = sensing::encode_attestations(&signed) else {
+                    return;
+                };
+                for node in downstreams {
+                    spawn_sensing_frame_send(
+                        &sink,
+                        &peers,
+                        &addr_to_node,
+                        &router,
+                        &partition_filter,
+                        local_node_id,
+                        node,
+                        sensing::SUBPROTOCOL_READINESS_ATTESTATION as u64,
+                        sensing::SUBPROTOCOL_READINESS_ATTESTATION,
+                        bytes.clone(),
+                    );
+                }
+            };
             while !shutdown.load(Ordering::Acquire) {
                 let next = { emitter.lock().as_ref().and_then(|e| e.next_due()) };
                 let now = Instant::now();
@@ -32002,6 +32239,7 @@ impl MeshNode {
                     let Some(origin) = slot.as_mut() else { break };
                     origin.collect_due(now, generation)
                 };
+                let mut waiting = SensingBatches::default();
                 for beat in beats {
                     let digest = beat.key().interest_digest;
                     let stamp = beat.stamp();
@@ -32018,7 +32256,7 @@ impl MeshNode {
                         }
                         continue;
                     }
-                    let mut local_interval: Option<Duration> = None;
+                    let mut local = false;
                     let mut leader_row = false;
                     let peer_downstreams: Vec<u64> = downstreams
                         .into_iter()
@@ -32027,18 +32265,9 @@ impl MeshNode {
                             // SI-4 review P1 (self-provider watch):
                             // the origin's own node-local row (direct
                             // `Local` or leased `LeasedLocal`) consumes
-                            // the SAME signed beats below — take the
-                            // strictest interval across both.
+                            // the SAME signed beats below.
                             sensing::DownstreamId::Local | sensing::DownstreamId::LeasedLocal => {
-                                let interval = table
-                                    .lock()
-                                    .downstream_entry(&branch, downstream)
-                                    .map(|row| row.requested_sample_interval)
-                                    .unwrap_or(Duration::from_millis(50));
-                                local_interval = Some(
-                                    local_interval
-                                        .map_or(interval, |existing| existing.min(interval)),
-                                );
+                                local = true;
                                 None
                             }
                             // SI-4 re-review P0 (leader-as-
@@ -32066,163 +32295,24 @@ impl MeshNode {
                     // `MeshNode` — no sensing lock is held here.
                     let evaluation =
                         installed.map(|(_, evaluator)| evaluator.evaluate(&beat.request()));
-                    let unsigned = beat.into_unsigned(evaluation);
-                    // Phase 2c: the COMMIT SECTION (S0 item 7). Sealing,
-                    // signing, and publication all happen while the
-                    // evaluator registry's commit mutex is held, and the
-                    // section is entered ONLY if the capability's
-                    // installed registration still equals the one the
-                    // evaluation ran under. Because install / replace /
-                    // remove hold the same mutex for their whole
-                    // operation, a result computed under a registration
-                    // that has since been closed or replaced can never
-                    // become the latest observation — and this is a
-                    // fence, not a check-then-publish: the currentness
-                    // decision and the publication are one critical
-                    // section.
-                    //
-                    // Deliberately scoped to LOCAL commit points
-                    // (`latest` + the consumer cell). Network fan-out
-                    // stays outside: no I/O under a registry lock, and
-                    // the wire is soft state the plan explicitly refuses
-                    // to linearize (§4.3).
-                    let signed = {
-                        let Some(_commit) = evaluators
-                            .begin_commit(&branch.interest.capability_id, evaluated_under)
-                        else {
-                            // Ownership moved while the evaluator ran.
-                            // Drop the beat: the successor's own beat or
-                            // state edge publishes the truthful answer,
-                            // and the consumer meanwhile holds or
-                            // expires to Unknown.
-                            continue;
-                        };
-                        let Ok(signed) = sensing::sign_attestation(&identity, unsigned) else {
-                            continue;
-                        };
-                        // SI-7: one signed origin beat produced — fanned
-                        // to every downstream below, never multiplied by
-                        // watcher count (the coalescing economic claim).
-                        counters
-                            .attestations_emitted
-                            .fetch_add(1, Ordering::Relaxed);
-                        // SI-4 review P1: the self-provider Local watch
-                        // consumes the signed beat through the SAME
-                        // attestation + continuity semantics as any
-                        // consumer — the origin's own live stream is
-                        // continuity-bearing by definition. The wire
-                        // cache insert also serves the leader fan-out
-                        // below, which resolves its identical signed
-                        // bytes from `latest` on (incarnation, seq).
-                        if local_interval.is_some() || leader_row {
-                            observations
-                                .lock()
-                                .latest
-                                .insert(branch.clone(), signed.clone());
-                        }
-                        if local_interval.is_some() {
-                            // review-pass-3 §14b: the aggregate read and the cell
-                            // apply are ONE projection transaction. The
-                            // `local_interval` above was derived before the signature
-                            // — long enough for a lease tighten to commit in between,
-                            // which would re-anchor the shared cell to the stale
-                            // LOOSER cadence until the next beat or tick. Re-derived
-                            // under the mutex, so the value applied is the one that
-                            // was live when it was applied, matching the field's own
-                            // "changes OR applies" contract.
-                            //
-                            // Lock order (frozen): commit_mu →
-                            // sensing_local_projection_mu →
-                            // sensing_interest_table → sensing_observations.
-                            let _projection = projection_mu.lock();
-                            let interval = { table.lock().local_consumer_interval(&branch, now) };
-                            if let Some(interval) = interval {
-                                let moved = {
-                                    let mut observations = observations.lock();
-                                    observations.feed_consumer_cell(
-                                        &branch, &signed, true, interval, factor, now,
-                                    )
-                                };
-                                if moved {
-                                    overlay.send_modify(|generation| {
-                                        *generation = generation.wrapping_add(1);
-                                    });
-                                }
-                            }
-                        }
-                        // Fixtures-only guard-retention seam, at the END
-                        // of the section: the currentness test, the
-                        // signature, and the whole local publication
-                        // (`latest` + the consumer cell) are all behind
-                        // us, and `_commit` must still be alive. The
-                        // witness parks here and proves a rival
-                        // replace/remove cannot complete — so releasing
-                        // the guard at ANY earlier point (right after
-                        // `begin_commit`, before signing, or before
-                        // publication) makes the rival's `try_lock`
-                        // succeed and fails the witness.
-                        #[cfg(any(test, feature = "fixtures"))]
-                        {
-                            let pause = commit_pause.lock().clone();
-                            if let Some(pause) = pause {
-                                pause();
-                            }
-                        }
-                        signed
-                    };
-                    // SI-4 re-review P0: locally signed beats
-                    // dispatch three-way like any delivery — the
-                    // Leader row hands the beat to the leader
-                    // relay, whose fan-out goes out as real frames.
-                    #[cfg(feature = "redex")]
-                    if leader_row {
-                        if let Ok(semantic) =
-                            sensing::semantic_attestation(&branch.interest, &signed)
-                        {
-                            let deliveries = {
-                                let mut slot = sensing_leader.lock();
-                                match slot.as_mut() {
-                                    Some(leader) => leader.on_attestation(now, &semantic, true),
-                                    None => Vec::new(),
-                                }
-                            };
-                            dispatch_sensing_leader_deliveries(
-                                &sink,
-                                &peers,
-                                &addr_to_node,
-                                &router,
-                                &partition_filter,
-                                local_node_id,
-                                &observations,
-                                &overlay,
-                                factor,
-                                deliveries,
-                                now,
-                            );
-                        }
+                    // Beats for the same peers wait here for the rest of
+                    // this wake's, to share a signature and a packet.
+                    let full = waiting.push(
+                        peer_downstreams,
+                        SensingBeat {
+                            branch,
+                            evaluated_under,
+                            unsigned: beat.into_unsigned(evaluation),
+                            local,
+                            leader_row,
+                        },
+                    );
+                    for (peers, beats) in full {
+                        publish(peers, beats);
                     }
-                    #[cfg(not(feature = "redex"))]
-                    let _ = leader_row;
-                    if peer_downstreams.is_empty() {
-                        continue;
-                    }
-                    let Ok(bytes) = sensing::encode_attestation(&signed) else {
-                        continue;
-                    };
-                    for node in peer_downstreams {
-                        spawn_sensing_frame_send(
-                            &sink,
-                            &peers,
-                            &addr_to_node,
-                            &router,
-                            &partition_filter,
-                            local_node_id,
-                            node,
-                            sensing::SUBPROTOCOL_READINESS_ATTESTATION as u64,
-                            sensing::SUBPROTOCOL_READINESS_ATTESTATION,
-                            bytes.clone(),
-                        );
-                    }
+                }
+                for (peers, beats) in waiting.take() {
+                    publish(peers, beats);
                 }
             }
         }))
@@ -37172,7 +37262,23 @@ impl MeshNode {
             };
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
-                Self::handle_sensing_attestation_frame(&payload, from_node, provisional, ctx);
+                let Ok(batch) = sensing::decode_attestations(&payload) else {
+                    ctx.sensing_counters
+                        .protocol_invalid
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::trace!(
+                        from_node = format!("{:#x}", from_node),
+                        len = payload.len(),
+                        "sensing: undecodable 0x0C03 payload dropped"
+                    );
+                    continue;
+                };
+                // One signature covers the batch, so it is checked once,
+                // and not at all when nothing in it was asked for.
+                let mut authentic = None;
+                for attestation in batch {
+                    Self::handle_sensing_attestation(attestation, provisional, &mut authentic, ctx);
+                }
             }
             return;
         }
@@ -45084,23 +45190,14 @@ impl MeshNode {
     ///    next downstream refresh repairs it.
     /// 8. **Store**: latest admitted attestation per branch;
     ///    refusals in their own control-response map.
-    fn handle_sensing_attestation_frame(
-        payload: &[u8],
-        from_node: u64,
+    ///
+    /// `authentic` is whether the batch's signature verified, once known.
+    fn handle_sensing_attestation(
+        attestation: sensing::ReadinessAttestation,
         provisional: bool,
+        authentic: &mut Option<bool>,
         ctx: &DispatchCtx,
     ) {
-        let Ok(attestation) = sensing::decode_attestation(payload) else {
-            ctx.sensing_counters
-                .protocol_invalid
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(
-                from_node = format!("{:#x}", from_node),
-                len = payload.len(),
-                "sensing: undecodable 0x0C03 payload dropped"
-            );
-            return;
-        };
         let interest = sensing::CapabilityInterestKey {
             capability_id: attestation.capability_id.clone(),
             interest_digest: attestation.interest_digest,
@@ -45142,15 +45239,21 @@ impl MeshNode {
             );
             return;
         };
-        if let Err(error) = sensing::verify_attestation(&attestation, &origin_entity) {
-            ctx.sensing_counters
-                .protocol_invalid
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(
-                origin = format!("{:#x}", attestation.origin),
-                error = %error,
-                "sensing: attestation signature verification failed"
-            );
+        let authentic = *authentic.get_or_insert_with(|| {
+            let verdict = sensing::verify_attestation(&attestation, &origin_entity);
+            if let Err(error) = &verdict {
+                ctx.sensing_counters
+                    .protocol_invalid
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    origin = format!("{:#x}", attestation.origin),
+                    error = %error,
+                    "sensing: attestation signature verification failed"
+                );
+            }
+            verdict.is_ok()
+        });
+        if !authentic {
             return;
         }
         // SI-4 re-review item 8: a digest expectation solicits ONLY
@@ -45363,6 +45466,9 @@ impl MeshNode {
             }
         }
         if is_refusal {
+            let Ok(payload) = sensing::encode_attestation(&attestation) else {
+                return;
+            };
             // Closure item 6: a refusal is a cadence-request-
             // relative CONTROL response, never warm-start status —
             // it lands in the refusals map, apart from `latest`,
@@ -45416,7 +45522,7 @@ impl MeshNode {
                     ctx,
                     &branch,
                     attestation.promised_cadence,
-                    payload,
+                    &payload,
                     now,
                 );
             }
@@ -45436,7 +45542,7 @@ impl MeshNode {
                     *node,
                     sensing::SUBPROTOCOL_READINESS_ATTESTATION as u64,
                     sensing::SUBPROTOCOL_READINESS_ATTESTATION,
-                    payload.to_vec(),
+                    payload.clone(),
                 );
             }
             if partition.upstream == sensing::UpstreamAction::Deregister {
@@ -45556,7 +45662,7 @@ impl MeshNode {
             .lock()
             .set_upstream_continuity(&branch, continuity);
         let bearing = continuity == sensing::Continuity::Established;
-        Self::schedule_sensing_forwards(ctx, &branch, &attestation, payload, bearing, now);
+        Self::schedule_sensing_forwards(ctx, &branch, &attestation, bearing, now);
         // SI-4 review P0: a provider-free digest watch consumes the
         // beat directly at the consumer's own D — no provider-keyed
         // row exists to schedule through.
@@ -45589,7 +45695,6 @@ impl MeshNode {
         ctx: &DispatchCtx,
         branch: &sensing::ProviderInterestKey,
         attestation: &sensing::ReadinessAttestation,
-        payload: &[u8],
         bearing: bool,
         now: Instant,
     ) {
@@ -45721,11 +45826,15 @@ impl MeshNode {
         };
         // SI-7: relay fan-out volume — the origin's SIGNED bytes go
         // out verbatim to each downstream (plan §4.2).
-        if !forwards.is_empty() {
-            ctx.sensing_counters
-                .attestations_forwarded
-                .fetch_add(forwards.len() as u64, Ordering::Relaxed);
+        if forwards.is_empty() {
+            return;
         }
+        let Ok(payload) = sensing::encode_attestation(attestation) else {
+            return;
+        };
+        ctx.sensing_counters
+            .attestations_forwarded
+            .fetch_add(forwards.len() as u64, Ordering::Relaxed);
         for node in forwards {
             spawn_sensing_frame_send(
                 &ctx.sink,
@@ -45737,7 +45846,7 @@ impl MeshNode {
                 node,
                 stream_id,
                 sensing::SUBPROTOCOL_READINESS_ATTESTATION,
-                payload.to_vec(),
+                payload.clone(),
             );
         }
     }

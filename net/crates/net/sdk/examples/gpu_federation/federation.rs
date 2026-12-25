@@ -1045,6 +1045,15 @@ impl Site {
             .load(Ordering::Relaxed)
     }
 
+    /// Signatures made for them: answers for the same ingresses share one.
+    pub fn signatures(&self) -> u64 {
+        self.mesh
+            .node()
+            .sensing_counters()
+            .attestation_batches
+            .load(Ordering::Relaxed)
+    }
+
     pub fn spec(&self) -> &SiteSpec {
         &self.shared.spec
     }

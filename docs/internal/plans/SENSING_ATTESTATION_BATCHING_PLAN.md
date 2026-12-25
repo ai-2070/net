@@ -1,6 +1,14 @@
 # Sensing Attestation Batching — Plan
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
+
+**Update, 2026-12-25:** a simpler form shipped for Ed25519 with
+[`GPU_FEDERATION_LIVE_LOAD_PLAN.md`](GPU_FEDERATION_LIVE_LOAD_PLAN.md). Beats
+for the same downstreams share one 0x0C03 frame of up to 16 entries and one
+signature over the list of their digests. A hop that forwards one alone sends
+the other digests with it. There is no tree, salt or new subprotocol, and §1's
+frame layout is out of date. What is left here is the post-quantum case.
+
 Written at `master` `05c59f127` (2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16; code references
 refreshed at `a49b58e3a` on 2026-12-17.
 

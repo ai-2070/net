@@ -507,14 +507,27 @@ impl OriginEmitter {
     /// this instant — attested content, read at collection time
     /// (§3.4). Evaluate each returned beat via [`DueBeat::request`]
     /// outside the lock, then seal with [`DueBeat::into_unsigned`].
+    ///
+    /// When any stream is due, those due within a tenth of their cadence
+    /// come along, no sooner than the floor after their last beat.
+    /// Streams of one cadence so end up due together, and what is due
+    /// together shares a signature.
     pub fn collect_due(&mut self, now: Instant, generation: u64) -> Vec<DueBeat> {
         let mut due = Vec::new();
+        if self.next_due().is_none_or(|next| next > now) {
+            return due;
+        }
+        let floor = self.cadence_floor;
         let stamp = self.touch();
         for slot in self.slots.values_mut() {
             let Some(stream) = &mut slot.live else {
                 continue;
             };
-            if stream.due_at > now {
+            let soon = schedule_after(now, stream.promised_cadence / 10);
+            let rested = stream
+                .last_emitted_at
+                .is_some_and(|last| schedule_after(last, floor) <= now);
+            if stream.due_at > now && !(rested && stream.due_at <= soon) {
                 continue;
             }
             let seq = slot.next_seq;
@@ -725,6 +738,34 @@ mod tests {
         assert_eq!(unsigned.status_reason, StatusReason::TemporarilyUnevaluable);
         assert_eq!(unsigned.seq, 0);
         assert_eq!(unsigned.origin_incarnation, Incarnation::new(2));
+    }
+
+    #[test]
+    fn streams_nearly_due_come_along_and_stay_together() {
+        let mut emitter = OriginEmitter::new(1, Incarnation::new(1), Duration::from_millis(50));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Registered 40 ms apart, each sampled every second.
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            let now = at(i as u64 * 40);
+            emitter
+                .register(&spec(name, "x"), Duration::from_secs(2), now)
+                .unwrap();
+            assert_eq!(
+                emitter.collect_due(now, 1).len(),
+                1,
+                "a first beat is alone"
+            );
+        }
+        assert!(emitter.collect_due(at(999), 1).is_empty(), "none is due");
+        assert_eq!(emitter.collect_due(at(1000), 1).len(), 3);
+        assert!(emitter.collect_due(at(1999), 1).is_empty());
+        assert_eq!(emitter.collect_due(at(2000), 1).len(), 3);
+        // One that just spoke keeps the floor between its beats.
+        emitter.poke(&CapabilityId::new("a"), at(2960));
+        assert_eq!(emitter.collect_due(at(2960), 1).len(), 3);
+        emitter.poke(&CapabilityId::new("b"), at(2980));
+        assert!(emitter.collect_due(at(2980), 1).is_empty());
     }
 
     #[test]
