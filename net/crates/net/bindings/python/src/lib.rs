@@ -4381,6 +4381,39 @@ mod mesh_bindings {
             })
         }
 
+        /// Where the node's arrivals stand now, as an opaque token: take
+        /// it before a `poll` that may come back empty, then pass it to
+        /// `wait_for_arrivals`.
+        fn arrival_mark(&self) -> String {
+            let arrivals = self.node.arrivals();
+            arrivals.map_or(0, |a| a.generation()).to_string()
+        }
+
+        /// Wait up to `timeout` seconds for events to arrive for `poll`
+        /// since `mark` (from `arrival_mark`): `True` as soon as one does,
+        /// `False` when the timeout passes first.
+        fn wait_for_arrivals<'py>(
+            &self,
+            py: Python<'py>,
+            mark: &str,
+            timeout: f64,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let seen: u64 = mark
+                .parse()
+                .map_err(|_| PyValueError::new_err("not a mark from arrival_mark"))?;
+            let arrivals = self.node.arrivals();
+            let wait = super::arrival_wait(timeout);
+            pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                let arrived = async {
+                    match &arrivals {
+                        Some(arrivals) => arrivals.changed_since(seen).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                Ok(tokio::time::timeout(wait, arrived).await.is_ok())
+            })
+        }
+
         /// Subscribe to a channel on `publisher_node_id`. Optional
         /// `token` carries a `PermissionToken` for capability auth.
         #[pyo3(signature = (publisher_node_id, channel, token=None))]

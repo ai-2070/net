@@ -4122,6 +4122,16 @@ class AsyncNetMesh:
     async def accept(self, peer_node_id: int) -> str: ...
     async def push_to(self, peer_addr: str, json: str) -> bool: ...
     async def poll(self, limit: int) -> List[StoredEvent]: ...
+    def arrival_mark(self) -> str:
+        """Where the node's arrivals stand now, as an opaque token: take it
+        before a ``poll`` that may come back empty, then pass it to
+        ``wait_for_arrivals``."""
+        ...
+    async def wait_for_arrivals(self, mark: str, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds for events to arrive for ``poll``
+        since ``mark``: ``True`` as soon as one does, ``False`` when the
+        timeout passes first."""
+        ...
     async def subscribe_channel(
         self,
         publisher_node_id: int,
