@@ -162,9 +162,10 @@ impl Mesh {
     /// failures per `policy`; the last error from the final attempt
     /// is returned on exhaustion. The underlying [`CallOptions`] is
     /// re-used for every attempt — note that `opts.deadline` is an
-    /// absolute `Instant` and does NOT advance across retries, so
-    /// the total wall-clock window is bounded by the initial
-    /// deadline plus the sum of backoffs.
+    /// absolute `Instant` and does NOT advance across retries: it bounds
+    /// all attempts and backoffs together. Once it has passed, or a
+    /// backoff would outlast it, the last error is returned instead of
+    /// an attempt that could only time out.
     pub async fn call_with_retry(
         &self,
         target_node_id: u64,
@@ -173,7 +174,7 @@ impl Mesh {
         opts: CallOptions,
         policy: &RetryPolicy,
     ) -> std::result::Result<RpcReply, RpcError> {
-        retry_loop(policy, |attempt| {
+        retry_loop(policy, opts.deadline, |attempt| {
             let payload = payload.clone();
             let opts = opts.clone();
             let _ = attempt;
@@ -194,7 +195,7 @@ impl Mesh {
         opts: CallOptions,
         policy: &RetryPolicy,
     ) -> std::result::Result<RpcReply, RpcError> {
-        retry_loop(policy, |attempt| {
+        retry_loop(policy, opts.deadline, |attempt| {
             let payload = payload.clone();
             let opts = opts.clone();
             let _ = attempt;
@@ -270,9 +271,11 @@ impl Mesh {
 /// Run `attempt_fn` up to `policy.max_attempts` times, sleeping
 /// per-attempt backoff between failed retryable attempts. Returns
 /// the first `Ok`, or the last `Err` on exhaustion / the first
-/// non-retryable `Err` immediately.
+/// non-retryable `Err` immediately. No attempt starts past `deadline`,
+/// which every attempt shares.
 async fn retry_loop<T, F, Fut>(
     policy: &RetryPolicy,
+    deadline: Option<Instant>,
     mut attempt_fn: F,
 ) -> std::result::Result<T, RpcError>
 where
@@ -291,6 +294,9 @@ where
                     return Err(e);
                 }
                 let backoff = compute_backoff(policy, attempt);
+                if deadline.is_some_and(|at| Instant::now() + backoff >= at) {
+                    return Err(e);
+                }
                 last_err = Some(e);
                 if !backoff.is_zero() {
                     tokio::time::sleep(backoff).await;
