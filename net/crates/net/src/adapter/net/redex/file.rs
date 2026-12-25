@@ -323,7 +323,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = tokio::time::sleep(d) => {
-                                if let Err(e) = sync_from_worker(&task_disk) {
+                                if let Err(e) = sync_from_worker(&task_disk, DiskSegment::sync_if_written) {
                                     tracing::warn!(
                                         error = %e,
                                         "Interval fsync failed; continuing"
@@ -353,7 +353,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = task_signal.notified() => {
-                                if let Err(e) = sync_from_worker(&task_disk) {
+                                if let Err(e) = sync_from_worker(&task_disk, DiskSegment::sync) {
                                     tracing::warn!(
                                         error = %e,
                                         "EveryN fsync failed; tail may be unsynced"
@@ -380,7 +380,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = tokio::time::sleep(period) => {
-                                if let Err(e) = sync_from_worker(&task_disk) {
+                                if let Err(e) = sync_from_worker(&task_disk, DiskSegment::sync_if_written) {
                                     tracing::warn!(
                                         error = %e,
                                         "IntervalOrBytes (timer) fsync failed; continuing"
@@ -388,7 +388,7 @@ impl RedexFile {
                                 }
                             }
                             _ = task_signal.notified() => {
-                                if let Err(e) = sync_from_worker(&task_disk) {
+                                if let Err(e) = sync_from_worker(&task_disk, DiskSegment::sync) {
                                     tracing::warn!(
                                         error = %e,
                                         "IntervalOrBytes (bytes) fsync failed; continuing"
@@ -418,7 +418,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = task_signal.notified() => {
-                                if let Err(e) = sync_from_worker(&task_disk) {
+                                if let Err(e) = sync_from_worker(&task_disk, DiskSegment::sync) {
                                     tracing::warn!(
                                         error = %e,
                                         "IntervalOrBytes (bytes) fsync failed; continuing"
@@ -2230,11 +2230,14 @@ fn load_payload(entry: &RedexEntry, segment: &mut HeapSegment) -> Option<Bytes> 
 /// tasks to another thread. A current-thread runtime has none to hand them
 /// to.
 #[cfg(feature = "redex-disk")]
-fn sync_from_worker(disk: &DiskSegment) -> Result<(), RedexError> {
+fn sync_from_worker(
+    disk: &DiskSegment,
+    sync: fn(&DiskSegment) -> Result<(), RedexError>,
+) -> Result<(), RedexError> {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::current().runtime_flavor() {
-        RuntimeFlavor::CurrentThread => disk.sync(),
-        _ => tokio::task::block_in_place(|| disk.sync()),
+        RuntimeFlavor::CurrentThread => sync(disk),
+        _ => tokio::task::block_in_place(|| sync(disk)),
     }
 }
 
@@ -3790,8 +3793,8 @@ mod tests {
             },
         );
 
-        // No appends; the timer arm should still fire on schedule.
         for _ in 0..3 {
+            f.append(b"x").unwrap();
             tokio::time::advance(std::time::Duration::from_millis(50)).await;
             tokio::task::yield_now().await;
         }
@@ -4137,8 +4140,8 @@ mod tests {
             &dir,
             super::FsyncPolicy::Interval(std::time::Duration::from_millis(50)),
         );
-        // No appends yet, but the timer ticks anyway.
         for _ in 0..3 {
+            f.append(b"x").unwrap();
             tokio::time::advance(std::time::Duration::from_millis(50)).await;
             tokio::task::yield_now().await;
         }
@@ -4152,6 +4155,39 @@ mod tests {
             observed,
         );
         f.close().unwrap();
+    }
+
+    /// Audit issue 148. The timer leaves a file alone that nothing was
+    /// written to since its last sync, and tries again after one that failed.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_fsync_timer_skips_an_idle_file() {
+        let dir = tmp_persistent_dir("fsync_idle");
+        let period = std::time::Duration::from_millis(50);
+        for (name, policy) in [
+            ("fsync/idle", super::FsyncPolicy::Interval(period)),
+            (
+                "fsync/idle_bytes",
+                super::FsyncPolicy::IntervalOrBytes {
+                    period,
+                    max_bytes: 1 << 20,
+                },
+            ),
+        ] {
+            let f = make_persistent_with_policy(name, &dir, policy);
+            f.append(b"x").unwrap();
+            tokio::time::sleep(period * 10).await;
+            assert_eq!(f.sync_count(), Some(1), "nine periods without a write");
+
+            f.disk().unwrap().arm_next_sync_failure();
+            f.append(b"y").unwrap();
+            tokio::time::sleep(period * 10).await;
+            assert_eq!(f.sync_count(), Some(2), "one failed, the next did not");
+
+            f.sync().unwrap();
+            assert_eq!(f.sync_count(), Some(3), "asked for, so done");
+            f.close().unwrap();
+        }
     }
 
     #[cfg(feature = "redex-disk")]

@@ -261,6 +261,12 @@ pub(super) struct DiskSegment {
     /// the append paths, reset to 0 inside `sync()` after the
     /// fsyncs succeed. Only meaningful when `fsync_max_bytes > 0`.
     bytes_since_sync: AtomicU64,
+    /// Whether anything may have been written that no [`Self::sync`] has
+    /// covered. Set after a write and cleared before an fsync, so a write
+    /// that lands during one is counted for the next. Set on open too: what
+    /// recovery read may be in the page cache of a process that died, and
+    /// nowhere else.
+    unsynced: AtomicBool,
     /// Wake-up signal for the background fsync worker. The
     /// appender notifies this when either threshold (appends or
     /// bytes) is crossed, then returns immediately — the fsync
@@ -726,6 +732,7 @@ impl DiskSegment {
             fsync_max_bytes,
             appends_since_sync: AtomicU64::new(0),
             bytes_since_sync: AtomicU64::new(0),
+            unsynced: AtomicBool::new(true),
             fsync_signal: Arc::new(Notify::new()),
             poisoned: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -841,6 +848,7 @@ impl DiskSegment {
     /// are unaffected and continue to fsync synchronously,
     /// surfacing any error.
     fn maybe_sync_after_append(&self, applied: u64, bytes_written: u64) {
+        self.unsynced.store(true, Ordering::Release);
         let mut should_signal = false;
         if self.fsync_every_n > 0 && applied > 0 {
             let prev = self.appends_since_sync.fetch_add(applied, Ordering::AcqRel);
@@ -930,6 +938,7 @@ impl DiskSegment {
     }
 
     fn rollback_truncate(&self, file_name: &str, target_len: u64) {
+        self.unsynced.store(true, Ordering::Release);
         let path = self.live_gen_path(file_name);
         match OpenOptions::new().write(true).open(&path) {
             Ok(f) => {
@@ -1405,6 +1414,25 @@ impl DiskSegment {
     /// `EveryN(1)` keep up with the appender instead of serializing
     /// behind it.
     pub(super) fn sync(&self) -> Result<(), RedexError> {
+        self.unsynced.store(false, Ordering::Release);
+        let synced = self.sync_files();
+        if synced.is_err() {
+            self.unsynced.store(true, Ordering::Release);
+        }
+        synced
+    }
+
+    /// [`Self::sync`], if anything was written since the last one. For a
+    /// timer, which fires on idle files too.
+    pub(super) fn sync_if_written(&self) -> Result<(), RedexError> {
+        if self.unsynced.load(Ordering::Acquire) {
+            self.sync()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn sync_files(&self) -> Result<(), RedexError> {
         #[cfg(test)]
         if self.fail_next_sync.swap(false, Ordering::AcqRel) {
             return Err(RedexError::Io("test-injected sync failure".into()));
