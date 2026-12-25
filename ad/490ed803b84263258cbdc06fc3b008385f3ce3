@@ -1,0 +1,19 @@
+net/crates/net/src/adapter/net/behavior/org_sensing_demand.rs
+  s_77756dea984ca7::t_d2c3fd1cb80266 3781-3784
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ad490ed803b84263258cbdc06fc3b008385f3ce3",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
