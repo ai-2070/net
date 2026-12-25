@@ -268,6 +268,30 @@ pub fn should_emit_heat(
     }
 }
 
+/// Below this a heat tag, which carries two decimals, reads `0.00`.
+const LEAST_WIRE_RATE: f64 = 0.005;
+
+/// `decision`, but with a rate that would go out as `0.00` treated as none:
+/// the announced heat is withdrawn once, and nothing is said after that
+/// until the rate shows again. `on_wire` is the current rate as the tag would
+/// carry it.
+pub(super) fn withdraw_unshown(
+    decision: EmissionDecision,
+    on_wire: f64,
+    last_emitted: Option<f64>,
+) -> EmissionDecision {
+    match decision {
+        EmissionDecision::Emit { .. } if on_wire < LEAST_WIRE_RATE => {
+            if last_emitted.is_some_and(|last| last > 0.0) {
+                EmissionDecision::Withdraw
+            } else {
+                EmissionDecision::Suppress
+            }
+        }
+        _ => decision,
+    }
+}
+
 /// Validation errors for [`DataGravityPolicy`].
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum DataGravityPolicyError {
