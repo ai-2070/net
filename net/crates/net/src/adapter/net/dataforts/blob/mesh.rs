@@ -2881,11 +2881,11 @@ impl MeshBlobAdapter {
         // the verify hash to the blocking pool above threshold so
         // a multi-MiB Small/Manifest store doesn't stall the runtime
         // worker. (§6.1)
-        let computed: [u8; 32] = if bytes.len() >= BLAKE3_OFFLOAD_THRESHOLD_BYTES {
-            let snapshot = Bytes::copy_from_slice(bytes);
-            blake3_hash_offload_bytes(&snapshot).await
-        } else {
-            blake3::hash(bytes).into()
+        let snapshot = (self.persistent || bytes.len() >= BLAKE3_OFFLOAD_THRESHOLD_BYTES)
+            .then(|| Bytes::copy_from_slice(bytes));
+        let computed: [u8; 32] = match &snapshot {
+            Some(snapshot) => blake3_hash_offload_bytes(snapshot).await,
+            None => blake3::hash(bytes).into(),
         };
         if computed != *hash {
             return Err(BlobError::HashMismatch {
@@ -2893,7 +2893,7 @@ impl MeshBlobAdapter {
                 actual: computed,
             });
         }
-        self.store_chunk_with_lock(hash, bytes).await
+        self.store_chunk_with_lock(hash, bytes, snapshot).await
     }
 
     /// Internal: store a chunk whose `hash` the caller has already
@@ -2913,20 +2913,45 @@ impl MeshBlobAdapter {
         hash: &[u8; 32],
         bytes: &[u8],
     ) -> Result<(), BlobError> {
-        self.store_chunk_with_lock(hash, bytes).await
+        self.store_chunk_with_lock(hash, bytes, None).await
     }
 
     /// Body shared by `store_chunk` (verifying) and
     /// `store_chunk_prehashed` (trusts caller): per-hash lock acquire,
     /// run `store_chunk_locked`, best-effort lock-entry cleanup.
-    async fn store_chunk_with_lock(&self, hash: &[u8; 32], bytes: &[u8]) -> Result<(), BlobError> {
+    ///
+    /// A chunk that goes to disk is written on the blocking pool: a new one
+    /// opens a file and syncs it and its directory. `shared` is `bytes`
+    /// again, for a caller that has them refcounted; otherwise they are
+    /// copied for that.
+    async fn store_chunk_with_lock(
+        &self,
+        hash: &[u8; 32],
+        bytes: &[u8],
+        shared: Option<Bytes>,
+    ) -> Result<(), BlobError> {
+        if self.persistent {
+            let bytes = shared.unwrap_or_else(|| Bytes::copy_from_slice(bytes));
+            let (adapter, hash) = (self.clone(), *hash);
+            let lock = self.hash_lifecycle(&hash);
+            // The write holds the lock itself, since it runs to its end even
+            // if this future is dropped.
+            let guard = Arc::clone(&lock).lock_owned().await;
+            return run_blocking(move || {
+                let result = adapter.store_chunk_locked(&hash, &bytes);
+                drop(guard);
+                adapter.release_hash_lifecycle(&hash, lock);
+                result
+            })
+            .await;
+        }
         // Per-hash serialization: one in-flight `store_chunk` per
         // content hash at a time. The lock entry is created lazily
         // and best-effort reclaimed after the store completes.
         let lock = self.hash_lifecycle(hash);
         let result = {
             let _guard = lock.lock().await;
-            self.store_chunk_locked(hash, bytes).await
+            self.store_chunk_locked(hash, bytes)
         };
         self.release_hash_lifecycle(hash, lock);
         result
@@ -2942,7 +2967,10 @@ impl MeshBlobAdapter {
         bytes: &Bytes,
     ) -> Result<(), BlobError> {
         match blob {
-            BlobRef::Small { hash, .. } => self.store_chunk_prehashed(hash, bytes).await?,
+            BlobRef::Small { hash, .. } => {
+                self.store_chunk_with_lock(hash, bytes, Some(bytes.clone()))
+                    .await?
+            }
             BlobRef::Manifest { chunks, .. } => self.store_manifest_chunks(chunks, bytes).await?,
             BlobRef::Tree { .. } => return self.store(blob, bytes).await,
         }
@@ -2976,7 +3004,8 @@ impl MeshBlobAdapter {
         }
         let mut futs = futures::stream::iter(items.into_iter().map(
             |(hash, chunk): ([u8; 32], Bytes)| async move {
-                self.store_chunk_prehashed(&hash, &chunk).await
+                self.store_chunk_with_lock(&hash, &chunk, Some(chunk.clone()))
+                    .await
             },
         ))
         .buffer_unordered(MANIFEST_STORE_CONCURRENCY);
@@ -3020,7 +3049,7 @@ impl MeshBlobAdapter {
     /// Body of [`Self::store_chunk`] run under the per-hash lock.
     /// Split out so the lock-acquire / cleanup wrapper can early-
     /// return cleanly via `?` without the per-hash entry leaking.
-    async fn store_chunk_locked(&self, hash: &[u8; 32], bytes: &[u8]) -> Result<(), BlobError> {
+    fn store_chunk_locked(&self, hash: &[u8; 32], bytes: &[u8]) -> Result<(), BlobError> {
         // PERF_AUDIT §6.7 — cached open elides the per-call
         // channel name build + RedexFileConfig clone + Redex ACL
         // probe + replication validate + reopen-match.
@@ -7553,6 +7582,31 @@ mod tests {
             assert_eq!(report.stripes_already_healthy, 1);
         });
         assert!(repair.await, "a repair");
+    }
+
+    /// Chunks that go to disk are stored side by side, not one after the
+    /// other on the caller's worker, and a store whose caller went away
+    /// still ends with its lock given back.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn storing_on_disk_does_not_hold_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = persistent_adapter(dir.path());
+        let bytes = vec![3; 1 << 20];
+        let hash: [u8; 32] = blake3::hash(&bytes).into();
+
+        // The store is under way when the first poll returns.
+        let mut store = Box::pin(adapter.store_chunk_prehashed(&hash, &bytes));
+        assert!(futures::poll!(store.as_mut()).is_pending());
+        drop(store);
+
+        let lock = adapter.hash_lifecycle(&hash);
+        drop(lock.lock().await);
+        adapter.release_hash_lifecycle(&hash, lock);
+        assert_eq!(adapter.fetch_chunk(&hash).await.unwrap(), bytes);
+        while !adapter.in_flight_stores.is_empty() {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Repair on an already-healthy RS blob is a no-op: every
