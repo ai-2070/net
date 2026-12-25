@@ -920,15 +920,16 @@ impl Site {
     }
 
     /// A site on its own machine, listening on `bind` and serving at once.
+    /// Its cluster is simulated without a `backend`.
     pub async fn join(
         pass: &Pass,
         dir: &Path,
         bind: &str,
         spec: SiteSpec,
-        backend: Arc<dyn Backend>,
+        backend: Option<Arc<dyn Backend>>,
     ) -> Result<Self, Error> {
         let mesh = pass.enter(dir, bind, true).await?;
-        let mut site = Self::on(mesh, spec, &HashMap::new(), Some(backend))?;
+        let mut site = Self::on(mesh, spec, &HashMap::new(), backend)?;
         site.start().await?;
         Ok(site)
     }

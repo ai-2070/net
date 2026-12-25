@@ -35,6 +35,10 @@
 //! cargo run --release ... --example gpu_federation -- --fleet 20x50 --pool-per-model
 //! ```
 //!
+//! `--processes` gives every node of the fleet a process of its own, as in
+//! production, and also times how long a site that is killed and restarted
+//! takes to be seen again.
+//!
 //! With `--busy 80` it measures how often several ingresses pick the same site
 //! at once, at 80% of what the fleet can do:
 //!
@@ -54,6 +58,7 @@
 #[allow(dead_code)]
 mod federation;
 mod fleet;
+mod processes;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -88,6 +93,7 @@ struct Args {
     loss: u64,
     fleet: Option<fleet::Fleet>,
     pool_per_model: bool,
+    processes: bool,
     busy: Option<u64>,
 }
 
@@ -103,6 +109,7 @@ fn parse_args() -> Result<Args, Error> {
         loss: 0,
         fleet: None,
         pool_per_model: false,
+        processes: false,
         busy: None,
     };
     let mut it = std::env::args().skip(1);
@@ -118,6 +125,10 @@ fn parse_args() -> Result<Args, Error> {
             }
             "--pool-per-model" => {
                 args.pool_per_model = true;
+                continue;
+            }
+            "--processes" => {
+                args.processes = true;
                 continue;
             }
             "--fleet" => {
@@ -592,9 +603,15 @@ async fn chat(args: &Args) -> Result<(), Error> {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
+    if std::env::args().nth(1).as_deref() == Some(processes::NODE) {
+        return processes::node().await;
+    }
     let args = parse_args()?;
     if let Some(mut fleet) = args.fleet {
         fleet.pool_per_model = args.pool_per_model;
+        if args.processes {
+            return processes::run(&fleet, args.seed, args.seconds);
+        }
         if let Some(percent) = args.busy {
             return fleet::busy(&fleet, percent, args.apart, args.seed, args.seconds).await;
         }
