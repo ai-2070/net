@@ -1532,9 +1532,12 @@ async fn the_ordered_egress_is_bounded_and_keeps_the_latest_decision() {
     // assertion below derive from this name, so a production bound that moves
     // moves this expectation with it instead of failing correctly bounded
     // behaviour.
-    const EXPECTED_BOUND: u64 = 128;
-    // Strictly more than the bound, so eviction MUST happen.
-    const BURST: usize = EXPECTED_BOUND as usize + 12;
+    const EXPECTED_BOUND: u64 = 4096;
+    // Every interest but the last is released again at once, which is a second
+    // datagram: the registry admits only as many holders as the queue has room
+    // for. Strictly more datagrams than the bound, so eviction MUST happen.
+    const BURST: usize = EXPECTED_BOUND as usize / 2 + 12;
+    const DATAGRAMS: u64 = 2 * BURST as u64 - 1;
     let last_spec = distinct_org_spec(b_id, BURST - 1);
     let last_key = ProviderInterestKey::new(last_spec.key(), b_id);
 
@@ -1545,11 +1548,17 @@ async fn the_ordered_egress_is_bounded_and_keeps_the_latest_decision() {
         // is synchronous but it still needs the runtime CONTEXT, exactly as the
         // pre-existing legacy `spawn_sensing_frame_send` does on this same chain.
         tokio::task::spawn_blocking(move || {
-            let mut tickets = Vec::with_capacity(BURST);
+            let mut tickets = Vec::new();
             for index in 0..BURST {
                 let spec = distinct_org_spec(b_id, index);
-                if let Ok(ticket) = a.acquire_sensing_interest_lease(&spec, b_id, D) {
+                let ticket = a
+                    .acquire_sensing_interest_lease(&spec, b_id, D)
+                    .expect("each distinct own-org interest must acquire");
+                if index == BURST - 1 {
                     tickets.push(ticket);
+                } else {
+                    a.try_release_sensing_interest_lease(ticket)
+                        .expect("the release must not be refused");
                 }
             }
             let _ = done_tx.send(tickets);
@@ -1580,14 +1589,14 @@ async fn the_ordered_egress_is_bounded_and_keeps_the_latest_decision() {
     );
     assert!(
         state.dropped_oldest > 0,
-        "a burst of {BURST} datagrams past the bound evicted NOTHING ({state:?}). \
+        "a burst of {DATAGRAMS} datagrams past the bound evicted NOTHING ({state:?}). \
          Either the queue is not bounded, or the overflow was absorbed without \
          being counted — and an uncounted drop is exactly the silent loss the \
          eviction counter exists to expose"
     );
     assert_eq!(
         state.depth + state.dropped_oldest,
-        BURST as u64,
+        DATAGRAMS,
         "every enqueued datagram must be accounted for as pending or evicted: \
          {state:?}"
     );
@@ -1608,6 +1617,26 @@ async fn the_ordered_egress_is_bounded_and_keeps_the_latest_decision() {
         let _ = a.try_release_sensing_interest_lease(ticket);
     }
     let _ = a.try_release_sensing_interest_lease(warm);
+    a.shutdown().await.expect("shutdown A");
+    b.shutdown().await.expect("shutdown B");
+}
+
+/// A consumer that starts up subscribes to its whole fleet at once, before the
+/// egress gets to send anything. None of it may be evicted: what is evicted is
+/// not sent again for `ttl/2`, and its provider reads `Unknown` until then.
+#[tokio::test]
+async fn a_whole_fleet_subscribed_at_once_is_not_evicted() {
+    let OrgPair { a, b, .. } = org_pair("fleet").await;
+    let b_id = b.node_id();
+    // No await until the assertion, on the runtime's only worker, so the
+    // consumer task cannot run. 1,000 is 20 sites of 50 models.
+    for index in 0..1000 {
+        let spec = distinct_org_spec(b_id, index);
+        a.acquire_sensing_interest_lease(&spec, b_id, D)
+            .expect("each distinct own-org interest must acquire");
+    }
+    let state = a.org_egress_state_for_test();
+    assert_eq!((state.depth, state.dropped_oldest), (1000, 0), "{state:?}");
     a.shutdown().await.expect("shutdown A");
     b.shutdown().await.expect("shutdown B");
 }
