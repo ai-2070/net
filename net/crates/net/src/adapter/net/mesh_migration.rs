@@ -71,6 +71,7 @@ struct Queued {
 enum Work {
     Message(Bytes),
     /// This snapshot has been fetched, or could not be.
+    #[cfg_attr(not(feature = "dataforts"), allow(dead_code))]
     Fetched {
         snapshot: Arc<SnapshotRef>,
         chunks: Result<ChunkList, String>,

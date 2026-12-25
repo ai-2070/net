@@ -267,15 +267,15 @@ pub struct MigrationLimitsJs {
 
 /// Call `tsfn` on the JS thread and wait for what it returns, for at most
 /// `timeout`.
-fn call_and_wait<A: 'static, R: 'static>(
+fn call_and_wait<A, R>(
     tsfn: &napi::threadsafe_function::ThreadsafeFunction<A, R, A, napi::Status, false>,
     args: A,
     what: &str,
     timeout: Duration,
 ) -> std::result::Result<R, String>
 where
-    A: napi::bindgen_prelude::JsValuesTupleIntoVec,
-    R: napi::bindgen_prelude::FromNapiValue + Send,
+    A: napi::bindgen_prelude::JsValuesTupleIntoVec + 'static,
+    R: napi::bindgen_prelude::FromNapiValue + Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<R>>(1);
     let status = tsfn.call_with_return_value(

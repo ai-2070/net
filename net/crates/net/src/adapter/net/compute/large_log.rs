@@ -30,6 +30,7 @@ pub(crate) struct LogRoom {
 /// A log on disk, ready for the target.
 #[derive(Debug)]
 pub(crate) struct FinalLog {
+    #[cfg_attr(not(feature = "dataforts"), allow(dead_code))]
     pub written: WrittenSnapshot,
     /// Names it for the target. `seq_through` is the position before its first
     /// entry.

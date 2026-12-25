@@ -7,11 +7,11 @@ to begin. The table is updated with each phase.
 
 | Phase | What | State |
 |---|---|---|
-| 1 | Settings, the target's announcement of its limit, refusals | Written 2026-12-25, not yet compiled or tested |
-| 2 | `SnapshotByRef`: encrypted chunks, fetch, verify, restore | Written 2026-12-25, not yet compiled or tested |
-| 3 | Clean-up and retry | Written 2026-12-25, not yet compiled or tested |
-| 4 | A larger event log | Written 2026-12-25, not yet compiled or tested |
-| 5 | Streaming `snapshot` and `restore`, the bindings, the docs | Written 2026-12-25, not yet compiled or tested |
+| 1 | Settings, the target's announcement of its limit, refusals | Done 2026-12-25 |
+| 2 | `SnapshotByRef`: encrypted chunks, fetch, verify, restore | Done 2026-12-25 |
+| 3 | Clean-up and retry | Done 2026-12-25 |
+| 4 | A larger event log | Done 2026-12-25 |
+| 5 | Streaming `snapshot` and `restore`, the bindings, the docs | Done 2026-12-25 |
 
 Paths are relative to `net/crates/net/src/adapter/net/`.
 
@@ -156,6 +156,27 @@ The bindings give and take the state a piece at a time, by offset
 (`snapshotChunk(offset)`, `restoreChunk(...)`), rather than with a stream object of
 each language. That needs no handle that lives only as long as a call. A daemon
 with only these two is asked for its pieces wherever a whole snapshot is needed.
+
+## Measured
+
+2026-12-25, two nodes on one Windows machine over loopback, optimised build
+(`opt-level=2`), a daemon that streams its state. "Stands still" is the time from
+the first event that the source refuses to the daemon being live on the target.
+
+| State | Log | Source has written the state | Live on the target | Stands still |
+|---|---|---|---|---|
+| 200 MiB | 99 MiB, 17,700 events | 0.4 s | 1.3 s | 0.34 s |
+| 200 MiB | 309 MiB, 54,100 events | 0.4 s | 2.0 s | 1.0 s |
+| 4,095 MiB | 99 MiB, 36,300 events | 8.2 s | 37.4 s | 0.38 s |
+
+A 200 MiB daemon that does not stream, and without a log, moved in 1.0 s. The
+time to stand still goes with the size of the log, not of the state: about 3.3 s
+for each GiB here, and on a slower link at least as long as it takes to send. The
+chunks were gone from the disk afterwards.
+
+To repeat it: `a_large_daemon_stands_still_for_its_log` and
+`a_really_large_daemon_moves`, both ignored, with `NET_TEST_LARGE_MOVE_MIB` and
+`NET_TEST_LARGE_LOG_MIB`.
 
 ## Limits
 
