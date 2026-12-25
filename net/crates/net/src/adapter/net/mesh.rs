@@ -21036,8 +21036,7 @@ impl MeshNode {
             period,
             provenance,
             carried_expiry,
-            Some(0),
-            None,
+            (Some(0), None),
         )
     }
 
@@ -21052,8 +21051,7 @@ impl MeshNode {
         period: Duration,
         provenance: SensingArmProvenance,
         carried_expiry: Option<Instant>,
-        unanswered: Option<u32>,
-        heard_since: Option<Instant>,
+        (unanswered, heard_since): (Option<u32>, Option<Instant>),
     ) -> bool {
         let now = Instant::now();
         let mut schedule = node.sensing_refresh.lock();
@@ -21669,8 +21667,13 @@ impl MeshNode {
                             record.period,
                             provenance,
                             record.expires_at,
-                            (!heard).then(|| record.unanswered.map_or(0, |n| n.saturating_add(1))),
-                            record.heard_since.filter(|_| !heard),
+                            if heard {
+                                (None, None)
+                            } else {
+                                let before = record.unanswered;
+                                let unanswered = before.map_or(0, |n| n.saturating_add(1));
+                                (Some(unanswered), record.heard_since)
+                            },
                         );
                     }
                     // COOPERATIVE PROGRESS. `Fire` reaches no other await, so a
