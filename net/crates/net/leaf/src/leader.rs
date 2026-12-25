@@ -1758,8 +1758,11 @@ impl<B: LeaderBackend> ProxyServer<B> {
         }
     }
 
-    /// Proxy one node event to the followers.
+    /// Proxy one node event to the followers, if there are any.
     pub fn broadcast_event(&mut self, json: &str) {
+        if self.followers.is_empty() {
+            return;
+        }
         self.post(ProxyBody::Event {
             json: json.to_string(),
         });
@@ -4150,6 +4153,10 @@ mod tests {
     fn the_leader_stamps_its_generation_on_every_message_it_sends() {
         let transport = Rc::new(RecordingTransport::new());
         let mut server = ProxyServer::new(TestBackend::new(0x99), transport.clone(), 7);
+
+        server.broadcast_event("{\"type\":\"connected\"}");
+        assert_eq!(server.stamped(), 0, "nobody follows yet");
+        server.followers.attach(1, [], []);
 
         server.announce_leadership();
         server.announce_restored("chan");
