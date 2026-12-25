@@ -5062,6 +5062,9 @@ fn start_ticker(inner: Weak<RefCell<Inner>>) {
                 if guard.closed {
                     true
                 } else {
+                    guard
+                        .node
+                        .note_carriers(|peer| guard.transport.is_reliable(peer));
                     guard.pump();
                     false
                 }

@@ -13,6 +13,7 @@
 //! for eight streams would lose as much to each lost packet as eight windows
 //! lost to eight of them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +34,17 @@ pub const LEAST_WINDOW_BYTES: u64 = 2 * PACKET;
 /// Beyond this the window does not grow: no session can use it.
 const MOST_WINDOW_BYTES: u64 = 1 << 30;
 
+/// The least a retransmit timeout waits while everything below Net is
+/// reliable ([`Path::set_reliable_carrier`]).
+///
+/// Such a carrier does not lose a packet, it delays it, for as long as it
+/// takes to repair a loss of its own. Whatever is behind that is late as
+/// well, and sending it again only puts duplicates behind the blockage. Only
+/// the two ends can still lose something. The receiver reports most of that
+/// at once, so the timeout is for the last packets of a burst. With
+/// `ReliableStream::DEFAULT_MAX_RETRIES` a stream gives up after 24 s.
+const RELIABLE_CARRIER_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Round trips that a round must see before they count while it lasts.
 const ROUND_SAMPLES: u32 = 4;
 
@@ -51,6 +63,8 @@ pub(crate) enum Loss {
 #[derive(Debug)]
 pub struct Path {
     state: Mutex<State>,
+    /// See [`Path::set_reliable_carrier`].
+    reliable_carrier: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -113,6 +127,7 @@ impl Default for Path {
                 round_samples: 0,
                 queued: false,
             }),
+            reliable_carrier: AtomicBool::new(false),
         }
     }
 }
@@ -126,6 +141,20 @@ impl Path {
     /// Wire bytes sent, or about to be, and not acknowledged.
     pub fn in_flight(&self) -> u64 {
         self.state.lock().in_flight
+    }
+
+    /// Say whether what carries this session's packets repairs its own
+    /// losses all the way to the peer.
+    pub fn set_reliable_carrier(&self, reliable: bool) {
+        self.reliable_carrier.store(reliable, Ordering::Relaxed);
+    }
+
+    /// The least that any retransmit timeout waits on this path.
+    pub(crate) fn least_timeout(&self) -> Duration {
+        match self.reliable_carrier.load(Ordering::Relaxed) {
+            true => RELIABLE_CARRIER_TIMEOUT,
+            false => Duration::ZERO,
+        }
     }
 
     pub(crate) fn rto(&self) -> Option<Duration> {

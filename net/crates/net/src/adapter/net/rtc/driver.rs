@@ -2214,6 +2214,12 @@ async fn drain_session(
                 Event::ChannelOpen(cid, _label) => {
                     session.cid = Some(cid);
                     session.open = true;
+                    let reliable = session.rtc.channel(cid).is_some_and(|channel| {
+                        channel
+                            .config()
+                            .is_some_and(|config| config.reliability == Reliability::Reliable)
+                    });
+                    transport.publish_reliable(session.id.slot, reliable);
                     for waiter in session.open_waiters.drain(..) {
                         let _ = waiter.send(Ok(()));
                     }
@@ -3189,6 +3195,11 @@ mod tests {
         .await
         .expect("driver");
         let mut browser = Browser::connect(&driver).await;
+        let peer = RtcPeerId {
+            slot: 0,
+            generation: 0,
+        };
+        assert!(driver.transport().is_reliable(peer), "as a browser asks");
 
         let mut written = 0u32;
         let mut packet = vec![0u8; BYTES];

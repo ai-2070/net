@@ -890,6 +890,21 @@ impl RtcLeafTransport {
             .is_some_and(|channel| channel.ready_state() == RtcDataChannelState::Open)
     }
 
+    /// Whether `peer`'s channel is open and retransmits until a packet
+    /// arrives. The one a browser opens does, the one a native node opens
+    /// does not.
+    pub fn is_reliable(&self, peer: NodeId) -> bool {
+        self.peers
+            .borrow()
+            .get(&peer)
+            .and_then(|link| link.channel.as_ref())
+            .is_some_and(|channel| {
+                channel.ready_state() == RtcDataChannelState::Open
+                    && channel.max_retransmits().is_none()
+                    && channel.max_packet_life_time().is_none()
+            })
+    }
+
     /// Send one packet under the §2 rules.
     ///
     /// Refuses at admission when the hard bound says so, with nothing

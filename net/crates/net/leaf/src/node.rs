@@ -1911,6 +1911,21 @@ impl LeafNode {
             .retain(|_, m| !m.deadline.expired_at(now));
     }
 
+    /// Tell each session whether its carrier repairs its own losses all the
+    /// way to the peer: whether the transport's channel to that peer
+    /// `is_reliable`, and no relay sends the packets on. A resend then waits
+    /// for seconds instead of a round trip
+    /// ([`net_wire::session::NetSession::set_reliable_carrier`]).
+    pub fn note_carriers(&self, is_reliable: impl Fn(NodeId) -> bool) {
+        for peer in self.sessions.peers() {
+            if let Some(session) = self.sessions.get(peer) {
+                session
+                    .wire()
+                    .set_reliable_carrier(self.peer_relay(peer).is_none() && is_reliable(peer));
+            }
+        }
+    }
+
     /// One sweep of the wire's send-side recovery across every
     /// session: retransmits, exhaustion, and the NACKs this leaf
     /// owes for gaps it is holding.

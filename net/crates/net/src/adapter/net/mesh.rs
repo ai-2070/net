@@ -39005,6 +39005,17 @@ impl MeshNode {
                     Vec<Arc<super::RetransmitDescriptor>>,
                 )> = Vec::new();
                 for peer in peers.iter() {
+                    // Asked each time: the peer may have moved to another
+                    // channel, or to a route through a relay.
+                    #[cfg(feature = "webrtc")]
+                    peer.value().session.set_reliable_carrier(
+                        match (peer.value().transport.send_addr(), sink.rtc()) {
+                            (PeerAddr::Rtc(id), Some(rtc)) => {
+                                peer.value().is_direct() && rtc.is_reliable(id)
+                            }
+                            _ => false,
+                        },
+                    );
                     let due = peer.value().session.collect_timed_out_retransmits();
                     if !due.is_empty() {
                         peer.value().session.note_awaiting_answer();
@@ -39020,7 +39031,11 @@ impl MeshNode {
                     let mut builder = pool.get();
                     for d in due {
                         let packet = rebuild_packet(&mut builder, &d);
-                        if sink.send_owed(&addr.frame(&packet), addr.addr).await.is_ok() {
+                        if sink
+                            .send_owed(&addr.frame(&packet), addr.addr)
+                            .await
+                            .is_ok()
+                        {
                             control_stats
                                 .retransmit_packets_sent
                                 .fetch_add(1, Ordering::Relaxed);

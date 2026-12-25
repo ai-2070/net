@@ -114,6 +114,9 @@ struct PeerSlot {
     /// Last `buffered_amount` the driver published for this peer.
     /// Advisory: stale by construction between the driver's writes.
     published_buffered: AtomicUsize,
+    /// Whether the open channel retransmits until a packet arrives
+    /// ([`RtcTransport::is_reliable`]).
+    reliable: AtomicBool,
     /// Set when the channel closes; the slot stays until it is
     /// recycled, so a late submit is refused rather than resurrecting
     /// a dead channel. Written **under `queue`** so a submit that
@@ -258,6 +261,7 @@ impl RtcTransport {
                 generation,
                 queue: Mutex::new((std::collections::VecDeque::new(), 0)),
                 published_buffered: AtomicUsize::new(0),
+                reliable: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 retired: false,
                 install_intents: AtomicU32::new(0),
@@ -313,6 +317,7 @@ impl RtcTransport {
         };
         entry.generation = generation;
         entry.published_buffered.store(0, Ordering::Relaxed);
+        entry.reliable.store(false, Ordering::Relaxed);
         {
             let mut guard = entry.queue.lock();
             guard.0 = std::collections::VecDeque::new();
@@ -468,6 +473,21 @@ impl RtcTransport {
             entry.published_buffered.store(amount, Ordering::Relaxed);
         }
         self.stats.observe_buffered(amount);
+    }
+
+    /// Driver side: whether the channel that just opened is reliable.
+    pub(super) fn publish_reliable(&self, slot: u32, reliable: bool) {
+        if let Some(entry) = self.slots.get(&slot) {
+            entry.reliable.store(reliable, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether this peer's channel retransmits until a packet arrives, as
+    /// the one a browser opens does. The one a native node opens does not.
+    pub fn is_reliable(&self, id: RtcPeerId) -> bool {
+        self.slots
+            .get(&id.slot)
+            .is_some_and(|e| e.generation == id.generation && e.reliable.load(Ordering::Relaxed))
     }
 
     /// Test-only: force the published reading to a value the driver
