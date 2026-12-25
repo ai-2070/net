@@ -1484,6 +1484,9 @@ export class TypedMeshRpc {
    * Hedge typed call across the listed targets. First reply
    * (Ok or Err) wins; if every target fails, the surfaced error
    * is the primary's (target index 0) for stable diagnostics.
+   *
+   * The calls still out when one answers are cancelled, unless `opts`
+   * carries a `cancelToken`: the caller's token stays the caller's.
    */
   async callWithHedgeTo<Req = unknown, Resp = unknown>(
     targets: bigint[],
@@ -1498,8 +1501,20 @@ export class TypedMeshRpc {
     // it is returned.
     const checks = callChecks(opts)
     checks.request(reqBuf)
-    const respBuf = await runHedge(policy, targets, async (targetId) => {
-      return await this._raw.call(targetId, service, reqBuf, checks.rawOpts)
+    const raw = this._raw
+    const respBuf = await runHedge(policy, targets, (targetId, onLost) => {
+      let rawOpts = checks.rawOpts
+      // A hand-rolled test stub may not have the cancel methods.
+      if (
+        onLost !== undefined &&
+        rawOpts?.cancelToken === undefined &&
+        typeof raw.reserveCancelToken === 'function'
+      ) {
+        const cancelToken = raw.reserveCancelToken()
+        rawOpts = { ...rawOpts, cancelToken }
+        onLost(() => raw.cancelCall(cancelToken))
+      }
+      return raw.call(targetId, service, reqBuf, rawOpts)
     })
     checks.reply(respBuf)
     return jsonDecode(respBuf) as Resp
@@ -2366,10 +2381,15 @@ export class HedgePolicy {
   }
 }
 
+/**
+ * `op` starts one call. It may hand `onLost` a function that cancels that
+ * call, which runs if another call succeeds while this one is still out. A
+ * call with nothing to race gets no `onLost`.
+ */
 async function runHedge<T>(
   policy: HedgePolicy,
   targets: bigint[],
-  op: (target: bigint) => Promise<T>,
+  op: (target: bigint, onLost?: (cancel: () => void) => void) => Promise<T>,
 ): Promise<T> {
   if (!Array.isArray(targets) || targets.length === 0) {
     // Plain Error with the stable prefix; user's catch site
@@ -2383,6 +2403,7 @@ async function runHedge<T>(
   // Cap hedges to the available targets (primary + N-1 hedges).
   const fanout = Math.min(targets.length, 1 + policy.hedges)
   const errors: Array<unknown> = new Array(fanout).fill(undefined)
+  const cancels = new Map<number, () => void>()
   return await new Promise<T>((resolve, reject) => {
     let settled = false
     let running = fanout
@@ -2391,12 +2412,24 @@ async function runHedge<T>(
       // A launch whose turn comes after the winner never calls.
       if (settled) return
       try {
-        const value = await op(targets[idx])
+        const value = await op(targets[idx], (cancel) => {
+          cancels.set(idx, cancel)
+        })
+        if (settled) return
         // The first success answers the caller at once. The calls still
-        // out are left to finish, and their outcomes are ignored.
+        // out are cancelled, and their outcomes are ignored.
         settled = true
         resolve(value)
+        cancels.delete(idx)
+        for (const cancel of cancels.values()) {
+          try {
+            cancel()
+          } catch {
+            /* best-effort: the answer is already in */
+          }
+        }
       } catch (e) {
+        cancels.delete(idx)
         errors[idx] = e
         running -= 1
         // All failed: the lowest-indexed error, whichever came last, so

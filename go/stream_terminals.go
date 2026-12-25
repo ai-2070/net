@@ -93,6 +93,12 @@ func (s *StreamTerminals) Recv(timeout time.Duration) (*StreamTerminal, error) {
 		peer  C.uint64_t
 		cause C.int
 	)
+	if ms > 0 {
+		if err := waitingStreams.enter(); err != nil {
+			return nil, err
+		}
+		defer waitingStreams.leave()
+	}
 	code := C.net_mesh_stream_terminals_recv(s.handle, C.uint32_t(ms), &peer, &cause)
 	if code == 0 {
 		return nil, nil

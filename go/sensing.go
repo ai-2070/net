@@ -506,6 +506,10 @@ func (w *SensingWatch) changedOnce(timeout time.Duration) (C.int, error) {
 		return C.NET_SENSING_ERR_SENSING, errSensingHandleFreed
 	}
 	var errPtr *C.char
+	if err := waitingStreams.enter(); err != nil {
+		return C.NET_SENSING_ERR_SENSING, err
+	}
+	defer waitingStreams.leave()
 	code := C.net_sensing_watch_changed(w.h, C.int64_t(timeout.Milliseconds()), &errPtr)
 	if code == C.NET_SENSING_TIMEOUT {
 		return code, nil
@@ -547,6 +551,10 @@ func CallServiceSensed(node *MeshNode, service string, request []byte, snapshot 
 	if node == nil || snapshot == nil {
 		return nil, errors.New("net.CallServiceSensed: node and snapshot must be non-nil")
 	}
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	snapshot.mu.Lock()
 	defer snapshot.mu.Unlock()
 	if snapshot.h == nil {

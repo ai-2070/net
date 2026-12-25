@@ -14,11 +14,13 @@
 //! skip here keeps the prefix whole, so a restore is exact.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use serde_json::Value;
+use tokio::sync::watch;
 
 use super::super::super::redex::{RedexError, RedexEvent, RedexFold};
 use super::super::meta::{
@@ -61,9 +63,76 @@ enum Update {
     Insert(String),
 }
 
+/// The rows somebody follows. The fold signals the row an event changed, so
+/// its followers wake and those of every other row do not.
+#[derive(Default)]
+pub(super) struct RowWatchers(Mutex<HashMap<Vec<String>, watch::Sender<()>>>);
+
+/// One follower of the row at `key`.
+pub(super) struct RowWatch {
+    watchers: Arc<RowWatchers>,
+    key: Vec<String>,
+    /// `None` only while this is dropped.
+    changes: Option<watch::Receiver<()>>,
+}
+
+impl RowWatchers {
+    pub(super) fn follow(self: &Arc<Self>, key: Vec<String>) -> RowWatch {
+        let changes = self
+            .0
+            .lock()
+            .entry(key.clone())
+            .or_insert_with(|| watch::Sender::new(()))
+            .subscribe();
+        RowWatch {
+            watchers: Arc::clone(self),
+            key,
+            changes: Some(changes),
+        }
+    }
+
+    fn changed(&self, key: &[String]) {
+        if let Some(row) = self.0.lock().get(key) {
+            row.send_replace(());
+        }
+    }
+}
+
+impl RowWatch {
+    pub(super) fn key(&self) -> &[String] {
+        &self.key
+    }
+
+    /// Resolves when the row has changed since the last time this did, or
+    /// since the watch began. Several changes count as one.
+    pub(super) async fn changed(&mut self) {
+        // The sender stays in the map for as long as this watch does.
+        if let Some(changes) = self.changes.as_mut() {
+            if changes.changed().await.is_ok() {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+}
+
+impl Drop for RowWatch {
+    fn drop(&mut self) {
+        let mut rows = self.watchers.0.lock();
+        self.changes = None;
+        if rows
+            .get(&self.key)
+            .is_some_and(|row| row.receiver_count() == 0)
+        {
+            rows.remove(&self.key);
+        }
+    }
+}
+
 /// The fold behind [`super::ViewAdapter`].
 pub struct ViewFold {
     config: Arc<ViewConfig>,
+    watchers: Arc<RowWatchers>,
     /// Shared with the adapter: advanced past every same-origin
     /// `seq_or_ts` seen in the log, so the next ingest cannot reuse
     /// one.
@@ -79,7 +148,14 @@ impl ViewFold {
             config,
             app_seq,
             origin_hash,
+            watchers: Arc::default(),
         }
+    }
+
+    /// Signal `watchers` as rows change.
+    pub(super) fn with_watchers(mut self, watchers: Arc<RowWatchers>) -> Self {
+        self.watchers = watchers;
+        self
     }
 
     fn record(state: &mut ViewState, fault: Fault, seq: u64) {
@@ -364,7 +440,9 @@ impl RedexFold<ViewState> for ViewFold {
 
         // 4. Delete wins: no reducer runs, and no tombstone is kept.
         if cfg.delete_when.as_ref().is_some_and(|p| p.eval(&ctx)) {
-            state.rows.remove(&key);
+            if state.rows.remove(&key).is_some() {
+                self.watchers.changed(&key);
+            }
             state.stats.applied = state.stats.applied.saturating_add(1);
             return Ok(());
         }
@@ -398,6 +476,9 @@ impl RedexFold<ViewState> for ViewFold {
             Self::record(state, fault, seq);
         }
         if !updates.is_empty() {
+            // A follower that wakes now waits for the state lock this fold
+            // is called under, and then reads the new row.
+            self.watchers.changed(&key);
             let row = state.rows.entry(key).or_default();
             row.cells.resize(cfg.fields.len(), None);
             for (i, update) in updates {
@@ -417,6 +498,31 @@ mod tests {
     use serde_json::json;
 
     const ORIGIN: u64 = 0xABCD;
+
+    /// A changed row wakes its own followers and no others, and a row nobody
+    /// follows any more is forgotten. Failure-mode audit issue 162.
+    #[test]
+    fn a_changed_row_wakes_only_its_followers() {
+        use futures::FutureExt;
+        let row = |name: &str| vec![name.to_string()];
+        let watchers = Arc::<RowWatchers>::default();
+        let mut a = watchers.follow(row("a"));
+        let mut a_too = watchers.follow(row("a"));
+        let mut b = watchers.follow(row("b"));
+        watchers.changed(&row("a"));
+        watchers.changed(&row("a"));
+        watchers.changed(&row("c"));
+        assert!(a.changed().now_or_never().is_some());
+        assert!(a.changed().now_or_never().is_none(), "two count as one");
+        assert!(a_too.changed().now_or_never().is_some());
+        assert!(b.changed().now_or_never().is_none());
+
+        drop(a);
+        watchers.changed(&row("a"));
+        assert!(a_too.changed().now_or_never().is_some());
+        drop((a_too, b));
+        assert!(watchers.0.lock().is_empty());
+    }
 
     struct Harness {
         fold: ViewFold,

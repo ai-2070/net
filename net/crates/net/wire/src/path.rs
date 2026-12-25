@@ -45,6 +45,15 @@ const MOST_WINDOW_BYTES: u64 = 1 << 30;
 /// `ReliableStream::DEFAULT_MAX_RETRIES` a stream gives up after 24 s.
 const RELIABLE_CARRIER_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The shortest round trip counts for this long, and for up to as long again.
+/// A path can get longer, by a new route or a relay, and measured against what
+/// it was, it would look as if a queue were on it for good.
+///
+/// A queue that never empties counts as the path in the end as well. Then the
+/// window grows faster until the queue is longer again, and any round trip
+/// that finds it shorter counts at once.
+const LEAST_ROUND_TRIP_KEPT: Duration = Duration::from_secs(10);
+
 /// Round trips that a round must see before they count while it lasts.
 const ROUND_SAMPLES: u32 = 4;
 
@@ -92,8 +101,12 @@ struct State {
     cut_lost: u64,
     /// Until then, streams with their share in flight leave room to others.
     yield_until: Option<Instant>,
-    /// The shortest round trip seen, and the newest.
+    /// The shortest round trip since `least_since`, and in the period of
+    /// [`LEAST_ROUND_TRIP_KEPT`] before that.
     least_round_trip: Option<Duration>,
+    least_before: Option<Duration>,
+    least_since: Option<Instant>,
+    /// The newest round trip.
     round_trip: Duration,
     /// The current round, which lasts until something sent in it is
     /// acknowledged, and the shortest of its round trips.
@@ -121,6 +134,8 @@ impl Default for Path {
                 cut_lost: 0,
                 yield_until: None,
                 least_round_trip: None,
+                least_before: None,
+                least_since: None,
                 round_trip: Duration::ZERO,
                 round_began: None,
                 round_least: Duration::MAX,
@@ -222,17 +237,15 @@ impl State {
     /// doubling once more would lose packets: HyStart++ (RFC 9406) without its
     /// conservative phase.
     fn watch_round_trip(&mut self, round_trip: Duration, sent_at: Instant) {
+        let now = SystemClock::now();
         self.round_trip = round_trip;
-        let least = self
-            .least_round_trip
-            .map_or(round_trip, |least| least.min(round_trip));
-        self.least_round_trip = Some(least);
+        let least = self.least_with(round_trip, now);
         let queue = (least / 8).clamp(Duration::from_millis(4), Duration::from_millis(16));
         if self.round_began.is_none_or(|began| sent_at >= began) {
             if self.round_samples > 0 {
                 self.queued = self.round_least > least + queue;
             }
-            self.round_began = Some(SystemClock::now());
+            self.round_began = Some(now);
             self.round_least = round_trip;
             self.round_samples = 1;
         } else {
@@ -245,6 +258,21 @@ impl State {
         if self.queued {
             self.threshold = self.threshold.min(self.window);
         }
+    }
+
+    /// The shortest round trip of late, `round_trip` included.
+    fn least_with(&mut self, round_trip: Duration, now: Instant) -> Duration {
+        let age = self.least_since.map(|since| now.duration_since(since));
+        if age.is_none_or(|age| age >= LEAST_ROUND_TRIP_KEPT) {
+            let recent = age.is_some_and(|age| age < 2 * LEAST_ROUND_TRIP_KEPT);
+            self.least_before = self.least_round_trip.take().filter(|_| recent);
+            self.least_since = Some(now);
+        }
+        let least = self
+            .least_round_trip
+            .map_or(round_trip, |least| least.min(round_trip));
+        self.least_round_trip = Some(least);
+        self.least_before.map_or(least, |before| before.min(least))
     }
 
     fn grow(&mut self, bytes: u64) {
@@ -540,6 +568,50 @@ mod tests {
         a.acknowledged(32 * PACKET, 16 * PACKET, SystemClock::now(), None);
         assert!(!a.has_lost());
         assert!(b.try_send(PACKET));
+    }
+
+    /// A path that got longer is not taken for one with a queue for good.
+    #[test]
+    fn the_shortest_round_trip_is_forgotten_in_time() {
+        let (path, _) = shares::<0>();
+        let mut state = path.state.lock();
+        let start = SystemClock::now();
+        let mut least = |round_trip, at_secs| {
+            let at = start + Duration::from_secs(at_secs);
+            let least = state.least_with(Duration::from_millis(round_trip), at);
+            least.as_millis()
+        };
+        assert_eq!(least(50, 0), 50);
+        assert_eq!(least(100, 9), 50);
+        assert_eq!(least(100, 11), 50, "still of late");
+        assert_eq!(least(120, 19), 50);
+        assert_eq!(least(120, 21), 100, "the longer path is the path");
+        assert_eq!(least(80, 22), 80, "a shorter one counts at once");
+        assert_eq!(least(200, 60), 200, "nothing of late to compare with");
+    }
+
+    /// With the old least gone, the window grows as on a path without a queue.
+    #[test]
+    fn a_longer_path_stops_looking_queued() {
+        let (path, _) = shares::<0>();
+        let mut state = path.state.lock();
+        let ms = Duration::from_millis;
+        let long_ago = SystemClock::now() - ms(60_000);
+        let round = |state: &mut State| {
+            state.round_began = None;
+            state.round_samples = 0;
+            for _ in 0..ROUND_SAMPLES {
+                state.watch_round_trip(ms(100), long_ago);
+            }
+            state.queued
+        };
+        state.watch_round_trip(ms(50), long_ago);
+        assert!(round(&mut state));
+        for _ in 0..2 {
+            state.least_since = state.least_since.map(|since| since - LEAST_ROUND_TRIP_KEPT);
+            round(&mut state);
+        }
+        assert!(!round(&mut state));
     }
 
     #[test]

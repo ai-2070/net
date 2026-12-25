@@ -6,11 +6,16 @@ options. Mirrors the Rust-side meshdb tests; runs via pytest after
 `maturin develop --features meshdb`.
 """
 
+import asyncio
+import threading
+import time
+
 import pytest
 
 try:
     from net import (
         AggregateResult,
+        AsyncMeshQueryRunner,
         CachePolicy,
         ExecuteOptions,
         GroupKey,
@@ -903,3 +908,47 @@ def test_lineage_emit_repr_includes_entry_count() -> None:
     rep = repr(q)
     assert "lineage_emit" in rep
     assert "2 entries" in rep
+
+
+@pytest.mark.parametrize("size", [255, 256, 257, 512, 700])
+def test_a_long_range_is_returned_whole_and_in_order(size) -> None:
+    """The store hands a scan its events in batches of 256."""
+    reader = _reader_with((1, seq, b"%d" % seq) for seq in range(size + 5))
+    query = MeshQuery.between(1, 0, size)
+    rows = MeshQueryRunner(reader).execute(query)
+    assert [r.seq for r in rows] == list(range(size))
+    assert all(r.payload == b"%d" % r.seq for r in rows)
+
+    async def run():
+        return await AsyncMeshQueryRunner(reader).execute(query)
+
+    assert [r.seq for r in asyncio.run(run())] == list(range(size))
+
+
+def test_append_does_not_wait_for_a_scan() -> None:
+    """Failure-mode audit issue 218: a scan held the store's lock from end to
+    end, so an ``append`` waited for all of it, with the GIL held."""
+    reader = _reader_with((1, seq, b"{}") for seq in range(400_000))
+    query = MeshQuery.sum(MeshQuery.between(1, 0, 400_000), "seq")
+    runner = MeshQueryRunner(reader)
+
+    def longest_append_during_a_scan():
+        took = []
+
+        def scan() -> None:
+            started = time.perf_counter()
+            runner.execute(query)
+            took.append(time.perf_counter() - started)
+
+        thread = threading.Thread(target=scan)
+        thread.start()
+        longest = 0.0
+        while thread.is_alive():
+            started = time.perf_counter()
+            reader.append(2, 0, b"")
+            longest = max(longest, time.perf_counter() - started)
+        thread.join()
+        return longest / took[0]
+
+    # The best of three: another process can hold up one append at any time.
+    assert min(longest_append_during_a_scan() for _ in range(3)) < 0.5
