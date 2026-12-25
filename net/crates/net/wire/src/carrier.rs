@@ -61,10 +61,7 @@ pub fn needs_delivery(datagram: &[u8]) -> bool {
 fn header_flags(datagram: &[u8]) -> Option<u8> {
     let header = match datagram.get(..2).map(|m| u16::from_le_bytes([m[0], m[1]])) {
         Some(MAGIC) => datagram,
-        Some(ROUTING_MAGIC) => match datagram.get(ROUTING_HEADER_SIZE..) {
-            Some(inner) => inner,
-            None => return None,
-        },
+        Some(ROUTING_MAGIC) => datagram.get(ROUTING_HEADER_SIZE..)?,
         _ => return None,
     };
     let (Some(magic), Some(&flags)) = (header.get(..2), header.get(3)) else {
