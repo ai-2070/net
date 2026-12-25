@@ -1431,14 +1431,23 @@ impl InboundQueue {
     /// stops at the end of its window, which the other half has room for.
     /// Refusing its packets instead looks like loss to it: it resends them,
     /// and cuts the congestion window that all its streams to this node share.
-    fn holds_credit(&self) -> bool {
-        self.bytes.load(Ordering::Relaxed) >= self.limit / 2
+    ///
+    /// By events from a quarter of the limit on: a window is in bytes, and
+    /// holds many events if they are small.
+    pub(super) fn holds_credit(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) >= (self.limit / 2).max(1)
+            || self.events.load(Ordering::Relaxed) >= (self.event_limit / 4).max(1)
+    }
+
+    /// Whether [`Self::credit_to_release`] may have something to release.
+    pub(super) fn may_release_credit(&self) -> bool {
+        self.holding.load(Ordering::Acquire) > 0 && !self.holds_credit()
     }
 
     /// What to tell the sender of a stream that it has consumed, in place of
     /// `consumed`, the true total. `fed` is what the packet at hand added to
     /// it, if that goes to the queue while [`Self::holds_credit`], or 0.
-    fn consumed_to_report(
+    pub(super) fn consumed_to_report(
         &self,
         session: &Arc<NetSession>,
         stream_id: u64,
@@ -1485,7 +1494,7 @@ impl InboundQueue {
     /// once the queue has room again: session, stream, total and ack. The
     /// sender may have nothing left to resend, and so nothing to ask with if
     /// that is lost: it is repeated until the stream goes on, or for a while.
-    fn credit_to_release(&self, now: Instant) -> Vec<(Arc<NetSession>, u64, u64, u64)> {
+    pub(super) fn credit_to_release(&self, now: Instant) -> Vec<(Arc<NetSession>, u64, u64, u64)> {
         let mut due = Vec::new();
         if self.holding.load(Ordering::Acquire) == 0 {
             return due;
