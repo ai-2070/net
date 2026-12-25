@@ -354,6 +354,11 @@ pub struct ControlPlaneStats {
     pub ack_range_packets_sent: AtomicU64,
     /// Individual `StreamAckRanges` events emitted.
     pub ack_range_events_sent: AtomicU64,
+    /// Authentic packets received so long after later ones that the replay
+    /// window did not reach back to them, and dropped for it. Packets are
+    /// sealed before they wait in the sender's scheduler, so growth here
+    /// says that its queues are too long, or that packets are replayed.
+    pub overtaken_packets_dropped: AtomicU64,
 }
 
 impl ControlPlaneStats {
@@ -36550,6 +36555,11 @@ impl MeshNode {
         let decrypted = match rx_cipher.decrypt_to_bytes(counter, &aad, payload) {
             Ok(d) => {
                 if !rx_cipher.try_admit_rx_counter(counter) {
+                    if rx_cipher.is_behind_rx_window(counter) {
+                        ctx.control_stats
+                            .overtaken_packets_dropped
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return false;
                 }
                 session.note_inbound();
