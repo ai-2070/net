@@ -9494,13 +9494,27 @@ fn build_sensing_frame_datagram(
     if partition_filter.contains(&addr) {
         return None;
     }
-    // The hop's session is keyed by the node behind that addr — the
-    // same reverse resolution the dispatch arm trusts inbound.
-    let hop_node = addr_to_node.get(&addr).map(|e| *e.value())?;
-    if hop_node == local_node_id {
-        return None;
-    }
-    let session = peers.get(&hop_node).map(|e| e.value().session.clone())?;
+    // A session whose frames reach `target` with no mesh relay between is
+    // itself the hop. A peer dialed with `connect_via` straight at its own
+    // address is one of these, and owns no `addr_to_node` entry: resolving it
+    // by address found nobody and dropped every frame, both ways.
+    let own_session = peers
+        .get(&target)
+        .filter(|p| p.addr() == addr && !p.transport.needs_routing_header())
+        .map(|p| p.session.clone());
+    let session = match own_session {
+        Some(session) if target != local_node_id => session,
+        Some(_) => return None,
+        // Otherwise the hop's session is keyed by the node behind that addr —
+        // the same reverse resolution the dispatch arm trusts inbound.
+        None => {
+            let hop_node = addr_to_node.get(&addr).map(|e| *e.value())?;
+            if hop_node == local_node_id {
+                return None;
+            }
+            peers.get(&hop_node).map(|e| e.value().session.clone())?
+        }
+    };
     // Reserve the stream sequence and build the packet SYNCHRONOUSLY, before
     // spawning the send. A caller serializing two sends (e.g. under the lease
     // apply mutex) thereby stamps their packets with stream sequences in call
@@ -53060,31 +53074,36 @@ impl MeshNode {
         let bytes = ann
             .encode()
             .map_err(|e| AdapterError::Connection(format!("fold: encode failed: {e}")))?;
-        // `send_subprotocol` is the operator-facing seam and keeps its
-        // `SocketAddr`; resolve each endpoint's tuple at this boundary.
-        let peer_addrs: Vec<SocketAddr> = self
+        // By node, not by address: a peer dialed with `connect_via` owns no
+        // address, and looking one up for it skipped it. A peer behind a mesh
+        // relay is left out, as a fold frame is for the adjacent node.
+        let targets: Vec<u64> = self
             .peers
             .iter()
-            .filter_map(|e| e.value().addr().udp())
+            .filter(|e| e.addr().udp().is_some() && !e.transport.needs_routing_header())
+            .map(|e| *e.key())
             .collect();
         // Share the encoded bytes by reference; each send
-        // borrows the same slice. send_subprotocol clones into
+        // borrows the same slice. The send clones into
         // its own internal allocation, so concurrent sends don't
         // contend on the buffer.
         let bytes_ref = &bytes;
-        let sends = peer_addrs.into_iter().map(|addr| async move {
-            let result = self
-                .send_subprotocol(addr, super::behavior::fold::SUBPROTOCOL_FOLD, bytes_ref)
-                .await;
-            (addr, result)
+        let sends = targets.into_iter().map(|node| async move {
+            let fold = super::behavior::fold::SUBPROTOCOL_FOLD;
+            let result = self.send_subprotocol_to_node(node, fold, bytes_ref).await;
+            (node, result)
         });
         let results = futures::future::join_all(sends).await;
         let mut sent = 0usize;
-        for (addr, result) in results {
+        for (node, result) in results {
             match result {
                 Ok(()) => sent += 1,
                 Err(e) => {
-                    tracing::trace!(peer = %addr, error = %e, "fold: broadcast send failed");
+                    tracing::trace!(
+                        peer = format!("{node:#x}"),
+                        error = %e,
+                        "fold: broadcast send failed"
+                    );
                 }
             }
         }

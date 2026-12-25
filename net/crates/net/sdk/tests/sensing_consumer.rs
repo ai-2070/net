@@ -833,6 +833,61 @@ async fn signed_readiness_reaches_the_snapshot_and_an_edge_wakes_the_watcher() {
     let _ = std::fs::remove_dir_all(&provider.dir);
 }
 
+/// Separate programs attach with `connect_via`, aimed at the provider itself.
+/// Such a session owns no address, and every registration and answer used to be
+/// dropped for that, while calls worked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_flows_to_a_consumer_that_dialed_a_running_provider() {
+    let owner = org();
+    let consumer = mesh_in_org("c-dial", &owner, true, None).await;
+    let audience = shared_audience(&consumer);
+    let provider = mesh_in_org("p-dial", &owner, true, Some(&audience)).await;
+    let _service = serve(&provider);
+    let ready = Arc::new(AtomicBool::new(true));
+    let registration = provide(&provider, ready.clone(), Duration::from_millis(120));
+    let provider_id = provider.node.node_id();
+
+    for member in [&provider, &consumer] {
+        member.mesh.start().expect("mesh start");
+        let announced = member.node.announce_capabilities(CapabilitySet::new());
+        announced.await.expect("announce");
+    }
+    let mut observation = watch(&consumer, SensingQuery::new(TAG));
+    consumer
+        .mesh
+        .connect_via(
+            &provider.mesh.local_addr().to_string(),
+            provider.mesh.public_key(),
+            provider_id,
+        )
+        .await
+        .expect("connect_via");
+    assert!(
+        !consumer.node.peer_is_direct(provider_id),
+        "this must exercise the session that owns no address"
+    );
+
+    let reads = |wanted| {
+        move |snap: &net_sdk::sensing::SensingSnapshot| {
+            snap.provider(provider_id)
+                .is_some_and(|p| p.readiness() == wanted)
+        }
+    };
+    let what = "a dialed provider never read Ready";
+    until_snapshot(what, &mut observation, reads(ProjectedReadiness::Ready)).await;
+
+    ready.store(false, Ordering::Relaxed);
+    assert!(registration.changed(), "the provider has a live watcher");
+    let end = Instant::now() + SETTLE;
+    while observation
+        .snapshot()
+        .is_ok_and(|s| reads(ProjectedReadiness::Ready)(&s))
+    {
+        assert!(Instant::now() < end, "its change never arrived");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// A change that lands DURING a capture is not lost: the next park returns at
 /// once rather than waiting out the population floor.
 ///

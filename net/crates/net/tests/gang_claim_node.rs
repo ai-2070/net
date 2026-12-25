@@ -246,7 +246,25 @@ async fn island_topology_broadcasts_to_a_connected_peer() {
     connect_pair(&host, &peer).await;
     host.start();
     peer.start();
+    island_reaches(&host, &peer).await;
+}
 
+/// The same for a peer that dialed the running host with `connect_via`: its
+/// session owns no address, so a fan-out by address skipped it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn island_topology_broadcasts_to_a_peer_that_dialed_in() {
+    let host = build_node().await;
+    let peer = build_node().await;
+    host.start();
+    peer.start();
+    peer.connect_via(host.local_addr(), host.public_key(), host.node_id())
+        .await
+        .expect("connect_via");
+    assert!(!host.peer_is_direct(peer.node_id()));
+    island_reaches(&host, &peer).await;
+}
+
+async fn island_reaches(host: &Arc<MeshNode>, peer: &Arc<MeshNode>) {
     let host_id = host.node_id();
     // Bootstrap: the peer learns host's EntityId from this.
     host.announce_capabilities(CapabilitySet::new())
