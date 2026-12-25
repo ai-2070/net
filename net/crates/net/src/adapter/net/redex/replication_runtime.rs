@@ -37,7 +37,6 @@
 //! `ReplicationDispatcher`) lands in a separate slice — this
 //! commit covers the runtime task itself + the trait.
 
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -571,12 +570,11 @@ impl OutstandingRequests {
     /// Construct an empty registry bounded to
     /// [`REQUEST_REGISTRY_SOFT_CAP`].
     pub fn new() -> Self {
-        // The cap is a nonzero const; `unwrap_or(MIN)` keeps the
-        // construction lint-clean (no expect/unwrap) for the impossible
-        // zero case.
-        let cap = NonZeroUsize::new(REQUEST_REGISTRY_SOFT_CAP).unwrap_or(NonZeroUsize::MIN);
+        // Unbounded for the allocation alone: a bounded one reserves room
+        // for its cap up front, and nearly every channel holds one or two
+        // entries. `record` keeps the bound.
         Self {
-            entries: LruCache::new(cap),
+            entries: LruCache::unbounded(),
         }
     }
 
@@ -585,8 +583,8 @@ impl OutstandingRequests {
     /// #35: the map must stay bounded even under sustained young
     /// in-flight load (many channels / a fast tick), where a replica
     /// legitimately holds ≥ cap requests all younger than
-    /// [`REQUEST_TTL`]. The backing [`LruCache`] makes the bound a HARD
-    /// `<= REQUEST_REGISTRY_SOFT_CAP` in O(1): inserting a new key at
+    /// [`REQUEST_TTL`]. The bound is a HARD
+    /// `<= REQUEST_REGISTRY_SOFT_CAP`, kept in O(1): inserting a new key at
     /// capacity evicts the least-recently-used (= oldest recorded, since
     /// `take` only pops) entry. Token matching stays correct — the
     /// evicted token is the one closest to its own TTL, so a response for
@@ -598,6 +596,9 @@ impl OutstandingRequests {
         // `put` updates an existing key in place (no growth, no eviction)
         // or inserts a new one, evicting the LRU entry when at capacity.
         self.entries.put((leader, request_id), now);
+        if self.entries.len() > REQUEST_REGISTRY_SOFT_CAP {
+            self.entries.pop_lru();
+        }
     }
 
     /// Take the entry for `(leader, request_id)` if present and
