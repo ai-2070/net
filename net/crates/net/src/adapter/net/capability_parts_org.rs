@@ -242,6 +242,18 @@ pub(crate) enum OrgSend {
 }
 
 impl OrgSend {
+    /// The `0x0C04` payload it goes as.
+    pub(super) fn frame(&self) -> Vec<u8> {
+        match self {
+            Self::Flood(envelope) => {
+                crate::adapter::net::behavior::org_scoped_relay::ScopedCapabilityRelayFrame::encode(
+                    0, envelope,
+                )
+            }
+            Self::Unicast(envelope) => encode_repair_answer_frame(envelope),
+        }
+    }
+
     /// The envelope, either way.
     #[cfg(test)]
     pub(crate) fn envelope(&self) -> &Bytes {
@@ -1000,6 +1012,21 @@ impl OrgParts {
             .collect()
     }
 
+    /// One sealed part from which a member learns the own org era and revision,
+    /// and asks for the rest ([`PartEmitter::beacon`]). `None` with no era.
+    pub(super) fn beacon(&self) -> Option<OrgSend> {
+        let mut own = self.own.lock();
+        own.renew();
+        let part = own.emitter.beacon()?;
+        let (sealed, _) = own.seal(&[part], false);
+        let sealed = sealed.into_iter().next()?;
+        Some(if sealed.flood {
+            OrgSend::Flood(sealed.envelope)
+        } else {
+            OrgSend::Unicast(sealed.envelope)
+        })
+    }
+
     /// Forget the own-era marks of every peer `is_peer` no longer names.
     pub(crate) fn retain_own_marks(&self, is_peer: impl Fn(u64) -> bool) {
         self.own_marks.lock().retain(|peer, _| is_peer(*peer));
@@ -1564,14 +1591,7 @@ impl MeshNode {
         let mut unicast = 0u64;
         for send in envelopes {
             pacer.before_send().await;
-            let frame = match send {
-                OrgSend::Flood(envelope) => {
-                    crate::adapter::net::behavior::org_scoped_relay::ScopedCapabilityRelayFrame::encode(
-                        0, envelope,
-                    )
-                }
-                OrgSend::Unicast(envelope) => encode_repair_answer_frame(envelope),
-            };
+            let frame = send.frame();
             if self
                 .send_subprotocol_to_node(
                     node_id,
