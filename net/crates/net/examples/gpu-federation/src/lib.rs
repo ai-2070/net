@@ -13,6 +13,7 @@
 #[allow(dead_code)]
 #[path = "../../../sdk/examples/gpu_federation/federation.rs"]
 pub mod federation;
+pub mod wait;
 
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
