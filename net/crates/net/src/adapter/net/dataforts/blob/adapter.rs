@@ -109,6 +109,14 @@ pub trait BlobAdapter: Send + Sync + 'static {
     /// `.to_vec()` — they pay the copy only when they need it.
     async fn fetch(&self, blob_ref: &BlobRef) -> Result<Bytes, BlobError>;
 
+    /// The largest payload [`publish_blob_ref`](super::publish_blob_ref)
+    /// stores through this adapter as one [`BlobRef::Small`]. A larger one
+    /// is split into a [`BlobRef::Manifest`], which the adapter must accept.
+    /// `None`, the default, never splits.
+    fn max_single_blob_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Fetch a byte range. `range.start <= range.end` and both
     /// bounded by `blob_ref.size`; out-of-range queries surface as
     /// [`BlobError::Backend`] from the adapter. The substrate does

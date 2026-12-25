@@ -194,6 +194,41 @@ impl OpenChunks {
     }
 }
 
+/// Chunks lately read while their files were closed, by hash, each with its
+/// payload size: no more of them than [`OpenChunks`] could keep open.
+struct ClosedReads {
+    lately: lru::LruCache<[u8; 32], u64>,
+    bytes: u64,
+}
+
+impl ClosedReads {
+    fn new() -> Self {
+        // Bounded by `note`.
+        Self {
+            lately: lru::LruCache::unbounded(),
+            bytes: 0,
+        }
+    }
+
+    fn note(&mut self, hash: [u8; 32], size: u64) {
+        self.bytes += size;
+        self.bytes -= self.lately.put(hash, size).unwrap_or(0);
+        while self.lately.len() > MAX_OPEN_CHUNKS || self.bytes > MAX_OPEN_CHUNK_BYTES {
+            let Some((_, size)) = self.lately.pop_lru() else {
+                break;
+            };
+            self.bytes -= size;
+        }
+    }
+
+    /// Whether `hash` was noted, which it no longer is after this.
+    fn take(&mut self, hash: &[u8; 32]) -> bool {
+        let size = self.lately.pop(hash);
+        self.bytes -= size.unwrap_or(0);
+        size.is_some()
+    }
+}
+
 /// Hash `bytes` with blake3, moving the work to the tokio blocking
 /// pool when `bytes.len() >= BLAKE3_OFFLOAD_THRESHOLD_BYTES`.
 /// Takes ownership of a `Vec<u8>` so the spawn_blocking closure
@@ -220,6 +255,22 @@ pub(crate) async fn blake3_hash_offload_vec(bytes: Vec<u8>) -> ([u8; 32], Vec<u8
     })
     .await
     .expect("blake3 spawn_blocking panicked")
+}
+
+/// Run `work`, which reads or writes files or hashes a chunk, on the blocking
+/// pool, or here when there is no runtime to have one.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, BlobError> + Send + 'static,
+) -> Result<T, BlobError> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return work();
+    }
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(e) => Err(BlobError::Backend(format!(
+            "mesh blob: blocking task ended early: {e}"
+        ))),
+    }
 }
 
 /// `Bytes` variant of [`blake3_hash_offload_vec`] — refcount-clones
@@ -459,6 +510,9 @@ pub struct MeshBlobAdapter {
     /// means the next access pays the open cost once, then
     /// re-caches.
     chunk_file_cache: Arc<parking_lot::Mutex<OpenChunks>>,
+    /// Which closed chunks to open when they are next read, because they
+    /// were read a short while ago ([`Self::read_chunk`]).
+    closed_reads: Arc<parking_lot::Mutex<ClosedReads>>,
     /// Active-overflow knobs (v0.3 P1 surface). Held behind
     /// an `Arc<RwLock<_>>` so the boolean toggle + threshold
     /// updates are cheap, lock-free for the steady-state
@@ -568,6 +622,7 @@ impl MeshBlobAdapter {
             // PERF_AUDIT §6.7 — covers a typical tree walk's working
             // set (depth × fanout) without pinning much memory.
             chunk_file_cache: Arc::new(parking_lot::Mutex::new(OpenChunks::new())),
+            closed_reads: Arc::new(parking_lot::Mutex::new(ClosedReads::new())),
             overflow: Arc::new(parking_lot::RwLock::new(OverflowConfig::default())),
             overflow_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tree_node_cache: None,
@@ -2562,7 +2617,11 @@ impl MeshBlobAdapter {
 
         // Run the reconstruction.
         let encoder = self.get_or_build_rs_encoder(k, m)?;
-        encoder.reconstruct_data(&mut shards)?;
+        let shards = run_blocking(move || {
+            encoder.reconstruct_data(&mut shards)?;
+            Ok(shards)
+        })
+        .await?;
 
         // Opt-in fetch-path auto-repair: re-store the
         // reconstructed data shards under their original
@@ -2822,11 +2881,11 @@ impl MeshBlobAdapter {
         // the verify hash to the blocking pool above threshold so
         // a multi-MiB Small/Manifest store doesn't stall the runtime
         // worker. (§6.1)
-        let computed: [u8; 32] = if bytes.len() >= BLAKE3_OFFLOAD_THRESHOLD_BYTES {
-            let snapshot = Bytes::copy_from_slice(bytes);
-            blake3_hash_offload_bytes(&snapshot).await
-        } else {
-            blake3::hash(bytes).into()
+        let snapshot = (self.persistent || bytes.len() >= BLAKE3_OFFLOAD_THRESHOLD_BYTES)
+            .then(|| Bytes::copy_from_slice(bytes));
+        let computed: [u8; 32] = match &snapshot {
+            Some(snapshot) => blake3_hash_offload_bytes(snapshot).await,
+            None => blake3::hash(bytes).into(),
         };
         if computed != *hash {
             return Err(BlobError::HashMismatch {
@@ -2834,7 +2893,7 @@ impl MeshBlobAdapter {
                 actual: computed,
             });
         }
-        self.store_chunk_with_lock(hash, bytes).await
+        self.store_chunk_with_lock(hash, bytes, snapshot).await
     }
 
     /// Internal: store a chunk whose `hash` the caller has already
@@ -2854,20 +2913,56 @@ impl MeshBlobAdapter {
         hash: &[u8; 32],
         bytes: &[u8],
     ) -> Result<(), BlobError> {
-        self.store_chunk_with_lock(hash, bytes).await
+        self.store_chunk_with_lock(hash, bytes, None).await
+    }
+
+    /// [`Self::store_chunk_prehashed`] for bytes that are refcounted, so
+    /// that storing them on disk does not copy them first.
+    pub(crate) async fn store_chunk_prehashed_shared(
+        &self,
+        hash: &[u8; 32],
+        bytes: &Bytes,
+    ) -> Result<(), BlobError> {
+        self.store_chunk_with_lock(hash, bytes, Some(bytes.clone()))
+            .await
     }
 
     /// Body shared by `store_chunk` (verifying) and
     /// `store_chunk_prehashed` (trusts caller): per-hash lock acquire,
     /// run `store_chunk_locked`, best-effort lock-entry cleanup.
-    async fn store_chunk_with_lock(&self, hash: &[u8; 32], bytes: &[u8]) -> Result<(), BlobError> {
+    ///
+    /// A chunk that goes to disk is written on the blocking pool: a new one
+    /// opens a file and syncs it and its directory. `shared` is `bytes`
+    /// again, for a caller that has them refcounted; otherwise they are
+    /// copied for that.
+    async fn store_chunk_with_lock(
+        &self,
+        hash: &[u8; 32],
+        bytes: &[u8],
+        shared: Option<Bytes>,
+    ) -> Result<(), BlobError> {
+        if self.persistent {
+            let bytes = shared.unwrap_or_else(|| Bytes::copy_from_slice(bytes));
+            let (adapter, hash) = (self.clone(), *hash);
+            let lock = self.hash_lifecycle(&hash);
+            // The write holds the lock itself, since it runs to its end even
+            // if this future is dropped.
+            let guard = Arc::clone(&lock).lock_owned().await;
+            return run_blocking(move || {
+                let result = adapter.store_chunk_locked(&hash, &bytes);
+                drop(guard);
+                adapter.release_hash_lifecycle(&hash, lock);
+                result
+            })
+            .await;
+        }
         // Per-hash serialization: one in-flight `store_chunk` per
         // content hash at a time. The lock entry is created lazily
         // and best-effort reclaimed after the store completes.
         let lock = self.hash_lifecycle(hash);
         let result = {
             let _guard = lock.lock().await;
-            self.store_chunk_locked(hash, bytes).await
+            self.store_chunk_locked(hash, bytes)
         };
         self.release_hash_lifecycle(hash, lock);
         result
@@ -2883,7 +2978,7 @@ impl MeshBlobAdapter {
         bytes: &Bytes,
     ) -> Result<(), BlobError> {
         match blob {
-            BlobRef::Small { hash, .. } => self.store_chunk_prehashed(hash, bytes).await?,
+            BlobRef::Small { hash, .. } => self.store_chunk_prehashed_shared(hash, bytes).await?,
             BlobRef::Manifest { chunks, .. } => self.store_manifest_chunks(chunks, bytes).await?,
             BlobRef::Tree { .. } => return self.store(blob, bytes).await,
         }
@@ -2917,7 +3012,7 @@ impl MeshBlobAdapter {
         }
         let mut futs = futures::stream::iter(items.into_iter().map(
             |(hash, chunk): ([u8; 32], Bytes)| async move {
-                self.store_chunk_prehashed(&hash, &chunk).await
+                self.store_chunk_prehashed_shared(&hash, &chunk).await
             },
         ))
         .buffer_unordered(MANIFEST_STORE_CONCURRENCY);
@@ -2961,7 +3056,7 @@ impl MeshBlobAdapter {
     /// Body of [`Self::store_chunk`] run under the per-hash lock.
     /// Split out so the lock-acquire / cleanup wrapper can early-
     /// return cleanly via `?` without the per-hash entry leaking.
-    async fn store_chunk_locked(&self, hash: &[u8; 32], bytes: &[u8]) -> Result<(), BlobError> {
+    fn store_chunk_locked(&self, hash: &[u8; 32], bytes: &[u8]) -> Result<(), BlobError> {
         // PERF_AUDIT §6.7 — cached open elides the per-call
         // channel name build + RedexFileConfig clone + Redex ACL
         // probe + replication validate + reopen-match.
@@ -3040,17 +3135,46 @@ impl MeshBlobAdapter {
     /// buffer eliminates the `.to_vec()` memcpy this method used
     /// to do on every call. For a manifest fetch of N chunks
     /// that's N×payload_size bytes of memcpy avoided.
+    ///
+    /// Reading a file and hashing a large chunk are done on the blocking
+    /// pool, so that a fetch does not hold up the caller's worker.
     #[doc(hidden)]
     pub async fn fetch_chunk(&self, hash: &[u8; 32]) -> Result<Bytes, BlobError> {
+        if !self.chunk_read_blocks(hash) {
+            return self.read_chunk(hash);
+        }
+        let (adapter, hash) = (self.clone(), *hash);
+        run_blocking(move || adapter.read_chunk(&hash)).await
+    }
+
+    /// Whether [`Self::read_chunk`] would go to disk or hash enough to stall
+    /// an async worker.
+    fn chunk_read_blocks(&self, hash: &[u8; 32]) -> bool {
+        let cached = self.chunk_file_cache.lock().get(hash);
+        match cached.or_else(|| self.redex.get_file(&Self::chunk_channel(hash))) {
+            Some(file) => {
+                let size = file.retained_bytes();
+                size >= BLAKE3_OFFLOAD_THRESHOLD_BYTES as u64
+                    || file.payload_bytes_in_memory() < size
+            }
+            None => self.persistent,
+        }
+    }
+
+    /// [`Self::fetch_chunk`] on the calling thread.
+    fn read_chunk(&self, hash: &[u8; 32]) -> Result<Bytes, BlobError> {
         // PERF_AUDIT §6.7 — cached open elides the per-call
         // channel name build + RedexFileConfig clone + Redex ACL
         // probe + replication validate + reopen-match.
         let not_found = || BlobError::NotFound(format!("mesh://{}", hex32(hash)));
-        // A closed chunk is read without opening its file. One that does
-        // not hash right goes on to the open, which repairs what it can.
-        if self.closes_chunk_files() {
+        // A closed chunk is read without opening its file, unless it was
+        // read that way a short while ago: opened, it is served from memory
+        // while it stays in use. One that does not hash right goes on to the
+        // open too, which repairs what it can.
+        if self.closes_chunk_files() && !self.closed_reads.lock().take(hash) {
             if let Some(bytes) = self.redex.read_first_of_closed(&Self::chunk_channel(hash)) {
                 if blake3::hash(&bytes) == *hash {
+                    self.closed_reads.lock().note(*hash, bytes.len() as u64);
                     return Ok(bytes);
                 }
             }
@@ -3084,16 +3208,16 @@ impl MeshBlobAdapter {
     /// Operator-driven Reed-Solomon repair sweep over the chunks
     /// reachable from `blob_ref`. Walks the manifest tree,
     /// inspects each `ErasureLeaf` stripe, and for any RS stripe
-    /// that has at least one missing data chunk:
+    /// that has at least one missing chunk, data or parity:
     ///
     /// 1. Fetch every surviving chunk (data + parity) of the
     ///    stripe.
     /// 2. If `>= k` shards survive, run RS reconstruction.
-    /// 3. Re-store each previously-missing data chunk under its
+    /// 3. Re-store each previously-missing chunk under its
     ///    original content-addressed hash.
     ///
-    /// Stripes that are already healthy (every data chunk present)
-    /// are skipped without I/O on the parity side. Stripes that
+    /// Stripes that are already healthy (every chunk present)
+    /// are read and left alone. Stripes that
     /// have fewer than `k` survivors are counted as unrecoverable
     /// — `repair_blob` does NOT error on unrecoverable stripes;
     /// it records them in the report so the operator can take
@@ -3272,8 +3396,7 @@ impl MeshBlobAdapter {
             }
             Encoding::ReedSolomon { k, m } => (k, m),
         };
-        let k_usize = k as usize;
-        let total = k_usize + m as usize;
+        let total = k as usize + m as usize;
         if stripe.chunks.len() != total {
             // Stripe shape disagrees with its encoding header. The
             // stripe is structurally malformed — reconstruction
@@ -3291,57 +3414,73 @@ impl MeshBlobAdapter {
             return Ok(());
         }
 
+        // Everything but the stores: read and verify the stripe, and
+        // rebuild what is missing.
+        let (adapter, stripe) = (self.clone(), stripe.clone());
+        let rebuilt = run_blocking(move || Ok(adapter.rebuild_stripe(&stripe, k, m))).await?;
+        let restored = match rebuilt {
+            RebuiltStripe::Healthy => {
+                report.stripes_already_healthy = report.stripes_already_healthy.saturating_add(1);
+                return Ok(());
+            }
+            RebuiltStripe::Unrecoverable => {
+                report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
+                return Ok(());
+            }
+            RebuiltStripe::Missing(chunks) => chunks,
+        };
+        for (hash, bytes) in &restored {
+            // store_chunk failure remains a hard error — a
+            // partial-write across the chunk pool is an operator-
+            // visible persistence problem that should NOT be
+            // swallowed as "just one bad stripe."
+            // `rebuild_stripe` verified the hash — trusted, skip the
+            // redundant in-store verify. (§6.2)
+            self.store_chunk_prehashed(hash, bytes).await?;
+        }
+        report.stripes_repaired = report.stripes_repaired.saturating_add(1);
+        report.chunks_restored = report.chunks_restored.saturating_add(restored.len() as u64);
+        Ok(())
+    }
+
+    /// Read every chunk of a Reed-Solomon `stripe` and rebuild the missing
+    /// ones, on the calling thread: about 32 ms for a healthy 10+4 stripe of
+    /// full chunks. The caller has checked that it has `k + m` chunks.
+    fn rebuild_stripe(
+        &self,
+        stripe: &super::blob_tree::StripeBlock,
+        k: u8,
+        m: u8,
+    ) -> RebuiltStripe {
+        let k_usize = k as usize;
         // Probe every chunk: present (Some) vs missing (None).
-        // A present chunk whose hash verification fails is also
+        // `read_chunk` verifies the hash, so a corrupt chunk is
         // treated as missing (the substrate refuses to feed
         // corrupt data into the reconstruction matrix).
-        let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(total);
-        let mut missing_data_indices: Vec<usize> = Vec::new();
-        let mut surviving = 0usize;
+        let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(stripe.chunks.len());
+        let mut missing: Vec<usize> = Vec::new();
         for (i, chunk) in stripe.chunks.iter().enumerate() {
-            match self.fetch_chunk(&chunk.hash).await {
-                Ok(bytes) => {
-                    let computed: [u8; 32] = blake3::hash(&bytes).into();
-                    if computed == chunk.hash {
-                        // PERF_AUDIT §6.12 — try_into_mut to skip
-                        // the full-shard memcpy when `bytes` is
-                        // sole-owned (the typical case for a fresh
-                        // `fetch_chunk`).
-                        let bytes_vec = match bytes.try_into_mut() {
-                            Ok(mut_data) => mut_data.into(),
-                            Err(orig) => orig.to_vec(),
-                        };
-                        shards.push(Some(bytes_vec));
-                        surviving += 1;
-                        continue;
-                    }
-                    // Hash mismatch — treat as missing.
-                    shards.push(None);
-                    if i < k_usize {
-                        missing_data_indices.push(i);
-                    }
-                }
+            match self.read_chunk(&chunk.hash) {
+                // PERF_AUDIT §6.12 — try_into_mut to skip the
+                // full-shard memcpy when `bytes` is sole-owned.
+                Ok(bytes) => shards.push(Some(match bytes.try_into_mut() {
+                    Ok(mut_data) => mut_data.into(),
+                    Err(orig) => orig.to_vec(),
+                })),
                 Err(_) => {
                     shards.push(None);
-                    if i < k_usize {
-                        missing_data_indices.push(i);
-                    }
+                    missing.push(i);
                 }
             }
         }
 
-        if missing_data_indices.is_empty() {
-            // Healthy stripe — no data chunks missing.
-            report.stripes_already_healthy = report.stripes_already_healthy.saturating_add(1);
-            return Ok(());
+        if missing.is_empty() {
+            return RebuiltStripe::Healthy;
         }
-
-        if surviving < k_usize {
-            // Can't reconstruct. Record + continue (no error;
-            // the operator decides what to do with
-            // unrecoverable stripes).
-            report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
-            return Ok(());
+        if shards.len() - missing.len() < k_usize {
+            // Can't reconstruct. The operator decides what to do
+            // with unrecoverable stripes.
+            return RebuiltStripe::Unrecoverable;
         }
 
         // Pad surviving data shards to the post-padding length
@@ -3358,8 +3497,7 @@ impl MeshBlobAdapter {
             // unrecoverable. Record + continue, same as the shape-
             // mismatch path.
             tracing::warn!("repair: stripe has zero-length parity shards; unrecoverable");
-            report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
-            return Ok(());
+            return RebuiltStripe::Unrecoverable;
         }
         for slot in shards.iter_mut() {
             if let Some(bytes) = slot.as_mut() {
@@ -3371,7 +3509,7 @@ impl MeshBlobAdapter {
 
         // Encoder construction + reconstruction failures are
         // structural problems with the stripe (e.g. RsParams the
-        // backend rejects, or reconstruct_data refusing because of
+        // backend rejects, or reconstruct refusing because of
         // a malformed shard set). Treat as unrecoverable so a
         // single broken stripe doesn't abort the whole blob.
         let encoder = match self.get_or_build_rs_encoder(k, m) {
@@ -3381,34 +3519,31 @@ impl MeshBlobAdapter {
                     error = ?e,
                     "repair: RsEncoder construction failed — recording stripe as unrecoverable",
                 );
-                report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
-                return Ok(());
+                return RebuiltStripe::Unrecoverable;
             }
         };
-        if let Err(e) = encoder.reconstruct_data(&mut shards) {
+        if let Err(e) = encoder.reconstruct(&mut shards) {
             tracing::warn!(
                 error = ?e,
-                "repair: reconstruct_data failed — recording stripe as unrecoverable",
+                "repair: reconstruct failed — recording stripe as unrecoverable",
             );
-            report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
-            return Ok(());
+            return RebuiltStripe::Unrecoverable;
         }
 
-        // Re-store every missing data shard under its original
+        // Every missing shard goes back under its original
         // content-addressed hash. The reconstructed bytes are
         // padded to shard_len; trim to the chunk's pre-padding
         // logical size before persisting so the on-disk byte
         // count matches what the original store path wrote.
-        let mut chunks_restored = 0u64;
-        for &idx in &missing_data_indices {
+        let mut rebuilt = Vec::with_capacity(missing.len());
+        for idx in missing {
             let chunk_ref = &stripe.chunks[idx];
-            let Some(bytes) = shards[idx].as_ref() else {
+            let Some(mut bytes) = shards[idx].take() else {
                 tracing::warn!(
                     idx,
-                    "repair: data shard still missing post-reconstruct — recording stripe as unrecoverable",
+                    "repair: shard still missing post-reconstruct — recording stripe as unrecoverable",
                 );
-                report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
-                return Ok(());
+                return RebuiltStripe::Unrecoverable;
             };
             // The reconstructed shard is shard_len bytes; the
             // original was chunk_ref.size bytes (zero-padded to
@@ -3421,15 +3556,14 @@ impl MeshBlobAdapter {
                     logical_len,
                     "repair: reconstructed shard short — recording stripe as unrecoverable",
                 );
-                report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
-                return Ok(());
+                return RebuiltStripe::Unrecoverable;
             }
-            let logical_bytes = &bytes[..logical_len];
+            bytes.truncate(logical_len);
             // Verify the reconstructed bytes hash back to the
             // original hash before persisting — defense against
             // any encoder bug that would silently corrupt the
             // chunk pool.
-            let computed: [u8; 32] = blake3::hash(logical_bytes).into();
+            let computed: [u8; 32] = blake3::hash(&bytes).into();
             if computed != chunk_ref.hash {
                 tracing::warn!(
                     idx,
@@ -3438,23 +3572,22 @@ impl MeshBlobAdapter {
                     "repair: reconstructed shard hash mismatch — recording stripe as \
                      unrecoverable (encoder bug or stripe corruption); refusing to persist",
                 );
-                report.stripes_unrecoverable = report.stripes_unrecoverable.saturating_add(1);
-                return Ok(());
+                return RebuiltStripe::Unrecoverable;
             }
-            // store_chunk failure remains a hard error — a
-            // partial-write across the chunk pool is an operator-
-            // visible persistence problem that should NOT be
-            // swallowed as "just one bad stripe."
-            // Local verify above pinned `computed == chunk_ref.hash`
-            // — trusted, skip the redundant in-store verify. (§6.2)
-            self.store_chunk_prehashed(&chunk_ref.hash, logical_bytes)
-                .await?;
-            chunks_restored += 1;
+            rebuilt.push((chunk_ref.hash, bytes));
         }
-        report.stripes_repaired = report.stripes_repaired.saturating_add(1);
-        report.chunks_restored = report.chunks_restored.saturating_add(chunks_restored);
-        Ok(())
+        RebuiltStripe::Missing(rebuilt)
     }
+}
+
+/// What [`MeshBlobAdapter::rebuild_stripe`] found.
+enum RebuiltStripe {
+    /// Every chunk is there.
+    Healthy,
+    /// Too few chunks are left, or the stripe is malformed.
+    Unrecoverable,
+    /// The missing chunks, rebuilt and checked against their hashes.
+    Missing(Vec<([u8; 32], Vec<u8>)>),
 }
 
 /// Outcome counters returned by
@@ -3466,16 +3599,16 @@ pub struct RepairReport {
     /// Total RS stripes inspected (sum of the disjoint outcome
     /// counts below).
     pub stripes_walked: u64,
-    /// Stripes that already had every data chunk present — no
-    /// reconstruction needed, no I/O on the parity side.
+    /// Stripes that already had every chunk present, data and
+    /// parity — no reconstruction needed.
     pub stripes_already_healthy: u64,
-    /// Stripes that had at least one missing data chunk AND
-    /// enough survivors (>= k) to reconstruct. Re-storing the
-    /// missing data succeeded.
+    /// Stripes that had at least one missing chunk, data or
+    /// parity, AND enough survivors (>= k) to reconstruct.
+    /// Re-storing what was missing succeeded.
     pub stripes_repaired: u64,
-    /// Sum of data chunks re-stored across `stripes_repaired`.
-    /// Equals total missing-data-chunk count across recoverable
-    /// stripes.
+    /// Sum of chunks re-stored across `stripes_repaired`, data and
+    /// parity. Equals the total missing-chunk count across
+    /// recoverable stripes.
     pub chunks_restored: u64,
     /// Stripes where fewer than `k` shards survive — repair is
     /// fundamentally impossible without operator action (restore
@@ -3602,6 +3735,12 @@ impl BlobAdapter for MeshBlobAdapter {
 
     fn accepted_schemes(&self) -> &[&str] {
         &["mesh"]
+    }
+
+    /// What one chunk transfer between nodes carries: a larger single chunk
+    /// could be read here and by no peer.
+    fn max_single_blob_bytes(&self) -> Option<u64> {
+        Some(super::transfer::TRANSFER_MAX_CHUNK_BYTES)
     }
 
     async fn store(&self, blob_ref: &BlobRef, bytes: &[u8]) -> Result<(), BlobError> {
@@ -4500,6 +4639,46 @@ mod tests {
         adapter.delete_chunk(closed).await.unwrap();
         assert!(!adapter.chunk_exists(closed).unwrap());
         assert!(adapter.fetch_chunk(closed).await.is_err());
+    }
+
+    /// A chunk read twice in a row is opened, and read from memory after
+    /// that. Reading a blob larger than what can stay open, over and over,
+    /// opens nothing.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_chunk_read_again_is_kept_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunks =
+            store_chunks(&persistent_adapter(dir.path()), MAX_OPEN_CHUNKS + 1, 2_000).await;
+        let adapter = persistent_adapter(dir.path());
+        for _ in 0..3 {
+            for (hash, bytes) in &chunks {
+                assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+            }
+        }
+        assert_eq!(adapter.redex.build_count(), 0);
+
+        let (hash, bytes) = &chunks[0];
+        for _ in 0..5 {
+            assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+        }
+        assert_eq!(adapter.redex.build_count(), 1);
+
+        adapter.delete_chunk(hash).await.unwrap();
+        assert!(adapter.fetch_chunk(hash).await.is_err());
+    }
+
+    #[test]
+    fn noted_reads_of_closed_chunks_are_bounded_in_bytes() {
+        let mut reads = ClosedReads::new();
+        for n in 0..40 {
+            reads.note([n; 32], BLOB_CHUNK_SIZE_BYTES);
+            reads.note([n; 32], BLOB_CHUNK_SIZE_BYTES);
+        }
+        assert_eq!(reads.bytes, MAX_OPEN_CHUNK_BYTES);
+        assert!(!reads.take(&[0; 32]));
+        assert!(reads.take(&[39; 32]) && !reads.take(&[39; 32]));
+        assert_eq!(reads.bytes, MAX_OPEN_CHUNK_BYTES - BLOB_CHUNK_SIZE_BYTES);
     }
 
     /// A closed chunk damaged on disk is not served, and storing it again
@@ -7314,6 +7493,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fetched, payload);
+    }
+
+    /// The chunks of the one stripe `blob_ref` consists of.
+    async fn only_stripe(
+        adapter: &MeshBlobAdapter,
+        blob_ref: &BlobRef,
+    ) -> super::super::blob_tree::StripeBlock {
+        let mut hash = *blob_ref.tree_root_hash().unwrap();
+        loop {
+            let bytes = adapter.fetch_chunk(&hash).await.unwrap();
+            match TreeNode::decode(&bytes).unwrap() {
+                TreeNode::Internal { children } => hash = children[0].0,
+                TreeNode::ErasureLeaf { mut stripes } => {
+                    assert_eq!(stripes.len(), 1);
+                    return stripes.remove(0);
+                }
+                TreeNode::Leaf { .. } => panic!("RS path should not emit Leaf nodes"),
+            }
+        }
+    }
+
+    /// A stripe that lost its parity reads fine but has nothing left to
+    /// lose: repair restores the parity, alone or together with data.
+    #[tokio::test]
+    async fn repair_blob_restores_missing_parity() {
+        let adapter = make_adapter();
+        let chunk_size: u32 = 4 * 1024;
+        // The last chunk is short, so its shard is padded.
+        let payload = deterministic_bytes(0xF7, chunk_size as usize * 4 - 100);
+        let blob_ref = adapter
+            .store_stream_tree_rs_internal(
+                stream_one(payload.clone()),
+                ChunkingStrategy::Fixed { size: chunk_size },
+                super::super::erasure::RsParams { k: 4, m: 2 },
+            )
+            .await
+            .unwrap();
+        let stripe = only_stripe(&adapter, &blob_ref).await;
+
+        for lost in [[4, 5], [0, 5], [2, 3]] {
+            for idx in lost {
+                adapter
+                    .delete_chunk(&stripe.chunks[idx].hash)
+                    .await
+                    .unwrap();
+            }
+            let report = adapter.repair_blob(&blob_ref).await.unwrap();
+            assert_eq!(report.stripes_repaired, 1, "lost {lost:?}");
+            assert_eq!(report.chunks_restored, 2, "lost {lost:?}");
+            for chunk in &stripe.chunks {
+                let bytes = adapter.fetch_chunk(&chunk.hash).await.unwrap();
+                assert_eq!(bytes.len(), chunk.size as usize);
+            }
+            let again = adapter.repair_blob(&blob_ref).await.unwrap();
+            assert_eq!(again.stripes_already_healthy, 1);
+        }
+    }
+
+    /// Reading a chunk from disk, and repairing a blob, leave the caller's
+    /// worker free: another task on a one-thread runtime gets its turn.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn reading_and_repairing_do_not_hold_the_worker() {
+        async fn yields(work: impl std::future::Future<Output = ()>) -> bool {
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = Arc::clone(&ran);
+            tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+            work.await;
+            ran.load(Ordering::SeqCst)
+        }
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (hash, bytes) = store_chunks(&persistent_adapter(dir.path()), 1, 1 << 20)
+            .await
+            .remove(0);
+        let adapter = persistent_adapter(dir.path());
+        let read = yields(async {
+            assert_eq!(adapter.fetch_chunk(&hash).await.unwrap(), bytes);
+        });
+        assert!(read.await, "a read from disk");
+
+        let adapter = make_adapter();
+        let blob_ref = adapter
+            .store_stream_tree_rs_internal(
+                stream_one(deterministic_bytes(0xF8, 1 << 20)),
+                ChunkingStrategy::Fixed { size: 256 * 1024 },
+                super::super::erasure::RsParams { k: 4, m: 2 },
+            )
+            .await
+            .unwrap();
+        let repair = yields(async {
+            let report = adapter.repair_blob(&blob_ref).await.unwrap();
+            assert_eq!(report.stripes_already_healthy, 1);
+        });
+        assert!(repair.await, "a repair");
+    }
+
+    /// Chunks that go to disk are stored side by side, not one after the
+    /// other on the caller's worker, and a store whose caller went away
+    /// still ends with its lock given back.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn storing_on_disk_does_not_hold_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = persistent_adapter(dir.path());
+        let bytes = vec![3; 1 << 20];
+        let hash: [u8; 32] = blake3::hash(&bytes).into();
+
+        // The store is under way when the first poll returns.
+        let mut store = Box::pin(adapter.store_chunk_prehashed(&hash, &bytes));
+        assert!(futures::poll!(store.as_mut()).is_pending());
+        drop(store);
+
+        let lock = adapter.hash_lifecycle(&hash);
+        drop(lock.lock().await);
+        adapter.release_hash_lifecycle(&hash, lock);
+        assert_eq!(adapter.fetch_chunk(&hash).await.unwrap(), bytes);
+        while !adapter.in_flight_stores.is_empty() {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Repair on an already-healthy RS blob is a no-op: every

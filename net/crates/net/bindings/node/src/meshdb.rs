@@ -1201,19 +1201,21 @@ pub struct InMemoryChainReader {
 #[derive(Default)]
 struct InMemoryStore {
     chains: parking_lot::Mutex<
-        std::collections::BTreeMap<u64, std::collections::BTreeMap<SeqNum, Vec<u8>>>,
+        std::collections::BTreeMap<u64, std::collections::BTreeMap<SeqNum, bytes::Bytes>>,
     >,
 }
 
 impl InnerChainReader for InMemoryStore {
     fn read_one(&self, origin: u64, seq: SeqNum) -> Option<Vec<u8>> {
-        self.chains.lock().get(&origin)?.get(&seq).cloned()
+        let payload = self.chains.lock().get(&origin)?.get(&seq)?.clone();
+        Some(payload.to_vec())
     }
 
-    // Hands each event over in place: the executor charges what it
-    // keeps as it arrives, so the range is never copied out whole
-    // (BUG_AUDIT_2026_11_14 MDB-10). The executor never calls back
-    // into the reader from `visit`, so holding the lock is safe.
+    // Hands the events over a batch at a time: the executor charges what
+    // it keeps as it arrives, so the range is never copied out whole
+    // (BUG_AUDIT_2026_11_14 MDB-10). The lock is held only to take a
+    // batch (which shares the payloads), so `append` never waits for a
+    // scan; an event appended during one may or may not be seen by it.
     fn for_each_in_range(
         &self,
         origin: u64,
@@ -1221,16 +1223,26 @@ impl InnerChainReader for InMemoryStore {
         end: SeqNum,
         visit: &mut dyn FnMut(SeqNum, &[u8]) -> std::ops::ControlFlow<()>,
     ) {
-        if start >= end {
-            return;
-        }
-        let chains = self.chains.lock();
-        let Some(chain) = chains.get(&origin) else {
-            return;
-        };
-        for (seq, payload) in chain.range(start..end) {
-            if visit(*seq, payload).is_break() {
-                return;
+        const BATCH: usize = 256;
+        let mut from = std::ops::Bound::Included(start);
+        let mut batch: Vec<(SeqNum, bytes::Bytes)> = Vec::new();
+        while start < end {
+            batch.clear();
+            if let Some(chain) = self.chains.lock().get(&origin) {
+                let events = chain.range((from, std::ops::Bound::Excluded(end)));
+                batch.extend(events.take(BATCH).map(|(seq, p)| (*seq, p.clone())));
+            }
+            for (seq, payload) in &batch {
+                if visit(*seq, payload).is_break() {
+                    return;
+                }
+            }
+            match batch.last() {
+                // `end` is past it, so the range left is never inverted.
+                Some((last, _)) if batch.len() == BATCH && last.0 + 1 < end.0 => {
+                    from = std::ops::Bound::Excluded(*last);
+                }
+                _ => return,
             }
         }
     }
@@ -1254,12 +1266,13 @@ impl InMemoryChainReader {
     pub fn append(&self, origin_hash: BigInt, seq: BigInt, payload: Buffer) -> Result<()> {
         let origin = bigint_u64(origin_hash)?;
         let seq = bigint_u64(seq)?;
+        let payload = bytes::Bytes::from(payload.to_vec());
         self.inner
             .chains
             .lock()
             .entry(origin)
             .or_default()
-            .insert(SeqNum(seq), payload.to_vec());
+            .insert(SeqNum(seq), payload);
         Ok(())
     }
 
@@ -1278,7 +1291,7 @@ impl InMemoryChainReader {
 /// so callers can `for await (const row of stream)`.
 #[napi]
 pub struct MeshQueryRunner {
-    executor: LocalMeshQueryExecutor<InMemoryStore>,
+    executor: Arc<LocalMeshQueryExecutor<InMemoryStore>>,
 }
 
 #[napi]
@@ -1298,14 +1311,18 @@ impl MeshQueryRunner {
         } else {
             LocalMeshQueryExecutor::new(store)
         };
-        Self { executor }
+        Self {
+            executor: Arc::new(executor),
+        }
     }
 
     /// Execute `query`. Returns a stream whose `next()` yields
     /// the next [`ResultRow`] (or `null` on EOF). The full row
     /// list is drained at execute time and buffered inside the
     /// stream; true row-by-row streaming lands when a consumer
-    /// needs it.
+    /// needs it. The query runs on the blocking pool: it scans in
+    /// memory without yielding, and the workers serve everything
+    /// else.
     #[napi]
     pub async fn execute(
         &self,
@@ -1315,19 +1332,20 @@ impl MeshQueryRunner {
         use futures::StreamExt;
         let plan = query.plan.clone();
         let opts = execute_options_to_inner(options)?;
-        let running = self
-            .executor
-            .execute_with(plan, opts)
-            .await
-            .map_err(|e| mesh_err_kinded(&e))?;
-        let mut stream = running.rows;
-        let mut out: Vec<ResultRow> = Vec::new();
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(row) => out.push(row.into()),
-                Err(e) => return Err(mesh_err_kinded(&e)),
+        let executor = Arc::clone(&self.executor);
+        let handle = tokio::runtime::Handle::current();
+        let query = async move {
+            let mut stream = executor.execute_with(plan, opts).await?.rows;
+            let mut out: Vec<ResultRow> = Vec::new();
+            while let Some(row) = stream.next().await {
+                out.push(row?.into());
             }
-        }
+            Ok::<_, MeshError>(out)
+        };
+        let mut out = tokio::task::spawn_blocking(move || handle.block_on(query))
+            .await
+            .map_err(|e| mesh_err(format!("query task failed: {e}")))?
+            .map_err(|e| mesh_err_kinded(&e))?;
         Ok(MeshQueryStream {
             // Reverse so `.pop()` returns rows in original order.
             rows: Arc::new(AsyncMutex::new({

@@ -1,12 +1,13 @@
 //! `CortexAdapter<State>` — one RedEX file, one fold, one materialized
 //! state.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, Notify, Semaphore};
 use tokio_stream::wrappers::BroadcastStream;
 
@@ -193,7 +194,12 @@ struct AdapterInner<State> {
     fold_errors: AtomicU64,
     running: AtomicBool,
     closed: AtomicBool,
-    notify: Notify,
+    /// Woken as `folded_through_seq` reaches what each waits for.
+    folded_waiters: SeqWaiters,
+    /// Likewise for `applied_through_seq`.
+    applied_waiters: SeqWaiters,
+    /// Fires once `running` is false for good.
+    stopped: Notify,
     shutdown: Notify,
     /// Broadcast of RedEX seqs after each successful (or LogAndContinue-skipped)
     /// fold apply. Subscribers: see [`CortexAdapter::changes`].
@@ -206,6 +212,59 @@ struct AdapterInner<State> {
     ryw_inflight: Option<Arc<Semaphore>>,
     /// Per-adapter RYW counters. See [`RywMetricsSnapshot`].
     ryw_metrics: RywMetricsAtomic,
+}
+
+/// Tasks waiting for a watermark, each for its own sequence. An event wakes
+/// the ones it satisfies and no others, however many wait.
+#[derive(Default)]
+struct SeqWaiters {
+    next: AtomicU64,
+    waiting: Mutex<BTreeMap<(u64, u64), Arc<Notify>>>,
+}
+
+/// One entry of a [`SeqWaiters`], removed when it is dropped.
+struct SeqWaiter<'a> {
+    waiters: &'a SeqWaiters,
+    place: (u64, u64),
+    wake: Arc<Notify>,
+}
+
+impl SeqWaiters {
+    /// Wait for `seq`. Check the watermark after this and before awaiting
+    /// [`SeqWaiter::woken`], so an advance in between is not missed.
+    fn register(&self, seq: u64) -> SeqWaiter<'_> {
+        let place = (seq, self.next.fetch_add(1, Ordering::Relaxed));
+        let wake = Arc::new(Notify::new());
+        self.waiting.lock().insert(place, Arc::clone(&wake));
+        SeqWaiter {
+            waiters: self,
+            place,
+            wake,
+        }
+    }
+
+    /// The watermark is at `seq`: wake everyone waiting for it or less.
+    fn wake_through(&self, seq: u64) {
+        let mut waiting = self.waiting.lock();
+        while let Some(first) = waiting.first_entry() {
+            if first.key().0 > seq {
+                break;
+            }
+            first.remove().notify_one();
+        }
+    }
+}
+
+impl SeqWaiter<'_> {
+    async fn woken(&self) {
+        self.wake.notified().await;
+    }
+}
+
+impl Drop for SeqWaiter<'_> {
+    fn drop(&mut self) {
+        self.waiters.waiting.lock().remove(&self.place);
+    }
 }
 
 /// Atomic counters backing [`CortexAdapter::ryw_metrics`]. One
@@ -368,9 +427,7 @@ impl<State> CortexAdapter<State> {
             return Ok(());
         }
         loop {
-            let notified = self.inner.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let waiter = self.inner.folded_waiters.register(seq);
 
             let watermark = self.inner.folded_through_seq.load(Ordering::Acquire);
             // `u64::MAX` is the "nothing folded yet" sentinel — any
@@ -383,7 +440,7 @@ impl<State> CortexAdapter<State> {
             if !self.inner.running.load(Ordering::Acquire) {
                 return Err(self.folded_through_seq());
             }
-            notified.await;
+            waiter.woken().await;
         }
     }
 
@@ -405,9 +462,7 @@ impl<State> CortexAdapter<State> {
             return Ok(());
         }
         loop {
-            let notified = self.inner.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let waiter = self.inner.applied_waiters.register(seq);
 
             let watermark = self.inner.applied_through_seq.load(Ordering::Acquire);
             if watermark != u64::MAX && watermark >= seq {
@@ -420,7 +475,7 @@ impl<State> CortexAdapter<State> {
                 let applied = self.applied_through_seq();
                 return Err(applied);
             }
-            notified.await;
+            waiter.woken().await;
         }
     }
 
@@ -438,7 +493,7 @@ impl<State> CortexAdapter<State> {
         let inner = Arc::clone(&self.inner);
         async move {
             loop {
-                let notified = inner.notify.notified();
+                let notified = inner.stopped.notified();
                 tokio::pin!(notified);
                 // Register before checking, so a stop between the check
                 // and the await is not missed.
@@ -898,7 +953,9 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
             fold_errors: AtomicU64::new(0),
             running: AtomicBool::new(true),
             closed: AtomicBool::new(false),
-            notify: Notify::new(),
+            folded_waiters: SeqWaiters::default(),
+            applied_waiters: SeqWaiters::default(),
+            stopped: Notify::new(),
             shutdown: Notify::new(),
             changes_tx,
             ryw_inflight,
@@ -1071,7 +1128,9 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
                 }
             }
             inner_task.running.store(false, Ordering::Release);
-            inner_task.notify.notify_waiters();
+            inner_task.folded_waiters.wake_through(u64::MAX);
+            inner_task.applied_waiters.wake_through(u64::MAX);
+            inner_task.stopped.notify_waiters();
         });
 
         let _owner = Arc::new(ExternalOwner {
@@ -1273,6 +1332,19 @@ impl<State> std::fmt::Debug for CortexAdapter<State> {
     }
 }
 
+/// Wake the tasks waiting for a sequence the watermarks have reached.
+fn wake_seq_waiters<State>(inner: &AdapterInner<State>) {
+    // `u64::MAX` is the "nothing yet" sentinel, not a watermark.
+    let folded = inner.folded_through_seq.load(Ordering::Acquire);
+    if folded != u64::MAX {
+        inner.folded_waiters.wake_through(folded);
+    }
+    let applied = inner.applied_through_seq.load(Ordering::Acquire);
+    if applied != u64::MAX {
+        inner.applied_waiters.wake_through(applied);
+    }
+}
+
 /// Apply one event. Returns `true` if the task should exit
 /// (Stop policy + error).
 fn handle_event<State, F>(
@@ -1383,7 +1455,7 @@ where
 
     match result {
         Ok(()) => {
-            inner.notify.notify_waiters();
+            wake_seq_waiters(inner);
             let _ = inner.changes_tx.send(seq);
             false
         }
@@ -1396,10 +1468,8 @@ where
             let recoverable_decode = err.is_recoverable_decode();
             match policy {
                 FoldErrorPolicy::Stop if !recoverable_decode => {
-                    // Wake subscribers via `notify_waiters` so
-                    // anything parked on `inner.notify` unblocks
-                    // and can observe the halt via
-                    // `is_running()`. Do NOT broadcast `seq` on
+                    // The fold task wakes everything that waits once
+                    // `running` is false. Do NOT broadcast `seq` on
                     // `changes_tx`: this branch did not advance
                     // `folded_through_seq` (the `advance` gate
                     // above is false for `Stop + non-recoverable`),
@@ -1419,13 +1489,12 @@ where
                     // handles are dropped). That's the documented
                     // failure mode for non-recoverable halts —
                     // surfacing a phantom seq was not.
-                    inner.notify.notify_waiters();
                     true
                 }
                 FoldErrorPolicy::Stop | FoldErrorPolicy::LogAndContinue => {
                     // Watermark was already advanced inside the lock
                     // above; just notify waiters.
-                    inner.notify.notify_waiters();
+                    wake_seq_waiters(inner);
                     let _ = inner.changes_tx.send(seq);
                     false
                 }
@@ -1453,6 +1522,28 @@ mod tests {
             *state += 1;
             Ok(())
         }
+    }
+
+    /// An event wakes the tasks whose sequence it reaches and leaves the rest
+    /// asleep. Failure-mode audit issue 162.
+    #[test]
+    fn a_watermark_wakes_only_the_waiters_it_satisfies() {
+        use futures::FutureExt;
+        let waiters = super::SeqWaiters::default();
+        let (three, five, five_too) = (
+            waiters.register(3),
+            waiters.register(5),
+            waiters.register(5),
+        );
+        waiters.wake_through(2);
+        assert_eq!(waiters.waiting.lock().len(), 3, "nobody is due");
+        waiters.wake_through(4);
+        assert!(three.woken().now_or_never().is_some());
+        assert!(five.woken().now_or_never().is_none());
+        drop(five_too);
+        waiters.wake_through(5);
+        assert!(five.woken().now_or_never().is_some());
+        assert!(waiters.waiting.lock().is_empty());
     }
 
     /// Pin: `wait_for_seq(seq)` short-circuits without blocking

@@ -16,7 +16,8 @@ use bytes::Bytes;
 use futures::StreamExt;
 use net::adapter::net::behavior::CapabilitySet;
 use net::adapter::net::cortex::{
-    RpcContext, RpcHandlerError, RpcResponseSink, RpcStreamingHandler,
+    RequestStream, RpcClientStreamingHandler, RpcContext, RpcDuplexHandler, RpcHandlerError,
+    RpcResponsePayload, RpcResponseSink, RpcStreamingContext, RpcStreamingHandler,
 };
 use net::adapter::net::mesh_rpc::{CallOptions, CodecDirection, RpcError};
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, SocketBufferConfig};
@@ -1061,4 +1062,229 @@ async fn a_stream_grant_waiting_when_its_call_ends_is_not_sent() {
         "a grant was sent for a call that had ended"
     );
     drop(stream);
+}
+
+// ============================================================================
+// One side is gone mid-stream (failure-mode audit issues 116 and 117).
+// ============================================================================
+
+const HEARTBEAT: Duration = Duration::from_millis(200);
+
+/// Counts the handlers that are running: a handler holds one of these.
+struct Running(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Running {
+    fn enter(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Serves all three streaming shapes and ignores cancellation: it stops only
+/// when its input ends, its sink closes or it is dropped.
+struct Endless(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl RpcStreamingHandler for Endless {
+    async fn call(&self, _ctx: RpcContext, sink: RpcResponseSink) -> Result<(), RpcHandlerError> {
+        let _running = Running::enter(&self.0);
+        while sink.send_wait(vec![0u8; 512]).await.is_ok() {}
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl RpcDuplexHandler for Endless {
+    async fn call(
+        &self,
+        _ctx: RpcStreamingContext,
+        mut requests: RequestStream,
+        responses: RpcResponseSink,
+    ) -> Result<(), RpcHandlerError> {
+        let _running = Running::enter(&self.0);
+        while let Some(body) = requests.next().await {
+            responses.send(body);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl RpcClientStreamingHandler for Endless {
+    async fn call(
+        &self,
+        _ctx: RpcStreamingContext,
+        mut requests: RequestStream,
+    ) -> Result<RpcResponsePayload, RpcHandlerError> {
+        let _running = Running::enter(&self.0);
+        while requests.next().await.is_some() {}
+        std::future::pending().await
+    }
+}
+
+/// A caller with one call of each shape open on `server`, each past its first
+/// message, and the count of the handlers running.
+struct OpenCalls {
+    server: Arc<MeshNode>,
+    caller: Arc<MeshNode>,
+    running: Arc<std::sync::atomic::AtomicUsize>,
+    download: net::adapter::net::mesh_rpc::RpcStream,
+    duplex: net::adapter::net::mesh_rpc::DuplexCallRaw,
+    upload: net::adapter::net::mesh_rpc::ClientStreamCallRaw,
+    _serving: Vec<net::adapter::net::mesh_rpc::ServeHandle>,
+}
+
+/// `deadline` counts from just before the calls open.
+async fn open_calls(heartbeat: Duration, deadline: Option<Duration>) -> OpenCalls {
+    let build = || async {
+        let cfg = test_config().with_heartbeat_interval(heartbeat);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg).await;
+        Arc::new(node.expect("MeshNode::new"))
+    };
+    let (server, caller) = (build().await, build().await);
+    handshake_pair(&caller, &server).await;
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let endless = Arc::new(Endless(Arc::clone(&running)));
+    let serving = vec![
+        server
+            .serve_rpc_streaming("download", Arc::clone(&endless))
+            .expect("serve download"),
+        server
+            .serve_rpc_duplex("duplex", Arc::clone(&endless))
+            .expect("serve duplex"),
+        server
+            .serve_rpc_client_stream("upload", endless)
+            .expect("serve upload"),
+    ];
+    let id = server.node_id();
+    let opts = CallOptions {
+        deadline: deadline.map(|after| std::time::Instant::now() + after),
+        ..Default::default()
+    };
+    let mut upload = caller
+        .call_client_stream(id, "upload", opts.clone())
+        .await
+        .expect("open upload");
+    upload.send(Bytes::from_static(b"a")).await.expect("send");
+    let mut duplex = caller
+        .call_duplex(id, "duplex", opts.clone())
+        .await
+        .expect("open duplex");
+    duplex.send(Bytes::from_static(b"a")).await.expect("send");
+    duplex.next().await.expect("echo").expect("echo is Ok");
+    let mut download = caller
+        .call_streaming(id, "download", Bytes::new(), opts)
+        .await
+        .expect("open download");
+    download.next().await.expect("chunk").expect("chunk is Ok");
+    let all = Arc::clone(&running);
+    assert!(
+        wait_until(
+            move || all.load(Ordering::SeqCst) == 3,
+            Duration::from_secs(2)
+        )
+        .await,
+        "all three handlers run"
+    );
+    OpenCalls {
+        server,
+        caller,
+        running,
+        download,
+        duplex,
+        upload,
+        _serving: serving,
+    }
+}
+
+/// Nothing gets through between the two any more, and neither is told.
+fn cut(a: &MeshNode, b: &MeshNode) {
+    a.block_peer(b.local_addr());
+    b.block_peer(a.local_addr());
+}
+
+/// Read `stream` to its error, which has to come.
+async fn error_of<S>(mut stream: S) -> RpcError
+where
+    S: futures::Stream<Item = Result<Bytes, RpcError>> + Unpin,
+{
+    let read = async {
+        while let Some(item) = stream.next().await {
+            if let Err(error) = item {
+                return error;
+            }
+        }
+        panic!("the stream ended as if it were complete");
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the stream neither went on nor ended")
+}
+
+/// The caller of a provider that vanished without a word is told, on every
+/// shape and with no deadline to help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vanished_provider_ends_its_callers_streams() {
+    let calls = open_calls(HEARTBEAT, None).await;
+    cut(&calls.caller, &calls.server);
+    let finish = tokio::time::timeout(Duration::from_secs(10), calls.upload.finish());
+    let (download, duplex, upload) =
+        tokio::join!(error_of(calls.download), error_of(calls.duplex), async {
+            finish.await.expect("finish() returns")
+        },);
+    assert!(matches!(download, RpcError::Transport(_)), "{download:?}");
+    assert!(matches!(duplex, RpcError::Transport(_)), "{duplex:?}");
+    assert!(matches!(upload, Err(RpcError::Transport(_))), "{upload:?}");
+}
+
+/// A stream ends at its deadline on the caller's own clock. The provider
+/// enforces the deadline too, but here nothing it says arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streams_deadline_holds_when_the_provider_cannot_say_so() {
+    // Slow heartbeats, so that the caller does not give the silent provider up
+    // before the deadline.
+    let deadline = Duration::from_secs(1);
+    let calls = open_calls(Duration::from_secs(2), Some(deadline)).await;
+    cut(&calls.caller, &calls.server);
+    let started = std::time::Instant::now();
+    let (download, duplex) = tokio::join!(error_of(calls.download), error_of(calls.duplex));
+    assert!(matches!(download, RpcError::Timeout { .. }), "{download:?}");
+    assert!(matches!(duplex, RpcError::Timeout { .. }), "{duplex:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// A node that shuts down ends the streams it has open itself: no session
+/// counts as live, and nothing more is received.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_callers_own_shutdown_ends_its_streams() {
+    let calls = open_calls(HEARTBEAT, None).await;
+    net::adapter::Adapter::shutdown(calls.caller.as_ref())
+        .await
+        .expect("shut down");
+    let (download, duplex) = tokio::join!(error_of(calls.download), error_of(calls.duplex));
+    assert!(matches!(download, RpcError::Transport(_)), "{download:?}");
+    assert!(matches!(duplex, RpcError::Transport(_)), "{duplex:?}");
+}
+
+/// A provider does not keep the calls of a caller that vanished: no CANCEL
+/// comes, no deadline was set, and the handlers wait for credit or for input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vanished_callers_public_streams_end() {
+    let calls = open_calls(HEARTBEAT, None).await;
+    cut(&calls.caller, &calls.server);
+    let running = Arc::clone(&calls.running);
+    // Three session timeouts of 5 s.
+    let ended = wait_until(
+        move || running.load(Ordering::SeqCst) == 0,
+        Duration::from_secs(30),
+    )
+    .await;
+    let left = calls.running.load(Ordering::SeqCst);
+    assert!(ended, "{left} handlers still run for a caller that is gone");
 }

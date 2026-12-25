@@ -21,7 +21,6 @@
 
 use std::fmt::Display;
 use std::path::Path;
-use std::sync::Arc;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -30,15 +29,13 @@ use net::adapter::net::dataforts::blob::transfer::{
     TransferControl as InnerTransferControl, TransferHeader as InnerTransferHeader,
 };
 use net::adapter::net::dataforts::blob::{
-    is_transfer_stream_id as core_is_transfer_stream_id,
+    fetch_blob as core_fetch_blob, is_transfer_stream_id as core_is_transfer_stream_id,
     next_transfer_stream_id as core_next_transfer_stream_id,
-    transfer_stream_id as core_transfer_stream_id, BlobError as InnerBlobError,
-    BlobRef as InnerBlobRef,
+    transfer_stream_id as core_transfer_stream_id, BlobError as InnerBlobError, BlobSource,
 };
 use net::adapter::net::dataforts::{
     fetch_dir as core_fetch_dir, store_dir as core_store_dir, DirError as InnerDirError,
 };
-use net::adapter::net::MeshNode;
 
 use crate::blob::{BlobRef, MeshBlobAdapter};
 use crate::mesh_bindings::NetMesh;
@@ -204,55 +201,6 @@ pub struct TransferDirStats {
     pub bytes: BigInt,
 }
 
-/// Reassemble a whole blob from a known holder.
-async fn fetch_blob_bytes(
-    node: &Arc<MeshNode>,
-    holder: u64,
-    blob_ref: &InnerBlobRef,
-) -> std::result::Result<Vec<u8>, InnerBlobError> {
-    match blob_ref {
-        InnerBlobRef::Small { hash, .. } => {
-            Ok(node.transfer_fetch_chunk(holder, *hash).await?.to_vec())
-        }
-        InnerBlobRef::Manifest {
-            chunks, total_size, ..
-        } => {
-            let mut buf = Vec::with_capacity(*total_size as usize);
-            for chunk in chunks {
-                buf.extend_from_slice(&node.transfer_fetch_chunk(holder, chunk.hash).await?);
-            }
-            Ok(buf)
-        }
-        InnerBlobRef::Tree { .. } => Err(InnerBlobError::Backend(
-            "transfer: BlobRef::Tree not supported by the transport bindings".into(),
-        )),
-    }
-}
-
-/// Reassemble a whole blob, discovering the holder per chunk.
-async fn fetch_blob_bytes_discovered(
-    node: &Arc<MeshNode>,
-    blob_ref: &InnerBlobRef,
-) -> std::result::Result<Vec<u8>, InnerBlobError> {
-    match blob_ref {
-        InnerBlobRef::Small { hash, .. } => {
-            Ok(node.transfer_fetch_chunk_discovered(*hash).await?.to_vec())
-        }
-        InnerBlobRef::Manifest {
-            chunks, total_size, ..
-        } => {
-            let mut buf = Vec::with_capacity(*total_size as usize);
-            for chunk in chunks {
-                buf.extend_from_slice(&node.transfer_fetch_chunk_discovered(chunk.hash).await?);
-            }
-            Ok(buf)
-        }
-        InnerBlobRef::Tree { .. } => Err(InnerBlobError::Backend(
-            "transfer: BlobRef::Tree not supported by the transport bindings".into(),
-        )),
-    }
-}
-
 #[napi]
 impl NetMesh {
     /// Install the blob-transfer engine over `adapter`. Required before
@@ -271,10 +219,10 @@ impl NetMesh {
         let (_, holder, _) = holder_id.get_u64();
         let node = self.node_arc_clone()?;
         let blob_ref = blob_ref.as_inner().clone();
-        let bytes = fetch_blob_bytes(&node, holder, &blob_ref)
+        let bytes = core_fetch_blob(&node, BlobSource::Holder(holder), &blob_ref)
             .await
             .map_err(transfer_blob_err)?;
-        Ok(Buffer::from(bytes))
+        Ok(Buffer::from(Vec::from(bytes)))
     }
 
     /// Like `fetchBlob` but discovers the holder among connected peers.
@@ -282,10 +230,10 @@ impl NetMesh {
     pub async fn fetch_blob_discovered(&self, blob_ref: &BlobRef) -> Result<Buffer> {
         let node = self.node_arc_clone()?;
         let blob_ref = blob_ref.as_inner().clone();
-        let bytes = fetch_blob_bytes_discovered(&node, &blob_ref)
+        let bytes = core_fetch_blob(&node, BlobSource::AnyPeer, &blob_ref)
             .await
             .map_err(transfer_discovered_blob_err)?;
-        Ok(Buffer::from(bytes))
+        Ok(Buffer::from(Vec::from(bytes)))
     }
 
     /// Store the local directory at `root` as content-addressed blobs in

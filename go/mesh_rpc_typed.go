@@ -365,7 +365,7 @@ func (s *TypedRpcStream[Resp]) Recv() (Resp, bool, error) {
 	}
 	buf, err := s.raw.Recv()
 	if err != nil {
-		s.done = true
+		s.done = !errors.Is(err, ErrTooManyWaiting)
 		if errors.Is(err, ErrStreamDone) {
 			return zero, false, nil
 		}
@@ -652,7 +652,7 @@ func (c *TypedDuplexCall[Req, Resp]) Recv() (Resp, bool, error) {
 	}
 	buf, err := c.raw.Recv()
 	if err != nil {
-		c.done = true
+		c.done = !errors.Is(err, ErrTooManyWaiting)
 		if errors.Is(err, ErrStreamDone) {
 			return zero, false, nil
 		}
@@ -729,7 +729,7 @@ func (s *TypedDuplexStream[Resp]) Recv() (Resp, bool, error) {
 	}
 	buf, err := s.raw.Recv()
 	if err != nil {
-		s.done = true
+		s.done = !errors.Is(err, ErrTooManyWaiting)
 		if errors.Is(err, ErrStreamDone) {
 			return zero, false, nil
 		}

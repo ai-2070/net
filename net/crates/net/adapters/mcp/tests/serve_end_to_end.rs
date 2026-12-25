@@ -13,11 +13,12 @@
 //! handshake reaching through `Mesh::inner()`; distinct PSKs per test so the
 //! parallel cases can't cross-connect.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use net_mcp::bridge::BRIDGE_PROVIDER_TAG;
+use net_mcp::bridge::{BRIDGE_PROVIDER_TAG, DESCRIBE_SERVICE};
 use net_mcp::serve::backend::{CapabilityGateway, CapabilityId, GatewayError, InvokeSafety};
 use net_mcp::serve::{gated_invoke, ConsentPolicy, GatedOutcome, MeshGateway, PinStore};
 use net_mcp::spec::{CallToolResult, Implementation};
@@ -26,12 +27,14 @@ use net_mcp::wrap::{
     DelegationSigner, OwnerScope, ServerPublisher, Substitutability, WrapConfig, HDR_DELEGATION,
     HDR_DELEGATION_SIG,
 };
-use net_sdk::capabilities::CapabilityFilter;
+use net_sdk::capabilities::{CapabilityFilter, CapabilitySet};
 use net_sdk::delegation::{
     derive_child_seed, DelegationChain, RevocationRegistry, DEFAULT_DELEGATION_DEPTH,
 };
 use net_sdk::mesh::{Mesh, MeshBuilder};
-use net_sdk::mesh_rpc::CallOptions;
+use net_sdk::mesh_rpc::{
+    CallOptions, RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload, RpcStatus,
+};
 use net_sdk::Identity;
 use serde_json::json;
 
@@ -684,4 +687,150 @@ async fn gated_invoke_holds_until_the_pin_is_approved() {
     if let Ok(host) = Arc::try_unwrap(host) {
         host.shutdown().await.ok();
     }
+}
+
+/// A describe service that leaves its first `silent` requests unanswered.
+struct SlowDescribe {
+    silent: usize,
+    asked: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl RpcHandler for SlowDescribe {
+    async fn call(&self, _ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) < self.silent {
+            std::future::pending::<()>().await;
+        }
+        let catalog = json!({ "tools": [{
+            "tool_id": "late", "name": "Late", "input_schema": { "type": "object" },
+            "version": "1", "compat_tier": "mcp_bridge", "credential_status": "none",
+            "substitutability": "provider_local", "visibility": "owner_only",
+            "invocation_scope": "same_root_identity",
+        }] });
+        Ok(RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: Vec::new(),
+            body: Bytes::from(catalog.to_string()),
+        })
+    }
+}
+
+/// Failure-mode audit issue 200: a provider that does not answer costs a
+/// search one describe deadline (5 s), not one per attempt, and a request
+/// that is lost is made up for before that deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_search_waits_one_deadline_for_a_silent_provider() {
+    for (silent, psk) in [(1, [0x5Au8; 32]), (usize::MAX, [0x5Bu8; 32])] {
+        let caller = Arc::new(build_mesh(&psk).await);
+        let host = Arc::new(build_mesh(&psk).await);
+        handshake(&caller, &host).await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let describe = SlowDescribe {
+            silent,
+            asked: Arc::clone(&asked),
+        };
+        let _serving = host
+            .serve_rpc(DESCRIBE_SERVICE, Arc::new(describe))
+            .expect("serve describe");
+        host.announce_capabilities(CapabilitySet::new().add_tag(BRIDGE_PROVIDER_TAG))
+            .await
+            .expect("announce");
+        let filter = CapabilityFilter::new().require_tag(BRIDGE_PROVIDER_TAG);
+        assert!(
+            wait_until(
+                || caller.find_nodes(&filter).contains(&host.inner().node_id()),
+                Duration::from_secs(5),
+            )
+            .await,
+            "caller discovers the provider",
+        );
+
+        let gateway = MeshGateway::new(Arc::clone(&caller));
+        let started = std::time::Instant::now();
+        let found = gateway.search("").await.expect("search");
+        let took = started.elapsed();
+        assert!(asked.load(Ordering::SeqCst) >= 2, "the provider was asked");
+        if silent == 1 {
+            assert_eq!(found.len(), 1, "the second attempt is answered");
+            assert!(took < Duration::from_secs(5), "took {took:?}");
+        } else {
+            assert!(found.is_empty(), "{found:?}");
+            assert!(took < Duration::from_secs(9), "took {took:?}");
+        }
+    }
+}
+
+/// Failure-mode audit issue 201: with the primary gone, the equivalent
+/// providers are asked at the same time, so those that do not answer cost one
+/// describe deadline (5 s) between them and not one each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failover_asks_the_equivalent_providers_at_the_same_time() {
+    const SILENT: usize = 3;
+    let psk = [0x5Cu8; 32];
+    let caller = Arc::new(build_mesh(&psk).await);
+    let mut hosts = Vec::new();
+    for _ in 0..SILENT + 1 {
+        let host = Arc::new(build_mesh(&psk).await);
+        connect(&caller, &host).await;
+        host.start().expect("mesh start");
+        hosts.push(host);
+    }
+    caller.start().expect("mesh start");
+
+    // One provider answers; the others announce the same tool and never do.
+    let healthy = hosts.pop().expect("a host");
+    let publisher = ServerPublisher::new(Arc::clone(&healthy));
+    let config = substitutable_config(caller.origin_hash());
+    let publication = publisher
+        .publish_server(FIXTURE, &[], &[], config)
+        .await
+        .expect("publish");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut serving = Vec::new();
+    for host in &hosts {
+        let describe = SlowDescribe {
+            silent: usize::MAX,
+            asked: Arc::clone(&asked),
+        };
+        serving.push(
+            host.serve_rpc(DESCRIBE_SERVICE, Arc::new(describe))
+                .expect("serve describe"),
+        );
+        host.announce_capabilities(CapabilitySet::new().add_tag("echo"))
+            .await
+            .expect("announce");
+    }
+    let filter = CapabilityFilter::new().require_tag("echo");
+    assert!(
+        wait_until(
+            || caller.find_nodes(&filter).len() == SILENT + 1,
+            Duration::from_secs(10),
+        )
+        .await,
+        "echo discovered on every provider",
+    );
+
+    let gateway = MeshGateway::new(Arc::clone(&caller))
+        .with_invoke_timeout(Duration::from_secs(3))
+        .trust_equivalent_providers(true);
+    // The gateway learns the contract from the provider that answers.
+    let id = CapabilityId::new(healthy.inner().node_id().to_string(), "echo");
+    gateway
+        .describe(&id)
+        .await
+        .expect("describe the healthy one");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    // The provider that answers goes away, which leaves the silent ones.
+    drop(publication);
+    drop(publisher);
+    if let Ok(healthy) = Arc::try_unwrap(healthy) {
+        healthy.shutdown().await.ok();
+    }
+    let started = std::time::Instant::now();
+    let answer = gateway.describe(&id).await;
+    let took = started.elapsed();
+    assert!(answer.is_err(), "{answer:?}");
+    assert!(asked.load(Ordering::SeqCst) >= SILENT, "all were asked");
+    assert!(took < Duration::from_secs(14), "took {took:?}");
 }

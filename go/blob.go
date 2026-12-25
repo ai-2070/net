@@ -284,6 +284,9 @@ func (a *MeshBlobAdapter) Store(blobRefBytes, data []byte) error {
 //
 // The URI's scheme must be one the adapter accepts (`mesh:` for a
 // substrate `MeshBlobAdapter`).
+//
+// Over 16 MiB, the most a peer can fetch as one chunk, the BlobRef is a
+// manifest of 4 MiB chunks and has no single content hash.
 func (a *MeshBlobAdapter) Publish(uri string, data []byte) ([]byte, error) {
 	cURI := C.CString(uri)
 	defer C.free(unsafe.Pointer(cURI))

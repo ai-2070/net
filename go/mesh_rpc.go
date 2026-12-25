@@ -843,6 +843,10 @@ func (r *MeshRpc) Call(
 	service string,
 	req []byte,
 ) ([]byte, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -883,6 +887,10 @@ func (r *MeshRpc) CallService(
 	service string,
 	req []byte,
 ) ([]byte, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -1542,6 +1550,10 @@ func (r *MeshRpc) CallStreaming(
 	req []byte,
 	opts StreamOptions,
 ) (*RpcStream, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -1614,6 +1626,10 @@ func (r *MeshRpc) CallServiceStreaming(
 	req []byte,
 	opts StreamOptions,
 ) (*RpcStream, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -1706,6 +1722,10 @@ func (s *RpcStream) Recv() ([]byte, error) {
 	var outChunk *C.uint8_t
 	var outChunkLen C.size_t
 	var outErr *C.char
+	if err := waitingStreams.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingStreams.leave()
 	code := C.net_rpc_stream_next(s.handle, &outChunk, &outChunkLen, &outErr)
 	switch code {
 	case 0: // chunk
@@ -2118,6 +2138,10 @@ func (r *MeshRpc) CallClientStream(
 	service string,
 	opts ClientStreamOptions,
 ) (*ClientStreamCall, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -2180,6 +2204,10 @@ func (c *ClientStreamCall) Send(body []byte) error {
 		return ErrStreamDone
 	}
 	defer c.guard.leave()
+	if err := waitingCalls.enter(); err != nil {
+		return err
+	}
+	defer waitingCalls.leave()
 	cBody, freeBody := bytesToCBytes(body)
 	defer freeBody()
 	var outErr *C.char
@@ -2201,6 +2229,10 @@ func (c *ClientStreamCall) Send(body []byte) error {
 // body on success. Consumes the call — subsequent Send / Finish
 // return ErrStreamDone, and Close becomes a no-op.
 func (c *ClientStreamCall) Finish() ([]byte, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	// Finish is the terminal op: enter() as an op (fails with
 	// ErrStreamDone if Close/the watcher already requested teardown),
 	// run the finish cgo call, then requestFree()+leave() so the free
@@ -2313,6 +2345,10 @@ func (r *MeshRpc) CallDuplex(
 	service string,
 	opts DuplexOptions,
 ) (*DuplexCall, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -2376,6 +2412,10 @@ func (d *DuplexCall) Send(body []byte) error {
 		return ErrStreamDone
 	}
 	defer d.guard.leave()
+	if err := waitingCalls.enter(); err != nil {
+		return err
+	}
+	defer waitingCalls.leave()
 	cBody, freeBody := bytesToCBytes(body)
 	defer freeBody()
 	var outErr *C.char
@@ -2437,6 +2477,10 @@ func (d *DuplexCall) Recv() ([]byte, error) {
 	var outChunk *C.uint8_t
 	var outChunkLen C.size_t
 	var outErr *C.char
+	if err := waitingStreams.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingStreams.leave()
 	code := C.net_rpc_duplex_next(d.handle, &outChunk, &outChunkLen, &outErr)
 	switch code {
 	case 0:
@@ -2640,6 +2684,10 @@ func (s *DuplexSink) Send(body []byte) error {
 		return ErrStreamDone
 	}
 	defer s.guard.leave()
+	if err := waitingCalls.enter(); err != nil {
+		return err
+	}
+	defer waitingCalls.leave()
 	cBody, freeBody := bytesToCBytes(body)
 	defer freeBody()
 	var outErr *C.char
@@ -2729,6 +2777,10 @@ func (s *DuplexStream) Recv() ([]byte, error) {
 	var outChunk *C.uint8_t
 	var outChunkLen C.size_t
 	var outErr *C.char
+	if err := waitingStreams.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingStreams.leave()
 	code := C.net_rpc_duplex_stream_next(s.handle, &outChunk, &outChunkLen, &outErr)
 	switch code {
 	case 0:

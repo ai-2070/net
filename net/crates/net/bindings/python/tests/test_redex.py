@@ -432,3 +432,45 @@ def test_colocation_strict_without_a_chain_is_rejected():
         assert f.append(b"x") == 0
     finally:
         mesh.shutdown()
+
+
+def test_other_threads_run_while_a_persistent_file_opens(tmp_path) -> None:
+    """Failure-mode audit issue 151: opening reads and checks the whole file,
+    and held the GIL for all of it."""
+    writer = Redex(persistent_dir=str(tmp_path))
+    file = writer.open_file("test/open/gil", persistent=True)
+    for _ in range(64):
+        file.append_batch([b"x" * 1024] * 1024)
+    file.close()
+
+    def longest_pause_while_opening() -> float:
+        """The other thread's longest pause, as a share of the open."""
+        redex = Redex(persistent_dir=str(tmp_path))
+        longest = 0.0
+        ready = threading.Event()
+        done = threading.Event()
+
+        def spin() -> None:
+            nonlocal longest
+            last = time.perf_counter()
+            ready.set()
+            while not done.is_set():
+                now = time.perf_counter()
+                longest = max(longest, now - last)
+                last = now
+            longest = max(longest, time.perf_counter() - last)
+
+        other = threading.Thread(target=spin)
+        other.start()
+        ready.wait()
+        started = time.perf_counter()
+        opened = redex.open_file("test/open/gil", persistent=True)
+        took = time.perf_counter() - started
+        done.set()
+        other.join()
+        assert len(opened) == 64 * 1024
+        opened.close()
+        return longest / took
+
+    # The best of three: another process can hold up a thread at any time.
+    assert min(longest_pause_while_opening() for _ in range(3)) < 0.5

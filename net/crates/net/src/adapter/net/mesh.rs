@@ -113,7 +113,7 @@ const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 /// receiver NACK.
 const RETRANSMIT_TICK: Duration = Duration::from_millis(25);
 
-/// How often pending unary calls are checked against their sessions
+/// How often calls are checked against their sessions
 /// ([`MeshNode::spawn_rpc_pending_loop`]), so the longest a call without a
 /// deadline outlives the session it was sent on.
 #[cfg(feature = "cortex")]
@@ -354,6 +354,11 @@ pub struct ControlPlaneStats {
     pub ack_range_packets_sent: AtomicU64,
     /// Individual `StreamAckRanges` events emitted.
     pub ack_range_events_sent: AtomicU64,
+    /// Authentic packets received so long after later ones that the replay
+    /// window did not reach back to them, and dropped for it. Packets are
+    /// sealed before they wait in the sender's scheduler, so growth here
+    /// says that its queues are too long, or that packets are replayed.
+    pub overtaken_packets_dropped: AtomicU64,
 }
 
 impl ControlPlaneStats {
@@ -1360,6 +1365,24 @@ use crate::event::{Batch, StoredEvent};
 /// [`MeshNode::poll_shard`] drains.
 type InboundQueues = Arc<InboundQueue>;
 
+/// How long after giving held-back credit back it is said again, the first
+/// time, and how often. The gaps double: 10 within half a minute.
+const CREDIT_REPEAT_AFTER: Duration = Duration::from_millis(50);
+const CREDIT_REPEATS: u32 = 9;
+
+/// A stream whose sender is told of less than it had accepted, because the
+/// queue it feeds is filling ([`InboundQueue::consumed_to_report`]).
+struct HeldCredit {
+    session: std::sync::Weak<NetSession>,
+    /// The consumed total that the sender was told, and the true one.
+    reported: u64,
+    consumed: u64,
+    ack_seq: u64,
+    /// Once the sender was told the true one: when to repeat it, and how
+    /// often that was done.
+    released: Option<(Instant, u32)>,
+}
+
 /// See [`InboundQueues`]. What they hold is bounded
 /// ([`MeshNodeConfig::inbound_queue_bytes`]): a node that does not read
 /// them, an RPC-only service for one, used to keep everything its peers
@@ -1374,6 +1397,10 @@ pub(crate) struct InboundQueue {
     /// Events that found the queue full: fire-and-forget ones dropped, and
     /// reliable packets refused, which their senders keep and resend.
     refused: AtomicU64,
+    /// Credit held back while the queue was over half full, by session and
+    /// stream, and how many streams that is.
+    held_credit: parking_lot::Mutex<HashMap<(u64, u64), HeldCredit>>,
+    holding: AtomicUsize,
     /// Raised on every push, so a bus subscriber waiting on this node's
     /// [`Adapter::arrivals`] polls at once (perf audit 86).
     arrivals: Arc<crate::adapter::ArrivalSignal>,
@@ -1389,6 +1416,90 @@ impl InboundQueue {
 
     fn is_full(&self) -> bool {
         self.bytes.load(Ordering::Relaxed) >= self.limit
+    }
+
+    /// Whether streams that feed the queue get no more credit. A sender then
+    /// stops at the end of its window, which the other half has room for.
+    /// Refusing its packets instead looks like loss to it: it resends them,
+    /// and cuts the congestion window that all its streams to this node share.
+    fn holds_credit(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) >= self.limit / 2
+    }
+
+    /// What to tell the sender of a stream that it has consumed, in place of
+    /// `consumed`, the true total. `fed` is what the packet at hand added to
+    /// it, if that goes to the queue while [`Self::holds_credit`], or 0.
+    fn consumed_to_report(
+        &self,
+        session: &Arc<NetSession>,
+        stream_id: u64,
+        consumed: u64,
+        ack_seq: u64,
+        fed: u64,
+    ) -> u64 {
+        if fed == 0 && self.holding.load(Ordering::Acquire) == 0 {
+            return consumed;
+        }
+        use std::collections::hash_map::Entry;
+        let mut held = self.held_credit.lock();
+        let reported = match held.entry((session.session_id(), stream_id)) {
+            Entry::Occupied(mut entry) if entry.get().released.is_none() => {
+                let credit = entry.get_mut();
+                credit.consumed = consumed;
+                credit.ack_seq = credit.ack_seq.max(ack_seq);
+                credit.reported
+            }
+            // The sender goes on, so it has the credit it was given back.
+            Entry::Occupied(entry) if fed == 0 && consumed > entry.get().consumed => {
+                entry.remove();
+                consumed
+            }
+            Entry::Occupied(_) if fed == 0 => consumed,
+            Entry::Vacant(_) if fed == 0 => consumed,
+            entry => {
+                let reported = consumed.saturating_sub(fed);
+                entry.insert_entry(HeldCredit {
+                    session: Arc::downgrade(session),
+                    reported,
+                    consumed,
+                    ack_seq,
+                    released: None,
+                });
+                reported
+            }
+        };
+        self.holding.store(held.len(), Ordering::Release);
+        reported
+    }
+
+    /// The streams whose senders are to be told of all they had consumed,
+    /// once the queue has room again: session, stream, total and ack. The
+    /// sender may have nothing left to resend, and so nothing to ask with if
+    /// that is lost: it is repeated until the stream goes on, or for a while.
+    fn credit_to_release(&self, now: Instant) -> Vec<(Arc<NetSession>, u64, u64, u64)> {
+        let mut due = Vec::new();
+        if self.holding.load(Ordering::Acquire) == 0 {
+            return due;
+        }
+        let holds = self.holds_credit();
+        let mut held = self.held_credit.lock();
+        held.retain(|&(_, stream_id), credit| {
+            let Some(session) = credit.session.upgrade() else {
+                return false;
+            };
+            let repeats = match credit.released {
+                _ if holds => return true,
+                None => 0,
+                Some((at, _)) if now < at => return true,
+                Some((_, CREDIT_REPEATS)) => return false,
+                Some((_, repeats)) => repeats + 1,
+            };
+            credit.released = Some((now + CREDIT_REPEAT_AFTER * (1 << repeats), repeats));
+            due.push((session, stream_id, credit.consumed, credit.ack_seq));
+            true
+        });
+        self.holding.store(held.len(), Ordering::Release);
+        due
     }
 
     fn push(&self, shard: u16, event: StoredEvent) {
@@ -3474,6 +3585,8 @@ struct DispatchCtx {
     /// `MeshNode`.
     #[cfg(feature = "cortex")]
     rpc_client_pending: Arc<crate::adapter::net::cortex::RpcClientPending>,
+    #[cfg(feature = "cortex")]
+    rpc_public_streams: Arc<super::cortex::rpc::PublicStreamCalls>,
     sensing_counters: Arc<sensing::SensingCounters>,
     /// SI-2a: over-cap refusal tally. See the matching field on
     /// `MeshNode`.
@@ -4329,7 +4442,9 @@ pub struct MeshNodeConfig {
     /// [`MeshNode::start`] omits it.
     pub capability_reannounce_interval: Duration,
     /// The most event payload bytes the application's inbound queues hold
-    /// for [`MeshNode::poll_shard`]. Past it, a reliable packet bound for
+    /// for [`MeshNode::poll_shard`]. From half of it on, reliable streams
+    /// that feed them get no more send credit until events are read, so
+    /// their senders see backpressure. Past it, a reliable packet bound for
     /// them is not accepted, so its sender keeps it and sends it again, and
     /// a fire-and-forget event is dropped; [`MeshNode::inbound_refused`]
     /// counts both. A sender whose packets wait longer than its retries
@@ -15103,10 +15218,18 @@ pub struct MeshNode {
     /// awaiting future.
     #[cfg(feature = "cortex")]
     rpc_client_pending: Arc<crate::adapter::net::cortex::RpcClientPending>,
+    /// The public streaming calls this node is serving, ended when their
+    /// caller's session is.
+    #[cfg(feature = "cortex")]
+    rpc_public_streams: Arc<super::cortex::rpc::PublicStreamCalls>,
     /// Node-wide logical response pumps ([`Self::LARGE_RESPONSE_PUMP_SLOTS`]
     /// of them), with no fragment queue.
     #[cfg(feature = "cortex")]
     rpc_large_response_slots: Arc<tokio::sync::Semaphore>,
+    /// [`Self::LARGE_RESPONSES_HELD`] permits, one for each large response
+    /// this node holds.
+    #[cfg(feature = "cortex")]
+    rpc_large_responses_held: Arc<tokio::sync::Semaphore>,
     /// Test-only publish park (review finding 1): when armed for a
     /// `stream_id`, `publish_to_peer` signals `arrived` and parks forever,
     /// so a test can deterministically drop a call future INSIDE its
@@ -18068,8 +18191,14 @@ impl MeshNode {
             #[cfg(feature = "cortex")]
             rpc_client_pending: Arc::new(crate::adapter::net::cortex::RpcClientPending::new()),
             #[cfg(feature = "cortex")]
+            rpc_public_streams: Arc::default(),
+            #[cfg(feature = "cortex")]
             rpc_large_response_slots: Arc::new(tokio::sync::Semaphore::new(
                 Self::LARGE_RESPONSE_PUMP_SLOTS,
+            )),
+            #[cfg(feature = "cortex")]
+            rpc_large_responses_held: Arc::new(tokio::sync::Semaphore::new(
+                Self::LARGE_RESPONSES_HELD,
             )),
             #[cfg(test)]
             publish_park: parking_lot::Mutex::new(None),
@@ -24889,12 +25018,20 @@ impl MeshNode {
         self.service_descriptions.get(service)
     }
 
-    /// End every unary call whose session is no longer live, or whose caller
-    /// is gone.
+    /// End every call whose session is no longer live, and every unary call
+    /// whose caller is gone.
     #[cfg(feature = "cortex")]
-    fn retire_dead_unary_calls(&self) {
+    fn retire_dead_calls(&self) {
         self.rpc_client_pending
             .retire_unary(|node, session| self.rpc_session_is_live(node, session));
+        self.rpc_client_pending
+            .fail_lost_sessions(|node, session| self.rpc_session_is_live(node, session));
+    }
+
+    /// Where the public streaming calls this node serves are recorded.
+    #[cfg(feature = "cortex")]
+    pub(super) fn rpc_public_streams(&self) -> Arc<super::cortex::rpc::PublicStreamCalls> {
+        Arc::clone(&self.rpc_public_streams)
     }
 
     /// Topology epoch this node evaluates subnet authority against.
@@ -32479,6 +32616,8 @@ impl MeshNode {
             sensing_counters: self.sensing_counters.clone(),
             #[cfg(feature = "cortex")]
             rpc_client_pending: self.rpc_client_pending.clone(),
+            #[cfg(feature = "cortex")]
+            rpc_public_streams: self.rpc_public_streams.clone(),
             sensing_over_cap: self.sensing_over_cap.clone(),
             oversized_announcement_drops: self.oversized_announcement_drops.clone(),
             sensing_local_root: self.sensing_local_root,
@@ -36447,6 +36586,11 @@ impl MeshNode {
         let decrypted = match rx_cipher.decrypt_to_bytes(counter, &aad, payload) {
             Ok(d) => {
                 if !rx_cipher.try_admit_rx_counter(counter) {
+                    if rx_cipher.is_behind_rx_window(counter) {
+                        ctx.control_stats
+                            .overtaken_packets_dropped
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return false;
                 }
                 session.note_inbound();
@@ -36879,6 +37023,12 @@ impl MeshNode {
                 if let Some(from_node) = Self::rpc_session_peer(session, ctx) {
                     ctx.rpc_client_pending
                         .fail_stream(from_node, reset.stream_id);
+                    // Likewise the requests, and the CANCELs among them.
+                    ctx.rpc_public_streams.retire_stream(
+                        from_node,
+                        session.session_id(),
+                        reset.stream_id,
+                    );
                 }
                 // **NR6:** the reset ends that stream's RECEIVE
                 // lifetime, so its partial fragment groups end with
@@ -38512,6 +38662,21 @@ impl MeshNode {
         if ctx.partition_filter.contains(&peer_addr) {
             return disposition;
         }
+        // The packet's bytes, if they go where the application lets them
+        // pile up: then the sender is not told of them for now.
+        let fed = if ctx.inbound.holds_credit()
+            && disposition != InboundDisposition::Drop
+            && parsed.header.subprotocol_id == 0
+            && parsed.header.flags.contains(PacketFlags::RELIABLE)
+            && Self::feeds_inbound_queue(parsed, ctx)
+        {
+            payload_bytes
+        } else {
+            0
+        };
+        let total_consumed =
+            ctx.inbound
+                .consumed_to_report(&peer_session, stream_id, total_consumed, ack_seq, fed);
         // Enqueue for the per-mesh drainer
         // (`spawn_stream_grant_drainer_loop`). Same-key
         // overwrites — the latest `total_consumed` wins
@@ -38536,6 +38701,38 @@ impl MeshNode {
         }
         ctx.pending_stream_grants_notify.notify_one();
         disposition
+    }
+
+    /// Queue the grants that give held-back credit back, those that are due.
+    fn release_held_credit(
+        inbound: &InboundQueue,
+        peers: &DashMap<u64, PeerInfo>,
+        addr_to_node: &DashMap<PeerAddr, u64>,
+        pending: &parking_lot::Mutex<HashMap<(u64, u64), PendingStreamGrant>>,
+        notify: &Notify,
+    ) {
+        let due = inbound.credit_to_release(Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        for (session, stream_id, total_consumed, ack_seq) in due {
+            let Some((peer_addr, session)) =
+                Self::resolve_grant_peer(peers, addr_to_node, &session)
+            else {
+                continue;
+            };
+            queue_stream_grant(
+                &mut pending.lock(),
+                stream_id,
+                PendingStreamGrant {
+                    session,
+                    peer_addr,
+                    total_consumed,
+                    ack_seq,
+                },
+            );
+        }
+        notify.notify_one();
     }
 
     /// Park one accounted-but-out-of-order arrival on its stream so
@@ -38878,9 +39075,10 @@ impl MeshNode {
         })
     }
 
-    /// End unary calls whose session has gone, every
-    /// [`RPC_PENDING_CHECK_INTERVAL`]. One pass over the pending calls for
-    /// the node, where each call used to arm a timer of its own.
+    /// End calls whose session has gone, every
+    /// [`RPC_PENDING_CHECK_INTERVAL`]: the ones this node made, and the public
+    /// streaming ones it serves. One pass over them for the node, not a timer
+    /// for each.
     ///
     /// Also ends every call to a peer that has said nothing for three
     /// heartbeats: a dead host sends no reset, and a stream's caller would
@@ -38888,7 +39086,12 @@ impl MeshNode {
     #[cfg(feature = "cortex")]
     fn spawn_rpc_pending_loop(&self) -> JoinHandle<()> {
         let pending = self.rpc_client_pending.clone();
+        let public_streams = self.rpc_public_streams.clone();
         let quiet_after = self.session_rotation_defer_window();
+        // What a WebRTC peer is evicted after. A UDP peer's session is kept
+        // ten times as long, in case the path heals, but its calls have ended
+        // on its own side by then (`quiet_after`).
+        let caller_gone_after = self.config.session_timeout.saturating_mul(3);
         let peers = self.peers.clone();
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
@@ -38904,6 +39107,15 @@ impl MeshNode {
                 }
                 pending
                     .retire_unary(|node, session| Self::holds_live_session(&peers, node, session));
+                pending.fail_lost_sessions(|node, session| {
+                    Self::holds_live_session(&peers, node, session)
+                });
+                public_streams.retire_lost(|peer, session| {
+                    Self::holds_live_session(&peers, peer, session)
+                        && peers
+                            .get(&peer)
+                            .is_some_and(|peer| peer.session.heard_within(caller_gone_after))
+                });
                 pending.fail_quiet(|node| {
                     !peers
                         .get(&node)
@@ -38988,6 +39200,10 @@ impl MeshNode {
         let ack_cache = self.ack_ranges_peer_cache.clone();
         let session_id_to_node = self.session_id_to_node.clone();
         let capability_fold = self.capability_fold.clone();
+        let inbound = self.inbound.clone();
+        let addr_to_node = self.addr_to_node.clone();
+        let grants = self.pending_stream_grants.clone();
+        let grants_notify = self.pending_stream_grants_notify.clone();
 
         tokio::spawn(async move {
             while !shutdown.load(Ordering::Acquire) {
@@ -38999,6 +39215,7 @@ impl MeshNode {
                         }
                     }
                 }
+                Self::release_held_credit(&inbound, &peers, &addr_to_node, &grants, &grants_notify);
 
                 // Snapshot the due retransmits per peer WITHOUT holding
                 // the `peers` DashMap guard across the socket awaits
@@ -40701,16 +40918,33 @@ impl MeshNode {
     /// pumps (review finding 9). Eight is the deliberately small
     /// backpressure containment: every admitted pump owns one complete
     /// response and runs its per-fragment sends inline (there is no
-    /// fragment queue), so one slow peer can stall at most this many
-    /// logical responses and the ninth is refused up front — before any
-    /// fragment is emitted — rather than queued behind a stalled
-    /// transfer. Sized in the same order as the node-global reassembly
+    /// fragment queue). The ninth waits its turn, since its handler has
+    /// already run; a transfer that finds no window for a second gives its
+    /// slot up and queues for it again, so a slow peer delays the others
+    /// and does not block them. Sized in the same order as the node-global reassembly
     /// budget (`AGGREGATE = 8 * MAX` in `cortex/rpc/large_response`),
     /// so worst-case in-flight response bytes stay bounded together.
     /// Not configurable: a larger bound re-opens the stall-all-pumps
     /// contention the cap exists to contain.
     #[cfg(feature = "cortex")]
     pub(crate) const LARGE_RESPONSE_PUMP_SLOTS: usize = 8;
+
+    /// The most large unary responses held at once, sent or waiting for one
+    /// of [`Self::LARGE_RESPONSE_PUMP_SLOTS`]: up to 64 MiB. Past it a
+    /// response is dropped and its caller told so.
+    #[cfg(feature = "cortex")]
+    pub(crate) const LARGE_RESPONSES_HELD: usize = 64;
+
+    #[cfg(feature = "cortex")]
+    pub(super) fn rpc_large_responses_held(&self) -> Arc<tokio::sync::Semaphore> {
+        self.rpc_large_responses_held.clone()
+    }
+
+    /// Permits for answering a REQUEST that reached no handler.
+    #[cfg(feature = "cortex")]
+    pub(super) fn rpc_not_found_permits(&self) -> Arc<tokio::sync::Semaphore> {
+        self.rpc_not_found_permits.clone()
+    }
 
     #[cfg(feature = "cortex")]
     pub(super) fn rpc_large_response_slots(&self) -> Arc<tokio::sync::Semaphore> {
@@ -55852,19 +56086,43 @@ impl MeshNode {
         holder: u64,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
-        use super::dataforts::blob::transfer::{
-            next_transfer_stream_id_to, TransferControl, SEND_RETRIES,
-        };
+        // Our half of the pair's id space (BLOB-01): the holder fetching
+        // from us at the same moment cannot pick this id.
+        let stream_id = super::dataforts::blob::next_transfer_stream_id_to(self.node_id(), holder);
+        self.transfer_fetch_chunk_on(holder, stream_id, hash, None)
+            .await
+    }
+
+    /// Whether the holder a chunk is being fetched from on `stream_id` has
+    /// said that it has the chunk.
+    pub(crate) fn blob_transfer_answered(&self, stream_id: u64) -> bool {
+        self.blob_transfer_engine
+            .read()
+            .as_ref()
+            .and_then(|engine| engine.get_pending(stream_id))
+            .is_some_and(|transfer| transfer.total_bytes.is_some())
+    }
+
+    /// [`Self::transfer_fetch_chunk`] on a stream id the caller allocated
+    /// for `holder`, refusing a chunk that is not `declared_len` long.
+    pub(crate) async fn transfer_fetch_chunk_on(
+        self: &Arc<Self>,
+        holder: u64,
+        stream_id: u64,
+        hash: [u8; 32],
+        declared_len: Option<u64>,
+    ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
+        use super::dataforts::blob::transfer::{TransferControl, SEND_RETRIES};
         use super::dataforts::blob::BlobError;
 
         let engine = self.blob_transfer_engine.read().clone().ok_or_else(|| {
             BlobError::Backend("blob transfer: engine not installed (serve_blob_transfer?)".into())
         })?;
-        // Our half of the pair's id space (BLOB-01): the holder fetching
-        // from us at the same moment cannot pick this id.
-        let stream_id = next_transfer_stream_id_to(self.node_id(), holder);
         let (tx, rx) = tokio::sync::oneshot::channel();
         engine.register_pending(stream_id, holder, hash, tx);
+        if let Some(len) = declared_len {
+            engine.expect_len(stream_id, len);
+        }
         // BLOB-02: the registration is owned by this call however it
         // ends. Cleanup used to run only in the result and timeout arms,
         // so a caller that dropped the future (discovery's 10 s probe
@@ -55947,10 +56205,11 @@ impl MeshNode {
     }
 
     /// Fetch the chunk addressed by `hash` from whichever connected
-    /// peer holds it, without the caller naming a holder. Probes peers
-    /// in turn over the transfer transport: a peer that lacks the chunk
-    /// replies `NotFound` promptly (so misses are cheap), and the first
-    /// peer that serves the BLAKE3-verified bytes wins. Returns
+    /// peer holds it, without the caller naming a holder. Probes a few
+    /// peers at a time over the transfer transport: a peer that lacks the
+    /// chunk replies `NotFound` promptly (so misses are cheap), and the
+    /// first peer that serves the BLAKE3-verified bytes wins. The peer that
+    /// served the last chunk is asked first, on its own. Returns
     /// [`BlobError::NotFound`] if no connected peer has it (the caller
     /// may then fall back to its own backend or fail the read).
     ///
@@ -55968,57 +56227,49 @@ impl MeshNode {
     /// Probing sidesteps the ceiling entirely: the holder's prompt
     /// `NotFound` is the membership test. A future optimization can use
     /// a node-level "serves blobs" capability (one tag, no ceiling) or a
-    /// dedicated zero-byte probe frame to ORDER / prune candidates and
-    /// to stay robust against a silent peer; today each probe is bounded
-    /// by [`DISCOVERY_PROBE_TIMEOUT`] so one unresponsive peer can't
-    /// stall the whole search.
+    /// dedicated zero-byte probe frame to ORDER / prune candidates; today
+    /// a peer that is silent for half a second no longer holds up the
+    /// others, and is given up on after ten.
     ///
     /// [`BlobError::NotFound`]: super::dataforts::blob::BlobError::NotFound
-    /// [`DISCOVERY_PROBE_TIMEOUT`]: Self::transfer_fetch_chunk_discovered
     pub async fn transfer_fetch_chunk_discovered(
         self: &Arc<Self>,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
+        self.transfer_fetch_chunk_discovered_of(hash, None).await
+    }
+
+    /// [`Self::transfer_fetch_chunk_discovered`], refusing a chunk that is
+    /// not `declared_len` long.
+    pub(crate) async fn transfer_fetch_chunk_discovered_of(
+        self: &Arc<Self>,
+        hash: [u8; 32],
+        declared_len: Option<u64>,
+    ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
         use super::dataforts::blob::BlobError;
 
-        // Generous enough for a max-chunk (≤4 MiB) transfer from a
-        // healthy holder, tight enough that a silent peer only costs
-        // this once before the search moves on. A miss returns its
-        // `NotFound` long before this fires.
-        const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
         let mut candidates: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
-        let last = self.last_blob_holder.load(Ordering::Relaxed);
-        if let Some(at) = candidates.iter().position(|peer| *peer == last) {
-            candidates.swap(0, at);
-        }
         if candidates.is_empty() {
             return Err(BlobError::NotFound(format!(
                 "blob transfer: no connected peers to discover mesh://{}",
                 Self::blob_hex(&hash)
             )));
         }
-        for peer in candidates {
-            match tokio::time::timeout(
-                DISCOVERY_PROBE_TIMEOUT,
-                self.transfer_fetch_chunk(peer, hash),
-            )
-            .await
-            {
-                // First holder to serve the verified bytes wins.
-                Ok(Ok(bytes)) => {
-                    self.last_blob_holder.store(peer, Ordering::Relaxed);
-                    return Ok(bytes);
-                }
-                // Peer doesn't have it / transient error / went silent —
-                // try the next candidate.
-                Ok(Err(_)) | Err(_) => continue,
-            }
+        let last = self.last_blob_holder.load(Ordering::Relaxed);
+        let known = candidates.iter().position(|peer| *peer == last);
+        if let Some(at) = known {
+            candidates.swap(0, at);
         }
-        Err(BlobError::NotFound(format!(
-            "blob transfer: no connected peer served mesh://{}",
-            Self::blob_hex(&hash)
-        )))
+        let (holder, bytes) = super::dataforts::blob::fetch::discover_chunk(
+            self,
+            candidates,
+            known.is_some(),
+            hash,
+            declared_len,
+        )
+        .await?;
+        self.last_blob_holder.store(holder, Ordering::Relaxed);
+        Ok(bytes)
     }
 }
 
@@ -61604,10 +61855,10 @@ impl Adapter for MeshNode {
         #[cfg(feature = "cortex")]
         super::cortex::rpc::org_registry_retire_all(self.protected_call_registry_key);
         // The flag is up, so no session counts as live any more: every
-        // unary call still waiting ends here. One registered after this pass
+        // call still waiting ends here. A unary one registered after this pass
         // sees the flag itself.
         #[cfg(feature = "cortex")]
-        self.retire_dead_unary_calls();
+        self.retire_dead_calls();
         self.shutdown_notify.notify_waiters();
         self.router.stop();
 
@@ -61763,6 +62014,14 @@ impl Adapter for MeshNode {
                 None => break,
             }
         }
+
+        Self::release_held_credit(
+            &self.inbound,
+            &self.peers,
+            &self.addr_to_node,
+            &self.pending_stream_grants,
+            &self.pending_stream_grants_notify,
+        );
 
         let has_more = self.inbound.has_more(shard_id);
 
@@ -68932,6 +69191,56 @@ mod stream_ack_batching_tests {
             (0..100u64).map(|i| queued(i, i * 10)).collect::<Vec<_>>(),
             "every stream survives grouping exactly once with its value"
         );
+    }
+
+    /// Credit held back while the queue is over half full is given back when
+    /// it is read, and again until the sender goes on: a lost grant would
+    /// leave it waiting, with nothing to resend that would ask for another.
+    #[test]
+    fn held_credit_is_released_and_repeated_until_the_stream_goes_on() {
+        let s = session_at("127.0.0.1:7010");
+        let queue = InboundQueue::new(100);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let due = |ms| {
+            let due = queue.credit_to_release(at(ms));
+            due.iter().map(|d| (d.1, d.2, d.3)).collect::<Vec<_>>()
+        };
+        assert_eq!(queue.consumed_to_report(&s, 1, 40, 1, 0), 40);
+        queue.bytes.store(60, Ordering::Relaxed);
+        assert!(queue.holds_credit() && !queue.is_full());
+        assert_eq!(queue.consumed_to_report(&s, 1, 50, 2, 10), 40);
+        assert_eq!(queue.consumed_to_report(&s, 1, 60, 3, 10), 40);
+        assert_eq!(queue.consumed_to_report(&s, 1, 60, 3, 0), 40, "a duplicate");
+        assert_eq!(
+            queue.consumed_to_report(&s, 2, 7, 1, 0),
+            7,
+            "another stream"
+        );
+        assert!(due(0).is_empty());
+
+        queue.bytes.store(0, Ordering::Relaxed);
+        assert_eq!(due(0), [(1, 60, 3)]);
+        assert!(due(49).is_empty());
+        assert_eq!(due(50), [(1, 60, 3)]);
+        assert!(due(149).is_empty());
+        assert_eq!(due(150), [(1, 60, 3)]);
+        assert_eq!(queue.consumed_to_report(&s, 1, 60, 3, 0), 60);
+        assert_eq!(queue.holding.load(Ordering::Relaxed), 1, "a duplicate");
+        assert_eq!(queue.consumed_to_report(&s, 1, 70, 4, 0), 70);
+        assert_eq!(queue.holding.load(Ordering::Relaxed), 0);
+
+        // Not for ever, and not for a session that is gone.
+        for gone in [false, true] {
+            let s = session_at("127.0.0.1:7011");
+            queue.bytes.store(60, Ordering::Relaxed);
+            assert_eq!(queue.consumed_to_report(&s, 1, 10, 1, 10), 0);
+            queue.bytes.store(0, Ordering::Relaxed);
+            let _kept = (!gone).then_some(s);
+            let told = (0..60).filter(|&n| !due(n * 1_000).is_empty()).count();
+            assert_eq!(told, if gone { 0 } else { 10 });
+            assert_eq!(queue.holding.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// The build step must NOT bump `credit_grants_sent` — that

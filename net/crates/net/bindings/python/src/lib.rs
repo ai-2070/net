@@ -370,6 +370,23 @@ pub struct Net {
     shutdown_gate: parking_lot::Mutex<()>,
 }
 
+/// The longest an arrival wait lasts, from the seconds a caller gave. NaN,
+/// negative and infinite values clamp rather than raise: the SDK passes its
+/// backoff straight through.
+fn arrival_wait(seconds: f64) -> std::time::Duration {
+    if seconds.is_finite() && seconds > 0.0 {
+        std::time::Duration::from_secs_f64(seconds.min(86_400.0))
+    } else {
+        std::time::Duration::ZERO
+    }
+}
+
+/// The mark a caller passed back from `Net.arrival_mark`.
+fn parse_arrival_mark(mark: &str) -> PyResult<net::ArrivalMark> {
+    net::ArrivalMark::from_token(mark)
+        .ok_or_else(|| PyValueError::new_err("not a mark from arrival_mark"))
+}
+
 impl Net {
     /// The live bus, or the shut-down error. Clones the `Arc` so the
     /// caller holds no lock guard while it waits.
@@ -877,20 +894,36 @@ impl Net {
     /// to the poll interval you would have slept.
     fn wait_for_arrivals(&self, py: Python<'_>, mark: &str, timeout: f64) -> PyResult<bool> {
         let bus = self.live_bus()?;
-        let mark = net::ArrivalMark::from_token(mark)
-            .ok_or_else(|| PyValueError::new_err("not a mark from arrival_mark"))?;
-        // NaN, negative and infinite timeouts clamp rather than raise: the
-        // SDK passes its backoff straight through.
-        let wait = if timeout.is_finite() && timeout > 0.0 {
-            std::time::Duration::from_secs_f64(timeout.min(86_400.0))
-        } else {
-            std::time::Duration::ZERO
-        };
+        let mark = parse_arrival_mark(mark)?;
+        let wait = arrival_wait(timeout);
         Ok(py.detach(|| {
             self.runtime
                 .block_on(async { tokio::time::timeout(wait, bus.arrived_since(mark)).await })
                 .is_ok()
         }))
+    }
+
+    /// `wait_for_arrivals` as an awaitable: it holds no thread while it
+    /// waits, so any number of asyncio subscribers can be idle at once.
+    /// Cancelling the awaiting task ends the wait.
+    fn wait_for_arrivals_async<'py>(
+        &self,
+        py: Python<'py>,
+        mark: &str,
+        timeout: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let bus = self.live_bus()?;
+        // Outlives the bus, whose tasks run on it.
+        let runtime = self.runtime.clone();
+        let mark = parse_arrival_mark(mark)?;
+        let wait = arrival_wait(timeout);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let _runtime = runtime;
+            let bus = bus;
+            Ok(tokio::time::timeout(wait, bus.arrived_since(mark))
+                .await
+                .is_ok())
+        })
     }
 
     /// Get the number of active shards.
@@ -4345,6 +4378,39 @@ mod mesh_bindings {
                     })
                     .collect();
                 Ok::<Vec<StoredEvent>, PyErr>(events)
+            })
+        }
+
+        /// Where the node's arrivals stand now, as an opaque token: take
+        /// it before a `poll` that may come back empty, then pass it to
+        /// `wait_for_arrivals`.
+        fn arrival_mark(&self) -> String {
+            let arrivals = self.node.arrivals();
+            arrivals.map_or(0, |a| a.generation()).to_string()
+        }
+
+        /// Wait up to `timeout` seconds for events to arrive for `poll`
+        /// since `mark` (from `arrival_mark`): `True` as soon as one does,
+        /// `False` when the timeout passes first.
+        fn wait_for_arrivals<'py>(
+            &self,
+            py: Python<'py>,
+            mark: &str,
+            timeout: f64,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let seen: u64 = mark
+                .parse()
+                .map_err(|_| PyValueError::new_err("not a mark from arrival_mark"))?;
+            let arrivals = self.node.arrivals();
+            let wait = super::arrival_wait(timeout);
+            pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                let arrived = async {
+                    match &arrivals {
+                        Some(arrivals) => arrivals.changed_since(seen).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                Ok(tokio::time::timeout(wait, arrived).await.is_ok())
             })
         }
 
