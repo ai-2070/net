@@ -11,12 +11,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::federation::{Error, Ingress, Org, Pass, Site, SiteAddress};
+use crate::federation::{Error, Ingress, Org, Pass, Site, SiteAddress, SlowLink};
 use crate::fleet::{cpu, drive, Answers, Fleet, IDLE, INGRESSES, PATIENCE, RATE};
 
 /// The argument that makes this program one node of the fleet.
@@ -253,8 +254,20 @@ fn cost<T>(
     Ok((result, line))
 }
 
-pub fn run(fleet: &Fleet, seed: u64, seconds: u64) -> Result<(), Error> {
+/// `apart` is the round trip between any two nodes, and `loss` the datagrams
+/// lost in ten thousand on every link, from the first.
+pub async fn run(
+    fleet: &Fleet,
+    apart: Duration,
+    loss: u64,
+    seed: u64,
+    seconds: u64,
+) -> Result<(), Error> {
     println!("{}, each node its own process", fleet.describe());
+    if !apart.is_zero() || loss > 0 {
+        let percent = loss as f64 / 100.0;
+        println!("  {apart:?} between nodes, {percent}% of datagrams lost");
+    }
     let org = Org::new()?;
     let dir = tempfile::tempdir()?;
     let setup = |name: String, pass: &Pass, role: Role| Setup {
@@ -285,9 +298,18 @@ pub fn run(fleet: &Fleet, seed: u64, seconds: u64) -> Result<(), Error> {
     }
     println!("  sites up in   {:.1} s", begun.elapsed().as_secs_f64());
 
-    let mut ingresses = Vec::new();
+    // The links run here, so they are in no node's cost.
+    let (mut ingresses, mut links) = (Vec::new(), Vec::new());
     for index in 0..INGRESSES {
-        let sites = addresses.clone();
+        let mut sites = addresses.clone();
+        if !apart.is_zero() || loss > 0 {
+            for (id, _, address) in &mut sites {
+                let link = SlowLink::open(*id, *address, apart / 2).await?;
+                link.loss.store(loss, Ordering::Relaxed);
+                *address = link.address;
+                links.push(link);
+            }
+        }
         let role = Role::Ingress { sites };
         let pass = org.admit(TTL_SECS)?;
         ingresses.push(Node::start(&setup(

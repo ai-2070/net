@@ -37,7 +37,8 @@
 //!
 //! `--processes` gives every node of the fleet a process of its own, as in
 //! production, and also times how long a site that is killed and restarted
-//! takes to be seen again.
+//! takes to be seen again. `--apart-ms 40 --loss 100` puts 40 ms between the
+//! nodes and loses 1% of the datagrams (`--loss` is in ten thousandths).
 //!
 //! With `--busy 80` it measures how often several ingresses pick the same site
 //! at once, at 80% of what the fleet can do:
@@ -610,7 +611,7 @@ async fn main() -> Result<(), Error> {
     if let Some(mut fleet) = args.fleet {
         fleet.pool_per_model = args.pool_per_model;
         if args.processes {
-            return processes::run(&fleet, args.seed, args.seconds);
+            return processes::run(&fleet, args.apart, args.loss, args.seed, args.seconds).await;
         }
         if let Some(percent) = args.busy {
             return fleet::busy(&fleet, percent, args.apart, args.seed, args.seconds).await;

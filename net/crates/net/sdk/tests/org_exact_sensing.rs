@@ -692,13 +692,13 @@ async fn the_production_call_lands_on_the_sensed_provider() {
 async fn a_lost_registration_is_sent_again_until_the_provider_answers() {
     let cell = Cell::stand_up("lost", true, &[(true, Duration::from_millis(1))]).await;
     // Lose the first datagram: its send never resolves and is abandoned.
-    let sent = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let sent = Arc::new(parking_lot::Mutex::new(std::collections::BTreeSet::new()));
     let seen = Arc::clone(&sent);
     cell.consumer.node.set_org_egress_send_policy_for_test(
         net::adapter::net::OrgEgressSendPolicy {
             deadline: Duration::from_millis(50),
             stall: Arc::new(move |seq| {
-                let mut seen = seen.lock().unwrap();
+                let mut seen = seen.lock();
                 seen.insert(seq);
                 seen.len() == 1
             }),
@@ -718,10 +718,10 @@ async fn a_lost_registration_is_sent_again_until_the_provider_answers() {
         "a lost registration waited for its renewal: {took:?}"
     );
 
-    let answered = sent.lock().unwrap().len();
+    let answered = sent.lock().len();
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(
-        sent.lock().unwrap().len(),
+        sent.lock().len(),
         answered,
         "a provider that answers must not be asked again before its renewal"
     );

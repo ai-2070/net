@@ -725,7 +725,7 @@ impl Org {
 /// A UDP link to `target` that holds every datagram for `one_way`, in both
 /// directions. Everything here shares one machine, so distance between
 /// regions has to be made. Serves one client, the first to send.
-struct SlowLink {
+pub struct SlowLink {
     /// The site it leads to.
     site: u64,
     /// The end that faces it.
@@ -733,13 +733,14 @@ struct SlowLink {
     /// While set, every datagram is lost: a dead host or a cut cable.
     cut: Arc<AtomicBool>,
     /// Datagrams lost in ten thousand, at random and in both directions.
-    loss: Arc<AtomicU64>,
-    address: std::net::SocketAddr,
+    pub loss: Arc<AtomicU64>,
+    /// The end that faces the client.
+    pub address: std::net::SocketAddr,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl SlowLink {
-    async fn open(
+    pub async fn open(
         site: u64,
         target: std::net::SocketAddr,
         one_way: Duration,
