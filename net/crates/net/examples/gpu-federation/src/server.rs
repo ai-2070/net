@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A site's cluster, when it is a real server that speaks OpenAI's HTTP API:
+//! vLLM, LM Studio, llama.cpp and others.
+//!
+//! The client's request goes to the server as it came, apart from the model's
+//! name, and the answer comes back as the server wrote it. What the server does
+//! not say, how long a new request would wait, is estimated by [`Waits`].
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use futures::stream::{self, BoxStream};
+use futures::StreamExt;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+
+use crate::federation::{Backend, Error, InferRequest, Piece, PIECE_BYTES};
+use crate::wait::Waits;
+
+/// How often the server is asked whether it is up and how much it holds.
+const POLL: Duration = Duration::from_secs(1);
+/// A busy server answers late, so this is long.
+const POLL_WITHIN: Duration = Duration::from_secs(5);
+const CONNECT_WITHIN: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Up to and without `/v1`, such as `http://127.0.0.1:8000`. No TLS: the
+    /// server is on this machine or next to it.
+    pub url: String,
+    /// The server's name for the model.
+    pub model: String,
+    pub api_key: Option<String>,
+    /// Requests it runs at once: vLLM's `--max-num-seqs`, or the number of
+    /// parallel requests set in LM Studio.
+    pub slots: usize,
+    /// How many more may wait there before the site refuses.
+    pub queue: usize,
+}
+
+struct Inner {
+    config: ServerConfig,
+    http: reqwest::Client,
+    waits: Mutex<Waits>,
+    /// Cleared by any failure, set by the next poll that succeeds.
+    up: AtomicBool,
+    changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// One server, which runs one model.
+pub struct Server {
+    inner: Arc<Inner>,
+    poll: tokio::task::JoinHandle<()>,
+}
+
+impl Server {
+    /// Fails when the server does not answer or does not have the model.
+    pub async fn connect(config: ServerConfig) -> Result<Self, Error> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(CONNECT_WITHIN)
+            .build()?;
+        let inner = Arc::new(Inner {
+            waits: Mutex::new(Waits::new(config.slots, config.queue)),
+            config,
+            http,
+            up: AtomicBool::new(true),
+            changed: OnceLock::new(),
+        });
+        let models: Value = serde_json::from_str(&inner.get("/v1/models").await?)?;
+        let models: Vec<&str> = models["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|model| model["id"].as_str())
+            .collect();
+        if !models.contains(&inner.config.model.as_str()) {
+            let (url, model) = (&inner.config.url, &inner.config.model);
+            return Err(format!("{url} has no model {model:?}, only {models:?}").into());
+        }
+        let watched = Arc::downgrade(&inner);
+        let poll = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(POLL).await;
+                let Some(inner) = watched.upgrade() else {
+                    return;
+                };
+                inner.poll().await;
+            }
+        });
+        Ok(Self { inner, poll })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.poll.abort();
+    }
+}
+
+impl Inner {
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let url = format!("{}{path}", self.config.url.trim_end_matches('/'));
+        let request = self.http.request(method, url);
+        match &self.config.api_key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        }
+    }
+
+    async fn get(&self, path: &str) -> Result<String, reqwest::Error> {
+        let request = self.request(reqwest::Method::GET, path);
+        let response = request.timeout(POLL_WITHIN).send().await?;
+        response.error_for_status()?.text().await
+    }
+
+    async fn poll(&self) {
+        let up = self.get("/v1/models").await.is_ok();
+        let ours = self.waits.lock().open();
+        // Only vLLM has these. Without them, requests that reach the server
+        // some other way go unseen.
+        let total = match self.get("/metrics").await {
+            Ok(metrics) if up => requests_held(&metrics),
+            _ => None,
+        };
+        let mut moved = self.up.swap(up, Ordering::Relaxed) != up;
+        if let Some(total) = total {
+            moved |= self.waits.lock().observe_total(total, ours, Instant::now());
+        }
+        if moved {
+            self.changed();
+        }
+    }
+
+    fn changed(&self) {
+        if let Some(changed) = self.changed.get() {
+            changed();
+        }
+    }
+
+    /// The server is no use for now. The poll finds out when it is again.
+    fn failed(&self, why: &str) -> Piece {
+        eprintln!("{}: {why}", self.config.url);
+        self.up.store(false, Ordering::Relaxed);
+        self.changed();
+        Piece::Unavailable
+    }
+
+    /// The body to send, and whether the client asked for usage in the stream.
+    fn body(&self, request: &InferRequest) -> Option<(Value, bool)> {
+        let mut body: Value = serde_json::from_str(request.body.as_deref()?).ok()?;
+        body.as_object()?;
+        body["model"] = json!(self.config.model);
+        let wants_usage = body["stream_options"]["include_usage"] == json!(true);
+        if body["stream"] == json!(true) {
+            if !body["stream_options"].is_object() {
+                body["stream_options"] = json!({});
+            }
+            body["stream_options"]["include_usage"] = json!(true);
+        }
+        Some((body, wants_usage))
+    }
+}
+
+/// Requests a vLLM server holds, running and waiting, from its metrics.
+fn requests_held(metrics: &str) -> Option<usize> {
+    let mut held = None;
+    for line in metrics.lines() {
+        if line.starts_with("vllm:num_requests_running{")
+            || line.starts_with("vllm:num_requests_waiting{")
+        {
+            let value: f64 = line.rsplit(' ').next()?.parse().ok()?;
+            held = Some(held.unwrap_or(0) + value as usize);
+        }
+    }
+    held
+}
+
+/// A request's place at the server, given up when this is dropped.
+struct Place {
+    inner: Arc<Inner>,
+    id: u64,
+    complete: bool,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut waits = self.inner.waits.lock();
+        waits.finish(self.id, self.complete, Instant::now());
+    }
+}
+
+impl Backend for Server {
+    fn estimate(&self, _model: &str) -> Option<Duration> {
+        if !self.inner.up.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.inner.waits.lock().estimate()
+    }
+
+    fn run(&self, _model: &str, request: &InferRequest) -> Option<BoxStream<'static, Piece>> {
+        let inner = self.inner.clone();
+        let Some((body, wants_usage)) = inner.body(request) else {
+            let body = json!({"error": {"message": "the request has no JSON body",
+                "type": "invalid_request_error", "code": "invalid_body"}});
+            let status = 400;
+            let body = body.to_string();
+            return Some(stream::iter([Piece::Rejected { status, body }]).boxed());
+        };
+        let id = inner.waits.lock().admit(Instant::now())?;
+        let place = Place {
+            id,
+            inner,
+            complete: false,
+        };
+        Some(
+            stream::once(answer(place, body, wants_usage))
+                .flatten()
+                .boxed(),
+        )
+    }
+
+    fn on_change(&self, changed: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.inner.changed.set(changed);
+    }
+}
+
+/// Send the request, and turn what comes back into pieces.
+async fn answer(place: Place, body: Value, wants_usage: bool) -> BoxStream<'static, Piece> {
+    let one = |piece| stream::iter([piece]).boxed();
+    let inner = place.inner.clone();
+    let sent = inner
+        .request(reqwest::Method::POST, "/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await;
+    let response = match sent {
+        Ok(response) => response,
+        Err(error) => return one(inner.failed(&error.to_string())),
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        // The key, the model's name and the load are the site's affair.
+        let ours = matches!(status.as_u16(), 401 | 403 | 404 | 408 | 429);
+        if ours || !status.is_client_error() {
+            return one(inner.failed(&format!("{status}")));
+        }
+        // Some servers repeat the whole request in the error.
+        let text = if text.len() > PIECE_BYTES {
+            let message = &text[..text.floor_char_boundary(PIECE_BYTES / 4)];
+            json!({"error": {"message": message, "type": "invalid_request_error"}}).to_string()
+        } else {
+            text
+        };
+        return one(Piece::Rejected {
+            status: status.as_u16(),
+            body: text,
+        });
+    }
+    if body["stream"] == json!(true) {
+        let events = Events {
+            place,
+            bytes: response.bytes_stream().boxed(),
+            unread: Vec::new(),
+            wants_usage,
+            usage: Usage::default(),
+            over: false,
+        };
+        return stream::unfold(events, Events::next).boxed();
+    }
+    let Ok(text) = response.text().await else {
+        // Cut off: ending without a last piece says so.
+        return stream::empty().boxed();
+    };
+    let Ok(object) = serde_json::from_str::<Value>(&text) else {
+        return one(inner.failed("the answer is not JSON"));
+    };
+    let mut place = place;
+    place.complete = true;
+    let mut usage = Usage::default();
+    usage.read(&object);
+    stream::iter([Piece::Chunk(text), usage.end()]).boxed()
+}
+
+#[derive(Default)]
+struct Usage {
+    tokens_in: u32,
+    tokens_out: u32,
+    cached: u32,
+}
+
+impl Usage {
+    /// Take the counts from `object`, if it has them.
+    fn read(&mut self, object: &Value) {
+        let usage = &object["usage"];
+        let count = |value: &Value| value.as_u64().unwrap_or(0) as u32;
+        if usage.is_object() {
+            self.tokens_in = count(&usage["prompt_tokens"]);
+            self.tokens_out = count(&usage["completion_tokens"]);
+            self.cached = count(&usage["prompt_tokens_details"]["cached_tokens"]);
+        }
+    }
+
+    fn end(&self) -> Piece {
+        Piece::End {
+            tokens_in: self.tokens_in,
+            tokens_out: self.tokens_out,
+            cached: self.cached,
+        }
+    }
+}
+
+/// The server-sent events of one answer.
+struct Events {
+    place: Place,
+    bytes: BoxStream<'static, reqwest::Result<axum::body::Bytes>>,
+    unread: Vec<u8>,
+    wants_usage: bool,
+    usage: Usage,
+    over: bool,
+}
+
+impl Events {
+    /// The next piece. `None` before [`Piece::End`]: the server failed.
+    async fn next(mut self) -> Option<(Piece, Self)> {
+        if self.over {
+            return None;
+        }
+        loop {
+            while let Some(end) = self.unread.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.unread.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line);
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if data == "[DONE]" {
+                    self.over = true;
+                    self.place.complete = true;
+                    return Some((self.usage.end(), self));
+                }
+                let object: Value = serde_json::from_str(data).ok()?;
+                if object.get("error").is_some_and(|error| !error.is_null()) {
+                    eprintln!("{}: {data}", self.place.inner.config.url);
+                    return None;
+                }
+                self.usage.read(&object);
+                let only_usage = object["choices"].as_array().is_some_and(Vec::is_empty);
+                if only_usage && !self.wants_usage {
+                    continue;
+                }
+                return Some((Piece::Chunk(data.to_string()), self));
+            }
+            let more = self.bytes.next().await?.ok()?;
+            self.unread.extend_from_slice(&more);
+        }
+    }
+}

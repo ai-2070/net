@@ -55,11 +55,21 @@ impl Waits {
         }
     }
 
+    /// Requests sent from here that are not over.
+    pub fn open(&self) -> usize {
+        self.open.len()
+    }
+
     /// The server reports `total` requests, running and waiting. Those not
-    /// ours came from elsewhere and take up slots too.
-    pub fn observe_total(&mut self, total: usize, now: Instant) {
-        self.others = total.saturating_sub(self.open.len());
+    /// ours came from elsewhere and take up slots too. `ours`: [`Self::open`]
+    /// when the server was asked, since some may have ended meanwhile. Returns
+    /// whether that changed anything.
+    pub fn observe_total(&mut self, total: usize, ours: usize, now: Instant) -> bool {
+        let others = total.saturating_sub(self.open.len().max(ours));
+        let changed = others != self.others;
+        self.others = others;
         self.start_next(now);
+        changed
     }
 
     fn held(&self) -> usize {
@@ -244,9 +254,9 @@ mod tests {
         let now = Instant::now();
         let mut waits = Waits::new(2, 2);
         waits.admit(now).unwrap();
-        waits.observe_total(3, now);
+        assert!(waits.observe_total(3, 1, now));
         assert_eq!(waits.estimate(), Some(UNKNOWN));
-        waits.observe_total(1, now);
+        assert!(waits.observe_total(1, 1, now));
         assert_eq!(waits.estimate(), Some(Duration::ZERO));
     }
 }

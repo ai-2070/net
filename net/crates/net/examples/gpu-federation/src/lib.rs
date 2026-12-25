@@ -5,14 +5,15 @@
 //! needs no Net code. This process holds the mesh sessions and the
 //! organization credentials, places the call, and streams the answer back.
 //!
-//! The clusters are simulated, so the text is filler and prompt tokens are
-//! counted as words. Everything between the HTTP request and the cluster's
-//! scheduler is real.
+//! A site runs its requests on a real server ([`server`]), whose answers pass
+//! through as they are, or simulates it. Then the text is filler and prompt
+//! tokens are counted as words. Everything between is real either way.
 
 // The example's own module. `tests/` of the SDK drives the parts unused here.
 #[allow(dead_code)]
 #[path = "../../../sdk/examples/gpu_federation/federation.rs"]
 pub mod federation;
+pub mod server;
 pub mod wait;
 
 use std::convert::Infallible;
@@ -32,9 +33,9 @@ use serde_json::{json, Value};
 
 use federation::{Answer, Federation, InferEvent, InferRequest};
 
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_TOKENS: u32 = 64;
-const MAX_TOKENS: u32 = 4096;
+const MAX_TOKENS: u32 = 32_768;
 /// How often a request is placed again after `Busy`, before the client is told.
 const ATTEMPTS: u32 = 5;
 const BACKOFF: Duration = Duration::from_millis(50);
@@ -73,6 +74,7 @@ pub fn router(federation: Arc<Federation>, ingress: usize, api_key: String) -> R
 struct ChatRequest {
     model: String,
     messages: Vec<Message>,
+    #[serde(alias = "max_completion_tokens")]
     max_tokens: Option<u32>,
     /// OpenAI's field for requests that share a prompt's beginning. They go to
     /// the site that last read it, if it is not too busy.
@@ -83,7 +85,18 @@ struct ChatRequest {
 
 #[derive(Deserialize)]
 struct Message {
-    content: String,
+    /// Text, a list of parts, or nothing beside a tool call.
+    #[serde(default)]
+    content: Value,
+}
+
+/// Every word of text in a message's content.
+fn words(content: &Value) -> usize {
+    match content {
+        Value::String(text) => text.split_whitespace().count(),
+        Value::Array(parts) => parts.iter().map(|part| words(&part["text"])).sum(),
+        _ => 0,
+    }
 }
 
 /// An error in the shape OpenAI clients parse.
@@ -176,10 +189,12 @@ async fn list_models(
 async fn chat(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    body: Result<Json<ChatRequest>, JsonRejection>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     app.authorize(&headers)?;
-    let Json(chat) = body.map_err(|e| ApiError::new(e.status(), "invalid_body", e.body_text()))?;
+    let Json(body) = body.map_err(|e| ApiError::new(e.status(), "invalid_body", e.body_text()))?;
+    let chat = ChatRequest::deserialize(&body)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_body", e.to_string()))?;
     if !app.models.contains(&chat.model) {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -195,11 +210,7 @@ async fn chat(
             format!("messages must not be empty and max_tokens must be 1 to {MAX_TOKENS}"),
         ));
     }
-    let words: usize = chat
-        .messages
-        .iter()
-        .map(|m| m.content.split_whitespace().count())
-        .sum();
+    let words: usize = chat.messages.iter().map(|m| words(&m.content)).sum();
     let request = InferRequest {
         tokens_in: words as u32,
         tokens_out: max_tokens,
@@ -208,6 +219,7 @@ async fn chat(
             key.hash(&mut hasher);
             hasher.finish()
         }),
+        body: Some(body.to_string()),
     };
 
     // The status line is sent only once a site has started, so a full
@@ -223,6 +235,12 @@ async fn chat(
                 "every site is full; try again",
             )
         })?;
+    if let Some((status, body)) = answer.rejected() {
+        // The server's own words: they say what is wrong with the request.
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+        let json = [(header::CONTENT_TYPE, "application/json")];
+        return Ok((status, json, body.to_string()).into_response());
+    }
     let head = Head {
         id: format!("chatcmpl-{:032x}", rand::random::<u128>()),
         created: SystemTime::now()
@@ -256,6 +274,15 @@ impl Head {
     }
 }
 
+/// What a server sent, under the federation's name for the model and with the
+/// site that answered.
+fn relayed(head: &Head, site: &str, data: &str) -> Result<Value, federation::Error> {
+    let mut object: Value = serde_json::from_str(data)?;
+    object["model"] = json!(head.model);
+    object["system_fingerprint"] = json!(site);
+    Ok(object)
+}
+
 fn filler(tokens: u32) -> String {
     "token ".repeat(tokens as usize)
 }
@@ -267,12 +294,21 @@ async fn collect(
 ) -> Result<Response, ApiError> {
     let mut text = String::new();
     let mut from = None;
+    let mut whole = None;
     while let Some(event) = answer.next().await {
         match event.map_err(upstream)? {
             InferEvent::Tokens { count } => text.push_str(&filler(count)),
             InferEvent::Done { site, .. } => from = Some(site),
-            InferEvent::Busy { .. } => return Err(upstream("busy after the answer began".into())),
+            InferEvent::Chunk { site, data, .. } => {
+                whole = Some(relayed(&head, &site, &data).map_err(upstream)?);
+            }
+            InferEvent::Busy { .. } | InferEvent::Rejected { .. } => {
+                return Err(upstream("refused after the answer began".into()));
+            }
         }
+    }
+    if let Some(whole) = whole {
+        return Ok(Json(whole).into_response());
     }
     let mut body = head.object(
         "chat.completion",
@@ -293,14 +329,17 @@ async fn collect(
 fn stream(head: Head, answer: Answer) -> Response {
     enum Step {
         Next(Box<Answer>),
+        /// A real server's answer has begun, so it brings its own last chunk.
+        Relay(Box<Answer>),
         Finish,
         End,
     }
     let chunks = futures::stream::unfold(
         (head, Step::Next(Box::new(answer))),
         |(head, step)| async move {
-            let mut answer = match step {
-                Step::Next(answer) => answer,
+            let (mut answer, relays) = match step {
+                Step::Next(answer) => (answer, false),
+                Step::Relay(answer) => (answer, true),
                 Step::Finish => {
                     return Some((Event::default().data("[DONE]"), (head, Step::End)));
                 }
@@ -322,12 +361,27 @@ fn stream(head: Head, answer: Answer) -> Response {
                     ),
                     Step::Next(answer),
                 ),
+                Some(Ok(InferEvent::Chunk { site, data, .. })) => {
+                    match relayed(&head, &site, &data) {
+                        Ok(object) => (
+                            Event::default().data(object.to_string()),
+                            Step::Relay(answer),
+                        ),
+                        Err(error) => (
+                            Event::default().data(upstream(error).body().to_string()),
+                            Step::End,
+                        ),
+                    }
+                }
+                Some(Ok(InferEvent::Done { .. })) if relays => {
+                    (Event::default().data("[DONE]"), Step::End)
+                }
                 Some(Ok(InferEvent::Done { site, .. })) => {
                     (chunk(Some(&site), json!({}), Some("length")), Step::Finish)
                 }
                 // The status is already sent. Report the failure in the stream and
                 // leave out `[DONE]`, so it cannot pass for a complete answer.
-                Some(Ok(InferEvent::Busy { .. })) | None => (
+                Some(Ok(InferEvent::Busy { .. } | InferEvent::Rejected { .. })) | None => (
                     Event::default().data(
                         upstream("the answer stopped early".into())
                             .body()
