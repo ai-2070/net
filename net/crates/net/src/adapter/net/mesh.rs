@@ -64,7 +64,7 @@ use super::behavior::broadcast::{
     SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
 };
 use super::behavior::capability::{
-    CapabilityAnnouncement, CapabilityFilter, CapabilitySet, ScopeFilter,
+    AnnouncementId, CapabilityAnnouncement, CapabilityFilter, CapabilitySet, ScopeFilter,
     MAX_ANNOUNCEMENT_WIRE_BYTES, MAX_CAPABILITY_HOPS,
 };
 use super::behavior::loadbalance::HealthStatus;
@@ -3806,7 +3806,7 @@ struct DispatchCtx {
     /// so the dedup is scoped to one incarnation of the origin: a
     /// restarted origin on a new session, whose version counter starts
     /// over, is not dropped as a repeat of its previous life.
-    seen_announcements: Arc<DashMap<AnnouncementDedupKey, std::time::Instant>>,
+    seen_announcements: Arc<DashMap<AnnouncementDedupKey, SeenAnnouncement>>,
     /// The latest signature-verified announcement of each OTHER origin,
     /// as this node forwards it (hop count already incremented), so a peer
     /// that attaches later is not blind to what was flooded before it
@@ -13635,6 +13635,13 @@ fn tenant_of(peers: &DashMap<u64, PeerInfo>, node_id: u64) -> Option<super::rtc:
 /// directly from its origin and `None` for a forwarded one (DISC-04).
 type AnnouncementDedupKey = (u64, u64, Option<u64>);
 
+/// What is remembered of a processed capability announcement.
+struct SeenAnnouncement {
+    at: std::time::Instant,
+    /// Its signature, once verified and the announcement forwarded.
+    forwarded: Option<super::behavior::capability::Signature64>,
+}
+
 /// Maps an Admitted enrollment grant (its delegation-chain bytes) to the
 /// tenant it was issued for. Installed by the application
 /// ([`MeshNode::set_enrollment_tenant_resolver`]).
@@ -16196,7 +16203,7 @@ pub struct MeshNode {
     /// so the dedup is scoped to one incarnation of the origin: a
     /// restarted origin on a new session, whose version counter starts
     /// over, is not dropped as a repeat of its previous life.
-    seen_announcements: Arc<DashMap<AnnouncementDedupKey, std::time::Instant>>,
+    seen_announcements: Arc<DashMap<AnnouncementDedupKey, SeenAnnouncement>>,
     /// The latest signature-verified announcement of each other origin,
     /// in its forwarded form, replayed to every newly attached peer
     /// (never refreshed: only while still unexpired by its origin's own
@@ -31743,7 +31750,7 @@ impl MeshNode {
             while !shutdown.load(Ordering::Acquire) {
                 tokio::select! {
                     _ = tick.tick() => {
-                        seen.retain(|_, instant| instant.elapsed() < dedup_retention);
+                        seen.retain(|_, copy| copy.at.elapsed() < dedup_retention);
                         relay_announcements.prune_expired();
                         let now_secs = super::behavior::org::current_timestamp();
                         // Through the centralized gated commit so a sweep that
@@ -49276,6 +49283,25 @@ impl MeshNode {
                 return;
             }
         }
+        // A repeat of a copy already processed (see `dedup_key` below) goes
+        // before it is decoded: in a full mesh most copies are repeats. The
+        // checks in between have no side effects, so it is dropped here or
+        // there.
+        let dedup_key = |origin: u64, version: u64, hop_count: u8| {
+            let direct_session = (hop_count == 0).then(|| {
+                ctx.peers
+                    .get(&from_node)
+                    .map_or(0, |peer| peer.value().session.session_id())
+            });
+            (origin, version, direct_session)
+        };
+        let repeat = AnnouncementId::peek(payload).is_some_and(|id| {
+            let key = dedup_key(id.node_id, id.version, id.hop_count);
+            ctx.seen_announcements.contains_key(&key)
+        });
+        if repeat {
+            return;
+        }
         let Some(ann) = CapabilityAnnouncement::from_bytes(payload) else {
             tracing::trace!(
                 from_node = format!("{:#x}", from_node),
@@ -49357,13 +49383,7 @@ impl MeshNode {
         // incarnation's and were dropped until an unseen version or the
         // dedup retention expired. Forwarded replay protection is
         // unchanged.
-        let is_direct = ann.hop_count == 0;
-        let direct_session = is_direct.then(|| {
-            ctx.peers
-                .get(&from_node)
-                .map_or(0, |peer| peer.value().session.session_id())
-        });
-        let dedup_key = (ann.node_id, ann.version, direct_session);
+        let dedup_key = dedup_key(ann.node_id, ann.version, ann.hop_count);
         if ctx.seen_announcements.contains_key(&dedup_key) {
             return;
         }
@@ -49476,8 +49496,13 @@ impl MeshNode {
         // but the dedup key is already captured above). Insert at
         // this point so a subsequent duplicate short-circuits at the
         // `contains_key` check without re-parsing + re-verifying.
-        ctx.seen_announcements
-            .insert(dedup_key, std::time::Instant::now());
+        ctx.seen_announcements.insert(
+            dedup_key,
+            SeenAnnouncement {
+                at: std::time::Instant::now(),
+                forwarded: None,
+            },
+        );
 
         // Topology learning from multi-hop receipt (see
         // [`Self::install_announced_route`]). Direct announcements
@@ -49487,7 +49512,7 @@ impl MeshNode {
             Self::install_announced_route(ann.node_id, from_node, ann.hop_count, ctx);
         }
 
-        Self::finish_capability_announcement(ann, from_node, signature_verified, ctx);
+        Self::finish_capability_announcement(ann, from_node, signature_verified, dedup_key, ctx);
     }
 
     /// The TOFU entity pin a verified, DIRECT capability statement (a
@@ -49623,6 +49648,33 @@ impl MeshNode {
         }
     }
 
+    /// Whether the other copy of `ann` — the relayed one if `key` is a direct
+    /// one's, and the other way round — was forwarded already. Every peer has
+    /// then been sent this very announcement, and drops another.
+    ///
+    /// Judged by the verified signature and not by the version alone: an
+    /// origin that restarted may use a version again, and an unsigned copy
+    /// proves nothing about what the origin said.
+    fn already_forwarded(
+        ann: &CapabilityAnnouncement,
+        key: &AnnouncementDedupKey,
+        ctx: &DispatchCtx,
+    ) -> bool {
+        let (origin, version, direct_session) = *key;
+        let other = match direct_session {
+            Some(_) => None,
+            None => match ctx.peers.get(&origin) {
+                Some(peer) => Some(peer.value().session.session_id()),
+                None => return false,
+            },
+        };
+        ann.signature.is_some()
+            && ctx
+                .seen_announcements
+                .get(&(origin, version, other))
+                .is_some_and(|copy| copy.forwarded == ann.signature)
+    }
+
     /// The tail of [`Self::handle_capability_announcement`] once the
     /// announcement has verified, pinned and installed its route: the
     /// forward and replay hold, the receive-side filters and the fold
@@ -49631,6 +49683,7 @@ impl MeshNode {
         mut ann: CapabilityAnnouncement,
         from_node: u64,
         signature_verified: bool,
+        dedup_key: AnnouncementDedupKey,
         ctx: &DispatchCtx,
     ) {
         // Multi-hop forwarding: if we haven't exhausted the hop
@@ -49687,7 +49740,14 @@ impl MeshNode {
                         tenant,
                     );
                 }
-                Self::forward_capability_announcement(fwd_bytes, ann.node_id, from_node, ctx);
+                if !(signature_verified && Self::already_forwarded(&ann, &dedup_key, ctx)) {
+                    Self::forward_capability_announcement(fwd_bytes, ann.node_id, from_node, ctx);
+                    if signature_verified {
+                        if let Some(mut copy) = ctx.seen_announcements.get_mut(&dedup_key) {
+                            copy.forwarded = ann.signature;
+                        }
+                    }
+                }
             }
         }
 
@@ -77549,6 +77609,66 @@ mod identity_readiness_tests {
             Some(5),
             "an older announcement is not mistaken for a restart"
         );
+    }
+
+    /// Audit issue 121: the direct copy and a relayed one of the same
+    /// announcement are both processed, whichever comes first, and forwarded
+    /// once between them.
+    #[tokio::test]
+    async fn an_announcement_is_forwarded_once_and_its_direct_copy_pins() {
+        use super::super::behavior::capability::{CapabilityAnnouncement, CapabilitySet};
+        for direct_first in [true, false] {
+            let (node, _root) = publisher().await;
+            let ctx = node.dispatch_ctx();
+            let origin = EntityKeypair::generate();
+            let (origin_id, relay, other) = (origin.node_id(), 0x5E1A, 0x07E4);
+            node.test_install_session(origin_id, 1);
+            node.test_install_session(relay, 2);
+            node.test_install_session(other, 3);
+            let copy = |version: u64, tag: &str, hop_count: u8| {
+                let caps = CapabilitySet::new().add_tag(tag);
+                let entity = origin.entity_id().clone();
+                let mut ann = CapabilityAnnouncement::new(origin_id, entity, version, caps);
+                ann.sign(&origin);
+                ann.hop_count = hop_count;
+                ann
+            };
+            let deliver = |ann: &CapabilityAnnouncement| {
+                let from = if ann.hop_count == 0 { origin_id } else { relay };
+                MeshNode::handle_capability_announcement(&ann.to_bytes(), from, &ctx);
+            };
+            let forwarded = async || {
+                // The forward runs on a task of its own.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let session = node.peers.get(&other).unwrap().session.clone();
+                let stream = session.try_stream(u64::from(SUBPROTOCOL_CAPABILITY_ANN));
+                stream.map_or(0, |stream| stream.current_tx_seq())
+            };
+
+            let direct = copy(1, "a", 0);
+            let mut relayed = direct.clone();
+            relayed.hop_count = 1;
+            let (first, second) = if direct_first {
+                (&direct, &relayed)
+            } else {
+                (&relayed, &direct)
+            };
+            deliver(first);
+            assert_eq!(forwarded().await, 1);
+            deliver(second);
+            deliver(first);
+            deliver(second);
+            assert_eq!(forwarded().await, 1, "direct first: {direct_first}");
+            let pinned = node.peer_entity_ids.get(&origin_id).map(|e| e.clone());
+            assert_eq!(pinned.as_ref(), Some(origin.entity_id()));
+
+            // The same version with other contents, as after a restart, is
+            // not the same announcement.
+            deliver(&copy(2, "b", second.hop_count));
+            assert_eq!(forwarded().await, 2);
+            deliver(&copy(2, "c", first.hop_count));
+            assert_eq!(forwarded().await, 3);
+        }
     }
 
     /// DISC-04: an origin that restarts on a new session and re-announces
