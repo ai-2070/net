@@ -61,6 +61,19 @@ fn server(args: &mut Args) -> Result<ServerConfig, Error> {
     })
 }
 
+/// Connect to a site's server and find out how fast it is.
+async fn connect(name: &str, config: ServerConfig) -> Result<Server, Error> {
+    let server = Server::connect(config).await?;
+    match server.measure().await {
+        Some(speeds) => println!(
+            "{name} reads {} and writes {} tokens a second",
+            speeds.reads, speeds.writes
+        ),
+        None => println!("{name}: its speed could not be measured, so it counts as the slowest"),
+    }
+    Ok(server)
+}
+
 /// The spec's names live as long as the program.
 fn forever(name: String) -> &'static str {
     Box::leak(name.into_boxed_str())
@@ -108,7 +121,7 @@ async fn run_site(mut args: Args) -> Result<(), Error> {
     let file = SiteFile::read(&path)?;
     let name = forever(file.name.clone());
     let spec = site(name, "local", gpu, config.slots, &[model]);
-    let server = Server::connect(config).await?;
+    let server = connect(name, config).await?;
     let site = file.join(&path, spec, server).await?;
     println!("{name} serves {model} on UDP {}", site.node().local_addr());
     tokio::signal::ctrl_c().await?;
@@ -150,7 +163,7 @@ async fn run_all(mut args: Args) -> Result<(), Error> {
     let mut sites: Vec<(SiteSpec, Option<Arc<dyn Backend>>)> = Vec::new();
     for (name, config) in servers {
         let spec = site(name, "local", "unknown", config.slots, &[model]);
-        let server = Server::connect(config).await?;
+        let server = connect(name, config).await?;
         sites.push((spec, Some(Arc::new(server))));
     }
     if sites.is_empty() {

@@ -124,8 +124,13 @@ pub async fn run(fleet: &Fleet, seed: u64, seconds: u64) -> Result<(), Error> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    let ingresses = federation.ingresses.iter();
+    let unwatched: usize = ingresses
+        .map(|ingress| models.iter().map(|m| ingress.unwatched(m)).sum::<usize>())
+        .sum();
     println!(
-        "  sees          {seen} of {all} after {:.1} s, {refused} watches refused",
+        "  sees          {seen} of {all} after {:.1} s; at the limits, {refused} watches \
+         refused and {unwatched} sites not watched",
         begun.elapsed().as_secs_f64()
     );
 

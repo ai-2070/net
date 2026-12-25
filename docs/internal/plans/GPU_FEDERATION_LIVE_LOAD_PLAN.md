@@ -1,6 +1,6 @@
 # Live load for large GPU federations
 
-Status: agreed, 2026-12-25; steps 1 to 3 and the arrival check of step 4 done. Follows `GPU_FEDERATION_PLAN.md`.
+Status: agreed, 2026-12-25; steps 1 to 3, the arrival check of step 4, and step 5 done. Follows `GPU_FEDERATION_PLAN.md`.
 
 **Goal:** 10 to 20 sites, 20 to 50 models each and a few ingresses, with load pushed as it changes.
 
@@ -35,7 +35,7 @@ Measured with simulated sites and three ingresses, every model on every site:
    - An ingress adds the calls it placed since a site's last update to that site's wait.
    - A call carries the wait it was chosen for. A site whose real wait is much longer says so at once, and the ingress picks again. A wrong choice then costs one round trip, not a queue. Done, in the example: more than a round trip and 50 ms longer counts, and the last attempt takes any wait.
    - Every answer brings the site's current wait back with it.
-5. **Never degrade silently.** Past a limit, calls still go out, and the ingress reports which pools it cannot see.
+5. **Never degrade silently.** Done. Past a limit, calls still go out, the node logs a warning for each model with sites it cannot watch, and `SensedProvider::is_watched` says which. `--fleet 10x420` goes past it: 12,288 of 12,600 pairs seen, 312 reported.
 6. **Later: partial announcements to watchers.** Announcements already travel in parts, and a peer is sent only the parts it lacks. But every peer gets every part and skips what it does not want. Let a peer say what it wants, so the sender can skip it.
 
 ## Baseline
