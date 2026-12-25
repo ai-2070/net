@@ -7,11 +7,11 @@ to begin. The table is updated with each phase.
 
 | Phase | What | State |
 |---|---|---|
-| 1 | Settings, the target's announcement of its limit, refusals | Done 2026-12-25 |
-| 2 | `SnapshotByRef`: encrypted chunks, fetch, verify, restore | Done 2026-12-25; the 4 GiB run is still to do |
-| 3 | Clean-up and retry | Done 2026-12-25 |
-| 4 | A larger event log | Done 2026-12-25 |
-| 5 | Streaming `snapshot` and `restore`, the bindings, the docs | Open |
+| 1 | Settings, the target's announcement of its limit, refusals | Written 2026-12-25, not yet compiled or tested |
+| 2 | `SnapshotByRef`: encrypted chunks, fetch, verify, restore | Written 2026-12-25, not yet compiled or tested |
+| 3 | Clean-up and retry | Written 2026-12-25, not yet compiled or tested |
+| 4 | A larger event log | Written 2026-12-25, not yet compiled or tested |
+| 5 | Streaming `snapshot` and `restore`, the bindings, the docs | Written 2026-12-25, not yet compiled or tested |
 
 Paths are relative to `net/crates/net/src/adapter/net/`.
 
