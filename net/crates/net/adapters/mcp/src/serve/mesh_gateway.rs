@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::{self, FuturesUnordered, StreamExt};
+use futures::stream::{self, FuturesUnordered, Stream, StreamExt};
 use net_sdk::capabilities::{CapabilityFilter, CapabilitySet};
 use net_sdk::mesh::Mesh;
 use net_sdk::mesh_rpc::{CallOptions, RpcError};
@@ -548,57 +548,47 @@ impl MeshGateway {
     /// The primary itself needs no separate collapsibility check: the
     /// fingerprint folds in `substitutability` and `credential_status` (see
     /// [`descriptor_fingerprint`]), so a credentialed or provider-local primary
-    /// can never share a fingerprint with a collapsible candidate — the match on
-    /// the next line rejects it by construction.
+    /// can never share a fingerprint with a collapsible candidate — the
+    /// match below rejects it by construction.
     ///
     /// **Fail safe:** without the primary's known fingerprint (never searched or
     /// described while it was up) no candidate can be proven equivalent, so we
     /// do not fail over — better a transport error than sending
     /// primary-validated arguments to an unverified provider.
-    async fn equivalent_providers(
-        &self,
-        id: &CapabilityId,
+    ///
+    /// The candidates are asked at the same time and come out of the stream as
+    /// soon as those before them have answered, so the wait is one describe at
+    /// most and the caller can use the first without waiting for the rest.
+    async fn equivalent_providers<'a>(
+        &'a self,
+        id: &'a CapabilityId,
         primary: u64,
-    ) -> Vec<(u64, BridgedToolInfo)> {
+    ) -> impl Stream<Item = (u64, BridgedToolInfo)> + 'a {
         // Failover across providers is the same opt-in as collapse: without it,
         // an invoke stays on its declared provider and never routes the caller's
         // arguments to a peer that merely advertised a matching wire contract.
-        if !self.trust_equivalent_providers {
-            return Vec::new();
-        }
-        let Some(target_fp) = self.known_fingerprint(&id.capability, primary).await else {
-            return Vec::new();
+        let target_fp = if self.trust_equivalent_providers {
+            self.known_fingerprint(&id.capability, primary).await
+        } else {
+            None
         };
-        let mut nodes: Vec<u64> = self
-            .mesh
-            .find_nodes(&CapabilityFilter::new().require_tag(&id.capability))
-            .into_iter()
-            .filter(|&n| n != primary)
-            .collect();
+        let mut nodes: Vec<u64> = match target_fp {
+            Some(_) => self
+                .mesh
+                .find_nodes(&CapabilityFilter::new().require_tag(&id.capability)),
+            None => Vec::new(),
+        };
+        nodes.retain(|&n| n != primary);
         nodes.sort_unstable();
-        let mut out = Vec::new();
-        for node in nodes {
-            if let Ok(catalog) = self
-                .fetch_catalog(
-                    node,
-                    &DescribeRequest {
-                        tool_id: Some(id.capability.clone()),
-                    },
-                )
-                .await
-            {
-                if let Some(info) = catalog
-                    .tools
-                    .into_iter()
-                    .find(|t| t.tool_id == id.capability)
-                {
-                    if is_collapsible(&info) && descriptor_fingerprint(&info) == target_fp {
-                        out.push((node, info));
-                    }
-                }
-            }
-        }
-        out
+        stream::iter(nodes)
+            .map(move |node| async move { (node, self.fetch_described(node, id).await) })
+            .buffered(MAX_CONCURRENT_FETCHES)
+            .filter_map(move |(node, described)| {
+                let equivalent = described.ok().filter(|info| {
+                    is_collapsible(info) && Some(descriptor_fingerprint(info)) == target_fp
+                });
+                std::future::ready(equivalent.map(|info| (node, info)))
+            })
     }
 
     /// Invoke `capability` on one provider node, mapping the nRPC result:
@@ -833,12 +823,8 @@ impl CapabilityGateway for MeshGateway {
         // describing after its primary goes down.
         match self.describe_on(primary, id).await {
             Err(GatewayError::Transport(reason)) => {
-                match self
-                    .equivalent_providers(id, primary)
-                    .await
-                    .into_iter()
-                    .next()
-                {
+                let candidates = self.equivalent_providers(id, primary).await;
+                match std::pin::pin!(candidates).next().await {
                     Some((_, info)) => Ok(detail_from(id, info)),
                     None => Err(GatewayError::Transport(format!(
                         "no reachable provider for `{}` ({reason})",
@@ -993,7 +979,8 @@ impl MeshGateway {
         // tools ever have candidates here). Only a transport failure fails
         // over: a `Denied` (authorization) or a tool-level error is a real
         // answer another provider wouldn't change.
-        for (node, _) in self.equivalent_providers(id, primary).await {
+        let mut candidates = std::pin::pin!(self.equivalent_providers(id, primary).await);
+        while let Some((node, _)) = candidates.next().await {
             let attempt = self
                 .attempt_on(
                     node,
