@@ -21,7 +21,6 @@
 
 use std::fmt::Display;
 use std::path::Path;
-use std::sync::Arc;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -37,7 +36,6 @@ use net::adapter::net::dataforts::blob::{
 use net::adapter::net::dataforts::{
     fetch_dir as core_fetch_dir, store_dir as core_store_dir, DirError as InnerDirError,
 };
-use net::adapter::net::MeshNode;
 
 use crate::blob::{BlobRef, MeshBlobAdapter};
 use crate::mesh_bindings::NetMesh;

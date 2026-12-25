@@ -991,6 +991,9 @@ mod tests {
         for request in &first {
             turns.push(request.turn().await.unwrap());
         }
+        // So many acquisitions use up the task's cooperative budget, after
+        // which tokio reports even a free permit as pending.
+        tokio::task::yield_now().await;
         let waiting = of(1);
         assert!(waiting.turn().now_or_never().is_none());
         let other = of(2);

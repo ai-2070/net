@@ -50,7 +50,6 @@ use crate::adapter::net::dataforts::blob::{BlobError, BlobRef, MeshBlobAdapter};
 use crate::adapter::net::dataforts::{
     fetch_dir as substrate_fetch_dir, store_dir as substrate_store_dir, DirError, DirManifest,
 };
-use crate::adapter::net::MeshNode;
 
 // ── Error codes (mirror `include/net_transport.h`) ──────────────────
 // Fresh band below the blob (-110..-120) / NAT (-130..-137) ranges so

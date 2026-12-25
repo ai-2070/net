@@ -18,7 +18,6 @@
 //! - [`TransferError`] — the exception raised on any transfer failure.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -33,7 +32,6 @@ use net::adapter::net::dataforts::blob::{
 use net::adapter::net::dataforts::{
     fetch_dir as core_fetch_dir, store_dir as core_store_dir, DirError as InnerDirError,
 };
-use net::adapter::net::MeshNode;
 
 use crate::blob::{PyBlobRef, PyMeshBlobAdapter};
 use crate::mesh_bindings::NetMesh;
