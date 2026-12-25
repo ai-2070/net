@@ -646,6 +646,10 @@ pub struct RedexFileConfigJs {
     /// Drop entries older than this many milliseconds at the next
     /// retention sweep.
     pub retention_max_age_ms: Option<BigInt>,
+    /// Let a persistent file grow an eighth past its count or byte cap
+    /// before a sweep trims it to the cap, so that a full log is not
+    /// rewritten at every sweep. Age stays exact. Defaults to `false`.
+    pub retention_slack: Option<bool>,
     /// Opt the channel into cross-node replication. When set, the
     /// owning `Redex` must have called `enableReplication(mesh)`
     /// first — otherwise `openFile` rejects with a typed
@@ -941,6 +945,7 @@ fn resolve_redex_file_config(cfg: Option<RedexFileConfigJs>) -> Result<RedexFile
         let ms = redex_bigint_u64("retention_max_age_ms", ms)?;
         out.retention_max_age_ns = Some(ms.saturating_mul(1_000_000));
     }
+    out.retention_slack = c.retention_slack.unwrap_or(false);
     if let Some(rep) = c.replication {
         out.replication = Some(resolve_replication_config(rep)?);
     }

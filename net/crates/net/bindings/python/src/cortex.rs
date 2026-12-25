@@ -360,6 +360,7 @@ impl PyRedex {
         retention_max_events = None,
         retention_max_bytes = None,
         retention_max_age_ms = None,
+        retention_slack = false,
         replication = false,
         replication_factor = None,
         replication_heartbeat_ms = None,
@@ -382,6 +383,7 @@ impl PyRedex {
         retention_max_events: Option<u64>,
         retention_max_bytes: Option<u64>,
         retention_max_age_ms: Option<u64>,
+        retention_slack: bool,
         replication: bool,
         replication_factor: Option<u32>,
         replication_heartbeat_ms: Option<u64>,
@@ -423,6 +425,7 @@ impl PyRedex {
         if let Some(ms) = retention_max_age_ms {
             cfg.retention_max_age_ns = Some(ms.saturating_mul(1_000_000));
         }
+        cfg.retention_slack = retention_slack;
         // R-6: if `replication=False` but any other replication
         // kwarg is set, fail loud rather than silently opening
         // a single-node file. Operators who typo'd the boolean

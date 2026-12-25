@@ -164,6 +164,10 @@ type RedexFileConfig struct {
 	RetentionMaxEvents uint64 `json:"retention_max_events,omitempty"`
 	RetentionMaxBytes  uint64 `json:"retention_max_bytes,omitempty"`
 	RetentionMaxAgeMs  uint64 `json:"retention_max_age_ms,omitempty"`
+	// RetentionSlack lets a persistent file grow an eighth past its count
+	// or byte cap before a sweep trims it to the cap, so that a full log is
+	// not rewritten at every sweep. Age stays exact.
+	RetentionSlack bool `json:"retention_slack,omitempty"`
 	// Replication, when set, opts the channel into cross-node
 	// replication. The owning Redex must have called EnableReplication
 	// first; otherwise OpenFile fails with ErrRedex. Nil keeps the

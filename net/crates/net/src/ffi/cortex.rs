@@ -1108,6 +1108,9 @@ struct RedexFileConfigJson {
     retention_max_events: Option<u64>,
     retention_max_bytes: Option<u64>,
     retention_max_age_ms: Option<u64>,
+    /// `RedexFileConfig::retention_slack`.
+    #[serde(default)]
+    retention_slack: bool,
     /// Cross-node replication opt-in. `None` (default) keeps the
     /// channel single-node; `Some(cfg)` opts into replication and
     /// requires `net_redex_enable_replication` to have been called
@@ -1290,6 +1293,7 @@ pub unsafe extern "C" fn net_redex_open_file(
     if let Some(ms) = cfg_json.retention_max_age_ms {
         cfg.retention_max_age_ns = Some(ms.saturating_mul(1_000_000));
     }
+    cfg.retention_slack = cfg_json.retention_slack;
     if let Some(rep_json) = cfg_json.replication {
         match rep_json.into_config() {
             Ok(rep) => cfg.replication = Some(rep),

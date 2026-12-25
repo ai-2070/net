@@ -205,6 +205,22 @@ def test_sweep_retention_enforces_a_cap_that_append_leaves_alone() -> None:
     assert _retained(b) == [3, 4]
 
 
+def test_retention_slack_reaches_the_config(tmp_path) -> None:
+    redex = Redex(persistent_dir=str(tmp_path))
+    for slack, left in [(True, 9), (False, 8)]:
+        file = redex.open_file(
+            f"test/slack/{left}",
+            persistent=True,
+            retention_max_events=8,
+            retention_slack=slack,
+        )
+        for _ in range(9):
+            file.append(b"event")
+        file.sweep_retention()
+        assert len(file) == left
+        file.close()
+
+
 def test_sweep_retention_leaves_an_uncapped_file_untouched() -> None:
     file = Redex().open_file("test/sweep/uncapped")
     for _ in range(5):

@@ -3164,7 +3164,7 @@ async fn handle_disk_pressure(
                 detail = detail,
                 "replication: disk pressure → sweeping retention"
             );
-            file.sweep_retention();
+            file.sweep_retention_to_caps();
             false
         }
     }
