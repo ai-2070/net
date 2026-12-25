@@ -533,7 +533,12 @@ async fn distance_is_measured_and_weighed_against_the_wait() {
             let node = ingress.node().node();
             node.direct_round_trip(site.node_id()).expect("measured")
         };
-        assert!(trip(near) < apart / 2, "near: {:?}", trip(near));
+        // The first sample can be long on a busy machine; the next replaces it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while trip(near) >= apart / 2 {
+            assert!(Instant::now() < deadline, "near: {:?}", trip(near));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(trip(far) >= apart, "far: {:?}", trip(far));
         // Both before any call: a call makes its site busy for a moment, and
         // that alone could produce the order the other ingress is waiting for.

@@ -86,9 +86,13 @@ impl DirectRtts {
         let sample = now
             .saturating_duration_since(entry.sent_at)
             .max(Duration::from_micros(1));
-        // A quarter per sample: probes are seconds apart, so the usual eighth
-        // would take a minute to follow a changed path.
+        // A shorter sample is taken whole: a busy host only ever adds to a
+        // round trip, and the first one is often timed while both ends are
+        // still starting. A longer one counts a quarter: probes are seconds
+        // apart, so the usual eighth would take a minute to follow a path
+        // that got longer.
         let smoothed = match entry.smoothed {
+            Some(before) if sample < before => sample,
             Some(before) => before - before / 4 + sample / 4,
             None => sample,
         };
@@ -141,6 +145,18 @@ mod tests {
         assert!(rtts.begin(PEER, 1, 12, t2));
         assert!(rtts.reply(PEER, 1, 12, t2 + ms(161)), "20 ms is");
         assert_eq!(rtts.get(&PEER), Some(ms(101)));
+    }
+
+    #[test]
+    fn a_slow_first_sample_is_replaced_by_the_next_good_one() {
+        let rtts = DirectRtts::default();
+        let t0 = Instant::now();
+        assert!(rtts.begin(PEER, 1, 10, t0));
+        assert!(rtts.reply(PEER, 1, 10, t0 + ms(166)));
+        let t1 = t0 + PROBE_GAP;
+        assert!(rtts.begin(PEER, 1, 11, t1));
+        assert!(rtts.reply(PEER, 1, 11, t1 + ms(1)), "consumers are told");
+        assert_eq!(rtts.get(&PEER), Some(ms(1)));
     }
 
     #[test]
