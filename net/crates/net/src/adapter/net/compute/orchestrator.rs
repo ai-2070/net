@@ -1679,6 +1679,22 @@ impl MigrationOrchestrator {
         source_node: u64,
         target_node: u64,
     ) -> Result<Vec<MigrationMessage>, MigrationError> {
+        self.start_migration_sealing(daemon_origin, source_node, target_node, Ok)
+    }
+
+    /// [`Self::start_migration`], with `seal` applied to a snapshot taken on
+    /// this node before it is encoded and signed. If it fails, nothing has
+    /// been started. Not called for a remote source, which seals its own.
+    ///
+    /// Takes the snapshot, and encodes and signs up to 64 MiB of it, on the
+    /// calling thread.
+    pub fn start_migration_sealing(
+        &self,
+        daemon_origin: u64,
+        source_node: u64,
+        target_node: u64,
+        seal: impl FnOnce(StateSnapshot) -> Result<StateSnapshot, MigrationError>,
+    ) -> Result<Vec<MigrationMessage>, MigrationError> {
         // Atomic check-and-insert via entry() to prevent TOCTOU races
         let entry = match self.migrations.entry(daemon_origin) {
             dashmap::mapref::entry::Entry::Occupied(_) => {
@@ -1763,13 +1779,14 @@ impl MigrationOrchestrator {
             // Before the migration is recorded, so that a snapshot that
             // cannot be sent leaves the daemon free to run on and to
             // migrate later.
-            let messages = snapshot
-                .try_to_bytes()
-                .map_err(|e| MigrationError::StateFailed(e.to_string()))
-                .and_then(|bytes| chunk_snapshot(daemon_origin, bytes, snapshot.through_seq))
-                .and_then(|mut chunks| {
+            let (snapshot, messages) = seal(snapshot)
+                .and_then(|snapshot| {
+                    let bytes = snapshot
+                        .try_to_bytes()
+                        .map_err(|e| MigrationError::StateFailed(e.to_string()))?;
+                    let mut chunks = chunk_snapshot(daemon_origin, bytes, snapshot.through_seq)?;
                     self.sign_snapshot(daemon_origin, target_node, &mut chunks)?;
-                    Ok(chunks)
+                    Ok((snapshot, chunks))
                 })
                 .inspect_err(|_| {
                     if let Some(handler) = &self.source_handler {

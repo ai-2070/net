@@ -64,9 +64,8 @@ use ::net::adapter::net::identity::PermissionToken;
 
 use ::net::adapter::net::behavior::capability::CapabilitySet;
 use ::net::adapter::net::compute::{
-    chunk_snapshot, DaemonFactoryRegistry, DaemonHost, DaemonRegistry, MigrationMessage,
-    MigrationOrchestrator, MigrationSourceHandler, MigrationTargetHandler, Scheduler,
-    SubscriptionChange,
+    DaemonFactoryRegistry, DaemonHost, DaemonRegistry, MigrationMessage, MigrationOrchestrator,
+    MigrationSourceHandler, MigrationTargetHandler, Scheduler, SubscriptionChange,
 };
 use ::net::adapter::net::identity::EntityId;
 use ::net::adapter::net::subprotocol::{
@@ -1540,69 +1539,28 @@ impl DaemonRuntime {
         // when `wait_one_attempt` hits its None-status branch and
         // pops `recent_failures`.
         self.inner.recent_failures.lock().remove(&origin_hash);
-        let msgs = self
-            .inner
-            .orchestrator
-            .start_migration(origin_hash, source_node, target_node)
-            .map_err(DaemonError::Migration)?;
-        self.inner
-            .orchestrator
-            .set_progress_timeout(origin_hash, opts.progress_timeout);
-
-        // Local-source path: `start_migration` builds chunked
-        // `SnapshotReady` messages synchronously from the local
-        // registry. If the caller asked for identity transport, seal
-        // the envelope HERE — the dispatcher's source-side seal only
-        // fires on the TakeSnapshot path (remote source). Sealing
-        // operates on the whole snapshot, so reassemble the chunks,
-        // seal, and rechunk.
-        let msgs = if opts.transport_identity {
-            self.maybe_seal_chunked_snapshot(origin_hash, target_node, msgs)
-                .await?
-        } else {
-            msgs
-        };
-
-        // Determine dest_node from the first message variant and
-        // send all messages in order. `start_migration` returns
-        // `TakeSnapshot` (single message) when source is remote, or
-        // a non-empty run of `SnapshotReady` chunks when source is
-        // local.
-        let dest_node = match msgs.first() {
-            Some(MigrationMessage::TakeSnapshot { .. }) => source_node,
-            Some(MigrationMessage::SnapshotReady { .. }) => target_node,
-            Some(other) => {
-                let _ = self
-                    .inner
-                    .orchestrator
-                    .abort_migration(origin_hash, "unexpected initial message".into());
-                return Err(DaemonError::Migration(MigrationError::StateFailed(
-                    format!(
-                        "orchestrator returned unexpected initial migration message: {:?}",
-                        other
-                    ),
-                )));
-            }
-            None => {
-                let _ = self
-                    .inner
-                    .orchestrator
-                    .abort_migration(origin_hash, "orchestrator returned no messages".into());
-                return Err(DaemonError::Migration(MigrationError::StateFailed(
-                    "orchestrator returned no migration messages".into(),
-                )));
-            }
-        };
-
-        for msg in &msgs {
-            if let Err(e) = self.send_migration_message(dest_node, msg).await {
-                let _ = self
-                    .inner
-                    .orchestrator
-                    .abort_migration(origin_hash, format!("initial send failed: {e}"));
-                return Err(e);
-            }
-        }
+        // In a task of its own: a caller that stops waiting halfway must not
+        // leave a migration behind that was never sent.
+        let runtime = self.clone();
+        let progress_timeout = opts.progress_timeout;
+        let seal = opts.transport_identity;
+        let started = tokio::spawn(async move {
+            let msgs = runtime
+                .begin_migration(origin_hash, source_node, target_node, seal)
+                .await?;
+            runtime
+                .inner
+                .orchestrator
+                .set_progress_timeout(origin_hash, progress_timeout);
+            runtime
+                .send_first_messages(origin_hash, source_node, target_node, msgs)
+                .await
+        });
+        started.await.unwrap_or_else(|e| {
+            Err(DaemonError::Migration(MigrationError::StateFailed(
+                format!("the task that starts the migration failed: {e}"),
+            )))
+        })?;
 
         Ok(MigrationHandle {
             origin_hash,
@@ -1614,150 +1572,118 @@ impl DaemonRuntime {
         })
     }
 
-    /// Decode `snapshot_bytes`, seal an identity envelope using
-    /// the local daemon's keypair + target's X25519 static pubkey,
-    /// and re-encode.
+    /// Have the orchestrator start an attempt, off the async workers: it runs
+    /// the daemon's own `snapshot()` if that is on this node, and seals,
+    /// encodes and signs up to 64 MiB of it.
+    async fn begin_migration(
+        &self,
+        origin_hash: u64,
+        source_node: u64,
+        target_node: u64,
+        transport_identity: bool,
+    ) -> Result<Vec<MigrationMessage>, DaemonError> {
+        let runtime = self.clone();
+        let started = tokio::task::spawn_blocking(move || {
+            runtime.inner.orchestrator.start_migration_sealing(
+                origin_hash,
+                source_node,
+                target_node,
+                |snapshot| {
+                    if transport_identity {
+                        runtime.seal_snapshot(origin_hash, target_node, snapshot)
+                    } else {
+                        Ok(snapshot)
+                    }
+                },
+            )
+        });
+        started
+            .await
+            .unwrap_or_else(|e| {
+                Err(MigrationError::StateFailed(format!(
+                    "taking the snapshot failed: {e}"
+                )))
+            })
+            .map_err(DaemonError::Migration)
+    }
+
+    /// Send what [`Self::begin_migration`] returned: `TakeSnapshot` to a
+    /// remote source, or the chunks of a local daemon's snapshot to the
+    /// target. The attempt is aborted if that fails.
+    async fn send_first_messages(
+        &self,
+        origin_hash: u64,
+        source_node: u64,
+        target_node: u64,
+        msgs: Vec<MigrationMessage>,
+    ) -> Result<(), DaemonError> {
+        let abort = |why: String| {
+            let orchestrator = &self.inner.orchestrator;
+            let _ = orchestrator.abort_migration(origin_hash, why);
+        };
+        let unexpected = match msgs.first() {
+            Some(
+                MigrationMessage::TakeSnapshot { .. } | MigrationMessage::SnapshotReady { .. },
+            ) => None,
+            Some(other) => Some(format!(
+                "orchestrator returned unexpected initial migration message: {other:?}"
+            )),
+            None => Some("orchestrator returned no migration messages".to_string()),
+        };
+        if let Some(why) = unexpected {
+            abort(why.clone());
+            return Err(DaemonError::Migration(MigrationError::StateFailed(why)));
+        }
+        for msg in msgs {
+            let dest_node = match msg {
+                MigrationMessage::TakeSnapshot { .. } => source_node,
+                _ => target_node,
+            };
+            if let Err(e) = self.send_migration_message(dest_node, &msg).await {
+                abort(format!("initial send failed: {e}"));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Seal the daemon's key into `snapshot`, for `target_node` only.
     ///
-    /// Called only when the caller opted into envelope transport
-    /// via `MigrationOpts { transport_identity: true }`. The
-    /// caller committed to the stronger guarantee at that opt-in
-    /// point; this helper must never silently downgrade.
-    ///
-    /// Resolution:
-    /// - `Ok(None)`: the snapshot already carries an envelope
-    ///   (e.g. pre-sealed upstream). Caller proceeds with the
-    ///   existing bytes — this is not a downgrade, the envelope
-    ///   is already there.
-    /// - `Ok(Some(new_bytes))`: sealed successfully; caller should
-    ///   replace the snapshot payload.
-    /// - `Err(_)`: any missing prerequisite (peer X25519 static
-    ///   unknown, daemon keypair absent) or seal-crypto failure.
-    ///   The caller **must** abort — silently falling back to
-    ///   unsealed transport would break the caller's opt-in
-    ///   guarantee, and the target would restore under whatever
-    ///   pre-provisioned keypair the factory registry carries
-    ///   (possibly stale, possibly absent).
-    ///
-    /// The NKpsk0-responder case (target was the handshake
-    /// responder, its peer static is not surfaced by `snow`) is a
-    /// concrete prerequisite-missing scenario that now fails
-    /// here. Callers in that topology should use `transport_identity:
-    /// false` explicitly, which signals "I know identity transport
-    /// isn't reachable; proceed unsealed."
-    fn maybe_seal_local_snapshot(
+    /// The caller asked for that with `transport_identity: true`, so anything
+    /// that prevents it (the peer's X25519 static is unknown, as on the
+    /// NKpsk0-responder side, or the daemon has no key here) is an error and
+    /// not a reason to send the snapshot without. The target would then
+    /// restore the daemon under whatever key its factory registry has.
+    fn seal_snapshot(
         &self,
         daemon_origin: u64,
         target_node: u64,
-        snapshot_bytes: &[u8],
-    ) -> Result<Option<Vec<u8>>, DaemonError> {
-        let snapshot = StateSnapshot::from_bytes(snapshot_bytes).ok_or_else(|| {
-            DaemonError::Migration(MigrationError::StateFailed(
-                "failed to decode local snapshot for envelope sealing".into(),
-            ))
-        })?;
+        snapshot: StateSnapshot,
+    ) -> Result<StateSnapshot, MigrationError> {
         if snapshot.identity_envelope.is_some() {
-            // Upstream already sealed — not a downgrade, the
-            // envelope is present.
-            return Ok(None);
+            return Ok(snapshot);
         }
         let Some(target_pub) = self.inner.mesh.inner().peer_static_x25519(target_node) else {
-            return Err(DaemonError::Migration(MigrationError::StateFailed(
-                format!(
-                    "identity transport requested but peer X25519 static for \
+            return Err(MigrationError::StateFailed(format!(
+                "identity transport requested but peer X25519 static for \
                  {target_node:#x} is unknown (e.g. NKpsk0-responder \
                  side) — cannot seal envelope; use \
                  `transport_identity: false` to proceed unsealed"
-                ),
             )));
         };
         let Some(kp) = self.inner.registry.daemon_keypair(daemon_origin) else {
-            return Err(DaemonError::Migration(MigrationError::StateFailed(
-                format!(
-                    "identity transport requested but daemon {daemon_origin:#x} has \
+            return Err(MigrationError::StateFailed(format!(
+                "identity transport requested but daemon {daemon_origin:#x} has \
                  no local keypair to seal with"
-                ),
             )));
         };
         snapshot
             .with_identity_envelope(&kp, target_pub)
-            .map(|sealed| Some(sealed.to_bytes()))
             .map_err(|e| {
-                DaemonError::Migration(MigrationError::StateFailed(format!(
+                MigrationError::StateFailed(format!(
                     "identity envelope seal failed for daemon {daemon_origin:#x}: {e}"
-                )))
+                ))
             })
-    }
-
-    /// Reassemble chunked `SnapshotReady` messages into the full
-    /// snapshot, seal the identity envelope, and rechunk.
-    ///
-    /// `start_migration` returns chunked `SnapshotReady` messages on
-    /// the local-source path; sealing operates on the whole snapshot
-    /// so chunks must be reassembled first. If `msgs` does not start
-    /// with `SnapshotReady` (i.e. remote-source `TakeSnapshot` path)
-    /// the messages are returned unchanged — the dispatcher seals
-    /// on that path.
-    ///
-    /// On any seal failure the orchestrator record is aborted so a
-    /// retry starts from phase 0.
-    async fn maybe_seal_chunked_snapshot(
-        &self,
-        origin_hash: u64,
-        target_node: u64,
-        mut msgs: Vec<MigrationMessage>,
-    ) -> Result<Vec<MigrationMessage>, DaemonError> {
-        if !matches!(msgs.first(), Some(MigrationMessage::SnapshotReady { .. })) {
-            return Ok(msgs);
-        }
-
-        let seq_through = match msgs.first() {
-            Some(MigrationMessage::SnapshotReady { seq_through, .. }) => *seq_through,
-            _ => unreachable!("checked by matches! above"),
-        };
-
-        // `chunk_snapshot` emits chunks in `chunk_index` order, but
-        // sort defensively in case a future caller hands us a
-        // pre-mixed Vec.
-        msgs.sort_by_key(|m| match m {
-            MigrationMessage::SnapshotReady { chunk_index, .. } => *chunk_index,
-            _ => 0,
-        });
-        let mut reassembled: Vec<u8> = Vec::new();
-        for m in &msgs {
-            if let MigrationMessage::SnapshotReady { snapshot_bytes, .. } = m {
-                reassembled.extend_from_slice(snapshot_bytes);
-            }
-        }
-
-        // `transport_identity: true` is a strict opt-in:
-        // prerequisites-missing (e.g. NKpsk0-responder) surfaces as
-        // `Err` and aborts the migration, not a silent downgrade to
-        // unsealed. `Ok(None)` is reserved for "snapshot already
-        // carries an envelope" — return the original chunks.
-        match self.maybe_seal_local_snapshot(origin_hash, target_node, &reassembled) {
-            // The sealed snapshot is another one, and needs its own signature.
-            Ok(Some(sealed)) => chunk_snapshot(origin_hash, sealed, seq_through)
-                .and_then(|mut chunks| {
-                    let orchestrator = &self.inner.orchestrator;
-                    orchestrator.sign_snapshot(origin_hash, target_node, &mut chunks)?;
-                    Ok(chunks)
-                })
-                .map_err(|e| {
-                    let _ = self
-                        .inner
-                        .orchestrator
-                        .abort_migration(origin_hash, format!("rechunk after seal failed: {e}"));
-                    DaemonError::Migration(e)
-                }),
-            Ok(None) => Ok(msgs),
-            Err(e) => {
-                let _ = self
-                    .inner
-                    .orchestrator
-                    .abort_migration(origin_hash, format!("envelope seal failed: {e}"));
-                Err(e)
-            }
-        }
     }
 
     async fn send_migration_message(
@@ -2614,79 +2540,20 @@ impl MigrationHandle {
     /// [`DaemonRuntime::start_migration_with`] but without building
     /// a new handle (we keep the existing one).
     async fn reinitiate_attempt(&self) -> Result<(), DaemonError> {
+        let (origin, source, target) = (self.origin_hash, self.source_node, self.target_node);
         let msgs = self
             .runtime
-            .inner
-            .orchestrator
-            .start_migration(self.origin_hash, self.source_node, self.target_node)
-            .map_err(DaemonError::Migration)?;
+            .begin_migration(origin, source, target, self.opts.transport_identity)
+            .await?;
         self.runtime
             .inner
             .orchestrator
-            .set_progress_timeout(self.origin_hash, self.opts.progress_timeout);
+            .set_progress_timeout(origin, self.opts.progress_timeout);
         #[cfg(feature = "fixtures")]
-        retry_hold::pause(self.origin_hash).await;
-
-        let msgs = if self.opts.transport_identity {
-            match self
-                .runtime
-                .maybe_seal_chunked_snapshot(self.origin_hash, self.target_node, msgs)
-                .await
-            {
-                Ok(msgs) => msgs,
-                Err(e) => {
-                    self.abort_retry("retry seal failed");
-                    return Err(e);
-                }
-            }
-        } else {
-            msgs
-        };
-
-        let dest_node = match msgs.first() {
-            Some(MigrationMessage::TakeSnapshot { .. }) => self.source_node,
-            Some(MigrationMessage::SnapshotReady { .. }) => self.target_node,
-            Some(other) => {
-                let _ = self
-                    .runtime
-                    .inner
-                    .orchestrator
-                    .abort_migration(self.origin_hash, "unexpected retry message".into());
-                return Err(DaemonError::Migration(MigrationError::StateFailed(
-                    format!("unexpected retry initial message: {other:?}"),
-                )));
-            }
-            None => {
-                let _ = self.runtime.inner.orchestrator.abort_migration(
-                    self.origin_hash,
-                    "orchestrator returned no retry messages".into(),
-                );
-                return Err(DaemonError::Migration(MigrationError::StateFailed(
-                    "orchestrator returned no migration messages on retry".into(),
-                )));
-            }
-        };
-
-        for msg in &msgs {
-            if let Err(e) = self.runtime.send_migration_message(dest_node, msg).await {
-                // Mirror `start_migration_with`: a record the retry created
-                // but never got onto the wire is aborted, or every later
-                // `start_migration` answered `AlreadyMigrating` until restart
-                // (SDK audit 2026-10-11).
-                self.abort_retry("retry send failed");
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-
-    /// Abort the orchestrator record a failed retry created.
-    fn abort_retry(&self, reason: &str) {
-        let _ = self
-            .runtime
-            .inner
-            .orchestrator
-            .abort_migration(self.origin_hash, reason.into());
+        retry_hold::pause(origin).await;
+        self.runtime
+            .send_first_messages(origin, source, target, msgs)
+            .await
     }
 
     /// What the record's absence means, decided under `recent_failures`'
