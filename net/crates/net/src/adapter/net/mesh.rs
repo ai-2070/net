@@ -54293,9 +54293,7 @@ impl MeshNode {
             .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string())
             .add_tag(PINGWAVE_BATCH_CAPABILITY_TAG.to_string());
         let limits = self.migration_limit_tags();
-        let caps = limits
-            .into_iter()
-            .fold(caps, |caps, tag| caps.add_tag(tag));
+        let caps = limits.into_iter().fold(caps, |caps, tag| caps.add_tag(tag));
         #[cfg(feature = "meshdb")]
         let caps = caps.add_tag(super::behavior::meshdb::transport::MESHDB_STREAM_TAG.to_string());
 
