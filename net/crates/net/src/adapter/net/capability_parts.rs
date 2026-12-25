@@ -2723,9 +2723,12 @@ impl MeshNode {
         // when the session opened, possibly before the peer could take
         // it; one beacon per pass tells the peer the current era and
         // revision, from which it repairs whatever it lacks with `Want`s
-        // answered from the emitter.
+        // answered from the emitter. The org-scoped era has its own: without
+        // one, a peer that lost the push heard of this node's org services
+        // only at the next keep-alive.
         let beacon = parts.own().beacon();
-        if events.is_empty() && beacon.is_none() {
+        let org_beacon = parts.org().beacon();
+        if events.is_empty() && beacon.is_none() && org_beacon.is_none() {
             return;
         }
         let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient {
@@ -2747,6 +2750,16 @@ impl MeshNode {
             let len = beacon.len() as u64;
             if send_subprotocol_event(sink, &recipient, SUBPROTOCOL_CAPABILITY_PART, beacon).await {
                 parts.note_parts_sent(1, len);
+            }
+        }
+        if let Some(beacon) = org_beacon {
+            pacer.before_send().await;
+            let subprotocol = super::SUBPROTOCOL_SCOPED_CAPABILITY_ANN;
+            if send_subprotocol_event(sink, &recipient, subprotocol, beacon.frame().into()).await {
+                parts.org().count(|c| {
+                    c.envelopes_sent += 1;
+                    c.envelopes_unicast += u64::from(matches!(beacon, org::OrgSend::Unicast(_)));
+                });
             }
         }
     }

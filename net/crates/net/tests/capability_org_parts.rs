@@ -589,6 +589,33 @@ async fn a_lost_org_part_is_repaired_by_one_sealed_want() {
     assert_eq!(ps.org_wants_refused, 0);
 }
 
+/// All P sends C of its org era when C connects is lost, not only a part of
+/// it. C still gets it within seconds, not at P's next keep-alive.
+///
+/// RED against a replay that sends no beacon of the org era.
+#[tokio::test]
+async fn a_member_that_lost_the_whole_org_era_gets_it_from_the_replay() {
+    let org = Org::new(0xA7, "beacon");
+    let p = node(0xF3).await;
+    let c = node(0xF4).await;
+    org.adopt(&p, "p");
+    org.adopt(&c, "c");
+    let _serves = serve_owner_set(&p, 3);
+    // Once: the era is one part, with no refresh that would name it to C.
+    p.announce_capabilities(CapabilitySet::new()).await.ok();
+    p.drop_org_part_send_for_test(0);
+    connect_no_start(&c, &p).await;
+    p.start();
+    c.start();
+
+    let complete = || c.org_capability_entry_count(p.node_id()) == 3;
+    assert!(
+        wait_until(Duration::from_secs(5), complete).await,
+        "holds {}",
+        c.org_capability_entry_count(p.node_id())
+    );
+}
+
 /// A small owner set goes out in both forms. An upgraded member keeps ONE
 /// record for P — the parts one — and counts the legacy copies it ignores; a
 /// member that predates parts (it drops parts envelopes) still discovers P
