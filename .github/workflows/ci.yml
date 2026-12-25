@@ -8029,7 +8029,7 @@ jobs:
               # This suite is therefore the ONLY witness for that
               # half, and it first executes here: the author could
               # compile it for wasm32 but not run it.
-              wasm_rtc_conservation) floor=2 ;;
+              wasm_rtc_conservation) floor=3 ;;
             esac
             if [ "${ran:-0}" -lt "$floor" ]; then
               echo "::error::$suite ran ${ran:-0} tests, floor is $floor — \

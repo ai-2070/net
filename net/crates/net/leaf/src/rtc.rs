@@ -142,8 +142,9 @@ impl RtcLinkCounters {
         bump(&self.admission_refused_bytes);
     }
 
-    /// Admission refused: the live `bufferedAmount` is at or over
-    /// the advisory threshold.
+    /// Admission refused: a lossy packet had only the reliable channel
+    /// to ride, and its `bufferedAmount` is at or over the advisory
+    /// threshold.
     #[inline]
     fn note_refused_advisory(&self) {
         bump(&self.admission_refused_advisory);
@@ -199,7 +200,7 @@ fn bump(cell: &Cell<u64>) {
 ///
 /// Stage 3's corrected default. Below str0m's 128 KiB
 /// `MAX_BUFFERED_ACROSS_STREAMS`, so it can actually fire against a
-/// native peer.
+/// native peer. Past it, packets wait in the link's retained queue.
 pub const BUFFERED_AMOUNT_ADVISORY: u32 = 96 * 1024;
 
 /// `bufferedAmountLowThreshold`: where the browser tells us to
@@ -891,10 +892,15 @@ impl RtcLeafTransport {
 
     /// Send one packet under the §2 rules.
     ///
-    /// Refuses at admission when the hard bound or the advisory
-    /// threshold says so, with nothing enqueued. Once accepted the
-    /// packet is the transport's: it is written now or retained and
-    /// retried, never dropped while the channel lives.
+    /// Refuses at admission when the hard bound says so, with nothing
+    /// enqueued. Once accepted the packet is the transport's: it is
+    /// written now or retained and retried, never dropped while the
+    /// channel lives.
+    ///
+    /// A backed-up `bufferedAmount` is no reason to refuse: the packet
+    /// waits in the retained queue until `bufferedamountlow`. A refused
+    /// one is lost to its sender, which for a reliable stream means
+    /// waiting out a retransmit timeout.
     pub fn send(&self, peer: NodeId, packet: Bytes) -> Result<()> {
         let mut peers = self.peers.borrow_mut();
         let link = peers.get_mut(&peer).ok_or_else(|| {
@@ -907,7 +913,8 @@ impl RtcLeafTransport {
         // rebuild the head-of-line blocking this channel exists to avoid.
         // Without an open lossy channel (a peer that offers none, or one
         // still opening) it rides the reliable channel like any packet.
-        if net_wire::carrier::rides_lossy_carrier(&packet) {
+        let is_lossy = net_wire::carrier::rides_lossy_carrier(&packet);
+        if is_lossy {
             if let Some(lossy) = link
                 .lossy
                 .as_ref()
@@ -958,10 +965,11 @@ impl RtcLeafTransport {
                 link.retained_bytes
             )));
         }
-        // Advisory: may refuse earlier, never defines the bound.
+        // A lossy packet with no lossy channel to ride is not worth
+        // queueing behind a backed-up reliable one: it is stale by then.
         let buffered = channel.buffered_amount();
         self.stats.observe_buffered(buffered);
-        if buffered >= BUFFERED_AMOUNT_ADVISORY {
+        if is_lossy && buffered >= BUFFERED_AMOUNT_ADVISORY {
             self.stats.note_refused_advisory();
             return Err(LeafError::Wire(format!(
                 "SCTP buffered amount for {peer:#x} is {buffered} bytes, at or over the \
