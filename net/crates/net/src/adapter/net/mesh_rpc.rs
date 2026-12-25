@@ -42,7 +42,8 @@ use super::single_flight::Turn;
 use super::tx_progress::RetryPacer;
 use crate::adapter::net::cancel_registry::CancelLease;
 use crate::adapter::net::cortex::rpc::{
-    ProtectedStreamOwners, RequestCallLiveness, StreamSendTerminal, StreamTerminalReason,
+    ProtectedStreamOwners, PublicStreamOwner, RequestCallLiveness, StreamSendTerminal,
+    StreamTerminalReason,
 };
 use crate::adapter::net::cortex::{
     build_trace_headers, encode_request_grant, encode_rpc_route, encode_stream_grant,
@@ -583,6 +584,78 @@ impl ServeHandle {
             .map(|tx| tx.try_send(ev).is_ok())
             .unwrap_or(false)
     }
+}
+
+/// The dispatcher every serve shape registers: hand a frame to the bridge's
+/// queue without waiting, since this runs on the task that receives every
+/// packet.
+///
+/// A frame that meets a full queue is dropped, though the transport has
+/// acknowledged it. It is counted
+/// ([`ServiceMetricsAtomic::inbound_queue_full_total`]), and a REQUEST is
+/// answered `Backpressure`, so its caller does not wait out its deadline, or
+/// forever without one. Answers in flight are bounded with the `NotFound` ones.
+pub(super) fn inbound_dispatcher(
+    mesh: &Arc<MeshNode>,
+    service: &str,
+    metrics: &Arc<ServiceMetricsAtomic>,
+    tx: mpsc::Sender<RpcInboundEvent>,
+) -> RpcInboundDispatcher {
+    // Weak: the mesh owns the dispatcher.
+    let mesh = Arc::downgrade(mesh);
+    let service: Arc<str> = Arc::from(service);
+    let metrics = Arc::clone(metrics);
+    Arc::new(move |ev| {
+        let Err(mpsc::error::TrySendError::Full(ev)) = tx.try_send(ev) else {
+            return;
+        };
+        let dropped = metrics
+            .inbound_queue_full_total
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if dropped.is_power_of_two() {
+            tracing::warn!(
+                service = %service,
+                dropped,
+                "nrpc: the service's queue is full; dropping frames"
+            );
+        }
+        let Some(meta) = ev
+            .payload
+            .get(..EVENT_META_SIZE)
+            .and_then(EventMeta::from_bytes)
+        else {
+            return;
+        };
+        // The checks of `bridge_origin_check`, for the frames worth answering.
+        if meta.dispatch != DISPATCH_RPC_REQUEST
+            || ev.from_node == 0
+            || meta.origin_hash != ev.origin_hash
+            || is_cross_service_request(&ev.payload, &service)
+        {
+            return;
+        }
+        let Some(mesh) = mesh.upgrade() else { return };
+        let Ok(permit) = mesh.rpc_not_found_permits().try_acquire_owned() else {
+            return;
+        };
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            let _permit = permit;
+            emit_terminal_refusal(
+                &mesh,
+                &service,
+                RpcStatus::Backpressure,
+                Bytes::from_static(
+                    b"the service's request queue is full; the call was not started",
+                ),
+                meta.origin_hash,
+                meta.seq_or_ts,
+                ev.from_node,
+            )
+            .await;
+        });
+    })
 }
 
 /// OA2-E0.2 P0 — cross-service confused-deputy guard for the serve
@@ -2434,6 +2507,9 @@ pub struct RpcStream {
     /// The call's deadline in Unix nanoseconds; 0 when it has none. Bounds
     /// a grant's wait for a full request-stream window.
     deadline_ns: u64,
+    /// Ends the stream at the call's deadline on this side: the provider
+    /// enforces it too, but may be unable to say so.
+    expiry: Option<StreamExpiry>,
     inner: tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
     /// Set true once we've yielded the terminal item (or an
     /// error). Subsequent polls return `None`.
@@ -2706,6 +2782,24 @@ fn classify_stream_terminal(resp: RpcResponsePayload, elapsed_ms: u64) -> RpcErr
     }
 }
 
+/// A streaming call's own deadline timer.
+type StreamExpiry = std::pin::Pin<Box<tokio::time::Sleep>>;
+
+fn stream_expiry(deadline: Option<Instant>) -> Option<StreamExpiry> {
+    deadline.map(|at| Box::pin(tokio::time::sleep_until(at.into())))
+}
+
+/// Ready once the deadline has passed; pending forever without one.
+fn poll_expiry(
+    expiry: &mut Option<StreamExpiry>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<()> {
+    match expiry {
+        Some(timer) => std::future::Future::poll(timer.as_mut(), cx),
+        None => std::task::Poll::Pending,
+    }
+}
+
 impl futures::Stream for RpcStream {
     type Item = Result<Bytes, RpcError>;
 
@@ -2764,7 +2858,14 @@ impl futures::Stream for RpcStream {
                 self.done = true;
                 std::task::Poll::Ready(None)
             }
-            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Pending => {
+                std::task::ready!(poll_expiry(&mut self.expiry, cx));
+                self.done = true;
+                self.observer.latch_timeout();
+                std::task::Poll::Ready(Some(Err(RpcError::Timeout {
+                    elapsed_ms: self.observer.elapsed_ms(),
+                })))
+            }
         }
     }
 }
@@ -3828,6 +3929,8 @@ impl Drop for DuplexSink {
 pub struct DuplexStream {
     inner: Arc<DuplexInner>,
     chunks_rx: tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
+    /// See [`RpcStream::expiry`].
+    expiry: Option<StreamExpiry>,
     done: bool,
     /// The response window (`CallOptions::stream_window_initial`), or
     /// `None` when the response side is not flow-controlled. This half
@@ -3917,7 +4020,16 @@ impl futures::Stream for DuplexStream {
                 self.done = true;
                 std::task::Poll::Ready(None)
             }
-            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Pending => {
+                std::task::ready!(poll_expiry(&mut self.expiry, cx));
+                // `clean_close` stays false: the provider's call may be
+                // running, and is owed the CANCEL that Drop sends.
+                self.done = true;
+                self.inner.observer.latch_timeout();
+                std::task::Poll::Ready(Some(Err(RpcError::Timeout {
+                    elapsed_ms: self.inner.observer.elapsed_ms(),
+                })))
+            }
         }
     }
 }
@@ -5429,32 +5541,50 @@ async fn deliver_large_response(
     );
     let from_node = transfer.from_node;
     let session_id = transfer.session_id;
+    let session_ended = || async {
+        let mut check = tokio::time::interval(std::time::Duration::from_millis(100));
+        loop {
+            check.tick().await;
+            if !mesh.rpc_session_is_live(from_node, session_id) {
+                break;
+            }
+        }
+    };
+    let cancellation = &transfer.cancellation;
+    // The error waits for a full window as long as a one-packet reply does:
+    // it rides the same stream, and without it a caller with no deadline waits
+    // forever. It cannot re-enter a shared queue or reflect via a roster.
     let refuse = |status: RpcStatus, reason: &'static str| async move {
-        // Even a saturated sender's diagnostic is direct, session-bound and
-        // bounded. It cannot re-enter a shared queue or reflect via a roster.
         let mut frame = meta.to_bytes().to_vec();
         encode_rpc_route(&mut frame, hash);
         let mut payload = large_response::error(reason);
         payload.status = status;
         payload.encode_into(&mut frame);
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            mesh.try_publish_to_peer_bound(
-                from_node,
-                hash,
-                stream,
-                true,
-                &[Bytes::from(frame)],
-                Some(session_id),
-            ),
-        )
-        .await;
+        let frame = [Bytes::from(frame)];
+        let send = async {
+            while let PeerPublishOutcome::SendFailed(e) = mesh
+                .try_publish_to_peer_bound(from_node, hash, stream, true, &frame, Some(session_id))
+                .await
+            {
+                // A full window was already waited on for a second.
+                if !super::mesh::is_publish_backpressure(&e) {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            () = cancellation.cancelled() => {}
+            () = session_ended() => {}
+            () = tokio::time::sleep(RESPONSE_WINDOW_WAIT) => {}
+            () = send => {}
+        }
     };
-    let Ok(_slot) = mesh.rpc_large_response_slots().try_acquire_owned() else {
+    // Bounds the memory that waiting responses hold.
+    let Ok(_held) = mesh.rpc_large_responses_held().try_acquire_owned() else {
         drop(transfer.response);
-        // Review finding 9: pump exhaustion is a capacity refusal, not a
-        // handler failure — surface `Backpressure` so the caller can tell
-        // the two apart instead of the generic `Internal`.
+        // Review finding 9: a capacity refusal, not a handler failure —
+        // surface `Backpressure` so the caller can tell the two apart instead
+        // of the generic `Internal`.
         refuse(
             RpcStatus::Backpressure,
             "sender capacity exhausted; no fragments sent",
@@ -5465,46 +5595,50 @@ async fn deliver_large_response(
     let mut pieces = Vec::new();
     large_response::emit(transfer.response, true, |piece| pieces.push(piece));
     let send = async {
+        // Never closed.
+        let slots = mesh.rpc_large_response_slots();
+        let mut slot = slots.acquire().await.ok();
         for piece in pieces {
-            if transfer.cancellation.is_cancelled() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err("transfer deadline exhausted");
-            }
             let mut frame = meta.to_bytes().to_vec();
             piece.encode_into(&mut frame);
-            publish_response_to_caller(
+            let frame = Bytes::from(frame);
+            // Each attempt waits up to a second for the window. The deadline
+            // and the end of the session or the call stop this from outside.
+            while let Err(e) = publish_response_to_caller(
                 mesh,
                 transfer.caller_origin,
                 transfer.call_id,
-                transfer.session_id,
-                Some(transfer.from_node),
+                session_id,
+                Some(from_node),
                 &channel,
                 hash,
                 stream,
-                Bytes::from(frame),
+                frame.clone(),
                 ResponseRouteFallback::DirectOnly,
             )
             .await
-            .map_err(|_| "fragment send failed")?;
+            {
+                if !super::mesh::is_publish_backpressure(&e) {
+                    return Err("fragment send failed");
+                }
+                // Let another response use the slot meanwhile.
+                drop(slot.take());
+                slot = slots.acquire().await.ok();
+            }
         }
         Ok(())
     };
-    let session_ended = async {
-        let mut check = tokio::time::interval(std::time::Duration::from_millis(100));
-        loop {
-            check.tick().await;
-            if !mesh.rpc_session_is_live(transfer.from_node, transfer.session_id) {
-                break;
-            }
-        }
-    };
     let result = tokio::select! {
         biased;
-        _ = transfer.cancellation.cancelled() => Ok(()),
-        _ = tokio::time::sleep_until(deadline) => Err("transfer deadline exhausted"),
-        _ = session_ended => Ok(()),
+        () = cancellation.cancelled() => Ok(()),
+        () = tokio::time::sleep_until(deadline) => {
+            // Past the caller's own deadline nobody waits for the error.
+            if time_to_unix_deadline(transfer.deadline_ns).is_some_and(|left| left.is_zero()) {
+                return;
+            }
+            Err("transfer deadline exhausted")
+        }
+        () = session_ended() => Ok(()),
         result = send => result,
     };
     if let Err(reason) = result {
@@ -6090,8 +6224,8 @@ impl MeshNode {
         // Bridge: a tokio mpsc the inbound dispatcher pushes into.
         // The bridge task drains it and runs each event through
         // the fold. Bounded so a runaway publisher can't OOM the
-        // server; over-cap pushes drop the inbound event (which
-        // surfaces to the caller as a timeout).
+        // server; see `inbound_dispatcher` for what over-cap
+        // pushes do.
         let (tx, mut rx) = mpsc::channel::<RpcInboundEvent>(1024);
 
         // T1.2 cache: maps each caller's wire `origin_hash` to the
@@ -6199,12 +6333,7 @@ impl MeshNode {
 
         // Register the inbound dispatcher. Push into the mpsc;
         // the bridge task does the actual fold work.
-        let dispatcher: RpcInboundDispatcher = Arc::new(move |ev| {
-            // Best-effort send — over-cap means the bridge can't
-            // keep up; drop and let the caller time out. Logging
-            // here would spam.
-            let _ = tx.try_send(ev);
-        });
+        let dispatcher = inbound_dispatcher(self, service, &metrics_for_bridge, tx);
         // Register the service in `rpc_local_services` and refresh
         // the self-indexed announcement BEFORE installing the
         // dispatcher so the callee-side gate (in the bridge below)
@@ -6807,6 +6936,10 @@ impl MeshNode {
         let metrics_for_bridge = Arc::clone(&metrics_handle);
         let fold = Arc::new(Mutex::new(
             RpcServerStreamingFold::new(handler as Arc<dyn RpcStreamingHandler>, emit)
+                .with_public_calls(PublicStreamOwner::new(
+                    self.rpc_public_streams(),
+                    MeshNode::publish_stream_id(&ChannelId::new(request_channel.clone())),
+                ))
                 .with_metrics(metrics_handle),
         ));
         // Q3/C9 (org-streaming §2.2): `ServeHandle::drop` retires this
@@ -6824,9 +6957,7 @@ impl MeshNode {
         // drive — without a live caller transport.
         #[cfg(any(test, feature = "fixtures"))]
         let test_inbound_tx = tx.clone();
-        let dispatcher: RpcInboundDispatcher = Arc::new(move |ev| {
-            let _ = tx.try_send(ev);
-        });
+        let dispatcher = inbound_dispatcher(self, service, &metrics_for_bridge, tx);
         // Register the service + refresh the self-indexed
         // announcement BEFORE installing the dispatcher, exactly as
         // the unary path does: the callee-side gate reads the local
@@ -7329,6 +7460,10 @@ impl MeshNode {
         let fold = Arc::new(Mutex::new(
             RpcStreamingRequestFold::new(handler as Arc<dyn RpcClientStreamingHandler>, emit_resp)
                 .with_grant_emitter(emit_grant)
+                .with_public_calls(PublicStreamOwner::new(
+                    self.rpc_public_streams(),
+                    MeshNode::publish_stream_id(&ChannelId::new(request_channel.clone())),
+                ))
                 .with_metrics(metrics_handle),
         ));
         let _ = grant_live.set(fold.lock().call_liveness());
@@ -7342,9 +7477,7 @@ impl MeshNode {
         // (see `ServeHandle::inject_inbound_for_test`).
         #[cfg(any(test, feature = "fixtures"))]
         let test_inbound_tx = tx.clone();
-        let dispatcher: RpcInboundDispatcher = Arc::new(move |ev| {
-            let _ = tx.try_send(ev);
-        });
+        let dispatcher = inbound_dispatcher(self, service, &metrics_for_bridge, tx);
         // The §8a drainer task (see the note above). Exits when `resp_tx`
         // (held by the emit closure and the bridge's denial path) is gone.
         let response_drain = tokio::spawn(drain_responses(
@@ -7648,7 +7781,12 @@ impl MeshNode {
         let pending = self.rpc_client_pending();
         let (terminal_rx, grant_rx, send_terminal) =
             pending.register_client_streaming_latched(call_id, target_node_id);
-        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
+        pending.bind_streams(
+            call_id,
+            route.request_stream_id,
+            route.reply_stream_id,
+            self.peer_session_id(target_node_id),
+        );
 
         // Build the header set + flags we'll queue for the initial
         // REQUEST (deferred to the first send / finish).
@@ -7982,6 +8120,10 @@ impl MeshNode {
         let fold = Arc::new(Mutex::new(
             RpcDuplexFold::new(handler as Arc<dyn RpcDuplexHandler>, emit_resp)
                 .with_grant_emitter(emit_grant)
+                .with_public_calls(PublicStreamOwner::new(
+                    self.rpc_public_streams(),
+                    MeshNode::publish_stream_id(&ChannelId::new(request_channel.clone())),
+                ))
                 .with_metrics(metrics_handle),
         ));
         let _ = grant_live.set(fold.lock().call_liveness());
@@ -7995,9 +8137,7 @@ impl MeshNode {
         // (see `ServeHandle::inject_inbound_for_test`).
         #[cfg(any(test, feature = "fixtures"))]
         let test_inbound_tx = tx.clone();
-        let dispatcher: RpcInboundDispatcher = Arc::new(move |ev| {
-            let _ = tx.try_send(ev);
-        });
+        let dispatcher = inbound_dispatcher(self, service, &metrics_for_bridge, tx);
         // The §8a drainer task (see the note above). Exits when `resp_tx`
         // (held by the emit closure and the bridge's denial path) is gone.
         let response_drain = tokio::spawn(drain_responses(
@@ -8302,7 +8442,12 @@ impl MeshNode {
         let pending = self.rpc_client_pending();
         let (chunks_rx, grant_rx, send_terminal) =
             pending.register_duplex_latched(call_id, target_node_id);
-        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
+        pending.bind_streams(
+            call_id,
+            route.request_stream_id,
+            route.reply_stream_id,
+            self.peer_session_id(target_node_id),
+        );
 
         let mut initial_flags = FLAG_RPC_CLIENT_STREAMING_REQUEST | FLAG_RPC_STREAMING_RESPONSE;
         let mut initial_headers: Vec<(String, Vec<u8>)> = Vec::new();
@@ -8372,6 +8517,7 @@ impl MeshNode {
         let stream = DuplexStream {
             inner,
             chunks_rx,
+            expiry: stream_expiry(opts.deadline),
             done: false,
             stream_window: Some(stream_window),
             grant_pending: 0,
@@ -8440,7 +8586,12 @@ impl MeshNode {
         // gate rejects RESPONSE frames whose from_node doesn't
         // match, so a leaked call_id alone can't spoof a reply.
         let rx = pending.register_streaming(call_id, target_node_id);
-        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
+        pending.bind_streams(
+            call_id,
+            route.request_stream_id,
+            route.reply_stream_id,
+            self.peer_session_id(target_node_id),
+        );
 
         // Build the REQUEST: STREAMING_RESPONSE flag plus optional
         // trace-context headers / propagate-trace flag, same as
@@ -8540,6 +8691,7 @@ impl MeshNode {
             self_origin,
             call_id,
             deadline_ns: opts.deadline.map(instant_to_unix_nanos).unwrap_or(0),
+            expiry: stream_expiry(opts.deadline),
             inner: rx,
             done: false,
             stream_window: Some(opts.stream_window()),
@@ -9331,7 +9483,12 @@ impl MeshNode {
                     reason: "RPC target session retired before dispatch".into(),
                 })?;
         let rx = pending.register_large(call_id, target_node_id, expected_session);
-        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
+        pending.bind_streams(
+            call_id,
+            route.request_stream_id,
+            route.reply_stream_id,
+            Some(expected_session),
+        );
 
         // Install the RAII cleanup IMMEDIATELY after registration and
         // BEFORE the publish await below (review finding 1): a future
@@ -9462,7 +9619,7 @@ impl MeshNode {
 
         // The pending entry owns all incomplete fragments, and is retired on
         // session turnover even when the caller chose no deadline: by the
-        // node's pass over every pending call (`retire_dead_unary_calls`).
+        // node's pass over every pending call (`retire_dead_calls`).
         // Checked once here because the last such pass, at shutdown, may
         // have run before this entry existed.
         if !self.rpc_session_is_live(target_node_id, expected_session) {
@@ -9638,7 +9795,7 @@ impl MeshNode {
     /// evicts the least recently used one. That cannot break a reply
     /// already in flight: an entry only records that this caller
     /// subscribed, and removing it unsubscribes nothing (see
-    /// `evict_least_recent_reply_subscription`).
+    /// `evict_least_recent_reply_subscriptions`).
     ///
     /// **Dispatcher reuse**: the reply-channel name embeds the
     /// CALLER's `self_origin`, NOT the target's, so a single
@@ -9811,9 +9968,9 @@ impl MeshNode {
         // not a global lock), which is exactly the semantics we
         // want here — the cap is a soft guard against a runaway
         // caller, not a precise invariant. Past the cap, the least
-        // recently used entry makes room (perf audit 92).
+        // recently used entries make room (perf audit 92).
         if registry.len() >= MAX_REPLY_SUBSCRIPTIONS {
-            evict_least_recent_reply_subscription(&registry);
+            evict_least_recent_reply_subscriptions(&registry, MAX_REPLY_SUBSCRIPTIONS / 16);
         }
 
         // Subscribe to our own reply channel from the target so the
@@ -10286,43 +10443,45 @@ fn next_reply_subscription_use() -> u64 {
     CLOCK.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Make room in a full reply-subscription registry by evicting its least
-/// recently used entry (perf audit 92). `false` if there was nothing to
-/// evict, or a concurrent use or removal got to that entry first.
+/// Make room in a full reply-subscription registry by evicting its `count`
+/// least recently used entries (perf audit 92). One that a concurrent call
+/// uses meanwhile stays. Finding them reads the whole registry, so a caller
+/// evicts many at a time and the next ones find room.
 ///
 /// An entry is only this caller's record that it has subscribed to its
 /// reply channel at that target. Removing it unsubscribes nothing: the
 /// target keeps us on its roster and the reply dispatcher stays, so a reply
 /// already on its way still arrives. The next call to that pair subscribes
 /// again, which the target takes as a repeat of a membership it holds.
-fn evict_least_recent_reply_subscription(
+fn evict_least_recent_reply_subscriptions(
     registry: &dashmap::DashMap<(u64, u64), ReplySubscription>,
-) -> bool {
-    let oldest = registry
+    count: usize,
+) {
+    let mut entries: Vec<(u64, (u64, u64))> = registry
         .iter()
         .map(|entry| {
-            (
-                *entry.key(),
-                entry.value().last_used.load(Ordering::Relaxed),
-            )
+            let used = entry.value().last_used.load(Ordering::Relaxed);
+            (used, *entry.key())
         })
-        .min_by_key(|(_, used)| *used);
-    let Some((key, used)) = oldest else {
-        return false;
-    };
-    registry
-        .remove_if(&key, |_, entry| {
+        .collect();
+    if count < entries.len() {
+        entries.select_nth_unstable(count);
+        entries.truncate(count);
+    }
+    for (used, key) in entries {
+        registry.remove_if(&key, |_, entry| {
             entry.last_used.load(Ordering::Relaxed) == used
-        })
-        .is_some()
+        });
+    }
 }
 
 /// The number of distinct (target_node_id, service) pairs the caller-side
-/// reply-subscription registry holds. When it is full, a new pair evicts
-/// the least recently used one ([`MeshNode::call`] used to refuse it with
+/// reply-subscription registry holds: about 2 MiB of them. A caller that
+/// cycles over more pairs than this subscribes again, a round trip, on most
+/// calls. When it is full, a new pair evicts the least recently used ones ([`MeshNode::call`] used to refuse it with
 /// [`RpcError::NoRoute`] instead, for the life of the process, since
 /// entries leave otherwise only when their peer fails).
-pub const MAX_REPLY_SUBSCRIPTIONS: usize = 1024;
+pub const MAX_REPLY_SUBSCRIPTIONS: usize = 16 * 1024;
 
 /// How many times `ensure_reply_subscription` attempts the reply-channel
 /// subscribe before giving up.
@@ -11413,7 +11572,7 @@ mod origin_cache_tests {
     /// recently used entry, where a use is a write or a cache hit, instead
     /// of refusing every new pair for the life of the process.
     #[test]
-    fn a_full_registry_evicts_its_least_recently_used_entry() {
+    fn a_full_registry_evicts_its_least_recently_used_entries() {
         use dashmap::DashMap;
         let registry: DashMap<(u64, u64), ReplySubscription> = DashMap::new();
         let h = xxhash_rust::xxh3::xxh3_64(b"svc");
@@ -11430,15 +11589,13 @@ mod origin_cache_tests {
         // Target 0 was written first but is in use; target 1 is now the
         // least recent.
         assert!(super::reply_subscription_covers(&registry, 0, h, "svc"));
-        assert!(super::evict_least_recent_reply_subscription(&registry));
-        assert_eq!(registry.len(), 7);
-        assert!(registry.contains_key(&(0, h)), "a used entry stays");
-        assert!(!registry.contains_key(&(1, h)), "the least recent goes");
-        assert!(super::evict_least_recent_reply_subscription(&registry));
-        assert!(!registry.contains_key(&(2, h)));
+        super::evict_least_recent_reply_subscriptions(&registry, 3);
+        let mut left: Vec<u64> = registry.iter().map(|e| e.key().0).collect();
+        left.sort_unstable();
+        assert_eq!(left, [0, 4, 5, 6, 7], "the three least recent go");
 
-        let empty: DashMap<(u64, u64), ReplySubscription> = DashMap::new();
-        assert!(!super::evict_least_recent_reply_subscription(&empty));
+        super::evict_least_recent_reply_subscriptions(&registry, 100);
+        assert!(registry.is_empty(), "asking for more than there is");
     }
 
     /// PERF_AUDIT §3.5 — the reply-subscription registry's hot

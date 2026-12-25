@@ -17,7 +17,7 @@
 
 use bytes::{Buf, BufMut, Bytes};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -324,8 +324,9 @@ pub enum RpcStatus {
     /// gRPC equivalent: `DEADLINE_EXCEEDED` (4).
     Timeout = 0x0003,
     /// Server's per-service queue is at `max_in_flight` capacity, or
-    /// another node-wide capacity bound refused the call (e.g. the
-    /// large-response pump budget, review finding 9).
+    /// another node-wide capacity bound refused the call, or its reply
+    /// (e.g. the large-response budget, review finding 9, whose refusal
+    /// carries [`HEADER_NRPC_HANDLER_RAN`]).
     /// gRPC equivalent: `RESOURCE_EXHAUSTED` (8).
     Backpressure = 0x0004,
     /// Caller emitted `DISPATCH_RPC_CANCEL` before the server
@@ -1295,6 +1296,11 @@ pub const HEADER_NRPC_STREAMING_CONTINUE: &[u8] = b"continue";
 /// A non-`Ok` status is also terminal, regardless of header — the
 /// stream yields the error and closes.
 pub const HEADER_NRPC_STREAMING_END: &[u8] = b"end";
+
+/// Response header on an error that stands in for a reply that could not be
+/// delivered: the handler ran, so calling again would run it again. A caller
+/// that does not know the header sees the status alone.
+pub const HEADER_NRPC_HANDLER_RAN: &str = "nrpc-handler-ran";
 
 /// Header on a streaming REQUEST that opts into flow control with
 /// the given initial credit window. Value is the ASCII decimal
@@ -2703,6 +2709,8 @@ impl RpcResponseSink {
             charge.latch_exhausted();
             return Err(RpcSinkClosed);
         }
+        // Held across the retry that a wakeup causes: see `ParkedPlace`.
+        let mut parked: Option<ParkedPlace> = None;
         loop {
             // Producer-gate closed mid-wait (§2.2): refused WITHOUT
             // latching — a retained clone cannot change the result the
@@ -2711,25 +2719,30 @@ impl RpcResponseSink {
                 return Err(RpcSinkClosed);
             }
             // 1 — byte reservation, call → caller → node.
-            let permit = match charge.registry.bytes().reserve(
-                charge.key.clone(),
-                charge.incarnation,
-                ByteDirection::Response,
-                len,
-            ) {
-                Ok(permit) => permit,
-                Err(refusal) if refusal.is_satisfiable_by_waiting() => {
-                    // Park until a release makes room — or until the
-                    // call retires (register-before-recheck, so a
-                    // concurrent wake cannot be missed).
-                    let notified = charge.registry.bytes().released.notified();
+            let reserved =
+                charge
+                    .registry
+                    .bytes()
+                    .reserve_or_park(&charge.key, charge.incarnation, len);
+            let permit = match reserved {
+                Ok(permit) => {
+                    if let Some(mut place) = parked.take() {
+                        place.used = true;
+                    }
+                    permit
+                }
+                Err(Some(place)) => {
+                    // Park until a release makes room for this item, or
+                    // until the call retires. Checked once parked, so a
+                    // retirement in between is not missed.
+                    let place = parked.insert(place);
                     if charge.registry.terminal_reason(&charge.key).is_some() {
                         return Err(RpcSinkClosed);
                     }
-                    notified.await;
+                    place.woken().await;
                     continue;
                 }
-                Err(_) => {
+                Err(None) => {
                     charge.latch_exhausted();
                     return Err(RpcSinkClosed);
                 }
@@ -3828,6 +3841,110 @@ impl ProtectedStreamOwners {
     }
 }
 
+/// A node's running PUBLIC streaming calls, so that one whose caller is gone
+/// ends. Nothing else would end it: with the session gone no CANCEL can come,
+/// a caller that set no deadline leaves none to expire, and the handler waits
+/// for input, for credit or for queue space that never arrives.
+///
+/// Protected calls are ended by the [`ProtectedCallRegistry`].
+#[derive(Default)]
+pub(crate) struct PublicStreamCalls {
+    next: std::sync::atomic::AtomicU64,
+    calls: Mutex<HashMap<u64, PublicStreamCall>>,
+}
+
+struct PublicStreamCall {
+    peer: u64,
+    session: u64,
+    request_stream: u64,
+    retire: Arc<StreamRetireSignal>,
+}
+
+impl PublicStreamCalls {
+    /// End every call whose caller's session `is_live(peer, session)` says is
+    /// gone.
+    pub(crate) fn retire_lost(&self, is_live: impl Fn(u64, u64) -> bool) {
+        // Collected first: `is_live` reads the peer table, and a call that
+        // ends takes this lock.
+        let calls: Vec<_> = self
+            .calls
+            .lock()
+            .values()
+            .map(|call| (call.peer, call.session, Arc::clone(&call.retire)))
+            .collect();
+        for (peer, session, retire) in calls {
+            if !is_live(peer, session) {
+                retire.fire(StreamTerminalReason::SessionReplaced);
+            }
+        }
+    }
+
+    /// End every call `peer` made over `request_stream` of `session`. The peer
+    /// gave up on frames it sent there and has ended all of these calls
+    /// itself; the CANCEL that said so may be among the frames.
+    pub(crate) fn retire_stream(&self, peer: u64, session: u64, request_stream: u64) {
+        for call in self.calls.lock().values() {
+            if (call.peer, call.session, call.request_stream) == (peer, session, request_stream) {
+                call.retire.fire(StreamTerminalReason::SessionReplaced);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.calls.lock().len()
+    }
+}
+
+/// Where one service's fold records its public streaming calls.
+#[derive(Clone)]
+pub(crate) struct PublicStreamOwner {
+    calls: Arc<PublicStreamCalls>,
+    request_stream: u64,
+}
+
+impl PublicStreamOwner {
+    /// `request_stream` is the stream callers send this service's requests on.
+    pub(crate) fn new(calls: Arc<PublicStreamCalls>, request_stream: u64) -> Self {
+        Self {
+            calls,
+            request_stream,
+        }
+    }
+
+    fn watch(&self, peer: u64, session: u64) -> PublicStreamWatch {
+        let id = self.calls.next.fetch_add(1, Ordering::Relaxed);
+        let retire = Arc::new(StreamRetireSignal::new());
+        self.calls.calls.lock().insert(
+            id,
+            PublicStreamCall {
+                peer,
+                session,
+                request_stream: self.request_stream,
+                retire: Arc::clone(&retire),
+            },
+        );
+        PublicStreamWatch {
+            calls: Arc::clone(&self.calls),
+            id,
+            retire,
+        }
+    }
+}
+
+/// One call's place in [`PublicStreamCalls`], given up when it is dropped.
+struct PublicStreamWatch {
+    calls: Arc<PublicStreamCalls>,
+    id: u64,
+    retire: Arc<StreamRetireSignal>,
+}
+
+impl Drop for PublicStreamWatch {
+    fn drop(&mut self) {
+        self.calls.calls.lock().remove(&self.id);
+    }
+}
+
 /// The fold-owned per-call state the supervisor removes at completion —
 /// the 1.3 form of §2.4's single removal point (the exact-incarnation
 /// registry of contract 3 lands in slice 1.4; the four-part key does the
@@ -3849,6 +3966,8 @@ struct StreamCallRegistration {
     /// gone at the same boundary as every other per-call map. `None` on
     /// the server-streaming fold (no request direction).
     senders: Option<RequestChunkSenders>,
+    /// Ends a PUBLIC call whose caller is gone. `None` for a protected one.
+    _public_watch: Option<PublicStreamWatch>,
 }
 
 impl StreamCallRegistration {
@@ -4290,22 +4409,147 @@ struct ByteState {
     per_call: HashMap<(ProtectedCallKey, u64, ByteDirection), usize>,
     per_caller: HashMap<EntityId, usize>,
     node: usize,
+    /// Senders whose own call's or caller's budget is full. Only a release by
+    /// the same caller can make room for them.
+    parked_on_caller: HashMap<EntityId, BTreeMap<u64, ParkedSend>>,
+    /// Senders the node's budget had no room for. Any release may.
+    parked_on_node: BTreeMap<u64, ParkedSend>,
+    next_parked: u64,
+}
+
+/// A `send_wait` waiting for room to queue one response item.
+struct ParkedSend {
+    key: ProtectedCallKey,
+    incarnation: u64,
+    len: usize,
+    wake: Arc<Notify>,
+}
+
+impl ByteState {
+    /// Why `len` more bytes do not fit, checked call → caller → node, or
+    /// `None` when they do. `extra` is what each level has been promised
+    /// already.
+    fn refusal(
+        &self,
+        limits: &ByteLimits,
+        slot: &(ProtectedCallKey, u64, ByteDirection),
+        len: usize,
+        extra: (usize, usize, usize),
+    ) -> Option<ByteRefusal> {
+        let call = self.per_call.get(slot).copied().unwrap_or(0);
+        let caller = self.per_caller.get(&slot.0.caller).copied().unwrap_or(0);
+        for (held, promised, limit, full) in [
+            (call, extra.0, limits.per_call, ByteRefusal::CallBudgetFull),
+            (
+                caller,
+                extra.1,
+                limits.per_caller,
+                ByteRefusal::CallerBudgetFull,
+            ),
+            (
+                self.node,
+                extra.2,
+                limits.per_node,
+                ByteRefusal::NodeBudgetFull,
+            ),
+        ] {
+            let Some(next) = held
+                .checked_add(promised)
+                .and_then(|held| held.checked_add(len))
+            else {
+                return Some(ByteRefusal::Overflow);
+            };
+            if next > limit {
+                return Some(full);
+            }
+        }
+        None
+    }
+
+    /// Wake the parked senders that now fit together, oldest first, after room
+    /// was made on `caller`'s budget and the node's. The rest stay asleep.
+    fn wake_fitting(&mut self, limits: &ByteLimits, caller: &EntityId) {
+        let mut calls: HashMap<(ProtectedCallKey, u64), usize> = HashMap::new();
+        let mut callers: HashMap<EntityId, usize> = HashMap::new();
+        let mut node = 0;
+        let mut woken = Vec::new();
+        let on_caller = self.parked_on_caller.get(caller).into_iter().flatten();
+        for (id, parked) in on_caller.chain(&self.parked_on_node) {
+            if self.node + node >= limits.per_node {
+                break;
+            }
+            let call = (parked.key.clone(), parked.incarnation);
+            let extra = (
+                calls.get(&call).copied().unwrap_or(0),
+                callers.get(&parked.key.caller).copied().unwrap_or(0),
+                node,
+            );
+            let slot = (call.0.clone(), call.1, ByteDirection::Response);
+            if self.refusal(limits, &slot, parked.len, extra).is_none() {
+                *callers.entry(parked.key.caller.clone()).or_default() += parked.len;
+                *calls.entry(call).or_default() += parked.len;
+                node += parked.len;
+                woken.push((parked.key.caller.clone(), *id));
+            }
+        }
+        for (caller, id) in woken {
+            if let Some(parked) = self.unpark(&caller, id) {
+                parked.wake.notify_one();
+            }
+        }
+    }
+
+    /// Take a sender out of wherever it is parked: `None` if it was woken.
+    fn unpark(&mut self, caller: &EntityId, id: u64) -> Option<ParkedSend> {
+        if let Some(parked) = self.parked_on_node.remove(&id) {
+            return Some(parked);
+        }
+        let of_caller = self.parked_on_caller.get_mut(caller)?;
+        let parked = of_caller.remove(&id);
+        if of_caller.is_empty() {
+            self.parked_on_caller.remove(caller);
+        }
+        parked
+    }
+}
+
+/// A sender's place among the parked ones ([`ByteBudgets::reserve_or_park`]).
+///
+/// A wakeup stands for room set aside, so a sender that was woken and then did
+/// not use it (its call ended, its future was dropped) passes it on.
+struct ParkedPlace {
+    budgets: Arc<ByteBudgets>,
+    caller: EntityId,
+    id: u64,
+    wake: Arc<Notify>,
+    used: bool,
+}
+
+impl ParkedPlace {
+    async fn woken(&self) {
+        self.wake.notified().await;
+    }
+}
+
+impl Drop for ParkedPlace {
+    fn drop(&mut self) {
+        let mut state = self.budgets.state.lock();
+        if state.unpark(&self.caller, self.id).is_none() && !self.used {
+            state.wake_fitting(&self.budgets.limits, &self.caller);
+        }
+    }
 }
 
 /// The three-level byte budget of §2.7 (the model's `ByteBudgets`).
 ///
-/// Reservation is a short locked reservation that checks before it
-/// increments, in the documented order call → caller → node, rolling back
-/// everything it already acquired on a later refusal. `fetch_add` followed
+/// Reservation is a short locked reservation that checks every level, in the
+/// documented order call → caller → node, before it increments any. `fetch_add` followed
 /// by a check is explicitly not a hard bound: two racing producers would
 /// both observe an under-limit total after both had already published
 /// their increments.
 pub struct ByteBudgets {
     limits: ByteLimits,
     state: Mutex<ByteState>,
-    /// Wakes producers parked in `send_wait` on a full budget: any release
-    /// (or the owning call's retirement) makes them retry.
-    released: Notify,
     unsettled_drops: std::sync::atomic::AtomicUsize,
 }
 
@@ -4316,7 +4560,6 @@ impl ByteBudgets {
         Ok(Arc::new(Self {
             limits,
             state: Mutex::new(ByteState::default()),
-            released: Notify::new(),
             unsettled_drops: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
@@ -4339,9 +4582,9 @@ impl ByteBudgets {
         Ok(())
     }
 
-    /// Reserve `len` bytes for one item. Order: call → caller → node, each
-    /// level checked before it is incremented, each acquired level rolled
-    /// back if a later one refuses.
+    /// Reserve `len` bytes for one item. Every level is checked, in the order
+    /// call → caller → node, before any is charged, so a refusal leaves them
+    /// all as they were.
     pub fn reserve(
         self: &Arc<Self>,
         key: ProtectedCallKey,
@@ -4350,67 +4593,114 @@ impl ByteBudgets {
         len: usize,
     ) -> Result<ItemPermit, ByteRefusal> {
         self.validate_item(len)?;
-        let mut state = self.state.lock();
+        self.reserve_locked(&mut self.state.lock(), key, incarnation, direction, len)
+    }
 
-        // 1 — per call, per direction.
-        let call_slot = (key.clone(), incarnation, direction);
-        let call_cur = state.per_call.get(&call_slot).copied().unwrap_or(0);
-        let call_next = call_cur.checked_add(len).ok_or(ByteRefusal::Overflow)?;
-        if call_next > self.limits.per_call {
-            return Err(ByteRefusal::CallBudgetFull);
+    fn reserve_locked(
+        self: &Arc<Self>,
+        state: &mut ByteState,
+        key: ProtectedCallKey,
+        incarnation: u64,
+        direction: ByteDirection,
+        len: usize,
+    ) -> Result<ItemPermit, ByteRefusal> {
+        let slot = (key, incarnation, direction);
+        if let Some(refusal) = state.refusal(&self.limits, &slot, len, (0, 0, 0)) {
+            return Err(refusal);
         }
-        state.per_call.insert(call_slot, call_next);
-
-        // 2 — per caller. On refusal, undo (1).
-        let caller_cur = state.per_caller.get(&key.caller).copied().unwrap_or(0);
-        let caller_next = match caller_cur.checked_add(len) {
-            Some(next) if next <= self.limits.per_caller => next,
-            Some(_) => {
-                state
-                    .per_call
-                    .insert((key.clone(), incarnation, direction), call_cur);
-                return Err(ByteRefusal::CallerBudgetFull);
-            }
-            None => {
-                state
-                    .per_call
-                    .insert((key.clone(), incarnation, direction), call_cur);
-                return Err(ByteRefusal::Overflow);
-            }
-        };
-        state.per_caller.insert(key.caller.clone(), caller_next);
-
-        // 3 — per node. On refusal, undo (2) and (1).
-        let node_next = match state.node.checked_add(len) {
-            Some(next) if next <= self.limits.per_node => next,
-            Some(_) => {
-                state.per_caller.insert(key.caller.clone(), caller_cur);
-                state
-                    .per_call
-                    .insert((key.clone(), incarnation, direction), call_cur);
-                return Err(ByteRefusal::NodeBudgetFull);
-            }
-            None => {
-                state.per_caller.insert(key.caller.clone(), caller_cur);
-                state
-                    .per_call
-                    .insert((key.clone(), incarnation, direction), call_cur);
-                return Err(ByteRefusal::Overflow);
-            }
-        };
-        state.node = node_next;
-        drop(state);
-
+        *state.per_caller.entry(slot.0.caller.clone()).or_default() += len;
+        *state.per_call.entry(slot.clone()).or_default() += len;
+        state.node += len;
         Ok(ItemPermit {
             budgets: Arc::clone(self),
             charge: ByteCharge {
-                key,
+                key: slot.0,
                 incarnation,
                 direction,
                 len,
             },
             settled: false,
         })
+    }
+
+    /// [`Self::reserve`] for one response item, or a place among the parked
+    /// senders when only waiting can help. `Err(None)`: waiting cannot.
+    fn reserve_or_park(
+        self: &Arc<Self>,
+        key: &ProtectedCallKey,
+        incarnation: u64,
+        len: usize,
+    ) -> Result<ItemPermit, Option<ParkedPlace>> {
+        self.validate_item(len).map_err(|_| None)?;
+        let mut state = self.state.lock();
+        let refusal = match self.reserve_locked(
+            &mut state,
+            key.clone(),
+            incarnation,
+            ByteDirection::Response,
+            len,
+        ) {
+            Ok(permit) => return Ok(permit),
+            Err(refusal) if refusal.is_satisfiable_by_waiting() => refusal,
+            Err(_) => return Err(None),
+        };
+        // Under the same lock as the refusal, so no release falls between.
+        let id = state.next_parked;
+        state.next_parked += 1;
+        let wake = Arc::new(Notify::new());
+        let parked = ParkedSend {
+            key: key.clone(),
+            incarnation,
+            len,
+            wake: Arc::clone(&wake),
+        };
+        if refusal == ByteRefusal::NodeBudgetFull {
+            state.parked_on_node.insert(id, parked);
+        } else {
+            state
+                .parked_on_caller
+                .entry(key.caller.clone())
+                .or_default()
+                .insert(id, parked);
+        }
+        drop(state);
+        Err(Some(ParkedPlace {
+            budgets: Arc::clone(self),
+            caller: key.caller.clone(),
+            id,
+            wake,
+            used: false,
+        }))
+    }
+
+    /// Wake the parked senders of one call, which is over.
+    fn wake_call(&self, key: &ProtectedCallKey, incarnation: u64) {
+        let mut state = self.state.lock();
+        let on_caller = state.parked_on_caller.get(&key.caller);
+        let ended: Vec<u64> = on_caller
+            .into_iter()
+            .flatten()
+            .chain(&state.parked_on_node)
+            .filter(|(_, parked)| parked.incarnation == incarnation && parked.key == *key)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ended {
+            if let Some(parked) = state.unpark(&key.caller, id) {
+                parked.wake.notify_one();
+            }
+        }
+    }
+
+    /// How many senders are parked.
+    #[cfg(test)]
+    fn parked(&self) -> usize {
+        let state = self.state.lock();
+        state.parked_on_node.len()
+            + state
+                .parked_on_caller
+                .values()
+                .map(BTreeMap::len)
+                .sum::<usize>()
     }
 
     /// Aggregate bytes charged to the node.
@@ -4488,9 +4778,7 @@ impl ByteBudgets {
             .node
             .checked_sub(charge.len)
             .expect("byte permit released twice against the node budget");
-        drop(state);
-        // A released reservation may satisfy a parked `send_wait`.
-        self.released.notify_waiters();
+        state.wake_fitting(&self.limits, &charge.key.caller);
     }
 }
 
@@ -5786,7 +6074,7 @@ impl ProtectedCallRegistry {
         }
         // Wake `send_wait` producers parked on a full budget — retirement
         // is the interruption §2.7 requires of every satisfiable wait.
-        self.bytes.released.notify_waiters();
+        self.bytes.wake_call(key, incarnation);
         signal.fire(reason.clone());
         if let Some(hook) = on_retire {
             hook(reason);
@@ -5857,6 +6145,7 @@ impl ProtectedCallRegistry {
             }
         }
         drop(inner);
+        self.bytes.wake_call(key, incarnation);
         #[cfg(any(test, feature = "fixtures"))]
         {
             *self
@@ -6369,8 +6658,9 @@ fn supervised_handler_result(
 /// `deadline` is `(monotonic end, expiry reason)` — `Timeout` for a
 /// §2.1 `Deadline` bound, `CredentialExpired` for the `Credential`
 /// clamp. `retire`/`gate` are `Some` for PROTECTED records (the §2.2
-/// supervisor contract) and `None` for public calls, whose documented
-/// behavior is preserved apart from the shared Q3 repairs (C6 nonzero
+/// supervisor contract). A public call has no `gate`, and its `retire`
+/// fires only when its caller is gone ([`PublicStreamCalls`]); its documented
+/// behavior is otherwise preserved apart from the shared Q3 repairs (C6 nonzero
 /// `deadline_ns` enforcement, C7 `Timeout` classification — the latter
 /// rides `cancel_wins == false` + the `Timeout` reason). `cancel_wins`
 /// keeps the PUBLIC fold's documented CANCEL-wins terminal override;
@@ -6932,6 +7222,9 @@ pub struct RpcServerStreamingFold {
     /// `streaming_chunks_emitted_total` from the pump task on
     /// every chunk.
     metrics: Option<Arc<crate::adapter::net::mesh_rpc_metrics::ServiceMetricsAtomic>>,
+    /// Where this fold's public calls are recorded, so that one whose caller
+    /// is gone ends. `None` in tests that drive a fold without a mesh.
+    public_calls: Option<PublicStreamOwner>,
 }
 
 impl RpcServerStreamingFold {
@@ -6953,7 +7246,14 @@ impl RpcServerStreamingFold {
             flow_control: Arc::new(Mutex::new(HashMap::new())),
             protected_calls: ProtectedStreamOwners::new(),
             metrics: None,
+            public_calls: None,
         }
+    }
+
+    /// Record public calls with the node, which ends one whose caller is gone.
+    pub(crate) fn with_public_calls(mut self, owner: PublicStreamOwner) -> Self {
+        self.public_calls = Some(owner);
+        self
     }
 
     /// Attach a per-service metrics handle. Hooks the spawned
@@ -7177,6 +7477,7 @@ impl RpcServerStreamingFold {
                 protected: self.protected_calls.clone(),
                 registry: call_ref,
                 senders: None,
+                _public_watch: None,
             },
         ));
         Ok(call)
@@ -7347,7 +7648,8 @@ impl RpcServerStreamingFold {
                 // enforced (C6) with a `Timeout` terminal (C7);
                 // `deadline_ns == 0` keeps meaning "no deadline"; the
                 // documented CANCEL-wins terminal override is preserved;
-                // and there is no §2.2 retire signal / producer gate —
+                // there is no producer gate, and the retire signal fires
+                // only when the caller is gone (`PublicStreamCalls`) —
                 // public calls retain their documented outstanding-call
                 // and lossy-sink behavior (Q3 / C9).
                 let deadline = (deadline_ns != 0).then(|| {
@@ -7361,13 +7663,17 @@ impl RpcServerStreamingFold {
                         StreamTerminalReason::Timeout,
                     )
                 });
+                let public_watch = self
+                    .public_calls
+                    .as_ref()
+                    .map(|owner| owner.watch(from_node, self.session_id));
                 tokio::spawn(run_stream_call_supervisor(
                     Arc::new(Mutex::new(StreamCallRecord::new_server_streaming())),
                     SupervisedHandler::ServerStreaming(handler, ctx),
                     metrics,
                     flow_sem,
                     None,
-                    None,
+                    public_watch.as_ref().map(|w| Arc::clone(&w.retire)),
                     deadline,
                     true,
                     emit,
@@ -7379,6 +7685,7 @@ impl RpcServerStreamingFold {
                         protected: self.protected_calls.clone(),
                         registry: None,
                         senders: None,
+                        _public_watch: public_watch,
                     },
                 ));
             }
@@ -7742,6 +8049,9 @@ pub struct RpcStreamingRequestFold {
     /// would gain request-side counters (e.g.
     /// `streaming_request_chunks_dropped_total`) in a follow-up.
     metrics: Option<Arc<crate::adapter::net::mesh_rpc_metrics::ServiceMetricsAtomic>>,
+    /// Where this fold's public calls are recorded, so that one whose caller
+    /// is gone ends. `None` in tests that drive a fold without a mesh.
+    public_calls: Option<PublicStreamOwner>,
 }
 
 impl RpcStreamingRequestFold {
@@ -7762,7 +8072,14 @@ impl RpcStreamingRequestFold {
             senders: Arc::new(Mutex::new(HashMap::new())),
             protected_calls: ProtectedStreamOwners::new(),
             metrics: None,
+            public_calls: None,
         }
+    }
+
+    /// Record public calls with the node, which ends one whose caller is gone.
+    pub(crate) fn with_public_calls(mut self, owner: PublicStreamOwner) -> Self {
+        self.public_calls = Some(owner);
+        self
     }
 
     /// Attach the request-direction grant emitter. Hands every
@@ -8027,6 +8344,10 @@ impl RpcStreamingRequestFold {
                 let cancel_probe = cancellation.clone();
                 let cancel_for_deadline = cancellation.clone();
                 let metrics = self.metrics.clone();
+                let public_watch = self
+                    .public_calls
+                    .as_ref()
+                    .map(|owner| owner.watch(from_node, self.session_id));
                 tokio::spawn(async move {
                     if let Some(m) = metrics.as_ref() {
                         m.handler_invocations_total
@@ -8051,44 +8372,64 @@ impl RpcStreamingRequestFold {
                     // cancel signal from a caller CANCEL (which keeps
                     // its documented CANCEL-wins override).
                     let mut deadline_expired: Option<String> = None;
-                    let outcome = if deadline_ns > 0 {
-                        let now_ns = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos() as u64)
-                            .unwrap_or(0);
-                        let remaining = deadline_ns.saturating_sub(now_ns);
-                        if remaining == 0 {
-                            if !cancel_for_deadline.is_cancelled() {
-                                deadline_expired = Some(
+                    let mut caller_gone: Option<StreamTerminalReason> = None;
+                    let run = async {
+                        if deadline_ns > 0 {
+                            let now_ns = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos() as u64)
+                                .unwrap_or(0);
+                            let remaining = deadline_ns.saturating_sub(now_ns);
+                            if remaining == 0 {
+                                if !cancel_for_deadline.is_cancelled() {
+                                    deadline_expired = Some(
+                                        "handler deadline_ns already expired at spawn".to_string(),
+                                    );
+                                }
+                                cancel_for_deadline.cancel();
+                                Ok(Err(RpcHandlerError::Internal(
                                     "handler deadline_ns already expired at spawn".to_string(),
-                                );
-                            }
-                            cancel_for_deadline.cancel();
-                            Ok(Err(RpcHandlerError::Internal(
-                                "handler deadline_ns already expired at spawn".to_string(),
-                            )))
-                        } else {
-                            match tokio::time::timeout(
-                                std::time::Duration::from_nanos(remaining),
-                                call_fut,
-                            )
-                            .await
-                            {
-                                Ok(o) => o,
-                                Err(_) => {
-                                    if !cancel_for_deadline.is_cancelled() {
-                                        deadline_expired =
-                                            Some("handler deadline_ns exceeded".to_string());
+                                )))
+                            } else {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_nanos(remaining),
+                                    call_fut,
+                                )
+                                .await
+                                {
+                                    Ok(o) => o,
+                                    Err(_) => {
+                                        if !cancel_for_deadline.is_cancelled() {
+                                            deadline_expired =
+                                                Some("handler deadline_ns exceeded".to_string());
+                                        }
+                                        cancel_for_deadline.cancel();
+                                        Ok(Err(RpcHandlerError::Internal(
+                                            "handler deadline_ns exceeded".to_string(),
+                                        )))
                                     }
-                                    cancel_for_deadline.cancel();
-                                    Ok(Err(RpcHandlerError::Internal(
-                                        "handler deadline_ns exceeded".to_string(),
-                                    )))
                                 }
                             }
+                        } else {
+                            call_fut.await
                         }
-                    } else {
-                        call_fut.await
+                    };
+                    let gone = async {
+                        match public_watch.as_ref() {
+                            Some(watch) => watch.retire.wait().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let outcome = tokio::select! {
+                        biased;
+                        reason = gone => {
+                            caller_gone = Some(reason);
+                            cancel_probe.cancel();
+                            Ok(Err(RpcHandlerError::Internal(
+                                "the caller's session is gone".to_string(),
+                            )))
+                        }
+                        outcome = run => outcome,
                     };
                     if let Some(m) = metrics.as_ref() {
                         m.handler_in_flight
@@ -8104,7 +8445,9 @@ impl RpcStreamingRequestFold {
                     // handler's terminal with Cancelled. C7 (Q3): a
                     // deadline expiry that no caller CANCEL preceded is
                     // typed `Timeout`.
-                    let terminal = if let Some(message) = deadline_expired {
+                    let terminal = if let Some(reason) = caller_gone {
+                        stream_terminal_payload(&reason)
+                    } else if let Some(message) = deadline_expired {
                         RpcResponsePayload {
                             status: RpcStatus::Timeout,
                             headers: vec![],
@@ -8324,6 +8667,7 @@ impl RpcStreamingRequestFold {
                     protected: self.protected_calls.clone(),
                     registry: Some(ref_for_call.clone()),
                     senders: Some(self.senders.clone()),
+                    _public_watch: None,
                 },
                 armed: true,
             });
@@ -8455,6 +8799,7 @@ impl RpcStreamingRequestFold {
                 protected: self.protected_calls.clone(),
                 registry: call_ref,
                 senders: Some(self.senders.clone()),
+                _public_watch: None,
             },
         ));
         // S2R (F-S2R-2): ownership transferred to the supervisor — its
@@ -8531,6 +8876,9 @@ pub struct RpcDuplexFold {
     /// `ServeHandle::drop` retires exactly these (Q3).
     protected_calls: ProtectedStreamOwners,
     metrics: Option<Arc<crate::adapter::net::mesh_rpc_metrics::ServiceMetricsAtomic>>,
+    /// Where this fold's public calls are recorded, so that one whose caller
+    /// is gone ends. `None` in tests that drive a fold without a mesh.
+    public_calls: Option<PublicStreamOwner>,
 }
 
 impl RpcDuplexFold {
@@ -8549,7 +8897,14 @@ impl RpcDuplexFold {
             flow_control: Arc::new(Mutex::new(HashMap::new())),
             protected_calls: ProtectedStreamOwners::new(),
             metrics: None,
+            public_calls: None,
         }
+    }
+
+    /// Record public calls with the node, which ends one whose caller is gone.
+    pub(crate) fn with_public_calls(mut self, owner: PublicStreamOwner) -> Self {
+        self.public_calls = Some(owner);
+        self
     }
 
     /// Attach the request-direction grant emitter. See
@@ -8815,8 +9170,8 @@ impl RpcDuplexFold {
                 // parked on credit the caller never sends. Public policy is
                 // the SS fold's: a nonzero `deadline_ns` is enforced (C6)
                 // with a `Timeout` terminal (C7), `0` means no deadline, a
-                // caller CANCEL wins, and there is no retire signal or
-                // producer gate. The supervisor's completion removes every
+                // caller CANCEL wins, there is no producer gate, and the
+                // retire signal fires only when the caller is gone. The supervisor's completion removes every
                 // per-call map entry, the response window included (RPC-08).
                 let deadline = (deadline_ns != 0).then(|| {
                     let now_ns = std::time::SystemTime::now()
@@ -8829,13 +9184,17 @@ impl RpcDuplexFold {
                         StreamTerminalReason::Timeout,
                     )
                 });
+                let public_watch = self
+                    .public_calls
+                    .as_ref()
+                    .map(|owner| owner.watch(from_node, self.session_id));
                 tokio::spawn(run_stream_call_supervisor(
                     Arc::new(Mutex::new(StreamCallRecord::new_duplex())),
                     SupervisedHandler::Duplex(self.handler.clone(), ctx, request_stream),
                     self.metrics.clone(),
                     flow_sem,
                     None,
-                    None,
+                    public_watch.as_ref().map(|w| Arc::clone(&w.retire)),
                     deadline,
                     true,
                     self.emit.clone(),
@@ -8847,6 +9206,7 @@ impl RpcDuplexFold {
                         protected: self.protected_calls.clone(),
                         registry: None,
                         senders: Some(self.senders.clone()),
+                        _public_watch: public_watch,
                     },
                 ));
             }
@@ -9044,6 +9404,7 @@ impl RpcDuplexFold {
                     protected: self.protected_calls.clone(),
                     registry: Some(ref_for_call.clone()),
                     senders: Some(self.senders.clone()),
+                    _public_watch: None,
                 },
                 armed: true,
             });
@@ -9170,6 +9531,7 @@ impl RpcDuplexFold {
                 protected: self.protected_calls.clone(),
                 registry: call_ref,
                 senders: Some(self.senders.clone()),
+                _public_watch: None,
             },
         ));
         // S2R (F-S2R-2): ownership transferred to the supervisor — its
@@ -9337,7 +9699,8 @@ fn has_marker(resp: &RpcResponsePayload, marker: &str) -> bool {
 }
 
 /// `true` when `resp` says the connection lost the call
-/// ([`RpcClientPending::fail_stream`], [`RpcClientPending::fail_quiet`]).
+/// ([`RpcClientPending::fail_stream`], [`RpcClientPending::fail_quiet`],
+/// [`RpcClientPending::fail_lost_sessions`]).
 pub(crate) fn is_connection_lost(resp: &RpcResponsePayload) -> bool {
     has_marker(resp, CONNECTION_LOST_MARKER)
 }
@@ -9427,9 +9790,18 @@ pub struct RpcClientPending {
     /// (loopback tests + paths with no session).
     senders: dashmap::DashMap<u64, (super::super::behavior::placement::NodeId, PendingEntry)>,
     fragment_bytes: Arc<std::sync::atomic::AtomicUsize>,
-    /// `(request stream, reply stream)` of each call, for
-    /// [`Self::fail_stream`]. An entry can outlive its call for a while.
-    streams: dashmap::DashMap<u64, (u64, u64)>,
+    /// What each call rides, for [`Self::fail_stream`] and
+    /// [`Self::fail_lost_sessions`]. An entry can outlive its call for a
+    /// while.
+    streams: dashmap::DashMap<u64, CallStreams>,
+}
+
+/// The streams a call's frames ride, and the session those streams are on.
+struct CallStreams {
+    request: u64,
+    reply: u64,
+    /// `None` when there was no session to send on.
+    session: Option<u64>,
 }
 
 /// How many entries of ended calls [`RpcClientPending::streams`] may keep
@@ -9450,13 +9822,26 @@ impl RpcClientPending {
         }
     }
 
-    /// Record which streams `call_id`'s frames ride. Call it after registering
-    /// the call and before sending the request.
-    pub(crate) fn bind_streams(&self, call_id: u64, request: u64, reply: u64) {
+    /// Record which streams `call_id`'s frames ride, on which session. Call it
+    /// after registering the call and before sending the request.
+    pub(crate) fn bind_streams(
+        &self,
+        call_id: u64,
+        request: u64,
+        reply: u64,
+        session: Option<u64>,
+    ) {
         if self.streams.len() >= 2 * self.senders.len() + ENDED_STREAMS_KEPT {
             self.streams.retain(|id, _| self.senders.contains_key(id));
         }
-        self.streams.insert(call_id, (request, reply));
+        self.streams.insert(
+            call_id,
+            CallStreams {
+                request,
+                reply,
+                session,
+            },
+        );
     }
 
     /// End every call to `node` that rides `stream_id`: frames on it were
@@ -9466,10 +9851,7 @@ impl RpcClientPending {
         let calls: Vec<u64> = self
             .streams
             .iter()
-            .filter(|entry| {
-                let (request, reply) = *entry.value();
-                request == stream_id || reply == stream_id
-            })
+            .filter(|entry| entry.value().request == stream_id || entry.value().reply == stream_id)
             .map(|entry| *entry.key())
             .collect();
         for call_id in calls {
@@ -9493,6 +9875,33 @@ impl RpcClientPending {
             };
             if is_quiet(node) {
                 self.lose(call_id, node, "the provider stopped answering");
+            }
+        }
+    }
+
+    /// End every streaming call whose session `is_live(node, session)` says is
+    /// gone. The provider files a call under the session it arrived on, so
+    /// after a replacement neither side's frames reach the other's call, and a
+    /// provider that restarted never knew of it. A caller that waits for the
+    /// next item, or in `finish` without a deadline, would wait forever.
+    ///
+    /// Unary calls have [`Self::retire_unary`].
+    pub(crate) fn fail_lost_sessions(&self, is_live: impl Fn(u64, u64) -> bool) {
+        // Collected first, as in `fail_quiet`.
+        let calls: Vec<(u64, Option<u64>)> = self
+            .streams
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().session))
+            .collect();
+        for (call_id, session) in calls {
+            let Some(node) = self.senders.get(&call_id).and_then(|entry| {
+                let (node, call) = entry.value();
+                (!matches!(call, PendingEntry::Unary { .. })).then_some(*node)
+            }) else {
+                continue;
+            };
+            if !session.is_some_and(|session| is_live(node, session)) {
+                self.lose(call_id, node, "the session the call was opened on is gone");
             }
         }
     }
@@ -11195,6 +11604,7 @@ mod tests {
             protected: ProtectedStreamOwners::new(),
             registry: None,
             senders: None,
+            _public_watch: None,
         };
         (record, flow_sem, gate, registration)
     }
@@ -12901,6 +13311,7 @@ mod tests {
             protected: ProtectedStreamOwners::new(),
             registry: None,
             senders: None,
+            _public_watch: None,
         };
         registration.complete_owning(Some(&own));
         assert!(flow_control.lock().contains_key(&key));
@@ -13600,6 +14011,70 @@ mod tests {
             entry: RedexEntry::new_heap(0, 0, buf.len() as u32, 0, 0),
             payload: bytes::Bytes::from(buf),
         }
+    }
+
+    /// A streaming call does not outlive the session it was opened on, though
+    /// its provider is heard from on a new one: neither side's frames reach
+    /// the other's call any more. Failure-mode audit issue 116.
+    #[test]
+    fn a_replaced_session_ends_the_streaming_calls_opened_on_it() {
+        const PROVIDER: u64 = 0x42;
+        const OLD: u64 = 1;
+        const NEW: u64 = 2;
+        let pending = RpcClientPending::new();
+        let mut download = pending.register_streaming(1, PROVIDER);
+        pending.bind_streams(1, 10, 11, Some(OLD));
+        let (mut duplex, _grants, sending) = pending.register_duplex_latched(2, PROVIDER);
+        pending.bind_streams(2, 10, 11, Some(OLD));
+        let (mut upload, _grants2, _) = pending.register_client_streaming_latched(3, PROVIDER);
+        pending.bind_streams(3, 10, 11, Some(OLD));
+        let mut successor = pending.register_streaming(4, PROVIDER);
+        pending.bind_streams(4, 10, 11, Some(NEW));
+
+        pending.fail_lost_sessions(|node, session| node == PROVIDER && session == OLD);
+        assert!(download.try_recv().is_err(), "its session is live");
+        assert!(matches!(
+            successor.try_recv(),
+            Ok(StreamItem::Error(resp)) if is_connection_lost(&resp)
+        ));
+
+        pending.fail_lost_sessions(|node, session| node == PROVIDER && session == NEW);
+        for stream in [&mut download, &mut duplex] {
+            assert!(matches!(
+                stream.try_recv(),
+                Ok(StreamItem::Error(resp)) if is_connection_lost(&resp)
+            ));
+        }
+        assert!(sending.get().is_some_and(is_connection_lost));
+        assert!(is_connection_lost(&upload.try_recv().expect("terminal")));
+        assert_eq!(pending.retained_for_test(), (0, 0));
+    }
+
+    /// A public call ends when its caller's session does, or when the caller
+    /// gave up on the stream that carried its frames, and only then. Failure-
+    /// mode audit issue 117.
+    #[test]
+    fn public_streams_end_with_their_session_or_request_stream() {
+        let calls = Arc::new(PublicStreamCalls::default());
+        let echo = PublicStreamOwner::new(Arc::clone(&calls), 10);
+        let other = PublicStreamOwner::new(Arc::clone(&calls), 20);
+        let gone = echo.watch(1, 100);
+        let reset = echo.watch(2, 200);
+        let other_service = other.watch(2, 200);
+        calls.retire_lost(|peer, session| (peer, session) == (2, 200));
+        calls.retire_stream(2, 200, 10);
+        assert_eq!(
+            gone.retire.taken(),
+            Some(StreamTerminalReason::SessionReplaced)
+        );
+        assert_eq!(
+            reset.retire.taken(),
+            Some(StreamTerminalReason::SessionReplaced)
+        );
+        assert_eq!(other_service.retire.taken(), None);
+        assert_eq!(calls.len(), 3);
+        drop((gone, reset, other_service));
+        assert_eq!(calls.len(), 0);
     }
 
     /// Happy path: register a call, drive the matching RESPONSE
@@ -15135,9 +15610,8 @@ mod tests {
     /// (which pins the caller-level leg), and the production twin of the S0
     /// model's `node_refusal_rolls_back_call_and_caller_reservations`.
     ///
-    /// Red witness (the S1_R brief Appendix inverse): **A3** (both counter
-    /// restorations deleted from [`ByteBudgets::reserve`]'s `NodeBudgetFull`
-    /// arm) reddens both exact-value asserts below.
+    /// RED against charging the call and the caller before the node's budget is
+    /// checked: both exact-value asserts below.
     #[test]
     fn node_budget_refusal_rolls_back_call_and_caller_reservations() {
         // Node-binding budgets: the node is the scarcest scope.
@@ -15193,6 +15667,64 @@ mod tests {
         a_first.release();
         assert_eq!(budgets.node_bytes(), 0);
         assert_eq!(budgets.unsettled_drops(), 0);
+    }
+
+    /// A release wakes the parked senders it makes room for, and no others; one
+    /// that does not use its turn passes it on. Failure-mode audit issue 206.
+    #[test]
+    fn a_release_wakes_only_the_senders_it_makes_room_for() {
+        use futures::FutureExt;
+        let budgets = ByteBudgets::new(ByteLimits {
+            per_call: 4,
+            per_caller: 6,
+            per_node: 10,
+        })
+        .expect("valid limits");
+        let key = |caller: u8, call_id| ProtectedCallKey {
+            caller: EntityId::from_bytes([caller; 32]),
+            call_id,
+        };
+        let hold = |caller, call_id, len| {
+            budgets
+                .reserve(key(caller, call_id), 1, ByteDirection::Response, len)
+                .expect("fits")
+        };
+        let park =
+            |caller, call_id, len| match budgets.reserve_or_park(&key(caller, call_id), 1, len) {
+                Err(Some(place)) => place,
+                _ => panic!("must have to wait"),
+            };
+        let awake = |place: &ParkedPlace| place.woken().now_or_never().is_some();
+
+        let (first, second, other) = (hold(1, 1, 3), hold(1, 2, 3), hold(2, 1, 1));
+        let (a, b) = (park(1, 3, 3), park(1, 4, 3));
+        other.release();
+        assert!(!awake(&a) && !awake(&b), "another caller's release");
+        first.release();
+        assert!(awake(&a), "the oldest that fits");
+        assert!(!awake(&b), "there is room for one");
+        drop(a);
+        assert!(awake(&b), "the unused turn is passed on");
+        let mut b = b;
+        b.used = true;
+        let taken = hold(1, 4, 3);
+        drop(b);
+
+        // The node is full: anybody's release helps, as far as it goes.
+        let node = hold(2, 1, 4);
+        let (c, d) = (park(3, 1, 2), park(4, 1, 1));
+        second.release();
+        assert!(awake(&c) && awake(&d), "both fit in the three released");
+        drop((c, d));
+        let e = park(5, 1, 4);
+        budgets.wake_call(&key(5, 1), 1);
+        assert!(awake(&e), "its call is over");
+        drop(e);
+        assert_eq!(budgets.parked(), 0);
+        for held in [taken, node] {
+            held.release();
+        }
+        assert_eq!(budgets.node_bytes(), 0);
     }
 
     /// S1_R Row 6 (F-6's Main ruling) — [`ItemPermit::transfer`]'s handoff

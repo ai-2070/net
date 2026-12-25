@@ -48,7 +48,7 @@ The `status=0x4001` value for a server error is inside `re.Message`, not a field
 
 ### Sentinels and `errors.Is`
 
-The binding exports 49 sentinel errors. The returned error wraps the sentinel with
+The binding exports 50 sentinel errors. The returned error wraps the sentinel with
 context, so `==` will not match — use `errors.Is`:
 
 ```go
@@ -64,6 +64,13 @@ if errors.Is(err, net.ErrBackpressure) {
 **Mesh and streams:** `ErrMeshInit`, `ErrMeshHandshake`, `ErrMeshTransport`,
 `ErrNotConnected`, `ErrStreamEnded`, `ErrStreamTimeout`, `ErrChannel`,
 `ErrChannelAuth`.
+
+**Waiting:** `ErrTooManyWaiting`. A goroutine that waits for a call or a stream
+holds an operating system thread, and Go ends the process past 10,000 of them. So
+at most 4,000 calls and 4,000 stream reads may wait at once; past that an operation
+fails with this error, before anything is sent. The stream it was called on stays
+usable, so try again once others have finished. `net.SetWaitLimits` changes the
+limits; to go above the defaults, raise `debug.SetMaxThreads` as well.
 
 **Storage:** `ErrRedex`, `ErrNetDb`, `ErrCortexClosed`, `ErrCortexFold`.
 

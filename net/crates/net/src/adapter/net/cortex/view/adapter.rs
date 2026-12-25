@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +18,7 @@ use super::super::config::CortexAdapterConfig;
 use super::super::error::CortexAdapterError;
 use super::super::meta::{compute_checksum_with_meta, EventMeta, EVENT_META_SIZE};
 use super::config::{ViewConfig, ViewEnvelope, VIEW_SEMANTICS_VERSION};
-use super::fold::ViewFold;
+use super::fold::{RowWatchers, ViewFold};
 use super::state::{ViewState, ViewStats};
 
 /// Dispatch byte [`ViewAdapter::ingest`] stamps on its events: the
@@ -82,6 +82,7 @@ pub struct ViewAdapter {
     config: Arc<ViewConfig>,
     origin_hash: u64,
     app_seq: Arc<AtomicU64>,
+    watchers: Arc<RowWatchers>,
 }
 
 fn key_vec<S: AsRef<str>>(key: &[S]) -> Vec<String> {
@@ -119,12 +120,14 @@ impl ViewAdapter {
     ) -> Result<Self, CortexAdapterError> {
         let config = Arc::new(config);
         let app_seq = Arc::new(AtomicU64::new(0));
+        let watchers = Arc::<RowWatchers>::default();
         let inner = CortexAdapter::open(
             redex,
             channel,
             redex_config.clone(),
             CortexAdapterConfig::default(),
-            ViewFold::new(config.clone(), app_seq.clone(), origin_hash),
+            ViewFold::new(config.clone(), app_seq.clone(), origin_hash)
+                .with_watchers(watchers.clone()),
             ViewState::new(),
         )?;
         Self::ready(
@@ -135,6 +138,7 @@ impl ViewAdapter {
             config,
             origin_hash,
             app_seq,
+            watchers,
         )
         .await
     }
@@ -187,12 +191,14 @@ impl ViewAdapter {
         }
         let config = Arc::new(config);
         let app_seq = Arc::new(AtomicU64::new(payload.app_seq));
+        let watchers = Arc::<RowWatchers>::default();
         let inner = CortexAdapter::open_from_snapshot(
             redex,
             channel,
             redex_config.clone(),
             CortexAdapterConfig::default(),
-            ViewFold::new(config.clone(), app_seq.clone(), origin_hash),
+            ViewFold::new(config.clone(), app_seq.clone(), origin_hash)
+                .with_watchers(watchers.clone()),
             &payload.inner,
             last_seq,
         )?;
@@ -204,12 +210,17 @@ impl ViewAdapter {
             config,
             origin_hash,
             app_seq,
+            watchers,
         )
         .await
     }
 
     /// Wait for the fold to reach the end of the log as it stands, so
     /// the caller gets a caught-up view and a correct event counter.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of the adapter, and what opened the log"
+    )]
     async fn ready(
         redex: &Redex,
         channel: &ChannelName,
@@ -218,6 +229,7 @@ impl ViewAdapter {
         config: Arc<ViewConfig>,
         origin_hash: u64,
         app_seq: Arc<AtomicU64>,
+        watchers: Arc<RowWatchers>,
     ) -> Result<Self, CortexAdapterError> {
         // `open_file` is idempotent: this is the handle the inner
         // adapter already holds.
@@ -236,6 +248,7 @@ impl ViewAdapter {
             config,
             origin_hash,
             app_seq,
+            watchers,
         })
     }
 
@@ -325,57 +338,36 @@ impl ViewAdapter {
         &self,
         key: &[S],
     ) -> impl Stream<Item = Option<Value>> + Send + 'static {
-        let key = key_vec(key);
+        // Followed before the first read, so no change falls between them.
+        let mut row = self.watchers.follow(key_vec(key));
         let state = self.inner.state();
         let config = self.config.clone();
-        let mut changes = self.inner.changes().boxed();
         let stopped = self.inner.stopped();
+        let key = row.key().to_vec();
         let read = move || state.read().get(&config, &key);
 
         let initial = read();
         let (tx, rx) = tokio::sync::watch::channel(initial.clone());
         tokio::spawn(async move {
-            use futures::future::FutureExt;
             let mut last = initial;
             tokio::pin!(stopped);
             loop {
-                tokio::select! {
+                let ended = tokio::select! {
                     _ = tx.closed() => return,
-                    // The change stream outlives the fold (it ends only
-                    // when every adapter handle is dropped), so the stop
-                    // is watched separately. Deliver the final row, then
-                    // drop the sender, which ends the stream.
-                    () = &mut stopped => {
-                        let current = read();
-                        if current != last {
-                            let _ = tx.send(current);
-                        }
+                    // Deliver the final row, then drop the sender, which
+                    // ends the stream.
+                    () = &mut stopped => true,
+                    () = row.changed() => false,
+                };
+                let current = read();
+                if current != last {
+                    if tx.send(current.clone()).is_err() {
                         return;
                     }
-                    tick = changes.next() => {
-                        if tick.is_none() {
-                            return;
-                        }
-                        // Coalesce a burst, but still deliver the
-                        // final row if the stream ends mid-drain.
-                        let mut ended = false;
-                        while let Some(more) = changes.next().now_or_never() {
-                            if more.is_none() {
-                                ended = true;
-                                break;
-                            }
-                        }
-                        let current = read();
-                        if current != last {
-                            if tx.send(current.clone()).is_err() {
-                                return;
-                            }
-                            last = current;
-                        }
-                        if ended {
-                            return;
-                        }
-                    }
+                    last = current;
+                }
+                if ended {
+                    return;
                 }
             }
         });
@@ -498,6 +490,7 @@ impl std::fmt::Debug for ViewAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
     use serde_json::json;
 
     const ORIGIN: u64 = 0x1111_2222_3333_4444;

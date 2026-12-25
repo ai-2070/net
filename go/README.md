@@ -262,7 +262,12 @@ wrap native resources — `Redex`, `TasksAdapter`, `MeshDbReader`,
 `MeshDbRunner`, `MeshDbIter`, `RedisStreamDedup` — need an explicit `Close()`
 or `Free()`. Some set a finalizer as a backstop; don't rely on it.
 
-Errors are 49 sentinels you compare with `errors.Is`, plus typed structs
+A goroutine that waits for a call or a stream holds an operating system thread,
+and Go ends a process that needs more than 10,000 of them. At most 4,000 calls
+and 4,000 stream reads may wait at once; past that an operation fails with
+`ErrTooManyWaiting`. `SetWaitLimits` changes both limits.
+
+Errors are 50 sentinels you compare with `errors.Is`, plus typed structs
 carrying a `Kind` for `errors.As`:
 [Errors](https://ai2070.net/docs/sdk/go/errors).
 

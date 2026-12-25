@@ -40,25 +40,30 @@ Large native replies do not enqueue individual fragments. The existing handler
 task owns one response pump, with at most eight admitted pumps across all
 services on a node, carried by the `LARGE_RESPONSE_PUMP_SLOTS` constant. A
 pump slot waits for transmit credit with a bounded exponential backoff (1 ms
-to 32 ms). Pump exhaustion refuses the whole response with `Backpressure`
-("sender capacity exhausted; no fragments sent") — distinguishable from a
-handler failure — before any fragment is emitted, though the handler may
-already have completed. Small replies retain the existing bounded
+to 32 ms). A ninth response waits its turn, since its handler has already run.
+A node holds at most 64 large responses, sent or waiting
+(`LARGE_RESPONSES_HELD`); past that the whole response is refused with
+`Backpressure` ("sender capacity exhausted; no fragments sent") —
+distinguishable from a handler failure — before any fragment is emitted.
+Every error that stands in for a large response carries the header
+`nrpc-handler-ran`, and the Rust SDK's default retry policy does not retry a
+call that failed with it. Small replies retain the existing bounded
 drainer and do not consume these slots. Each admitted response retains at most
 1 MiB of encoded fragment backing storage; encoding temporarily also holds the
 handler's original response. This is not a bound on application-handler memory.
 
 One monotonic deadline, set at transfer start, covers encoding and every send:
 the remaining absolute request deadline, capped at 30 seconds even when the
-caller chose no deadline. Each packet's credit stall is also capped at one
-second. The fold keeps the call's cancellation token until delivery ends, so
+caller chose no deadline. A pump that finds no credit for one second gives its slot
+to a waiting response and queues for one again. The fold keeps the call's cancellation token until delivery ends, so
 CANCEL remains effective after the handler returns. Cancellation, session
 retirement, shutdown, deadline expiry or the first send error stops the pump
 and drops all remaining fragments and its admission slot. Old completion cannot
 remove a newer call's cancellation entry if the call identity is reused.
 
 Capacity, deadline and send failures attempt one same-session terminal error,
-with at most 50 ms for that diagnostic. This is best effort: a dead or stalled
+which waits up to 30 seconds for credit, without a pump slot. None is sent once
+the request's own deadline has passed. This is best effort: a dead or stalled
 transport may also prevent error delivery. Missing delivery never completes
 reassembly; callers should retain a deadline. These sender bounds do not
 replace the caller's deadline or promise remote success. Real-network/platform

@@ -19,13 +19,46 @@ pub struct LogsView<'a> {
     pub search_editing: bool,
 }
 
-pub fn render(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    tick: u64,
-    records: &[LogRecord],
-    view: LogsView<'_>,
-) {
+/// What one frame of the LOGS tab shows of a log: the newest
+/// records that pass the filters, and the counts for the
+/// status row.
+#[derive(Debug, Default)]
+pub struct LogWindow {
+    /// Oldest first, at most the `capacity` asked for.
+    pub records: Vec<LogRecord>,
+    /// Records that pass the filters, shown or not.
+    pub matching: usize,
+    /// Records in the log.
+    pub total: usize,
+}
+
+impl LogWindow {
+    /// Read the window out of `records` (oldest first), cloning
+    /// only what it shows.
+    pub fn of<'a>(
+        records: impl DoubleEndedIterator<Item = &'a LogRecord>,
+        capacity: usize,
+        min_level: LogLevel,
+        search: &str,
+    ) -> Self {
+        let min = level_rank(min_level);
+        let needle = search.to_ascii_lowercase();
+        let mut window = Self::default();
+        for record in records.rev() {
+            window.total += 1;
+            if level_rank(record.level) >= min && record_matches(record, &needle) {
+                window.matching += 1;
+                if window.records.len() < capacity {
+                    window.records.push(record.clone());
+                }
+            }
+        }
+        window.records.reverse();
+        window
+    }
+}
+
+pub fn render(frame: &mut Frame<'_>, area: Rect, log: &LogWindow, view: LogsView<'_>) {
     // Status bar gets two rows: the chip line on top and a
     // blank spacer below so the search/filter/pause chips
     // don't visually collide with the global footer's
@@ -46,19 +79,12 @@ pub fn render(
         view.search,
         view.search_editing,
     );
-    render_log_grid(frame, rows[1], tick, records, view.min_level, view.search);
+    render_log_grid(frame, rows[1], log, view.search);
     let status_row = Rect {
         height: 1,
         ..rows[2]
     };
-    render_status(
-        frame,
-        status_row,
-        records,
-        view.min_level,
-        view.paused,
-        view.search,
-    );
+    render_status(frame, status_row, log, view.paused);
 }
 
 fn render_filter_bar(
@@ -156,14 +182,7 @@ pub(crate) fn level_rank(l: LogLevel) -> u8 {
     }
 }
 
-fn render_log_grid(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    tick: u64,
-    records: &[LogRecord],
-    min_level: LogLevel,
-    search: &str,
-) {
+fn render_log_grid(frame: &mut Frame<'_>, area: Rect, log: &LogWindow, search: &str) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::rule());
@@ -174,20 +193,13 @@ fn render_log_grid(
     // Empty ring (fresh runtime, no source publishing yet)
     // surfaces a centered "waiting" placeholder so the user
     // sees the tab is wired but idle.
-    let _ = tick;
-    let lines: Vec<Line> = if records.is_empty() {
-        Vec::new()
-    } else {
-        project_log_records(records, total_rows, min_level, search)
-    };
-
-    if lines.is_empty() {
+    if log.records.is_empty() {
         // Distinguish "no logs at all" from "filters hiding
         // everything" — the latter is easy to miss and a common
         // operator confusion. When a search is active the hint
         // points at `[/]` first, because that's usually the
         // narrowest filter.
-        let (head, hint) = if records.is_empty() {
+        let (head, hint) = if log.total == 0 {
             (
                 "no log lines yet",
                 "publish_log() on any registered daemon will appear here",
@@ -207,38 +219,27 @@ fn render_log_grid(
         return;
     }
 
-    let start = lines.len().saturating_sub(total_rows);
-    let visible = &lines[start..];
-    frame.render_widget(Paragraph::new(visible.to_vec()), inner);
+    let start = log.records.len().saturating_sub(total_rows);
+    let lines = project_log_records(&log.records[start..]);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_status(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    records: &[LogRecord],
-    min_level: LogLevel,
-    paused: bool,
-    search: &str,
-) {
+fn render_status(frame: &mut Frame<'_>, area: Rect, log: &LogWindow, paused: bool) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(0), Constraint::Length(36)])
         .split(area);
 
-    let total = records.len();
-    let needle = search.to_ascii_lowercase();
-    let shown = records
-        .iter()
-        .filter(|r| level_rank(r.level) >= level_rank(min_level))
-        .filter(|r| needle.is_empty() || record_matches(r, &needle))
-        .count();
+    let LogWindow {
+        matching, total, ..
+    } = log;
     let (source_text, source_style) = if paused {
         ("frozen snapshot", theme::amber())
     } else {
         ("live snapshot", theme::dim())
     };
     let left = Line::from(vec![
-        Span::styled(format!("{shown}/{total} lines  ·  "), theme::chrome()),
+        Span::styled(format!("{matching}/{total} lines  ·  "), theme::chrome()),
         Span::styled(source_text, source_style),
         Span::styled("  ·  ", theme::chrome()),
         Span::styled("0 dropped", theme::green_hi()),
@@ -259,21 +260,10 @@ fn render_status(
 /// Project a slice of `LogRecord` into renderable Lines.
 /// Each record carries `seq`, `ts_ms`, `level`, `daemon_id`,
 /// `node_id`, `message`. Older entries are at the front of the
-/// slice; we keep that order and let the caller pick the tail.
-fn project_log_records(
-    records: &[LogRecord],
-    capacity: usize,
-    min_level: LogLevel,
-    search: &str,
-) -> Vec<Line<'static>> {
-    let mut out: Vec<Line> = Vec::with_capacity(records.len().min(capacity));
-    let min = level_rank(min_level);
-    let needle = search.to_ascii_lowercase();
-    for rec in records
-        .iter()
-        .filter(|r| level_rank(r.level) >= min)
-        .filter(|r| needle.is_empty() || record_matches(r, &needle))
-    {
+/// slice; we keep that order.
+fn project_log_records(records: &[LogRecord]) -> Vec<Line<'_>> {
+    let mut out: Vec<Line> = Vec::with_capacity(records.len());
+    for rec in records {
         // LOGS-specific layout: `TS LEVEL ICON source message`.
         // The NET.MAP MESH.EVENTS panel still uses the shared
         // icon-only `render_event_line` — LOGS gets the
@@ -298,7 +288,7 @@ fn project_log_records(
             Span::styled(format!("{level_text}  "), level_style),
             Span::styled(format!("{icon} "), icon_style),
             Span::styled(format!("{source:<SOURCE_PAD$}  "), icon_style),
-            Span::styled(rec.message.clone(), theme::text()),
+            Span::styled(rec.message.as_str(), theme::text()),
         ]));
     }
     out
@@ -337,4 +327,52 @@ pub(crate) fn record_matches(rec: &LogRecord, needle_lower: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streams::LogsTail;
+
+    fn record(seq: u64, level: LogLevel) -> LogRecord {
+        LogRecord {
+            seq,
+            ts_ms: seq,
+            level,
+            daemon_id: Some(seq % 2),
+            node_id: None,
+            message: format!("line {seq}"),
+            chain_pending: false,
+        }
+    }
+
+    /// Failure-mode audit issue 220: a frame gets the newest matching
+    /// records, in order, and no more than it can show, while the
+    /// counts cover the whole log.
+    #[test]
+    fn a_window_holds_the_newest_matching_records() {
+        let tail = LogsTail::new(100);
+        assert_eq!(tail.window(3, LogLevel::Info, "").total, 0);
+        for seq in 0..20 {
+            let level = if seq % 4 == 0 {
+                LogLevel::Debug
+            } else {
+                LogLevel::Info
+            };
+            tail.push(record(seq, level));
+        }
+        let shown =
+            |window: &LogWindow| -> Vec<u64> { window.records.iter().map(|r| r.seq).collect() };
+
+        let all = tail.window(3, LogLevel::Info, "");
+        assert_eq!(shown(&all), [17, 18, 19]);
+        assert_eq!((all.matching, all.total), (15, 20));
+
+        let one_daemon = tail.window(2, LogLevel::Debug, "0x0");
+        assert_eq!(shown(&one_daemon), [16, 18]);
+        assert_eq!((one_daemon.matching, one_daemon.total), (10, 20));
+
+        let short = tail.window(50, LogLevel::Debug, "LINE 7");
+        assert_eq!(shown(&short), [7]);
+    }
 }
