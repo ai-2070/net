@@ -394,6 +394,14 @@ pub struct OrgDuplexCall<Req, Resp> {
     in_flight: Arc<OrgCallInFlight>,
 }
 
+impl<Req, Resp> OrgDuplexCall<Req, Resp> {
+    /// The node id of the provider this call goes to, as
+    /// [`OrgStream::provider_node_id`].
+    pub fn provider_node_id(&self) -> u64 {
+        self.in_flight.provider()
+    }
+}
+
 impl<Req: Serialize, Resp: DeserializeOwned + Unpin> OrgDuplexCall<Req, Resp> {
     /// Encode and publish one request item.
     pub async fn send(&mut self, value: &Req) -> Result<(), OrgSdkError> {

@@ -57,6 +57,7 @@ fn request() -> InferRequest {
         tokens_in: 16,
         tokens_out: 16,
         conversation: None,
+        body: None,
     }
 }
 
@@ -235,6 +236,7 @@ async fn a_partner_relieves_a_queue_that_costs_more_than_its_price() {
         tokens_in: 6_000,
         tokens_out: 8,
         conversation: Some(1),
+        body: None,
     };
     let ask = || async {
         let outcome = ingress.infer(MODEL, &turn, 1, Duration::ZERO).await;
@@ -320,6 +322,7 @@ async fn a_long_prompt_goes_to_a_partner_that_is_worth_its_price() {
             tokens_in,
             tokens_out: 8,
             conversation: Some(conversation),
+            body: None,
         };
         let outcome = ingress.infer(MODEL, &request, 1, Duration::ZERO).await;
         let site = outcome.expect("answered").site;
@@ -349,6 +352,7 @@ async fn a_conversation_leaves_a_site_that_is_not_ready_only_for_an_idle_one() {
             tokens_in: 1_600,
             tokens_out: 8,
             conversation: Some(1),
+            body: None,
         };
         let ask = || async {
             let outcome = ingress.infer(MODEL, &turn, 1, Duration::ZERO).await;
@@ -385,6 +389,7 @@ async fn a_queued_request_moves_on_when_its_site_shuts_down() {
             tokens_in: 1,
             tokens_out: 8,
             conversation: None,
+            body: None,
         };
         let stop = async {
             tokio::time::sleep(ms(300)).await;
@@ -429,6 +434,7 @@ async fn a_long_prompt_travels_to_a_faster_reader_and_a_short_one_stays() {
             tokens_in,
             tokens_out: 8,
             conversation: Some(conversation),
+            body: None,
         };
         let outcome = ingress.infer(MODEL, &request, 1, Duration::ZERO).await;
         let site = outcome.expect("answered").site;
@@ -451,6 +457,7 @@ async fn a_conversation_returns_to_its_site_until_the_wait_costs_more() {
         tokens_in,
         tokens_out: 8,
         conversation: Some(7),
+        body: None,
     };
     let ask = |request: InferRequest| async move {
         let started = Instant::now();

@@ -9,15 +9,16 @@
 //! [`Scheduler`].
 //!
 //! An INGRESS is a Net node in the same organization. It makes one
-//! `org.call_streaming` per request and contains no provider selection.
+//! `org.call_duplex` per request and contains no provider selection.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
+use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -27,15 +28,15 @@ use net_sdk::capabilities::{
 };
 use net_sdk::gang::{IslandRecord, UnitSet};
 use net_sdk::identity::Identity;
-use net_sdk::mesh::{Mesh, MeshBuilder};
-use net_sdk::mesh_rpc::{RpcError, RpcStatus, ServeHandle};
+use net_sdk::mesh::{Mesh, MeshBuilder, NoiseStaticKey};
+use net_sdk::mesh_rpc::{RequestStreamTyped, RpcError, RpcStatus, ServeHandle};
 use net_sdk::mesh_rpc_resilience::default_retryable;
 use net_sdk::org::types::{
     CapabilityAuthorityId, CoarseAdmissionReason, DispatcherScope, GrantRights, GrantTargetScope,
     NodeAuthority, OrgAudienceSecret, OrgCapabilityGrant, OrgDispatcherGrant, OrgKeypair,
     OrgMembershipCert, OwnerAudienceCredential,
 };
-use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgSdkError, OrgStream};
+use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgDuplexCall, OrgSdkError};
 use net_sdk::sensing::{
     next_incarnation, CapabilityId, EvaluationRequest, FileIncarnation, ReadinessEvaluation,
     ReadinessEvaluator, ReadinessRegistration, SensedViability, SensingQuery, SensingWatch,
@@ -82,6 +83,61 @@ pub struct InferRequest {
     /// conversation reads only what is new.
     #[serde(default)]
     pub conversation: Option<u64>,
+    /// The client's request as JSON, for a site with a real [`Backend`]. It
+    /// travels in pieces ([`Upload`]).
+    #[serde(skip)]
+    pub body: Option<String>,
+}
+
+/// Bytes of JSON per item, in both directions. An item has to fit in one packet
+/// of 8 KB, the first with its proof, and JSON inside JSON can double in size.
+pub const PIECE_BYTES: usize = 3_000;
+/// The longest body a site takes.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// One item of a call's request. The first describes it and starts the body;
+/// the rest continue the body.
+#[derive(Debug, Serialize, Deserialize)]
+struct Upload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<(InferRequest, usize)>,
+    piece: String,
+}
+
+impl Upload {
+    fn split(request: &InferRequest) -> Vec<Self> {
+        let mut rest = request.body.as_deref().unwrap_or_default();
+        let mut first = Some((request.clone(), rest.len()));
+        let mut items = Vec::new();
+        while first.is_some() || !rest.is_empty() {
+            let (piece, left) = rest.split_at(rest.floor_char_boundary(PIECE_BYTES));
+            rest = left;
+            items.push(Self {
+                request: first.take(),
+                piece: piece.into(),
+            });
+        }
+        items
+    }
+
+    /// Read a whole request at the site.
+    async fn join(mut items: RequestStreamTyped<Self>) -> Result<InferRequest, String> {
+        let mut next = async || match items.next().await {
+            Some(item) => item.map_err(|e| e.to_string()),
+            None => Err("the request ended early".to_string()),
+        };
+        let first = next().await?;
+        let (mut request, size) = first.request.ok_or("the request has no beginning")?;
+        if size > MAX_BODY_BYTES {
+            return Err(format!("a body of {size} bytes is too long"));
+        }
+        let mut body = first.piece;
+        while body.len() < size {
+            body.push_str(&next().await?.piece);
+        }
+        request.body = (size > 0).then_some(body);
+        Ok(request)
+    }
 }
 
 /// One streamed item.
@@ -91,6 +147,15 @@ pub enum InferEvent {
     Busy { site: String },
     /// The next tokens.
     Tokens { count: u32 },
+    /// The next piece of a real server's answer, as the JSON it sent.
+    /// `more`: the rest of it follows, since an item has to fit in one packet.
+    Chunk {
+        site: String,
+        data: String,
+        more: bool,
+    },
+    /// A real server found the request itself wrong. Another would too.
+    Rejected { status: u16, body: String },
     /// The end of a complete answer.
     Done {
         site: String,
@@ -111,6 +176,44 @@ pub struct UsageRecord {
     pub caller: String,
     pub tokens_in: u32,
     pub tokens_out: u32,
+}
+
+// ---------------------------------------------------------------------------
+// A real cluster
+// ---------------------------------------------------------------------------
+
+/// What runs a site's requests in place of the simulated [`Scheduler`].
+pub trait Backend: Send + Sync + 'static {
+    /// How long a request sent now would wait. `None`: it would be refused.
+    fn estimate(&self, model: &str) -> Option<Duration>;
+
+    /// Run a request, or `None` when it is refused and no work was done.
+    /// Dropping the stream cancels it.
+    fn run(&self, model: &str, request: &InferRequest) -> Option<BoxStream<'static, Piece>>;
+
+    /// Call `changed` whenever estimates move for a reason other than a
+    /// request that starts or ends here.
+    fn on_change(&self, changed: Box<dyn Fn() + Send + Sync>);
+}
+
+/// What a [`Backend`]'s stream yields. It ends with one of the last three; a
+/// stream that ends without has failed.
+#[derive(Debug, Clone)]
+pub enum Piece {
+    Chunk(String),
+    /// The answer is complete.
+    End {
+        tokens_in: u32,
+        tokens_out: u32,
+        cached: u32,
+    },
+    /// The request itself is wrong. At most [`PIECE_BYTES`] of body.
+    Rejected {
+        status: u16,
+        body: String,
+    },
+    /// Nothing was done and another site may do better.
+    Unavailable,
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +358,7 @@ impl Scheduler {
             tokens_in: 0,
             tokens_out,
             conversation: None,
+            body: None,
         };
         self.admit_request(model, &request, now)
     }
@@ -355,13 +459,18 @@ impl Scheduler {
 /// state at the moment the answer is signed.
 struct Readiness {
     scheduler: Arc<Scheduler>,
+    backend: Option<Arc<dyn Backend>>,
     model: &'static str,
     ready_within: Duration,
 }
 
 impl ReadinessEvaluator for Readiness {
     fn evaluate(&self, request: &EvaluationRequest<'_>) -> ReadinessEvaluation {
-        let Some(wait) = self.scheduler.estimate(self.model, Instant::now()) else {
+        let wait = match &self.backend {
+            Some(backend) => backend.estimate(self.model),
+            None => self.scheduler.estimate(self.model, Instant::now()),
+        };
+        let Some(wait) = wait else {
             return ReadinessEvaluation::NotReady {
                 reason: REASON_FULL,
             };
@@ -391,8 +500,8 @@ pub struct Org {
     audience: OwnerAudienceCredential,
     psk: [u8; 32],
     dir: tempfile::TempDir,
-    /// Every member so far. A real node loads its own identity from disk.
-    members: Mutex<HashMap<String, Identity>>,
+    /// Every member so far.
+    members: Mutex<HashMap<String, Pass>>,
 }
 
 /// What a partner hands over to share one model: the grant, and the key that
@@ -408,9 +517,95 @@ impl Shared {
     }
 }
 
-struct Member {
-    mesh: Mesh,
-    identity: Identity,
+/// What makes a node a member of the organization: its identity, the network's
+/// key, and what the organization signed for it. Whoever holds a pass is that
+/// node, so it is a secret.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Pass {
+    #[serde(with = "hex")]
+    seed: Vec<u8>,
+    #[serde(with = "hex")]
+    psk: Vec<u8>,
+    #[serde(with = "hex")]
+    membership: Vec<u8>,
+    #[serde(with = "hex")]
+    audience: Vec<u8>,
+    /// Lets it call the organization's services.
+    #[serde(with = "hex")]
+    dispatcher: Vec<u8>,
+}
+
+/// Bytes as text in a pass that is kept in a file.
+mod hex {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(from)?;
+        let digits = text.as_bytes().chunks(2).map(std::str::from_utf8);
+        digits
+            .map(|pair| {
+                let pair = pair.map_err(D::Error::custom)?;
+                u8::from_str_radix(pair, 16).map_err(D::Error::custom)
+            })
+            .collect()
+    }
+}
+
+impl Pass {
+    fn identity(&self) -> Result<Identity, Error> {
+        Ok(Identity::from_bytes(&self.seed)?)
+    }
+
+    pub fn node_id(&self) -> Result<u64, Error> {
+        Ok(self.identity()?.entity_id().node_id())
+    }
+
+    /// The key others dial it with.
+    pub fn public_key(&self) -> Result<[u8; 32], Error> {
+        let identity = self.identity()?;
+        Ok(NoiseStaticKey::derive_from_identity(identity.keypair())?.public_key())
+    }
+
+    /// The node this pass is for, listening on `bind` and not yet started.
+    /// `dir` is its own and outlives it: the same directory again is the same
+    /// node after a restart.
+    async fn enter(&self, dir: &Path, bind: &str, sensing: bool) -> Result<Mesh, Error> {
+        let identity = self.identity()?;
+        let entity = identity.entity_id().clone();
+        let authority = dir.join("authority");
+        if !authority.exists() {
+            let cert = OrgMembershipCert::from_bytes(&self.membership)?;
+            let audience = OwnerAudienceCredential::decode_config(&self.audience)?;
+            NodeAuthority::adopt_with_audience(&authority, cert, &entity, 0, None, &audience)?;
+        }
+        let psk = self.psk.as_slice().try_into()?;
+        let mut builder = MeshBuilder::new(bind, &psk)?.identity(identity);
+        if sensing {
+            // Readiness is ordered by a boot counter that has to outlive the
+            // process, so it comes from a file.
+            let mut boot = FileIncarnation::new(dir.join("sensing.boot"));
+            builder = builder
+                .enable_sensing()
+                .sensing_incarnation(next_incarnation(&mut boot)?);
+        }
+        let mesh = builder.build().await?;
+        mesh.install_org_authority(&authority)?;
+        Ok(mesh)
+    }
+
+    /// The credentials that let it call the organization's services, and those
+    /// `shared` with it.
+    fn credentials(&self, shared: &HashMap<&'static str, Shared>) -> Result<OrgCredentials, Error> {
+        let membership = OrgMembershipCert::from_bytes(&self.membership)?;
+        let dispatcher = OrgDispatcherGrant::from_bytes(&self.dispatcher)?;
+        let grants = shared.values().map(|s| s.grant.clone()).collect();
+        let keys = shared.values().map(Shared::key).collect::<Result<_, _>>()?;
+        Ok(OrgCredentials::new(membership, dispatcher, grants, keys)?)
+    }
 }
 
 impl Org {
@@ -426,39 +621,35 @@ impl Org {
         })
     }
 
-    /// A node adopted into the organization, not yet started. The same name
-    /// again is the same node after a restart.
-    async fn member(&self, name: &str, sensing: bool) -> Result<Member, Error> {
-        let dir: PathBuf = self.dir.path().join(name);
-        let known = self.members.lock().get(name).cloned();
-        let identity = if let Some(identity) = known {
-            identity
-        } else {
-            let identity = Identity::generate();
-            let entity = identity.entity_id().clone();
-            let cert = OrgMembershipCert::try_issue(
-                &self.keypair,
-                entity.clone(),
-                1,
-                CREDENTIAL_TTL_SECS,
-            )?;
-            NodeAuthority::adopt_with_audience(&dir, cert, &entity, 0, None, &self.audience)?;
-            self.members.lock().insert(name.into(), identity.clone());
-            identity
-        };
+    /// A pass for a new member, good for `ttl_secs`.
+    pub fn admit(&self, ttl_secs: u64) -> Result<Pass, Error> {
+        let identity = Identity::generate();
+        let entity = identity.entity_id().clone();
+        let membership = OrgMembershipCert::try_issue(&self.keypair, entity.clone(), 1, ttl_secs)?;
+        let dispatcher =
+            OrgDispatcherGrant::try_issue(&self.keypair, entity, DispatcherScope::Any, ttl_secs)?;
+        Ok(Pass {
+            seed: identity.to_bytes().to_vec(),
+            psk: self.psk.to_vec(),
+            membership: membership.to_bytes(),
+            audience: self.audience.encode_config().to_vec(),
+            dispatcher: dispatcher.to_bytes(),
+        })
+    }
 
-        let mut builder = MeshBuilder::new("127.0.0.1:0", &self.psk)?.identity(identity.clone());
-        if sensing {
-            // Readiness is ordered by a boot counter that has to outlive the
-            // process, so it comes from a file.
-            let mut boot = FileIncarnation::new(self.dir.path().join(format!("{name}.boot")));
-            builder = builder
-                .enable_sensing()
-                .sensing_incarnation(next_incarnation(&mut boot)?);
-        }
-        let mesh = builder.build().await?;
-        mesh.install_org_authority(&dir)?;
-        Ok(Member { mesh, identity })
+    /// The member called `name`, not yet started. The same name again is the
+    /// same node after a restart.
+    async fn member(&self, name: &str, sensing: bool) -> Result<(Mesh, Pass), Error> {
+        let known = self.members.lock().get(name).cloned();
+        let pass = match known {
+            Some(pass) => pass,
+            None => self.admit(CREDENTIAL_TTL_SECS)?,
+        };
+        self.members.lock().insert(name.into(), pass.clone());
+        let dir = self.dir.path().join(name);
+        std::fs::create_dir_all(&dir)?;
+        let mesh = pass.enter(&dir, "127.0.0.1:0", sensing).await?;
+        Ok((mesh, pass))
     }
 
     /// Let `partner` discover, call and sense `model` on every site this
@@ -482,27 +673,6 @@ impl Org {
             grant,
             key: key.encode_config(),
         })
-    }
-
-    /// The credentials that let a member call the organization's services, and
-    /// those `shared` with it.
-    fn caller_credentials(
-        &self,
-        identity: &Identity,
-        shared: &HashMap<&'static str, Shared>,
-    ) -> Result<OrgCredentials, Error> {
-        let entity = identity.entity_id().clone();
-        let membership =
-            OrgMembershipCert::try_issue(&self.keypair, entity.clone(), 1, CREDENTIAL_TTL_SECS)?;
-        let dispatcher = OrgDispatcherGrant::try_issue(
-            &self.keypair,
-            entity,
-            DispatcherScope::Any,
-            CREDENTIAL_TTL_SECS,
-        )?;
-        let grants = shared.values().map(|s| s.grant.clone()).collect();
-        let keys = shared.values().map(Shared::key).collect::<Result<_, _>>()?;
-        Ok(OrgCredentials::new(membership, dispatcher, grants, keys)?)
     }
 }
 
@@ -612,6 +782,8 @@ impl Drop for SlowLink {
 struct SiteShared {
     spec: SiteSpec,
     scheduler: Arc<Scheduler>,
+    /// Runs the requests instead of `scheduler`, when the cluster is real.
+    backend: Option<Arc<dyn Backend>>,
     /// Per model on offer.
     readiness: Mutex<HashMap<&'static str, ReadinessRegistration>>,
     /// Requests being served, per model.
@@ -629,6 +801,19 @@ impl SiteShared {
             registration.changed();
         }
     }
+
+    /// Count a complete answer and hand its usage to billing.
+    fn record(&self, model: &str, caller: &OrgCaller, tokens_in: u32, tokens_out: u32) {
+        *self.served.lock() += 1;
+        let caller = caller.entity.as_bytes().iter();
+        self.usage.lock().push(UsageRecord {
+            site: self.spec.name.to_string(),
+            model: model.to_string(),
+            caller: caller.map(|b| format!("{b:02x}")).collect(),
+            tokens_in,
+            tokens_out,
+        });
+    }
 }
 
 pub struct Site {
@@ -644,19 +829,35 @@ impl Site {
         &self.mesh
     }
 
-    async fn stand_up(
-        org: &Org,
+    /// A site on its own machine, listening on `bind` and serving at once.
+    pub async fn join(
+        pass: &Pass,
+        dir: &Path,
+        bind: &str,
+        spec: SiteSpec,
+        backend: Arc<dyn Backend>,
+    ) -> Result<Self, Error> {
+        let mesh = pass.enter(dir, bind, true).await?;
+        let mut site = Self::on(mesh, spec, &HashMap::new(), Some(backend))?;
+        site.start().await?;
+        Ok(site)
+    }
+
+    /// A site on `mesh`, not yet started.
+    fn on(
+        mesh: Mesh,
         spec: SiteSpec,
         grants: &HashMap<&'static str, Shared>,
+        backend: Option<Arc<dyn Backend>>,
     ) -> Result<Self, Error> {
         let access = if spec.partner {
             OrgAccess::SameOrgOrGranted
         } else {
             OrgAccess::SameOrg
         };
-        let member = org.member(spec.name, true).await?;
         let shared = Arc::new(SiteShared {
             scheduler: Arc::new(Scheduler::new(&spec, Instant::now())),
+            backend,
             spec,
             readiness: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
@@ -666,7 +867,7 @@ impl Site {
         });
 
         let site = Self {
-            mesh: Arc::new(member.mesh),
+            mesh: Arc::new(mesh),
             shared,
             access,
             serves: Mutex::new(HashMap::new()),
@@ -674,6 +875,14 @@ impl Site {
         };
         for model in &site.shared.spec.models {
             site.serve(model.name, grants)?;
+        }
+        if let Some(backend) = &site.shared.backend {
+            let shared = Arc::downgrade(&site.shared);
+            backend.on_change(Box::new(move || {
+                if let Some(site) = shared.upgrade() {
+                    site.changed();
+                }
+            }));
         }
         Ok(site)
     }
@@ -687,18 +896,25 @@ impl Site {
             CapabilityId::new(capability(model)),
             Arc::new(Readiness {
                 scheduler: self.shared.scheduler.clone(),
+                backend: self.shared.backend.clone(),
                 model,
                 ready_within: self.shared.spec.ready_within,
             }),
         )?;
         self.shared.readiness.lock().insert(model, readiness);
         let site = self.shared.clone();
-        let serve = self.mesh.serve_org_streaming(
+        let serve = self.mesh.serve_org_duplex(
             &service(model),
             self.access,
-            move |caller: OrgCaller, request: InferRequest, sink| {
+            move |caller: OrgCaller, items: RequestStreamTyped<Upload>, sink| {
                 let site = site.clone();
-                async move { infer(site, model, caller, request, sink).await }
+                async move {
+                    let request = Upload::join(items).await?;
+                    match site.backend.clone() {
+                        Some(backend) => relay(site, backend, model, caller, request, sink).await,
+                        None => infer(site, model, caller, request, sink).await,
+                    }
+                }
             },
         )?;
         self.serves.lock().insert(model, serve);
@@ -899,19 +1115,7 @@ async fn infer(
         left -= count;
         at += chunk;
     }
-    *site.served.lock() += 1;
-    site.usage.lock().push(UsageRecord {
-        site: name.clone(),
-        model: model.to_string(),
-        caller: caller
-            .entity
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-        tokens_in: request.tokens_in,
-        tokens_out: request.tokens_out,
-    });
+    site.record(model, &caller, request.tokens_in, request.tokens_out);
     let waited = ticket.start.saturating_duration_since(arrived);
     sink.send_wait(&InferEvent::Done {
         site: name,
@@ -920,6 +1124,74 @@ async fn infer(
         waited_ms: waited.as_millis() as u32,
     })
     .await
+}
+
+/// Announces a change when it goes out of scope, however that comes about.
+struct ChangedOnDrop(Arc<SiteShared>);
+
+impl Drop for ChangedOnDrop {
+    fn drop(&mut self) {
+        self.0.changed();
+    }
+}
+
+/// Serve one request on a real [`Backend`].
+async fn relay(
+    site: Arc<SiteShared>,
+    backend: Arc<dyn Backend>,
+    model: &'static str,
+    caller: OrgCaller,
+    request: InferRequest,
+    sink: net_sdk::mesh_rpc::ResponseSinkTyped<InferEvent>,
+) -> Result<(), String> {
+    let name = site.spec.name.to_string();
+    // Before `pieces`, so it is dropped after: the slot is free by then.
+    let _changed = ChangedOnDrop(site.clone());
+    let _active = Active::new(site.clone(), model);
+    let Some(mut pieces) = backend.run(model, &request) else {
+        *site.refused.lock() += 1;
+        return sink.send_wait(&InferEvent::Busy { site: name }).await;
+    };
+    site.changed();
+    while let Some(piece) = pieces.next().await {
+        let last = match piece {
+            Piece::Chunk(data) => {
+                let mut rest = data.as_str();
+                while !rest.is_empty() {
+                    let (piece, left) = rest.split_at(rest.floor_char_boundary(PIECE_BYTES));
+                    rest = left;
+                    let chunk = InferEvent::Chunk {
+                        site: name.clone(),
+                        data: piece.into(),
+                        more: !rest.is_empty(),
+                    };
+                    sink.send_wait(&chunk).await?;
+                }
+                continue;
+            }
+            Piece::End {
+                tokens_in,
+                tokens_out,
+                cached,
+            } => {
+                site.record(model, &caller, tokens_in, tokens_out);
+                InferEvent::Done {
+                    site: name,
+                    tokens_out,
+                    cached,
+                    // The server does not say.
+                    waited_ms: 0,
+                }
+            }
+            Piece::Rejected { status, body } => InferEvent::Rejected { status, body },
+            Piece::Unavailable => {
+                *site.refused.lock() += 1;
+                InferEvent::Busy { site: name }
+            }
+        };
+        return sink.send_wait(&last).await;
+    }
+    Err("the server stopped before the answer was complete".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -941,10 +1213,58 @@ pub struct Outcome {
 
 const INCOMPLETE: &str = "the stream ended before the answer was complete";
 
+/// A call that has been opened at a site. Dropping it cancels the call there.
+struct Placed {
+    call: OrgDuplexCall<Upload, InferEvent>,
+    /// What is left to send, the next item last.
+    unsent: Vec<Upload>,
+}
+
+impl Placed {
+    /// Open the call and send the first item.
+    async fn open(
+        client: OrgClient,
+        service: &str,
+        request: &InferRequest,
+    ) -> Result<Self, OrgSdkError> {
+        let mut unsent = Upload::split(request);
+        unsent.reverse();
+        let mut call = client.call_duplex(service).await?;
+        if let Some(first) = unsent.pop() {
+            call.send(&first).await?;
+        }
+        Ok(Self { call, unsent })
+    }
+
+    /// The next event, after sending what is left of the request.
+    async fn next(&mut self) -> Option<Result<InferEvent, OrgSdkError>> {
+        while let Some(item) = self.unsent.pop() {
+            if let Err(error) = self.call.send(&item).await {
+                // A site that has already refused says why.
+                let refusal = self.call.next().now_or_never().flatten();
+                return Some(refusal.unwrap_or(Err(error)));
+            }
+        }
+        let mut whole = String::new();
+        loop {
+            match self.call.next().await? {
+                Ok(InferEvent::Chunk { site, data, more }) => {
+                    whole.push_str(&data);
+                    if !more {
+                        let data = whole;
+                        return Some(Ok(InferEvent::Chunk { site, data, more }));
+                    }
+                }
+                event => return Some(event),
+            }
+        }
+    }
+}
+
 /// An answer that has begun. Dropping it cancels the call at the site.
 pub struct Answer {
     first: Option<InferEvent>,
-    stream: OrgStream<InferEvent>,
+    stream: Placed,
     busy: u32,
     done: bool,
 }
@@ -986,6 +1306,15 @@ struct Home {
 }
 
 impl Answer {
+    /// The status and body of a request that a real server found wrong. Known
+    /// before the first [`Self::next`].
+    pub fn rejected(&self) -> Option<(u16, &str)> {
+        match &self.first {
+            Some(InferEvent::Rejected { status, body }) => Some((*status, body)),
+            _ => None,
+        }
+    }
+
     /// The next item. `None` only after `Done`: a stream that stops early is
     /// an error, never a short answer.
     pub async fn next(&mut self) -> Option<Result<InferEvent, Error>> {
@@ -999,7 +1328,10 @@ impl Answer {
                 None => Err(INCOMPLETE.into()),
             },
         };
-        self.done = !matches!(event, Ok(InferEvent::Tokens { .. }));
+        self.done = !matches!(
+            event,
+            Ok(InferEvent::Tokens { .. } | InferEvent::Chunk { .. })
+        );
         Some(event)
     }
 }
@@ -1039,7 +1371,58 @@ pub struct Ingress {
     pub partner_charge: Mutex<Option<Duration>>,
 }
 
+/// Where an ingress finds a site.
+#[derive(Clone)]
+pub struct SiteAddress {
+    pub node_id: u64,
+    pub public_key: [u8; 32],
+    pub address: std::net::SocketAddr,
+}
+
 impl Ingress {
+    /// An ingress on its own machine. Returns at once: it keeps dialing every
+    /// one of `sites`, and uses each as soon as it answers.
+    pub async fn join(
+        pass: &Pass,
+        dir: &Path,
+        sites: &[SiteAddress],
+        models: &[String],
+    ) -> Result<Self, Error> {
+        let mesh = pass.enter(dir, "0.0.0.0:0", true).await?;
+        let client = mesh.org(pass.credentials(&HashMap::new())?)?;
+        mesh.start()?;
+        mesh.announce_capabilities(CapabilitySet::new()).await?;
+        for site in sites {
+            let address = site.address.to_string();
+            mesh.keep_attached_via(site.node_id, &address, &site.public_key)?;
+        }
+        let ids = sites.iter().map(|site| site.node_id).collect();
+        let ingress = Self::on(mesh, client, ids, true);
+        for model in models {
+            let watch = SensingQuery::new(capability(model));
+            let watch = ingress.mesh.sensing()?.watch(watch)?;
+            ingress.watches.lock().push(watch);
+        }
+        Ok(ingress)
+    }
+
+    fn on(mesh: Mesh, client: OrgClient, sites: Vec<u64>, sensing: bool) -> Self {
+        Self {
+            mesh,
+            partner: false,
+            region: String::new(),
+            sites: Mutex::new(sites),
+            client,
+            sensing,
+            watches: Mutex::new(Vec::new()),
+            homes: Mutex::new(HashMap::new()),
+            prefers_home: AtomicBool::new(true),
+            insists: AtomicBool::new(true),
+            places_by_reading: AtomicBool::new(true),
+            partner_charge: Mutex::new(None),
+        }
+    }
+
     /// The client for one call: the partner's price, and for a conversation
     /// the time each idle site would take to read its prompt. The `home` that
     /// has it cached is charged nothing.
@@ -1123,10 +1506,8 @@ impl Ingress {
         model: &str,
         request: &InferRequest,
     ) -> Result<Vec<InferEvent>, Error> {
-        let mut stream = self
-            .client(model, request, None, &[])
-            .call_streaming::<_, InferEvent>(&service(model), request)
-            .await?;
+        let client = self.client(model, request, None, &[]);
+        let mut stream = Placed::open(client, &service(model), request).await?;
         let mut events = Vec::new();
         while let Some(event) = stream.next().await {
             events.push(event?);
@@ -1156,7 +1537,7 @@ impl Ingress {
         let service = service(model);
         for attempt in 1..=attempts {
             let client = self.client(model, request, home, &failed);
-            let opening = client.call_streaming::<_, InferEvent>(&service, request);
+            let opening = Placed::open(client, &service, request);
             // Opening takes one or two round trips. A site that needs longer
             // is silent by now, so the next attempt goes elsewhere.
             let opened = if attempt < attempts {
@@ -1177,7 +1558,7 @@ impl Ingress {
                 Err(error) if busy > 0 && may_place_again(&error) => break,
                 Err(error) => return Err(error.into()),
             };
-            let site = stream.provider_node_id();
+            let site = stream.call.provider_node_id();
             let event = tokio::select! {
                 event = stream.next() => event,
                 () = self.gone(site, model), if attempt < attempts => {
@@ -1192,7 +1573,8 @@ impl Ingress {
                     tokio::time::sleep(backoff).await;
                 }
                 Some(Ok(first)) => {
-                    if let Some(conversation) = request.conversation {
+                    let refused = matches!(first, InferEvent::Rejected { .. });
+                    if let Some(conversation) = request.conversation.filter(|_| !refused) {
                         let home = Home {
                             site,
                             tokens: request.tokens_in + request.tokens_out,
@@ -1396,13 +1778,25 @@ impl Federation {
         apart: Duration,
         sensing: bool,
     ) -> Result<Self, Error> {
+        let sites = specs.into_iter().map(|spec| (spec, None)).collect();
+        Self::stand_up_with(sites, regions, apart, sensing).await
+    }
+
+    /// [`Self::stand_up_apart`], with what runs each site's requests. `None`
+    /// simulates it.
+    pub async fn stand_up_with(
+        specs: Vec<(SiteSpec, Option<Arc<dyn Backend>>)>,
+        regions: &[&str],
+        apart: Duration,
+        sensing: bool,
+    ) -> Result<Self, Error> {
         let org = Org::new()?;
         let mut partner = Org::new()?;
         // One mesh, so one network key. It admits a node to the network and
         // says nothing about what it may call.
         partner.psk = org.psk;
         let mut shared = HashMap::new();
-        for spec in specs.iter().filter(|spec| spec.partner) {
+        for (spec, _) in specs.iter().filter(|(spec, _)| spec.partner) {
             for model in &spec.models {
                 if !shared.contains_key(model.name) {
                     shared.insert(model.name, partner.share(model.name, &org)?);
@@ -1410,9 +1804,10 @@ impl Federation {
             }
         }
         let mut sites = Vec::new();
-        for spec in specs {
+        for (spec, backend) in specs {
             let owner = if spec.partner { &partner } else { &org };
-            sites.push(Site::stand_up(owner, spec, &shared).await?);
+            let (mesh, _) = owner.member(spec.name, true).await?;
+            sites.push(Site::on(mesh, spec, &shared, backend)?);
         }
         let mut callers = Vec::new();
         let mut links = Vec::new();
@@ -1424,7 +1819,7 @@ impl Federation {
             } else {
                 (&org, &shared)
             };
-            let member = owner.member(&format!("ingress-{index}"), sensing).await?;
+            let (mesh, pass) = owner.member(&format!("ingress-{index}"), sensing).await?;
             // Protected calls need a direct session to the provider.
             for site in &sites {
                 let mut address = site.mesh.local_addr();
@@ -1435,33 +1830,20 @@ impl Federation {
                 }
                 let address = address.to_string();
                 let (accepted, connected) = tokio::join!(
-                    site.mesh.accept(member.mesh.node_id()),
-                    member
-                        .mesh
-                        .connect(&address, site.mesh.public_key(), site.node_id()),
+                    site.mesh.accept(mesh.node_id()),
+                    mesh.connect(&address, site.mesh.public_key(), site.node_id()),
                 );
                 accepted?;
                 connected?;
                 // Dial it again whenever it restarts or drops out.
-                member.mesh.keep_attached(site.node_id());
+                mesh.keep_attached(site.node_id());
             }
-            let client = member
-                .mesh
-                .org(owner.caller_credentials(&member.identity, granted)?)?;
-            callers.push(Ingress {
-                mesh: member.mesh,
-                partner: is_partner,
-                region: (*region).into(),
-                sites: Mutex::new(sites.iter().map(Site::node_id).collect()),
-                client,
-                sensing,
-                watches: Mutex::new(Vec::new()),
-                homes: Mutex::new(HashMap::new()),
-                prefers_home: AtomicBool::new(true),
-                insists: AtomicBool::new(true),
-                places_by_reading: AtomicBool::new(true),
-                partner_charge: Mutex::new(None),
-            });
+            let client = mesh.org(pass.credentials(granted)?)?;
+            let ids = sites.iter().map(Site::node_id).collect();
+            let mut ingress = Ingress::on(mesh, client, ids, sensing);
+            ingress.partner = is_partner;
+            ingress.region = (*region).into();
+            callers.push(ingress);
         }
         for site in &mut sites {
             site.start().await?;
@@ -1492,7 +1874,8 @@ impl Federation {
         let org = &self.orgs[usize::from(spec.partner)];
         let returns = org.members.lock().contains_key(spec.name);
         let region = spec.region;
-        let mut site = Site::stand_up(org, spec, &self.shared).await?;
+        let (mesh, _) = org.member(spec.name, true).await?;
+        let mut site = Site::on(mesh, spec, &self.shared, None)?;
         let (id, address) = (site.node_id(), site.mesh.local_addr());
         if returns {
             let mut ends = Vec::new();

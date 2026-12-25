@@ -195,6 +195,7 @@ fn arrivals(seed: u64, seconds: u64) -> Vec<Arrival> {
                 tokens_in: rng.random_range(16..512),
                 tokens_out: rng.random_range(32..=128),
                 conversation: None,
+                body: None,
             },
         });
     }
@@ -239,6 +240,7 @@ fn conversations(seed: u64, seconds: u64, load: u64) -> Vec<Arrival> {
                 tokens_in: rng.random_range(first),
                 tokens_out: rng.random_range(32..=128),
                 conversation: Some(arrivals.len() as u64),
+                body: None,
             },
         });
     }

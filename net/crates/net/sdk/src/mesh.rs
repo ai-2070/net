@@ -48,11 +48,13 @@ use net::adapter::net::{
 };
 use net::adapter::Adapter;
 
-/// Per-stream inbound types: one event with its authenticated sender,
-/// and the pull queue [`Mesh::open_stream_inbox`] returns.
 pub use net::adapter::net::behavior::org_admission_replay::AdmissionReplayConfig;
 #[cfg(feature = "cortex")]
 pub use net::adapter::net::cortex::rpc::CallLimits as ProtectedCallLimits;
+/// The key [`MeshBuilder::noise_static_key`] takes.
+pub use net::adapter::net::NoiseStaticKey;
+/// Per-stream inbound types: one event with its authenticated sender,
+/// and the pull queue [`Mesh::open_stream_inbox`] returns.
 pub use net::adapter::net::{StreamInboundEvent, StreamInbox, StreamTerminal, StreamTerminalCause};
 
 /// A registration made by [`Mesh::on_stream_terminal`]. Dropping it

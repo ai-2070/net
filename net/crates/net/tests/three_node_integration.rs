@@ -5230,7 +5230,7 @@ async fn test_send_on_stream_backpressure_when_concurrent() {
     );
     assert_eq!(stats.tx_window, 128);
 
-    Arc::try_unwrap(a).ok().unwrap().shutdown().await.unwrap();
+    a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
 
@@ -5301,7 +5301,7 @@ async fn test_send_with_retry_eventually_succeeds_through_backpressure() {
     let stats = a.stream_stats(nid_b, 8888).expect("stream stats");
     assert!(stats.tx_credit_remaining > 0);
 
-    Arc::try_unwrap(a).ok().unwrap().shutdown().await.unwrap();
+    a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
 
@@ -5410,6 +5410,6 @@ async fn test_v2_serial_sender_sees_backpressure_on_slow_receiver() {
          otherwise the v2 loop is not actually active"
     );
 
-    Arc::try_unwrap(a).ok().unwrap().shutdown().await.unwrap();
+    a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }

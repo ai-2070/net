@@ -175,7 +175,7 @@ async fn bad_requests_are_refused_before_the_mesh() {
     let response = post(&app, KEY, unknown).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(error_code(response).await, "model_not_found");
-    for tokens in [0, 4_097] {
+    for tokens in [0, 32_769] {
         let response = post(&app, KEY, chat(false, tokens)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{tokens}");
     }
