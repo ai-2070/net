@@ -1522,6 +1522,16 @@ pub struct Ingress {
     /// What using a partner's site is worth in time. `None`: our own ready
     /// sites always come first, however long they queue.
     pub partner_charge: Mutex<Option<Duration>>,
+    /// Keeps every site ready to answer this ingress.
+    prepares: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Ingress {
+    fn drop(&mut self) {
+        if let Some(task) = &self.prepares {
+            task.abort();
+        }
+    }
 }
 
 /// Where an ingress finds a site.
@@ -1550,10 +1560,20 @@ impl Ingress {
             mesh.keep_attached_via(site.node_id, &address, &site.public_key)?;
         }
         let ids = sites.iter().map(|site| site.node_id).collect();
-        let ingress = Self::on(mesh, client, ids, true);
+        let mut ingress = Self::on(mesh, client, ids, true);
         for model in models {
             ingress.watch(model)?;
         }
+        // The first request for a model at a site is then as fast as the next.
+        let (client, models) = (ingress.client.clone(), models.to_vec());
+        ingress.prepares = Some(tokio::spawn(async move {
+            loop {
+                for model in &models {
+                    let _ = client.prepare(&service(model)).await;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }));
         Ok(ingress)
     }
 
@@ -1573,6 +1593,7 @@ impl Ingress {
             moved_on: AtomicU64::new(0),
             places_by_reading: AtomicBool::new(true),
             partner_charge: Mutex::new(None),
+            prepares: None,
         }
     }
 
@@ -1935,6 +1956,12 @@ impl Ingress {
             watches.push(self.mesh.sensing()?.watch(query)?);
         }
         Ok(())
+    }
+
+    /// Get ready for the first request for `model` at every site, and say how
+    /// many are.
+    pub async fn prepare(&self, model: &str) -> Result<usize, Error> {
+        Ok(self.client.prepare(&service(model)).await?)
     }
 
     /// How many sites it has a readiness verdict from for `model`.

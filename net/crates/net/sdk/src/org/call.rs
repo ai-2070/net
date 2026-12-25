@@ -495,6 +495,33 @@ impl<Resp: DeserializeOwned + Unpin> futures::Stream for OrgDuplexStream<Resp> {
 impl OrgClient {
     /// Call a protected service (OSDK §2).
     ///
+    /// Get ready to call `service` at every provider [`Self::call`] could pick
+    /// now, so that the first call to each is as fast as the ones after it.
+    /// Otherwise that call first waits a round trip for the provider to accept
+    /// this caller as a receiver of its replies.
+    ///
+    /// Returns how many providers are ready. One that fails, or has no direct
+    /// session, is left out: calls work without this. Providers come and go
+    /// and a restarted one forgets its callers, so repeat it now and then.
+    /// Nothing is sent to a provider that is ready already.
+    pub async fn prepare(&self, service: &str) -> Result<usize, OrgSdkError> {
+        let capability = CapabilityAuthorityId::for_tag(&nrpc_tag(service));
+        let providers: std::collections::BTreeSet<u64> = {
+            let capture = self
+                .capture_private(&capability)
+                .map_err(|refusal| cold_refusal_error(&capability, refusal, 0))?;
+            let (candidates, _) = self.derive_captured(&capability, &capture);
+            let direct = candidates?.into_iter().filter(|c| c.direct);
+            direct.map(|c| c.provider.node_id()).collect()
+        };
+        let node = &self.node;
+        let asked = providers
+            .into_iter()
+            .map(|provider| node.prepare_replies(provider, service));
+        let answers = futures::future::join_all(asked).await;
+        Ok(answers.iter().filter(|answer| answer.is_ok()).count())
+    }
+
     /// Discovers privately, selects one authorized provider, mints a canonical
     /// request-bound proof, and issues one exact-target call.
     ///
