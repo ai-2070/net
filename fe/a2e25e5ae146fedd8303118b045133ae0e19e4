@@ -1,0 +1,37 @@
+net/crates/net/sdk/tests/rpc_outage.rs
+  s_77756dea984ca7::t_d1c16e706ffae5 61
+net/crates/net/examples/gpu-federation/src/main.rs
+  s_77756dea984ca7::t_d1c16e706ffae5 26
+net/crates/net/examples/gpu-federation/tests/server.rs
+  s_77756dea984ca7::t_d1c16e706ffae5 176
+net/crates/net/sdk/examples/gpu_federation/fleet.rs
+  s_77756dea984ca7::t_31ef829e9f1d89 1-184
+net/crates/net/sdk/tests/gpu_federation.rs
+  s_77756dea984ca7::t_d1c16e706ffae5 43
+net/crates/net/sdk/examples/gpu_federation/federation.rs
+  s_77756dea984ca7::t_d1c16e706ffae5 238-240,786-788,800,807-819,873-887,889,928,965-966,1016-1021,1026-1027,1061,1063,1069-1070,1076-1077,1127,1438,1721-1746,1780,1782,1846-1857,1924,1931,1977
+  s_77756dea984ca7::t_31ef829e9f1d89 1131,1137,1139
+net/crates/net/examples/gpu-federation/tests/http.rs
+  s_77756dea984ca7::t_d1c16e706ffae5 26
+net/crates/net/sdk/examples/gpu_federation/main.rs
+  s_77756dea984ca7::t_d1c16e706ffae5 146
+  s_77756dea984ca7::t_31ef829e9f1d89 31-37,49,82-83,96-97,110-118,584-587
+docs/internal/plans/GPU_FEDERATION_LIVE_LOAD_PLAN.md
+  s_77756dea984ca7::t_1899187f76640f 3,41-50
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fea2e25e5ae146fedd8303118b045133ae0e19e4",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
