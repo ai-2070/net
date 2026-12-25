@@ -173,6 +173,7 @@ fn site(name: &'static str, slots: usize) -> SiteSpec {
         name,
         region: "test",
         partner: false,
+        pool_per_model: false,
         gpu: "RTX 4090",
         slots,
         tokens_per_sec: 100,

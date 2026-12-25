@@ -1,6 +1,6 @@
 # Live load for large GPU federations
 
-Status: agreed, 2026-12-25; step 1 under way. Follows `GPU_FEDERATION_PLAN.md`.
+Status: agreed, 2026-12-25; step 1 done. Follows `GPU_FEDERATION_PLAN.md`.
 
 **Goal:** 10 to 20 sites, 20 to 50 models each and a few ingresses, with load pushed as it changes.
 
@@ -37,6 +37,16 @@ Measured with simulated sites and three ingresses, every model on every site:
    - Every answer brings the site's current wait back with it.
 5. **Never degrade silently.** Past a limit, calls still go out, and the ingress reports which pools it cannot see.
 6. **Later: partial announcements to watchers.** Announcements already travel in parts, and a peer is sent only the parts it lacks. But every peer gets every part and skips what it does not want. Let a peer say what it wants, so the sender can skip it.
+
+## Baseline
+
+`--fleet`, release build, one Mac, 5 requests a second for each site. "Seen" counts the site and model pairs all three ingresses have a verdict for.
+
+- **10x20, shared pools:** sees 600 of 600 in 2.1 s. 200 updates a second idle, 1,737 loaded. p95 30 ms.
+- **20x20, shared pools:** sees 768 of 1,200, which is 256 for each ingress. 324 idle, 2,752 loaded. p95 28 ms.
+- **20x50, a pool per model:** sees 768 of 3,000. 565 idle, 755 loaded. p95 30 ms.
+
+No watch was refused in any of them, so nothing says that pairs are missing. The load is light, so not seeing them does not show in the latency yet.
 
 ## Care needed
 

@@ -40,6 +40,7 @@ fn site(name: &'static str, slots: usize, queue: usize) -> SiteSpec {
         name,
         region: "test",
         partner: false,
+        pool_per_model: false,
         gpu: "H100",
         slots,
         tokens_per_sec: 100,
