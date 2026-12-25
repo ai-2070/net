@@ -865,3 +865,42 @@ async fn a_cold_model_is_loaded_where_that_is_quickest_and_only_once() {
         assert_eq!(answers, (name.to_string(), name.to_string()));
     }
 }
+
+/// Two ingresses that pick the same idle site at the same moment: the second
+/// request is turned away on arrival and served by the other site at once,
+/// not queued behind the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_would_wait_longer_than_expected_goes_elsewhere() {
+    let sites = vec![(site("a", 1, 4), None), (site("b", 1, 4), None)];
+    let apart = Duration::from_millis(40);
+    let federation = Federation::stand_up_with(sites, &["x", "y"], apart, true)
+        .await
+        .unwrap();
+    let ask = |ingress: usize| {
+        let ingress = &federation.ingresses[ingress];
+        async move {
+            let mut request = request();
+            request.tokens_out = 100;
+            let answer = ingress.infer(MODEL, &request, 3, Duration::ZERO).await;
+            answer.unwrap()
+        }
+    };
+    let moved = || -> u64 {
+        let each = federation.ingresses.iter();
+        each.map(|i| i.moved_on.load(Ordering::Relaxed)).sum()
+    };
+    for round in 0..12 {
+        let (one, other) = tokio::join!(ask(0), ask(1));
+        for outcome in [&one, &other] {
+            let waited = outcome.waited;
+            assert!(waited < Duration::from_millis(200), "{round}: {waited:?}");
+        }
+        assert_ne!(one.site, other.site, "{round}");
+        // Which site each finds nearest varies by microseconds.
+        if moved() > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    panic!("they never picked the same site");
+}

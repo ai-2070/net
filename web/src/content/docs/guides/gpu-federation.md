@@ -99,6 +99,14 @@ The wait includes loading the model. If every site has it cold, the one that loa
 soonest gets the request, and later requests wait for that copy while that is quicker
 than loading another.
 
+### Check the wait on arrival
+
+Two ingresses can pick the same idle site before either sees the other's request. So
+send the wait you expected along with the request. If the site's real wait is longer by
+more than a round trip, have it refuse at once and name the real one, and place the
+request again with that added in [`charging`](#overflow-to-a-partner). Let the last
+attempt take any wait. In our simulation this halved the slowest answers at 80% load.
+
 Say ready for as long as a caller would accept the wait. The example uses the same
 two seconds a call asks for by default. A site that says not ready early gives up
 its estimate, and when every site is busy the caller can no longer tell which queue
