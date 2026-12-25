@@ -15,6 +15,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   classifyError,
+  handlerRan,
   RpcCancelledError,
   RpcCodecError,
   RpcError,
@@ -224,9 +225,28 @@ describe('defaultRetryable', () => {
     expect(defaultRetryable(42)).toBe(false)
   })
 
+  // The handler ran and only its reply was lost: a retry runs it again. It
+  // still says something about the provider's health.
+  it('refuses an error whose handler ran, which still counts for the breaker', () => {
+    const message = 'nrpc:server_error: status=0x0006 message=x'
+    const raw = Object.assign(new Error(message), {
+      cause: new Error('nrpc-handler-ran'),
+    })
+    const typed = classifyError(raw) as RpcServerError
+    expect(typed.handlerRan).toBe(true)
+    expect(typed.message).toBe(message)
+    expect('handlerRan' in new RpcServerError(message)).toBe(false)
+    for (const err of [raw, typed]) {
+      expect(handlerRan(err)).toBe(true)
+      expect(defaultRetryable(err)).toBe(false)
+      expect(defaultBreakerFailure(err)).toBe(true)
+    }
+    const other = Object.assign(new Error(message), { cause: new Error('x') })
+    expect(handlerRan(other)).toBe(false)
+    expect(defaultRetryable(other)).toBe(true)
+  })
+
   it('defaultBreakerFailure has the same shape as defaultRetryable', () => {
-    // The Rust SDK defines default_breaker_failure as an alias of
-    // default_retryable; pin the same delegation here.
     const cases: Array<[Error, boolean]> = [
       [new RpcNoRouteError('x'), false],
       [new RpcTimeoutError('x'), true],

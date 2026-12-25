@@ -23,7 +23,8 @@
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { appError } from '../mesh_rpc'
+import { appError, RetryPolicy, TypedMeshRpc } from '../mesh_rpc'
+import { classifyError, handlerRan, RpcServerError } from '../errors'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const binding: any = await import('../index')
@@ -119,6 +120,49 @@ describe('live nRPC registration through the Node binding', () => {
     handle.close()
     expect(handle.isClosed()).toBe(true)
   }, 30_000)
+
+  // A reply over the 1 MiB limit is replaced by an error after its handler
+  // ran. A handler that fails has the same status and no such mark.
+  it('does not run a handler again when only its reply was lost', async () => {
+    const { server, serverRpc, clientRpc } = await pair()
+    const runs = { lost: 0, failing: 0 }
+    const lost = serverRpc.serve('live.lost', async () => {
+      runs.lost += 1
+      return Buffer.alloc(2 * 1024 * 1024)
+    })
+    const failing = serverRpc.serve('live.failing', async () => {
+      runs.failing += 1
+      throw new Error('boom')
+    })
+    const typed = new TypedMeshRpc(clientRpc)
+    const failure = async (service: string, policy: RetryPolicy) => {
+      try {
+        await typed.callWithRetry(server.nodeId(), service, {}, undefined, policy)
+      } catch (e) {
+        return e
+      }
+      throw new Error('the call succeeded')
+    }
+    const fast = { maxAttempts: 3, initialBackoffMs: 1 }
+
+    const err = await failure('live.lost', new RetryPolicy(fast))
+    expect(runs.lost).toBe(1)
+    expect(handlerRan(err)).toBe(true)
+    const seen = classifyError(err) as RpcServerError
+    expect(seen).toBeInstanceOf(RpcServerError)
+    expect([seen.status, seen.handlerRan]).toEqual([6, true])
+
+    const plain = await failure('live.failing', new RetryPolicy(fast))
+    expect(runs.failing).toBe(3)
+    expect(handlerRan(plain)).toBe(false)
+    expect((classifyError(plain) as RpcServerError).status).toBe(6)
+
+    // The caller's own predicate has the final say.
+    await failure('live.lost', new RetryPolicy({ ...fast, retryable: () => true }))
+    expect(runs.lost).toBe(4)
+    lost.close()
+    failing.close()
+  }, 60_000)
 
   it('registers a server-streaming handler and delivers every chunk', async () => {
     const { server, serverRpc, clientRpc } = await pair()

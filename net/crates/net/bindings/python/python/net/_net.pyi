@@ -3647,6 +3647,11 @@ class RpcServerError(RpcError):
     """The server returned a non-Ok status. The message carries the status
     code and the server's diagnostic text."""
 
+    handler_ran: bool
+    """On an error a call raised: ``True`` when the handler already ran and
+    only its reply was lost, so that calling again runs it again. NOT retried
+    by the default retry policy. Absent on an error built any other way."""
+
 class RpcTransportError(RpcError):
     """Underlying transport / publish failure (encryption, congestion, ...).
     Distinct from :class:`RpcNoRouteError`; the default retry policy DOES

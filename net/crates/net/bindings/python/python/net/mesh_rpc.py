@@ -1521,7 +1521,16 @@ def default_retryable(err: BaseException) -> bool:
     """Default predicate for ``RetryPolicy``. Retries Timeout,
     Transport, and ServerError(Internal/Backpressure/Timeout).
     Skips NoRoute and Codec failures (caller-fixable / terminal),
-    plus application errors (status >= 0x8000).
+    plus application errors (status >= 0x8000), and any ServerError
+    whose ``handler_ran`` is true: only the reply was lost, and a
+    retry would run the handler again.
+    """
+    return not getattr(err, "handler_ran", False) and _is_transient(err)
+
+
+def _is_transient(err: BaseException) -> bool:
+    """The errors that say the provider or the way to it is in trouble,
+    whether or not the call may be repeated.
     """
     if err is None:
         return False
@@ -1552,7 +1561,7 @@ def default_retryable(err: BaseException) -> bool:
                 f"RpcServerError message {str(err)!r}; assuming "
                 "retryable (Rust formatter spec drifted?)",
                 RuntimeWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
             return True
         return status in (_STATUS_INTERNAL, _STATUS_BACKPRESSURE, _STATUS_TIMEOUT)
@@ -1562,9 +1571,11 @@ def default_retryable(err: BaseException) -> bool:
 def default_breaker_failure(err: BaseException) -> bool:
     """Default predicate for ``CircuitBreaker``. Same shape as
     ``default_retryable`` — counts transient infrastructure
-    failures, skips application errors and codec/no-route faults.
+    failures, skips application errors and codec/no-route faults —
+    but also counts those it would retry had the handler not already
+    run: they still say the provider is in trouble.
     """
-    return default_retryable(err)
+    return _is_transient(err)
 
 
 # ---------------------------------------------------------------------------
