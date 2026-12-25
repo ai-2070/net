@@ -789,7 +789,8 @@ enum Cadence {
     Every,
     /// Send them flagged [`SYNC_FLAG_QUIET`].
     QuietSend,
-    /// Send none: the last flagged ones cover this tick.
+    /// Send none: the last flagged ones cover this tick. A peer whose own
+    /// last one was not flagged gets one all the same.
     QuietSkip,
 }
 
@@ -1665,7 +1666,12 @@ async fn on_tick(
                 match cadence {
                     Cadence::Every => {}
                     Cadence::QuietSend => msg.features |= SYNC_FLAG_QUIET,
-                    Cadence::QuietSkip => continue,
+                    // A peer that heartbeats every interval may have just
+                    // started, on a channel that was quiet: it hears of no
+                    // leader until somebody speaks, and elects itself after
+                    // three intervals. So it is answered until it is quiet too.
+                    Cadence::QuietSkip if tracker.lock().said_quiet(target) => continue,
+                    Cadence::QuietSkip => msg.features |= SYNC_FLAG_QUIET,
                 }
                 if let Err(e) = dispatcher.send_heartbeat(target, msg).await {
                     tracing::trace!(target=?target, error=?e, "replication: heartbeat send failed");
@@ -3690,6 +3696,48 @@ mod tests {
         tokio::time::sleep(BEAT * 2).await;
         assert_eq!(coordinator.role(), ReplicaRole::Leader, "nobody is there");
         handle.cancel().await;
+    }
+
+    /// Audit issue 199. A quiet leader answers a replica that is not quiet:
+    /// one that restarted knows of no leader, and would elect itself before
+    /// the next quiet heartbeat.
+    #[tokio::test]
+    async fn a_quiet_leader_answers_a_replica_that_restarted() {
+        let mut inputs = build_inputs(0x20, vec![0x10, 0x20], 60_000);
+        inputs.quiet_when_idle = true;
+        let coordinator = replica_coordinator().await;
+        for (role, why) in [
+            (ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats),
+            (ReplicaRole::Leader, TransitionSignal::ElectionWon),
+        ] {
+            coordinator.transition_to(role, why).await.unwrap();
+        }
+        let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(60_000)));
+        let state = build_state(tracker.clone(), build_budget());
+        let recorder = Arc::new(RecorderDispatcher::default());
+        let dispatcher = recorder.clone() as Arc<dyn ReplicationDispatcher>;
+        let replica_says = |flag: u8| {
+            let mut t = tracker.lock();
+            t.record_heartbeat(0x10, ReplicaRole::Replica, 42, Instant::now());
+            t.record_features(0x10, SYNC_FEATURE_QUIET | flag);
+        };
+        // What one tick sent, as the flags of its heartbeats.
+        let tick = || async {
+            recorder.heartbeats.lock().clear();
+            on_tick(&inputs, &coordinator, &dispatcher, &state).await;
+            let sent = recorder.heartbeats.lock();
+            let flags = sent.iter().map(|(_, hb)| hb.features & SYNC_FLAG_QUIET);
+            flags.collect::<Vec<_>>()
+        };
+        replica_says(SYNC_FLAG_QUIET);
+        for _ in 0..=QUIET_AFTER_TICKS {
+            tick().await;
+        }
+        assert_eq!(tick().await, [], "the channel is quiet");
+        replica_says(0);
+        assert_eq!(tick().await, [SYNC_FLAG_QUIET], "the replica restarted");
+        replica_says(SYNC_FLAG_QUIET);
+        assert_eq!(tick().await, []);
     }
 
     /// Audit issue 175. While a tick waits for a slow fsync the node still
