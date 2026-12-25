@@ -138,7 +138,7 @@ The bandwidth budget is a token bucket; leaders reject `SyncRequest`s with `Sync
 
 The denominator is currently a 1 Gbps placeholder; the proximity-graph throughput probe wires the measured peak in a follow-up.
 
-The channels of one manager also share two limits, which are not configurable: a leader sends one peer at most that 1 Gbps in total, and a replica asks for at most eight 256 KiB windows at once, which its channels take in turn. A thousand channels that fall behind together therefore catch up at the pace the socket can take, not all at once.
+The channels of one manager also share two limits, which are not configurable: a leader sends one peer at most that 1 Gbps in total, and a replica asks for at most eight 256 KiB windows at once, which its channels take in turn. One channel gets up to three of them while no other waits. A thousand channels that fall behind together therefore catch up at the pace the socket can take, not all at once.
 
 ### `default_bandwidth_class: BandwidthClass`
 
@@ -264,4 +264,4 @@ For per-channel introspection (current role, manual transition for recovery), us
 
 - **One writer per channel.** The leader is the single writer. RedEX is append-only and monotonic on `seq`; multi-writer topologies are out of scope.
 - **Best-effort under pressure.** The leader's replication factor is a hard guarantee, but individual replicas fall back to `UnderCapacity` policy when local storage saturates.
-- **Skip-ahead is heap-only.** When the leader trims past a replica's local tail, in-memory replicas can `skip_to(first_seq)` and retry. Persistent files reject `skip_to` with a typed error; affected replicas fall back to NACK + heartbeat-cycle recovery while the persistent-tier rebuild path is in development.
+- **Skip-ahead is heap-only.** When the leader trims past a replica's local tail, in-memory replicas can `skip_to(first_seq)` and retry. Persistent files reject `skip_to` with a typed error; affected replicas stay at their tail, ask again at growing intervals up to 30 s, and count each refusal in `behind_retention_total`, while the persistent-tier rebuild path is in development.

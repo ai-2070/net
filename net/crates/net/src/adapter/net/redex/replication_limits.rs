@@ -54,9 +54,13 @@ impl NodeLimits {
         }
     }
 
-    /// A turn now, if one is free and nobody waits for it.
-    pub(super) fn try_turn(&self) -> Option<OwnedSemaphorePermit> {
-        self.turns.clone().try_acquire_owned().ok()
+    /// Up to `windows` turns now, held as one: as many as are free, and none
+    /// while anybody waits.
+    pub(super) fn try_turns(&self, windows: usize) -> Option<OwnedSemaphorePermit> {
+        (1..=windows).rev().find_map(|n| {
+            let n = u32::try_from(n).ok()?;
+            self.turns.clone().try_acquire_many_owned(n).ok()
+        })
     }
 
     /// The next turn. The place in the queue is the future's, from its first

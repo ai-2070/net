@@ -251,7 +251,7 @@ follow-up.
 The channels of one manager also share two limits, which are not
 configurable: a leader sends one peer at most that 1 Gbps in total, and a
 replica asks for at most eight 256 KiB windows at once, which its channels
-take in turn. A thousand channels that fall behind together therefore catch
+take in turn. One channel gets up to three of them while no other waits. A thousand channels that fall behind together therefore catch
 up at the pace the socket can take, not all at once.
 
 ### `quiet_when_idle: bool`

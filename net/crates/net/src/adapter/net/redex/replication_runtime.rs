@@ -2777,7 +2777,8 @@ async fn start_pull(
 
 /// Go on with the pull once it has a turn: now if one is free, else when
 /// [`on_turn`] brings it. The turn it had goes to whoever has waited longest,
-/// so channels that are behind advance a window at a time, all of them.
+/// so channels that are behind advance a window at a time, all of them. While
+/// nobody waits, a pull that loses nothing takes several.
 async fn next_window(
     inputs: &RuntimeInputs,
     dispatcher: &Arc<dyn ReplicationDispatcher>,
@@ -2789,11 +2790,13 @@ async fn next_window(
             return;
         };
         pull.turn = None;
-        pull.turn = state.limits.try_turn();
-        pull.queued = pull.turn.is_none();
-        if pull.queued {
+        pull.turn = state.limits.try_turns(pull.width());
+        let Some(turn) = &pull.turn else {
+            pull.queued = true;
             return;
-        }
+        };
+        pull.queued = false;
+        pull.open(turn.num_permits());
     }
     request_range(inputs, dispatcher, state).await;
 }
@@ -2820,6 +2823,7 @@ async fn on_turn(
             *slot = None;
             return;
         };
+        pull.open(turn.num_permits());
         pull.turn = Some(turn);
         pull.queued = false;
     }
@@ -6173,7 +6177,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn channels_that_catch_up_together_take_turns() {
         let limits = Arc::new(NodeLimits::with(1, u64::MAX));
-        let taken = limits.try_turn().unwrap();
+        let taken = limits.try_turns(1).unwrap();
         let pairs: Vec<_> = (0..4)
             .map(|_| {
                 let leader_file = build_file_for_tests();
@@ -6200,7 +6204,7 @@ mod tests {
         assert!(asked() > 0);
         // The last window's turn is back.
         for _ in 0..100 {
-            if limits.try_turn().is_some() {
+            if limits.try_turns(1).is_some() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
