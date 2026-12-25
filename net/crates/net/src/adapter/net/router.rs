@@ -6,14 +6,14 @@
 //! - Low-latency packet forwarding
 //! - Per-stream statistics
 
-use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
-use crossbeam_queue::ArrayQueue;
+use crossbeam_queue::{ArrayQueue, SegQueue};
 use dashmap::DashMap;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 
 use super::transport::PeerAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -211,98 +211,108 @@ pub struct QueuedPacket {
 
 /// Per-stream queue for fair scheduling
 struct StreamQueue {
-    queue: ArrayQueue<QueuedPacket>,
-    packets_sent_this_round: AtomicU64,
+    /// Takes memory for what it holds, not for its capacity: most streams
+    /// have a packet or two waiting, and there may be thousands of them.
+    queue: SegQueue<QueuedPacket>,
+    /// Packets in `queue`, counted before they are pushed.
+    len: AtomicUsize,
+    capacity: usize,
+    /// Whether the queue is in one of the scheduler's [`Turns`]. Set by
+    /// whoever puts it there; cleared when it is taken out empty.
+    lined_up: AtomicBool,
+    /// The round `sent` counts for. Both are used under the lock of
+    /// [`Turns`] only.
+    round: AtomicU64,
+    sent: AtomicU64,
     /// Fairness weight (quantum multiplier). `1` is equal-share; higher
     /// values let this stream ship `weight × session_quantum` packets
-    /// per round before round-reset. Always ≥ 1.
+    /// per round. Always ≥ 1.
     weight: AtomicU64,
 }
 
 impl StreamQueue {
     fn new_with_weight(capacity: usize, weight: u8) -> Self {
         Self {
-            queue: ArrayQueue::new(capacity),
-            packets_sent_this_round: AtomicU64::new(0),
+            queue: SegQueue::new(),
+            len: AtomicUsize::new(0),
+            capacity,
+            lined_up: AtomicBool::new(false),
+            round: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
             weight: AtomicU64::new(weight.max(1) as u64),
         }
     }
 
     fn push(&self, packet: QueuedPacket) -> Result<(), QueuedPacket> {
-        self.queue.push(packet)
+        let counted = self
+            .len
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |len| {
+                (len < self.capacity).then_some(len + 1)
+            });
+        if counted.is_err() {
+            return Err(packet);
+        }
+        self.queue.push(packet);
+        Ok(())
     }
 
     fn pop(&self) -> Option<QueuedPacket> {
-        self.queue.pop()
-    }
-
-    #[allow(dead_code)]
-    fn len(&self) -> usize {
-        self.queue.len()
+        let packet = self.queue.pop()?;
+        self.len.fetch_sub(1, Ordering::AcqRel);
+        Some(packet)
     }
 
     fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.len.load(Ordering::Acquire) == 0
     }
 
-    fn reset_round(&self) {
-        self.packets_sent_this_round.store(0, Ordering::Relaxed);
+    /// Called with the queue taken out of the line. Whether it stays out:
+    /// `false` when it has packets, and the caller has to put it back.
+    fn stays_out(&self) -> bool {
+        if !self.queue.is_empty() {
+            return false;
+        }
+        self.lined_up.swap(false, Ordering::SeqCst);
+        // An `enqueue` pushes first and looks at `lined_up` second. One that
+        // still saw it set has pushed by now, and is seen here.
+        self.queue.is_empty() || self.lined_up.swap(true, Ordering::SeqCst)
     }
 
-    fn increment_sent(&self) -> u64 {
-        self.packets_sent_this_round.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn sent_this_round(&self) -> u64 {
-        self.packets_sent_this_round.load(Ordering::Relaxed)
+    /// Packets sent in `round`.
+    fn sent_in(&self, round: u64) -> u64 {
+        if self.round.swap(round, Ordering::Relaxed) != round {
+            self.sent.store(0, Ordering::Relaxed);
+        }
+        self.sent.load(Ordering::Relaxed)
     }
 
     fn weight(&self) -> u64 {
         self.weight.load(Ordering::Relaxed).max(1)
     }
 
-    #[allow(dead_code)]
     fn set_weight(&self, weight: u8) {
         self.weight.store(weight.max(1) as u64, Ordering::Relaxed);
     }
+}
+
+/// The streams with packets waiting, in the order they are served. A stream
+/// with none is in neither line, so an idle one costs a dequeue nothing.
+#[derive(Default)]
+struct Turns {
+    /// Those with some of their quantum left in this round.
+    current: VecDeque<Arc<StreamQueue>>,
+    /// Those that have used it up, and wait for the next one.
+    spent: VecDeque<Arc<StreamQueue>>,
+    /// Counts rounds. One ends when `current` is empty.
+    round: u64,
 }
 
 /// Fair scheduler for stream fairness
 pub struct FairScheduler {
     /// Per-stream queues
     streams: DashMap<u64, Arc<StreamQueue>>,
-    /// PERF_AUDIT §3.1 — incrementally-maintained snapshot of the
-    /// set of stream-ids in `streams`. Pre-fix `dequeue` allocated
-    /// a fresh `Vec<u64>` per call (often twice on quantum-reset
-    /// paths) by walking the DashMap — O(streams) work + a heap
-    /// alloc on the per-packet send path that §2.1's batching
-    /// wants to route MORE traffic through. The snapshot is
-    /// rebuilt only when the stream-set actually changes (the
-    /// vacant arm of `enqueue`, or after `cleanup_empty` evicts at least one entry), so steady-
-    /// state dequeue pays a single `ArcSwap::load_full` (a
-    /// relaxed-load + Arc clone). Long-lived streams mean
-    /// rebuild rate is orders of magnitude below dequeue rate.
-    ///
-    /// The snapshot may briefly lag the DashMap (a concurrent
-    /// enqueue can add a stream between snapshot-build and
-    /// dequeue's iteration). That's the same race as the pre-fix
-    /// code — a dequeue that started before the new stream landed
-    /// won't service it this call; the next call's load picks up
-    /// the updated snapshot.
-    active_streams: ArcSwap<Vec<u64>>,
-    /// Version counter for the active-stream snapshot protocol.
-    /// Bumped at every stream-set mutation site *after* the DashMap
-    /// change and *before* [`Self::rebuild_active_streams`] runs.
-    /// The rebuild loop re-checks this after its `store`: if the
-    /// version moved while it was collecting, another mutation
-    /// landed concurrently and this rebuild's snapshot may be stale
-    /// — retry. Without this, two racing rebuilds can store out of
-    /// order (cleanup's pre-insert collection overwriting enqueue's
-    /// post-insert one), leaving a stream with queued packets
-    /// permanently absent from the snapshot: occupied-arm enqueues
-    /// never rebuild and cleanup never evicts a non-empty queue, so
-    /// nothing would ever repair it (lost wakeup).
-    active_streams_version: AtomicU64,
+    /// Which stream sends next.
+    turns: parking_lot::Mutex<Turns>,
     /// Priority queue (bypasses fair scheduling)
     priority_queue: ArrayQueue<QueuedPacket>,
     /// Fair quantum
@@ -315,15 +325,9 @@ pub struct FairScheduler {
     total_queued: AtomicU64,
     /// Total packets dropped
     total_dropped: AtomicU64,
-    /// Rotation index for round-robin fairness across dequeue calls.
-    /// Only advances when a dequeue actually pops a packet, so
-    /// rotation correlates with service events rather than poll
-    /// frequency.
-    round_robin_idx: AtomicU64,
     /// Counter incremented on every `dequeue` call (regardless of
     /// whether a packet was popped) for the modulo-1024 cleanup
-    /// trigger. Decoupled from `round_robin_idx` so the rotation fix
-    /// doesn't accidentally suppress cleanup.
+    /// trigger.
     dequeue_call_count: AtomicU64,
     /// **Current** in-queue packet count (enqueued minus dequeued),
     /// across the priority lane and all per-stream queues. Unlike
@@ -348,59 +352,16 @@ impl FairScheduler {
     pub fn new(quantum: usize, max_depth: usize) -> Self {
         Self {
             streams: DashMap::new(),
-            active_streams: ArcSwap::from_pointee(Vec::new()),
-            active_streams_version: AtomicU64::new(0),
+            turns: parking_lot::Mutex::default(),
             priority_queue: ArrayQueue::new(max_depth),
             quantum,
             max_depth,
             notify: Notify::new(),
             total_queued: AtomicU64::new(0),
             total_dropped: AtomicU64::new(0),
-            round_robin_idx: AtomicU64::new(0),
             dequeue_call_count: AtomicU64::new(0),
             current_depth: AtomicU64::new(0),
             weights: DashMap::new(),
-        }
-    }
-
-    /// PERF_AUDIT §3.1 — mark the stream set as changed and rebuild
-    /// the snapshot. Must be called *after* the DashMap mutation so
-    /// any concurrent rebuild that observes the new version also
-    /// observes the mutation. Called from every stream-set mutation
-    /// site: the vacant arm of [`Self::enqueue`], and
-    /// [`Self::cleanup_empty`] when at least one entry was removed.
-    fn note_stream_set_changed(&self) {
-        self.active_streams_version.fetch_add(1, Ordering::SeqCst);
-        self.rebuild_active_streams();
-    }
-
-    /// PERF_AUDIT §3.1 — rebuild the active-stream snapshot from
-    /// the current `streams` DashMap and atomically swap it in.
-    ///
-    /// Lost-wakeup protection: the version counter is re-checked
-    /// after the `store`. If it moved while this rebuild was
-    /// collecting, a concurrent mutation landed and our snapshot
-    /// may predate it — and ArcSwap stores from racing rebuilds
-    /// can land in either order, so a stale collection could
-    /// otherwise overwrite a fresher one and strand a non-empty
-    /// stream outside the snapshot forever. Retrying until the
-    /// version is stable across collect+store guarantees the last
-    /// snapshot standing reflects every mutation (each mutation
-    /// bumps the version *before* its own rebuild, so whichever
-    /// rebuild finishes last either saw the final version or
-    /// retries). SeqCst keeps the version loads and the ArcSwap
-    /// store in one total order; rebuilds only run on stream-set
-    /// changes, so the cost is off the per-packet path.
-    fn rebuild_active_streams(&self) {
-        loop {
-            let v = self.active_streams_version.load(Ordering::SeqCst);
-            let keys: Vec<u64> = self.streams.iter().map(|e| *e.key()).collect();
-            self.active_streams.store(Arc::new(keys));
-            if self.active_streams_version.load(Ordering::SeqCst) == v {
-                break;
-            }
-            // Version moved mid-rebuild: another mutation raced us.
-            // Our snapshot may be stale — collect again.
         }
     }
 
@@ -408,9 +369,8 @@ impl FairScheduler {
     /// multiplier: 1 = equal share (default), higher values give the
     /// stream proportionally more packets per round. Can be set before
     /// any traffic flows: the stream's queue is created by its first
-    /// [`Self::enqueue`], which reads it. Creating the queue here cost
-    /// `max_depth` slots for every stream opened, and most streams never
-    /// go through the scheduler.
+    /// [`Self::enqueue`], which reads it: most streams never go through the
+    /// scheduler.
     pub fn set_stream_weight(&self, stream_id: u64, weight: u8) {
         let weight = weight.max(1);
         if weight == 1 {
@@ -451,11 +411,8 @@ impl FairScheduler {
                 return true;
             }
         } else {
-            // PERF_AUDIT §3.1 — get-or-create with new/existing
-            // discrimination so the active-stream snapshot is
-            // rebuilt only when the set actually changes.
-            let (queue, is_new) = match self.streams.entry(packet.stream_id) {
-                dashmap::mapref::entry::Entry::Occupied(occ) => (occ.get().clone(), false),
+            let queue = match self.streams.entry(packet.stream_id) {
+                dashmap::mapref::entry::Entry::Occupied(occ) => occ.get().clone(),
                 dashmap::mapref::entry::Entry::Vacant(vac) => {
                     // A queue recreated after idle cleanup keeps the
                     // stream's configured weight (WIRE-13).
@@ -464,16 +421,16 @@ impl FairScheduler {
                         .get(&packet.stream_id)
                         .map(|w| *w.value())
                         .unwrap_or(1);
-                    let arc = Arc::new(StreamQueue::new_with_weight(self.max_depth, weight));
-                    vac.insert(arc.clone());
-                    (arc, true)
+                    let queue = Arc::new(StreamQueue::new_with_weight(self.max_depth, weight));
+                    vac.insert(queue.clone());
+                    queue
                 }
             };
-            if is_new {
-                self.note_stream_set_changed();
-            }
 
             if queue.push(packet).is_ok() {
+                if !queue.lined_up.swap(true, Ordering::SeqCst) {
+                    self.turns.lock().current.push_back(queue);
+                }
                 self.total_queued.fetch_add(1, Ordering::Relaxed);
                 self.current_depth.fetch_add(1, Ordering::Relaxed);
                 self.notify.notify_one();
@@ -489,9 +446,6 @@ impl FairScheduler {
     pub fn dequeue(&self) -> Option<QueuedPacket> {
         // Periodically clean up empty stream queues to prevent unbounded growth
         // of the DashMap. Check every 1024 dequeue calls (cheap modular check).
-        // Tracked on a separate counter from `round_robin_idx` so
-        // that decoupling rotation from poll frequency doesn't
-        // suppress the cleanup trigger.
         let call_count = self
             .dequeue_call_count
             .fetch_add(1, Ordering::Relaxed)
@@ -506,87 +460,44 @@ impl FairScheduler {
             return Some(packet);
         }
 
-        // PERF_AUDIT §3.1 — read the incrementally-maintained
-        // active-stream snapshot instead of walking the DashMap
-        // per call. `load_full` is one relaxed atomic load + Arc
-        // clone (no Vec alloc, no DashMap iteration).
-        let keys = self.active_streams.load_full();
-        if keys.is_empty() {
-            return None;
-        }
-        // Advance the round-robin cursor only when we actually pop a
-        // packet. Previously this used `fetch_add(1)` unconditionally,
-        // so every empty poll advanced the rotation as if we'd
-        // serviced a stream. The result was that under bursty mixed
-        // traffic, polls that found no packet still nudged the cursor
-        // past the stream that *would* have had a packet on the next
-        // tick, biasing service away from streams that became
-        // non-empty
-        // mid-pass.
-        //
-        // Now: read the cursor for the starting offset, then
-        // commit a `fetch_add(1)` only inside the successful pop
-        // arm. Behavioral effect is the same when packets are
-        // available; the difference shows up under contention
-        // and on dequeues that find nothing.
-        let start = self.round_robin_idx.load(Ordering::Relaxed) as usize % keys.len();
-
-        // Round-robin across streams, starting from the rotated index.
-        // Each stream's quantum is `base_quantum × stream.weight`, so
-        // a weight-4 stream gets 4× the packets per round of a weight-1
-        // stream before round-reset. Default weight is 1 = unchanged.
-        for i in 0..keys.len() {
-            let key = keys[(start + i) % keys.len()];
-            if let Some(queue) = self.streams.get(&key) {
-                let stream_quantum = (self.quantum as u64).saturating_mul(queue.weight());
-                if queue.sent_this_round() < stream_quantum && !queue.is_empty() {
-                    if let Some(packet) = queue.pop() {
-                        queue.increment_sent();
-                        self.current_depth.fetch_sub(1, Ordering::Relaxed);
-                        // Advance the rotation cursor only on
-                        // successful pop.
-                        self.round_robin_idx.fetch_add(1, Ordering::Relaxed);
-                        return Some(packet);
-                    }
+        // Round-robin: the stream at the front sends one packet and goes to
+        // the back, until it has sent its quantum, `base_quantum ×
+        // stream.weight`, and waits for the next round. A weight-4 stream
+        // thus sends 4× the packets per round of a weight-1 stream.
+        let mut turns = self.turns.lock();
+        let turns = &mut *turns;
+        loop {
+            let Some(queue) = turns.current.pop_front() else {
+                turns.round = turns.round.wrapping_add(1);
+                if turns.spent.is_empty() {
+                    return None;
+                }
+                std::mem::swap(&mut turns.current, &mut turns.spent);
+                continue;
+            };
+            let quantum = (self.quantum as u64).saturating_mul(queue.weight()).max(1);
+            let sent = queue.sent_in(turns.round);
+            // It ran empty after its last packet of this round, and has more.
+            if sent >= quantum {
+                turns.spent.push_back(queue);
+                continue;
+            }
+            let packet = queue.pop();
+            if packet.is_some() {
+                queue.sent.store(sent + 1, Ordering::Relaxed);
+            }
+            if !queue.stays_out() {
+                if sent + 1 < quantum {
+                    turns.current.push_back(queue);
+                } else {
+                    turns.spent.push_back(queue);
                 }
             }
-        }
-
-        // If all streams exhausted their quantum, reset and try again.
-        // Re-load the active-stream snapshot so streams added since
-        // the first load are also considered — `load_full` is
-        // cheap (no Vec alloc), and may pick up an updated snapshot
-        // if a concurrent enqueue rebuilt it mid-pass.
-        let keys = self.active_streams.load_full();
-        if keys.is_empty() {
-            return None;
-        }
-        let mut has_packets = false;
-        for key in keys.iter() {
-            if let Some(queue) = self.streams.get(key) {
-                queue.reset_round();
-                if !queue.is_empty() {
-                    has_packets = true;
-                }
+            if packet.is_some() {
+                self.current_depth.fetch_sub(1, Ordering::Relaxed);
+                return packet;
             }
         }
-
-        if has_packets {
-            let start = self.round_robin_idx.load(Ordering::Relaxed) as usize % keys.len();
-            for i in 0..keys.len() {
-                let key = keys[(start + i) % keys.len()];
-                if let Some(queue) = self.streams.get(&key) {
-                    if let Some(packet) = queue.pop() {
-                        queue.increment_sent();
-                        self.current_depth.fetch_sub(1, Ordering::Relaxed);
-                        self.round_robin_idx.fetch_add(1, Ordering::Relaxed);
-                        return Some(packet);
-                    }
-                }
-            }
-        }
-
-        None
     }
 
     /// Wait for new packets
@@ -632,16 +543,6 @@ impl FairScheduler {
                 true
             }
         });
-        // PERF_AUDIT §3.1 — rebuild the active-stream snapshot
-        // when at least one entry was evicted so the dequeue
-        // path stops iterating over keys that no longer exist.
-        // No-op rebuild on a clean pass is cheap (single Vec
-        // alloc the same size as the prior snapshot, swapped in
-        // via ArcSwap), but the branch keeps the steady-state
-        // cleanup-call cost at zero rebuilds.
-        if removed > 0 {
-            self.note_stream_set_changed();
-        }
         removed
     }
 }
@@ -2278,176 +2179,132 @@ mod tests {
         );
     }
 
-    /// PERF_AUDIT §3.1 regression: the active-stream snapshot
-    /// must mutate exactly when the stream set does:
-    ///   - enqueue → new stream: rebuild (ArcSwap pointer changes).
-    ///   - enqueue → existing stream: NO rebuild (pointer stable).
-    ///   - set_stream_weight: NO rebuild, queue or not.
-    ///   - cleanup_empty actually removes something: rebuild.
-    ///   - cleanup_empty with nothing to remove: NO rebuild.
-    ///
-    /// Pre-fix dequeue collected a fresh Vec<u64> from the DashMap
-    /// on EVERY call (twice on the quantum-reset path). A regression
-    /// that drops the snapshot-store from either of the mutation
-    /// sites would silently leave dequeue iterating a stale set.
+    /// Audit issue 187: only streams with packets waiting are in line, so a
+    /// dequeue does not pass over the idle ones, and a cleanup leaves those
+    /// that are in line alone.
     #[test]
-    fn active_stream_snapshot_tracks_stream_set_changes() {
+    fn only_streams_with_packets_are_in_line() {
         let scheduler = FairScheduler::new(2, 16);
-        let initial_ptr = Arc::as_ptr(&scheduler.active_streams.load_full());
-        assert!(scheduler.active_streams.load_full().is_empty());
+        let send = |stream_id| {
+            scheduler.enqueue(QueuedPacket {
+                data: Bytes::from_static(b"x"),
+                dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
+                stream_id,
+                priority: false,
+                queued_at: Instant::now(),
+            })
+        };
+        let in_line = || {
+            let turns = scheduler.turns.lock();
+            turns.current.len() + turns.spent.len()
+        };
+        for stream_id in 0..100 {
+            send(stream_id);
+        }
+        assert_eq!(in_line(), 100);
+        while scheduler.dequeue().is_some() {}
+        assert_eq!((in_line(), scheduler.stream_count()), (0, 100));
 
-        // enqueue → new stream → rebuild.
-        scheduler.enqueue(QueuedPacket {
-            data: Bytes::from_static(b"a"),
-            dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
-            stream_id: 7,
-            priority: false,
-            queued_at: Instant::now(),
-        });
-        let after_new = scheduler.active_streams.load_full();
-        assert_ne!(
-            Arc::as_ptr(&after_new),
-            initial_ptr,
-            "vacant-arm enqueue must swap a fresh snapshot in"
-        );
-        assert_eq!(&*after_new, &[7u64]);
-
-        // enqueue → existing stream → snapshot stable.
-        let before_existing = Arc::as_ptr(&scheduler.active_streams.load_full());
-        scheduler.enqueue(QueuedPacket {
-            data: Bytes::from_static(b"b"),
-            dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
-            stream_id: 7,
-            priority: false,
-            queued_at: Instant::now(),
-        });
-        assert_eq!(
-            Arc::as_ptr(&scheduler.active_streams.load_full()),
-            before_existing,
-            "occupied-arm enqueue must NOT rebuild the snapshot — a \
-             regression here defeats the §3.1 fix's steady-state win"
-        );
-
-        // set_stream_weight, without a queue (11) and with one (7) → stable.
-        let before_weight = Arc::as_ptr(&scheduler.active_streams.load_full());
-        scheduler.set_stream_weight(11, 3);
-        scheduler.set_stream_weight(7, 5);
-        assert_eq!(
-            Arc::as_ptr(&scheduler.active_streams.load_full()),
-            before_weight,
-            "set_stream_weight must NOT rebuild"
-        );
-
-        // A second stream, drained, for cleanup_empty to remove.
-        scheduler.enqueue(QueuedPacket {
-            data: Bytes::from_static(b"c"),
-            dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
-            stream_id: 11,
-            priority: false,
-            queued_at: Instant::now(),
-        });
-        let queue = scheduler.streams.get(&11).expect("queue").clone();
-        queue.pop().expect("the packet");
-        drop(queue);
-
-        // cleanup_empty with stream 11 to remove (stream 7 has pending
-        // packets) → rebuild.
-        let before_clean_noop = Arc::as_ptr(&scheduler.active_streams.load_full());
-        let removed = scheduler.cleanup_empty();
-        assert_eq!(
-            removed, 1,
-            "stream 11 has no packets and only DashMap refs it"
-        );
-        let after_clean = scheduler.active_streams.load_full();
-        assert_ne!(
-            Arc::as_ptr(&after_clean),
-            before_clean_noop,
-            "cleanup_empty that actually removed an entry MUST rebuild"
-        );
-        assert_eq!(&*after_clean, &[7u64]);
-
-        // cleanup_empty with nothing removable (stream 7 still has
-        // packets queued) → stable pointer.
-        let before_clean_stable = Arc::as_ptr(&scheduler.active_streams.load_full());
-        let removed = scheduler.cleanup_empty();
-        assert_eq!(removed, 0);
-        assert_eq!(
-            Arc::as_ptr(&scheduler.active_streams.load_full()),
-            before_clean_stable,
-            "cleanup_empty that removed nothing must NOT rebuild"
-        );
+        for _ in 0..5 {
+            assert!(send(7));
+        }
+        assert_eq!(in_line(), 1, "once, however many packets it has");
+        assert_eq!(scheduler.cleanup_empty(), 99);
+        let sent = std::iter::from_fn(|| scheduler.dequeue());
+        assert_eq!(sent.map(|p| p.stream_id).collect::<Vec<_>>(), [7; 5]);
+        assert_eq!(in_line(), 0);
     }
 
-    /// PERF_AUDIT §3.1 lost-wakeup regression: concurrent snapshot
-    /// rebuilds (enqueue vacant-arm racing cleanup_empty's rebuild)
-    /// must never leave the snapshot out of sync with the stream
-    /// map once activity quiesces. Without the version-counter
-    /// retry, a rebuild that collected keys BEFORE a concurrent
-    /// insert could store AFTER the inserting thread's own rebuild,
-    /// wiping the new stream from the snapshot; with no further
-    /// stream-set change the stream's packets would be stranded
-    /// forever (occupied-arm enqueues don't rebuild, and cleanup
-    /// never evicts a non-empty queue). This hammers the race and
-    /// asserts the quiescent invariant snapshot == live stream set.
+    /// A stream that runs empty and comes back within the round does not get
+    /// a fresh quantum: the others keep their share.
     #[test]
-    fn active_stream_snapshot_survives_concurrent_rebuild_races() {
+    fn a_stream_that_keeps_running_empty_gets_no_more_than_its_share() {
+        let scheduler = FairScheduler::new(1, 64);
+        let send = |stream_id| {
+            scheduler.enqueue(QueuedPacket {
+                data: Bytes::from_static(b"x"),
+                dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
+                stream_id,
+                priority: false,
+                queued_at: Instant::now(),
+            })
+        };
+        for _ in 0..10 {
+            send(1);
+        }
+        send(2);
+        let mut served = [0; 3];
+        for _ in 0..10 {
+            let packet = scheduler.dequeue().expect("stream 1 has packets");
+            served[packet.stream_id as usize] += 1;
+            if packet.stream_id == 2 {
+                send(2);
+            }
+        }
+        assert_eq!(served, [0, 5, 5]);
+    }
+
+    /// A stream's queue holds `max_depth` packets and no more.
+    #[test]
+    fn a_full_stream_queue_refuses_until_one_is_sent() {
+        let scheduler = FairScheduler::new(1, 3);
+        let send = || {
+            scheduler.enqueue(QueuedPacket {
+                data: Bytes::from_static(b"x"),
+                dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
+                stream_id: 1,
+                priority: false,
+                queued_at: Instant::now(),
+            })
+        };
+        assert_eq!([(); 4].map(|()| send()), [true, true, true, false]);
+        scheduler.dequeue().expect("a packet");
+        assert_eq!([(); 2].map(|()| send()), [true, false]);
+    }
+
+    /// No packet is left behind by enqueues, dequeues and cleanups that race:
+    /// a stream with packets is always in line.
+    #[test]
+    fn racing_enqueues_dequeues_and_cleanups_strand_no_packet() {
         use std::thread;
 
-        let scheduler = Arc::new(FairScheduler::new(2, 16));
+        const PER_THREAD: u64 = 20_000;
+        let scheduler = Arc::new(FairScheduler::new(2, 1 << 20));
         let mut handles = Vec::new();
-
-        // Writers: continuously create fresh streams (vacant-arm
-        // rebuilds) and drain packets so queues trend toward empty
-        // and stay eligible for cleanup eviction (cleanup rebuilds).
         for t in 0..4u64 {
             let sched = Arc::clone(&scheduler);
             handles.push(thread::spawn(move || {
-                for i in 0..500u64 {
-                    let stream_id = t * 100_000 + i;
-                    sched.enqueue(QueuedPacket {
+                let mut sent = 0;
+                for i in 0..PER_THREAD {
+                    // Few streams, shared by the threads, so that they run
+                    // empty and fill again all the time.
+                    assert!(sched.enqueue(QueuedPacket {
                         data: Bytes::from_static(b"x"),
                         dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
-                        stream_id,
+                        stream_id: (t + i) % 5,
                         priority: false,
                         queued_at: Instant::now(),
-                    });
-                    let _ = sched.dequeue();
+                    }));
+                    sent += u64::from(sched.dequeue().is_some());
                 }
+                sent
             }));
         }
-
-        // Dedicated cleanup hammer: maximizes rebuild/insert overlap.
-        {
+        let cleaner = {
             let sched = Arc::clone(&scheduler);
-            handles.push(thread::spawn(move || {
+            thread::spawn(move || {
                 for _ in 0..2_000 {
                     sched.cleanup_empty();
                 }
-            }));
+            })
+        };
+        let mut sent: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        cleaner.join().unwrap();
+        while scheduler.dequeue().is_some() {
+            sent += 1;
         }
-
-        for h in handles {
-            h.join().unwrap();
-        }
-
-        // Quiescent invariant: snapshot == live stream set. A lost
-        // rebuild leaves a stream in the map (with packets queued)
-        // that the snapshot — and therefore dequeue — never sees.
-        let mut snapshot: Vec<u64> = scheduler
-            .active_streams
-            .load_full()
-            .iter()
-            .copied()
-            .collect();
-        snapshot.sort_unstable();
-        let mut live: Vec<u64> = scheduler.streams.iter().map(|e| *e.key()).collect();
-        live.sort_unstable();
-        assert_eq!(
-            snapshot, live,
-            "active-stream snapshot diverged from the stream map after \
-             concurrent enqueue/cleanup churn — version-counter retry \
-             protocol failed to repair a racing rebuild"
-        );
+        assert_eq!(sent, 4 * PER_THREAD);
+        assert_eq!(scheduler.current_depth(), 0);
     }
 
     /// Fairness weight: a weight-4 stream should ship 4× the packets per
@@ -2574,53 +2431,6 @@ mod tests {
             last_interactive_at,
             bulk_backlog,
             2 * interactive_count
-        );
-    }
-
-    /// Regression: BUG_REPORT.md #31 — `round_robin_idx` was
-    /// `fetch_add(1)`-ed unconditionally on every `dequeue` call,
-    /// so polls that returned `None` (no streams have packets)
-    /// still rotated the cursor. Under bursty mixed traffic this
-    /// biased service away from streams that became non-empty
-    /// mid-pass. The fix advances the cursor only when a packet
-    /// is actually popped.
-    #[test]
-    fn round_robin_idx_advances_only_on_successful_pop() {
-        let scheduler = FairScheduler::new(1, 64);
-
-        // Empty scheduler: many polls must NOT advance the index.
-        let initial = scheduler.round_robin_idx.load(Ordering::Relaxed);
-        for _ in 0..1000 {
-            assert!(scheduler.dequeue().is_none());
-        }
-        assert_eq!(
-            scheduler.round_robin_idx.load(Ordering::Relaxed),
-            initial,
-            "empty-poll dequeues must not advance round_robin_idx (#31)"
-        );
-
-        // Now enqueue + drain. Each successful pop should advance
-        // the index by exactly 1.
-        for stream in 0..5u64 {
-            scheduler.enqueue(QueuedPacket {
-                data: Bytes::from(vec![0u8; 8]),
-                dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
-                stream_id: stream,
-                priority: false,
-                queued_at: Instant::now(),
-            });
-        }
-        let before_drain = scheduler.round_robin_idx.load(Ordering::Relaxed);
-        let mut popped = 0;
-        while scheduler.dequeue().is_some() {
-            popped += 1;
-        }
-        let after_drain = scheduler.round_robin_idx.load(Ordering::Relaxed);
-        assert_eq!(popped, 5);
-        assert_eq!(
-            after_drain.wrapping_sub(before_drain),
-            popped as u64,
-            "round_robin_idx must advance by exactly the number of successful pops (#31)"
         );
     }
 }
