@@ -202,6 +202,11 @@ pub struct RtcTransport {
     /// pump it or a channel that refused a write, and neither needs
     /// the wake.
     outbound: tokio::sync::Notify,
+    /// The slots whose empty queues were filled since the driver last asked
+    /// ([`Self::take_filled`]).
+    filled: Mutex<Vec<u32>>,
+    /// How many slots have a `pending_eviction` mark.
+    owed_evictions: AtomicUsize,
     /// Test-only: a rendezvous run **between** the closed precheck and
     /// the queue lock, which is the exact window R3-A closed. Nothing
     /// else can produce that interleaving on demand.
@@ -222,6 +227,8 @@ impl RtcTransport {
             max_slots: config.max_peers,
             terminal: AtomicBool::new(false),
             outbound: tokio::sync::Notify::new(),
+            filled: Mutex::new(Vec::new()),
+            owed_evictions: AtomicUsize::new(0),
             #[cfg(any(test, feature = "fixtures"))]
             submit_gate: Mutex::new(None),
         }
@@ -446,6 +453,7 @@ impl RtcTransport {
         if was_empty {
             // A permit is kept if the driver is not waiting yet, so a
             // submit between its pump and its wait is not lost.
+            self.filled.lock().push(to.slot);
             self.outbound.notify_one();
         }
         Ok(())
@@ -455,6 +463,13 @@ impl RtcTransport {
     /// empty queue since the last time this resolved.
     pub(super) async fn outbound_queued(&self) {
         self.outbound.notified().await;
+    }
+
+    /// Driver side: add to `slots` those whose queues a submit has filled
+    /// since the last call. A queue is listed again only after it has been
+    /// empty, so the driver keeps a slot until it is.
+    pub(super) fn take_filled(&self, slots: &mut std::collections::BTreeSet<u32>) {
+        slots.extend(self.filled.lock().drain(..));
     }
 
     /// Driver side: take the next packet for `slot`, if any.
@@ -503,6 +518,8 @@ impl RtcTransport {
         if let Some(entry) = self.slots.get(&id.slot) {
             if entry.generation == id.generation {
                 entry.published_buffered.store(amount, Ordering::Relaxed);
+                // The driver keeps a slot whose reading is above zero.
+                self.filled.lock().push(id.slot);
             }
         }
     }
@@ -653,8 +670,12 @@ impl RtcTransport {
     pub(crate) fn mark_pending_eviction(&self, id: RtcPeerId) {
         if let Some(slot) = self.slots.get(&id.slot) {
             if slot.generation == id.generation {
-                slot.pending_eviction
-                    .store(u64::from(id.generation) + 1, Ordering::Release);
+                let before = slot
+                    .pending_eviction
+                    .swap(u64::from(id.generation) + 1, Ordering::AcqRel);
+                if before == 0 {
+                    self.owed_evictions.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
     }
@@ -673,6 +694,9 @@ impl RtcTransport {
     /// notification has actually been accepted.
     pub(super) fn pending_evictions(&self) -> Vec<RtcPeerId> {
         let mut out = Vec::new();
+        if self.owed_evictions.load(Ordering::Acquire) == 0 {
+            return out;
+        }
         for entry in self.slots.iter() {
             let marked = entry.pending_eviction.load(Ordering::Acquire);
             if marked > 0 {
@@ -698,12 +722,15 @@ impl RtcTransport {
     /// stale success.
     pub(super) fn clear_pending_eviction(&self, id: RtcPeerId) {
         if let Some(slot) = self.slots.get(&id.slot) {
-            let _ = slot.pending_eviction.compare_exchange(
+            let cleared = slot.pending_eviction.compare_exchange(
                 u64::from(id.generation) + 1,
                 0,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
+            if cleared.is_ok() {
+                self.owed_evictions.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 

@@ -26,7 +26,7 @@
 //!    *next* `recv_from` with `WSAECONNRESET`; treating it as fatal
 //!    kills every session on the socket.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -101,6 +101,11 @@ const WRITE_QUANTUM_PER_TURN: usize = 8;
 /// somebody else is filling is not a bound.
 const SIGNAL_QUANTUM_PER_TURN: usize = 16;
 
+/// How many datagrams one turn reads. The socket serves every session, so
+/// one per turn made each of them wait for a whole turn; the bound is what
+/// lets signals, timers and writes in.
+const READ_QUANTUM_PER_TURN: usize = 64;
+
 /// How much one session may hold for the node's input before the driver
 /// stops reading its datagrams ([`Ingress`]).
 const HELD_PACKETS: usize = 64;
@@ -146,6 +151,26 @@ impl RtcSockets {
     /// per family.
     fn advertised(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         std::iter::once(self.primary.advertised).chain(self.v6.as_ref().map(|s| s.advertised))
+    }
+
+    /// Read a datagram that is already there. The socket that `last` did not
+    /// come from is asked first, so neither keeps the other waiting.
+    fn try_recv_from<'a>(
+        &'a self,
+        buf: &mut [u8],
+        last: &'a RtcSocket,
+    ) -> (std::io::Result<(usize, SocketAddr)>, &'a RtcSocket) {
+        let other = match &self.v6 {
+            Some(v6) if std::ptr::eq(last, v6) => Some(&self.primary),
+            v6 => v6.as_ref(),
+        };
+        if let Some(other) = other {
+            match other.socket.try_recv_from(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                read => return (read, other),
+            }
+        }
+        (last.socket.try_recv_from(buf), last)
     }
 
     /// Wait for a datagram on either socket, then read it.
@@ -274,6 +299,9 @@ pub struct RtcTestHooks {
     /// With `maxRetransmits: 0` there is no SCTP recovery, so this
     /// is what makes `reliability.rs` the only recovery mechanism.
     ingress_drop_one_in: std::sync::atomic::AtomicU64,
+    /// How often a turn did something for one session, or asked whether it
+    /// had to.
+    session_visits: std::sync::atomic::AtomicU64,
     /// Counter for the loss injector.
     ingress_seen: std::sync::atomic::AtomicU64,
     /// Drop the Nth inbound DataChannel message, counting from the
@@ -556,6 +584,15 @@ impl RtcTestHooks {
     /// Park the driver loop, so shutdown must abort it.
     pub fn set_stall_loop(&self, stalled: bool) {
         self.stall_loop.store(stalled, Ordering::Release);
+    }
+
+    fn note_session_visit(&self) {
+        self.session_visits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sessions visited by all turns so far, a session once per visit.
+    pub fn session_visits(&self) -> u64 {
+        self.session_visits.load(Ordering::Relaxed)
     }
 
     fn loop_stalled(&self) -> bool {
@@ -1263,6 +1300,8 @@ struct Session {
     held: VecDeque<Bytes>,
     held_bytes: usize,
     timeout: Instant,
+    /// This session's entry in [`Work::deadlines`].
+    scheduled: Option<Instant>,
     open: bool,
     closed: bool,
     /// Deadline for reaching an open DataChannel.
@@ -1351,7 +1390,12 @@ impl Ingress {
 
     /// Move held packets into the input while it has room, one per session
     /// in turn.
-    fn flush(&mut self, sessions: &mut HashMap<u32, Session>, stats: &RtcStats) {
+    fn flush(
+        &mut self,
+        sessions: &mut HashMap<u32, Session>,
+        touched: &mut Vec<u32>,
+        stats: &RtcStats,
+    ) {
         while let Some(slot) = self.waiting.pop_front() {
             let Some(session) = sessions.get_mut(&slot) else {
                 continue;
@@ -1377,6 +1421,7 @@ impl Ingress {
                 Err(mpsc::error::TrySendError::Closed((packet, _))) => {
                     session.held.push_front(packet);
                     session.closed = true;
+                    touched.push(slot);
                 }
             }
         }
@@ -1400,6 +1445,93 @@ impl Ingress {
         for _ in 0..session.held.len() {
             stats.note_ingress_dropped();
         }
+    }
+}
+
+/// Which sessions a turn has anything to do for. A turn that asked all of
+/// them cost an anchor time for each connected browser, per datagram.
+struct Work {
+    ingress: Ingress,
+    /// Slots that something happened to since [`Self::settle`], which is what
+    /// can change when they are due or that they are finished.
+    touched: Vec<u32>,
+    /// Slots with something to send, or whose published buffer reading still
+    /// has to fall to zero.
+    sending: BTreeSet<u32>,
+    /// When each session is due, as [`Session::scheduled`] says. It may be
+    /// earlier than the session needs, never later.
+    deadlines: BTreeSet<(Instant, u32)>,
+    /// Slots to reap.
+    finished: Vec<u32>,
+}
+
+impl Work {
+    fn new(ingress: mpsc::Sender<(Bytes, RtcPeerId)>) -> Self {
+        Self {
+            ingress: Ingress::new(ingress),
+            touched: Vec::new(),
+            sending: BTreeSet::new(),
+            deadlines: BTreeSet::new(),
+            finished: Vec::new(),
+        }
+    }
+
+    /// Schedule every touched session again, or mark it finished.
+    fn settle(&mut self, sessions: &mut HashMap<u32, Session>) {
+        for slot in self.touched.drain(..) {
+            let Some(session) = sessions.get_mut(&slot) else {
+                continue;
+            };
+            if session.is_finished() {
+                self.finished.push(slot);
+                continue;
+            }
+            let due = session.due();
+            // Nearly every packet moves the time back a little. The entry
+            // stays, and is corrected once when it comes up.
+            if session.scheduled.is_some_and(|at| at <= due) {
+                continue;
+            }
+            if let Some(at) = session.scheduled.replace(due) {
+                self.deadlines.remove(&(at, slot));
+            }
+            self.deadlines.insert((due, slot));
+        }
+    }
+
+    /// The next slot that is due at `now`. Its session has to be settled.
+    fn next_due(&mut self, now: Instant) -> Option<u32> {
+        let (at, slot) = *self.deadlines.first()?;
+        if at > now {
+            return None;
+        }
+        self.deadlines.pop_first();
+        self.touched.push(slot);
+        Some(slot)
+    }
+
+    /// `session` is gone.
+    fn forget(&mut self, session: &Session, stats: &RtcStats) {
+        if let Some(at) = session.scheduled {
+            self.deadlines.remove(&(at, session.id.slot));
+        }
+        self.sending.remove(&session.id.slot);
+        self.ingress.forget(session, stats);
+    }
+}
+
+impl Session {
+    fn is_finished(&self) -> bool {
+        self.closed || !self.rtc.is_alive()
+    }
+
+    /// When this session needs the driver next, if nothing arrives.
+    fn due(&self) -> Instant {
+        let mut due = self.timeout;
+        if !self.open {
+            due = due.min(self.open_by);
+        }
+        self.lost_by.map_or(due, |by| due.min(by))
     }
 }
 
@@ -1622,7 +1754,7 @@ async fn driver_loop(
         return;
     };
     let mut claims = Claims::default();
-    let mut ingress = Ingress::new(ingress);
+    let mut work = Work::new(ingress);
     let mut buf = vec![0u8; RECV_BUF];
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1664,7 +1796,7 @@ async fn driver_loop(
                 sockets,
                 &transport,
                 &stats,
-                &mut ingress,
+                &mut work,
                 #[cfg(any(test, feature = "fixtures"))]
                 &hooks,
                 &closed,
@@ -1676,23 +1808,26 @@ async fn driver_loop(
             break;
         }
 
-        ingress.flush(sessions, &stats);
+        work.ingress.flush(sessions, &mut work.touched, &stats);
 
         // --- 2. outbound pump: one write per drain, retain on refusal -
-        let slots: Vec<u32> = sessions.keys().copied().collect();
+        transport.take_filled(&mut work.sending);
+        let sending: Vec<u32> = work.sending.iter().copied().collect();
         #[cfg(any(test, feature = "fixtures"))]
         let pump_paused = hooks.pump_paused();
         #[cfg(not(any(test, feature = "fixtures")))]
         let pump_paused = false;
         if !pump_paused {
-            for slot in &slots {
+            for slot in &sending {
+                #[cfg(any(test, feature = "fixtures"))]
+                hooks.note_session_visit();
                 pump_peer(
                     *slot,
                     sessions,
                     sockets,
                     &transport,
                     &stats,
-                    &mut ingress,
+                    &mut work,
                     #[cfg(any(test, feature = "fixtures"))]
                     &hooks,
                 )
@@ -1707,18 +1842,25 @@ async fn driver_loop(
         // high reading decays to the truth instead of refusing
         // forever. (S0b §4b: the reading is only refreshed while the
         // driver is writing, which is exactly what made it advisory.)
-        for slot in &slots {
+        //
+        // A peer that has neither, and no packet to retry, is done sending
+        // until a submit fills its queue again.
+        for slot in &sending {
             let Some(session) = sessions.get_mut(slot) else {
+                work.sending.remove(slot);
                 continue;
             };
-            let Some(cid) = session.cid else { continue };
             let stale_high = transport
                 .published_buffered(session.id)
                 .is_some_and(|b| b > 0);
             let queued = transport.queued_packets(session.id) > 0;
             if !(stale_high || queued) {
+                if session.retry.is_none() {
+                    work.sending.remove(slot);
+                }
                 continue;
             }
+            let Some(cid) = session.cid else { continue };
             if let Some(mut channel) = session.rtc.channel(cid) {
                 let amount = channel.buffered_amount();
                 transport.publish_buffered(session.id.slot, amount);
@@ -1726,40 +1868,43 @@ async fn driver_loop(
         }
 
         // --- 4. timeouts ----------------------------------------------
+        work.settle(sessions);
         let now = Instant::now();
-        for slot in &slots {
-            let due = sessions.get(slot).is_some_and(|s| s.timeout <= now);
-            if due {
-                if let Some(session) = sessions.get_mut(slot) {
-                    if session.rtc.handle_input(Input::Timeout(now)).is_err() {
-                        session.closed = true;
-                    }
-                    drain_session(
-                        session,
-                        sockets,
-                        &transport,
-                        &stats,
-                        &mut ingress,
-                        #[cfg(any(test, feature = "fixtures"))]
-                        &hooks,
-                    )
-                    .await;
+        while let Some(slot) = work.next_due(now) {
+            #[cfg(any(test, feature = "fixtures"))]
+            hooks.note_session_visit();
+            let Some(session) = sessions.get_mut(&slot) else {
+                continue;
+            };
+            session.scheduled = None;
+            if session.timeout <= now {
+                if session.rtc.handle_input(Input::Timeout(now)).is_err() {
+                    session.closed = true;
                 }
+                drain_session(
+                    session,
+                    sockets,
+                    &transport,
+                    &stats,
+                    &mut work,
+                    #[cfg(any(test, feature = "fixtures"))]
+                    &hooks,
+                )
+                .await;
             }
             // ICE/DataChannel establishment deadline.
-            if let Some(session) = sessions.get_mut(slot) {
-                if !session.open && session.open_by <= now {
-                    session.closed = true;
-                }
-                if session.lost_by.is_some_and(|by| by <= now) {
-                    tracing::debug!(peer = ?session.id, "rtc: ICE path lost and not regained");
-                    session.closed = true;
-                }
+            if !session.open && session.open_by <= now {
+                session.closed = true;
+            }
+            if session.lost_by.is_some_and(|by| by <= now) {
+                tracing::debug!(peer = ?session.id, "rtc: ICE path lost and not regained");
+                session.closed = true;
             }
         }
+        work.settle(sessions);
 
         // --- 5. reap ---------------------------------------------------
-        reap(sessions, &transport, &stats, &mut ingress, &closed);
+        reap(sessions, &transport, &stats, &mut work, &closed);
 
         // H3: re-offer closes the mesh never received. Still
         // non-blocking — a notification that cannot be delivered now
@@ -1776,17 +1921,17 @@ async fn driver_loop(
             stats.note_close_notify_redelivered();
         }
 
-        // --- 6. one bounded socket read --------------------------------
+        // --- 6. bounded socket reads -----------------------------------
         //
-        // The read also ends when `submit` puts a packet into an
+        // Wait for one datagram, then take those that are already there.
+        // The wait also ends when `submit` puts a packet into an
         // empty queue, so a packet queued while the driver waits goes
         // out at once rather than after the wait, and when the node's
         // input has room again for what sessions are holding.
-        let wait = sessions
-            .values()
-            .map(|s| s.timeout)
-            .min()
-            .map(|t| t.saturating_duration_since(Instant::now()))
+        let wait = work
+            .deadlines
+            .first()
+            .map(|(at, _)| at.saturating_duration_since(Instant::now()))
             .unwrap_or(MAX_POLL_INTERVAL)
             .min(MAX_POLL_INTERVAL)
             .max(Duration::from_micros(500));
@@ -1804,7 +1949,7 @@ async fn driver_loop(
         let injected_reset = false;
         // `None`: the wait ended, or a submit cut it short. Either way
         // the loop goes round to the pump.
-        let (read, arrived) = if injected_reset {
+        let (mut read, mut arrived) = if injected_reset {
             (
                 Some(Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionReset,
@@ -1820,40 +1965,47 @@ async fn driver_loop(
                     Err(_) => (None, &sockets.primary),
                 },
                 () = transport.outbound_queued() => (None, &sockets.primary),
-                _ = ingress.tx.reserve(), if !ingress.waiting.is_empty() => {
+                _ = work.ingress.tx.reserve(), if !work.ingress.waiting.is_empty() => {
                     (None, &sockets.primary)
                 }
             }
         };
 
-        match read {
-            Some(Ok((n, source))) => {
-                receive(
-                    &config,
-                    sessions,
-                    &mut claims,
-                    arrived,
-                    sockets,
-                    &transport,
-                    &stats,
-                    &mut ingress,
-                    #[cfg(any(test, feature = "fixtures"))]
-                    &hooks,
-                    &buf[..n],
-                    source,
-                )
-                .await;
+        for nth in 1..=READ_QUANTUM_PER_TURN {
+            match read {
+                Some(Ok((n, source))) => {
+                    receive(
+                        &config,
+                        sessions,
+                        &mut claims,
+                        arrived,
+                        sockets,
+                        &transport,
+                        &stats,
+                        &mut work,
+                        #[cfg(any(test, feature = "fixtures"))]
+                        &hooks,
+                        &buf[..n],
+                        source,
+                    )
+                    .await;
+                }
+                // See rule 6: an ICMP port-unreachable about a peer that
+                // went away says nothing about this socket's health.
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    stats.note_udp_conn_reset();
+                }
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Some(Err(e)) => {
+                    tracing::debug!(error = %e, "rtc socket read error");
+                    break;
+                }
+                None => break, // timed out or woken: on to the pump
             }
-            // See rule 6: an ICMP port-unreachable about a peer that
-            // went away says nothing about this socket's health.
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
-                stats.note_udp_conn_reset();
+            if nth < READ_QUANTUM_PER_TURN {
+                let (next, from) = sockets.try_recv_from(&mut buf, arrived);
+                (read, arrived) = (Some(next), from);
             }
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Some(Err(e)) => {
-                tracing::debug!(error = %e, "rtc socket read error");
-            }
-            None => {} // timed out or woken: fall through to the pump
         }
     }
 
@@ -1994,7 +2146,7 @@ async fn pump_peer(
     sockets: &RtcSockets,
     transport: &Arc<RtcTransport>,
     stats: &Arc<RtcStats>,
-    ingress: &mut Ingress,
+    work: &mut Work,
     #[cfg(any(test, feature = "fixtures"))] hooks: &Arc<RtcTestHooks>,
 ) {
     // The quantum: a busy peer gets a bounded share of this turn, not
@@ -2039,7 +2191,7 @@ async fn pump_peer(
                     sockets,
                     transport,
                     stats,
-                    ingress,
+                    work,
                     #[cfg(any(test, feature = "fixtures"))]
                     hooks,
                 )
@@ -2060,6 +2212,7 @@ async fn pump_peer(
             stats.note_retained();
             session.retry = Some(packet);
             session.closed = true;
+            work.touched.push(slot);
             return;
         };
         let amount = channel.buffered_amount();
@@ -2092,7 +2245,7 @@ async fn pump_peer(
                     sockets,
                     transport,
                     stats,
-                    ingress,
+                    work,
                     #[cfg(any(test, feature = "fixtures"))]
                     hooks,
                 )
@@ -2104,6 +2257,7 @@ async fn pump_peer(
                 stats.note_retained();
                 session.retry = Some(packet);
                 session.closed = true;
+                work.touched.push(slot);
                 return;
             }
         }
@@ -2112,7 +2266,7 @@ async fn pump_peer(
             sockets,
             transport,
             stats,
-            ingress,
+            work,
             #[cfg(any(test, feature = "fixtures"))]
             hooks,
         )
@@ -2129,9 +2283,10 @@ async fn drain_session(
     sockets: &RtcSockets,
     transport: &Arc<RtcTransport>,
     stats: &Arc<RtcStats>,
-    ingress: &mut Ingress,
+    work: &mut Work,
     #[cfg(any(test, feature = "fixtures"))] hooks: &Arc<RtcTestHooks>,
 ) {
+    work.touched.push(session.id.slot);
     loop {
         match session.rtc.poll_output() {
             Ok(Output::Timeout(t)) => {
@@ -2238,7 +2393,8 @@ async fn drain_session(
                         continue;
                     }
                     // Rule 5: never block the driver.
-                    ingress.deliver(session, Bytes::from(data.data), lossy, stats);
+                    work.ingress
+                        .deliver(session, Bytes::from(data.data), lossy, stats);
                 }
                 Event::ChannelClose(id) if session.lossy_cid == Some(id) => {
                     // Lossy packets fall back to the reliable channel.
@@ -2278,19 +2434,18 @@ fn reap(
     sessions: &mut HashMap<u32, Session>,
     transport: &Arc<RtcTransport>,
     stats: &Arc<RtcStats>,
-    ingress: &mut Ingress,
+    work: &mut Work,
     closed: &mpsc::Sender<RtcPeerId>,
 ) {
-    let dead: Vec<u32> = sessions
-        .iter()
-        .filter(|(_, s)| s.closed || !s.rtc.is_alive())
-        .map(|(slot, _)| *slot)
-        .collect();
-    for slot in dead {
+    for slot in std::mem::take(&mut work.finished) {
+        // The slot may have a new session since.
+        if !sessions.get(&slot).is_some_and(Session::is_finished) {
+            continue;
+        }
         let Some(mut session) = sessions.remove(&slot) else {
             continue;
         };
-        ingress.forget(&session, stats);
+        work.forget(&session, stats);
         let retained = usize::from(session.retry.take().is_some());
         if retained > 0 {
             stats.note_unretained();
@@ -2398,7 +2553,7 @@ async fn receive(
     sockets: &RtcSockets,
     transport: &Arc<RtcTransport>,
     stats: &Arc<RtcStats>,
-    ingress: &mut Ingress,
+    work: &mut Work,
     #[cfg(any(test, feature = "fixtures"))] hooks: &Arc<RtcTestHooks>,
     datagram: &[u8],
     source: SocketAddr,
@@ -2464,7 +2619,9 @@ async fn receive(
     };
 
     let target = claims.claimant(source, datagram, sessions.keys().copied(), |slot| {
-        sessions.get(&slot).is_some_and(|s| s.rtc.accepts(&input))
+        sessions
+            .get(&slot)
+            .is_some_and(|s| !s.closed && s.rtc.accepts(&input))
     });
     let Some(slot) = target else {
         if config.serve_stun && stun::is_binding_request(datagram) {
@@ -2511,7 +2668,7 @@ async fn receive(
     }
     // DTLS only (RFC 7983), which here carries nothing but SCTP: ICE keeps
     // the path alive meanwhile.
-    if ingress.is_over(session) && matches!(datagram.first(), Some(20..=63)) {
+    if work.ingress.is_over(session) && matches!(datagram.first(), Some(20..=63)) {
         return;
     }
     // Boundary 4: the engine's verdict on the parsed datagram.
@@ -2529,7 +2686,7 @@ async fn receive(
         sockets,
         transport,
         stats,
-        ingress,
+        work,
         #[cfg(any(test, feature = "fixtures"))]
         hooks,
     )
@@ -2546,7 +2703,7 @@ async fn handle_signal(
     sockets: &RtcSockets,
     transport: &Arc<RtcTransport>,
     stats: &Arc<RtcStats>,
-    ingress: &mut Ingress,
+    work: &mut Work,
     #[cfg(any(test, feature = "fixtures"))] hooks: &Arc<RtcTestHooks>,
     closed: &mpsc::Sender<RtcPeerId>,
     signal: RtcSignal,
@@ -2594,7 +2751,7 @@ async fn handle_signal(
                         sockets,
                         transport,
                         stats,
-                        ingress,
+                        work,
                         #[cfg(any(test, feature = "fixtures"))]
                         hooks,
                     )
@@ -2636,7 +2793,7 @@ async fn handle_signal(
                         sockets,
                         transport,
                         stats,
-                        ingress,
+                        work,
                         #[cfg(any(test, feature = "fixtures"))]
                         hooks,
                     )
@@ -2677,7 +2834,7 @@ async fn handle_signal(
                         sockets,
                         transport,
                         stats,
-                        ingress,
+                        work,
                         #[cfg(any(test, feature = "fixtures"))]
                         hooks,
                     )
@@ -2686,6 +2843,7 @@ async fn handle_signal(
                 }
                 Err(e) => {
                     session.closed = true;
+                    work.touched.push(peer.slot);
                     let _ = reply.send(Err(format!("rtc: accept_answer: {e}")));
                 }
             }
@@ -2739,7 +2897,7 @@ async fn handle_signal(
                         sockets,
                         transport,
                         stats,
-                        ingress,
+                        work,
                         #[cfg(any(test, feature = "fixtures"))]
                         hooks,
                     )
@@ -2768,8 +2926,9 @@ async fn handle_signal(
             // recycled (R3-D) that is no longer theoretical.
             if let Some(session) = session_for(sessions, peer) {
                 session.closed = true;
+                work.finished.push(peer.slot);
             }
-            reap(sessions, transport, stats, ingress, closed);
+            reap(sessions, transport, stats, work, closed);
         }
     }
 }
@@ -2850,6 +3009,7 @@ fn new_session(
         last_transmit: None,
         signalled_remotes: Vec::new(),
         timeout: Instant::now(),
+        scheduled: None,
         open: false,
         closed: false,
         open_by: Instant::now() + config.ice_deadline,
@@ -3236,6 +3396,37 @@ mod tests {
             }
         }
         assert_eq!(stats.ingress_dropped(), 0);
+        driver.shutdown_and_join().await;
+    }
+
+    /// A turn costs time for the sessions that have something to do, not for
+    /// every session there is. Each used to be asked at least every 5 ms.
+    #[tokio::test]
+    async fn an_idle_session_costs_a_turn_nothing() {
+        const SESSIONS: usize = 64;
+        let (tx, _input) = mpsc::channel(4);
+        let (closed, _closed) = mpsc::channel(4);
+        let config = RtcConfig::new().with_bind_addr("127.0.0.1:0".parse().expect("addr"));
+        let driver = RtcDriver::spawn(
+            config,
+            "127.0.0.1:0".parse().expect("addr"),
+            Arc::new(RtcStats::default()),
+            tx,
+            closed,
+        )
+        .await
+        .expect("driver");
+        for _ in 0..SESSIONS {
+            driver.create_offer().await.expect("offer");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = driver.hooks().session_visits();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let visits = driver.hooks().session_visits() - before;
+        assert!(
+            visits < 10 * SESSIONS as u64,
+            "{visits} visits to {SESSIONS} idle sessions in a second"
+        );
         driver.shutdown_and_join().await;
     }
 }
