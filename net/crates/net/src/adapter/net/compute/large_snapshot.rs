@@ -469,7 +469,7 @@ impl SnapshotRef {
         let (entries, head) = list.split_at(entries);
         let mut left = self.total_len;
         let mut chunks = Vec::with_capacity(entries.len() / ENTRY_BYTES);
-        for entry in entries.chunks_exact(ENTRY_BYTES) {
+        for entry in entries.as_chunks::<ENTRY_BYTES>().0 {
             let (hash, len) = entry.split_first_chunk().ok_or_else(wrong)?;
             let len = u32::from_le_bytes(len.try_into().map_err(|_| wrong())?);
             let plain = left.min(CHUNK_BYTES as u64);
