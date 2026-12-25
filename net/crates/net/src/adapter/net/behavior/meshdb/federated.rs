@@ -476,8 +476,12 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
             return Err(MeshError::QueryCancelled);
         }
 
-        let left_rows = drain_rows(left_running.rows).await?;
-        let right_rows = drain_rows(right_running.rows).await?;
+        // Both at once: a server sends only as much as its caller has read,
+        // and gives a caller that reads nothing up after a minute.
+        let (left_rows, right_rows) = tokio::try_join!(
+            drain_rows(left_running.rows),
+            drain_rows(right_running.rows)
+        )?;
         if handle.is_cancelled() {
             return Err(MeshError::QueryCancelled);
         }
@@ -2298,6 +2302,80 @@ mod tests {
                 response
             })))
         }
+    }
+
+    /// Its left node has nothing more to send until the right one has been
+    /// read to the end.
+    struct LeftAfterRight(Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl MeshDbTransport for LeftAfterRight {
+        async fn send(
+            &self,
+            node: u64,
+            _request: MeshDbRequest,
+        ) -> Result<ResponseStream, TransportError> {
+            use super::super::protocol::ResultBatch;
+            const ROWS: u64 = 500;
+            let read = self.0.clone();
+            let row = move |seq| ResultRow {
+                origin: node,
+                seq: SeqNum(seq),
+                payload: vec![],
+            };
+            let batch = |batch| MeshDbResponse::Batch { call_id: 1, batch };
+            if node == 0xA {
+                let first = futures::stream::iter([batch(ResultBatch::chunk(vec![row(1)]))]);
+                let rest = futures::stream::once(async move {
+                    read.notified().await;
+                    batch(ResultBatch::last(vec![row(2)]))
+                });
+                return Ok(Box::pin(first.chain(rest)));
+            }
+            Ok(Box::pin(futures::stream::iter(1..=ROWS).map(move |seq| {
+                if seq < ROWS {
+                    return batch(ResultBatch::chunk(vec![row(seq)]));
+                }
+                read.notify_one();
+                batch(ResultBatch::last(vec![row(seq)]))
+            })))
+        }
+    }
+
+    /// A join reads both sides at once. A server gives a caller that reads
+    /// nothing up, so a slow left side used to fail the right one.
+    #[tokio::test]
+    async fn a_join_reads_its_right_side_while_the_left_is_slow() {
+        let read = |origin, node| OperatorNode {
+            operator: OperatorPlan::BetweenRead {
+                origin,
+                start: SeqNum(1),
+                end: SeqNum(1000),
+            },
+            target_nodes: vec![node],
+            cost: CostEstimate::default(),
+        };
+        let plan = ExecutionPlan {
+            root: OperatorNode {
+                operator: OperatorPlan::HashJoin {
+                    left: Box::new(read(1, 0xA)),
+                    right: Box::new(read(2, 0xB)),
+                    key_mode: super::super::planner::JoinKeyMode::Seq,
+                    kind: super::super::query::JoinKind::Inner,
+                    strategy: super::super::planner::JoinStrategy::HashBroadcast,
+                    watermark: std::time::Duration::from_secs(5),
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            },
+            total_cost: CostEstimate::default(),
+        };
+        let fed = FederatedMeshQueryExecutor::new(Arc::new(LeftAfterRight(Arc::default())));
+        let running = tokio::time::timeout(std::time::Duration::from_secs(10), fed.execute(plan))
+            .await
+            .expect("the right side is read")
+            .expect("joins");
+        assert_eq!(collect_rows(running.rows).await.len(), 2);
     }
 
     // BUG_AUDIT_2026_11_14 MDB-01: both inputs of a remote-on-remote join
