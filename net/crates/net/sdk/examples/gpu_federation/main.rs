@@ -598,7 +598,7 @@ async fn main() -> Result<(), Error> {
         if let Some(percent) = args.busy {
             return fleet::busy(&fleet, percent, args.apart, args.seed, args.seconds).await;
         }
-        return fleet::run(&fleet, args.seed, args.seconds).await;
+        return fleet::run(&fleet, args.apart, args.loss, args.seed, args.seconds).await;
     }
     if args.chat {
         return chat(&args).await;
