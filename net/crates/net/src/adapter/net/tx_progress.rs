@@ -259,7 +259,7 @@ mod tests {
                         assert!(waiter.wait(LONG).await, "forgotten");
                         tries.fetch_add(1, Ordering::SeqCst);
                         let took = room
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
                         if took.is_ok() {
                             return;
                         }
