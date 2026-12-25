@@ -1065,21 +1065,16 @@ impl ReliableStream {
     const MAX_REPORTED_RESENDS: u8 = 4;
 
     /// A missing packet is lost, and not just overtaken, once this many sent
-    /// after it have arrived, as for TCP and QUIC.
+    /// after it have arrived, as for TCP and QUIC. Otherwise the answer takes
+    /// until [`Self::soonest_repair`].
     const REORDER_PACKETS: u64 = 3;
 
-    /// Or once it has been missing for a round trip divided by this.
-    const REORDER_ROUND_TRIPS: u32 = 8;
-
-    /// But not sooner than this. Between two nodes on one network an eighth of
-    /// a round trip is less than the time it takes to handle a packet. QUIC
-    /// has the same floor.
-    const LEAST_REORDER_PATIENCE: Duration = Duration::from_millis(1);
-
-    /// How long a packet may be missing before it counts as lost.
-    fn reorder_patience(&self) -> Duration {
-        let round_trip = self.srtt.unwrap_or(self.rto);
-        (round_trip / Self::REORDER_ROUND_TRIPS).max(Self::LEAST_REORDER_PATIENCE)
+    /// How soon after a packet was reported missing an acknowledgement of it
+    /// can be that of its resend: the shortest round trip of the path. One
+    /// that comes sooner is of the packet as first sent, which was therefore
+    /// overtaken and not lost.
+    fn soonest_repair(&self) -> Duration {
+        self.share.path().least_round_trip().unwrap_or(self.rto)
     }
 
     /// Cut the congestion window for the suspects that turn out to be lost,
@@ -1092,13 +1087,12 @@ impl ReliableStream {
         if self.suspects.is_empty() {
             return;
         }
-        let patience = self.reorder_patience();
+        let soonest_repair = self.soonest_repair();
         let sacked = &self.last_sacked;
         let mut newest_lost = None;
         let mut lost = 0;
         self.suspects.retain(|suspect| {
-            // An acknowledgement that took longer may be that of the resend.
-            let late = now.duration_since(suspect.reported_at) >= patience;
+            let late = now.duration_since(suspect.reported_at) >= soonest_repair;
             if !late && arrived(suspect.seq) {
                 return false;
             }
@@ -2683,23 +2677,6 @@ mod tests {
         assert!(window(&s) < window1, "a loss after the cut cuts it again");
     }
 
-    #[test]
-    fn a_short_round_trip_leaves_time_to_reorder() {
-        let patience = |srtt| {
-            let mut s = ReliableStream::new();
-            s.srtt = Some(srtt);
-            s.reorder_patience()
-        };
-        assert_eq!(
-            patience(Duration::from_micros(80)),
-            Duration::from_millis(1)
-        );
-        assert_eq!(
-            patience(Duration::from_millis(80)),
-            Duration::from_millis(10)
-        );
-    }
-
     /// Packets that overtake each other are not lost: the NACK gets a resend,
     /// and the window stays. Three later arrivals, or time, say otherwise.
     #[test]
@@ -2707,9 +2684,12 @@ mod tests {
         let stream = || {
             let mut s = ReliableStream::with_settings(Duration::from_secs(2), 1000, 3);
             (0..10).for_each(|seq| s.on_send(descriptor(seq, Bytes::from_static(b"x"))));
-            // Long enough that no step of the test counts as late.
-            s.srtt = Some(Duration::from_secs(8));
             s
+        };
+        // An acknowledgement measures the round trip, which is next to nothing
+        // here. This makes the next one come before a resend could.
+        let far = |s: &ReliableStream| {
+            s.share.path().set_least_round_trip(Duration::from_secs(8));
         };
         let cut = |s: &ReliableStream| s.share.path().window() < crate::path::INITIAL_WINDOW_BYTES;
         let nack = |missing_bitmap| NackPayload {
@@ -2720,7 +2700,9 @@ mod tests {
         // 4 overtook 3, and 3 arrives right after, by itself or in a range.
         let mut s = stream();
         assert_eq!(s.on_nack(&nack(0)).len(), 1);
+        far(&s);
         s.on_ack_ranges(3, &[(4, 6)]);
+        far(&s);
         s.on_ack(6);
         assert!(!cut(&s) && s.suspects.is_empty());
         let mut s = stream();
@@ -2732,6 +2714,7 @@ mod tests {
         // Three later ones arrived: by the ranges, or by the NACK itself.
         let mut s = stream();
         s.on_nack(&nack(0));
+        far(&s);
         s.on_ack_ranges(3, &[(4, 6)]);
         assert!(!cut(&s), "only two");
         s.on_ack_ranges(3, &[(4, 7)]);
@@ -2740,13 +2723,16 @@ mod tests {
         assert_eq!(s.on_nack(&nack(1 << 2)).len(), 2);
         assert!(cut(&s), "4, 5 and one behind 6");
 
-        // A lone loss is one too, once the repair took its round trip.
-        let mut s = stream();
-        s.srtt = Some(Duration::from_millis(40));
-        s.on_nack(&nack(0));
-        std::thread::sleep(Duration::from_millis(40));
-        s.on_ack(10);
-        assert!(cut(&s) && s.suspects.is_empty());
+        // A lone loss is one too: the acknowledgement took a round trip after
+        // the report, so it is of the resend. However short the path is.
+        for round_trip in [Duration::from_micros(80), Duration::from_millis(40)] {
+            let mut s = stream();
+            s.share.path().set_least_round_trip(round_trip);
+            s.on_nack(&nack(0));
+            s.suspects[0].reported_at -= round_trip;
+            s.on_ack(10);
+            assert!(cut(&s) && s.suspects.is_empty(), "{round_trip:?}");
+        }
     }
 
     /// The receiver catches up packet by packet, and each NACK on the way

@@ -172,6 +172,24 @@ impl Path {
         }
     }
 
+    /// The shortest round trip seen of late, if any was.
+    pub(crate) fn least_round_trip(&self) -> Option<Duration> {
+        let state = self.state.lock();
+        state
+            .least_round_trip
+            .into_iter()
+            .chain(state.least_before)
+            .min()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_least_round_trip(&self, round_trip: Duration) {
+        let mut state = self.state.lock();
+        state.least_round_trip = Some(round_trip);
+        state.least_before = None;
+        state.least_since = Some(SystemClock::now());
+    }
+
     pub(crate) fn rto(&self) -> Option<Duration> {
         self.state.lock().rto
     }
