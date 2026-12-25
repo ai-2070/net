@@ -15113,6 +15113,10 @@ pub struct MeshNode {
     /// of them), with no fragment queue.
     #[cfg(feature = "cortex")]
     rpc_large_response_slots: Arc<tokio::sync::Semaphore>,
+    /// [`Self::LARGE_RESPONSES_HELD`] permits, one for each large response
+    /// this node holds.
+    #[cfg(feature = "cortex")]
+    rpc_large_responses_held: Arc<tokio::sync::Semaphore>,
     /// Test-only publish park (review finding 1): when armed for a
     /// `stream_id`, `publish_to_peer` signals `arrived` and parks forever,
     /// so a test can deterministically drop a call future INSIDE its
@@ -18074,6 +18078,10 @@ impl MeshNode {
             #[cfg(feature = "cortex")]
             rpc_large_response_slots: Arc::new(tokio::sync::Semaphore::new(
                 Self::LARGE_RESPONSE_PUMP_SLOTS,
+            )),
+            #[cfg(feature = "cortex")]
+            rpc_large_responses_held: Arc::new(tokio::sync::Semaphore::new(
+                Self::LARGE_RESPONSES_HELD,
             )),
             #[cfg(test)]
             publish_park: parking_lot::Mutex::new(None),
@@ -40735,16 +40743,33 @@ impl MeshNode {
     /// pumps (review finding 9). Eight is the deliberately small
     /// backpressure containment: every admitted pump owns one complete
     /// response and runs its per-fragment sends inline (there is no
-    /// fragment queue), so one slow peer can stall at most this many
-    /// logical responses and the ninth is refused up front — before any
-    /// fragment is emitted — rather than queued behind a stalled
-    /// transfer. Sized in the same order as the node-global reassembly
+    /// fragment queue). The ninth waits its turn, since its handler has
+    /// already run; a transfer that finds no window for a second gives its
+    /// slot up and queues for it again, so a slow peer delays the others
+    /// and does not block them. Sized in the same order as the node-global reassembly
     /// budget (`AGGREGATE = 8 * MAX` in `cortex/rpc/large_response`),
     /// so worst-case in-flight response bytes stay bounded together.
     /// Not configurable: a larger bound re-opens the stall-all-pumps
     /// contention the cap exists to contain.
     #[cfg(feature = "cortex")]
     pub(crate) const LARGE_RESPONSE_PUMP_SLOTS: usize = 8;
+
+    /// The most large unary responses held at once, sent or waiting for one
+    /// of [`Self::LARGE_RESPONSE_PUMP_SLOTS`]: up to 64 MiB. Past it a
+    /// response is dropped and its caller told so.
+    #[cfg(feature = "cortex")]
+    pub(crate) const LARGE_RESPONSES_HELD: usize = 64;
+
+    #[cfg(feature = "cortex")]
+    pub(super) fn rpc_large_responses_held(&self) -> Arc<tokio::sync::Semaphore> {
+        self.rpc_large_responses_held.clone()
+    }
+
+    /// Permits for answering a REQUEST that reached no handler.
+    #[cfg(feature = "cortex")]
+    pub(super) fn rpc_not_found_permits(&self) -> Arc<tokio::sync::Semaphore> {
+        self.rpc_not_found_permits.clone()
+    }
 
     #[cfg(feature = "cortex")]
     pub(super) fn rpc_large_response_slots(&self) -> Arc<tokio::sync::Semaphore> {

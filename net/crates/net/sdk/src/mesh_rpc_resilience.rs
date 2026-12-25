@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use serde::{de::DeserializeOwned, Serialize};
 
+use net::adapter::net::cortex::HEADER_NRPC_HANDLER_RAN;
+
 use crate::mesh::Mesh;
 use crate::mesh_rpc::{
     CallOptions, CallOptionsTyped, CodecDirection, RpcError, RpcReply, RpcStatus,
@@ -123,8 +125,18 @@ impl RetryPolicy {
 /// `Timeout`). Does NOT retry: `NoRoute`, `Codec` (caller-fixable
 /// local bug), or `ServerError` for `Application` / `NotFound` /
 /// `Unauthorized` / `UnknownVersion` / `Cancelled` (those are
-/// caller-fixable or terminal).
+/// caller-fixable or terminal), nor any `ServerError` whose reply says the
+/// handler had already run ([`HEADER_NRPC_HANDLER_RAN`]): only its reply was
+/// lost, and a retry would run it again.
 pub fn default_retryable(err: &RpcError) -> bool {
+    let handler_ran = matches!(err, RpcError::ServerError { headers, .. }
+        if headers.iter().any(|(name, _)| name == HEADER_NRPC_HANDLER_RAN));
+    !handler_ran && is_transient(err)
+}
+
+/// The errors that say the provider or the way to it is in trouble, whether
+/// or not the call may be repeated.
+fn is_transient(err: &RpcError) -> bool {
     match err {
         RpcError::NoRoute { .. } => false,
         RpcError::Timeout { .. } => true,
@@ -726,11 +738,12 @@ impl Default for CircuitBreakerConfig {
 
 /// Default breaker-failure predicate. Returns `true` for the same
 /// "transient infrastructure" errors that [`default_retryable`]
-/// considers retryable — these are the signals that a downstream
+/// considers retryable, and for those it would retry had the handler not
+/// already run — these are the signals that a downstream
 /// is unhealthy. Application errors and routing failures do NOT
 /// trip the breaker.
 pub fn default_breaker_failure(err: &RpcError) -> bool {
-    default_retryable(err)
+    is_transient(err)
 }
 
 /// Operational state of a [`CircuitBreaker`]. Exposed via

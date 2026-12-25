@@ -56,7 +56,7 @@ pub(crate) fn transfer_deadline(deadline_ns: u64) -> tokio::time::Instant {
 pub(crate) fn error(message: &str) -> RpcResponsePayload {
     RpcResponsePayload {
         status: RpcStatus::Internal,
-        headers: vec![],
+        headers: vec![(super::HEADER_NRPC_HANDLER_RAN.into(), b"1".to_vec())],
         body: Bytes::from(format!(
             "large RPC response: {message}; handler may have completed; do not automatically retry"
         )),

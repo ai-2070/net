@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_rpc::{CallOptionsTyped, Codec, RpcError};
-use net_sdk::mesh_rpc_resilience::{default_retryable, RetryPolicy};
+use net_sdk::mesh_rpc_resilience::{default_breaker_failure, default_retryable, RetryPolicy};
 use serde::{Deserialize, Serialize};
 
 async fn two_meshes(psk: &[u8; 32]) -> (Mesh, Mesh, std::net::SocketAddr) {
@@ -445,4 +445,13 @@ fn default_retryable_classifies_canonical_errors() {
         direction: net_sdk::mesh_rpc::CodecDirection::Decode,
         message: "trailing garbage".into(),
     }));
+    // The handler ran and only its reply was lost: calling again runs it
+    // again. It still says something about the provider's health.
+    let reply_lost = RpcError::ServerError {
+        status: RpcStatus::Backpressure.to_wire(),
+        message: String::new(),
+        headers: vec![("nrpc-handler-ran".into(), b"1".to_vec())],
+    };
+    assert!(!default_retryable(&reply_lost));
+    assert!(default_breaker_failure(&reply_lost));
 }

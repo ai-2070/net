@@ -324,8 +324,9 @@ pub enum RpcStatus {
     /// gRPC equivalent: `DEADLINE_EXCEEDED` (4).
     Timeout = 0x0003,
     /// Server's per-service queue is at `max_in_flight` capacity, or
-    /// another node-wide capacity bound refused the call (e.g. the
-    /// large-response pump budget, review finding 9).
+    /// another node-wide capacity bound refused the call, or its reply
+    /// (e.g. the large-response budget, review finding 9, whose refusal
+    /// carries [`HEADER_NRPC_HANDLER_RAN`]).
     /// gRPC equivalent: `RESOURCE_EXHAUSTED` (8).
     Backpressure = 0x0004,
     /// Caller emitted `DISPATCH_RPC_CANCEL` before the server
@@ -1295,6 +1296,11 @@ pub const HEADER_NRPC_STREAMING_CONTINUE: &[u8] = b"continue";
 /// A non-`Ok` status is also terminal, regardless of header — the
 /// stream yields the error and closes.
 pub const HEADER_NRPC_STREAMING_END: &[u8] = b"end";
+
+/// Response header on an error that stands in for a reply that could not be
+/// delivered: the handler ran, so calling again would run it again. A caller
+/// that does not know the header sees the status alone.
+pub const HEADER_NRPC_HANDLER_RAN: &str = "nrpc-handler-ran";
 
 /// Header on a streaming REQUEST that opts into flow control with
 /// the given initial credit window. Value is the ASCII decimal

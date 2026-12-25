@@ -4,7 +4,7 @@
 use super::*;
 use crate::adapter::net::cortex::{
     encode_rpc_route, rpc::large_response, EventMeta, RpcContext, RpcHandler, RpcHandlerError,
-    RpcResponsePayload, RpcStatus, DISPATCH_RPC_RESPONSE,
+    RpcResponsePayload, RpcStatus, DISPATCH_RPC_RESPONSE, HEADER_NRPC_HANDLER_RAN,
 };
 use crate::adapter::net::mesh_rpc::{CallOptions, RpcError};
 use crate::adapter::net::session::TxAdmit;
@@ -579,75 +579,134 @@ impl RpcHandler for SizedHandler {
     }
 }
 
+/// With every sender busy a large reply waits its turn: its handler has run,
+/// and refusing it had the caller run that again. Failure-mode audit issue 140.
 #[tokio::test]
-async fn large_sender_capacity_refuses_whole_response_without_blocking_small_replies() {
+async fn a_large_reply_waits_for_a_sender_without_blocking_small_replies() {
     let (caller, server) = connected_pair(true).await;
     let calls = Arc::new(AtomicUsize::new(0));
-    let _a = server
-        .serve_rpc("capacity_a", Arc::new(SizedHandler(calls.clone())))
-        .unwrap();
-    let _b = server
-        .serve_rpc("capacity_b", Arc::new(SizedHandler(calls.clone())))
+    let _serve = server
+        .serve_rpc("capacity", Arc::new(SizedHandler(calls.clone())))
         .unwrap();
     let held = server
         .rpc_large_response_slots
         .clone()
         .try_acquire_many_owned(MeshNode::LARGE_RESPONSE_PUMP_SLOTS as u32)
         .unwrap();
-    for service in ["capacity_a", "capacity_b"] {
-        let result = caller
-            .call(
-                server.node_id(),
-                service,
-                Bytes::new(),
-                CallOptions {
-                    deadline: Some(Instant::now() + Duration::from_secs(2)),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap_err();
-        let RpcError::ServerError {
-            status, message, ..
-        } = result
-        else {
-            panic!("pump exhaustion must surface as ServerError");
-        };
-        assert_eq!(
-            status,
-            RpcStatus::Backpressure.to_wire(),
-            "pump exhaustion must surface as Backpressure so the caller can \
-             tell a capacity refusal from a handler failure (Internal)"
-        );
-        assert!(message.contains("sender capacity exhausted"));
-        assert_eq!(caller.rpc_client_pending_arc().retained_for_test(), (0, 0));
-    }
-    let small = caller
-        .call(
-            server.node_id(),
-            "capacity_a",
-            Bytes::from_static(b"small"),
-            CallOptions::default(),
-        )
-        .await
-        .unwrap();
+    let call = |body: &'static [u8]| {
+        let (caller, to) = (caller.clone(), server.node_id());
+        tokio::spawn(async move {
+            let options = CallOptions::default();
+            caller
+                .call(to, "capacity", Bytes::from_static(body), options)
+                .await
+        })
+    };
+    let large: Vec<_> = (0..3).map(|_| call(b"")).collect();
+    let small = call(b"small").await.unwrap().unwrap();
     assert_eq!(small.body.len(), 5);
+    while calls.load(Ordering::SeqCst) < 4 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(large.iter().all(|call| !call.is_finished()));
     drop(held);
-    let large = caller
-        .call(
-            server.node_id(),
-            "capacity_a",
-            Bytes::new(),
-            CallOptions {
-                deadline: Some(Instant::now() + Duration::from_secs(2)),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(large.body.len(), 22_000);
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    for call in large {
+        assert_eq!(call.await.unwrap().unwrap().body.len(), 22_000);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "no handler ran twice");
     assert_eq!(server.rpc_large_response_slots.available_permits(), 8);
+    assert_eq!(caller.rpc_client_pending_arc().retained_for_test(), (0, 0));
+    caller.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+/// Use up the send window of `service`'s replies to `caller`. The returned
+/// closure gives it back.
+fn fill_reply_window(server: &MeshNode, caller: &MeshNode, service: &str) -> impl FnOnce() {
+    let origin = caller.identity.entity_id().origin_hash();
+    let channel = ChannelName::new(&format!("{service}.replies.{origin:016x}")).unwrap();
+    let stream = MeshNode::publish_stream_id(&ChannelId::new(channel));
+    let session = server.peers.get(&caller.node_id()).unwrap().session.clone();
+    session.open_stream_with(stream, true, 1);
+    // Not through the guard: it takes a sequence number as well.
+    assert!(session
+        .try_stream(stream)
+        .unwrap()
+        .try_acquire_tx_credit(DEFAULT_STREAM_WINDOW_BYTES));
+    move || {
+        session
+            .try_stream(stream)
+            .unwrap()
+            .refund_tx_credit(DEFAULT_STREAM_WINDOW_BYTES);
+    }
+}
+
+/// A large reply outlasts a window that is full for more than a second.
+/// Failure-mode audit issue 205.
+#[tokio::test]
+async fn a_large_reply_waits_out_a_long_full_window() {
+    let (caller, server) = connected_pair(true).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _serve = server
+        .serve_rpc("stalled", Arc::new(SizedHandler(calls.clone())))
+        .unwrap();
+    let refund = fill_reply_window(&server, &caller, "stalled");
+    let refund = async {
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        refund();
+    };
+    let options = CallOptions::default();
+    let call = caller.call(server.node_id(), "stalled", Bytes::new(), options);
+    let call = tokio::time::timeout(Duration::from_secs(10), call);
+    let (reply, ()) = tokio::join!(call, refund);
+    let reply = reply.expect("the caller hears back").expect("the reply");
+    assert_eq!(reply.body.len(), 22_000);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    caller.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+/// A node that holds as many large replies as it may refuses the next one. The
+/// refusal waits for a full window like any reply, and says that the handler
+/// ran, so that nothing calls again by itself. Failure-mode audit issues 140
+/// and 205.
+#[tokio::test]
+async fn a_refused_large_reply_is_told_to_its_caller() {
+    let (caller, server) = connected_pair(true).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _serve = server
+        .serve_rpc("full", Arc::new(SizedHandler(calls.clone())))
+        .unwrap();
+    let _held = server
+        .rpc_large_responses_held
+        .clone()
+        .try_acquire_many_owned(MeshNode::LARGE_RESPONSES_HELD as u32)
+        .unwrap();
+    let refund = fill_reply_window(&server, &caller, "full");
+    let refund = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        refund();
+    };
+    let options = CallOptions::default();
+    let call = caller.call(server.node_id(), "full", Bytes::new(), options);
+    let call = tokio::time::timeout(Duration::from_secs(10), call);
+    let (reply, ()) = tokio::join!(call, refund);
+    let refused = reply.expect("the caller hears back").unwrap_err();
+    let RpcError::ServerError {
+        status,
+        message,
+        headers,
+    } = refused
+    else {
+        panic!("a capacity refusal is a ServerError: {refused:?}");
+    };
+    assert_eq!(status, RpcStatus::Backpressure.to_wire());
+    assert!(message.contains("sender capacity exhausted"));
+    assert!(headers
+        .iter()
+        .any(|(name, _)| name == HEADER_NRPC_HANDLER_RAN));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(caller.rpc_client_pending_arc().retained_for_test(), (0, 0));
     caller.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
 }

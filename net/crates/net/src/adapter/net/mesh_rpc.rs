@@ -5469,32 +5469,50 @@ async fn deliver_large_response(
     );
     let from_node = transfer.from_node;
     let session_id = transfer.session_id;
+    let session_ended = || async {
+        let mut check = tokio::time::interval(std::time::Duration::from_millis(100));
+        loop {
+            check.tick().await;
+            if !mesh.rpc_session_is_live(from_node, session_id) {
+                break;
+            }
+        }
+    };
+    let cancellation = &transfer.cancellation;
+    // The error waits for a full window as long as a one-packet reply does:
+    // it rides the same stream, and without it a caller with no deadline waits
+    // forever. It cannot re-enter a shared queue or reflect via a roster.
     let refuse = |status: RpcStatus, reason: &'static str| async move {
-        // Even a saturated sender's diagnostic is direct, session-bound and
-        // bounded. It cannot re-enter a shared queue or reflect via a roster.
         let mut frame = meta.to_bytes().to_vec();
         encode_rpc_route(&mut frame, hash);
         let mut payload = large_response::error(reason);
         payload.status = status;
         payload.encode_into(&mut frame);
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            mesh.try_publish_to_peer_bound(
-                from_node,
-                hash,
-                stream,
-                true,
-                &[Bytes::from(frame)],
-                Some(session_id),
-            ),
-        )
-        .await;
+        let frame = [Bytes::from(frame)];
+        let send = async {
+            while let PeerPublishOutcome::SendFailed(e) = mesh
+                .try_publish_to_peer_bound(from_node, hash, stream, true, &frame, Some(session_id))
+                .await
+            {
+                // A full window was already waited on for a second.
+                if !super::mesh::is_publish_backpressure(&e) {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            () = cancellation.cancelled() => {}
+            () = session_ended() => {}
+            () = tokio::time::sleep(RESPONSE_WINDOW_WAIT) => {}
+            () = send => {}
+        }
     };
-    let Ok(_slot) = mesh.rpc_large_response_slots().try_acquire_owned() else {
+    // Bounds the memory that waiting responses hold.
+    let Ok(_held) = mesh.rpc_large_responses_held().try_acquire_owned() else {
         drop(transfer.response);
-        // Review finding 9: pump exhaustion is a capacity refusal, not a
-        // handler failure — surface `Backpressure` so the caller can tell
-        // the two apart instead of the generic `Internal`.
+        // Review finding 9: a capacity refusal, not a handler failure —
+        // surface `Backpressure` so the caller can tell the two apart instead
+        // of the generic `Internal`.
         refuse(
             RpcStatus::Backpressure,
             "sender capacity exhausted; no fragments sent",
@@ -5505,46 +5523,50 @@ async fn deliver_large_response(
     let mut pieces = Vec::new();
     large_response::emit(transfer.response, true, |piece| pieces.push(piece));
     let send = async {
+        // Never closed.
+        let slots = mesh.rpc_large_response_slots();
+        let mut slot = slots.acquire().await.ok();
         for piece in pieces {
-            if transfer.cancellation.is_cancelled() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err("transfer deadline exhausted");
-            }
             let mut frame = meta.to_bytes().to_vec();
             piece.encode_into(&mut frame);
-            publish_response_to_caller(
+            let frame = Bytes::from(frame);
+            // Each attempt waits up to a second for the window. The deadline
+            // and the end of the session or the call stop this from outside.
+            while let Err(e) = publish_response_to_caller(
                 mesh,
                 transfer.caller_origin,
                 transfer.call_id,
-                transfer.session_id,
-                Some(transfer.from_node),
+                session_id,
+                Some(from_node),
                 &channel,
                 hash,
                 stream,
-                Bytes::from(frame),
+                frame.clone(),
                 ResponseRouteFallback::DirectOnly,
             )
             .await
-            .map_err(|_| "fragment send failed")?;
+            {
+                if !super::mesh::is_publish_backpressure(&e) {
+                    return Err("fragment send failed");
+                }
+                // Let another response use the slot meanwhile.
+                drop(slot.take());
+                slot = slots.acquire().await.ok();
+            }
         }
         Ok(())
     };
-    let session_ended = async {
-        let mut check = tokio::time::interval(std::time::Duration::from_millis(100));
-        loop {
-            check.tick().await;
-            if !mesh.rpc_session_is_live(transfer.from_node, transfer.session_id) {
-                break;
-            }
-        }
-    };
     let result = tokio::select! {
         biased;
-        _ = transfer.cancellation.cancelled() => Ok(()),
-        _ = tokio::time::sleep_until(deadline) => Err("transfer deadline exhausted"),
-        _ = session_ended => Ok(()),
+        () = cancellation.cancelled() => Ok(()),
+        () = tokio::time::sleep_until(deadline) => {
+            // Past the caller's own deadline nobody waits for the error.
+            if time_to_unix_deadline(transfer.deadline_ns).is_some_and(|left| left.is_zero()) {
+                return;
+            }
+            Err("transfer deadline exhausted")
+        }
+        () = session_ended() => Ok(()),
         result = send => result,
     };
     if let Err(reason) = result {
@@ -11489,7 +11511,7 @@ mod origin_cache_tests {
     /// recently used entry, where a use is a write or a cache hit, instead
     /// of refusing every new pair for the life of the process.
     #[test]
-    fn a_full_registry_evicts_its_least_recently_used_entry() {
+    fn a_full_registry_evicts_its_least_recently_used_entries() {
         use dashmap::DashMap;
         let registry: DashMap<(u64, u64), ReplySubscription> = DashMap::new();
         let h = xxhash_rust::xxh3::xxh3_64(b"svc");

@@ -479,6 +479,7 @@ Stack them: `breaker.call(() => callWithRetry(...))` is the typical "give up fas
 | `Timeout` | ✅ | transient |
 | `Transport(_)` | ✅ | transient |
 | `ServerError { status }` where status ∈ {`Internal`, `Backpressure`, `Timeout`} | ✅ | server-side transient |
+| any `ServerError` with the header `nrpc-handler-ran` | ❌ | the handler ran and only its (large) reply was lost; a retry runs it again |
 | `NoRoute` | ❌ | nobody serves it; retrying the same instant won't change that |
 | `Codec { .. }` | ❌ | caller-fixable local bug (wrong codec, schema drift) |
 | `ServerError` for `Application` / `NotFound` / `Unauthorized` / `UnknownVersion` | ❌ | terminal or caller-fixable |
