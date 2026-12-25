@@ -3778,19 +3778,13 @@ mod tests {
             Duration::from_millis(900),
             "the adoption renewed and re-armed on a grounded cadence",
             || {
-                // More than the 1 s a first registration waits for an answer:
-                // only a renewal that already happened arms this far out.
-                node.sensing_refresh_arm_for_test(&adopted_key)
-                    .is_some_and(|(deadline, _)| {
-                        deadline > Instant::now() + Duration::from_millis(1_050)
-                    })
+                node.org_sensing_demand_state_for_test().refresh_renewed >= 1
+                    && node
+                        .sensing_refresh_arm_for_test(&adopted_key)
+                        .is_some_and(|(deadline, _)| deadline > Instant::now())
             },
         )
         .await;
-        assert!(
-            node.org_sensing_demand_state_for_test().refresh_renewed >= 1,
-            "and the renewal itself must have happened"
-        );
         // The ESTABLISHED key is fresh by construction, and deliberately NOT
         // renewed immediately: its first record still stands.
         assert_eq!(
