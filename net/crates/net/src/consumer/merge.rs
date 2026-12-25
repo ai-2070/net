@@ -640,7 +640,13 @@ impl PollMerger {
     /// (e.g. `ShardManager::shard_ids()`). Passing `0..num_shards` is
     /// only correct when ids are guaranteed dense from 0 — i.e. the
     /// static-shards path with no scaling.
+    ///
+    /// An adapter that sorts what it receives into shards of its own
+    /// ([`Adapter::received_shards`]) is polled for those instead.
     pub fn new(adapter: Arc<dyn Adapter>, shard_ids: Vec<u16>) -> Self {
+        let shard_ids = adapter
+            .received_shards()
+            .map_or(shard_ids, |count| (0..count).collect());
         Self {
             adapter,
             shard_ids,

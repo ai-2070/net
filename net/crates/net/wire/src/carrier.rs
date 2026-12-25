@@ -46,20 +46,28 @@ const NEEDS_DELIVERY: u8 = PacketFlags::RELIABLE.bits()
 /// flags that need delivery. Anything this cannot read as a Net header is
 /// `false`: when in doubt, the reliable channel.
 pub fn rides_lossy_carrier(datagram: &[u8]) -> bool {
+    header_flags(datagram)
+        .is_some_and(|flags| flags & PacketFlags::LOSSY.bits() != 0 && flags & NEEDS_DELIVERY == 0)
+}
+
+/// Does `datagram` say that it must be delivered: that dropping it only
+/// means somebody has to send it again? `false` for what cannot be read as
+/// a Net packet.
+pub fn needs_delivery(datagram: &[u8]) -> bool {
+    header_flags(datagram).is_some_and(|flags| flags & NEEDS_DELIVERY != 0)
+}
+
+/// The flags of a Net packet, direct or behind a routing header.
+fn header_flags(datagram: &[u8]) -> Option<u8> {
     let header = match datagram.get(..2).map(|m| u16::from_le_bytes([m[0], m[1]])) {
         Some(MAGIC) => datagram,
-        Some(ROUTING_MAGIC) => match datagram.get(ROUTING_HEADER_SIZE..) {
-            Some(inner) => inner,
-            None => return false,
-        },
-        _ => return false,
+        Some(ROUTING_MAGIC) => datagram.get(ROUTING_HEADER_SIZE..)?,
+        _ => return None,
     };
     let (Some(magic), Some(&flags)) = (header.get(..2), header.get(3)) else {
-        return false;
+        return None;
     };
-    u16::from_le_bytes([magic[0], magic[1]]) == MAGIC
-        && flags & PacketFlags::LOSSY.bits() != 0
-        && flags & NEEDS_DELIVERY == 0
+    (u16::from_le_bytes([magic[0], magic[1]]) == MAGIC).then_some(flags)
 }
 
 #[cfg(test)]
@@ -77,6 +85,7 @@ mod tests {
     fn only_a_lossy_flag_with_nothing_needing_delivery_rides_the_lossy_channel() {
         assert!(rides_lossy_carrier(&header(PacketFlags::LOSSY.bits())));
         assert!(!rides_lossy_carrier(&header(0)), "unflagged is not lossy");
+        assert!(!needs_delivery(&header(0)), "nor must it arrive");
         for needs in [
             PacketFlags::RELIABLE,
             PacketFlags::HANDSHAKE,
@@ -88,6 +97,7 @@ mod tests {
                 !rides_lossy_carrier(&header(PacketFlags::LOSSY.bits() | needs.bits())),
                 "{needs:?} needs delivery"
             );
+            assert!(needs_delivery(&header(needs.bits())), "{needs:?}");
         }
         // PRIORITY and FIN say nothing about delivery.
         assert!(rides_lossy_carrier(&header(

@@ -464,7 +464,7 @@ async fn bench_throughput_invariance() {
 async fn directory_transfer_large_multichunk_file() {
     // A file larger than the 4 MiB chunk threshold becomes a
     // BlobRef::Manifest (multiple content-addressed chunks). This
-    // exercises the dir wrapper's transfer_fetch_blob Manifest branch —
+    // exercises the dir wrapper's fetch_blob Manifest branch —
     // fetch each chunk by hash via the transfer transport and
     // concatenate in manifest order — which the small-file tests never
     // hit (they're all single-chunk Small blobs).

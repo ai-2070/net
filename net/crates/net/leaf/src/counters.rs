@@ -584,8 +584,9 @@ pub struct RtcLinkSnapshot {
     /// Admission refusals because the reserved byte budget was
     /// exhausted — the other half.
     pub admission_refused_bytes: u64,
-    /// Admission refusals because the live `bufferedAmount` reading
-    /// was at or over the advisory threshold.
+    /// Lossy packets refused because they had only the reliable channel
+    /// to ride and its live `bufferedAmount` was at or over the advisory
+    /// threshold. Any other packet waits in the retained queue instead.
     pub admission_refused_advisory: u64,
     /// Sends for a peer this transport cannot address: no link, or
     /// a link whose channel is not open.

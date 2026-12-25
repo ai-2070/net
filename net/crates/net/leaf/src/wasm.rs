@@ -53,6 +53,7 @@ use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::activity::Activity;
 use crate::anchor_control_plane::AnchorControlPlane;
 use crate::bootstrap::{
     classify_ice_failure_all, gloo_timer_sleep, stun_probe_outcomes, Credential,
@@ -72,7 +73,7 @@ use crate::stream::Reliability;
 /// Past it, the attempt fails with the corrected typing: an ICE
 /// timeout, upgraded to `UdpBlocked` only if the STUN probe against
 /// the anchor's published `rtc_addr` also failed.
-pub const ICE_DEADLINE_MS: i32 = 10_000;
+pub const ICE_DEADLINE_MS: u64 = 10_000;
 
 /// How long a browser ↔ browser attempt waits for ICE.
 ///
@@ -80,7 +81,7 @@ pub const ICE_DEADLINE_MS: i32 = 10_000;
 /// "how long before ICE is hopeless" is a property of the network
 /// and the browser, not of which peer is at the other end — and two
 /// numbers would be two answers to it.
-pub const PEER_ICE_DEADLINE_MS: u64 = ICE_DEADLINE_MS as u64;
+pub const PEER_ICE_DEADLINE_MS: u64 = ICE_DEADLINE_MS;
 
 /// How long a relayed session's handshake may take (§9 step 2).
 ///
@@ -90,7 +91,7 @@ pub const PEER_ICE_DEADLINE_MS: u64 = ICE_DEADLINE_MS as u64;
 /// thing: a peer that never answers here is discoverable but not
 /// reachable through the anchor, which is not an ICE outcome and
 /// must not be counted as one.
-const RELAY_SESSION_DEADLINE_MS: i32 = 5_000;
+const RELAY_SESSION_DEADLINE_MS: u64 = 5_000;
 
 /// The prefix a `peer_offer` refusal carries when the peer has not
 /// been discovered.
@@ -435,6 +436,9 @@ struct InstalledChannel {
 /// closure holds a `Weak` to it, so a closed node's callbacks cannot
 /// resurrect it.
 pub(crate) struct Inner {
+    /// Told about every message from the network and every tick, for the
+    /// leader's proxied calls to wait on.
+    activity: Rc<Activity>,
     node: crate::node::LeafNode,
     /// The entity keypair shared with every org proof mint.
     ///
@@ -1020,6 +1024,23 @@ impl Inner {
         }
     }
 
+    /// Record that `peer`'s open channel carried the handshake of its
+    /// current session ([`Inner::channel_installations`]).
+    fn note_channel_installation(&mut self, peer: NodeId) {
+        if let (Some(channel), Some(incarnation)) = (
+            self.transport.channel_id(peer),
+            self.node.session_incarnation(peer),
+        ) {
+            self.channel_installations.insert(
+                peer,
+                InstalledChannel {
+                    channel,
+                    incarnation,
+                },
+            );
+        }
+    }
+
     /// `attempt`'s direct session is installed: stop relaying for
     /// its peer, and count the attempt.
     ///
@@ -1047,18 +1068,7 @@ impl Inner {
         // successor install names the predecessor's channel and
         // therefore cannot touch the entry below (see
         // [`InstalledChannel`]).
-        if let (Some(channel), Some(incarnation)) = (
-            self.transport.channel_id(peer),
-            self.node.session_incarnation(peer),
-        ) {
-            self.channel_installations.insert(
-                peer,
-                InstalledChannel {
-                    channel,
-                    incarnation,
-                },
-            );
-        }
+        self.note_channel_installation(peer);
         // **The role this leaf installed the pair in, registered in
         // BOTH directions.** The offerer owns the repair (§9 step 4
         // gives it the initiating role); the answerer's install
@@ -1217,12 +1227,22 @@ impl Inner {
                     .push_back((crate::retry::TriggerSource::ChannelClosed, Some(peer)));
             }
         }
+        // **The anchor's channel is closed.** From an anchor a bare close
+        // is a loss: it never re-offers, so nothing replaces the link, and
+        // the session cannot move to a relay. The page gets a
+        // `disconnected` and calls fail, instead of everything after this
+        // waiting out its deadline.
+        if let Some(channel) = self.transport.channel_id(self.anchor) {
+            if !self.transport.is_open(self.anchor) {
+                self.drop_installed_over(self.anchor, channel);
+            }
+        }
     }
 
     /// Drop the session `channel` installed for `peer`, when that is
     /// still the session the channel carries; `true` if it dropped.
     ///
-    /// The fence both loss detectors share: the reporting channel's
+    /// The fence all loss detectors share: the reporting channel's
     /// own identity and the incarnation it installed
     /// ([`Inner::channel_installations`]).
     fn drop_installed_over(&mut self, peer: NodeId, channel: u64) -> bool {
@@ -2137,6 +2157,7 @@ impl LeafNode {
             node,
             org_keypair,
             serve_queue: Rc::new(RefCell::new(VecDeque::new())),
+            activity: Rc::default(),
             transport: RtcLeafTransport::new(Rc::new(|_, _| {})),
             anchor,
             control,
@@ -2205,6 +2226,7 @@ impl LeafNode {
             inbox.borrow_mut().push_back((peer, bytes));
             if let Ok(mut guard) = inner.try_borrow_mut() {
                 guard.deliver();
+                guard.activity.notify();
             }
             // Outside the borrow, deliberately: a `stream_data`
             // listener is where an application answers, and the
@@ -2299,7 +2321,13 @@ impl LeafNode {
             attempt.disarm();
             return Err(failure);
         }
-        inner.borrow_mut().settle_bootstrap(IceTerm::Direct);
+        {
+            let mut guard = inner.borrow_mut();
+            guard.settle_bootstrap(IceTerm::Direct);
+            // From here on the loss of this channel is the loss of the
+            // anchor's session, and the page is told.
+            guard.note_channel_installation(anchor);
+        }
 
         // Layer 2: enrollment, over the session just installed.
         // §12 admits a browser's session as **provisional** and
@@ -4263,10 +4291,9 @@ impl LeafNode {
         })
         .map_err(js)?;
 
-        let mut waited = 0;
-        while waited < RELAY_SESSION_DEADLINE_MS {
+        let deadline = clock::Deadline::in_ms(RELAY_SESSION_DEADLINE_MS);
+        while !deadline.expired_at(clock::now()) {
             gloo_timer_sleep(TICK_MS).await.ok();
-            waited += TICK_MS;
             let outcome = with_node(&self.inner, |guard| {
                 guard.pump();
                 if guard.node.has_session(peer) {
@@ -4850,8 +4877,8 @@ async fn service_control_plane(inner: &Rc<RefCell<Inner>>) -> Result<(), LeafErr
 /// Poll until the DataChannel opens, servicing the control plane,
 /// or fail with the corrected ICE typing.
 async fn wait_for_channel(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<(), JsError> {
-    let mut waited = 0;
-    while waited < ICE_DEADLINE_MS {
+    let deadline = clock::Deadline::in_ms(ICE_DEADLINE_MS);
+    loop {
         // Serviced before the first sleep: the listener sends its
         // own candidate as the trickle socket's first frame, and
         // applying it immediately is the head start S0b measured
@@ -4872,8 +4899,13 @@ async fn wait_for_channel(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<()
         if let Some(ended) = ended {
             return Err(js(ended));
         }
+        // By the clock: a background tab's timers fire once a second, or
+        // once a minute. Read after the channel, which may have opened
+        // during a sleep that outlasted the deadline.
+        if deadline.expired_at(clock::now()) {
+            break;
+        }
         gloo_timer_sleep(TICK_MS).await.ok();
-        waited += TICK_MS;
     }
 
     // The deadline passed. The HTTPS bootstrap demonstrably
@@ -4896,9 +4928,9 @@ async fn wait_for_channel(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<()
 /// failure — but it IS the best diagnosis available if the session
 /// never arrives, so it is kept and reported then.
 async fn wait_for_session(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<(), JsError> {
-    let mut waited = 0;
+    let deadline = clock::Deadline::in_ms(ICE_DEADLINE_MS);
     let mut dialog_ended: Option<LeafError> = None;
-    while waited < ICE_DEADLINE_MS {
+    loop {
         if let Err(e) = service_control_plane(inner).await {
             dialog_ended = Some(e);
         }
@@ -4909,8 +4941,10 @@ async fn wait_for_session(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<()
         if installed {
             return Ok(());
         }
+        if deadline.expired_at(clock::now()) {
+            break;
+        }
         gloo_timer_sleep(TICK_MS).await.ok();
-        waited += TICK_MS;
     }
     Err(js(match dialog_ended {
         Some(ended) => LeafError::Session(format!(
@@ -5062,7 +5096,11 @@ fn start_ticker(inner: Weak<RefCell<Inner>>) {
                 if guard.closed {
                     true
                 } else {
+                    guard
+                        .node
+                        .note_carriers(|peer| guard.transport.is_reliable(peer));
                     guard.pump();
+                    guard.activity.notify();
                     false
                 }
             };
@@ -6500,7 +6538,7 @@ async fn first_request(call: &ServeCallState) -> Result<Vec<u8>, JsError> {
         if call.call.request_ended() || call.call.retired().is_some() {
             return Ok(Vec::new());
         }
-        gloo_timer_sleep(TICK_MS).await.ok();
+        call_activity(&call.call).await;
     }
 }
 
@@ -6808,7 +6846,7 @@ impl OrgResponseSinkHandle {
             match self.state.call.send(&payload.to_vec()) {
                 Ok(()) => return Ok(()),
                 Err(crate::rpc_stream::SinkError::WouldBlock) => {
-                    gloo_timer_sleep(TICK_MS).await.ok();
+                    call_activity(&self.state.call).await;
                 }
                 Err(error) => return Err(sink_error(error, "the response sink")),
             }
@@ -6844,7 +6882,7 @@ impl OrgResponseSinkHandle {
             if let Some(reason) = self.state.call.retired() {
                 return Ok(JsValue::from_str(retire_reason_text(reason)));
             }
-            gloo_timer_sleep(TICK_MS).await.ok();
+            call_activity(&self.state.call).await;
         }
     }
 }
@@ -6886,7 +6924,7 @@ impl OrgRequestStreamHandle {
             if self.state.call.request_ended() || self.state.call.retired().is_some() {
                 return org_stream_end();
             }
-            gloo_timer_sleep(TICK_MS).await.ok();
+            call_activity(&self.state.call).await;
         }
     }
 
@@ -6897,7 +6935,7 @@ impl OrgRequestStreamHandle {
             if let Some(reason) = self.state.call.retired() {
                 return Ok(JsValue::from_str(retire_reason_text(reason)));
             }
-            gloo_timer_sleep(TICK_MS).await.ok();
+            call_activity(&self.state.call).await;
         }
     }
 }
@@ -7387,6 +7425,20 @@ pub(crate) trait OrgServeCall {
     fn finish(&self, result: crate::rpc_wire::StreamHandlerResult);
     /// The retirement signal, once the call retires.
     fn retired(&self) -> Option<crate::rpc_stream::RetireReason>;
+    /// Notified whenever one of the readings above changes, if anything is.
+    fn activity(&self) -> Option<Rc<Activity>> {
+        None
+    }
+}
+
+/// Wait until it is worth reading `call` again.
+async fn call_activity(call: &Rc<dyn OrgServeCall>) {
+    match call.activity() {
+        Some(activity) => activity.changed().await,
+        None => {
+            gloo_timer_sleep(TICK_MS).await.ok();
+        }
+    }
 }
 
 impl OrgServeCall for crate::rpc_serve::ServeCall {
@@ -7516,7 +7568,12 @@ impl LeafNode {
         })
     }
 
-    /// The next response item of a backend-driven call.
+    /// See [`Inner::activity`].
+    pub(crate) fn activity(&self) -> Rc<Activity> {
+        Rc::clone(&self.inner.borrow().activity)
+    }
+
+    /// The next response item of a backend-driven call, if one is queued.
     pub(crate) fn backend_org_next(&self, call_id: u64) -> Option<Bytes> {
         with_node(&self.inner, |guard| guard.node.org_call_next(call_id))
     }

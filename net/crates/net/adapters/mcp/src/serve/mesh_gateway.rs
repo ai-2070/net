@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, FuturesUnordered, Stream, StreamExt};
 use net_sdk::capabilities::{CapabilityFilter, CapabilitySet};
 use net_sdk::mesh::Mesh;
 use net_sdk::mesh_rpc::{CallOptions, RpcError};
@@ -58,12 +58,16 @@ use crate::wrap::DelegationSigner;
 /// learned of through a hub (direct first, then relayed).
 const ENSURE_SESSION_MAX: Duration = Duration::from_secs(5);
 
-/// How many times a bounded call is retried before giving up (covers the
+/// How many times a bounded call is sent before giving up (covers the
 /// reply-channel first-reply race).
 const MAX_ATTEMPTS: usize = 4;
-/// Per-attempt deadline for a describe (catalog fetch) — an idempotent read
-/// that should return promptly; a lost reply fails fast so the retry lands.
+/// Deadline for a describe (catalog fetch), every attempt included — an
+/// idempotent read that should return promptly.
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a describe goes unanswered before it is sent again. The earlier
+/// attempt is still listened to, so a slow provider keeps all of
+/// [`DESCRIBE_TIMEOUT`] to answer while a lost reply costs only this much.
+const DESCRIBE_RESEND: Duration = Duration::from_millis(1_250);
 /// Default per-attempt deadline for an invoke. A bridged MCP tool can
 /// legitimately run far longer than a describe (a web fetch, image generation,
 /// a long shell command), so the invoke deadline is generous and overridable
@@ -342,21 +346,35 @@ impl MeshGateway {
         timeout: Duration,
         headers: Vec<(String, Vec<u8>)>,
     ) -> Result<Bytes, RpcError> {
+        let started = tokio::time::Instant::now();
+        self.open_session(node, timeout).await;
+        let timeout = timeout.saturating_sub(started.elapsed());
+        self.send_once(node, service, body, timeout, headers).await
+    }
+
+    /// A provider discovered through a hub has no session with this
+    /// node yet: open one (direct first, then relayed) through the SDK,
+    /// bounded by the `timeout` of the call it is for. The session is the
+    /// provider's own, endpoint-authenticated — never the hub's. A failure is
+    /// left to the call, which reports the missing route itself.
+    async fn open_session(&self, node: u64, timeout: Duration) {
+        let budget = (timeout / 2).min(ENSURE_SESSION_MAX);
+        let _ = self.mesh.ensure_session(node, budget).await;
+    }
+
+    /// [`Self::call_once`] over whatever session there is.
+    async fn send_once(
+        &self,
+        node: u64,
+        service: &str,
+        body: Bytes,
+        timeout: Duration,
+        headers: Vec<(String, Vec<u8>)>,
+    ) -> Result<Bytes, RpcError> {
         let opts = CallOptions {
             request_headers: headers,
             ..CallOptions::default()
         };
-        // A provider discovered through a hub has no session with this
-        // node yet: open one (direct first, then relayed) through the SDK,
-        // bounded by this attempt's budget. The session is the provider's
-        // own, endpoint-authenticated — never the hub's. A failure is left
-        // to the call, which reports the missing route itself.
-        let started = tokio::time::Instant::now();
-        let _ = self
-            .mesh
-            .ensure_session(node, (timeout / 2).min(ENSURE_SESSION_MAX))
-            .await;
-        let timeout = timeout.saturating_sub(started.elapsed());
         match tokio::time::timeout(timeout, self.mesh.call(node, service, body, opts)).await {
             Ok(Ok(reply)) => Ok(reply.body),
             Ok(Err(e)) => Err(e),
@@ -366,18 +384,12 @@ impl MeshGateway {
         }
     }
 
-    /// Call with a per-attempt `timeout`, retrying while `retriable` says the
+    /// Invoke with a per-attempt `timeout`, retrying while `retriable` says the
     /// error is worth another attempt. Application errors
     /// ([`RpcError::ServerError`]) always return immediately — they are the
-    /// answer. `retriable` differs by call idempotency: a describe (idempotent)
-    /// retries any transient error; a non-idempotent invoke only retries errors
+    /// answer. `retriable` differs by call idempotency: a duplicate-safe invoke
+    /// retries any transient error; any other only retries errors
     /// that prove the call never executed (see [`retriable_send_safe`]).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "private call-plumbing helper with exactly one caller per parameter \
-                  combination; a params struct would name-launder the same eight values \
-                  without making any call site clearer"
-    )]
     async fn call_retry(
         &self,
         node: u64,
@@ -385,25 +397,20 @@ impl MeshGateway {
         body: Bytes,
         timeout: Duration,
         retriable: fn(&RpcError) -> bool,
-        delegate: bool,
         extra_headers: &[(String, Vec<u8>)],
     ) -> Result<Bytes, RpcError> {
         let mut last: Option<RpcError> = None;
         for attempt in 0..MAX_ATTEMPTS {
             // Mint fresh delegation headers PER ATTEMPT: the provider's replay
             // guard rejects a reused nonce, so a retry after a lost reply must
-            // carry a new signature. Only invokes delegate; describe/search
-            // never do. `extra_headers` (the payment-quote binding) are
+            // carry a new signature. `extra_headers` (the payment-quote binding) are
             // attempt-stable — the provider's redemption is idempotent per
             // quote, so a retry presents the same one.
-            let mut headers = if delegate {
-                self.delegation
-                    .as_ref()
-                    .map(|s| s.headers(node, service, &body))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let mut headers = self
+                .delegation
+                .as_ref()
+                .map(|s| s.headers(node, service, &body))
+                .unwrap_or_default();
             headers.extend_from_slice(extra_headers);
             match self
                 .call_once(node, service, body.clone(), timeout, headers)
@@ -422,6 +429,49 @@ impl MeshGateway {
         Err(last.unwrap_or(RpcError::Timeout { elapsed_ms: 0 }))
     }
 
+    /// Send a describe until one attempt is answered, all within
+    /// [`DESCRIBE_TIMEOUT`]. Attempts overlap (a describe is idempotent), so a
+    /// provider that never answers costs one deadline and not one per attempt.
+    async fn ask_describe(&self, node: u64, body: Bytes) -> Result<Bytes, RpcError> {
+        let started = tokio::time::Instant::now();
+        let mut asks = FuturesUnordered::new();
+        let mut sent = 0;
+        let mut send_at = started;
+        let mut last = None;
+        loop {
+            tokio::select! {
+                biased;
+                Some(answer) = asks.next() => match answer {
+                    Err(e) if is_retriable(&e) => {
+                        last = Some(e);
+                        if asks.is_empty() {
+                            send_at = send_at.min(tokio::time::Instant::now() + RETRY_BACKOFF);
+                        }
+                    }
+                    answer => return answer,
+                },
+                () = tokio::time::sleep_until(send_at), if sent < MAX_ATTEMPTS => {
+                    let left = || DESCRIBE_TIMEOUT.saturating_sub(started.elapsed());
+                    // Not beside another attempt: two handshakes with one peer
+                    // would undo each other.
+                    if asks.is_empty() {
+                        self.open_session(node, left()).await;
+                    }
+                    sent += 1;
+                    send_at = tokio::time::Instant::now() + DESCRIBE_RESEND;
+                    asks.push(self.send_once(node, DESCRIBE_SERVICE, body.clone(), left(), Vec::new()));
+                }
+                else => break,
+            }
+        }
+        Err(match last {
+            Some(RpcError::Timeout { .. }) | None => RpcError::Timeout {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            },
+            Some(e) => e,
+        })
+    }
+
     /// Fetch a provider's catalog (optionally filtered to one tool).
     async fn fetch_catalog(
         &self,
@@ -433,18 +483,7 @@ impl MeshGateway {
                 .map_err(|e| GatewayError::Other(format!("encode describe request: {e}")))?,
         );
         self.catalog_requests.fetch_add(1, Ordering::Relaxed);
-        match self
-            .call_retry(
-                node,
-                DESCRIBE_SERVICE,
-                body,
-                DESCRIBE_TIMEOUT,
-                is_retriable,
-                false,
-                &[],
-            )
-            .await
-        {
+        match self.ask_describe(node, body).await {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| GatewayError::Other(format!("decode describe response: {e}"))),
             Err(e) => Err(map_describe_error(e, node)),
@@ -509,57 +548,47 @@ impl MeshGateway {
     /// The primary itself needs no separate collapsibility check: the
     /// fingerprint folds in `substitutability` and `credential_status` (see
     /// [`descriptor_fingerprint`]), so a credentialed or provider-local primary
-    /// can never share a fingerprint with a collapsible candidate — the match on
-    /// the next line rejects it by construction.
+    /// can never share a fingerprint with a collapsible candidate — the
+    /// match below rejects it by construction.
     ///
     /// **Fail safe:** without the primary's known fingerprint (never searched or
     /// described while it was up) no candidate can be proven equivalent, so we
     /// do not fail over — better a transport error than sending
     /// primary-validated arguments to an unverified provider.
-    async fn equivalent_providers(
-        &self,
-        id: &CapabilityId,
+    ///
+    /// The candidates are asked at the same time and come out of the stream as
+    /// soon as those before them have answered, so the wait is one describe at
+    /// most and the caller can use the first without waiting for the rest.
+    async fn equivalent_providers<'a>(
+        &'a self,
+        id: &'a CapabilityId,
         primary: u64,
-    ) -> Vec<(u64, BridgedToolInfo)> {
+    ) -> impl Stream<Item = (u64, BridgedToolInfo)> + 'a {
         // Failover across providers is the same opt-in as collapse: without it,
         // an invoke stays on its declared provider and never routes the caller's
         // arguments to a peer that merely advertised a matching wire contract.
-        if !self.trust_equivalent_providers {
-            return Vec::new();
-        }
-        let Some(target_fp) = self.known_fingerprint(&id.capability, primary).await else {
-            return Vec::new();
+        let target_fp = if self.trust_equivalent_providers {
+            self.known_fingerprint(&id.capability, primary).await
+        } else {
+            None
         };
-        let mut nodes: Vec<u64> = self
-            .mesh
-            .find_nodes(&CapabilityFilter::new().require_tag(&id.capability))
-            .into_iter()
-            .filter(|&n| n != primary)
-            .collect();
+        let mut nodes: Vec<u64> = match target_fp {
+            Some(_) => self
+                .mesh
+                .find_nodes(&CapabilityFilter::new().require_tag(&id.capability)),
+            None => Vec::new(),
+        };
+        nodes.retain(|&n| n != primary);
         nodes.sort_unstable();
-        let mut out = Vec::new();
-        for node in nodes {
-            if let Ok(catalog) = self
-                .fetch_catalog(
-                    node,
-                    &DescribeRequest {
-                        tool_id: Some(id.capability.clone()),
-                    },
-                )
-                .await
-            {
-                if let Some(info) = catalog
-                    .tools
-                    .into_iter()
-                    .find(|t| t.tool_id == id.capability)
-                {
-                    if is_collapsible(&info) && descriptor_fingerprint(&info) == target_fp {
-                        out.push((node, info));
-                    }
-                }
-            }
-        }
-        out
+        stream::iter(nodes)
+            .map(move |node| async move { (node, self.fetch_described(node, id).await) })
+            .buffered(MAX_CONCURRENT_FETCHES)
+            .filter_map(move |(node, described)| {
+                let equivalent = described.ok().filter(|info| {
+                    is_collapsible(info) && Some(descriptor_fingerprint(info)) == target_fp
+                });
+                std::future::ready(equivalent.map(|info| (node, info)))
+            })
     }
 
     /// Invoke `capability` on one provider node, mapping the nRPC result:
@@ -583,7 +612,6 @@ impl MeshGateway {
                 body,
                 self.invoke_timeout,
                 retriable,
-                true,
                 payment_headers,
             )
             .await
@@ -795,12 +823,8 @@ impl CapabilityGateway for MeshGateway {
         // describing after its primary goes down.
         match self.describe_on(primary, id).await {
             Err(GatewayError::Transport(reason)) => {
-                match self
-                    .equivalent_providers(id, primary)
-                    .await
-                    .into_iter()
-                    .next()
-                {
+                let candidates = self.equivalent_providers(id, primary).await;
+                match std::pin::pin!(candidates).next().await {
                     Some((_, info)) => Ok(detail_from(id, info)),
                     None => Err(GatewayError::Transport(format!(
                         "no reachable provider for `{}` ({reason})",
@@ -955,7 +979,8 @@ impl MeshGateway {
         // tools ever have candidates here). Only a transport failure fails
         // over: a `Denied` (authorization) or a tool-level error is a real
         // answer another provider wouldn't change.
-        for (node, _) in self.equivalent_providers(id, primary).await {
+        let mut candidates = std::pin::pin!(self.equivalent_providers(id, primary).await);
+        while let Some((node, _)) = candidates.next().await {
             let attempt = self
                 .attempt_on(
                     node,

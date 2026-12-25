@@ -12,6 +12,7 @@
 #![cfg(feature = "dataforts")]
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -223,6 +224,85 @@ async fn a_peer_that_serves_no_blobs_says_so_at_once() {
     );
 }
 
+/// Peers that have gone silent do not hold up the search for a holder, not
+/// even when one of them served the last chunk. Each used to cost 10 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_peers_do_not_hold_up_discovery() {
+    let fetcher = build_node().await;
+    fetcher.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("f", Arc::new(Redex::new()))));
+    let mut holders = Vec::new();
+    for _ in 0..4 {
+        let node = build_node().await;
+        handshake(&fetcher, &node).await;
+        let store = Arc::new(MeshBlobAdapter::new("h", Arc::new(Redex::new())));
+        node.serve_blob_transfer(store.clone());
+        holders.push((node, store));
+    }
+    let (first, second) = (payload(3_000), payload(4_000));
+    let (first_hash, first_ref) = small_ref(&first);
+    let (second_hash, second_ref) = small_ref(&second);
+    holders[0].1.store(&first_ref, &first).await.expect("store");
+    holders[3]
+        .1
+        .store(&second_ref, &second)
+        .await
+        .expect("store");
+
+    let got = fetcher.transfer_fetch_chunk_discovered(first_hash).await;
+    assert_eq!(got.expect("all peers answer").as_ref(), first);
+
+    for (node, _) in &holders[..3] {
+        fetcher.block_peer(node.local_addr());
+    }
+    let asked = std::time::Instant::now();
+    let got = fetcher.transfer_fetch_chunk_discovered(second_hash).await;
+    assert_eq!(got.expect("one peer still answers").as_ref(), second);
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        asked.elapsed()
+    );
+}
+
+/// A whole blob is fetched several chunks at a time and arrives in order,
+/// from a named holder and from whichever peer has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_blob_is_fetched_several_chunks_at_a_time() {
+    use net::adapter::net::dataforts::blob::{fetch_blob, publish_blob_ref, BlobSource};
+
+    let (holder, fetcher) = (build_node().await, build_node().await);
+    handshake(&fetcher, &holder).await;
+    let store = Arc::new(MeshBlobAdapter::new("h", Arc::new(Redex::new())));
+    holder.serve_blob_transfer(store.clone());
+    let engine =
+        fetcher.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("f", Arc::new(Redex::new()))));
+
+    // Every chunk differs, and the last is short.
+    let bytes: Vec<u8> = (0..18u32 * 1024 * 256 + 7)
+        .flat_map(|n| n.to_le_bytes())
+        .collect();
+    let blob_ref = publish_blob_ref(&*store, "mesh://whole", &bytes)
+        .await
+        .expect("publish");
+    assert_eq!(blob_ref.chunks().len(), 5);
+
+    for source in [BlobSource::Holder(holder.node_id()), BlobSource::AnyPeer] {
+        let mut most = 0;
+        let fetch = fetch_blob(&fetcher, source, &blob_ref);
+        tokio::pin!(fetch);
+        let got = loop {
+            tokio::select! {
+                got = &mut fetch => break got,
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                    most = most.max(engine.list_pending().len());
+                }
+            }
+        };
+        assert!(got.expect("fetch") == bytes, "{source:?}: wrong bytes");
+        assert!(most > 1, "{source:?}: {most} chunk at a time");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_fetch_chunk_not_found() {
     let node_a = build_node().await;
@@ -366,9 +446,14 @@ async fn the_holder_is_done_when_the_requester_is() {
     }
 }
 
-/// A UDP link that delivers every datagram `delay` after it was sent, in
-/// order. Returns where the one end finds `a`, and where the other finds `b`.
-async fn slow_link(a: SocketAddr, b: SocketAddr, delay: Duration) -> (SocketAddr, SocketAddr) {
+/// A UDP link that delivers every datagram `delay_ms` after it was sent, in
+/// order. The delay may change meanwhile. Returns where the one end finds `a`,
+/// and where the other finds `b`.
+async fn slow_link(
+    a: SocketAddr,
+    b: SocketAddr,
+    delay_ms: &Arc<AtomicU64>,
+) -> (SocketAddr, SocketAddr) {
     use tokio::net::UdpSocket;
     // Room for a whole window at once, or the link loses some of it.
     let bind = || async {
@@ -381,11 +466,13 @@ async fn slow_link(a: SocketAddr, b: SocketAddr, delay: Duration) -> (SocketAddr
     let addrs = (faces_b.local_addr().unwrap(), faces_a.local_addr().unwrap());
     for (from, to, dest) in [(faces_a.clone(), faces_b.clone(), b), (faces_b, faces_a, a)] {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let delay_ms = Arc::clone(delay_ms);
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65_536];
             loop {
                 // On Windows an earlier send to a closed port fails here.
                 if let Ok((n, _)) = from.recv_from(&mut buf).await {
+                    let delay = Duration::from_millis(delay_ms.load(Ordering::Relaxed));
                     let due = tokio::time::Instant::now() + delay;
                     if tx.send((due, buf[..n].to_vec())).is_err() {
                         return;
@@ -403,14 +490,11 @@ async fn slow_link(a: SocketAddr, b: SocketAddr, delay: Duration) -> (SocketAddr
     addrs
 }
 
-/// The window of a transfer's stream grows while it is what holds the holder
-/// back, once the requester has said that it makes room for that.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_chunk_fetch_outgrows_the_default_window_on_a_slow_link() {
-    const ONE_WAY: Duration = Duration::from_millis(10);
+/// Two nodes at the ends of a [`slow_link`] that know of each other.
+async fn slow_pair(delay_ms: &Arc<AtomicU64>) -> (Arc<MeshNode>, Arc<MeshNode>) {
     let node_a = build_node().await;
     let node_b = build_node().await;
-    let (a_seen_by_b, _) = slow_link(node_a.local_addr(), node_b.local_addr(), ONE_WAY).await;
+    let (a_seen_by_b, _) = slow_link(node_a.local_addr(), node_b.local_addr(), delay_ms).await;
     let (a_id, b_id) = (node_a.node_id(), node_b.node_id());
     let accept = {
         let node_a = node_a.clone();
@@ -435,6 +519,40 @@ async fn a_chunk_fetch_outgrows_the_default_window_on_a_slow_link() {
     tokio::time::timeout(Duration::from_secs(5), heard)
         .await
         .expect("A hears B's announcement");
+    (node_a, node_b)
+}
+
+/// The path gets 30 ms longer in the middle of a transfer. Nothing is lost, so
+/// nothing is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_in_the_delay_is_not_taken_for_loss() {
+    let one_way = Arc::new(AtomicU64::new(50));
+    let (node_a, node_b) = slow_pair(&one_way).await;
+    let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
+    node_a.serve_blob_transfer(adapter_a.clone());
+    node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
+    let bytes = payload(2 * 1024 * 1024);
+    let (hash, blob_ref) = small_ref(&bytes);
+    adapter_a.store(&blob_ref, &bytes).await.expect("A store");
+
+    let stats = node_a.control_plane_stats();
+    let resent = || stats.retransmit_packets_sent.load(Ordering::Relaxed);
+    let before = resent();
+    let step = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        one_way.store(65, Ordering::Relaxed);
+    };
+    let (got, ()) = tokio::join!(node_b.transfer_fetch_chunk(node_a.node_id(), hash), step);
+    assert_eq!(got.expect("fetch").as_ref(), bytes.as_slice());
+    assert_eq!(resent(), before);
+}
+
+/// The window of a transfer's stream grows while it is what holds the holder
+/// back, once the requester has said that it makes room for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunk_fetch_outgrows_the_default_window_on_a_slow_link() {
+    let (node_a, node_b) = slow_pair(&Arc::new(AtomicU64::new(10))).await;
+    let a_id = node_a.node_id();
 
     let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
     node_a.serve_blob_transfer(adapter_a.clone());
@@ -469,7 +587,7 @@ async fn a_chunk_fetch_outgrows_the_default_window_on_a_slow_link() {
 async fn a_lost_chunk_request_is_sent_again() {
     use net::adapter::net::dataforts::blob::is_transfer_stream_id;
     use net::adapter::net::NetHeader;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     let (node_a, node_b) = (build_node().await, build_node().await);
     let (a_id, b_id) = (node_a.node_id(), node_b.node_id());

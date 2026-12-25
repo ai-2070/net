@@ -401,6 +401,12 @@ impl FollowerRegistry {
     }
 }
 
+/// The Web Lock that follower `follower` of the session `scope` holds while
+/// its page lives.
+pub fn follower_lock_name(scope: &str, follower: u64) -> String {
+    format!("{scope}/follower/{follower:016x}")
+}
+
 /// Whether `channel` is still wanted once a claim on it has been
 /// dropped: by this tab itself, or by any attached follower.
 ///
@@ -906,6 +912,13 @@ pub enum ProxyBody {
         /// declared, so a successor restores the current intent and
         /// not one tab's opening options.
         capabilities: Vec<String>,
+        /// This follower holds the Web Lock [`follower_lock_name`] names,
+        /// for as long as its page lives. A leader that gets hold of it
+        /// knows the follower is gone, however it went.
+        ///
+        /// `false` until the lock is granted, and from a tab that predates
+        /// it.
+        lock: bool,
     },
     /// Follower → leader: "I am going away."
     Detach,
@@ -1002,10 +1015,12 @@ impl ProxyEnvelope {
             ProxyBody::Attach {
                 subscriptions,
                 capabilities,
+                lock,
             } => {
                 map.insert("kind".into(), Value::from("attach"));
                 map.insert("subscriptions".into(), strings(subscriptions));
                 map.insert("capabilities".into(), strings(capabilities));
+                map.insert("lock".into(), Value::from(*lock));
             }
             ProxyBody::Detach => {
                 map.insert("kind".into(), Value::from("detach"));
@@ -1075,6 +1090,7 @@ impl ProxyEnvelope {
             "attach" => ProxyBody::Attach {
                 subscriptions: string_list(&value, "subscriptions")?,
                 capabilities: string_list(&value, "capabilities")?,
+                lock: value.get("lock").and_then(Value::as_bool) == Some(true),
             },
             "detach" => ProxyBody::Detach,
             "request" => ProxyBody::Request {
@@ -1387,6 +1403,11 @@ pub trait LeaderBackend {
     /// needs to await something moves the replier into the future.
     fn perform(&mut self, from: ProxySide, request: LeaderRequest, reply: Replier);
 
+    /// Let go of everything `from` still holds here: its streams, its calls
+    /// and the services it serves. Its page is gone, so nobody else will,
+    /// and what it held would refuse whoever asks for the same next.
+    fn release(&mut self, _from: ProxySide) {}
+
     /// Retire the node this backend owns, and say how many of its
     /// pending calls that failed.
     ///
@@ -1414,6 +1435,10 @@ pub trait LeaderBackend {
 impl LeaderBackend for Box<dyn LeaderBackend> {
     fn node_id(&self) -> u64 {
         (**self).node_id()
+    }
+
+    fn release(&mut self, from: ProxySide) {
+        (**self).release(from)
     }
 
     fn perform(&mut self, from: ProxySide, request: LeaderRequest, reply: Replier) {
@@ -1508,6 +1533,11 @@ pub struct ProxyServer<B: LeaderBackend> {
     /// the channel either, and `declared` lives a layer up. See
     /// [`Self::take_pending_releases`].
     pending_releases: Vec<(String, Replier)>,
+    /// Followers whose lock somebody has to wait for. See
+    /// [`Self::take_pending_watches`].
+    pending_watches: Vec<u64>,
+    /// Those that were handed out already.
+    watched: HashSet<u64>,
     closed: bool,
 }
 
@@ -1539,6 +1569,8 @@ impl<B: LeaderBackend> ProxyServer<B> {
             superseded: None,
             pending_announcements: Vec::new(),
             pending_releases: Vec::new(),
+            pending_watches: Vec::new(),
+            watched: HashSet::new(),
             closed: false,
         }
     }
@@ -1700,8 +1732,37 @@ impl<B: LeaderBackend> ProxyServer<B> {
         });
     }
 
-    /// Proxy one node event to the followers.
+    /// The followers that attached with a lock since the last call, once
+    /// each. Whoever takes them waits for each one's
+    /// [`follower_lock_name`], and then calls [`Self::depart`].
+    pub fn take_pending_watches(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.pending_watches)
+    }
+
+    /// `follower` is gone: it said so, or its lock came free. Release all it
+    /// held. Nothing is left for a second call to do.
+    pub fn depart(&mut self, follower: u64) {
+        self.watched.remove(&follower);
+        self.backend.release(ProxySide::Follower(follower));
+        // LEAF-04: a departing follower's declarations are released
+        // like explicit Unsubscribes, since reconciliation only ever
+        // ADDS missing subscriptions. Each channel is parked on the
+        // same last-consumer decision an Unsubscribe gets (it needs
+        // the leader tab's own declarations, a layer up); nobody waits
+        // on the answer, so the replier is a local one whose receiver
+        // is already gone.
+        for channel in self.followers.detach(follower) {
+            let (answer, _nobody) = oneshot::channel();
+            let reply = Replier::local(answer, self.lease.clone());
+            self.pending_releases.push((channel, reply));
+        }
+    }
+
+    /// Proxy one node event to the followers, if there are any.
     pub fn broadcast_event(&mut self, json: &str) {
+        if self.followers.is_empty() {
+            return;
+        }
         self.post(ProxyBody::Event {
             json: json.to_string(),
         });
@@ -1753,28 +1814,22 @@ impl<B: LeaderBackend> ProxyServer<B> {
             ProxyBody::Attach {
                 subscriptions,
                 capabilities,
+                lock,
             } => {
+                let known = self.followers.followers.contains_key(&follower);
                 self.followers.attach(follower, subscriptions, capabilities);
-                self.announce_leadership();
+                if lock && self.watched.insert(follower) {
+                    self.pending_watches.push(follower);
+                }
+                // A follower that only adds its lock was answered before,
+                // and every tab hears the answer.
+                if !(known && lock) {
+                    self.announce_leadership();
+                }
                 Ok(())
             }
             ProxyBody::Detach => {
-                // LEAF-04: a departing follower's declarations are
-                // released like explicit Unsubscribes. Detach only
-                // dropped the registry entry, and reconciliation only
-                // ever ADDS missing subscriptions, so a channel the
-                // last follower declared stayed subscribed — traffic
-                // and resources for nobody — until unrelated teardown.
-                // Each channel is parked on the same last-consumer
-                // decision an Unsubscribe gets (it needs the leader
-                // tab's own declarations, a layer up); nobody waits on
-                // the answer, so the replier is a local one whose
-                // receiver is already gone.
-                for channel in self.followers.detach(follower) {
-                    let (answer, _nobody) = oneshot::channel();
-                    let reply = Replier::local(answer, self.lease.clone());
-                    self.pending_releases.push((channel, reply));
-                }
+                self.depart(follower);
                 Ok(())
             }
             ProxyBody::Request {
@@ -1977,6 +2032,8 @@ pub struct ProxyClient {
     leader_node: Option<u64>,
     subscriptions: Vec<String>,
     capabilities: Vec<String>,
+    /// See [`ProxyBody::Attach`].
+    lock: bool,
     pending: HashMap<u64, oneshot::Sender<ProxyOutcome>>,
 }
 
@@ -2001,6 +2058,7 @@ impl ProxyClient {
             leader_node: None,
             subscriptions,
             capabilities,
+            lock: false,
             pending: HashMap::new(),
         }
     }
@@ -2037,7 +2095,15 @@ impl ProxyClient {
         self.post(ProxyBody::Attach {
             subscriptions,
             capabilities,
+            lock: self.lock,
         });
+    }
+
+    /// This tab now holds its [`follower_lock_name`]: tell the leader, and
+    /// every later one with the declaration it gets anyway.
+    pub fn hold_lock(&mut self) {
+        self.lock = true;
+        self.attach();
     }
 
     /// Say goodbye, so the leader stops keeping this follower's
@@ -2434,6 +2500,9 @@ pub struct OrgRelay {
     /// only for the owner — a request's own claim is never the key
     /// (LEAF-4).
     registrations: HashMap<u64, (ProxySide, String)>,
+    /// Followers that were released. Their ids are drawn at random and are
+    /// not used again.
+    departed: HashSet<ProxySide>,
 }
 
 impl OrgRelay {
@@ -2466,6 +2535,9 @@ impl OrgRelay {
     ) -> core::result::Result<(), (ProxyFailure, crate::rpc_stream::CallHandle)> {
         if self.calls.contains_key(&call) {
             return Err((call_in_use(call), handle));
+        }
+        if self.departed.contains(&from) {
+            return Err((no_such_call(call), handle));
         }
         self.calls.insert(call, (from, handle));
         Ok(())
@@ -2599,6 +2671,33 @@ impl OrgRelay {
         self.serve_calls
             .retain(|_, (owner, seen, _)| !(*owner == from && *seen == registration));
         true
+    }
+
+    /// The services `from` registered, for the node to stop serving before
+    /// [`Self::release`].
+    pub fn services_of(&self, from: ProxySide) -> Vec<String> {
+        self.registrations
+            .values()
+            .filter(|(owner, _)| *owner == from)
+            .map(|(_, service)| service.clone())
+            .collect()
+    }
+
+    /// Drop everything `from` holds: its page is gone. Each dropped call
+    /// handle emits its one CANCEL. An open that is still under way is
+    /// refused when it gets to [`Self::install_call`].
+    pub fn release(&mut self, from: ProxySide) {
+        self.departed.insert(from);
+        self.calls.retain(|_, (owner, _)| *owner != from);
+        self.serve_calls.retain(|_, (owner, _, _)| *owner != from);
+        let accepts = &mut self.accepts;
+        self.registrations.retain(|registration, (owner, _)| {
+            let keep = *owner != from;
+            if !keep {
+                accepts.remove(registration);
+            }
+            keep
+        });
     }
 
     /// Generation teardown: every entry goes (each dropped call
@@ -3446,6 +3545,7 @@ mod tests {
         /// Repliers held open, so a test can decide when — or
         /// whether — a request is ever answered.
         held: Rc<std::cell::RefCell<Vec<Replier>>>,
+        released: Rc<std::cell::RefCell<Vec<ProxySide>>>,
         answer_immediately: bool,
     }
 
@@ -3455,6 +3555,7 @@ mod tests {
                 node_id,
                 seen: Rc::new(std::cell::RefCell::new(Vec::new())),
                 held: Rc::new(std::cell::RefCell::new(Vec::new())),
+                released: Rc::default(),
                 answer_immediately: true,
             }
         }
@@ -3470,6 +3571,10 @@ mod tests {
     impl LeaderBackend for TestBackend {
         fn node_id(&self) -> u64 {
             self.node_id
+        }
+
+        fn release(&mut self, from: ProxySide) {
+            self.released.borrow_mut().push(from);
         }
 
         fn perform(&mut self, _from: ProxySide, request: LeaderRequest, reply: Replier) {
@@ -3699,6 +3804,7 @@ mod tests {
             ProxyBody::Attach {
                 subscriptions: vec!["a".into(), "b".into()],
                 capabilities: vec!["cap".into()],
+                lock: true,
             },
             ProxyBody::Detach,
             ProxyBody::Request {
@@ -3988,6 +4094,7 @@ mod tests {
                 ProxyBody::Attach {
                     subscriptions: vec!["only-mine".into(), "shared".into()],
                     capabilities: Vec::new(),
+                    lock: false,
                 },
             ))
             .expect("attached");
@@ -4008,6 +4115,36 @@ mod tests {
         );
     }
 
+    /// A follower that is gone holds nothing any more, whether it said so
+    /// or its lock came free, and its lock is waited for only once.
+    #[test]
+    fn a_departed_follower_is_released_and_its_lock_is_watched_once() {
+        let backend = TestBackend::new(0x99);
+        let released = backend.released.clone();
+        let mut server = ProxyServer::new(backend, Rc::new(RecordingTransport::new()), 7);
+        for (follower, lock) in [(1, false), (2, true), (2, true)] {
+            let body = ProxyBody::Attach {
+                subscriptions: Vec::new(),
+                capabilities: Vec::new(),
+                lock,
+            };
+            server
+                .on_message(&envelope(0, ProxySide::Follower(follower), body))
+                .expect("attached");
+        }
+        assert_eq!(server.take_pending_watches(), [2]);
+        assert!(server.take_pending_watches().is_empty());
+
+        server
+            .on_message(&envelope(7, ProxySide::Follower(1), ProxyBody::Detach))
+            .expect("detached");
+        server.depart(2);
+        assert_eq!(
+            *released.borrow(),
+            [ProxySide::Follower(1), ProxySide::Follower(2)]
+        );
+    }
+
     /// The claim is "the generation is stamped on **every** message".
     /// This holds it to account message by message, and the counter
     /// makes removing the stamp a visible change rather than a silent
@@ -4016,6 +4153,10 @@ mod tests {
     fn the_leader_stamps_its_generation_on_every_message_it_sends() {
         let transport = Rc::new(RecordingTransport::new());
         let mut server = ProxyServer::new(TestBackend::new(0x99), transport.clone(), 7);
+
+        server.broadcast_event("{\"type\":\"connected\"}");
+        assert_eq!(server.stamped(), 0, "nobody follows yet");
+        server.followers.attach(1, [], []);
 
         server.announce_leadership();
         server.announce_restored("chan");
@@ -4124,6 +4265,7 @@ mod tests {
                 ProxyBody::Attach {
                     subscriptions: vec!["chan".into()],
                     capabilities: vec![],
+                    lock: false,
                 },
             ))
             .expect("attach must be served at generation zero");

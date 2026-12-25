@@ -70,10 +70,19 @@ export interface ConnectedEvent {
   readonly rtcAddrs: readonly string[];
 }
 
-/** The session went away. */
+/**
+ * A session went away: the node was closed, or the connection to that
+ * node was lost. When it was the anchor's, this node reaches nobody
+ * through it any more and has to connect again.
+ */
 export interface DisconnectedEvent {
   readonly type: 'disconnected';
   readonly reason: string;
+  /**
+   * Whose session it was, exact decimal: a {@link ConnectedEvent.peerNode}.
+   * Absent when the leaf did not say.
+   */
+  readonly peerNode?: string;
 }
 
 /** A message on a subscribed channel. */
@@ -292,8 +301,10 @@ export function parseEvent(json: string): LeafEvent {
         rtcAddr: optionalStr(fields, 'rtc_addr'),
         rtcAddrs: rtcAddrsOf(fields),
       };
-    case 'disconnected':
-      return { type: 'disconnected', reason: str(fields, 'reason') };
+    case 'disconnected': {
+      const peerNode = str(fields, 'peer_node');
+      return { type: 'disconnected', reason: str(fields, 'reason'), ...(peerNode === '' ? {} : { peerNode }) };
+    }
     case 'channel_message':
       return {
         type: 'channel_message',

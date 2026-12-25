@@ -1176,6 +1176,67 @@ async fn test_eventbus_over_net_full_stack() {
     );
 }
 
+/// A bus sorts what it receives into as many shards as it has, and polls all
+/// of them for good: also once its own shards were scaled down, as they are on
+/// a bus that only receives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiving_bus_polls_every_shard_after_scaling_down() {
+    let ports = find_ports(2).await;
+    let psk = [0x42u8; 32];
+    let keypair = StaticKeypair::generate();
+    let sender_addr: SocketAddr = format!("127.0.0.1:{}", ports[0]).parse().unwrap();
+    let receiver_addr: SocketAddr = format!("127.0.0.1:{}", ports[1]).parse().unwrap();
+    let mut sender = net::adapter::net::NetAdapter::new(
+        NetAdapterConfig::initiator(sender_addr, receiver_addr, psk, keypair.public)
+            .with_reliability(net::adapter::net::ReliabilityConfig::Full)
+            .with_socket_buffers(TEST_BUFFER_SIZE, TEST_BUFFER_SIZE),
+    )
+    .unwrap();
+    let receiver_net = NetAdapterConfig::responder(receiver_addr, sender_addr, psk, keypair)
+        .with_socket_buffers(TEST_BUFFER_SIZE, TEST_BUFFER_SIZE);
+    let policy = net::config::ScalingPolicy {
+        min_shards: 2,
+        max_shards: 4,
+        cooldown: Duration::from_nanos(1),
+        auto_scale: false,
+        ..Default::default()
+    };
+    let config = net::config::EventBusConfig::builder()
+        .num_shards(4)
+        .scaling(policy)
+        .adapter(net::config::AdapterConfig::Net(Box::new(receiver_net)))
+        .build()
+        .unwrap();
+    let (bus, sent) = tokio::join!(net::EventBus::new(config), sender.init());
+    let bus = bus.expect("receiver bus");
+    sent.expect("sender init");
+    bus.manual_scale_down(2).await.expect("scale down");
+
+    // Six sender shards: more than the receiver has.
+    for shard_id in 0..6u16 {
+        let event = serde_json::json!({ "shard": shard_id });
+        let batch = net::event::Batch {
+            shard_id,
+            events: vec![net::event::InternalEvent::from_value(event, 0, shard_id)],
+            sequence_start: 0,
+            process_nonce: net::event::batch_process_nonce(),
+        };
+        sender.on_batch(Arc::new(batch)).await.unwrap();
+    }
+    sender.flush().await.expect("everything acknowledged");
+
+    let polled = bus.poll(net::ConsumeRequest::new(100)).await.unwrap();
+    let mut shards: Vec<_> = polled.events.iter().map(|e| e.shard_id).collect();
+    shards.sort_unstable();
+    assert_eq!(
+        shards,
+        [0, 0, 1, 1, 2, 3],
+        "sorted by sender shard, all found"
+    );
+    bus.shutdown().await.unwrap();
+    sender.shutdown().await.unwrap();
+}
+
 // ============================================================================
 // Phase 2 continued: Backpressure and full-stack stress
 // ============================================================================

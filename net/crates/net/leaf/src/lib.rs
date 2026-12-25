@@ -36,6 +36,8 @@
 /// The one v1 `ControlPlane`: a native anchor behind the Stage 4b
 /// bootstrap listener. `wasm32`-only — it is HTTPS and a WebSocket.
 #[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
+mod activity;
 pub mod anchor_control_plane;
 pub mod announce;
 pub mod bootstrap;

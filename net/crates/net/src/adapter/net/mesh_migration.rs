@@ -159,6 +159,22 @@ impl MigrationOutbox {
         start
     }
 
+    /// Whether what a source hands over in `messages` is a repeat, and the
+    /// same of the last time is still waiting.
+    ///
+    /// The last message decides: until it has gone, another copy would only
+    /// follow the first one and take as long again.
+    fn hands_over_already(&self, messages: &[OutboundMigrationMessage]) -> bool {
+        let mut events = messages.iter().filter(|m| wire::hands_over(&m.payload));
+        let Some(last) = events.next_back() else {
+            return false;
+        };
+        let origin = wire::daemon_origin(&last.payload).unwrap_or(0);
+        let queues = self.queues.lock();
+        let queue = queues.get(&(last.dest_node, origin));
+        queue.is_some_and(|q| q.waiting.iter().rev().any(|m| *m == last.payload))
+    }
+
     /// The route's next message and its attempt, waiting up to `linger`.
     async fn next(&self, route: Route, linger: Duration) -> Option<(Bytes, u64)> {
         let until = tokio::time::Instant::now() + linger;
@@ -342,7 +358,11 @@ impl MeshNode {
         let Some(node) = self.self_weak.get() else {
             return;
         };
+        let repeats = self.migration_outbox.hands_over_already(&messages);
         for message in messages {
+            if repeats && wire::hands_over(&message.payload) {
+                continue;
+            }
             let payload = Bytes::from(message.payload);
             if message.dest_node == self.node_id {
                 queue(node, &self.migration_inbox, payload, self.node_id, hops);
@@ -480,6 +500,45 @@ mod tests {
         assert!(!outbox.finish(other), "a message waits");
         assert!(next(other).await.is_some() && outbox.finish(other));
         assert!(outbox.push(other, chunk(1)), "its task has ended");
+    }
+
+    /// A repeated cutover queues the final events again only once the last of
+    /// them has been sent.
+    #[tokio::test]
+    async fn final_events_that_wait_are_not_queued_again() {
+        let event = |at: u8| crate::adapter::net::state::causal::CausalEvent {
+            link: crate::adapter::net::state::causal::CausalLink::genesis(1, 0),
+            payload: Bytes::from(vec![at; 100]),
+            received_at: 0,
+        };
+        let message = |events, source| {
+            let message = MigrationMessage::BufferedEvents {
+                daemon_origin: 1,
+                events,
+                first: Some(1),
+                source,
+            };
+            OutboundMigrationMessage {
+                dest_node: 9,
+                payload: wire::encode(&message).unwrap(),
+            }
+        };
+        let handover = [message(vec![event(1)], None), message(vec![event(2)], None)];
+        let outbox = MigrationOutbox::default();
+        // Names the source, and carries no events.
+        let named = message(vec![], Some(5));
+        outbox.push((9, 1), Bytes::from(named.payload.clone()));
+        assert!(!outbox.hands_over_already(&[named]));
+        assert!(!outbox.hands_over_already(&handover), "the first time");
+
+        for message in &handover {
+            outbox.push((9, 1), Bytes::from(message.payload.clone()));
+        }
+        for _ in 0..3 {
+            assert!(outbox.hands_over_already(&handover));
+            outbox.next((9, 1), Duration::ZERO).await.unwrap();
+        }
+        assert!(!outbox.hands_over_already(&handover), "all are sent");
     }
 
     #[test]

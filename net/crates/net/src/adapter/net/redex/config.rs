@@ -48,7 +48,8 @@ pub enum FsyncPolicy {
     /// `(N − 1) + (concurrent appenders at threshold)`. Pick a
     /// smaller N if you need a tighter bound under contention.
     EveryN(u64),
-    /// Fsync on a timer, independent of append rate. A per-file
+    /// Fsync on a timer, independent of append rate, if anything was
+    /// written since the last fsync. A per-file
     /// background tokio task drives the sync; `close()` cancels it.
     Interval(Duration),
     /// Fsync when **either** `period` elapses **or** `max_bytes` of

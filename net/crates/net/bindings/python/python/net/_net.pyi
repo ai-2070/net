@@ -261,6 +261,14 @@ class Net:
         """
         ...
 
+    async def wait_for_arrivals_async(self, mark: str, timeout: float) -> bool:
+        """
+        ``wait_for_arrivals`` as an awaitable: it holds no thread while it
+        waits, so any number of asyncio subscribers can be idle at once.
+        Cancelling the awaiting task ends the wait.
+        """
+        ...
+
     def num_shards(self) -> int:
         """Get the number of active shards."""
         ...
@@ -3639,6 +3647,11 @@ class RpcServerError(RpcError):
     """The server returned a non-Ok status. The message carries the status
     code and the server's diagnostic text."""
 
+    handler_ran: bool
+    """On an error a call raised: ``True`` when the handler already ran and
+    only its reply was lost, so that calling again runs it again. NOT retried
+    by the default retry policy. Absent on an error built any other way."""
+
 class RpcTransportError(RpcError):
     """Underlying transport / publish failure (encryption, congestion, ...).
     Distinct from :class:`RpcNoRouteError`; the default retry policy DOES
@@ -4114,6 +4127,16 @@ class AsyncNetMesh:
     async def accept(self, peer_node_id: int) -> str: ...
     async def push_to(self, peer_addr: str, json: str) -> bool: ...
     async def poll(self, limit: int) -> List[StoredEvent]: ...
+    def arrival_mark(self) -> str:
+        """Where the node's arrivals stand now, as an opaque token: take it
+        before a ``poll`` that may come back empty, then pass it to
+        ``wait_for_arrivals``."""
+        ...
+    async def wait_for_arrivals(self, mark: str, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds for events to arrive for ``poll``
+        since ``mark``: ``True`` as soon as one does, ``False`` when the
+        timeout passes first."""
+        ...
     async def subscribe_channel(
         self,
         publisher_node_id: int,

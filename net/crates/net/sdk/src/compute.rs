@@ -44,6 +44,7 @@
 //! # }
 //! ```
 
+use futures::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -64,9 +65,8 @@ use ::net::adapter::net::identity::PermissionToken;
 
 use ::net::adapter::net::behavior::capability::CapabilitySet;
 use ::net::adapter::net::compute::{
-    chunk_snapshot, DaemonFactoryRegistry, DaemonHost, DaemonRegistry, MigrationMessage,
-    MigrationOrchestrator, MigrationSourceHandler, MigrationTargetHandler, Scheduler,
-    SubscriptionChange,
+    DaemonFactoryRegistry, DaemonHost, DaemonRegistry, MigrationMessage, MigrationOrchestrator,
+    MigrationSourceHandler, MigrationTargetHandler, Scheduler, SubscriptionChange,
 };
 use ::net::adapter::net::identity::EntityId;
 use ::net::adapter::net::subprotocol::{
@@ -222,13 +222,13 @@ struct Inner {
     /// Channels this node has joined for a daemon that is moving here and
     /// does not have them in its ledger yet, by daemon.
     joined_early: Mutex<HashMap<u64, Vec<SubscriptionBinding>>>,
-    /// Serializes node-level channel membership changes against the
-    /// daemon ledgers. A subscribe records its ledger entry only after the
+    /// Serializes, for each channel, node-level membership changes against
+    /// the daemon ledgers. A subscribe records its ledger entry only after the
     /// wire join, so without this an unsubscribe / stop / migration
     /// teardown running in that window saw no other holder and left the
     /// node — cutting off the daemon whose join had just been acked (code
     /// review 2026-10-11, RUST-3). Held across the wire call; async.
-    membership: tokio::sync::Mutex<()>,
+    membership: MembershipLocks,
     /// The tokio runtime [`DaemonRuntime::start`] ran on, captured there
     /// so work started from a synchronous entry point can still spawn.
     /// A group's `scale_to` is sync and the Go (cgo thread) and Python
@@ -362,7 +362,7 @@ impl DaemonRuntime {
                 target_handler,
                 recent_failures: Mutex::new(HashMap::new()),
                 joined_early: Mutex::new(HashMap::new()),
-                membership: tokio::sync::Mutex::new(()),
+                membership: MembershipLocks::default(),
                 runtime: std::sync::OnceLock::new(),
                 simulate_not_ready: AtomicBool::new(false),
                 spawn_stall_ms: std::sync::atomic::AtomicU32::new(0),
@@ -665,7 +665,7 @@ impl DaemonRuntime {
             }
             let inner = inner_for_teardown.clone();
             rt_for_teardown.spawn(async move {
-                teardown_subscriptions(inner, origin_hash, bindings).await;
+                teardown_subscriptions(inner, bindings).await;
             });
         });
         let inner_for_readiness = self.inner.clone();
@@ -695,8 +695,7 @@ impl DaemonRuntime {
                     // For a daemon that does not come after all.
                     let inner = inner_for_failure.clone();
                     rt_for_failure.spawn(async move {
-                        let _membership = inner.membership.lock().await;
-                        leave_unheld_channels(&inner, None, joined).await;
+                        leave_unheld_channels(&inner, joined).await;
                     });
                 }
             });
@@ -1133,25 +1132,24 @@ impl DaemonRuntime {
         if self.state() == State::Registering {
             return Err(DaemonError::NotReady);
         }
-        // Snapshot the ledger before the host goes: a stopped daemon's
-        // subscriptions used to stay on publisher rosters until the session
-        // timed out. Under the membership lock, taken BEFORE the snapshot and
-        // the unregister: otherwise a subscribe for this daemon could join
-        // in between, fail to record (host gone) and leave the node on the
-        // roster (cubic review of PR #1228).
-        let membership = self.inner.membership.lock().await;
-        let bindings = self
-            .inner
-            .registry
-            .with_host(origin_hash, |host| host.bindings_snapshot().subscriptions)
-            .unwrap_or_default();
+        // Read the ledger and unregister in one step under the host's lock: a
+        // stopped daemon's subscriptions used to stay on publisher rosters
+        // until the session timed out. A subscribe that is under way for this
+        // daemon either has recorded its channel by now, or finds the daemon
+        // gone and leaves the channel itself.
+        let registry = &self.inner.registry;
+        let (stopped, bindings) = registry
+            .with_host(origin_hash, |host| {
+                let bindings = host.bindings_snapshot().subscriptions;
+                (registry.unregister(origin_hash), bindings)
+            })
+            .unwrap_or_else(|_| (registry.unregister(origin_hash), Vec::new()));
         // Treat a missing daemon as success during ShuttingDown —
         // the shutdown sweep drained it.
-        match self.inner.registry.unregister(origin_hash) {
+        match stopped {
             Ok(_) => {
                 self.inner.factory_registry.remove(origin_hash);
-                leave_unheld_channels(&self.inner, Some(origin_hash), bindings).await;
-                drop(membership);
+                leave_unheld_channels(&self.inner, bindings).await;
                 Ok(())
             }
             Err(CoreDaemonError::NotFound(_)) if self.state() == State::ShuttingDown => Ok(()),
@@ -1289,10 +1287,8 @@ impl DaemonRuntime {
         token: Option<PermissionToken>,
     ) -> Result<(), DaemonError> {
         self.require_ready()?;
-        // Join + ledger record as one step against concurrent leaves — and
-        // the registration check inside it, so a concurrent `stop()` either
-        // finishes first (NotFound here) or waits for the record.
-        let _membership = self.inner.membership.lock().await;
+        // Join + ledger record as one step against concurrent leaves.
+        let membership = self.inner.membership.lock(publisher, &channel).await;
         if !self.inner.registry.contains(origin_hash) {
             return Err(DaemonError::Core(CoreDaemonError::NotFound(origin_hash)));
         }
@@ -1351,7 +1347,8 @@ impl DaemonRuntime {
             Err(e) => e,
         };
         // This node joined for nobody.
-        leave_unheld_channels(&self.inner, Some(origin_hash), vec![binding]).await;
+        drop(membership);
+        leave_unheld_channels(&self.inner, vec![binding]).await;
         Err(DaemonError::Core(error))
     }
 
@@ -1369,7 +1366,7 @@ impl DaemonRuntime {
         // roster when no other daemon on this runtime still holds the
         // same (publisher, channel) — otherwise one daemon's unsubscribe
         // silently cut off its co-located siblings (SDK audit 2026-10-11).
-        let _membership = self.inner.membership.lock().await;
+        let _membership = self.inner.membership.lock(publisher, &channel).await;
         if !self.inner.registry.contains(origin_hash) {
             return Err(DaemonError::Core(CoreDaemonError::NotFound(origin_hash)));
         }
@@ -1386,7 +1383,7 @@ impl DaemonRuntime {
                 })?;
         }
         // A daemon handed over to another node meanwhile still has the channel
-        // there. `stop` takes the lock too, so it is no other reason.
+        // there, and one that was stopped has no ledger to change.
         let forgotten = self.inner.registry.with_host(origin_hash, |host| {
             let here = !host.has_moved();
             if here {
@@ -1540,69 +1537,28 @@ impl DaemonRuntime {
         // when `wait_one_attempt` hits its None-status branch and
         // pops `recent_failures`.
         self.inner.recent_failures.lock().remove(&origin_hash);
-        let msgs = self
-            .inner
-            .orchestrator
-            .start_migration(origin_hash, source_node, target_node)
-            .map_err(DaemonError::Migration)?;
-        self.inner
-            .orchestrator
-            .set_progress_timeout(origin_hash, opts.progress_timeout);
-
-        // Local-source path: `start_migration` builds chunked
-        // `SnapshotReady` messages synchronously from the local
-        // registry. If the caller asked for identity transport, seal
-        // the envelope HERE — the dispatcher's source-side seal only
-        // fires on the TakeSnapshot path (remote source). Sealing
-        // operates on the whole snapshot, so reassemble the chunks,
-        // seal, and rechunk.
-        let msgs = if opts.transport_identity {
-            self.maybe_seal_chunked_snapshot(origin_hash, target_node, msgs)
-                .await?
-        } else {
-            msgs
-        };
-
-        // Determine dest_node from the first message variant and
-        // send all messages in order. `start_migration` returns
-        // `TakeSnapshot` (single message) when source is remote, or
-        // a non-empty run of `SnapshotReady` chunks when source is
-        // local.
-        let dest_node = match msgs.first() {
-            Some(MigrationMessage::TakeSnapshot { .. }) => source_node,
-            Some(MigrationMessage::SnapshotReady { .. }) => target_node,
-            Some(other) => {
-                let _ = self
-                    .inner
-                    .orchestrator
-                    .abort_migration(origin_hash, "unexpected initial message".into());
-                return Err(DaemonError::Migration(MigrationError::StateFailed(
-                    format!(
-                        "orchestrator returned unexpected initial migration message: {:?}",
-                        other
-                    ),
-                )));
-            }
-            None => {
-                let _ = self
-                    .inner
-                    .orchestrator
-                    .abort_migration(origin_hash, "orchestrator returned no messages".into());
-                return Err(DaemonError::Migration(MigrationError::StateFailed(
-                    "orchestrator returned no migration messages".into(),
-                )));
-            }
-        };
-
-        for msg in &msgs {
-            if let Err(e) = self.send_migration_message(dest_node, msg).await {
-                let _ = self
-                    .inner
-                    .orchestrator
-                    .abort_migration(origin_hash, format!("initial send failed: {e}"));
-                return Err(e);
-            }
-        }
+        // In a task of its own: a caller that stops waiting halfway must not
+        // leave a migration behind that was never sent.
+        let runtime = self.clone();
+        let progress_timeout = opts.progress_timeout;
+        let seal = opts.transport_identity;
+        let started = tokio::spawn(async move {
+            let msgs = runtime
+                .begin_migration(origin_hash, source_node, target_node, seal)
+                .await?;
+            runtime
+                .inner
+                .orchestrator
+                .set_progress_timeout(origin_hash, progress_timeout);
+            runtime
+                .send_first_messages(origin_hash, source_node, target_node, msgs)
+                .await
+        });
+        started.await.unwrap_or_else(|e| {
+            Err(DaemonError::Migration(MigrationError::StateFailed(
+                format!("the task that starts the migration failed: {e}"),
+            )))
+        })?;
 
         Ok(MigrationHandle {
             origin_hash,
@@ -1614,150 +1570,118 @@ impl DaemonRuntime {
         })
     }
 
-    /// Decode `snapshot_bytes`, seal an identity envelope using
-    /// the local daemon's keypair + target's X25519 static pubkey,
-    /// and re-encode.
+    /// Have the orchestrator start an attempt, off the async workers: it runs
+    /// the daemon's own `snapshot()` if that is on this node, and seals,
+    /// encodes and signs up to 64 MiB of it.
+    async fn begin_migration(
+        &self,
+        origin_hash: u64,
+        source_node: u64,
+        target_node: u64,
+        transport_identity: bool,
+    ) -> Result<Vec<MigrationMessage>, DaemonError> {
+        let runtime = self.clone();
+        let started = tokio::task::spawn_blocking(move || {
+            runtime.inner.orchestrator.start_migration_sealing(
+                origin_hash,
+                source_node,
+                target_node,
+                |snapshot| {
+                    if transport_identity {
+                        runtime.seal_snapshot(origin_hash, target_node, snapshot)
+                    } else {
+                        Ok(snapshot)
+                    }
+                },
+            )
+        });
+        started
+            .await
+            .unwrap_or_else(|e| {
+                Err(MigrationError::StateFailed(format!(
+                    "taking the snapshot failed: {e}"
+                )))
+            })
+            .map_err(DaemonError::Migration)
+    }
+
+    /// Send what [`Self::begin_migration`] returned: `TakeSnapshot` to a
+    /// remote source, or the chunks of a local daemon's snapshot to the
+    /// target. The attempt is aborted if that fails.
+    async fn send_first_messages(
+        &self,
+        origin_hash: u64,
+        source_node: u64,
+        target_node: u64,
+        msgs: Vec<MigrationMessage>,
+    ) -> Result<(), DaemonError> {
+        let abort = |why: String| {
+            let orchestrator = &self.inner.orchestrator;
+            let _ = orchestrator.abort_migration(origin_hash, why);
+        };
+        let unexpected = match msgs.first() {
+            Some(
+                MigrationMessage::TakeSnapshot { .. } | MigrationMessage::SnapshotReady { .. },
+            ) => None,
+            Some(other) => Some(format!(
+                "orchestrator returned unexpected initial migration message: {other:?}"
+            )),
+            None => Some("orchestrator returned no migration messages".to_string()),
+        };
+        if let Some(why) = unexpected {
+            abort(why.clone());
+            return Err(DaemonError::Migration(MigrationError::StateFailed(why)));
+        }
+        for msg in msgs {
+            let dest_node = match msg {
+                MigrationMessage::TakeSnapshot { .. } => source_node,
+                _ => target_node,
+            };
+            if let Err(e) = self.send_migration_message(dest_node, &msg).await {
+                abort(format!("initial send failed: {e}"));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Seal the daemon's key into `snapshot`, for `target_node` only.
     ///
-    /// Called only when the caller opted into envelope transport
-    /// via `MigrationOpts { transport_identity: true }`. The
-    /// caller committed to the stronger guarantee at that opt-in
-    /// point; this helper must never silently downgrade.
-    ///
-    /// Resolution:
-    /// - `Ok(None)`: the snapshot already carries an envelope
-    ///   (e.g. pre-sealed upstream). Caller proceeds with the
-    ///   existing bytes — this is not a downgrade, the envelope
-    ///   is already there.
-    /// - `Ok(Some(new_bytes))`: sealed successfully; caller should
-    ///   replace the snapshot payload.
-    /// - `Err(_)`: any missing prerequisite (peer X25519 static
-    ///   unknown, daemon keypair absent) or seal-crypto failure.
-    ///   The caller **must** abort — silently falling back to
-    ///   unsealed transport would break the caller's opt-in
-    ///   guarantee, and the target would restore under whatever
-    ///   pre-provisioned keypair the factory registry carries
-    ///   (possibly stale, possibly absent).
-    ///
-    /// The NKpsk0-responder case (target was the handshake
-    /// responder, its peer static is not surfaced by `snow`) is a
-    /// concrete prerequisite-missing scenario that now fails
-    /// here. Callers in that topology should use `transport_identity:
-    /// false` explicitly, which signals "I know identity transport
-    /// isn't reachable; proceed unsealed."
-    fn maybe_seal_local_snapshot(
+    /// The caller asked for that with `transport_identity: true`, so anything
+    /// that prevents it (the peer's X25519 static is unknown, as on the
+    /// NKpsk0-responder side, or the daemon has no key here) is an error and
+    /// not a reason to send the snapshot without. The target would then
+    /// restore the daemon under whatever key its factory registry has.
+    fn seal_snapshot(
         &self,
         daemon_origin: u64,
         target_node: u64,
-        snapshot_bytes: &[u8],
-    ) -> Result<Option<Vec<u8>>, DaemonError> {
-        let snapshot = StateSnapshot::from_bytes(snapshot_bytes).ok_or_else(|| {
-            DaemonError::Migration(MigrationError::StateFailed(
-                "failed to decode local snapshot for envelope sealing".into(),
-            ))
-        })?;
+        snapshot: StateSnapshot,
+    ) -> Result<StateSnapshot, MigrationError> {
         if snapshot.identity_envelope.is_some() {
-            // Upstream already sealed — not a downgrade, the
-            // envelope is present.
-            return Ok(None);
+            return Ok(snapshot);
         }
         let Some(target_pub) = self.inner.mesh.inner().peer_static_x25519(target_node) else {
-            return Err(DaemonError::Migration(MigrationError::StateFailed(
-                format!(
-                    "identity transport requested but peer X25519 static for \
+            return Err(MigrationError::StateFailed(format!(
+                "identity transport requested but peer X25519 static for \
                  {target_node:#x} is unknown (e.g. NKpsk0-responder \
                  side) — cannot seal envelope; use \
                  `transport_identity: false` to proceed unsealed"
-                ),
             )));
         };
         let Some(kp) = self.inner.registry.daemon_keypair(daemon_origin) else {
-            return Err(DaemonError::Migration(MigrationError::StateFailed(
-                format!(
-                    "identity transport requested but daemon {daemon_origin:#x} has \
+            return Err(MigrationError::StateFailed(format!(
+                "identity transport requested but daemon {daemon_origin:#x} has \
                  no local keypair to seal with"
-                ),
             )));
         };
         snapshot
             .with_identity_envelope(&kp, target_pub)
-            .map(|sealed| Some(sealed.to_bytes()))
             .map_err(|e| {
-                DaemonError::Migration(MigrationError::StateFailed(format!(
+                MigrationError::StateFailed(format!(
                     "identity envelope seal failed for daemon {daemon_origin:#x}: {e}"
-                )))
+                ))
             })
-    }
-
-    /// Reassemble chunked `SnapshotReady` messages into the full
-    /// snapshot, seal the identity envelope, and rechunk.
-    ///
-    /// `start_migration` returns chunked `SnapshotReady` messages on
-    /// the local-source path; sealing operates on the whole snapshot
-    /// so chunks must be reassembled first. If `msgs` does not start
-    /// with `SnapshotReady` (i.e. remote-source `TakeSnapshot` path)
-    /// the messages are returned unchanged — the dispatcher seals
-    /// on that path.
-    ///
-    /// On any seal failure the orchestrator record is aborted so a
-    /// retry starts from phase 0.
-    async fn maybe_seal_chunked_snapshot(
-        &self,
-        origin_hash: u64,
-        target_node: u64,
-        mut msgs: Vec<MigrationMessage>,
-    ) -> Result<Vec<MigrationMessage>, DaemonError> {
-        if !matches!(msgs.first(), Some(MigrationMessage::SnapshotReady { .. })) {
-            return Ok(msgs);
-        }
-
-        let seq_through = match msgs.first() {
-            Some(MigrationMessage::SnapshotReady { seq_through, .. }) => *seq_through,
-            _ => unreachable!("checked by matches! above"),
-        };
-
-        // `chunk_snapshot` emits chunks in `chunk_index` order, but
-        // sort defensively in case a future caller hands us a
-        // pre-mixed Vec.
-        msgs.sort_by_key(|m| match m {
-            MigrationMessage::SnapshotReady { chunk_index, .. } => *chunk_index,
-            _ => 0,
-        });
-        let mut reassembled: Vec<u8> = Vec::new();
-        for m in &msgs {
-            if let MigrationMessage::SnapshotReady { snapshot_bytes, .. } = m {
-                reassembled.extend_from_slice(snapshot_bytes);
-            }
-        }
-
-        // `transport_identity: true` is a strict opt-in:
-        // prerequisites-missing (e.g. NKpsk0-responder) surfaces as
-        // `Err` and aborts the migration, not a silent downgrade to
-        // unsealed. `Ok(None)` is reserved for "snapshot already
-        // carries an envelope" — return the original chunks.
-        match self.maybe_seal_local_snapshot(origin_hash, target_node, &reassembled) {
-            // The sealed snapshot is another one, and needs its own signature.
-            Ok(Some(sealed)) => chunk_snapshot(origin_hash, sealed, seq_through)
-                .and_then(|mut chunks| {
-                    let orchestrator = &self.inner.orchestrator;
-                    orchestrator.sign_snapshot(origin_hash, target_node, &mut chunks)?;
-                    Ok(chunks)
-                })
-                .map_err(|e| {
-                    let _ = self
-                        .inner
-                        .orchestrator
-                        .abort_migration(origin_hash, format!("rechunk after seal failed: {e}"));
-                    DaemonError::Migration(e)
-                }),
-            Ok(None) => Ok(msgs),
-            Err(e) => {
-                let _ = self
-                    .inner
-                    .orchestrator
-                    .abort_migration(origin_hash, format!("envelope seal failed: {e}"));
-                Err(e)
-            }
-        }
     }
 
     async fn send_migration_message(
@@ -1912,7 +1836,7 @@ impl DaemonRuntime {
 
     /// Leave the channels the removed group members held, as `stop`
     /// does for a single daemon: each `(publisher, channel)` no other
-    /// local daemon still holds is unsubscribed, under the runtime's
+    /// local daemon still holds is unsubscribed, under that channel's
     /// membership lock. Members still registered (the shrink did not
     /// remove them) are skipped.
     ///
@@ -1953,8 +1877,8 @@ impl DaemonRuntime {
         };
         let inner = self.inner.clone();
         handle.spawn(async move {
-            for (origin, bindings) in removed {
-                teardown_removed_member(&inner, origin, bindings).await;
+            for (_, bindings) in removed {
+                leave_unheld_channels(&inner, bindings).await;
             }
         });
     }
@@ -2055,12 +1979,12 @@ async fn replay_subscriptions(inner: Arc<Inner>, origin_hash: u64) {
 /// Bring this node's membership of `channels` in line with the daemon's
 /// ledger: join those it has, and leave those that no daemon here has.
 ///
-/// The ledger is read for each channel in turn, under `Inner::membership`,
-/// so that two of these, or one and a call to `unsubscribe_channel`, end with
+/// The ledger is read for each channel in turn, under its
+/// lock in `Inner::membership`, so that two of these, or one and a call to `unsubscribe_channel`, end with
 /// what the ledger says whichever comes last.
 async fn sync_subscriptions(inner: &Inner, origin_hash: u64, channels: Vec<(u64, ChannelName)>) {
     for (publisher, channel) in channels {
-        let _membership = inner.membership.lock().await;
+        let membership = inner.membership.lock(publisher, &channel).await;
         let held = inner
             .registry
             .with_host(origin_hash, |host| host.bindings_snapshot().subscriptions)
@@ -2074,7 +1998,8 @@ async fn sync_subscriptions(inner: &Inner, origin_hash: u64, channels: Vec<(u64,
                 channel,
                 token_bytes: None,
             };
-            leave_unheld_channels(inner, None, vec![left]).await;
+            drop(membership);
+            leave_unheld_channels(inner, vec![left]).await;
             continue;
         };
         if let Err(e) = join_channel_of(mesh, &sub).await {
@@ -2119,7 +2044,7 @@ async fn join_channel_of(
 async fn join_early(inner: &Inner, origin_hash: u64, source_node: u64, sub: SubscriptionBinding) {
     let mesh = inner.mesh.inner();
     {
-        let _membership = inner.membership.lock().await;
+        let _membership = inner.membership.lock(sub.publisher, &sub.channel).await;
         // The migration may have failed while this waited.
         if !inner.target_handler.is_migrating(origin_hash) {
             return;
@@ -2158,46 +2083,83 @@ async fn join_early(inner: &Inner, origin_hash: u64, source_node: u64, sub: Subs
 /// publisher so rosters drop the source without waiting for
 /// session-timeout (~30 s). Fire-and-forget: we don't block the
 /// cutover dispatch on acks.
-async fn teardown_subscriptions(
-    inner: Arc<Inner>,
-    leaving: u64,
-    bindings: Vec<SubscriptionBinding>,
-) {
-    // Against a sibling's in-flight subscribe (see `Inner::membership`).
-    let _membership = inner.membership.lock().await;
-    leave_unheld_channels(&inner, Some(leaving), bindings).await;
-}
-
-/// Leave the channels a group member removed by a shrink held
-/// (CGRP-10), under `Inner::membership`.
 ///
-/// Whether the member is gone is decided again here, under the lock:
-/// replica and fork members derive their origin from their index, so a
-/// shrink quickly followed by a grow re-registers the same origin, and
-/// its new incarnation may have subscribed before this task ran. Its
-/// ledger then counts as a holder like any other daemon's, so a channel
-/// it holds is kept.
-#[cfg(feature = "groups")]
-async fn teardown_removed_member(inner: &Inner, origin: u64, bindings: Vec<SubscriptionBinding>) {
-    let _membership = inner.membership.lock().await;
-    let except = (!inner.registry.contains(origin)).then_some(origin);
-    leave_unheld_channels(inner, except, bindings).await;
+/// The leaving daemon may still be registered, and no longer counts as a
+/// holder: it has been handed over.
+async fn teardown_subscriptions(inner: Arc<Inner>, bindings: Vec<SubscriptionBinding>) {
+    leave_unheld_channels(&inner, bindings).await;
 }
 
-/// [`teardown_subscriptions`]'s body, for a caller already holding
-/// `Inner::membership`. A binding is kept while any daemon other than
-/// `except` still holds it.
-async fn leave_unheld_channels(
-    inner: &Inner,
-    except: Option<u64>,
-    bindings: Vec<SubscriptionBinding>,
-) {
-    for sub in bindings {
-        // Node-level membership: keep it while a co-located daemon still
-        // holds the same subscription.
-        if subscription_held_elsewhere(inner, except, sub.publisher, &sub.channel) {
-            continue;
+/// The publisher's node id, and the channel.
+type MembershipKey = (u64, ChannelName);
+
+/// One lock for each `(publisher, channel)` whose membership is changing. A
+/// publisher that does not answer holds up its own channels only.
+#[derive(Default)]
+struct MembershipLocks {
+    /// Those that are held or waited for.
+    changing: Mutex<HashMap<MembershipKey, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl MembershipLocks {
+    async fn lock(&self, publisher: u64, channel: &ChannelName) -> MembershipGuard<'_> {
+        let key = (publisher, channel.clone());
+        let lock = self.changing.lock().entry(key.clone()).or_default().clone();
+        // Made before the wait, so that giving up on it cleans up as well.
+        let mut guard = MembershipGuard {
+            locks: self,
+            key,
+            held: None,
+        };
+        guard.held = Some(lock.lock_owned().await);
+        guard
+    }
+}
+
+/// Holds a channel's membership lock, and removes it with its last user.
+struct MembershipGuard<'a> {
+    locks: &'a MembershipLocks,
+    key: (u64, ChannelName),
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for MembershipGuard<'_> {
+    fn drop(&mut self) {
+        self.held = None;
+        let mut changing = self.locks.changing.lock();
+        // A user has a reference of its own from the moment it finds the lock.
+        if changing
+            .get(&self.key)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            changing.remove(&self.key);
         }
+    }
+}
+
+/// How many channels to leave at a time.
+const LEAVE_AT_ONCE: usize = 16;
+
+/// Leave those of `bindings` that no daemon on this runtime holds, for one
+/// that has gone. The caller must not hold their membership locks.
+///
+/// Each is decided under its own lock, against a sibling's subscribe that is
+/// under way, and because the daemon may be back by then: a group's member
+/// derives its origin from its index, so a shrink quickly followed by a grow
+/// registers the same origin again. Its ledger counts like any other's.
+async fn leave_unheld_channels(inner: &Inner, bindings: Vec<SubscriptionBinding>) {
+    let leaving = bindings.into_iter().map(|sub| leave_unheld(inner, sub));
+    futures::stream::iter(leaving)
+        .buffer_unordered(LEAVE_AT_ONCE)
+        .for_each(|()| async {})
+        .await;
+}
+
+async fn leave_unheld(inner: &Inner, sub: SubscriptionBinding) {
+    let _membership = inner.membership.lock(sub.publisher, &sub.channel).await;
+    // Node-level membership: keep it while a co-located daemon still holds
+    // the same subscription.
+    if !subscription_held_elsewhere(inner, None, sub.publisher, &sub.channel) {
         if let Err(e) = inner
             .mesh
             .inner()
@@ -2218,7 +2180,8 @@ async fn leave_unheld_channels(
 /// Whether a daemon OTHER than `except` (any daemon, for `None`) on this
 /// runtime still has `(publisher, channel)` in its subscription ledger.
 /// Channel membership is per node on the wire, so the node must stay on
-/// the publisher's roster while any local daemon still wants it.
+/// the publisher's roster while any local daemon still wants it. One that has
+/// been handed over to another node does not.
 fn subscription_held_elsewhere(
     inner: &Inner,
     except: Option<u64>,
@@ -2234,10 +2197,12 @@ fn subscription_held_elsewhere(
             inner
                 .registry
                 .with_host(origin, |host| {
-                    host.bindings_snapshot()
-                        .subscriptions
-                        .iter()
-                        .any(|b| b.publisher == publisher && b.channel == *channel)
+                    !host.has_moved()
+                        && host
+                            .bindings_snapshot()
+                            .subscriptions
+                            .iter()
+                            .any(|b| b.publisher == publisher && b.channel == *channel)
                 })
                 .unwrap_or(false)
         })
@@ -2356,11 +2321,12 @@ impl MigrationHandle {
 
     /// Block until the migration reaches a terminal state.
     ///
-    /// Returns `Ok(())` on normal completion (saw `Complete`, then
-    /// the orchestrator cleaned up). Returns `Err(MigrationError)`
-    /// if the orchestrator's record disappeared without the caller
-    /// ever having seen `Complete` — either an explicit abort or a
-    /// failure at some upstream stage.
+    /// Returns `Ok(())` once the target has confirmed that the daemon is
+    /// live there. Phase `Complete` alone does not say so: the target may
+    /// still be replaying what the daemon processed during the move. Returns
+    /// `Err` if the migration was aborted or failed; with
+    /// [`MigrationFailureReason::OutcomeUnknown`] the source has handed the
+    /// daemon over and the target never confirmed it.
     ///
     /// This method has no deadline of its own, and returns all the same: a
     /// migration whose peer fails, or that makes no progress for
@@ -2378,8 +2344,12 @@ impl MigrationHandle {
 
     /// Like [`Self::wait`] with a caller-controlled timeout. A
     /// timeout aborts the orchestrator-side record and returns
-    /// `Err(MigrationError::StateFailed)`; a graceful `Complete`
-    /// returns `Ok`.
+    /// `Err(MigrationError::StateFailed)`.
+    ///
+    /// Once the source has been told to hand the daemon over the migration
+    /// cannot be undone. A timeout then ends only this wait, with
+    /// [`MigrationFailureReason::OutcomeUnknown`]; the migration goes on, and
+    /// another [`Self::wait`] on a clone reports how it ends.
     pub async fn wait_with_timeout(self, timeout: std::time::Duration) -> Result<(), DaemonError> {
         let deadline = tokio::time::Instant::now() + timeout;
         self.wait_until(Some(deadline)).await
@@ -2492,7 +2462,7 @@ impl MigrationHandle {
     }
 
     /// Poll a single migration attempt's outcome. Returns:
-    /// - `Ok(())` on Complete.
+    /// - `Ok(())` once the target has confirmed that it is live.
     /// - `Err(MigrationFailed(reason))` when the dispatcher
     ///   observed a structured failure.
     /// - `Err(Migration(_))` on overall-timeout or unknown abort.
@@ -2506,14 +2476,10 @@ impl MigrationHandle {
         loop {
             let current_phase = self.runtime.inner.orchestrator.status(self.origin_hash);
             match current_phase {
-                Some(phase) => {
-                    if phase == MigrationPhase::Complete {
-                        // Give the dispatcher a beat to finish
-                        // cleanup, then surface success.
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        return Ok(());
-                    }
-                }
+                // `Complete` included: the source is done then, and the
+                // target has yet to go live. Its confirmation removes the
+                // record.
+                Some(_) => {}
                 None => {
                     // A recorded failure is authoritative — the
                     // dispatcher populates `recent_failures` before
@@ -2571,8 +2537,16 @@ impl MigrationHandle {
                             .runtime
                             .inner
                             .orchestrator
-                            .abort_migration(self.origin_hash, "timeout".into())
-                            .is_ok();
+                            .abort_before_handover(self.origin_hash, "timeout".into());
+                        if matches!(aborted, Ok(None)) {
+                            return Err(DaemonError::MigrationFailed(
+                                MigrationFailureReason::OutcomeUnknown(format!(
+                                    "timed out waiting in phase {current_phase:?}; the source \
+                                     has handed the daemon over, and the migration goes on"
+                                )),
+                            ));
+                        }
+                        let aborted = aborted.is_ok();
                         if aborted {
                             failures.entry(self.origin_hash).or_insert_with(|| {
                                 MigrationFailureReason::StateFailed("migration timed out".into())
@@ -2605,79 +2579,20 @@ impl MigrationHandle {
     /// [`DaemonRuntime::start_migration_with`] but without building
     /// a new handle (we keep the existing one).
     async fn reinitiate_attempt(&self) -> Result<(), DaemonError> {
+        let (origin, source, target) = (self.origin_hash, self.source_node, self.target_node);
         let msgs = self
             .runtime
-            .inner
-            .orchestrator
-            .start_migration(self.origin_hash, self.source_node, self.target_node)
-            .map_err(DaemonError::Migration)?;
+            .begin_migration(origin, source, target, self.opts.transport_identity)
+            .await?;
         self.runtime
             .inner
             .orchestrator
-            .set_progress_timeout(self.origin_hash, self.opts.progress_timeout);
+            .set_progress_timeout(origin, self.opts.progress_timeout);
         #[cfg(feature = "fixtures")]
-        retry_hold::pause(self.origin_hash).await;
-
-        let msgs = if self.opts.transport_identity {
-            match self
-                .runtime
-                .maybe_seal_chunked_snapshot(self.origin_hash, self.target_node, msgs)
-                .await
-            {
-                Ok(msgs) => msgs,
-                Err(e) => {
-                    self.abort_retry("retry seal failed");
-                    return Err(e);
-                }
-            }
-        } else {
-            msgs
-        };
-
-        let dest_node = match msgs.first() {
-            Some(MigrationMessage::TakeSnapshot { .. }) => self.source_node,
-            Some(MigrationMessage::SnapshotReady { .. }) => self.target_node,
-            Some(other) => {
-                let _ = self
-                    .runtime
-                    .inner
-                    .orchestrator
-                    .abort_migration(self.origin_hash, "unexpected retry message".into());
-                return Err(DaemonError::Migration(MigrationError::StateFailed(
-                    format!("unexpected retry initial message: {other:?}"),
-                )));
-            }
-            None => {
-                let _ = self.runtime.inner.orchestrator.abort_migration(
-                    self.origin_hash,
-                    "orchestrator returned no retry messages".into(),
-                );
-                return Err(DaemonError::Migration(MigrationError::StateFailed(
-                    "orchestrator returned no migration messages on retry".into(),
-                )));
-            }
-        };
-
-        for msg in &msgs {
-            if let Err(e) = self.runtime.send_migration_message(dest_node, msg).await {
-                // Mirror `start_migration_with`: a record the retry created
-                // but never got onto the wire is aborted, or every later
-                // `start_migration` answered `AlreadyMigrating` until restart
-                // (SDK audit 2026-10-11).
-                self.abort_retry("retry send failed");
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-
-    /// Abort the orchestrator record a failed retry created.
-    fn abort_retry(&self, reason: &str) {
-        let _ = self
-            .runtime
-            .inner
-            .orchestrator
-            .abort_migration(self.origin_hash, reason.into());
+        retry_hold::pause(origin).await;
+        self.runtime
+            .send_first_messages(origin, source, target, msgs)
+            .await
     }
 
     /// What the record's absence means, decided under `recent_failures`'
@@ -2739,8 +2654,9 @@ impl MigrationHandle {
     /// Request abort. The orchestrator emits a `MigrationFailed`
     /// message to involved nodes and clears its record; the target
     /// rolls back via its own handler. Best-effort — a migration
-    /// past `Cutover` cannot be undone cleanly because routing has
-    /// already flipped.
+    /// past `Cutover` cannot be undone, because the source has handed
+    /// the daemon over. This then returns `Ok` without aborting, and the
+    /// migration goes on; [`Self::wait`] reports how it ends.
     pub async fn cancel(&self) -> Result<(), DaemonError> {
         // Record the abort in the same critical section that drops the
         // orchestrator's record. The wait loop reads "record gone + no
@@ -2764,8 +2680,11 @@ impl MigrationHandle {
                 .runtime
                 .inner
                 .orchestrator
-                .abort_migration(self.origin_hash, "cancel requested".into())
+                .abort_before_handover(self.origin_hash, "cancel requested".into())
                 .map_err(DaemonError::Migration)?;
+            let Some(msg) = msg else {
+                return Ok(());
+            };
             failures
                 .entry(self.origin_hash)
                 .or_insert_with(|| MigrationFailureReason::StateFailed("cancel requested".into()));

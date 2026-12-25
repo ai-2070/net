@@ -40,6 +40,7 @@
 
 #![cfg(target_arch = "wasm32")]
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use bytes::Bytes;
@@ -232,4 +233,40 @@ async fn the_answering_path_conserves_a_replaced_links_queue() {
     a.close_all();
     b.close_all();
     c.close_all();
+}
+
+/// A burst past the buffered-amount advisory is queued and delivered,
+/// not refused. A refused reliable packet waits out a retransmit timeout,
+/// and a stream fails after a handful of them.
+#[wasm_bindgen_test]
+async fn a_burst_past_the_advisory_is_queued_and_arrives() {
+    const PACKETS: usize = 100;
+    const BYTES: usize = 8 * 1024;
+    let received = Rc::new(Cell::new(0usize));
+    let sink = Rc::clone(&received);
+    let a = RtcLeafTransport::new(Rc::new(|_, _| {}));
+    let b = RtcLeafTransport::new(Rc::new(move |_, _| sink.set(sink.get() + 1)));
+    connect(&a, &b).await;
+
+    for i in 0..PACKETS {
+        a.send(B, Bytes::from(vec![0u8; BYTES]))
+            .unwrap_or_else(|e| panic!("packet {i} of the burst was refused: {e}"));
+    }
+    let burst = a.link_snapshot();
+    assert!(
+        burst.retained > 0,
+        "the burst must outrun the channel for this to test anything: {burst:?}"
+    );
+
+    let mut waited = 0;
+    while received.get() < PACKETS && waited < DEADLINE_MS {
+        gloo_timer_sleep(TICK_MS).await.ok();
+        waited += TICK_MS;
+    }
+    assert_eq!(received.get(), PACKETS, "{:?}", a.link_snapshot());
+    assert_eq!(a.link_snapshot().admission_refused_advisory, 0);
+    assert_conserved("after the burst", &a.link_snapshot());
+
+    a.close_all();
+    b.close_all();
 }

@@ -681,6 +681,10 @@ func (c *OrgClient) IsClosed() bool { return c.closed.Load() }
 // retry — a signed proof is never resent). A caller-cancelled call returns
 // ctx.Err().
 func (c *OrgClient) CallBytes(ctx context.Context, service string, req []byte) ([]byte, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -721,6 +725,10 @@ func (c *OrgClient) CallBytes(ctx context.Context, service string, req []byte) (
 // the same four org domains (an exported call is an organization call), NOT the
 // local subnet: envelope.
 func (c *OrgClient) CallExportedBytes(ctx context.Context, service string, req []byte) ([]byte, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -915,6 +923,10 @@ func OrgCall[Req, Resp any](ctx context.Context, c *OrgClient, service string, r
 // (the signed opening binds it), raw chunks out. The returned *RpcStream
 // MUST be Closed (defer is fine).
 func (c *OrgClient) CallStreaming(ctx context.Context, service string, req []byte) (*RpcStream, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -963,6 +975,10 @@ func (c *OrgClient) CallStreaming(ctx context.Context, service string, req []byt
 // the zero-item path, against the facade's ONE pinned provider. The
 // returned *ClientStreamCall MUST be Finished or Closed.
 func (c *OrgClient) CallClientStream(ctx context.Context, service string) (*ClientStreamCall, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
@@ -1005,6 +1021,10 @@ func (c *OrgClient) CallClientStream(ctx context.Context, service string) (*Clie
 // chunks out. The returned *DuplexCall MUST be Closed (or Split and both
 // halves closed).
 func (c *OrgClient) CallDuplex(ctx context.Context, service string) (*DuplexCall, error) {
+	if err := waitingCalls.enter(); err != nil {
+		return nil, err
+	}
+	defer waitingCalls.leave()
 	deadlineMs := contextDeadlineMs(ctx)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)

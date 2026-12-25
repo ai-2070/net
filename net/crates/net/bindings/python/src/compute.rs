@@ -865,7 +865,9 @@ impl PyMigrationHandle {
 
     /// Like `wait` with a caller-controlled timeout in
     /// milliseconds. On timeout, the orchestrator record is
-    /// aborted and the call raises `MigrationError`.
+    /// aborted and the call raises `MigrationError`. Past `cutover`
+    /// the migration goes on instead, and the error is
+    /// `outcome-unknown`.
     fn wait_with_timeout(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<()> {
         let inner = self.inner.clone();
         let runtime = self.runtime.clone();

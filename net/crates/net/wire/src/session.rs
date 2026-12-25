@@ -1099,6 +1099,14 @@ impl NetSession {
             .unwrap_or_default()
     }
 
+    /// Say whether what carries this session's packets repairs its own
+    /// losses all the way to the peer, as a browser's reliable DataChannel
+    /// does. Then a timeout waits seconds before it sends a packet again. A
+    /// session that is relayed onward has no such carrier.
+    pub fn set_reliable_carrier(&self, reliable: bool) {
+        self.path.set_reliable_carrier(reliable);
+    }
+
     /// Collect retransmit descriptors for every reliable stream whose
     /// oldest unacked packet has exceeded its RTO. Drives the timeout
     /// backstop (STREAM_RETRANSMIT D-4) that recovers tail loss — the

@@ -28,6 +28,12 @@ use super::config::RtcConfig;
 use super::stats::RtcStats;
 use super::RtcPeerId;
 
+/// How many times the reserved queue a packet may fill that must be
+/// delivered and whose sender can no longer be told to wait
+/// ([`RtcTransport::submit_owed`]). With the default 256 KiB this is 1 MiB,
+/// as much as one stream's window grows to by default.
+const OWED_FACTOR: usize = 4;
+
 /// Why a submission was refused. Every variant is an admission-time
 /// decision: nothing here can happen after acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +114,9 @@ struct PeerSlot {
     /// Last `buffered_amount` the driver published for this peer.
     /// Advisory: stale by construction between the driver's writes.
     published_buffered: AtomicUsize,
+    /// Whether the open channel retransmits until a packet arrives
+    /// ([`RtcTransport::is_reliable`]).
+    reliable: AtomicBool,
     /// Set when the channel closes; the slot stays until it is
     /// recycled, so a late submit is refused rather than resurrecting
     /// a dead channel. Written **under `queue`** so a submit that
@@ -193,6 +202,11 @@ pub struct RtcTransport {
     /// pump it or a channel that refused a write, and neither needs
     /// the wake.
     outbound: tokio::sync::Notify,
+    /// The slots whose empty queues were filled since the driver last asked
+    /// ([`Self::take_filled`]).
+    filled: Mutex<Vec<u32>>,
+    /// How many slots have a `pending_eviction` mark.
+    owed_evictions: AtomicUsize,
     /// Test-only: a rendezvous run **between** the closed precheck and
     /// the queue lock, which is the exact window R3-A closed. Nothing
     /// else can produce that interleaving on demand.
@@ -213,6 +227,8 @@ impl RtcTransport {
             max_slots: config.max_peers,
             terminal: AtomicBool::new(false),
             outbound: tokio::sync::Notify::new(),
+            filled: Mutex::new(Vec::new()),
+            owed_evictions: AtomicUsize::new(0),
             #[cfg(any(test, feature = "fixtures"))]
             submit_gate: Mutex::new(None),
         }
@@ -252,6 +268,7 @@ impl RtcTransport {
                 generation,
                 queue: Mutex::new((std::collections::VecDeque::new(), 0)),
                 published_buffered: AtomicUsize::new(0),
+                reliable: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 retired: false,
                 install_intents: AtomicU32::new(0),
@@ -307,6 +324,7 @@ impl RtcTransport {
         };
         entry.generation = generation;
         entry.published_buffered.store(0, Ordering::Relaxed);
+        entry.reliable.store(false, Ordering::Relaxed);
         {
             let mut guard = entry.queue.lock();
             guard.0 = std::collections::VecDeque::new();
@@ -336,6 +354,30 @@ impl RtcTransport {
     /// the channel closes with it still queued, which is counted
     /// ([`RtcStats::discarded_at_close`]).
     pub fn submit(&self, packet: &[u8], to: RtcPeerId) -> Result<(), RtcSubmitError> {
+        self.submit_within(packet, to, 1)
+    }
+
+    /// [`Self::submit`] for a packet that nobody waits for any more: one the
+    /// scheduler accepted earlier, or a resend. A refusal cannot slow its
+    /// sender down, it can only lose the packet.
+    ///
+    /// If the packet says it must be delivered, it may therefore queue past
+    /// the reservation, up to [`OWED_FACTOR`] times. Any other is refused as
+    /// `submit` would, which is what its sender agreed to.
+    pub fn submit_owed(&self, packet: &[u8], to: RtcPeerId) -> Result<(), RtcSubmitError> {
+        let factor = match net_wire::carrier::needs_delivery(packet) {
+            true => OWED_FACTOR,
+            false => 1,
+        };
+        self.submit_within(packet, to, factor)
+    }
+
+    fn submit_within(
+        &self,
+        packet: &[u8],
+        to: RtcPeerId,
+        factor: usize,
+    ) -> Result<(), RtcSubmitError> {
         // H1: the driver is gone. Nothing will ever pop this queue,
         // so admitting would be counting a packet as accepted that
         // cannot be written, discarded or retained.
@@ -353,8 +395,11 @@ impl RtcTransport {
         }
 
         // The advisory first: it is the cheaper read, and refusing
-        // early is exactly what it is for.
-        if slot.published_buffered.load(Ordering::Relaxed) > self.buffered_amount_advisory {
+        // early is exactly what it is for. It would tell nobody about a
+        // packet that is owed.
+        if factor == 1
+            && slot.published_buffered.load(Ordering::Relaxed) > self.buffered_amount_advisory
+        {
             self.stats.note_refused_advisory();
             return Err(RtcSubmitError::AdvisoryOver);
         }
@@ -390,12 +435,12 @@ impl RtcTransport {
             return Err(RtcSubmitError::UnknownPeer);
         }
         let (queue, bytes) = &mut *guard;
-        if queue.len() >= self.send_queue_packets {
+        if queue.len() >= self.send_queue_packets.saturating_mul(factor) {
             drop(guard);
             self.stats.note_refused_slots();
             return Err(RtcSubmitError::QueueFull);
         }
-        if *bytes + packet.len() > self.send_queue_bytes {
+        if *bytes + packet.len() > self.send_queue_bytes.saturating_mul(factor) {
             drop(guard);
             self.stats.note_refused_bytes();
             return Err(RtcSubmitError::BytesFull);
@@ -408,6 +453,7 @@ impl RtcTransport {
         if was_empty {
             // A permit is kept if the driver is not waiting yet, so a
             // submit between its pump and its wait is not lost.
+            self.filled.lock().push(to.slot);
             self.outbound.notify_one();
         }
         Ok(())
@@ -417,6 +463,13 @@ impl RtcTransport {
     /// empty queue since the last time this resolved.
     pub(super) async fn outbound_queued(&self) {
         self.outbound.notified().await;
+    }
+
+    /// Driver side: add to `slots` those whose queues a submit has filled
+    /// since the last call. A queue is listed again only after it has been
+    /// empty, so the driver keeps a slot until it is.
+    pub(super) fn take_filled(&self, slots: &mut std::collections::BTreeSet<u32>) {
+        slots.extend(self.filled.lock().drain(..));
     }
 
     /// Driver side: take the next packet for `slot`, if any.
@@ -437,6 +490,21 @@ impl RtcTransport {
         self.stats.observe_buffered(amount);
     }
 
+    /// Driver side: whether the channel that just opened is reliable.
+    pub(super) fn publish_reliable(&self, slot: u32, reliable: bool) {
+        if let Some(entry) = self.slots.get(&slot) {
+            entry.reliable.store(reliable, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether this peer's channel retransmits until a packet arrives, as
+    /// the one a browser opens does. The one a native node opens does not.
+    pub fn is_reliable(&self, id: RtcPeerId) -> bool {
+        self.slots
+            .get(&id.slot)
+            .is_some_and(|e| e.generation == id.generation && e.reliable.load(Ordering::Relaxed))
+    }
+
     /// Test-only: force the published reading to a value the driver
     /// did not publish (H5).
     ///
@@ -450,6 +518,8 @@ impl RtcTransport {
         if let Some(entry) = self.slots.get(&id.slot) {
             if entry.generation == id.generation {
                 entry.published_buffered.store(amount, Ordering::Relaxed);
+                // The driver keeps a slot whose reading is above zero.
+                self.filled.lock().push(id.slot);
             }
         }
     }
@@ -600,8 +670,12 @@ impl RtcTransport {
     pub(crate) fn mark_pending_eviction(&self, id: RtcPeerId) {
         if let Some(slot) = self.slots.get(&id.slot) {
             if slot.generation == id.generation {
-                slot.pending_eviction
-                    .store(u64::from(id.generation) + 1, Ordering::Release);
+                let before = slot
+                    .pending_eviction
+                    .swap(u64::from(id.generation) + 1, Ordering::AcqRel);
+                if before == 0 {
+                    self.owed_evictions.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
     }
@@ -620,6 +694,9 @@ impl RtcTransport {
     /// notification has actually been accepted.
     pub(super) fn pending_evictions(&self) -> Vec<RtcPeerId> {
         let mut out = Vec::new();
+        if self.owed_evictions.load(Ordering::Acquire) == 0 {
+            return out;
+        }
         for entry in self.slots.iter() {
             let marked = entry.pending_eviction.load(Ordering::Acquire);
             if marked > 0 {
@@ -645,12 +722,15 @@ impl RtcTransport {
     /// stale success.
     pub(super) fn clear_pending_eviction(&self, id: RtcPeerId) {
         if let Some(slot) = self.slots.get(&id.slot) {
-            let _ = slot.pending_eviction.compare_exchange(
+            let cleared = slot.pending_eviction.compare_exchange(
                 u64::from(id.generation) + 1,
                 0,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
+            if cleared.is_ok() {
+                self.owed_evictions.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 
@@ -725,6 +805,28 @@ mod tests {
             ..RtcConfig::new()
         };
         RtcTransport::new(&config, Arc::new(RtcStats::default()))
+    }
+
+    /// A reliable packet the scheduler already accepted goes past the
+    /// reservation, to a bound of its own. Nothing else does.
+    #[test]
+    fn only_an_owed_packet_that_must_arrive_queues_past_the_reservation() {
+        let t = transport(2, 1 << 20, 1024);
+        let id = t.open_peer().expect("a slot");
+        let mut packet = [0u8; net_wire::protocol::HEADER_SIZE];
+        packet[..2].copy_from_slice(&net_wire::protocol::MAGIC.to_le_bytes());
+        let plain = packet;
+        packet[3] = net_wire::protocol::PacketFlags::RELIABLE.bits();
+        assert!(t.submit(&packet, id).is_ok());
+        assert!(t.submit(&packet, id).is_ok());
+
+        assert_eq!(t.submit(&packet, id), Err(RtcSubmitError::QueueFull));
+        assert_eq!(t.submit_owed(&plain, id), Err(RtcSubmitError::QueueFull));
+        t.publish_buffered(id.slot, 1 << 20);
+        for _ in 2..2 * OWED_FACTOR {
+            assert_eq!(t.submit_owed(&packet, id), Ok(()));
+        }
+        assert_eq!(t.submit_owed(&packet, id), Err(RtcSubmitError::QueueFull));
     }
 
     #[test]

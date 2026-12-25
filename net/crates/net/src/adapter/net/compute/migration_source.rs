@@ -77,7 +77,7 @@ struct HandedOver {
 /// How long a source can answer a repeated cutover for. Longer than an
 /// orchestrator repeats it by default, and short enough that what it holds
 /// (up to 64 MiB of events) does not linger.
-const HANDED_OVER_TTL: Duration = Duration::from_secs(600);
+pub(crate) const HANDED_OVER_TTL: Duration = Duration::from_secs(600);
 
 /// The source's answer to a cutover.
 #[derive(Debug, Clone)]
@@ -387,6 +387,12 @@ impl MigrationSourceHandler {
         })
     }
 
+    /// Free the final events of the migrations handed over at least `age` ago.
+    /// To be called now and then: a node may never migrate another daemon.
+    pub(crate) fn forget_handovers(&self, age: Duration) {
+        self.handed_over.retain(|_, done| done.at.elapsed() < age);
+    }
+
     /// Whether the daemon is live here with no migration under way.
     pub fn runs_here(&self, daemon_origin: u64) -> bool {
         self.daemon_registry.contains(daemon_origin) && !self.is_migrating(daemon_origin)
@@ -452,8 +458,6 @@ impl MigrationSourceHandler {
         drop(entry);
 
         // A repeated cutover is answered from this.
-        self.handed_over
-            .retain(|_, done| done.at.elapsed() < HANDED_OVER_TTL);
         if let Some(entry) = self.migrations.get(&daemon_origin) {
             let mut state = entry.lock();
             let done = HandedOver {
@@ -771,5 +775,22 @@ mod tests {
             "cleanup for an origin with no migration record must not unregister the local daemon",
         );
         assert!(!handler.is_migrating(origin));
+    }
+
+    /// The final events of a daemon that has gone are freed once no
+    /// orchestrator asks for them, without another migration from here.
+    #[test]
+    fn a_handover_is_forgotten_in_time() {
+        let (reg, origin) = setup();
+        let handler = MigrationSourceHandler::new(reg.clone());
+        handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+        reg.deliver(origin, &make_event(0xA, 1)).unwrap();
+        handler.on_cutover(origin, true).unwrap();
+        handler.cleanup(origin).unwrap();
+
+        handler.forget_handovers(HANDED_OVER_TTL);
+        assert_eq!(handler.handed_over(origin).unwrap().final_events.len(), 1);
+        handler.forget_handovers(Duration::ZERO);
+        assert!(handler.handed_over.is_empty());
     }
 }

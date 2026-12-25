@@ -115,6 +115,18 @@ def test_default_retryable_retries_timeout_and_transport() -> None:
     assert default_retryable(_err("RpcTransportError", "x")) is True
 
 
+def test_default_retryable_skips_an_error_whose_handler_ran() -> None:
+    """Only the reply was lost, and a retry runs the handler again. It still
+    says something about the provider's health."""
+    err = _err("RpcServerError", "nrpc:server_error: status=0x0006 message=x")
+    assert default_retryable(err) is True
+    err.handler_ran = False
+    assert default_retryable(err) is True
+    err.handler_ran = True
+    assert default_retryable(err) is False
+    assert default_breaker_failure(err) is True
+
+
 def test_default_retryable_server_error_status_classification() -> None:
     # Internal (0x0006), Backpressure (0x0004), server-Timeout (0x0003) → retry.
     # Both legacy (`status 0x...`) and canonical (`status=0x...`)
@@ -364,6 +376,51 @@ def test_hedge_does_not_wait_for_a_slow_primary() -> None:
         assert time.monotonic() - started < 5
     finally:
         release.set()
+
+
+def test_hedge_cancels_the_calls_that_lost_and_only_those() -> None:
+    """Failure-mode audit issue 132: a losing call ran to its end."""
+    given: dict = {}
+    lost = threading.Event()
+
+    class _Raw:
+        def call(self, target, service, request, opts):
+            cancel = opts["cancel"]
+            given[target] = opts
+            if target == 3:
+                return b'"fast"'
+            if target == 2:
+                raise RuntimeError("down")
+            while not cancel.is_cancelled():
+                time.sleep(0.002)
+            lost.set()
+            raise RuntimeError("cancelled")
+
+    typed = TypedMeshRpc(_Raw())
+    policy = HedgePolicy(delay_ms=10, hedges=3)
+    assert typed.call_with_hedge_to([1, 2, 3, 4], "s", {}, policy, {"deadline_ms": 9}) == "fast"
+    assert lost.wait(5), "the call still out is cancelled"
+    assert set(given) == {1, 2, 3}
+    assert all(opts["deadline_ms"] == 9 for opts in given.values())
+    assert not given[2]["cancel"].is_cancelled()
+    assert not given[3]["cancel"].is_cancelled()
+
+
+def test_hedge_leaves_the_callers_own_cancel_alone() -> None:
+    given = []
+
+    class _Raw:
+        def call(self, target, service, request, opts):
+            given.append(opts)
+            if target == 1:
+                time.sleep(0.2)
+            return b"1"
+
+    typed = TypedMeshRpc(_Raw())
+    opts = {"cancel": Cancellable()}
+    typed.call_with_hedge_to([1, 2], "s", {}, HedgePolicy(delay_ms=5), opts)
+    assert given == [opts, opts]
+    assert not opts["cancel"].is_cancelled()
 
 
 def test_hedge_all_failing_surfaces_primary_error_deterministically() -> None:

@@ -15,6 +15,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   classifyError,
+  handlerRan,
   RpcCancelledError,
   RpcCodecError,
   RpcError,
@@ -224,9 +225,28 @@ describe('defaultRetryable', () => {
     expect(defaultRetryable(42)).toBe(false)
   })
 
+  // The handler ran and only its reply was lost: a retry runs it again. It
+  // still says something about the provider's health.
+  it('refuses an error whose handler ran, which still counts for the breaker', () => {
+    const message = 'nrpc:server_error: status=0x0006 message=x'
+    const raw = Object.assign(new Error(message), {
+      cause: new Error('nrpc-handler-ran'),
+    })
+    const typed = classifyError(raw) as RpcServerError
+    expect(typed.handlerRan).toBe(true)
+    expect(typed.message).toBe(message)
+    expect('handlerRan' in new RpcServerError(message)).toBe(false)
+    for (const err of [raw, typed]) {
+      expect(handlerRan(err)).toBe(true)
+      expect(defaultRetryable(err)).toBe(false)
+      expect(defaultBreakerFailure(err)).toBe(true)
+    }
+    const other = Object.assign(new Error(message), { cause: new Error('x') })
+    expect(handlerRan(other)).toBe(false)
+    expect(defaultRetryable(other)).toBe(true)
+  })
+
   it('defaultBreakerFailure has the same shape as defaultRetryable', () => {
-    // The Rust SDK defines default_breaker_failure as an alias of
-    // default_retryable; pin the same delegation here.
     const cases: Array<[Error, boolean]> = [
       [new RpcNoRouteError('x'), false],
       [new RpcTimeoutError('x'), true],
@@ -578,6 +598,50 @@ describe('HedgePolicy', () => {
         throw new Error(`failed ${target}`)
       }),
     ).rejects.toThrow('failed 1')
+  })
+
+  // Failure-mode audit issue 132: a losing call was left to run to its end.
+  it('cancels the calls that lost, and only those', async () => {
+    const cancelled: bigint[] = []
+    const passed: unknown[] = []
+    let next = 100n
+    const lost: Array<(err: Error) => void> = []
+    const raw = {
+      reserveCancelToken: () => next++,
+      cancelCall: (token: bigint) => {
+        cancelled.push(token)
+        for (const reject of lost) reject(new Error('nrpc:cancelled: lost'))
+      },
+      call: (
+        target: bigint,
+        _service: string,
+        _req: Buffer,
+        opts?: { cancelToken?: bigint; deadlineMs?: number },
+      ) => {
+        passed.push(opts)
+        if (target === 3n) return Promise.resolve(Buffer.from('"fast"'))
+        if (target === 2n) return Promise.reject(new Error('nrpc:timeout: x'))
+        return new Promise<Buffer>((_, reject) => lost.push(reject))
+      },
+    }
+    const typed = new TypedMeshRpc(raw as unknown as RawMeshRpc)
+    const policy = new HedgePolicy({ hedges: 3, delayMs: 5 })
+    const targets = [1n, 2n, 3n, 4n]
+    const opts = { deadlineMs: 900 }
+    expect(await typed.callWithHedgeTo(targets, 's', {}, opts, policy)).toBe(
+      'fast',
+    )
+    // 100 is still out, 101 has failed, 102 answered, 103 never started.
+    expect(cancelled).toEqual([100n])
+    expect(passed).toEqual([100n, 101n, 102n].map((cancelToken) => ({ ...opts, cancelToken })))
+
+    // The caller's own token is left alone.
+    cancelled.length = 0
+    passed.length = 0
+    const own = { cancelToken: 7n }
+    await typed.callWithHedgeTo([1n, 3n], 's', {}, own, policy)
+    expect(passed).toEqual([own, own])
+    expect(cancelled).toEqual([])
   })
 
   it('clamps hedges and delayMs to >= 0', () => {

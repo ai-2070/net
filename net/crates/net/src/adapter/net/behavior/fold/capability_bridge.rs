@@ -2032,6 +2032,16 @@ pub fn filter_by_predicate(
     predicate: &super::super::predicate::Predicate,
 ) -> Vec<(NodeId, super::super::capability::CapabilitySet)> {
     let publishers: Vec<NodeId> = fold.with_state(|state| state.by_node.keys().copied().collect());
+    filter_publishers_by_predicate(fold, publishers, predicate)
+}
+
+/// [`filter_by_predicate`] over `publishers` only, for a caller that can say
+/// from an index which ones matter: each costs building its whole set.
+pub(crate) fn filter_publishers_by_predicate(
+    fold: &Fold<CapabilityFold>,
+    publishers: impl IntoIterator<Item = NodeId>,
+    predicate: &super::super::predicate::Predicate,
+) -> Vec<(NodeId, super::super::capability::CapabilitySet)> {
     let mut out = Vec::new();
     for node_id in publishers {
         // A publisher evicted between the two reads synthesizes the empty

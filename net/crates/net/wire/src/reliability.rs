@@ -674,6 +674,36 @@ impl UnackedPacket {
     }
 }
 
+/// A packet that a NACK named and that was sent again for it, but that may
+/// only have been overtaken: the congestion window is not cut for it yet.
+#[derive(Debug, Clone, Copy)]
+struct Suspect {
+    seq: u64,
+    bytes: u64,
+    /// When it was sent first, and when it was reported missing.
+    sent_at: Instant,
+    reported_at: Instant,
+}
+
+/// How many of the sequences above `seq` lie in `ranges`.
+fn received_above(seq: u64, ranges: &[(u64, u64)]) -> u64 {
+    ranges
+        .iter()
+        .map(|&(start, end)| end.saturating_sub(start.max(seq.saturating_add(1))))
+        .fold(0, u64::saturating_add)
+}
+
+/// How many of the sequences above `seq` a NACK shows to have arrived: those
+/// it does not name, up to one behind the last that it names.
+fn shown_received_above(seq: u64, nack: &NackPayload) -> u64 {
+    let named = 64 - nack.missing_bitmap.leading_zeros();
+    let arrived = (0..named)
+        .filter(|bit| nack.missing_bitmap & (1 << bit) == 0)
+        .filter(|&bit| nack.next_expected.saturating_add(1 + u64::from(bit)) > seq)
+        .count();
+    arrived as u64 + 1
+}
+
 /// What the packets of one acknowledgement say about the path.
 #[derive(Default)]
 struct Acknowledged {
@@ -806,6 +836,9 @@ pub struct ReliableStream {
     /// they add: a hole not resent yet, or a resend that is overdue.
     /// Cleared (`None`) once a cumulative ack advances past `r`.
     recover: Option<u64>,
+    /// Packets resent for a NACK whose loss is not certain. See
+    /// [`Self::settle_suspects`].
+    suspects: Vec<Suspect>,
     /// When [`ReliabilityMode::take_backed_off`] last returned packets;
     /// it returns nothing again until one RTO has passed.
     last_backed_off_resend: Option<Instant>,
@@ -860,6 +893,12 @@ impl ReliableStream {
     /// session's first acknowledgement, and a lost packet with others behind
     /// it does not wait for it: the receiver asks for that one.
     pub const UNKNOWN_PATH_RTO: Duration = Duration::from_millis(300);
+
+    /// The RTO stays above the smoothed round trip by at least this and an
+    /// eighth of that round trip. The measured variance of a steady path goes
+    /// to nearly nothing, and then a small step in the delay would time out
+    /// everything in flight.
+    const LEAST_RTO_MARGIN: Duration = Duration::from_millis(25);
 
     /// Upper bound on the adaptive RTO (H-5). Caps how long a genuinely
     /// lost packet waits before the timeout backstop resends it.
@@ -985,6 +1024,7 @@ impl ReliableStream {
             srtt: None,
             rttvar: Duration::ZERO,
             recover: None,
+            suspects: Vec::new(),
             last_backed_off_resend: None,
             ack_frontier: None,
             abandoned_seq: None,
@@ -1023,6 +1063,50 @@ impl ReliableStream {
     /// How many lost resends of one packet are repeated because the receiver
     /// reports it missing still. After that only the timeout repeats it.
     const MAX_REPORTED_RESENDS: u8 = 4;
+
+    /// A missing packet is lost, and not just overtaken, once this many sent
+    /// after it have arrived, as for TCP and QUIC. Otherwise the answer takes
+    /// until [`Self::soonest_repair`].
+    const REORDER_PACKETS: u64 = 3;
+
+    /// How soon after a packet was reported missing an acknowledgement of it
+    /// can be that of its resend: the shortest round trip of the path. One
+    /// that comes sooner is of the packet as first sent, which was therefore
+    /// overtaken and not lost.
+    fn soonest_repair(&self) -> Duration {
+        self.share.path().least_round_trip().unwrap_or(self.rto)
+    }
+
+    /// Cut the congestion window for the suspects that turn out to be lost,
+    /// and forget those that `arrived`. Before the acknowledged packets are
+    /// accounted for, or the cut would come after the growth.
+    ///
+    /// The resend does not wait for this. It costs one packet if it was not
+    /// needed, while the window takes many round trips to grow back.
+    fn settle_suspects(&mut self, now: Instant, arrived: impl Fn(u64) -> bool) {
+        if self.suspects.is_empty() {
+            return;
+        }
+        let soonest_repair = self.soonest_repair();
+        let sacked = &self.last_sacked;
+        let mut newest_lost = None;
+        let mut lost = 0;
+        self.suspects.retain(|suspect| {
+            let late = now.duration_since(suspect.reported_at) >= soonest_repair;
+            if !late && arrived(suspect.seq) {
+                return false;
+            }
+            let is_lost = late || received_above(suspect.seq, sacked) >= Self::REORDER_PACKETS;
+            if is_lost {
+                lost += suspect.bytes;
+                newest_lost = newest_lost.max(Some(suspect.sent_at));
+            }
+            !is_lost
+        });
+        if let Some(sent_at) = newest_lost {
+            self.share.cut(Loss::Packet, lost, sent_at, now);
+        }
+    }
 
     /// Packets this stream owns a retransmit slot for: registered and
     /// unacknowledged, plus admitted and not registered yet.
@@ -1093,7 +1177,8 @@ impl ReliableStream {
     /// Fold an RTT sample into the smoothed estimate and recompute the
     /// RTO (RFC 6298). Called from `on_ack` for non-retransmitted
     /// packets only (Karn's algorithm — a retransmitted packet's ack is
-    /// ambiguous). The RTO is clamped to [`Self::MIN_RTO`, `Self::MAX_RTO`].
+    /// ambiguous). The variance term is at least
+    /// [`Self::LEAST_RTO_MARGIN`] and `SRTT / 8`. The RTO is clamped to [`Self::MIN_RTO`, `Self::MAX_RTO`].
     fn update_rto(&mut self, rtt: Duration) {
         match self.srtt {
             None => {
@@ -1109,7 +1194,8 @@ impl ReliableStream {
             }
         }
         let srtt = self.srtt.unwrap_or(rtt);
-        self.rto = (srtt + self.rttvar * 4).clamp(Self::MIN_RTO, Self::MAX_RTO);
+        let margin = (self.rttvar * 4).max(Self::LEAST_RTO_MARGIN + srtt / 8);
+        self.rto = (srtt + margin).clamp(Self::MIN_RTO, Self::MAX_RTO);
         self.backoff = 0;
         self.share.path().measure(self.rto);
     }
@@ -1536,6 +1622,7 @@ impl ReliabilityMode for ReliableStream {
         // gap moves forward each NACK is a new loss: without this, all those
         // packets were sent again for each one.
         let now = SystemClock::now();
+        self.settle_suspects(now, |seq| seq < nack.next_expected);
         let round_trip = self.srtt.unwrap_or(self.rto);
         let backoff = self.backoff.saturating_add(1);
         let mut newest_lost = None;
@@ -1588,8 +1675,19 @@ impl ReliabilityMode for ReliableStream {
                     unacked.resends_lost += u8::from(was_resent && !new_loss);
                     unacked.lost = true;
                     self.share.lose(unacked.bytes);
-                    lost += unacked.bytes;
-                    newest_lost = newest_lost.max(Some(unacked.sent_at));
+                    let behind = received_above(missing_seq, &self.last_sacked)
+                        .max(shown_received_above(missing_seq, nack));
+                    if was_resent || behind >= Self::REORDER_PACKETS {
+                        lost += unacked.bytes;
+                        newest_lost = newest_lost.max(Some(unacked.sent_at));
+                    } else {
+                        self.suspects.push(Suspect {
+                            seq: missing_seq,
+                            bytes: unacked.bytes,
+                            sent_at: unacked.sent_at,
+                            reported_at: now,
+                        });
+                    }
                     unacked.backoff = unacked.backoff.max(backoff);
                 }
                 break;
@@ -1615,9 +1713,12 @@ impl ReliabilityMode for ReliableStream {
 
     fn take_backed_off(&mut self) -> Vec<Arc<RetransmitDescriptor>> {
         let now = SystemClock::now();
-        if self.last_backed_off_resend.is_some_and(|at| {
-            now.duration_since(at) < Self::retransmit_timeout(self.rto, self.backoff)
-        }) {
+        let wait =
+            Self::retransmit_timeout(self.rto, self.backoff).max(self.share.path().least_timeout());
+        if self
+            .last_backed_off_resend
+            .is_some_and(|at| now.duration_since(at) < wait)
+        {
             return Vec::new();
         }
         let max_retries = self.max_retries;
@@ -1637,7 +1738,9 @@ impl ReliabilityMode for ReliableStream {
 
     fn get_timed_out(&mut self) -> Vec<Arc<RetransmitDescriptor>> {
         let now = SystemClock::now();
+        self.settle_suspects(now, |_| false);
         let rto = self.rto;
+        let least = self.share.path().least_timeout();
         let max_retries = self.max_retries;
         let mut newest_lost = None;
         let mut lost = 0;
@@ -1661,7 +1764,7 @@ impl ReliabilityMode for ReliableStream {
         self.pending.retain_mut(|unacked| {
             if !unacked.lost
                 && now.duration_since(unacked.sent_at)
-                    > Self::retransmit_timeout(rto, unacked.backoff)
+                    > Self::retransmit_timeout(rto, unacked.backoff).max(least)
             {
                 if unacked.retries < max_retries {
                     unacked.lost = true;
@@ -1723,6 +1826,7 @@ impl ReliabilityMode for ReliableStream {
         self.send_abandoned = false;
         self.abandoned_seq = None;
         self.recover = None;
+        self.suspects.clear();
         self.last_sacked.clear();
         self.last_backed_off_resend = None;
         self.backoff = 0;
@@ -1760,6 +1864,7 @@ impl ReliabilityMode for ReliableStream {
         // freshest such sample wins because we walk front-to-
         // back — same direction `retain` did pre-fix.
         let now = SystemClock::now();
+        self.settle_suspects(now, |seq| seq < ack_seq);
         // The positive receipt, recorded whether or not anything was
         // still in the window to prune: the receiver reported
         // contiguous receipt below `ack_seq`. A descriptor registered
@@ -1846,6 +1951,7 @@ impl ReliabilityMode for ReliableStream {
         // loss the window holds ONLY the genuinely missing packets,
         // so `get_timed_out` resends O(lost), not O(window).
         let now = SystemClock::now();
+        self.settle_suspects(now, |seq| ranges.iter().any(|&(s, e)| seq >= s && seq < e));
         let mut said = Acknowledged::default();
         self.pending.retain(|unacked| {
             let seq = unacked.seq();
@@ -2305,10 +2411,23 @@ mod tests {
         // A huge RTT estimate caps at MAX_RTO.
         s.update_rto(Duration::from_secs(10));
         assert_eq!(s.rto, ReliableStream::MAX_RTO, "RTO capped at MAX");
-        // A fresh stream with a tiny RTT floors at MIN_RTO.
+        // A fresh stream with a tiny RTT keeps the least margin.
         let mut s2 = ReliableStream::with_settings(Duration::from_millis(50), 32, 3);
         s2.update_rto(Duration::from_micros(1));
-        assert_eq!(s2.rto, ReliableStream::MIN_RTO, "tiny RTT floored at MIN");
+        assert!(s2.rto >= ReliableStream::LEAST_RTO_MARGIN, "{:?}", s2.rto);
+        assert!(s2.rto < ReliableStream::LEAST_RTO_MARGIN + Duration::from_millis(1));
+    }
+
+    /// On a path that never varies, a step in the delay is not a loss.
+    #[test]
+    fn a_steady_path_keeps_a_margin_for_a_delay_step() {
+        let ms = Duration::from_millis;
+        for (steady, step) in [(1, 20), (100, 30), (400, 60)] {
+            let mut s = ReliableStream::new();
+            (0..64).for_each(|_| s.update_rto(ms(steady)));
+            assert!(s.rttvar < ms(1), "precondition: {:?}", s.rttvar);
+            assert!(s.rto > ms(steady + step), "{steady} ms: {:?}", s.rto);
+        }
     }
 
     #[test]
@@ -2460,6 +2579,31 @@ mod tests {
         assert!(s.pending.iter().all(|u| u.retries <= 2));
     }
 
+    /// A carrier that repairs its own losses is only ever late, so its
+    /// packets are not sent again after an ordinary timeout. One that the
+    /// receiver reports missing is.
+    #[test]
+    fn a_reliable_carrier_is_given_time_before_a_resend() {
+        let path = Arc::new(Path::default());
+        path.set_reliable_carrier(true);
+        let mut s = ReliableStream::new();
+        s.join_path(&path);
+        s.set_rto(Duration::from_millis(5));
+        s.on_send(full_packet(0));
+        s.on_send(full_packet(1));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(s.get_timed_out().is_empty());
+        let nack = NackPayload {
+            next_expected: 0,
+            missing_bitmap: 0,
+        };
+        assert_eq!(s.on_nack(&nack).len(), 1, "the receiver knows better");
+
+        path.set_reliable_carrier(false);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(s.get_timed_out().len(), 2);
+    }
+
     /// The oldest packet goes out again whatever the window says, or a stream
     /// could wait for room that only its own acknowledgements would make.
     #[test]
@@ -2494,16 +2638,23 @@ mod tests {
         for seq in 0..10u64 {
             s.on_send(descriptor(seq, Bytes::from_static(b"x")));
         }
+        s.share
+            .path()
+            .set_least_round_trip(Duration::from_millis(5));
         let window = |s: &ReliableStream| s.share.path().window();
         let window0 = window(&s);
         let nack = NackPayload {
             next_expected: 3,
             missing_bitmap: 0,
         };
-        // First NACK for the gap at seq 3 → one retransmit + one window cut.
+        // First NACK for the gap at seq 3 → one retransmit, and one window
+        // cut once it is clear that seq 3 was not just overtaken.
         assert_eq!(s.on_nack(&nack).len(), 1, "first NACK retransmits seq 3");
+        assert_eq!(window(&s), window0);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(s.on_nack(&nack).is_empty());
         let window1 = window(&s);
-        assert_eq!(window1, window0 / 8 * 7, "first NACK cuts the window");
+        assert_eq!(window1, window0 / 8 * 7, "the loss cuts the window");
         // A flood of identical NACKs → all ignored.
         for _ in 0..5 {
             assert!(
@@ -2524,7 +2675,63 @@ mod tests {
             missing_bitmap: 0,
         };
         assert_eq!(s.on_nack(&nack2).len(), 1, "a new gap reacts");
+        std::thread::sleep(Duration::from_millis(10));
+        s.on_ack(11);
         assert!(window(&s) < window1, "a loss after the cut cuts it again");
+    }
+
+    /// Packets that overtake each other are not lost: the NACK gets a resend,
+    /// and the window stays. Three later arrivals, or time, say otherwise.
+    #[test]
+    fn an_overtaken_packet_does_not_cut_the_window() {
+        let stream = || {
+            let mut s = ReliableStream::with_settings(Duration::from_secs(2), 1000, 3);
+            (0..10).for_each(|seq| s.on_send(descriptor(seq, Bytes::from_static(b"x"))));
+            // The path is long: what is acknowledged now was sent a while ago.
+            let round_trip = Duration::from_secs(8);
+            s.pending.iter_mut().for_each(|p| p.sent_at -= round_trip);
+            s.share.path().set_least_round_trip(round_trip);
+            s
+        };
+        let cut = |s: &ReliableStream| s.share.path().window() < crate::path::INITIAL_WINDOW_BYTES;
+        let nack = |missing_bitmap| NackPayload {
+            next_expected: 3,
+            missing_bitmap,
+        };
+
+        // 4 overtook 3, and 3 arrives right after, by itself or in a range.
+        let mut s = stream();
+        assert_eq!(s.on_nack(&nack(0)).len(), 1);
+        s.on_ack_ranges(3, &[(4, 6)]);
+        s.on_ack(6);
+        assert!(!cut(&s) && s.suspects.is_empty());
+        let mut s = stream();
+        assert_eq!(s.on_nack(&nack(1)).len(), 2);
+        s.on_ack_ranges(3, &[(4, 10)]);
+        assert_eq!(s.suspects.len(), 0, "4 arrived, and 3 is lost");
+        assert!(cut(&s));
+
+        // Three later ones arrived: by the ranges, or by the NACK itself.
+        let mut s = stream();
+        s.on_nack(&nack(0));
+        s.on_ack_ranges(3, &[(4, 6)]);
+        assert!(!cut(&s), "only two");
+        s.on_ack_ranges(3, &[(4, 7)]);
+        assert!(cut(&s));
+        let mut s = stream();
+        assert_eq!(s.on_nack(&nack(1 << 2)).len(), 2);
+        assert!(cut(&s), "4, 5 and one behind 6");
+
+        // A lone loss is one too: the acknowledgement took a round trip after
+        // the report, so it is of the resend. However short the path is.
+        for round_trip in [Duration::from_micros(80), Duration::from_millis(40)] {
+            let mut s = stream();
+            s.share.path().set_least_round_trip(round_trip);
+            s.on_nack(&nack(0));
+            s.suspects[0].reported_at -= round_trip;
+            s.on_ack(10);
+            assert!(cut(&s) && s.suspects.is_empty(), "{round_trip:?}");
+        }
     }
 
     /// The receiver catches up packet by packet, and each NACK on the way
@@ -3606,7 +3813,9 @@ mod tests {
             1,
             "only the genuinely missing head stays tracked"
         );
-        std::thread::sleep(rto * 2);
+        // The acknowledgement was a sample of the round trip, so the RTO is
+        // no longer the one above.
+        std::thread::sleep(s.rto * 2);
         let resent = s.get_timed_out();
         assert_eq!(resent.len(), 1, "RTO resends O(lost), not O(window)");
         assert_eq!(resent[0].seq, 0);

@@ -479,13 +479,14 @@ Stack them: `breaker.call(() => callWithRetry(...))` is the typical "give up fas
 | `Timeout` | ✅ | transient |
 | `Transport(_)` | ✅ | transient |
 | `ServerError { status }` where status ∈ {`Internal`, `Backpressure`, `Timeout`} | ✅ | server-side transient |
+| any `ServerError` with the header `nrpc-handler-ran` (TS `err.handlerRan`, Python `err.handler_ran`) | ❌ | the handler ran and only its (large) reply was lost; a retry runs it again |
 | `NoRoute` | ❌ | nobody serves it; retrying the same instant won't change that |
 | `Codec { .. }` | ❌ | caller-fixable local bug (wrong codec, schema drift) |
 | `ServerError` for `Application` / `NotFound` / `Unauthorized` / `UnknownVersion` | ❌ | terminal or caller-fixable |
 | `CapabilityDenied { .. }` | ❌ | the target's signed policy denies you; only a new announcement changes it |
 | `Cancelled` | ❌ | you asked it to stop |
 
-Override with `RetryPolicy::with_retryable(|e| ...)` when you genuinely want a different classification (e.g. retry a specific application status). **`opts.raw.deadline` is an absolute `Instant` and does not advance across retries** — total wall-clock is bounded by the initial deadline plus the sum of backoffs, so a tight deadline silently caps `max_attempts`.
+Override with `RetryPolicy::with_retryable(|e| ...)` when you genuinely want a different classification (e.g. retry a specific application status). **`opts.raw.deadline` is an absolute `Instant` and does not advance across retries** — it bounds all attempts and backoffs together, and no attempt starts once it has passed, so a tight deadline silently caps `max_attempts`.
 
 **Don't** wrap `call_with_retry` around itself. **Don't** retry `codec_*` errors — they're caller bugs, not transient. **Don't** install a breaker that opens on `no_route` alone — `no_route` fires before any handshake, so a flapping breaker on it just blocks legitimate retries.
 

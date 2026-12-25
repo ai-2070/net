@@ -11,8 +11,9 @@
 //! **Requests run concurrently.** Hosts call several tools at once, so a slow
 //! invoke must not hold up the others, and responses go out as they are ready,
 //! in any order: the host matches them by id. They share the one serve task,
-//! at most 64 (`MAX_IN_FLIGHT`) at a time. `notifications/cancelled` stops the
-//! request it names, and that request is then not answered.
+//! at most 64 (`MAX_IN_FLIGHT`) at a time; more wait their turn while the shim
+//! goes on reading. `notifications/cancelled` stops the request it names,
+//! waiting or not, and that request is then not answered.
 //!
 //! The shim holds no mesh identity or socket — everything mesh-facing is the
 //! gateway's job (doctrine #4). It is transport-generic over any
@@ -52,9 +53,13 @@ const DEFAULT_PIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// stay well below one per pin per poll (every five seconds by default).
 const CATALOG_CHECK_EVERY_POLLS: u32 = 5;
 
-/// The most requests answered at once. At the limit the shim stops reading,
-/// so further requests wait in the host's pipe.
+/// The most requests answered at once. Further ones are read and wait their
+/// turn, so that a cancel sent after them still takes effect.
 const MAX_IN_FLIGHT: usize = 64;
+
+/// The most requests waiting their turn. Past it the shim stops reading, and
+/// the rest wait in the host's pipe.
+const MAX_WAITING: usize = 1_024;
 
 /// Max approved pins described concurrently when building the promoted-tool
 /// list, so a `tools/list` bounds its latency to the slowest single describe
@@ -206,15 +211,17 @@ impl<G: CapabilityGateway> Shim<G> {
         // next one starts (the first poll starts one).
         let mut catalog_check = None;
         let mut polls_to_check: u32 = 0;
-        // The requests being answered, and how to cancel each. The key tells
-        // apart requests a host gave the same id.
+        // The requests being answered or waiting for a slot (handed out in the
+        // order they came), and how to cancel each. The key tells apart
+        // requests a host gave the same id.
+        let slots = tokio::sync::Semaphore::new(MAX_IN_FLIGHT);
         let mut in_flight = FuturesUnordered::new();
         let mut cancels: Vec<(u64, RequestId, AbortHandle)> = Vec::new();
         let mut next_key: u64 = 0;
 
         let ended = loop {
             tokio::select! {
-                line = lines.next_line(), if in_flight.len() < MAX_IN_FLIGHT => {
+                line = lines.next_line(), if in_flight.len() < MAX_IN_FLIGHT + MAX_WAITING => {
                     let line = match line {
                         Ok(Some(line)) => line,
                         Ok(None) => break Ok(()), // EOF
@@ -236,9 +243,11 @@ impl<G: CapabilityGateway> Shim<G> {
                             next_key += 1;
                             let (cancel, registration) = AbortHandle::new_pair();
                             cancels.push((key, id.clone(), cancel));
-                            let shim = &self;
-                            let answer =
-                                async move { shim.handle_request(id, &method, params).await };
+                            let (shim, slots) = (&self, &slots);
+                            let answer = async move {
+                                let _slot = slots.acquire().await;
+                                shim.handle_request(id, &method, params).await
+                            };
                             let answer = Abortable::new(answer, registration);
                             in_flight.push(async move { (key, answer.await.ok()) });
                         }
@@ -1569,7 +1578,7 @@ mod tests {
         assert_eq!(host.close().await, [2]);
     }
 
-    /// At the limit the shim stops reading; the rest wait and are answered.
+    /// Requests past the limit wait and are answered.
     #[tokio::test]
     async fn requests_past_the_limit_wait_their_turn() {
         let mut host = Host::start();
@@ -1584,6 +1593,37 @@ mod tests {
         let mut ids = host.close().await;
         ids.sort_unstable();
         assert_eq!(ids, (0..total as i64).collect::<Vec<_>>());
+    }
+
+    /// Failure-mode audit issue 219: with every slot taken a cancel is still
+    /// read, and stops a running call as well as one waiting for a slot.
+    #[tokio::test]
+    async fn a_cancel_is_read_with_every_slot_taken() {
+        let mut host = Host::start();
+        let total = MAX_IN_FLIGHT + 2;
+        for id in 0..total {
+            host.echo(id as i64, "slow").await;
+        }
+        host.until_waiting(MAX_IN_FLIGHT).await;
+        for id in [MAX_IN_FLIGHT, 0] {
+            let params = json!({ "requestId": id });
+            host.send(json!({ "jsonrpc": "2.0", "method": method::CANCELLED, "params": params }))
+                .await;
+        }
+        // The slot of call 0 goes to the last one, not to the cancelled one.
+        let last_ran = async {
+            while host.gateway.invoke_calls.load(Ordering::SeqCst) != MAX_IN_FLIGHT + 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let last_ran = tokio::time::timeout(Duration::from_secs(5), last_ran).await;
+        last_ran.expect("the cancel frees a slot");
+        host.gateway.slow.add_permits(total);
+        let mut ids = host.close().await;
+        ids.sort_unstable();
+        let mut expected: Vec<i64> = (1..total as i64).collect();
+        expected.retain(|id| *id != MAX_IN_FLIGHT as i64);
+        assert_eq!(ids, expected);
     }
 
     // --- Phase 3: persistent pin store ------------------------------------

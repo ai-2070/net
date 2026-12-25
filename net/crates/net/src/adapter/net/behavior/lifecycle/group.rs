@@ -28,7 +28,7 @@
 //!   Errors surface per-replica via [`LifecycleGroupError`];
 //!   partially-started handles drop cleanly via their RAII
 //!   `Drop` impl.
-//! - [`LifecycleGroup::stop`] — `stop()` each handle in order
+//! - [`LifecycleGroup::stop`] — `stop()` each handle, all at once
 //!   and await teardown.
 //! - [`LifecycleGroup::replica_keypair`] — derive the
 //!   deterministic per-replica `EntityKeypair` via
@@ -505,36 +505,46 @@ impl<L: LifecycleDaemon> LifecycleGroup<L> {
     /// (`placements.len() == replicas.len()` when populated) is
     /// preserved.
     pub async fn remove_last(&mut self) -> Result<Arc<L>, LifecycleGroupError> {
-        if self.replicas.len() <= 1 {
+        let mut removed = self.remove_last_n(1).await?;
+        removed
+            .pop()
+            .ok_or_else(|| LifecycleGroupError::InvalidConfig("no replica removed".into()))
+    }
+
+    /// [`Self::remove_last`] for the last `count` replicas, which stop at the
+    /// same time. Returns them in declaration order.
+    ///
+    /// They have left the group before the first of them is waited for, so a
+    /// caller that gives up leaves a consistent group, and the rest of the
+    /// teardown runs in the background.
+    pub async fn remove_last_n(
+        &mut self,
+        count: usize,
+    ) -> Result<Vec<Arc<L>>, LifecycleGroupError> {
+        let current = self.replicas.len();
+        let Some(kept) = current.checked_sub(count).filter(|kept| *kept > 0) else {
             return Err(LifecycleGroupError::InvalidConfig(format!(
-                "cannot remove last replica below count 1 (current: {}); \
-                 call stop() to dismantle the whole group instead",
-                self.replicas.len()
+                "cannot remove last replica below count 1 (current: {current}, removing \
+                 {count}); call stop() to dismantle the whole group instead"
             )));
-        }
-        // `expect_used` lint guard: the `len <= 1` check above
-        // guarantees both pops succeed; suppress lint locally
-        // rather than fall back to `unwrap_or_else` panic shapes
-        // that would obscure the invariant.
-        #[allow(clippy::expect_used)]
-        let handle = self
-            .handles
-            .pop()
-            .expect("replica_count > 1 above; handles parallel to replicas");
-        handle.stop().await;
-        #[allow(clippy::expect_used)]
-        let replica = self
-            .replicas
-            .pop()
-            .expect("replica_count > 1 above; pop after handle.stop succeeded");
-        if !self.placements.is_empty() {
-            // Parallel-Vec invariant: when placements is
-            // populated, it tracks replicas 1-to-1. Pop the last
-            // so a subsequent `placement(replicas.len()-1)` still
-            // resolves.
-            self.placements.pop();
-        }
-        Ok(replica)
+        };
+        let removed = self.replicas.split_off(kept);
+        // By daemon and not by index: a replica that failed to start in
+        // `replace` has no handle.
+        let (stopping, handles) =
+            std::mem::take(&mut self.handles)
+                .into_iter()
+                .partition(|handle| {
+                    let daemon = Arc::as_ptr(handle.daemon()).cast::<()>();
+                    removed
+                        .iter()
+                        .any(|r| Arc::as_ptr(r).cast::<()>() == daemon)
+                });
+        self.handles = handles;
+        // Tracks the replicas 1-to-1 when populated.
+        self.placements.truncate(kept);
+        stop_all(stopping).await;
+        Ok(removed)
     }
 
     /// Borrow the underlying lifecycle handles. Operator
@@ -545,12 +555,10 @@ impl<L: LifecycleDaemon> LifecycleGroup<L> {
         &self.handles
     }
 
-    /// Stop every replica in declaration order and await the
-    /// teardown. Consumes the group.
+    /// Stop every replica, beginning in declaration order, and await the
+    /// teardown of all of them at once. Consumes the group.
     pub async fn stop(self) {
-        for h in self.handles {
-            h.stop().await;
-        }
+        stop_all(self.handles).await;
     }
 
     /// Surrender the group's parts to the caller. Used by
@@ -620,6 +628,11 @@ where
         }
     }
     Ok((replicas, handles))
+}
+
+/// Stop `handles` and await the teardown of all of them at once.
+async fn stop_all(handles: Vec<LifecycleHandle>) {
+    futures::future::join_all(handles.into_iter().map(LifecycleHandle::stop)).await;
 }
 
 #[cfg(test)]
@@ -1032,6 +1045,47 @@ mod tests {
         }
 
         group.stop().await;
+    }
+
+    /// Stopping one replica may take seconds, and a scale-down holds the
+    /// group's lock over it.
+    #[tokio::test]
+    async fn replicas_stop_at_the_same_time() {
+        /// Stops once all of a barrier's number are stopping.
+        struct StopsTogether(tokio::sync::Barrier);
+
+        struct Replica(Arc<StopsTogether>);
+
+        #[async_trait]
+        impl LifecycleDaemon for Replica {
+            fn name(&self) -> &str {
+                "together"
+            }
+            async fn on_start(self: Arc<Self>) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+            async fn on_stop(&self) {
+                self.0 .0.wait().await;
+            }
+        }
+
+        let barrier = || Arc::new(StopsTogether(tokio::sync::Barrier::new(2)));
+        let (first, last) = (barrier(), barrier());
+        let of = |idx| if idx < 2 { &first } else { &last };
+        let mut group =
+            LifecycleGroup::spawn(4, [0u8; 32], |idx| Arc::new(Replica(of(idx).clone())))
+                .await
+                .expect("spawn");
+        assert!(group.remove_last_n(4).await.is_err(), "one has to stay");
+
+        let limit = std::time::Duration::from_secs(5);
+        let removed = tokio::time::timeout(limit, group.remove_last_n(2)).await;
+        let removed = removed.expect("both stop").expect("remove");
+        assert!(removed.iter().all(|replica| Arc::ptr_eq(&replica.0, &last)));
+        assert_eq!((group.replica_count(), group.handles().len()), (2, 2));
+        tokio::time::timeout(limit, group.stop())
+            .await
+            .expect("both stop");
     }
 
     #[tokio::test]

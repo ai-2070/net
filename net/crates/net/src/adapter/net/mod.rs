@@ -342,8 +342,6 @@ pub use transport::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use crossbeam_queue::SegQueue;
-use dashmap::DashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex as TokioMutex;
@@ -484,8 +482,10 @@ mod routing {
     }
 }
 
-/// Shared inbound queue type
-type InboundQueues = Arc<DashMap<u16, SegQueue<StoredEvent>>>;
+/// Shared inbound queue type, bounded by
+/// [`NetAdapterConfig::inbound_queue_bytes`] and
+/// [`NetAdapterConfig::inbound_queue_events`].
+type InboundQueues = Arc<mesh::InboundQueue>;
 
 /// Rate limiter for the handshake responder loop.
 ///
@@ -787,9 +787,6 @@ pub struct NetAdapter {
     session_manager: SessionMgr,
     /// Inbound events per shard (for poll_shard)
     inbound: InboundQueues,
-    /// Raised after every received packet is processed, so a bus subscriber
-    /// waiting on [`Adapter::arrivals`] polls at once (perf audit 86).
-    arrivals: Arc<crate::adapter::ArrivalSignal>,
     /// Background tasks
     tasks: TokioMutex<Vec<JoinHandle<()>>>,
     /// Shutdown signal (flag for polling, Notify for waking blocked tasks)
@@ -821,11 +818,13 @@ impl NetAdapter {
 
         Ok(Self {
             session_manager: SessionMgr::new(config.session_timeout),
+            inbound: Arc::new(mesh::InboundQueue::new(
+                config.inbound_queue_bytes,
+                config.inbound_queue_events,
+            )),
             config,
             socket: None,
             session: None,
-            inbound: Arc::new(DashMap::new()),
-            arrivals: Arc::new(crate::adapter::ArrivalSignal::new()),
             tasks: TokioMutex::new(Vec::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
@@ -843,6 +842,18 @@ impl NetAdapter {
     /// [`Self::init`]; the handles keep working after the move.
     pub fn responder_handshake_counters(&self) -> ResponderHandshakeCounters {
         self.responder_handshakes.clone()
+    }
+
+    /// Events that found the inbound queue full
+    /// ([`NetAdapterConfig::inbound_queue_bytes`]): fire-and-forget ones
+    /// dropped, and reliable packets refused, which the peer sends again.
+    pub fn inbound_refused(&self) -> u64 {
+        self.inbound.refused.load(Ordering::Relaxed)
+    }
+
+    /// Payload bytes waiting for `poll_shard`.
+    pub fn inbound_queued_bytes(&self) -> usize {
+        self.inbound.bytes.load(Ordering::Relaxed)
     }
 
     /// Perform Noise handshake with peer.
@@ -1293,20 +1304,31 @@ impl NetAdapter {
         } else {
             0
         };
+        // Whether a stream is reliable is the sender's to say, packet by
+        // packet, whatever this side's own default is.
+        let reliable = parsed.header.flags.contains(PacketFlags::RELIABLE);
         let queue_events = |payload: Bytes, seq: u64, event_count: u16| {
             use std::fmt::Write;
             let events = EventFrame::read_events(payload, event_count);
-            let queue = inbound.entry(shard_id).or_default();
             for (i, event_data) in events.into_iter().enumerate() {
+                if !reliable && inbound.is_full() {
+                    // A reliable packet was refused before it was
+                    // acknowledged; one accepted is delivered, even past
+                    // the limit.
+                    inbound.refused.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let mut event_id = String::with_capacity(24);
                 let _ = write!(event_id, "{}:{}", seq, i);
-                queue.push(StoredEvent::new(event_id, event_data, seq, shard_id));
+                inbound.push(
+                    shard_id,
+                    StoredEvent::new(event_id, event_data, seq, shard_id),
+                );
             }
         };
 
-        // Update stream state. Whether a stream is reliable is the sender's to
-        // say, packet by packet, whatever this side's own default is.
-        let reliable = parsed.header.flags.contains(PacketFlags::RELIABLE);
+        // Update stream state.
+        //
         // Previously the boolean result of `r.on_receive(seq)` was
         // discarded — a duplicate (NACK retransmit, rebroadcast,
         // etc.) returned `false` but the events were still queued for
@@ -1329,9 +1351,16 @@ impl NetAdapter {
             // Accepting a packet acknowledges it, and the sender then forgets
             // it. So one that would have to wait for others, with no room to
             // keep it, is not accepted.
-            let no_room = reliable
-                && seq > stream.with_reliability(|r| r.rx_ack_seq())
-                && !stream.has_reorder_room(decrypted.len());
+            let next_expected = reliable.then(|| stream.with_reliability(|r| r.rx_ack_seq()));
+            // Nor is one the application's queue has no room for: the
+            // sender's retransmissions then wait for the queue's reader.
+            let queue_full = next_expected.is_some_and(|next| seq >= next) && inbound.is_full();
+            if queue_full {
+                inbound.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            let no_room = queue_full
+                || next_expected.is_some_and(|next| seq > next)
+                    && !stream.has_reorder_room(decrypted.len());
             // `with_reliability` always invokes the closure (it
             // locks an internal `Mutex<Box<dyn ReliabilityMode>>`).
             // For streams without a meaningful reliability mode the
@@ -1361,12 +1390,13 @@ impl NetAdapter {
                 }
             }
             Some(_) => queue_events(decrypted, seq, parsed.header.event_count),
-            None => tracing::debug!(seq, stream_id, "Dropping duplicate packet"),
+            None => tracing::debug!(seq, stream_id, "Dropping duplicate or refused packet"),
         }
 
         session.touch();
         adapter_reliability::Feedback {
             // A duplicate as well: it says that the acknowledgement was lost.
+            // A refused packet is answered with the old one.
             owed: reliable.then_some(stream_id),
             ..nothing
         }
@@ -1388,7 +1418,6 @@ impl NetAdapter {
         shutdown_notify: Arc<Notify>,
         socket: Arc<Socket>,
         inbound: InboundQueues,
-        arrivals: Arc<crate::adapter::ArrivalSignal>,
         link: Arc<adapter_reliability::ReliableLink>,
         num_shards: u16,
     ) -> JoinHandle<()> {
@@ -1404,7 +1433,6 @@ impl NetAdapter {
                                 link.received(Self::process_packet(
                                     data, source, &session, &inbound, num_shards,
                                 ));
-                                arrivals.signal();
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
                                 tracing::warn!("batch receiver thread exited, stopping receiver");
@@ -1432,7 +1460,6 @@ impl NetAdapter {
         shutdown_notify: Arc<Notify>,
         socket: Arc<Socket>,
         inbound: InboundQueues,
-        arrivals: Arc<crate::adapter::ArrivalSignal>,
         link: Arc<adapter_reliability::ReliableLink>,
         num_shards: u16,
     ) -> JoinHandle<()> {
@@ -1451,7 +1478,6 @@ impl NetAdapter {
                                 link.received(Self::process_packet(
                                     data, source, &session, &inbound, num_shards,
                                 ));
-                                arrivals.signal();
                             }
                             Err(e) => {
                                 if !shutdown.load(Ordering::Acquire) {
@@ -1617,7 +1643,6 @@ impl Adapter for NetAdapter {
             self.shutdown_notify.clone(),
             socket.clone(),
             self.inbound.clone(),
-            self.arrivals.clone(),
             link,
             self.config.num_shards,
         );
@@ -1691,7 +1716,7 @@ impl Adapter for NetAdapter {
     }
 
     fn arrivals(&self) -> Option<Arc<crate::adapter::ArrivalSignal>> {
-        Some(self.arrivals.clone())
+        Some(self.inbound.arrivals.clone())
     }
 
     async fn poll_shard(
@@ -1705,18 +1730,14 @@ impl Adapter for NetAdapter {
     ) -> Result<ShardPollResult, AdapterError> {
         let mut events = Vec::with_capacity(limit);
 
-        if let Some(queue) = self.inbound.get(&shard_id) {
-            while events.len() < limit {
-                let Some(event) = queue.pop() else { break };
-                events.push(event);
-            }
+        while events.len() < limit {
+            let Some(event) = self.inbound.pop(shard_id) else {
+                break;
+            };
+            events.push(event);
         }
 
-        let has_more = self
-            .inbound
-            .get(&shard_id)
-            .map(|q| !q.is_empty())
-            .unwrap_or(false);
+        let has_more = self.inbound.has_more(shard_id);
         let next_id = events.last().map(|e| e.id.clone());
 
         Ok(ShardPollResult {
@@ -1729,6 +1750,10 @@ impl Adapter for NetAdapter {
     /// The inbound queues pop what they return.
     fn consumes_on_poll(&self) -> bool {
         true
+    }
+
+    fn received_shards(&self) -> Option<u16> {
+        Some(self.config.num_shards)
     }
 
     async fn flush(&self) -> Result<(), AdapterError> {
@@ -1797,6 +1822,10 @@ mod heartbeat_api_drift_check;
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+
+    fn unbounded_queue() -> InboundQueues {
+        Arc::new(mesh::InboundQueue::new(usize::MAX, usize::MAX))
+    }
 
     #[test]
     fn test_adapter_creation() {
@@ -1937,7 +1966,6 @@ mod tests {
     #[test]
     fn test_build_then_process_packet_roundtrip() {
         use crate::adapter::net::crypto::{NoiseHandshake, StaticKeypair};
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         // Perform a real handshake to get matching keys
@@ -1970,13 +1998,13 @@ mod tests {
             4,
             false,
         ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
+        let inbound: InboundQueues = unbounded_queue();
         let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
         NetAdapter::process_packet(packet, source, &resp_session, &inbound, 1);
 
         // Events should be queued in shard 0
-        let queue = inbound.get(&0).expect("shard 0 should have events");
+        let queue = inbound.shards.get(&0).expect("shard 0 should have events");
         assert_eq!(queue.len(), 2, "expected 2 events, got {}", queue.len());
 
         let e1 = queue.pop().unwrap();
@@ -2009,7 +2037,6 @@ mod tests {
 
     #[test]
     fn test_process_packet_rejects_truncated_packet() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2024,21 +2051,20 @@ mod tests {
             4,
             false,
         ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
+        let inbound: InboundQueues = unbounded_queue();
         let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
         // Truncate: remove last 10 bytes (partial auth tag)
         let truncated = packet.slice(..packet.len() - 10);
         NetAdapter::process_packet(truncated, source, &resp_session, &inbound, 1);
         assert!(
-            inbound.get(&0).is_none() || inbound.get(&0).unwrap().is_empty(),
+            inbound.shards.get(&0).is_none() || inbound.shards.get(&0).unwrap().is_empty(),
             "truncated packet must be silently dropped"
         );
     }
 
     #[test]
     fn test_process_packet_rejects_tampered_payload() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2052,7 +2078,7 @@ mod tests {
             4,
             false,
         ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
+        let inbound: InboundQueues = unbounded_queue();
         let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
         // Tamper: flip a byte in the encrypted payload
@@ -2061,14 +2087,13 @@ mod tests {
         NetAdapter::process_packet(tampered.freeze(), source, &resp_session, &inbound, 1);
 
         assert!(
-            inbound.get(&0).is_none() || inbound.get(&0).unwrap().is_empty(),
+            inbound.shards.get(&0).is_none() || inbound.shards.get(&0).unwrap().is_empty(),
             "tampered packet must be rejected by AEAD"
         );
     }
 
     #[test]
     fn test_process_packet_rejects_wrong_session_id() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2085,20 +2110,19 @@ mod tests {
             4,
             false,
         ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
+        let inbound: InboundQueues = unbounded_queue();
         let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
         NetAdapter::process_packet(packet, source, &resp_session, &inbound, 1);
 
         assert!(
-            inbound.get(&0).is_none() || inbound.get(&0).unwrap().is_empty(),
+            inbound.shards.get(&0).is_none() || inbound.shards.get(&0).unwrap().is_empty(),
             "packet with wrong session_id must be dropped"
         );
     }
 
     #[test]
     fn test_process_packet_multi_packet_batch_all_events_arrive() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2109,7 +2133,7 @@ mod tests {
             4,
             false,
         ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
+        let inbound: InboundQueues = unbounded_queue();
         let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
         // Build events large enough to span multiple packets.
@@ -2146,7 +2170,7 @@ mod tests {
         }
 
         // All events must arrive
-        let queue = inbound.get(&0).expect("shard 0 should have events");
+        let queue = inbound.shards.get(&0).expect("shard 0 should have events");
         assert_eq!(
             queue.len(),
             total_events,
@@ -2157,7 +2181,6 @@ mod tests {
 
     #[test]
     fn test_build_then_process_packet_both_directions() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2174,10 +2197,13 @@ mod tests {
                 4,
                 false,
             ));
-            let inbound: InboundQueues = Arc::new(DashMap::new());
+            let inbound: InboundQueues = unbounded_queue();
             NetAdapter::process_packet(packet, source, &session, &inbound, 1);
 
-            let queue = inbound.get(&0).expect("i2r: shard 0 should have events");
+            let queue = inbound
+                .shards
+                .get(&0)
+                .expect("i2r: shard 0 should have events");
             assert_eq!(queue.len(), 1, "i2r: expected 1 event");
             assert_eq!(&queue.pop().unwrap().raw[..], b"i2r");
         }
@@ -2193,10 +2219,13 @@ mod tests {
                 4,
                 false,
             ));
-            let inbound: InboundQueues = Arc::new(DashMap::new());
+            let inbound: InboundQueues = unbounded_queue();
             NetAdapter::process_packet(packet, source, &session, &inbound, 1);
 
-            let queue = inbound.get(&0).expect("r2i: shard 0 should have events");
+            let queue = inbound
+                .shards
+                .get(&0)
+                .expect("r2i: shard 0 should have events");
             assert_eq!(queue.len(), 1, "r2i: expected 1 event");
             assert_eq!(&queue.pop().unwrap().raw[..], b"r2i");
         }
@@ -2215,12 +2244,10 @@ mod tests {
         ))
         .unwrap();
         for id in ["1000:0", "3:0", "4:0"] {
-            adapter.inbound.entry(0).or_default().push(StoredEvent::new(
-                id.to_string(),
-                Bytes::from_static(b"x"),
+            adapter.inbound.push(
                 0,
-                0,
-            ));
+                StoredEvent::new(id.to_string(), Bytes::from_static(b"x"), 0, 0),
+            );
         }
         let first = adapter.poll_shard(0, None, 1).await.unwrap();
         assert_eq!(first.next_id.as_deref(), Some("1000:0"));
@@ -2232,6 +2259,55 @@ mod tests {
         let ids: Vec<_> = rest.events.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["3:0", "4:0"]);
         assert!(!rest.has_more);
+    }
+
+    /// A reader that does not poll holds up to the limits, in bytes or in
+    /// events, and what it lost is counted.
+    #[test]
+    fn a_full_queue_drops_fire_and_forget_events_and_counts_them() {
+        for (bytes, events) in [(30, usize::MAX), (usize::MAX, 3)] {
+            let (init_keys, resp_keys) = make_session_keys();
+            let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+            let session = Arc::new(NetSession::new(resp_keys, PeerAddr::Udp(source), 4, false));
+            let inbound = Arc::new(mesh::InboundQueue::new(bytes, events));
+            let mut builder = PacketBuilder::new(&init_keys.tx_key, init_keys.session_id);
+            for seq in 0..5 {
+                let event = [Bytes::from_static(b"ten bytes!")];
+                let packet = builder.build(0, seq, &event, PacketFlags::NONE);
+                NetAdapter::process_packet(packet, source, &session, &inbound, 1);
+            }
+            assert_eq!(inbound.shards.get(&0).unwrap().len(), 3);
+            assert_eq!(inbound.refused.load(Ordering::Relaxed), 2);
+            inbound.pop(0).unwrap();
+            assert!(!inbound.is_full(), "a poll makes room");
+        }
+    }
+
+    /// A reliable packet that finds the queue full is not acknowledged, so
+    /// that the same packet is taken once there is room.
+    #[test]
+    fn a_full_queue_refuses_a_reliable_packet_until_it_is_polled() {
+        let (init_keys, resp_keys) = make_session_keys();
+        let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let session = Arc::new(NetSession::new(resp_keys, PeerAddr::Udp(source), 4, false));
+        let inbound = Arc::new(mesh::InboundQueue::new(usize::MAX, 1));
+        let mut builder = PacketBuilder::new(&init_keys.tx_key, init_keys.session_id);
+        let mut arrive = |seq: u64| {
+            let event = [Bytes::from(vec![seq as u8])];
+            let packet = builder.build(0, seq, &event, PacketFlags::RELIABLE);
+            let feedback = NetAdapter::process_packet(packet, source, &session, &inbound, 1);
+            assert_eq!(feedback.owed, Some(0), "answered either way");
+            let stream = session.try_stream(0).unwrap();
+            stream.with_reliability(|r| r.rx_ack_seq())
+        };
+        assert_eq!(arrive(0), 1);
+        assert_eq!(arrive(1), 1, "not acknowledged");
+        assert_eq!(arrive(0), 1, "a duplicate is not a refusal");
+        assert_eq!(inbound.refused.load(Ordering::Relaxed), 1);
+        assert_eq!(inbound.pop(0).unwrap().raw[..], [0]);
+        assert_eq!(arrive(1), 2, "sent again, and taken");
+        assert_eq!(inbound.pop(0).unwrap().raw[..], [1]);
+        assert!(inbound.pop(0).is_none());
     }
 
     #[test]
@@ -2247,7 +2323,7 @@ mod tests {
             4,
             false,
         ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
+        let inbound: InboundQueues = unbounded_queue();
         let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
         // Send 1100 packets to advance the rx_counter past the replay window (1024)
@@ -2256,7 +2332,7 @@ mod tests {
             let packet = builder.build(0, seq, &[Bytes::from_static(b"x")], PacketFlags::NONE);
             NetAdapter::process_packet(packet, source, &resp_session, &inbound, 1);
         }
-        assert_eq!(inbound.get(&0).unwrap().len(), 1100);
+        assert_eq!(inbound.shards.get(&0).unwrap().len(), 1100);
 
         // Build a packet with a fresh builder whose counter starts at 0.
         // The rx_counter is now at ~1100, so counter 0 is outside the
@@ -2268,7 +2344,7 @@ mod tests {
 
         // Should still be 1100 — stale packet rejected
         assert_eq!(
-            inbound.get(&0).unwrap().len(),
+            inbound.shards.get(&0).unwrap().len(),
             1100,
             "packet with stale counter must be rejected"
         );
@@ -2324,7 +2400,6 @@ mod tests {
     /// layer's check stops the duplicate.)
     #[test]
     fn process_packet_drops_duplicates_per_reliability_decision() {
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2338,7 +2413,7 @@ mod tests {
             4,
             true, // default_reliable
         ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
+        let inbound: InboundQueues = unbounded_queue();
         let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
         // Two packets on stream 7. First carries sequences 0..1,
@@ -2363,7 +2438,7 @@ mod tests {
         NetAdapter::process_packet(packet1, source, &resp_session, &inbound, 1);
         NetAdapter::process_packet(packet0_dup, source, &resp_session, &inbound, 1);
 
-        let queue = inbound.get(&0).expect("shard 0 should exist");
+        let queue = inbound.shards.get(&0).expect("shard 0 should exist");
         assert_eq!(
             queue.len(),
             2,
@@ -2391,7 +2466,6 @@ mod tests {
     #[test]
     fn heartbeat_is_aead_authenticated() {
         use crate::adapter::net::pool::PacketBuilder;
-        use dashmap::DashMap;
         use std::sync::Arc;
 
         let (init_keys, resp_keys) = make_session_keys();
@@ -2402,7 +2476,7 @@ mod tests {
             4,
             false,
         ));
-        let inbound: InboundQueues = Arc::new(DashMap::new());
+        let inbound: InboundQueues = unbounded_queue();
         let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
 
         // Build a legitimate heartbeat with the initiator's

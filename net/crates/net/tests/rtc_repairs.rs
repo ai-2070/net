@@ -354,6 +354,41 @@ async fn the_scheduler_drain_counts_what_it_drops_under_pressure() {
     );
 }
 
+/// A scheduled reliable burst larger than the peer's reserved queue waits
+/// for the channel. The drain dropped what did not fit, and each packet
+/// then took a retransmit timeout to arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_reliable_burst_past_the_reservation_is_not_dropped() {
+    let tiny = RtcConfig {
+        send_queue_packets: 4,
+        ..rtc_config()
+    };
+    let (a, b, _, _) = pair_with(tiny, rtc_config()).await;
+    let driver = a.rtc_driver().expect("driver");
+    let mut cfg = StreamConfig::new();
+    cfg.reliability = Reliability::Reliable;
+    cfg.scheduled = true;
+    let stream = a
+        .open_stream(b.node_id(), 0x0775, cfg)
+        .expect("open_stream");
+    driver.hooks().set_pump_paused(true);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let before = a.rtc_stats().drain_refused();
+    let payloads = tagged_payloads(b"R1OWED", 10);
+    for payload in &payloads {
+        a.send_on_stream(&stream, std::slice::from_ref(payload))
+            .await
+            .expect("the scheduler takes it");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    driver.hooks().set_pump_paused(false);
+
+    let seen = collect_tagged(&b, b"R1OWED", payloads.len(), Duration::from_secs(10)).await;
+    assert_eq!(seen.len(), payloads.len());
+    assert_eq!(a.rtc_stats().drain_refused(), before);
+}
+
 // ---------------------------------------------------------------
 // S3-R2 — typed pressure
 // ---------------------------------------------------------------

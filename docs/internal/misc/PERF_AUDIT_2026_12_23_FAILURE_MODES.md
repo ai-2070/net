@@ -977,6 +977,105 @@ before or after.
 | 198 | perf(replication): look a peer's round trip up instead of scanning for it |  |
 | 210 | perf(rtc): free a vanished browser's slot when ICE loses it |  |
 
+### Second round
+
+On the branch `LZL0/fixes-2` (2026-12-25). Nothing was timed here either. An issue that is also in
+the table above had something left over from the first round.
+
+| # | Commit | What is left |
+|---|---|---|
+| 115 | perf(mesh): do not send announcements to a peer that is down | A recovered peer gets other origins' announcements only when they are next renewed |
+| 116, 117 | fix(nrpc): end streaming calls whose other side is gone | A provider keeps a vanished caller's public stream for three session timeouts, 90 s by default |
+| 119 | perf(replication): check a replica candidacy without copying the capability set |  |
+| 120 | fix(mesh): stop a sender by its window when the application queue fills | A sender with no credit window can still meet the refusal at the hard limit |
+| 121 | perf(mesh): drop a repeated announcement before decoding it, and forward it once | Not batched per peer |
+| 122 | perf(mesh): tell each live peer once about peers that fail together | A node passing on withdrawals it received still sends one per destination |
+| 123 | fix(wire): keep a margin on the retransmit timeout of a steady path |  |
+| 124 | fix(wire): do not cut the window for a packet that was only overtaken | The resend still goes at once, so an overtaken packet costs one duplicate |
+| 125 | perf(rtc): do not resend what a browser's reliable channel only delayed | A silent peer's stream gives up after 24 s |
+| 130 | perf(blob): store chunks that go to disk off the async workers | Every fsync stays; skipping the first manifest's needs a durability review |
+| 131 | perf(blob): limit how many chunks a node serves at once | 512 per node, 128 per peer |
+| 132 | perf(bindings): cancel the hedged calls that lost in Node and Python | Not when the caller passes its own cancel token |
+| 133 | fix(go): fail a call before the process runs out of threads | Each wait still holds a thread. Blob transfers, `WaitForSeq`, mesh sends and Deck/MeshOS waits are not counted |
+| 135 | perf(python): idle async subscribers hold no threads | Polls still use the thread pool |
+| 137 | fix(sdk): do not retry a call whose deadline has passed |  |
+| 138 | fix(sdk): fire the backup at once when a hedged call's primary fails | Primaries still go to the lowest node id, as documented |
+| 139 | fix(nrpc): answer a request that meets a full service queue | A dropped frame of a running call still leaves a gap |
+| 140, 205 | fix(nrpc): deliver a large reply late rather than run its handler again | The caller's reassembly budget is unchanged. Node and Python follow in fix(bindings): do not run a handler again when only its reply was lost |
+| 142 | perf(channel): do not verify the signatures of a token chain again | The first check of a chain still runs on the ingress task |
+| 143 | fix(nrpc): remember 16,384 reply subscriptions, not 1,024 | Cycling over more still misses |
+| 145 | feat(mesh): make the proximity graph's limits configurable | Not in the Node, Python and Go bindings |
+| 147 | perf(redex): open each file of a persistent channel once | Three handles, not six. Idle files are not closed |
+| 148 | perf(redex): do not fsync idle files on a timer |  |
+| 149 | perf(cortex): run a watcher's query only for changes that can alter it | A watcher that shows the changed row runs the whole query |
+| 150 | perf(bus): do not allocate a full batch for every few events | The worker still wakes once per event |
+| 151 | perf(python): release the GIL while a Redex file opens | Node's open is synchronous |
+| 153 | fix(wire): forget the shortest round trip of a path after a while | A queue that never empties comes to count as part of the path |
+| 154 | perf(store): validate only the changed entities of a replica's delta | Only for collections listed in `entities` |
+| 155 | fix(meshdb): read both sides of a federated join at once |  |
+| 156 | perf(meshdb): run scans off the async workers, a few at a time | Calls in flight are not limited |
+| 157 | perf(meshdb): compute an aggregate on the node that holds the chain | Only over a single read. Filters and windows need a wire change |
+| 158 | perf(meshdb): look only at chain holders to discover a chain |  |
+| 159 | perf(blob): keep a chunk open that is read again |  |
+| 160 | perf(python): AsyncMeshNode.events() wakes when an event arrives |  |
+| 161 | perf(leaf): broadcast node events only while another tab follows | With a follower, every tab still gets every event |
+| 162 | perf(cortex): wake only the waiters an event concerns | Filtered watches still wake for every event |
+| 163 | fix(payments): forget a paid task's waiter once nobody waits on it |  |
+| 166 | fix(net): give each shard of a receiving bus its own queue, and always poll them |  |
+| 167 | fix(net): bound what the point-to-point adapter holds for a reader that does not poll | A reader that stops for longer than the sender resends loses the connection |
+| 169 | fix(relay): replace a tunnel that died silently, and try UDP again | A node that opened its own channel through the tunnel stays on TCP |
+| 170 | perf(blob): ask several peers at once who holds a chunk | Until a holder is known, up to four may send the same chunk |
+| 172 | perf(blob): do not hold whole files in memory to store or hash a directory |  |
+| 173 | perf(blob): fetch a blob several chunks at a time from every binding |  |
+| 174 | perf(blob): read, check and rebuild chunks off the async workers | A degraded read still rebuilds its stripe every time |
+| 175 | fix(replication): a stalled replica no longer elects itself over a live leader | What a demoted writer should do is undecided |
+| 176 | perf(replication): channels that catch up together share the link | A leader sends each peer at most 1 Gbit/s, which cannot be configured |
+| 177 | fix(replication): report a persistent replica that retention has left behind | **It still cannot recover, and an empty one still cannot join** |
+| 178 | perf(replication): one announcement for many channels that change leader |  |
+| 183 | fix(leaf): release what a closed or crashed follower tab held |  |
+| 184 | fix(leaf): tell the page when its anchor is gone |  |
+| 185 | perf(rtc): let a turn of the driver visit only the sessions with work |  |
+| 186 | perf(aggregator): stop a group's replicas at the same time |  |
+| 187 | perf(mesh): do not pass over idle streams for each packet sent |  |
+| 188 | perf(wire): bound the packet builders that a thread keeps | About one builder per session remains |
+| 192 | fix(blob): publish a blob over 16 MiB in chunks a peer can fetch | C and Go cannot fetch a chunked blob whole |
+| 193 | fix(blob): restore lost parity when repairing a blob |  |
+| 195 | perf(blob): fetch more small files of a directory at once | Only when the caller names no concurrency |
+| 196 | perf(replication): catch up by several windows a round trip | At most three windows a pull |
+| 197 | perf(replication): send the heartbeats of many channels in one packet |  |
+| 199 | fix(replication): a replica that restarts on a quiet channel finds its leader |  |
+| 200 | fix(mcp): a provider that does not answer costs a search 5 s, not 20 s | 5 s per search until it leaves the index |
+| 201 | perf(mcp): ask equivalent providers at the same time when failing over | 5 s per eight silent candidates |
+| 202 | fix(compute): wait for a migrated daemon to be live on its target |  |
+| 203 | fix(compute): give a long event log the time it needs to move |  |
+| 206 | perf(org): wake only the senders that a released budget has room for | The budgets are unchanged |
+| 207 | perf(compute): one lock per channel for daemon subscriptions |  |
+| 208 | fix(leaf): queue a burst past the channel's buffer instead of refusing it |  |
+| 209 | fix(rtc): hold what a browser sent while the node's input is full |  |
+| 213 | feat(mesh): count packets dropped because too many overtook them | **Counted, not prevented** |
+| 214 | fix(rtc): do not drop scheduled reliable packets when a peer's queue is full | Dropped past four times the peer's reservation |
+| 216 | perf(gravity): stop announcing heat that reads 0.00 |  |
+| 217 | perf(replication): reserve no request table for an idle channel |  |
+| 218 | perf(meshdb): binding queries no longer hold up appends or workers |  |
+| 219 | fix(mcp): read a cancel while 64 calls are running | Not past 1,024 more waiting calls |
+| 220 | perf(deck): copy only the lines the LOGS tab shows | Other pages still copy the whole log per frame |
+| 221 | perf(compute): start a migration off the async workers | Encoding each chunk to send is still on one |
+| 222 | fix(compute): free a migrated daemon's event log in time | Freed after 10 minutes |
+| 223 | perf(mesh): wake one blocked sender per window update, not all |  |
+| 224 | perf(leaf): wake a follower's held calls when there is something to read | The leader tab's own calls still poll |
+| 225 | fix(leaf): count connect deadlines by the clock, not by timer ticks |  |
+
+### Still open
+
+| # | Why |
+|---|---|
+| 118, 141, 190, 194 | A default, a limit or a contract that the owner has to set |
+| 129 | Every sweep is an explicit call, and the docs promise that the caps apply at once. Slack would change that |
+| 189 | Fixed, then reverted: `SUBNET_AUTH_PLAN.md` asks for a fresh challenge after a floor, and the fix kept unaffected peers admitted without one |
+| 191, 212 | See below |
+| 211 | A share per registration is an abuse limit for the owner to set. Measure a busy relay first |
+| 126, 127 with 215, 144, 204 | Need a design |
+
 Not taken with the small ones:
 
 - **191** follows a recorded decision: `PortMapperTask::run` does not retry a failed probe

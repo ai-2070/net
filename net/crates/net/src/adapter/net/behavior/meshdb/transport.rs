@@ -1142,7 +1142,13 @@ async fn run_server_call(
     // The caller's options, as received: a `bypass_cache` read
     // neither hits nor fills this server's cache (MDB-09). See
     // `ExecuteOptions` for why no field needs clamping.
-    let running = match executor.execute_with(plan, options).await {
+    let running = tokio::select! {
+        biased;
+        // The scan may be waiting for its turn, or take a while.
+        _ = call.cancel.notified() => Err(MeshError::QueryCancelled),
+        running = executor.execute_with(plan, options) => running,
+    };
+    let running = match running {
         Ok(r) => r,
         Err(err) => {
             call.fail(err).await;

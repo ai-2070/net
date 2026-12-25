@@ -21,6 +21,7 @@
 //! `on_failure` and `on_recovery` callbacks.
 
 use super::transport::PeerAddr;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -53,6 +54,16 @@ pub struct PeerSnapshot {
     /// terminates where it points, and the peer is adjacent. `None`
     /// for a peer reached through a relay.
     pub owned_addr: Option<PeerAddr>,
+}
+
+/// The destinations with a route through one of a set of failed peers, from
+/// one pass over the routing table ([`ReroutePolicy::routes_through`]).
+#[derive(Default)]
+pub(crate) struct RoutesThrough {
+    /// By the peer a candidate is bound to.
+    bound: HashMap<u64, Vec<u64>>,
+    /// By next-hop address, of candidates bound to no peer.
+    ordinary: HashMap<PeerAddr, Vec<u64>>,
 }
 
 /// Policy that removes invalidated routes when peers fail.
@@ -178,6 +189,44 @@ impl ReroutePolicy {
         self.verdict_still_current(node_id, verdict_seq)
     }
 
+    /// Find the destinations with a route through any of `failed`, in one
+    /// pass, for [`Self::on_failure_among`].
+    pub(crate) fn routes_through(&self, failed: impl IntoIterator<Item = u64>) -> RoutesThrough {
+        let mut through = RoutesThrough::default();
+        for node_id in failed {
+            if let Some(addr) = self.peer_addrs.get(&node_id) {
+                through.bound.insert(node_id, Vec::new());
+                through.ordinary.insert(*addr, Vec::new());
+            }
+        }
+        if through.bound.is_empty() {
+            return through;
+        }
+        self.routing_table.for_each_candidate(|dest_id, entry| {
+            let affected = match entry.next_hop_id {
+                Some(id) => through.bound.get_mut(&id),
+                None => through.ordinary.get_mut(&entry.next_hop),
+            };
+            if let Some(affected) = affected {
+                affected.push(dest_id);
+            }
+        });
+        through
+    }
+
+    /// [`Self::on_failure_for_verdict`] for one of the peers `through` was
+    /// built for. What it lists is only where to look: each destination is
+    /// read again before anything is removed.
+    pub(crate) fn on_failure_among(
+        &self,
+        through: &RoutesThrough,
+        failed_node_id: u64,
+        failed_epoch: u64,
+        verdict_seq: u64,
+    ) {
+        self.apply_failure(failed_node_id, failed_epoch, verdict_seq, Some(through));
+    }
+
     /// Called when the failure detector marks a peer as failed.
     ///
     /// Removes every route candidate the failure invalidates.
@@ -189,7 +238,7 @@ impl ReroutePolicy {
     /// incarnation it is about and its position in the verdict order
     /// for that peer.
     pub fn on_failure_for_verdict(&self, failed_node_id: u64, failed_epoch: u64, verdict_seq: u64) {
-        self.apply_failure(failed_node_id, failed_epoch, verdict_seq);
+        self.apply_failure(failed_node_id, failed_epoch, verdict_seq, None);
     }
 
     /// [`Self::on_failure`] for the exact incarnation the detector
@@ -203,10 +252,16 @@ impl ReroutePolicy {
     /// already installed and read it twice — seeing no change and
     /// treating the live replacement as the thing that failed.
     pub fn on_failure_for_incarnation(&self, failed_node_id: u64, failed_epoch: u64) {
-        self.apply_failure(failed_node_id, failed_epoch, 0);
+        self.apply_failure(failed_node_id, failed_epoch, 0, None);
     }
 
-    fn apply_failure(&self, failed_node_id: u64, failed_epoch: u64, verdict_seq: u64) {
+    fn apply_failure(
+        &self,
+        failed_node_id: u64,
+        failed_epoch: u64,
+        verdict_seq: u64,
+        through: Option<&RoutesThrough>,
+    ) {
         // Resolve failed node's address
         let failed_addr = match self.peer_addrs.get(&failed_node_id) {
             Some(addr) => *addr,
@@ -242,16 +297,24 @@ impl ReroutePolicy {
         // route identity-bound to a DIFFERENT peer that happens to sit
         // at a reused or shared address — that peer supplied its own
         // route evidence and did not fail.
-        let mut affected: Vec<u64> = self
-            .routing_table
-            .all_route_candidates()
-            .into_iter()
-            .filter(|(_, entry)| match entry.next_hop_id {
-                Some(id) => id == failed_node_id,
-                None => entry.next_hop == failed_addr,
-            })
-            .map(|(dest_id, _)| dest_id)
-            .collect();
+        let scanned;
+        let through = match through {
+            // Not if the peer's address changed since the pass.
+            Some(through) if through.ordinary.contains_key(&failed_addr) => through,
+            _ => {
+                scanned = self.routes_through([failed_node_id]);
+                &scanned
+            }
+        };
+        let mut affected: Vec<u64> = [
+            through.bound.get(&failed_node_id),
+            through.ordinary.get(&failed_addr),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect();
         affected.sort_unstable();
         affected.dedup();
 

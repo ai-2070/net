@@ -64,11 +64,13 @@ use net_leaf::bootstrap::gloo_timer_sleep;
 use net_leaf::error::{LeafError, RpcError};
 use net_leaf::identity::{IdentitySecrets, IDENTITY_BLOB_MAGIC};
 use net_leaf::leader::{
-    envelope, GenerationLease, LeaderBackend, LeaderRequest, ProxyFailure, ProxySide, ProxyValue,
-    Replier, ORG_ENVELOPE_ADMITTED, ORG_ENVELOPE_END, ORG_ENVELOPE_ITEM, ORG_ENVELOPE_RETIRED,
+    envelope, follower_lock_name, GenerationLease, LeaderBackend, LeaderRequest, ProxyBody,
+    ProxyEnvelope, ProxyFailure, ProxySide, ProxyValue, Replier, ORG_ENVELOPE_ADMITTED,
+    ORG_ENVELOPE_END, ORG_ENVELOPE_ITEM, ORG_ENVELOPE_RETIRED,
 };
 use net_leaf::leader_session::{
-    spawn_fenced, BackendFactory, EventSink, Lifecycle, MeshSession, OpRegistry, Role,
+    request_web_lock, spawn_fenced, BackendFactory, EventSink, Lifecycle, MeshSession, OpRegistry,
+    Role,
 };
 use net_leaf::rpc_wire::RpcStatus;
 use net_leaf::rtc::RtcLeafTransport;
@@ -143,6 +145,8 @@ struct Log {
     /// How many times a backend was retired, and how many pending
     /// calls each retirement reported.
     shutdowns: Vec<usize>,
+    /// The sides whose holdings a backend was told to let go of.
+    released: Vec<ProxySide>,
     /// The event sink the factory was handed — the production surface
     /// a leader's node events flow out through. Captured so a test
     /// can drive an event through the real path instead of asserting
@@ -161,6 +165,10 @@ struct TestBackend {
 impl LeaderBackend for TestBackend {
     fn node_id(&self) -> u64 {
         self.node_id
+    }
+
+    fn release(&mut self, from: ProxySide) {
+        self.log.borrow_mut().released.push(from);
     }
 
     fn perform(&mut self, _from: ProxySide, request: LeaderRequest, reply: Replier) {
@@ -569,7 +577,7 @@ impl LeaderBackend for RealNodeBackend {
         self.node_id
     }
 
-    fn perform(&mut self, _from: ProxySide, request: LeaderRequest, reply: Replier) {
+    fn perform(&mut self, from: ProxySide, request: LeaderRequest, reply: Replier) {
         let handles = self.handles.clone();
         match request {
             // A real pending call: issued into the real call table,
@@ -667,7 +675,7 @@ impl LeaderBackend for RealNodeBackend {
                 // Evaluated unconditionally: a `debug_assert!`
                 // around the CALL would remove the dispatch from a
                 // release build entirely.
-                let unhandled = answer_stream_request(&owned, self, other, reply);
+                let unhandled = answer_stream_request(&owned, self, from, other, reply);
                 debug_assert!(
                     unhandled.is_none(),
                     "the stream arms prefilter, so nothing is handed back"
@@ -3131,6 +3139,100 @@ async fn the_last_capability_declaring_followers_tag_is_withdrawn() {
         leader_log.borrow().performed
     );
 
+    leader.close();
+    settle().await;
+}
+
+/// A follower whose tab dies says nothing. The leader notices by the lock
+/// that tab held, and lets go of what it held and declared.
+///
+/// The tab here is a hand-written one: a page cannot crash half of itself.
+#[wasm_bindgen_test]
+async fn a_crashed_followers_holdings_are_released() {
+    let scope = unique("crash-scope");
+    let log = Rc::new(RefCell::new(Log::default()));
+    let leader = Lifecycle::open(
+        opts(&unique("crash-db"), &scope, &[], &[]),
+        factory(0x1111, log.clone(), false),
+    )
+    .await
+    .expect("leader");
+    let follower = 0xdead;
+    let lock = request_web_lock(&follower_lock_name(&scope, follower), false)
+        .await
+        .expect("the lock")
+        .expect("nobody else has it");
+    let channel = web_sys::BroadcastChannel::new(&scope).expect("channel");
+    let attach = ProxyEnvelope {
+        generation: 0,
+        from: ProxySide::Follower(follower),
+        body: ProxyBody::Attach {
+            subscriptions: vec!["chan".into()],
+            capabilities: Vec::new(),
+            lock: true,
+        },
+    };
+    channel
+        .post_message(&JsValue::from_str(&attach.to_json()))
+        .expect("post");
+    settle().await;
+    settle().await;
+    assert!(log.borrow().released.is_empty(), "it lives");
+
+    drop(lock);
+    settle().await;
+    settle().await;
+    assert_eq!(log.borrow().released, [ProxySide::Follower(follower)]);
+    let gave_up = LeaderRequest::Unsubscribe {
+        channel: "chan".into(),
+    };
+    assert!(log.borrow().performed.contains(&gave_up));
+
+    channel.close();
+    leader.close();
+    settle().await;
+}
+
+/// Closing or reloading a tab runs no code of the session's but its
+/// `pagehide` listener. A page that comes back from the browser's cache
+/// attaches again.
+#[wasm_bindgen_test]
+async fn a_follower_leaves_when_its_page_does_and_returns_with_it() {
+    let db = unique("hide-db");
+    let scope = unique("hide-scope");
+    let log = Rc::new(RefCell::new(Log::default()));
+    let leader = Lifecycle::open(
+        opts(&db, &scope, &[], &[]),
+        factory(0x1111, log.clone(), false),
+    )
+    .await
+    .expect("leader");
+    let follower = Lifecycle::open(
+        opts(&db, &scope, &[], &["cap:tab"]),
+        factory(0x2222, Rc::new(RefCell::new(Log::default())), false),
+    )
+    .await
+    .expect("follower");
+    settle().await;
+    settle().await;
+    assert_eq!(last_announcement(&log), Some(vec!["cap:tab".to_string()]));
+
+    js_sys::eval("dispatchEvent(new Event('pagehide'))").expect("dispatch");
+    settle().await;
+    settle().await;
+    assert_eq!(log.borrow().released.len(), 1);
+    assert_eq!(last_announcement(&log), Some(Vec::new()));
+
+    js_sys::eval("dispatchEvent(new Event('pageshow'))").expect("dispatch");
+    settle().await;
+    settle().await;
+    assert_eq!(last_announcement(&log), Some(vec!["cap:tab".to_string()]));
+    follower
+        .request(LeaderRequest::Counters)
+        .await
+        .expect("a restored page works again");
+
+    follower.close();
     leader.close();
     settle().await;
 }

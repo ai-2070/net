@@ -622,6 +622,20 @@ impl PeerSink {
         }
     }
 
+    /// [`Self::send`] for a resend: nobody can be told to try it later, so
+    /// a DataChannel takes it past the peer's reserved queue
+    /// (`RtcTransport::submit_owed`).
+    pub(crate) async fn send_owed(&self, packet: &[u8], to: PeerAddr) -> io::Result<usize> {
+        #[cfg(feature = "webrtc")]
+        if let (PeerAddr::Rtc(id), Some(rtc)) = (to, self.rtc.as_ref()) {
+            return rtc
+                .submit_owed(packet, id)
+                .map(|()| packet.len())
+                .map_err(io::Error::from);
+        }
+        self.send(packet, to).await
+    }
+
     /// Non-blocking submission. UDP: exactly `socket.try_send_to(..)`,
     /// including its `WouldBlock` — the deliberate-shed call sites depend
     /// on that error reaching them unchanged.
