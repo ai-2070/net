@@ -22,8 +22,9 @@ use crate::fleet::{cpu, drive, Answers, Fleet, IDLE, INGRESSES, PATIENCE, RATE};
 
 /// The argument that makes this program one node of the fleet.
 pub const NODE: &str = "--fleet-node";
-/// How long to look for the effect of a restart: longer than a renewal.
-const WATCH: Duration = Duration::from_secs(25);
+/// How long to look for the effect of a restart and of lost messages: longer
+/// than a site keeps a subscription that is not renewed.
+const WATCH: Duration = Duration::from_secs(40);
 /// How long the credentials are good for.
 const TTL_SECS: u64 = 3600;
 

@@ -141,10 +141,24 @@ async fn mesh_in_org_with(
     audience: Option<&OwnerAudienceCredential>,
     session_timeout: Duration,
 ) -> Member {
+    let ttl = Duration::from_secs(30);
+    mesh_in_org_remembering(tag, owner, sensing, audience, session_timeout, ttl).await
+}
+
+/// [`mesh_in_org_with`], for a node that keeps a registration for `ttl`.
+async fn mesh_in_org_remembering(
+    tag: &str,
+    owner: &OrgKeypair,
+    sensing: bool,
+    audience: Option<&OwnerAudienceCredential>,
+    session_timeout: Duration,
+    ttl: Duration,
+) -> Member {
     let identity = Identity::generate();
     let mut cfg = MeshNodeConfig::new("127.0.0.1:0".parse().expect("addr"), [0x51u8; 32])
         .with_heartbeat_interval(Duration::from_millis(100))
-        .with_session_timeout(session_timeout);
+        .with_session_timeout(session_timeout)
+        .with_sensing_interest_ttl(ttl);
     cfg.min_announce_interval = Duration::from_millis(50);
     cfg.configured_identity = true;
     if sensing {
@@ -476,22 +490,32 @@ impl Cell {
     /// `sensing` is the consumer's plane; `bind_later` leaves the client
     /// unbound until the caller binds it (used by the inert witness).
     async fn stand_up(tag: &str, sensing: bool, readiness: &[(bool, Duration)]) -> Self {
-        Self::stand_up_with(tag, sensing, readiness, Duration::from_secs(10)).await
+        let ttl = Duration::from_secs(30);
+        Self::stand_up_with(tag, sensing, readiness, Duration::from_secs(10), ttl).await
     }
 
-    /// [`Self::stand_up`] with an explicit consumer session timeout.
+    /// [`Self::stand_up`] with an explicit consumer session timeout, and how
+    /// long the providers keep a registration.
     async fn stand_up_with(
         tag: &str,
         sensing: bool,
         readiness: &[(bool, Duration)],
         session_timeout: Duration,
+        provider_ttl: Duration,
     ) -> Self {
         let owner = org();
         let mut members: Vec<Member> = Vec::new();
         let mut audience: Option<OwnerAudienceCredential> = None;
         for index in 0..readiness.len() {
-            let member =
-                mesh_in_org(&format!("{tag}-p{index}"), &owner, true, audience.as_ref()).await;
+            let member = mesh_in_org_remembering(
+                &format!("{tag}-p{index}"),
+                &owner,
+                true,
+                audience.as_ref(),
+                Duration::from_secs(10),
+                provider_ttl,
+            )
+            .await;
             if audience.is_none() {
                 audience = Some(shared_audience(&member));
             }
@@ -725,6 +749,42 @@ async fn a_lost_registration_is_sent_again_until_the_provider_answers() {
         answered,
         "a provider that answers must not be asked again before its renewal"
     );
+    cell.cleanup();
+}
+
+/// A provider that lost its renewals drops the registration and falls silent,
+/// while the consumer believes it stands. The consumer notices the silence and
+/// registers again before the last update runs out, not at the next renewal
+/// (15 s). Here the provider keeps a registration for 3 s, the consumer 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_that_drops_the_registration_stays_in_sight() {
+    let (timeout, ttl) = (Duration::from_secs(10), Duration::from_secs(3));
+    let ready = [(true, Duration::from_millis(1))];
+    let cell = Cell::stand_up_with("dropped", true, &ready, timeout, ttl).await;
+    let _armed = cell.call().await;
+    // The last announcement of the setup puts it out of sight for one update.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    cell.await_projection(&[cell.id(0)], &[]).await;
+
+    let renewed = || {
+        let state = cell.consumer.node.org_sensing_demand_state_for_test();
+        state.refresh_renewed
+    };
+    let (started, before) = (Instant::now(), renewed());
+    while started.elapsed() < Duration::from_secs(13) {
+        let budget = ConsumerLatencyBudget::default();
+        let seen = cell
+            .client
+            .sensing_projection(&capability(), Instant::now(), &budget);
+        assert!(
+            seen.is_some_and(|seen| seen.viable() == [cell.id(0)]),
+            "out of sight after {:?}",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let asked = renewed() - before;
+    assert!((1..=4).contains(&asked), "asked again {asked} times");
     cell.cleanup();
 }
 
@@ -971,6 +1031,7 @@ async fn a_departed_provider_leaves_the_warmed_population() {
         // A short session timeout, so a stopped provider really leaves this
         // consumer's pin set rather than lingering for the default window.
         Duration::from_secs(2),
+        Duration::from_secs(30),
     )
     .await;
     let _armed = cell.call().await;
@@ -1030,6 +1091,7 @@ async fn a_departure_to_zero_retires_the_demand() {
             (true, Duration::from_millis(1)),
         ],
         Duration::from_secs(2),
+        Duration::from_secs(30),
     )
     .await;
     let _armed = cell.call().await;
