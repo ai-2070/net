@@ -324,12 +324,31 @@ impl<R: ChainReader> LocalMeshQueryExecutor<R> {
         self
     }
 
-    /// A fresh budget for one query.
-    fn budget(&self) -> QueryBudget {
-        QueryBudget {
-            read_used: std::cell::Cell::new(0),
-            read_limit: self.read_memory_bytes,
-            aggregate_limit: self.aggregate_memory_bytes,
+    /// Collect the rows of `plan`, with a budget of its own.
+    async fn collect(&self, plan: ExecutionPlan) -> Result<Vec<ResultRow>, MeshError>
+    where
+        R: 'static,
+    {
+        let reader = self.reader.clone();
+        let (read_limit, aggregate_limit) = (self.read_memory_bytes, self.aggregate_memory_bytes);
+        let small = matches!(
+            plan.root.operator,
+            OperatorPlan::AtRead { .. }
+                | OperatorPlan::LatestRead { .. }
+                | OperatorPlan::LineageEmit { .. }
+        );
+        let collect = move || {
+            let budget = QueryBudget {
+                read_used: std::cell::Cell::new(0),
+                read_limit,
+                aggregate_limit,
+            };
+            collect_operator_rows(&plan.root, reader.as_ref(), &budget)
+        };
+        if small {
+            collect()
+        } else {
+            off_the_workers(collect).await
         }
     }
 
@@ -371,8 +390,7 @@ impl<R: ChainReader + 'static> MeshQueryExecutor for LocalMeshQueryExecutor<R> {
                     return Ok(RunningQuery { handle, rows });
                 }
                 // Miss: execute + write back.
-                let rows: Arc<[ResultRow]> =
-                    collect_operator_rows(&plan.root, self.reader.as_ref(), &self.budget())?.into();
+                let rows: Arc<[ResultRow]> = self.collect(plan).await?.into();
                 cache.insert(
                     key,
                     super::cache::CachedResult::new(
@@ -393,32 +411,40 @@ impl<R: ChainReader + 'static> MeshQueryExecutor for LocalMeshQueryExecutor<R> {
         }
         // Cache-less path (no cache wired, or bypass requested).
         let handle = QueryHandle::new(self.allocate_id());
-        let rows = walk_operator(
-            &plan.root,
-            self.reader.clone(),
-            handle.clone(),
-            &self.budget(),
-        )?;
+        let rows = stream_from_vec(self.collect(plan).await?, handle.clone());
         Ok(RunningQuery { handle, rows })
     }
 }
 
-/// Walk one operator node and produce its row stream.
-///
-/// Atomic operators (`AtRead` / `BetweenRead` / `LatestRead`)
-/// read through the [`ChainReader`] and emit rows synchronously
-/// (the stream is a [`futures::stream::iter`] over the result).
-/// Composite operators (`Filter`, etc.) are not yet wired and
-/// surface [`MeshError::PlannerError`] synchronously so callers
-/// see the misconfiguration up front.
-fn walk_operator<R: ChainReader + 'static>(
-    node: &OperatorNode,
-    reader: Arc<R>,
-    handle: QueryHandle,
-    budget: &QueryBudget,
-) -> Result<ResultStream, MeshError> {
-    let rows = collect_operator_rows(node, reader.as_ref(), budget)?;
-    Ok(stream_from_vec(rows, handle))
+/// How many scans run at a time in this process; further ones wait. Half the
+/// machine, as a scan keeps a core busy.
+static SCANS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(2, usize::from);
+    Arc::new(tokio::sync::Semaphore::new((cores / 2).max(2)))
+});
+
+/// Run `scan` where it holds up no async worker: it may read, sort or hash
+/// 256 MiB without a pause. Runs it in place if there is no runtime.
+async fn off_the_workers<T: Send + 'static>(
+    scan: impl FnOnce() -> Result<T, MeshError> + Send + 'static,
+) -> Result<T, MeshError> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return scan();
+    }
+    let turn = Arc::clone(&SCANS).acquire_owned().await;
+    let done = tokio::task::spawn_blocking(move || {
+        // Kept to the end even if nobody waits for the result any more.
+        let _turn = turn;
+        scan()
+    });
+    match done.await {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(MeshError::ExecutorError {
+            node: 0,
+            detail: format!("the scan did not run: {e}"),
+        }),
+    }
 }
 
 /// What one local query may hold in memory, shared by its whole
@@ -457,8 +483,9 @@ impl QueryBudget {
 }
 
 /// Synchronously walk an [`OperatorNode`] and collect all rows
-/// into a `Vec<ResultRow>`. Used by [`walk_operator`] (which
-/// then wraps the vec in a cancellation-aware stream) and by
+/// into a `Vec<ResultRow>`. Used by
+/// [`LocalMeshQueryExecutor::execute_with`] (which then wraps
+/// the vec in a cancellation-aware stream) and by
 /// [`execute_hash_join`] (which materializes both sides for
 /// hashing). Every operator the local executor handles for
 /// Phase D-1 is finite + synchronous, so a single pass is
@@ -1848,6 +1875,43 @@ mod tests {
 
     async fn collect_rows(rows: ResultStream) -> Vec<Result<ResultRow, MeshError>> {
         rows.collect::<Vec<_>>().await
+    }
+
+    /// A scan holds up no async worker. Here the only one goes on meanwhile.
+    #[tokio::test]
+    async fn a_scan_does_not_hold_up_the_runtime() {
+        struct SlowReader(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+        impl ChainReader for SlowReader {
+            fn read_one(&self, _: u64, _: SeqNum) -> Option<Vec<u8>> {
+                None
+            }
+            fn for_each_in_range(
+                &self,
+                _: u64,
+                start: SeqNum,
+                _: SeqNum,
+                visit: &mut dyn FnMut(SeqNum, &[u8]) -> ControlFlow<()>,
+            ) {
+                let limit = std::time::Duration::from_secs(10);
+                let released = self.0.lock().unwrap().recv_timeout(limit);
+                released.expect("another task has run");
+                let _ = visit(start, b"row");
+            }
+            fn latest_seq(&self, _: u64) -> Option<SeqNum> {
+                None
+            }
+        }
+
+        let (release, released) = std::sync::mpsc::channel();
+        let exec = LocalMeshQueryExecutor::new(Arc::new(SlowReader(released.into())));
+        let plan = ExecutionPlan {
+            root: *range_node(1, 1, 9),
+            total_cost: Default::default(),
+        };
+        let (running, ()) = tokio::join!(exec.execute(plan), async {
+            release.send(()).unwrap();
+        });
+        assert_eq!(collect_rows(running.unwrap().rows).await.len(), 1);
     }
 
     #[tokio::test]
