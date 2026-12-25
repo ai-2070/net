@@ -76,7 +76,15 @@ impl Cost {
     }
 }
 
-pub async fn run(fleet: &Fleet, seed: u64, seconds: u64) -> Result<(), Error> {
+/// `loss` is datagrams lost in ten thousand on every link, from the first
+/// subscription on.
+pub async fn run(
+    fleet: &Fleet,
+    apart: Duration,
+    loss: u64,
+    seed: u64,
+    seconds: u64,
+) -> Result<(), Error> {
     let name = |kind: &str, i: usize| -> &'static str {
         Box::leak(format!("{kind}-{i:02}").into_boxed_str())
     };
@@ -105,7 +113,8 @@ pub async fn run(fleet: &Fleet, seed: u64, seconds: u64) -> Result<(), Error> {
 
     let begun = Instant::now();
     let sites = (0..fleet.sites).map(|i| (site(i), None)).collect();
-    let federation = Federation::assemble(sites, &[""; INGRESSES], Duration::ZERO, true).await?;
+    let federation = Federation::assemble(sites, &["a", "b", "c"], apart, true).await?;
+    federation.lose(loss);
     println!("  connected in  {:.1} s", begun.elapsed().as_secs_f64());
 
     let all = fleet.sites * fleet.models * INGRESSES;

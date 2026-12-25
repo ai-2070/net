@@ -685,6 +685,49 @@ async fn the_production_call_lands_on_the_sensed_provider() {
     cell.cleanup();
 }
 
+/// A registration is one unacknowledged datagram. When it is lost, the consumer
+/// sends it again about a second later instead of waiting for the renewal at
+/// `ttl/2` (15 s), and once the provider answers it stops asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_registration_is_sent_again_until_the_provider_answers() {
+    let cell = Cell::stand_up("lost", true, &[(true, Duration::from_millis(1))]).await;
+    // Lose the first datagram: its send never resolves and is abandoned.
+    let sent = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let seen = Arc::clone(&sent);
+    cell.consumer.node.set_org_egress_send_policy_for_test(
+        net::adapter::net::OrgEgressSendPolicy {
+            deadline: Duration::from_millis(50),
+            stall: Arc::new(move |seq| {
+                let mut seen = seen.lock().unwrap();
+                seen.insert(seq);
+                seen.len() == 1
+            }),
+        },
+    );
+
+    let started = Instant::now();
+    let _armed = cell.call().await;
+    cell.await_projection(&[cell.id(0)], &[]).await;
+    let took = started.elapsed();
+    assert!(
+        took > Duration::from_millis(900),
+        "the first registration was not lost, so this shows nothing: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(8),
+        "a lost registration waited for its renewal: {took:?}"
+    );
+
+    let answered = sent.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        answered,
+        "a provider that answers must not be asked again before its renewal"
+    );
+    cell.cleanup();
+}
+
 /// Both providers viable, differing only in the estimate they report. The call
 /// follows the RANK — so treating the ranked list as an unordered set fails
 /// here even though the pruning witness above would still pass.

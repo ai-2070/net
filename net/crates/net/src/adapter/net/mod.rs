@@ -259,7 +259,7 @@ pub use mesh::{
 /// types in integration tests; each is `#[doc(hidden)]` at its definition and
 /// none of them exposes authority material or any control over the egress.
 #[cfg(any(test, feature = "fixtures"))]
-pub use mesh::{OrgEgressSendObserver, OrgEgressSendPhase, OrgEgressState};
+pub use mesh::{OrgEgressSendObserver, OrgEgressSendPhase, OrgEgressSendPolicy, OrgEgressState};
 /// Exported only so `set_stream_deliver_hook_for_test` has nameable types;
 /// `#[doc(hidden)]` and fixtures-gated at their definitions.
 #[cfg(any(test, feature = "fixtures"))]

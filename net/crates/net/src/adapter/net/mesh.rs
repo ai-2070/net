@@ -11266,6 +11266,32 @@ struct ArmedRefresh {
     /// alone assumed a full period was still available, which is only true when
     /// an `Established` arm is followed by a punctual worker.
     expires_at: Option<Instant>,
+    /// When this record must be renewed even if the provider is answering.
+    ///
+    /// Later than `deadline` only while the last registration is unanswered:
+    /// the worker then looks at `deadline` whether anything was heard, and
+    /// sends again only if not. See [`resend_delay`].
+    renew_at: Instant,
+    /// Registrations sent in a row without hearing from the provider.
+    unanswered: u32,
+}
+
+/// How long the first registration of an installation may go unanswered before
+/// it is sent again. Well above a round trip plus an evaluation, so a provider
+/// that answers is not asked twice.
+const SENSING_RESEND_AFTER: Duration = Duration::from_secs(1);
+
+/// How long to wait for an answer after `unanswered` earlier registrations went
+/// without one: 1 s, 2 s, 4 s, and so on up to the renewal `period`.
+///
+/// Registrations are single unacknowledged datagrams. Without this, one lost on
+/// the way was not sent again until its renewal at `ttl/2`, and the provider
+/// read `Unknown` for those 15 s. Doubling keeps a provider that is simply gone
+/// at the ordinary renewal rate after a few tries.
+fn resend_delay(unanswered: u32, period: Duration) -> Duration {
+    SENSING_RESEND_AFTER
+        .saturating_mul(1u32.checked_shl(unanswered).unwrap_or(u32::MAX))
+        .min(period)
 }
 
 /// The FLOOR on the refresh period, and therefore on the rate at which the
@@ -20947,6 +20973,30 @@ impl MeshNode {
         // nothing. Ignored by every other provenance, which derive their own.
         carried_expiry: Option<Instant>,
     ) -> bool {
+        Self::arm_sensing_refresh_after(
+            node,
+            key,
+            installation_id,
+            period,
+            provenance,
+            carried_expiry,
+            Some(0),
+        )
+    }
+
+    /// [`Self::arm_sensing_refresh`], for a caller that knows how the provider
+    /// has been answering: `unanswered` is how many registrations before this
+    /// one went without an answer, or `None` while the provider is being heard,
+    /// in which case only the ordinary renewal is scheduled.
+    fn arm_sensing_refresh_after(
+        node: &Arc<MeshNode>,
+        key: sensing::SensingLeaseKey,
+        installation_id: sensing::LeaseToken,
+        period: Duration,
+        provenance: SensingArmProvenance,
+        carried_expiry: Option<Instant>,
+        unanswered: Option<u32>,
+    ) -> bool {
         let now = Instant::now();
         let mut schedule = node.sensing_refresh.lock();
         if schedule.terminal {
@@ -20963,7 +21013,7 @@ impl MeshNode {
         //   AFTER its expiry. Unless somebody is already renewing it, adopt it
         //   by renewing IMMEDIATELY; the upstream damper drops the emission if
         //   the row turns out to be fresh after all.
-        let (deadline, expires_at) = match provenance {
+        let (renew_at, expires_at) = match provenance {
             // This arm follows a real wire registration, so the row vouches for
             // a full soft-state horizon from now.
             SensingArmProvenance::Established => {
@@ -20999,6 +21049,13 @@ impl MeshNode {
                 // only matters if that renewal fails.
                 (now, None)
             }
+        };
+        // Only a registration that just went out can be waiting for an answer.
+        let deadline = match (provenance, unanswered) {
+            (SensingArmProvenance::Established, Some(unanswered)) => {
+                now + resend_delay(unanswered, period)
+            }
+            _ => renew_at,
         };
         match schedule.armed.get(&key) {
             Some(existing) if existing.installation_id > installation_id => {
@@ -21039,6 +21096,8 @@ impl MeshNode {
                 seq,
                 installation_id,
                 period,
+                renew_at,
+                unanswered: unanswered.unwrap_or(0),
             },
         );
         Self::ensure_sensing_refresh_worker(node, &mut schedule);
@@ -21063,6 +21122,52 @@ impl MeshNode {
             node.sensing_refresh_wake.notify_one();
         }
         true
+    }
+
+    /// Whether load updates for `key`'s live installation are arriving now.
+    ///
+    /// Only a live stream counts. A relay's cached answer does not: it shows
+    /// the relay was reached, not that the provider was.
+    fn sensing_provider_is_heard(&self, key: &sensing::SensingLeaseKey) -> bool {
+        let sensing::SensingLeaseKey::ExactProvider { provider, .. } = key else {
+            return false;
+        };
+        let Some(view) = self.sensing_interest_leases.refresh_view(key) else {
+            return false;
+        };
+        let branch = sensing::ProviderInterestKey::new(
+            sensing::CapabilityInterestKey::for_spec(view.spec()),
+            *provider,
+        );
+        let now = Instant::now();
+        self.lock_sensing_observations()
+            .consumer_cells
+            .get(&branch)
+            .is_some_and(|cell| cell.is_live_at(now))
+    }
+
+    /// Put a record the worker took out back, to be renewed at its ordinary
+    /// time: its provider answered, so nothing has to be sent now.
+    ///
+    /// Yields to whatever was armed for the key meanwhile, unless that belongs
+    /// to an older installation.
+    fn keep_sensing_refresh(&self, key: sensing::SensingLeaseKey, record: ArmedRefresh) {
+        let mut schedule = self.sensing_refresh.lock();
+        let superseded = schedule
+            .armed
+            .get(&key)
+            .is_some_and(|armed| armed.installation_id >= record.installation_id);
+        if schedule.terminal || superseded {
+            return;
+        }
+        schedule.insert(
+            key,
+            ArmedRefresh {
+                deadline: record.renew_at,
+                unanswered: 0,
+                ..record
+            },
+        );
     }
 
     /// SETTLE `key`'s schedule after releasing the holder that `released`
@@ -21441,6 +21546,14 @@ impl MeshNode {
                     if terminal {
                         return;
                     }
+                    // OFF the schedule lock, like the effect below.
+                    let heard = live.sensing_provider_is_heard(&key);
+                    if heard && Instant::now() < record.renew_at {
+                        live.keep_sensing_refresh(key, record);
+                        drop(live);
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                     // OFF the schedule lock: the effect takes sensing locks and
                     // may emit.
                     let outcome = live.refresh_sensing_interest_lease(&key, record.installation_id);
@@ -21481,13 +21594,14 @@ impl MeshNode {
                         SensingRefreshOutcome::Absent | SensingRefreshOutcome::Superseded => None,
                     };
                     if let Some(provenance) = rearm {
-                        MeshNode::arm_sensing_refresh(
+                        MeshNode::arm_sensing_refresh_after(
                             &live,
                             key,
                             record.installation_id,
                             record.period,
                             provenance,
                             record.expires_at,
+                            (!heard).then(|| record.unanswered.saturating_add(1)),
                         );
                     }
                     // COOPERATIVE PROGRESS. `Fire` reaches no other await, so a

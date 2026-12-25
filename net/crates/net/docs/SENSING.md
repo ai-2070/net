@@ -361,6 +361,13 @@ live installation cannot postpone its renewal. An authority the node
 cannot author this audience under makes a refresh refuse rather than
 downgrade.
 
+A registration is a single unacknowledged datagram, so a lost one is sent
+again without waiting for that renewal. If no live update has arrived 1 s
+after a registration, the worker repeats it, then waits 2 s, 4 s and so on
+up to `ttl/2`. Once updates arrive, only the ordinary renewal is left. This
+covers retained demand; a caller that keeps its own leases resends them
+itself.
+
 A retention takes THREE facts from one acquisition transaction: the
 ticket, the installation that holder joined, and whether the wire row
 was (re-)registered. None of them is re-derived afterwards by a second
