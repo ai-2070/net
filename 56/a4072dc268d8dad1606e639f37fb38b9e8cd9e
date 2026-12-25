@@ -1,0 +1,30 @@
+net/crates/net/src/adapter/net/behavior/sensing/continuity.rs
+  s_77756dea984ca7::t_84522ee51ff2fb 408-413
+net/crates/net/src/adapter/net/mod.rs
+  s_77756dea984ca7::t_1f36653609f9fd 262
+net/crates/net/sdk/tests/org_exact_sensing.rs
+  s_77756dea984ca7::t_884951612f9b86 688-730
+net/crates/net/src/adapter/net/behavior/org_sensing_demand.rs
+  s_77756dea984ca7::t_884951612f9b86 3171-3191
+  s_77756dea984ca7::t_98b78133aa7a84 2416,2419-2420,2426,3735-3737,3765-3766,3778,3781-3782,3785,3794-3799
+net/crates/net/docs/SENSING.md
+  s_77756dea984ca7::t_884951612f9b86 364-370
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_4f589cf3a90b52 11269-11294,20975-20998,21016,21053-21059,21099-21100,21127-21172,21549-21556,21597,21604
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "56a4072dc268d8dad1606e639f37fb38b9e8cd9e",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
