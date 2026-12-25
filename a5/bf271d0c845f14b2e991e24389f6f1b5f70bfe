@@ -1,0 +1,49 @@
+net/crates/net/docs/SENSING.md
+  s_77756dea984ca7::t_63c41707eada78 820
+net/crates/net/sdk/examples/gpu_federation/federation.rs
+  s_77756dea984ca7::t_7241f77e2767e8 1048-1056
+net/crates/net/src/adapter/net/behavior/sensing/evaluator.rs
+  s_77756dea984ca7::t_5ec9781952621c 291-293,720-721,726-729,732-739
+  s_77756dea984ca7::t_2f24ea8c0cac0f 713,722-725
+  s_77756dea984ca7::t_700a374e9161c2 719
+  s_77756dea984ca7::t_3cfcff38a8d519 718
+net/crates/net/src/adapter/net/behavior/sensing/mod.rs
+  s_77756dea984ca7::t_5ec9781952621c 114,116-118
+  s_77756dea984ca7::t_2f24ea8c0cac0f 119-121
+net/crates/net/benches/sensing_signature.rs
+  s_77756dea984ca7::t_700a374e9161c2 35,144,200
+net/crates/net/src/adapter/net/behavior/sensing/emitter.rs
+  s_77756dea984ca7::t_2f24ea8c0cac0f 754-758
+  s_77756dea984ca7::t_3a2bfa02a7f8ae 769-770
+  s_77756dea984ca7::t_5ec9781952621c 510-514,517-520,526-530,743-753,759-768
+docs/internal/plans/SENSING_ATTESTATION_BATCHING_PLAN.md
+  s_77756dea984ca7::t_63c41707eada78 4-11
+docs/internal/plans/GPU_FEDERATION_LIVE_LOAD_PLAN.md
+  s_77756dea984ca7::t_7eed088f103add 60
+  s_77756dea984ca7::t_63c41707eada78 3,29-33,59,61-65,71-72,77,88
+net/crates/net/sdk/examples/gpu_federation/fleet.rs
+  s_77756dea984ca7::t_7241f77e2767e8 58-59,63-65,72-74
+net/crates/net/src/adapter/net/behavior/sensing/wire.rs
+  s_77756dea984ca7::t_5ec9781952621c 54-64,66,129-140,158-164,180-182,223-253,255,258-386,395,431,433-434,504-539,636-638,650,672-673,685,712-768,787-796,798,1014,1027,1032,1038-1142
+  s_77756dea984ca7::t_3c02c1dc333b30 1143
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_1fa74fbc03fcf6 8356-8438,32053-32206,32242,32259,32268,32270,32298-32311,32314-32316,37265-37281,45193-45196,45198,45242-45256,45469-45471,45525,45545,45665,45829-45830,45832-45837,45849
+net/crates/net/sdk/tests/gpu_federation.rs
+  s_77756dea984ca7::t_7241f77e2767e8 779-825
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a5bf271d0c845f14b2e991e24389f6f1b5f70bfe",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": null
+    }
+  }
+}
