@@ -2927,7 +2927,8 @@ mod tests {
             relay.kill_tunnels_for_test();
             relay.block_udp_for_test(!udp_answers);
 
-            let refreshed = registration.client.register(&device.entity_keypair_arc());
+            let keypair = device.entity_keypair_arc();
+            let refreshed = registration.client.register(&keypair);
             let refreshed = tokio::time::timeout(Duration::from_secs(30), refreshed).await;
             refreshed.expect("no hang").expect("refreshed");
             assert_eq!(device.relay_tunneled(addr), !udp_answers);
