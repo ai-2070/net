@@ -479,18 +479,16 @@ impl AggregatorRegistry {
                 .await
                 .map_err(|e| AggregatorRegistryError::ScaleFailed(format!("add_replicas: {e}")))?;
         } else if target < current {
-            // Shrink: remove_last is genuinely sequential — each
-            // pop awaits the previous handle's stop() so the
-            // parallel-Vec invariant in LifecycleGroup holds.
+            // Shrink. The replicas stop at the same time, as this
+            // holds the entry's lock.
             // Refuses to drop below 1 — guarded above by the
             // `target == 0` check, so the LifecycleGroupError
             // shouldn't fire, but we surface it cleanly if the
             // invariant breaks.
-            for _ in 0..(current - target) {
-                group.remove_last().await.map_err(|e| {
-                    AggregatorRegistryError::ScaleFailed(format!("remove_last: {e}"))
-                })?;
-            }
+            group
+                .remove_last_n(current - target)
+                .await
+                .map_err(|e| AggregatorRegistryError::ScaleFailed(format!("remove_last: {e}")))?;
         }
         // No-op when target == current — operator gets the
         // existing snapshot back.

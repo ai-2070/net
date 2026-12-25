@@ -1163,7 +1163,8 @@ impl MigrationHandle {
 
     /// Like [`wait`] with a caller-controlled timeout. On timeout
     /// the orchestrator record is aborted and the promise rejects
-    /// with a `DaemonError` describing the stall.
+    /// with a `DaemonError` describing the stall. Past `Cutover` the
+    /// migration goes on instead, and the error is `outcome-unknown`.
     #[napi]
     pub async fn wait_with_timeout(&self, timeout_ms: BigInt) -> Result<()> {
         let ms = daemon_bigint_u64("timeoutMs", timeout_ms)?;

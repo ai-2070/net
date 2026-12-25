@@ -312,6 +312,18 @@ pub mod wire {
         }
     }
 
+    /// Whether an encoded message carries what a source hands over at the
+    /// cutover: events, or a change of subscription.
+    pub(crate) fn hands_over(message: &[u8]) -> bool {
+        match message.first() {
+            Some(&MSG_SUBSCRIPTION_CHANGED) => true,
+            // The number of events follows the origin. Without any it is a
+            // message of the orchestrator.
+            Some(&MSG_BUFFERED_EVENTS) => message.get(9..13).is_some_and(|n| n != [0; 4]),
+            _ => false,
+        }
+    }
+
     /// The daemon an encoded message is about: every message has it right
     /// after its type.
     pub fn daemon_origin(message: &[u8]) -> Option<u64> {
@@ -1473,6 +1485,8 @@ struct MigrationRecord {
     repeated: bool,
     /// The source's final sequence, once it has reported it.
     final_through: Option<u64>,
+    /// How far the target has said it has replayed.
+    replayed: u64,
     /// Whether the target can replay events and join channels early (see
     /// `ReplayComplete`).
     replays: bool,
@@ -1501,6 +1515,7 @@ impl MigrationRecord {
             sent_at: now,
             repeated: false,
             final_through: None,
+            replayed: 0,
             replays: false,
             joins: false,
             ended: false,
@@ -1557,6 +1572,9 @@ pub struct MigrationListItem {
 
 /// How long a migration may go without progress before it fails, unless
 /// [`MigrationOrchestrator::set_progress_timeout`] says otherwise.
+///
+/// Each piece of the snapshot that is sent is progress, and so is each part of
+/// the source's final events that the target replays.
 pub const DEFAULT_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often the message a handed-over migration waits on is repeated.
@@ -1661,6 +1679,22 @@ impl MigrationOrchestrator {
         source_node: u64,
         target_node: u64,
     ) -> Result<Vec<MigrationMessage>, MigrationError> {
+        self.start_migration_sealing(daemon_origin, source_node, target_node, Ok)
+    }
+
+    /// [`Self::start_migration`], with `seal` applied to a snapshot taken on
+    /// this node before it is encoded and signed. If it fails, nothing has
+    /// been started. Not called for a remote source, which seals its own.
+    ///
+    /// Takes the snapshot, and encodes and signs up to 64 MiB of it, on the
+    /// calling thread.
+    pub fn start_migration_sealing(
+        &self,
+        daemon_origin: u64,
+        source_node: u64,
+        target_node: u64,
+        seal: impl FnOnce(StateSnapshot) -> Result<StateSnapshot, MigrationError>,
+    ) -> Result<Vec<MigrationMessage>, MigrationError> {
         // Atomic check-and-insert via entry() to prevent TOCTOU races
         let entry = match self.migrations.entry(daemon_origin) {
             dashmap::mapref::entry::Entry::Occupied(_) => {
@@ -1745,13 +1779,14 @@ impl MigrationOrchestrator {
             // Before the migration is recorded, so that a snapshot that
             // cannot be sent leaves the daemon free to run on and to
             // migrate later.
-            let messages = snapshot
-                .try_to_bytes()
-                .map_err(|e| MigrationError::StateFailed(e.to_string()))
-                .and_then(|bytes| chunk_snapshot(daemon_origin, bytes, snapshot.through_seq))
-                .and_then(|mut chunks| {
+            let (snapshot, messages) = seal(snapshot)
+                .and_then(|snapshot| {
+                    let bytes = snapshot
+                        .try_to_bytes()
+                        .map_err(|e| MigrationError::StateFailed(e.to_string()))?;
+                    let mut chunks = chunk_snapshot(daemon_origin, bytes, snapshot.through_seq)?;
                     self.sign_snapshot(daemon_origin, target_node, &mut chunks)?;
-                    Ok(chunks)
+                    Ok((snapshot, chunks))
                 })
                 .inspect_err(|_| {
                     if let Some(handler) = &self.source_handler {
@@ -1988,6 +2023,7 @@ impl MigrationOrchestrator {
             return Err(MigrationError::StateFailed(why));
         }
         record.sent_at = Instant::now();
+        record.replayed = replayed_seq;
 
         // Sanity-check the wire-shipped head against the wire-shipped
         // replayed_seq. A mismatch signals either a buggy target or a
@@ -2159,6 +2195,19 @@ impl MigrationOrchestrator {
         }
     }
 
+    /// Note how far the target has replayed the source's final events. Each
+    /// further one is progress, and puts off the next repeat, which has the
+    /// source send all of them again.
+    pub(crate) fn final_events_replayed(&self, daemon_origin: u64, replayed_seq: u64) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            let mut record = entry.lock();
+            if record.handed_over() && replayed_seq > record.replayed && record.advance().is_ok() {
+                record.replayed = replayed_seq;
+                record.sent_at = Instant::now();
+            }
+        }
+    }
+
     /// Look for migrations that have stopped, to be called now and then.
     ///
     /// Until the source has been told to hand over, a participant that has
@@ -2290,6 +2339,32 @@ impl MigrationOrchestrator {
             daemon_origin,
             reason,
         })
+    }
+
+    /// [`Self::abort_migration`], unless the source has been told to hand its
+    /// daemon over. Returns `None` then, and the migration goes on: the target
+    /// may hold the only copy, and only goes live if this node tells it to.
+    pub fn abort_before_handover(
+        &self,
+        daemon_origin: u64,
+        reason: String,
+    ) -> Result<Option<MigrationMessage>, MigrationError> {
+        let aborted = self
+            .migrations
+            .remove_if(&daemon_origin, |_, record| !record.lock().handed_over());
+        if aborted.is_none() {
+            return match self.is_migrating(daemon_origin) {
+                true => Ok(None),
+                false => Err(MigrationError::DaemonNotFound(daemon_origin)),
+            };
+        }
+        if let Some(source) = &self.source_handler {
+            let _ = source.abort(daemon_origin);
+        }
+        Ok(Some(MigrationMessage::MigrationFailed {
+            daemon_origin,
+            reason: MigrationFailureReason::StateFailed(reason),
+        }))
     }
 
     /// Check if a daemon is currently being migrated.
@@ -3906,6 +3981,33 @@ mod tests {
                 assert!(msg.contains("unknown MigrationFailureReason code"));
             }
             other => panic!("expected StateFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_migration_is_not_aborted_after_the_handover() {
+        let (reg, origin) = setup_registry();
+        let orch = MigrationOrchestrator::new(reg, 0x3333);
+        let start = || orch.start_migration(origin, 0x1111, 0x2222).unwrap();
+        let abort = || orch.abort_before_handover(origin, "cancelled".into());
+
+        start();
+        assert!(matches!(
+            abort(),
+            Ok(Some(MigrationMessage::MigrationFailed { .. }))
+        ));
+        assert!(!orch.is_migrating(origin));
+        assert_eq!(abort().unwrap_err(), MigrationError::DaemonNotFound(origin));
+
+        start();
+        let record = |phase| {
+            let entry = orch.migrations.get(&origin).unwrap();
+            entry.lock().state.force_phase(phase);
+        };
+        for phase in [MigrationPhase::Cutover, MigrationPhase::Complete] {
+            record(phase);
+            assert!(matches!(abort(), Ok(None)));
+            assert!(orch.is_migrating(origin), "it goes on");
         }
     }
 

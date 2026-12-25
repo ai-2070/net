@@ -10,6 +10,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
+use crate::adapter::net::compute::migration_source::HANDED_OVER_TTL;
 use crate::adapter::net::compute::migration_target::{RestoreContext, RestoredCopy, SnapshotId};
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
 use crate::adapter::net::compute::snapshot_proof::now_us;
@@ -914,6 +915,8 @@ impl MigrationSubprotocolHandler {
                     self.orchestrator.status(daemon_origin),
                     Some(MigrationPhase::Cutover | MigrationPhase::Complete)
                 ) {
+                    self.orchestrator
+                        .final_events_replayed(daemon_origin, replayed_seq);
                     return Ok(outbound);
                 }
                 self.orchestrator
@@ -1475,6 +1478,7 @@ impl MigrationSubprotocolHandler {
                 "migration given up: its orchestrator failed; the daemon goes on here",
             );
         }
+        self.source_handler.forget_handovers(HANDED_OVER_TTL);
         for daemon_origin in self.target_handler.abandon_orphans(ORPHAN_AGE) {
             tracing::warn!(
                 origin = format!("{daemon_origin:#x}"),
@@ -2993,6 +2997,51 @@ mod tests {
         let channel = crate::adapter::net::channel::ChannelName::new(name).unwrap();
         let record = |host: &DaemonHost| host.record_subscription(0xA, channel, None);
         net.nodes[&SOURCE].1.with_host(net.origin, record).unwrap();
+    }
+
+    /// A long log takes longer than the progress timeout to replay. While the
+    /// target gets on with it the migration goes on, and the source is not
+    /// asked for the log again.
+    #[test]
+    fn replaying_the_final_events_is_progress() {
+        let mut net = Net::new(0x3333, |kind, _| kind == wire::MSG_CLEANUP_COMPLETE);
+        net.start(0x3333);
+        let origin = net.origin;
+        let handler = &net.nodes[&0x3333].0;
+        assert_eq!(
+            handler.orchestrator().status(origin),
+            Some(MigrationPhase::Cutover)
+        );
+        handler
+            .orchestrator()
+            .set_progress_timeout(origin, Duration::from_millis(200));
+        let replayed = |replayed_seq| {
+            let message = MigrationMessage::ReplayComplete {
+                daemon_origin: origin,
+                replayed_seq,
+                target_head: CausalLink::genesis(origin, 0),
+                replays: true,
+                joins: true,
+            };
+            let message = wire::encode(&message).unwrap();
+            assert!(handler.handle_message(&message, TARGET).unwrap().is_empty());
+            handler.check_progress(&|_| false).len()
+        };
+        let mut repeats = 0;
+        for seq in 1..=10 {
+            std::thread::sleep(Duration::from_millis(30));
+            repeats += replayed(seq);
+        }
+        // None, but for a machine that stops for long between two lines.
+        assert!(repeats <= 3, "{repeats} of 10");
+        assert_eq!(*net.failures.lock(), []);
+
+        // The same position again is not progress.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(replayed(10), 1, "asked for again");
+        std::thread::sleep(Duration::from_millis(250));
+        replayed(10);
+        assert!(net.failures.lock()[0].to_string().contains("no answer for"));
     }
 
     /// The channels the target was asked to join since the last call.
