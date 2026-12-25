@@ -98,7 +98,10 @@ impl ReadinessEvaluator for Answer {
                 estimated_start: Some(self.start),
             }
         } else {
-            ReadinessEvaluation::NotReady { reason: 7 }
+            ReadinessEvaluation::NotReady {
+                reason: 7,
+                estimated_start: None,
+            }
         }
     }
 }

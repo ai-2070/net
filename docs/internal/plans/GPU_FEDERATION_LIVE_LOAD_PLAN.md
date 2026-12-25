@@ -1,6 +1,6 @@
 # Live load for large GPU federations
 
-Status: agreed, 2026-12-25; steps 1 and 2 done. Follows `GPU_FEDERATION_PLAN.md`.
+Status: agreed, 2026-12-25; steps 1 to 3 done. Follows `GPU_FEDERATION_PLAN.md`.
 
 **Goal:** 10 to 20 sites, 20 to 50 models each and a few ingresses, with load pushed as it changes.
 
@@ -30,7 +30,7 @@ Measured with simulated sites and three ingresses, every model on every site:
    - An operator may give every model its own pool, so 20x50 can mean 1,000 pools. An ingress can watch 4,096 pairs and 512 models.
    - Updates going to the same watchers at the same time share one packet and one signature, up to 16 at a time. This replaces sensing pools as units, which the first version of this plan had: it needs no model-to-pool map, and it also helps when every model has its own pool.
    - Still to do: an ingress stops watching models nobody asks for.
-3. **Rank cold models by their load time.** Each model keeps its own wait, and that includes loading, so no separate loaded state is sent. But a model that takes longer to load than the site's bound says only "not ready". It should say how long, so an ingress can pick the quickest site when none is ready.
+3. **Rank cold models by their load time.** Done. Each model keeps its own wait, and that includes loading, so no separate loaded state is sent. A site that is not ready says when it could start, and with no site ready the soonest is tried first. So a request waits for a copy that is already loading when that is sooner than loading another, and the format of an update did not change.
 4. **Correct for what an update cannot know yet:**
    - An ingress adds the calls it placed since a site's last update to that site's wait.
    - A call carries the wait it was chosen for. A site whose real wait is much longer says so at once, and the ingress picks again. A wrong choice then costs one round trip, not a queue.
@@ -68,7 +68,7 @@ All pairs seen as quickly as before, and p95 is 29 to 30 ms.
 
 - **Partners.** A partner granted one model may see that pool's wait, which it can see today, but not which other models are loaded.
 - **Lost updates.** One datagram each, repaired by the next sample. Measure at 1 to 3% loss before adding resends.
-- **Wire format.** Step 2 changed it: older nodes cannot read these updates, nor newer ones theirs. Steps 3 and 4 will too.
+- **Wire format.** Step 2 changed it: older nodes cannot read these updates, nor newer ones theirs. Step 4 will too.
 - **Relays.** A relay that passes on one update of a batch sends up to 15 digests of 32 bytes with it. Ingresses connect to sites directly, so this only affects other uses.
 
 ## Done when

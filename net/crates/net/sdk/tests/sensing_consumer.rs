@@ -172,14 +172,20 @@ impl ReadinessEvaluator for Answer {
             start_within: request.work_latency.provider_start_within,
         });
         if !self.ready.load(Ordering::Relaxed) {
-            return ReadinessEvaluation::NotReady { reason: 7 };
+            return ReadinessEvaluation::NotReady {
+                reason: 7,
+                estimated_start: None,
+            };
         }
         let start = Duration::from_millis(self.start_ms.load(Ordering::Relaxed));
         match request.work_latency.provider_start_within {
             // The provider cannot start inside the bound it was ASKED about.
             // A larger consumer budget cannot overturn this answer, because it
             // is an answer to a different question.
-            Some(bound) if start > bound => ReadinessEvaluation::NotReady { reason: 9 },
+            Some(bound) if start > bound => ReadinessEvaluation::NotReady {
+                reason: 9,
+                estimated_start: None,
+            },
             _ => ReadinessEvaluation::Ready {
                 estimated_start: Some(start),
             },

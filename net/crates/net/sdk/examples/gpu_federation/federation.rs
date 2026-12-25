@@ -475,14 +475,17 @@ impl ReadinessEvaluator for Readiness {
         let Some(wait) = wait else {
             return ReadinessEvaluation::NotReady {
                 reason: REASON_FULL,
+                estimated_start: None,
             };
         };
         match request.work_latency.provider_start_within {
             Some(bound) if wait > bound => ReadinessEvaluation::NotReady {
                 reason: START_BOUND_EXCEEDED,
+                estimated_start: Some(wait),
             },
             _ if wait > self.ready_within => ReadinessEvaluation::NotReady {
                 reason: REASON_QUEUEING,
+                estimated_start: Some(wait),
             },
             _ => ReadinessEvaluation::Ready {
                 estimated_start: Some(wait),

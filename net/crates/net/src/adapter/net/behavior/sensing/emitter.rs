@@ -267,7 +267,10 @@ impl DueBeat {
         let evaluation = evaluation.unwrap_or(ReadinessEvaluation::TemporarilyUnevaluable);
         let (status, status_reason) = project_evaluation(&evaluation);
         let estimated_start = match evaluation {
-            ReadinessEvaluation::Ready { estimated_start } => estimated_start,
+            ReadinessEvaluation::Ready { estimated_start }
+            | ReadinessEvaluation::NotReady {
+                estimated_start, ..
+            } => estimated_start,
             _ => None,
         };
         UnsignedAttestation {

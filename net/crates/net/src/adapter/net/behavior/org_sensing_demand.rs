@@ -308,10 +308,36 @@ impl OrgSensedProjection {
         load: impl Fn(u64) -> u32,
         charge: impl Fn(u64) -> Duration,
     ) -> Vec<u64> {
-        let mut order: Vec<(Duration, u64)> = self
-            .viable
-            .iter()
-            .map(|&id| {
+        self.by_cost(self.viable.iter().copied(), load, charge)
+    }
+
+    /// The providers sensed not ready that say when they could start, in the
+    /// order a call with no ready provider should try them: as
+    /// [`Self::viable_for_call`] orders the ready ones. A model still loading
+    /// elsewhere is then waited for, or a cold one loaded, whichever is
+    /// sooner.
+    pub fn later_for_call(
+        &self,
+        load: impl Fn(u64) -> u32,
+        charge: impl Fn(u64) -> Duration,
+    ) -> Vec<u64> {
+        let says_when = |id: &u64| {
+            let row = self.rows.iter().find(|row| row.provider == *id);
+            row.is_some_and(|row| row.estimated_start.is_some())
+        };
+        let later = self.non_viable.iter().copied().filter(says_when);
+        self.by_cost(later, load, charge)
+    }
+
+    fn by_cost(
+        &self,
+        ids: impl IntoIterator<Item = u64>,
+        load: impl Fn(u64) -> u32,
+        charge: impl Fn(u64) -> Duration,
+    ) -> Vec<u64> {
+        let mut order: Vec<(Duration, u64)> = ids
+            .into_iter()
+            .map(|id| {
                 let row = self.rows.iter().find(|row| row.provider == id);
                 let cost = row.map_or(Duration::MAX, |row| {
                     row.route_estimate
@@ -371,7 +397,7 @@ impl OrgSensedProjection {
 ///
 /// A stable class-ordered PERMUTATION of the input list: sensed-viable
 /// candidates first in SENSED RANK ORDER, then everything with no verdict in
-/// input order, then the ones sensed not-ready in input order. It adds no
+/// input order, then the ones sensed not-ready in the order of `pruned`. It adds no
 /// comparison sort over the complete list, no map and no fixed-size array —
 /// membership is a linear scan of two slices bounded by `S`.
 ///
@@ -424,6 +450,16 @@ pub fn org_sensed_bucket_permutation(
         {
             emitted[index] = true;
             viable.push(index);
+        }
+    }
+
+    // Not-ready ones in the order given, which goes behind all the rest.
+    for unwanted in pruned {
+        if let Some(index) =
+            (0..providers.len()).find(|&i| !emitted[i] && owned_at(i) && providers[i] == *unwanted)
+        {
+            emitted[index] = true;
+            non_viable.push(index);
         }
     }
 
@@ -4781,6 +4817,39 @@ mod tests {
         let _ = node.try_release_sensing_interest_lease(taken);
         drop(demand);
         drop(family);
+    }
+
+    /// With nobody ready, the soonest is tried first. One that does not say
+    /// when is left to the caller, and a ready one never appears.
+    #[test]
+    fn those_not_ready_are_tried_soonest_first() {
+        let row = |provider, readiness, start_s: Option<u64>| OrgSensedRow {
+            provider,
+            readiness,
+            estimated_start: start_s.map(Duration::from_secs),
+            route_estimate: Duration::from_millis(5),
+        };
+        use sensing::ProjectedReadiness::{NotReady, Ready};
+        let projection = OrgSensedProjection {
+            rows: vec![
+                row(1, NotReady, Some(20)),
+                row(2, NotReady, None),
+                row(3, NotReady, Some(4)),
+                row(4, Ready, Some(1)),
+            ],
+            viable: vec![4],
+            potential: vec![],
+            non_viable: vec![1, 2, 3],
+        };
+        let free = |_| Duration::ZERO;
+        assert_eq!(projection.later_for_call(|_| 0, free), [3, 1]);
+        let dear = |id| Duration::from_secs(if id == 3 { 30 } else { 0 });
+        assert_eq!(projection.later_for_call(|_| 0, dear), [1, 3]);
+        // And the whole list keeps that order, behind everyone else.
+        assert_eq!(
+            org_sensed_bucket_permutation(&[true; 5], &[1, 2, 3, 4, 5], &[4], &[3, 1, 2]),
+            [3, 4, 2, 0, 1]
+        );
     }
 
     /// The near-tie rule on plain data: load decides inside the band, ties

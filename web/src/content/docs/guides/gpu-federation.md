@@ -69,7 +69,8 @@ impl ReadinessEvaluator for Readiness {
         match self.cluster.estimated_wait("llama-70b") {
             Some(wait) if wait <= DEFAULT_PROVIDER_START_WITHIN =>
                 ReadinessEvaluation::Ready { estimated_start: Some(wait) },
-            _ => ReadinessEvaluation::NotReady { reason: 1 },
+            // Not in time, but say when: with no site ready, the soonest is tried first.
+            wait => ReadinessEvaluation::NotReady { reason: 1, estimated_start: wait },
         }
     }
 }
@@ -93,6 +94,10 @@ so a distant site is used only when the wait nearby is longer than the trip. A s
 ready or not ready reaches them at once, and so does an estimate that moved by 50 ms
 or more. Signal every scheduler change with `changed()`; smaller moves are held
 until the next two-second sample.
+
+The wait includes loading the model. If every site has it cold, the one that loads it
+soonest gets the request, and later requests wait for that copy while that is quicker
+than loading another.
 
 Say ready for as long as a caller would accept the wait. The example uses the same
 two seconds a call asks for by default. A site that says not ready early gives up
