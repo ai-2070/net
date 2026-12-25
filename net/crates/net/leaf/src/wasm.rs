@@ -72,7 +72,7 @@ use crate::stream::Reliability;
 /// Past it, the attempt fails with the corrected typing: an ICE
 /// timeout, upgraded to `UdpBlocked` only if the STUN probe against
 /// the anchor's published `rtc_addr` also failed.
-pub const ICE_DEADLINE_MS: i32 = 10_000;
+pub const ICE_DEADLINE_MS: u64 = 10_000;
 
 /// How long a browser ↔ browser attempt waits for ICE.
 ///
@@ -80,7 +80,7 @@ pub const ICE_DEADLINE_MS: i32 = 10_000;
 /// "how long before ICE is hopeless" is a property of the network
 /// and the browser, not of which peer is at the other end — and two
 /// numbers would be two answers to it.
-pub const PEER_ICE_DEADLINE_MS: u64 = ICE_DEADLINE_MS as u64;
+pub const PEER_ICE_DEADLINE_MS: u64 = ICE_DEADLINE_MS;
 
 /// How long a relayed session's handshake may take (§9 step 2).
 ///
@@ -90,7 +90,7 @@ pub const PEER_ICE_DEADLINE_MS: u64 = ICE_DEADLINE_MS as u64;
 /// thing: a peer that never answers here is discoverable but not
 /// reachable through the anchor, which is not an ICE outcome and
 /// must not be counted as one.
-const RELAY_SESSION_DEADLINE_MS: i32 = 5_000;
+const RELAY_SESSION_DEADLINE_MS: u64 = 5_000;
 
 /// The prefix a `peer_offer` refusal carries when the peer has not
 /// been discovered.
@@ -4263,10 +4263,9 @@ impl LeafNode {
         })
         .map_err(js)?;
 
-        let mut waited = 0;
-        while waited < RELAY_SESSION_DEADLINE_MS {
+        let deadline = clock::Deadline::in_ms(RELAY_SESSION_DEADLINE_MS);
+        while !deadline.expired_at(clock::now()) {
             gloo_timer_sleep(TICK_MS).await.ok();
-            waited += TICK_MS;
             let outcome = with_node(&self.inner, |guard| {
                 guard.pump();
                 if guard.node.has_session(peer) {
@@ -4850,8 +4849,8 @@ async fn service_control_plane(inner: &Rc<RefCell<Inner>>) -> Result<(), LeafErr
 /// Poll until the DataChannel opens, servicing the control plane,
 /// or fail with the corrected ICE typing.
 async fn wait_for_channel(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<(), JsError> {
-    let mut waited = 0;
-    while waited < ICE_DEADLINE_MS {
+    let deadline = clock::Deadline::in_ms(ICE_DEADLINE_MS);
+    loop {
         // Serviced before the first sleep: the listener sends its
         // own candidate as the trickle socket's first frame, and
         // applying it immediately is the head start S0b measured
@@ -4872,8 +4871,13 @@ async fn wait_for_channel(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<()
         if let Some(ended) = ended {
             return Err(js(ended));
         }
+        // By the clock: a background tab's timers fire once a second, or
+        // once a minute. Read after the channel, which may have opened
+        // during a sleep that outlasted the deadline.
+        if deadline.expired_at(clock::now()) {
+            break;
+        }
         gloo_timer_sleep(TICK_MS).await.ok();
-        waited += TICK_MS;
     }
 
     // The deadline passed. The HTTPS bootstrap demonstrably
@@ -4896,9 +4900,9 @@ async fn wait_for_channel(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<()
 /// failure — but it IS the best diagnosis available if the session
 /// never arrives, so it is kept and reported then.
 async fn wait_for_session(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<(), JsError> {
-    let mut waited = 0;
+    let deadline = clock::Deadline::in_ms(ICE_DEADLINE_MS);
     let mut dialog_ended: Option<LeafError> = None;
-    while waited < ICE_DEADLINE_MS {
+    loop {
         if let Err(e) = service_control_plane(inner).await {
             dialog_ended = Some(e);
         }
@@ -4909,8 +4913,10 @@ async fn wait_for_session(inner: &Rc<RefCell<Inner>>, peer: NodeId) -> Result<()
         if installed {
             return Ok(());
         }
+        if deadline.expired_at(clock::now()) {
+            break;
+        }
         gloo_timer_sleep(TICK_MS).await.ok();
-        waited += TICK_MS;
     }
     Err(js(match dialog_ended {
         Some(ended) => LeafError::Session(format!(
