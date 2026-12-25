@@ -861,6 +861,12 @@ impl ReliableStream {
     /// it does not wait for it: the receiver asks for that one.
     pub const UNKNOWN_PATH_RTO: Duration = Duration::from_millis(300);
 
+    /// The RTO stays above the smoothed round trip by at least this and an
+    /// eighth of that round trip. The measured variance of a steady path goes
+    /// to nearly nothing, and then a small step in the delay would time out
+    /// everything in flight.
+    const LEAST_RTO_MARGIN: Duration = Duration::from_millis(25);
+
     /// Upper bound on the adaptive RTO (H-5). Caps how long a genuinely
     /// lost packet waits before the timeout backstop resends it.
     pub const MAX_RTO: Duration = Duration::from_secs(2);
@@ -1093,7 +1099,8 @@ impl ReliableStream {
     /// Fold an RTT sample into the smoothed estimate and recompute the
     /// RTO (RFC 6298). Called from `on_ack` for non-retransmitted
     /// packets only (Karn's algorithm — a retransmitted packet's ack is
-    /// ambiguous). The RTO is clamped to [`Self::MIN_RTO`, `Self::MAX_RTO`].
+    /// ambiguous). The variance term is at least
+    /// [`Self::LEAST_RTO_MARGIN`] and `SRTT / 8`. The RTO is clamped to [`Self::MIN_RTO`, `Self::MAX_RTO`].
     fn update_rto(&mut self, rtt: Duration) {
         match self.srtt {
             None => {
@@ -1109,7 +1116,8 @@ impl ReliableStream {
             }
         }
         let srtt = self.srtt.unwrap_or(rtt);
-        self.rto = (srtt + self.rttvar * 4).clamp(Self::MIN_RTO, Self::MAX_RTO);
+        let margin = (self.rttvar * 4).max(Self::LEAST_RTO_MARGIN + srtt / 8);
+        self.rto = (srtt + margin).clamp(Self::MIN_RTO, Self::MAX_RTO);
         self.backoff = 0;
         self.share.path().measure(self.rto);
     }
@@ -2305,10 +2313,23 @@ mod tests {
         // A huge RTT estimate caps at MAX_RTO.
         s.update_rto(Duration::from_secs(10));
         assert_eq!(s.rto, ReliableStream::MAX_RTO, "RTO capped at MAX");
-        // A fresh stream with a tiny RTT floors at MIN_RTO.
+        // A fresh stream with a tiny RTT keeps the least margin.
         let mut s2 = ReliableStream::with_settings(Duration::from_millis(50), 32, 3);
         s2.update_rto(Duration::from_micros(1));
-        assert_eq!(s2.rto, ReliableStream::MIN_RTO, "tiny RTT floored at MIN");
+        assert!(s2.rto >= ReliableStream::LEAST_RTO_MARGIN, "{:?}", s2.rto);
+        assert!(s2.rto < ReliableStream::LEAST_RTO_MARGIN + Duration::from_millis(1));
+    }
+
+    /// On a path that never varies, a step in the delay is not a loss.
+    #[test]
+    fn a_steady_path_keeps_a_margin_for_a_delay_step() {
+        let ms = Duration::from_millis;
+        for (steady, step) in [(1, 20), (100, 30), (400, 60)] {
+            let mut s = ReliableStream::new();
+            (0..64).for_each(|_| s.update_rto(ms(steady)));
+            assert!(s.rttvar < ms(1), "precondition: {:?}", s.rttvar);
+            assert!(s.rto > ms(steady + step), "{steady} ms: {:?}", s.rto);
+        }
     }
 
     #[test]
