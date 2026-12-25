@@ -5583,7 +5583,12 @@ const PROBES_PER_ROUND: u32 = 3;
 /// silence rule, so a flood of claims costs bounded memory.
 const MAX_PENDING_PROBE_REPLACEMENTS: usize = 64;
 
-/// First wait before an unanswered routed msg1 is sent again
+/// The initiator's ephemeral key: the first 32 bytes of a msg1, in the clear.
+fn msg1_ephemeral(msg1: &[u8]) -> Option<[u8; 32]> {
+    msg1.get(..32)?.try_into().ok()
+}
+
+/// First wait before an unanswered msg1 is sent again
 /// (RECONNECTION_LATENCY_PLAN slice 8). Doubles per resend up to
 /// [`MSG1_RESEND_CAP`], within one attempt's `handshake_timeout`.
 ///
@@ -34868,7 +34873,12 @@ impl MeshNode {
             // loop — tokio routes a UDP datagram to exactly one
             // waiter — and the response could be swallowed by
             // either consumer.
-            forward_to_direct_initiator(&ctx.pending_direct_initiators, source, parsed.payload);
+            //
+            // An `accept`ed peer that did not hear the msg2 sends its msg1
+            // again, and is told the same again.
+            if !Self::repeat_msg2(&parsed.payload, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
+                forward_to_direct_initiator(&ctx.pending_direct_initiators, source, parsed.payload);
+            }
             return;
         }
 
@@ -35352,7 +35362,7 @@ impl MeshNode {
         initiator_ephemeral.copy_from_slice(&parsed.payload[..32]);
         // Slice 8: another copy of a msg1 this node has answered. Say the
         // same msg2 again, before any Noise work.
-        if Self::resend_msg2(&initiator_ephemeral, ctx) {
+        if Self::repeat_msg2(&parsed.payload, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
             return;
         }
         let msg1_payload = match noise.read_message(&parsed.payload) {
@@ -36033,7 +36043,7 @@ impl MeshNode {
         });
     }
 
-    /// Say again the msg2 that answered the msg1 with `ephemeral`, if one was
+    /// Say again the msg2 that answered `msg1`, if one was
     /// sent lately and the session it belongs to is still installed. Sent
     /// where the first one went, never to the copy's own source, which nothing
     /// has authenticated. Returns whether one was held for a live session.
@@ -36041,15 +36051,18 @@ impl MeshNode {
     /// The ephemeral alone names the handshake: it is in the clear, so anyone
     /// who saw the msg1 can ask, and all they get is what replaying the whole
     /// msg1 would give them (see [`msg2_copies`]).
-    fn resend_msg2(ephemeral: &[u8; 32], ctx: &DispatchCtx) -> bool {
-        let Some(again) = ctx
-            .msg2_copies
-            .take_resend(ephemeral, std::time::Instant::now())
+    fn repeat_msg2(
+        msg1: &[u8],
+        copies: &msg2_copies::Msg2Copies,
+        peers: &DashMap<u64, PeerInfo>,
+        sink: &PeerSink,
+    ) -> bool {
+        let Some(again) = msg1_ephemeral(msg1)
+            .and_then(|ephemeral| copies.take_resend(&ephemeral, std::time::Instant::now()))
         else {
             return false;
         };
-        let installed = ctx
-            .peers
+        let installed = peers
             .get(&again.peer_node_id)
             .is_some_and(|p| p.session.session_id() == again.session_id);
         if !installed {
@@ -36057,11 +36070,11 @@ impl MeshNode {
         }
         // Shed rather than queue, like every reply an unauthenticated
         // datagram can ask for.
-        if let Err(e) = ctx.sink.try_send(&again.datagram, again.next_hop) {
+        if let Err(e) = sink.try_send(&again.datagram, again.next_hop) {
             tracing::debug!(
                 peer_node_id = again.peer_node_id,
                 reason = %e,
-                "routed handshake: msg2 copy not sent, egress socket not ready"
+                "handshake: msg2 copy not sent, egress socket not ready"
             );
         }
         true
@@ -60039,8 +60052,8 @@ impl MeshNode {
     /// Minting a fresh handshake per attempt desynchronises the pair
     /// beyond repair. The only direct responder is [`Self::accept`],
     /// which is ONE-SHOT — it returns after its first success and stops
-    /// listening, and the dispatch loop drops unsolicited direct
-    /// handshakes rather than answering them. So a responder that was
+    /// listening, and after that the node only repeats the `msg2` it sent
+    /// ([`Self::repeat_msg2`]). So a responder that was
     /// merely slow to be scheduled consumes the FIRST `msg1` and
     /// answers that one. A fresh-per-attempt initiator has by then
     /// discarded the state that `msg2` belongs to: it fails
@@ -60082,10 +60095,12 @@ impl MeshNode {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self
-                .try_handshake_initiator(peer_addr, &packet, &mut handshake)
-                .await
-            {
+            let answered = tokio::select! {
+                biased;
+                answered = self.try_handshake_initiator(peer_addr, &packet, &mut handshake) => answered,
+                never = self.resend_msg1(peer_addr, &packet) => match never {},
+            };
+            match answered {
                 Ok(peer_flags) => {
                     return handshake
                         .into_session_keys_with_binding()
@@ -60098,6 +60113,22 @@ impl MeshNode {
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    /// Send a direct msg1 again on a short backoff for as long as an attempt
+    /// waits, so that a lost msg1 or msg2 costs one wait and not the attempt.
+    /// Only over UDP: an RTC channel does its own resending.
+    async fn resend_msg1(&self, peer_addr: PeerAddr, packet: &Bytes) -> std::convert::Infallible {
+        if peer_addr.udp().is_none() {
+            std::future::pending::<()>().await;
+        }
+        let mut wait = MSG1_RESEND_FIRST;
+        loop {
+            tokio::time::sleep(wait).await;
+            // A failed resend is a lost one: the next may get through.
+            let _ = self.sink.send(packet, peer_addr).await;
+            wait = (wait * 2).min(MSG1_RESEND_CAP);
         }
     }
 
@@ -60514,6 +60545,11 @@ impl MeshNode {
                     continue;
                 }
 
+                // A peer accepted earlier that did not hear the answer.
+                if Self::repeat_msg2(&p.payload, &self.msg2_copies, &self.peers, &self.sink) {
+                    continue;
+                }
+
                 // Pace BEFORE the Noise read: the point is to bound
                 // the responder's cryptographic work, and a rejected
                 // source must not buy a Diffie-Hellman.
@@ -60550,12 +60586,13 @@ impl MeshNode {
                 return Ok::<_, AdapterError>((
                     source,
                     super::handshake_payload::decode_flags(&msg1_payload),
+                    msg1_ephemeral(&p.payload),
                 ));
             }
         })
         .await;
 
-        let (source, peer_flags) = match waited {
+        let (source, peer_flags, ephemeral) = match waited {
             Ok(inner) => inner?,
             Err(_) => {
                 // A decrypt failure outranks a paced drop: it is the
@@ -60595,6 +60632,22 @@ impl MeshNode {
         let (keys, handshake_hash) = handshake
             .into_session_keys_with_binding()
             .map_err(|e| AdapterError::Fatal(format!("key extraction failed: {}", e)))?;
+
+        // This `accept` is over once it returns, so a lost msg2 is said again
+        // by whoever reads the socket next: another `accept`, or the dispatch
+        // loop.
+        if let Some(ephemeral) = ephemeral {
+            self.msg2_copies.keep(
+                ephemeral,
+                msg2_copies::Resend {
+                    peer_node_id,
+                    session_id: keys.session_id,
+                    datagram: packet,
+                    next_hop: source,
+                },
+                std::time::Instant::now(),
+            );
+        }
 
         Ok((keys, handshake_hash, source, peer_flags))
     }
