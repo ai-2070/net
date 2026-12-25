@@ -95,9 +95,11 @@ pub struct RtcConfig {
     /// Advisory `buffered_amount` threshold; see
     /// [`DEFAULT_BUFFERED_AMOUNT_ADVISORY`].
     pub buffered_amount_advisory: usize,
-    /// Bounded RTC ingress depth. A full input drops with a counter —
-    /// it must never block the driver, because a blocked driver stalls
-    /// every peer's `poll_output`.
+    /// Bounded RTC ingress depth. A full input never blocks the driver,
+    /// because a blocked driver stalls every peer's `poll_output`: the
+    /// driver holds a bounded amount per session and then stops reading
+    /// that session's data, so its peer sends it again. Lossy packets are
+    /// dropped with a counter.
     pub ingress_queue_packets: usize,
     /// Answer RFC 5389 binding requests on the RTC socket.
     pub serve_stun: bool,
