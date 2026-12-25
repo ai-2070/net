@@ -293,8 +293,8 @@ async fn run_recv_blob(
     };
     let started = Instant::now();
     // Stream the blob chunk-by-chunk straight to disk rather than
-    // assembling the whole payload in RAM first: peak memory is ~one chunk,
-    // so the practical size ceiling is free disk, not process memory.
+    // assembling the whole payload in RAM first: at most eight chunks (32
+    // MiB) are in memory, so the practical size ceiling is free disk, not process memory.
     // `fetch_blob_stream` yields verified chunks in manifest order, so
     // writing them sequentially preserves integrity (no whole-blob rehash).
     use futures::StreamExt as _;
