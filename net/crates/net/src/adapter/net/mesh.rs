@@ -354,6 +354,11 @@ pub struct ControlPlaneStats {
     pub ack_range_packets_sent: AtomicU64,
     /// Individual `StreamAckRanges` events emitted.
     pub ack_range_events_sent: AtomicU64,
+    /// Authentic packets received so long after later ones that the replay
+    /// window did not reach back to them, and dropped for it. Packets are
+    /// sealed before they wait in the sender's scheduler, so growth here
+    /// says that its queues are too long, or that packets are replayed.
+    pub overtaken_packets_dropped: AtomicU64,
 }
 
 impl ControlPlaneStats {
@@ -1360,6 +1365,24 @@ use crate::event::{Batch, StoredEvent};
 /// [`MeshNode::poll_shard`] drains.
 type InboundQueues = Arc<InboundQueue>;
 
+/// How long after giving held-back credit back it is said again, the first
+/// time, and how often. The gaps double: 10 within half a minute.
+const CREDIT_REPEAT_AFTER: Duration = Duration::from_millis(50);
+const CREDIT_REPEATS: u32 = 9;
+
+/// A stream whose sender is told of less than it had accepted, because the
+/// queue it feeds is filling ([`InboundQueue::consumed_to_report`]).
+struct HeldCredit {
+    session: std::sync::Weak<NetSession>,
+    /// The consumed total that the sender was told, and the true one.
+    reported: u64,
+    consumed: u64,
+    ack_seq: u64,
+    /// Once the sender was told the true one: when to repeat it, and how
+    /// often that was done.
+    released: Option<(Instant, u32)>,
+}
+
 /// See [`InboundQueues`]. What they hold is bounded
 /// ([`MeshNodeConfig::inbound_queue_bytes`]): a node that does not read
 /// them, an RPC-only service for one, used to keep everything its peers
@@ -1374,6 +1397,10 @@ pub(crate) struct InboundQueue {
     /// Events that found the queue full: fire-and-forget ones dropped, and
     /// reliable packets refused, which their senders keep and resend.
     refused: AtomicU64,
+    /// Credit held back while the queue was over half full, by session and
+    /// stream, and how many streams that is.
+    held_credit: parking_lot::Mutex<HashMap<(u64, u64), HeldCredit>>,
+    holding: AtomicUsize,
     /// Raised on every push, so a bus subscriber waiting on this node's
     /// [`Adapter::arrivals`] polls at once (perf audit 86).
     arrivals: Arc<crate::adapter::ArrivalSignal>,
@@ -1389,6 +1416,90 @@ impl InboundQueue {
 
     fn is_full(&self) -> bool {
         self.bytes.load(Ordering::Relaxed) >= self.limit
+    }
+
+    /// Whether streams that feed the queue get no more credit. A sender then
+    /// stops at the end of its window, which the other half has room for.
+    /// Refusing its packets instead looks like loss to it: it resends them,
+    /// and cuts the congestion window that all its streams to this node share.
+    fn holds_credit(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) >= self.limit / 2
+    }
+
+    /// What to tell the sender of a stream that it has consumed, in place of
+    /// `consumed`, the true total. `fed` is what the packet at hand added to
+    /// it, if that goes to the queue while [`Self::holds_credit`], or 0.
+    fn consumed_to_report(
+        &self,
+        session: &Arc<NetSession>,
+        stream_id: u64,
+        consumed: u64,
+        ack_seq: u64,
+        fed: u64,
+    ) -> u64 {
+        if fed == 0 && self.holding.load(Ordering::Acquire) == 0 {
+            return consumed;
+        }
+        use std::collections::hash_map::Entry;
+        let mut held = self.held_credit.lock();
+        let reported = match held.entry((session.session_id(), stream_id)) {
+            Entry::Occupied(mut entry) if entry.get().released.is_none() => {
+                let credit = entry.get_mut();
+                credit.consumed = consumed;
+                credit.ack_seq = credit.ack_seq.max(ack_seq);
+                credit.reported
+            }
+            // The sender goes on, so it has the credit it was given back.
+            Entry::Occupied(entry) if fed == 0 && consumed > entry.get().consumed => {
+                entry.remove();
+                consumed
+            }
+            Entry::Occupied(_) if fed == 0 => consumed,
+            Entry::Vacant(_) if fed == 0 => consumed,
+            entry => {
+                let reported = consumed.saturating_sub(fed);
+                entry.insert_entry(HeldCredit {
+                    session: Arc::downgrade(session),
+                    reported,
+                    consumed,
+                    ack_seq,
+                    released: None,
+                });
+                reported
+            }
+        };
+        self.holding.store(held.len(), Ordering::Release);
+        reported
+    }
+
+    /// The streams whose senders are to be told of all they had consumed,
+    /// once the queue has room again: session, stream, total and ack. The
+    /// sender may have nothing left to resend, and so nothing to ask with if
+    /// that is lost: it is repeated until the stream goes on, or for a while.
+    fn credit_to_release(&self, now: Instant) -> Vec<(Arc<NetSession>, u64, u64, u64)> {
+        let mut due = Vec::new();
+        if self.holding.load(Ordering::Acquire) == 0 {
+            return due;
+        }
+        let holds = self.holds_credit();
+        let mut held = self.held_credit.lock();
+        held.retain(|&(_, stream_id), credit| {
+            let Some(session) = credit.session.upgrade() else {
+                return false;
+            };
+            let repeats = match credit.released {
+                _ if holds => return true,
+                None => 0,
+                Some((at, _)) if now < at => return true,
+                Some((_, CREDIT_REPEATS)) => return false,
+                Some((_, repeats)) => repeats + 1,
+            };
+            credit.released = Some((now + CREDIT_REPEAT_AFTER * (1 << repeats), repeats));
+            due.push((session, stream_id, credit.consumed, credit.ack_seq));
+            true
+        });
+        self.holding.store(held.len(), Ordering::Release);
+        due
     }
 
     fn push(&self, shard: u16, event: StoredEvent) {
@@ -4331,7 +4442,9 @@ pub struct MeshNodeConfig {
     /// [`MeshNode::start`] omits it.
     pub capability_reannounce_interval: Duration,
     /// The most event payload bytes the application's inbound queues hold
-    /// for [`MeshNode::poll_shard`]. Past it, a reliable packet bound for
+    /// for [`MeshNode::poll_shard`]. From half of it on, reliable streams
+    /// that feed them get no more send credit until events are read, so
+    /// their senders see backpressure. Past it, a reliable packet bound for
     /// them is not accepted, so its sender keeps it and sends it again, and
     /// a fire-and-forget event is dropped; [`MeshNode::inbound_refused`]
     /// counts both. A sender whose packets wait longer than its retries
@@ -36468,6 +36581,11 @@ impl MeshNode {
         let decrypted = match rx_cipher.decrypt_to_bytes(counter, &aad, payload) {
             Ok(d) => {
                 if !rx_cipher.try_admit_rx_counter(counter) {
+                    if rx_cipher.is_behind_rx_window(counter) {
+                        ctx.control_stats
+                            .overtaken_packets_dropped
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return false;
                 }
                 session.note_inbound();
@@ -38539,6 +38657,21 @@ impl MeshNode {
         if ctx.partition_filter.contains(&peer_addr) {
             return disposition;
         }
+        // The packet's bytes, if they go where the application lets them
+        // pile up: then the sender is not told of them for now.
+        let fed = if ctx.inbound.holds_credit()
+            && disposition != InboundDisposition::Drop
+            && parsed.header.subprotocol_id == 0
+            && parsed.header.flags.contains(PacketFlags::RELIABLE)
+            && Self::feeds_inbound_queue(parsed, ctx)
+        {
+            payload_bytes
+        } else {
+            0
+        };
+        let total_consumed =
+            ctx.inbound
+                .consumed_to_report(&peer_session, stream_id, total_consumed, ack_seq, fed);
         // Enqueue for the per-mesh drainer
         // (`spawn_stream_grant_drainer_loop`). Same-key
         // overwrites — the latest `total_consumed` wins
@@ -38563,6 +38696,38 @@ impl MeshNode {
         }
         ctx.pending_stream_grants_notify.notify_one();
         disposition
+    }
+
+    /// Queue the grants that give held-back credit back, those that are due.
+    fn release_held_credit(
+        inbound: &InboundQueue,
+        peers: &DashMap<u64, PeerInfo>,
+        addr_to_node: &DashMap<PeerAddr, u64>,
+        pending: &parking_lot::Mutex<HashMap<(u64, u64), PendingStreamGrant>>,
+        notify: &Notify,
+    ) {
+        let due = inbound.credit_to_release(Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        for (session, stream_id, total_consumed, ack_seq) in due {
+            let Some((peer_addr, session)) =
+                Self::resolve_grant_peer(peers, addr_to_node, &session)
+            else {
+                continue;
+            };
+            queue_stream_grant(
+                &mut pending.lock(),
+                stream_id,
+                PendingStreamGrant {
+                    session,
+                    peer_addr,
+                    total_consumed,
+                    ack_seq,
+                },
+            );
+        }
+        notify.notify_one();
     }
 
     /// Park one accounted-but-out-of-order arrival on its stream so
@@ -39030,6 +39195,10 @@ impl MeshNode {
         let ack_cache = self.ack_ranges_peer_cache.clone();
         let session_id_to_node = self.session_id_to_node.clone();
         let capability_fold = self.capability_fold.clone();
+        let inbound = self.inbound.clone();
+        let addr_to_node = self.addr_to_node.clone();
+        let grants = self.pending_stream_grants.clone();
+        let grants_notify = self.pending_stream_grants_notify.clone();
 
         tokio::spawn(async move {
             while !shutdown.load(Ordering::Acquire) {
@@ -39041,6 +39210,7 @@ impl MeshNode {
                         }
                     }
                 }
+                Self::release_held_credit(&inbound, &peers, &addr_to_node, &grants, &grants_notify);
 
                 // Snapshot the due retransmits per peer WITHOUT holding
                 // the `peers` DashMap guard across the socket awaits
@@ -61778,6 +61948,14 @@ impl Adapter for MeshNode {
             }
         }
 
+        Self::release_held_credit(
+            &self.inbound,
+            &self.peers,
+            &self.addr_to_node,
+            &self.pending_stream_grants,
+            &self.pending_stream_grants_notify,
+        );
+
         let has_more = self.inbound.has_more(shard_id);
 
         Ok(ShardPollResult {
@@ -68912,6 +69090,56 @@ mod stream_ack_batching_tests {
             (0..100u64).map(|i| queued(i, i * 10)).collect::<Vec<_>>(),
             "every stream survives grouping exactly once with its value"
         );
+    }
+
+    /// Credit held back while the queue is over half full is given back when
+    /// it is read, and again until the sender goes on: a lost grant would
+    /// leave it waiting, with nothing to resend that would ask for another.
+    #[test]
+    fn held_credit_is_released_and_repeated_until_the_stream_goes_on() {
+        let s = session_at("127.0.0.1:7010");
+        let queue = InboundQueue::new(100);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let due = |ms| {
+            let due = queue.credit_to_release(at(ms));
+            due.iter().map(|d| (d.1, d.2, d.3)).collect::<Vec<_>>()
+        };
+        assert_eq!(queue.consumed_to_report(&s, 1, 40, 1, 0), 40);
+        queue.bytes.store(60, Ordering::Relaxed);
+        assert!(queue.holds_credit() && !queue.is_full());
+        assert_eq!(queue.consumed_to_report(&s, 1, 50, 2, 10), 40);
+        assert_eq!(queue.consumed_to_report(&s, 1, 60, 3, 10), 40);
+        assert_eq!(queue.consumed_to_report(&s, 1, 60, 3, 0), 40, "a duplicate");
+        assert_eq!(
+            queue.consumed_to_report(&s, 2, 7, 1, 0),
+            7,
+            "another stream"
+        );
+        assert!(due(0).is_empty());
+
+        queue.bytes.store(0, Ordering::Relaxed);
+        assert_eq!(due(0), [(1, 60, 3)]);
+        assert!(due(49).is_empty());
+        assert_eq!(due(50), [(1, 60, 3)]);
+        assert!(due(149).is_empty());
+        assert_eq!(due(150), [(1, 60, 3)]);
+        assert_eq!(queue.consumed_to_report(&s, 1, 60, 3, 0), 60);
+        assert_eq!(queue.holding.load(Ordering::Relaxed), 1, "a duplicate");
+        assert_eq!(queue.consumed_to_report(&s, 1, 70, 4, 0), 70);
+        assert_eq!(queue.holding.load(Ordering::Relaxed), 0);
+
+        // Not for ever, and not for a session that is gone.
+        for gone in [false, true] {
+            let s = session_at("127.0.0.1:7011");
+            queue.bytes.store(60, Ordering::Relaxed);
+            assert_eq!(queue.consumed_to_report(&s, 1, 10, 1, 10), 0);
+            queue.bytes.store(0, Ordering::Relaxed);
+            let _kept = (!gone).then_some(s);
+            let told = (0..60).filter(|&n| !due(n * 1_000).is_empty()).count();
+            assert_eq!(told, if gone { 0 } else { 10 });
+            assert_eq!(queue.holding.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// The build step must NOT bump `credit_grants_sent` — that

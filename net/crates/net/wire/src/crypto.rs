@@ -1109,6 +1109,15 @@ impl PacketCipher {
         w.commit(received)
     }
 
+    /// Whether `received` is older than the replay window reaches back. Such a
+    /// packet is refused whether or not it was seen before: so many others
+    /// overtook it, or it is a replay.
+    #[inline]
+    pub fn is_behind_rx_window(&self, received: u64) -> bool {
+        let newest = self.rx_window.lock().rx_counter;
+        newest.saturating_sub(received) > ReplayWindow::WINDOW_SIZE
+    }
+
     /// Check if a received counter is in the accept range and has not yet
     /// been committed. Does not change state; callers still race with
     /// [`Self::update_rx_counter`], which returns `false` on replay.
@@ -1982,6 +1991,19 @@ mod tests {
             !cipher.is_valid_rx_counter(100),
             "counter that has slid out of the window is no longer valid"
         );
+    }
+
+    /// Refused for its age, and not for having been seen.
+    #[test]
+    fn a_packet_overtaken_by_a_whole_window_is_told_from_a_duplicate() {
+        let cipher = PacketCipher::new(&[7; 32], 1);
+        (1..=1024).for_each(|n| assert!(cipher.try_admit_rx_counter(n)));
+        assert!(!cipher.try_admit_rx_counter(1024));
+        assert!(!cipher.is_behind_rx_window(1024), "a duplicate");
+        assert!(!cipher.is_behind_rx_window(1), "the oldest it knows");
+        assert!(!cipher.try_admit_rx_counter(0));
+        assert!(cipher.is_behind_rx_window(0));
+        assert!(!cipher.is_behind_rx_window(u64::MAX));
     }
 
     #[test]
