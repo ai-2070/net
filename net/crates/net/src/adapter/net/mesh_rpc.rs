@@ -9712,7 +9712,7 @@ impl MeshNode {
     /// evicts the least recently used one. That cannot break a reply
     /// already in flight: an entry only records that this caller
     /// subscribed, and removing it unsubscribes nothing (see
-    /// `evict_least_recent_reply_subscription`).
+    /// `evict_least_recent_reply_subscriptions`).
     ///
     /// **Dispatcher reuse**: the reply-channel name embeds the
     /// CALLER's `self_origin`, NOT the target's, so a single
@@ -9885,9 +9885,9 @@ impl MeshNode {
         // not a global lock), which is exactly the semantics we
         // want here — the cap is a soft guard against a runaway
         // caller, not a precise invariant. Past the cap, the least
-        // recently used entry makes room (perf audit 92).
+        // recently used entries make room (perf audit 92).
         if registry.len() >= MAX_REPLY_SUBSCRIPTIONS {
-            evict_least_recent_reply_subscription(&registry);
+            evict_least_recent_reply_subscriptions(&registry, MAX_REPLY_SUBSCRIPTIONS / 16);
         }
 
         // Subscribe to our own reply channel from the target so the
@@ -10360,43 +10360,45 @@ fn next_reply_subscription_use() -> u64 {
     CLOCK.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Make room in a full reply-subscription registry by evicting its least
-/// recently used entry (perf audit 92). `false` if there was nothing to
-/// evict, or a concurrent use or removal got to that entry first.
+/// Make room in a full reply-subscription registry by evicting its `count`
+/// least recently used entries (perf audit 92). One that a concurrent call
+/// uses meanwhile stays. Finding them reads the whole registry, so a caller
+/// evicts many at a time and the next ones find room.
 ///
 /// An entry is only this caller's record that it has subscribed to its
 /// reply channel at that target. Removing it unsubscribes nothing: the
 /// target keeps us on its roster and the reply dispatcher stays, so a reply
 /// already on its way still arrives. The next call to that pair subscribes
 /// again, which the target takes as a repeat of a membership it holds.
-fn evict_least_recent_reply_subscription(
+fn evict_least_recent_reply_subscriptions(
     registry: &dashmap::DashMap<(u64, u64), ReplySubscription>,
-) -> bool {
-    let oldest = registry
+    count: usize,
+) {
+    let mut entries: Vec<(u64, (u64, u64))> = registry
         .iter()
         .map(|entry| {
-            (
-                *entry.key(),
-                entry.value().last_used.load(Ordering::Relaxed),
-            )
+            let used = entry.value().last_used.load(Ordering::Relaxed);
+            (used, *entry.key())
         })
-        .min_by_key(|(_, used)| *used);
-    let Some((key, used)) = oldest else {
-        return false;
-    };
-    registry
-        .remove_if(&key, |_, entry| {
+        .collect();
+    if count < entries.len() {
+        entries.select_nth_unstable(count);
+        entries.truncate(count);
+    }
+    for (used, key) in entries {
+        registry.remove_if(&key, |_, entry| {
             entry.last_used.load(Ordering::Relaxed) == used
-        })
-        .is_some()
+        });
+    }
 }
 
 /// The number of distinct (target_node_id, service) pairs the caller-side
-/// reply-subscription registry holds. When it is full, a new pair evicts
-/// the least recently used one ([`MeshNode::call`] used to refuse it with
+/// reply-subscription registry holds: about 2 MiB of them. A caller that
+/// cycles over more pairs than this subscribes again, a round trip, on most
+/// calls. When it is full, a new pair evicts the least recently used ones ([`MeshNode::call`] used to refuse it with
 /// [`RpcError::NoRoute`] instead, for the life of the process, since
 /// entries leave otherwise only when their peer fails).
-pub const MAX_REPLY_SUBSCRIPTIONS: usize = 1024;
+pub const MAX_REPLY_SUBSCRIPTIONS: usize = 16 * 1024;
 
 /// How many times `ensure_reply_subscription` attempts the reply-channel
 /// subscribe before giving up.
@@ -11504,15 +11506,13 @@ mod origin_cache_tests {
         // Target 0 was written first but is in use; target 1 is now the
         // least recent.
         assert!(super::reply_subscription_covers(&registry, 0, h, "svc"));
-        assert!(super::evict_least_recent_reply_subscription(&registry));
-        assert_eq!(registry.len(), 7);
-        assert!(registry.contains_key(&(0, h)), "a used entry stays");
-        assert!(!registry.contains_key(&(1, h)), "the least recent goes");
-        assert!(super::evict_least_recent_reply_subscription(&registry));
-        assert!(!registry.contains_key(&(2, h)));
+        super::evict_least_recent_reply_subscriptions(&registry, 3);
+        let mut left: Vec<u64> = registry.iter().map(|e| e.key().0).collect();
+        left.sort_unstable();
+        assert_eq!(left, [0, 4, 5, 6, 7], "the three least recent go");
 
-        let empty: DashMap<(u64, u64), ReplySubscription> = DashMap::new();
-        assert!(!super::evict_least_recent_reply_subscription(&empty));
+        super::evict_least_recent_reply_subscriptions(&registry, 100);
+        assert!(registry.is_empty(), "asking for more than there is");
     }
 
     /// PERF_AUDIT §3.5 — the reply-subscription registry's hot
