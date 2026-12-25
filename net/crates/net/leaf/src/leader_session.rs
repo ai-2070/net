@@ -1430,7 +1430,8 @@ fn install_page_listeners(shared: &Rc<Shared>) -> Result<()> {
         let Some(shared) = weak.upgrade() else {
             return;
         };
-        if let Some(client) = shared.client.borrow_mut().as_mut() {
+        let mut client = shared.client.borrow_mut();
+        if let Some(client) = client.as_mut() {
             client.detach();
             shared.away.set(true);
         }
