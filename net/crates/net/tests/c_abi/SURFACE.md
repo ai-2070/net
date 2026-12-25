@@ -10,7 +10,7 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 231 | 106 | 123 |
+| `net.go.h` | 233 | 108 | 125 |
 | `net.h` | 43 | 28 | 34 |
 | `net_cortex.h` | 117 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
@@ -89,11 +89,13 @@ both.
 | `net_compute_runtime_id` | compute | – | – |
 | `net_compute_runtime_is_ready` | compute | – | – |
 | `net_compute_runtime_new` | compute | – | – |
+| `net_compute_runtime_set_migration_limits` | compute | – | – |
 | `net_compute_runtime_shutdown` | compute | – | – |
 | `net_compute_runtime_snapshot` | compute | – | – |
 | `net_compute_runtime_start` | compute | – | – |
 | `net_compute_runtime_stop` | compute | – | – |
 | `net_compute_set_callback_free` | compute | – | – |
+| `net_compute_set_chunk_dispatcher` | compute | – | – |
 | `net_compute_set_daemon_caps_dispatcher` | – | – | – |
 | `net_compute_set_dispatcher` | compute | – | – |
 | `net_compute_set_placement_filter_dispatcher` | – | – | – |

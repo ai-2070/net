@@ -25,6 +25,7 @@
 # edited: net_mesh_open_stream_terminals and net_mesh_stream_terminals_{recv,close,free} added by hand (intended C-ABI addition: the end of a stream)
 # edited: net_mesh_{keep_attached,keep_attached_via,release_attached,attached_peers} added by hand (intended C-ABI addition: keep-attached, a v0.49 open item)
 # edited: net_fetch_blob_ref added by hand (intended C-ABI addition: fetching a blob of several chunks by its encoded ref)
+# edited: net_compute_runtime_set_migration_limits and net_compute_set_chunk_dispatcher added by hand (intended C-ABI addition, LARGE_DAEMON_MIGRATION_PLAN.md phase 5: large daemon moves)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -91,11 +92,13 @@ net_compute_runtime_free
 net_compute_runtime_id
 net_compute_runtime_is_ready
 net_compute_runtime_new
+net_compute_runtime_set_migration_limits
 net_compute_runtime_shutdown
 net_compute_runtime_snapshot
 net_compute_runtime_start
 net_compute_runtime_stop
 net_compute_set_callback_free
+net_compute_set_chunk_dispatcher
 net_compute_set_daemon_caps_dispatcher
 net_compute_set_dispatcher
 net_compute_set_placement_filter_dispatcher

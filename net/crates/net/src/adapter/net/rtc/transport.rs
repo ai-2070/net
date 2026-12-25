@@ -362,7 +362,7 @@ impl RtcTransport {
     /// sender down, it can only lose the packet.
     ///
     /// If the packet says it must be delivered, it may therefore queue past
-    /// the reservation, up to [`OWED_FACTOR`] times. Any other is refused as
+    /// the reservation, up to four times it. Any other is refused as
     /// `submit` would, which is what its sender agreed to.
     pub fn submit_owed(&self, packet: &[u8], to: RtcPeerId) -> Result<(), RtcSubmitError> {
         let factor = match net_wire::carrier::needs_delivery(packet) {
