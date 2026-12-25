@@ -1574,6 +1574,10 @@ struct MigrationRecord {
     sent_at: Instant,
     /// Whether a cutover was sent more than once.
     repeated: bool,
+    /// Whether the source's `CleanupComplete` has been taken in. The phase can
+    /// be `Complete` before: a source on this node acknowledges the cutover
+    /// first, and only then says where its events end.
+    confirmed: bool,
     /// The source's final sequence, once it has reported it.
     final_through: Option<u64>,
     /// How far the target has said it has replayed.
@@ -1605,6 +1609,7 @@ impl MigrationRecord {
             progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
             sent_at: now,
             repeated: false,
+            confirmed: false,
             final_through: None,
             replayed: 0,
             replays: false,
@@ -2336,6 +2341,7 @@ impl MigrationOrchestrator {
             return Err(MigrationError::DaemonNotFound(daemon_origin));
         }
         record.final_through = final_through;
+        record.confirmed = true;
         record.sent_at = Instant::now();
         // Also resolve `SuperpositionState` here, mirroring
         // `on_cutover_acknowledged`. On a remote orchestrator
@@ -2471,7 +2477,9 @@ impl MigrationOrchestrator {
                     },
                 });
                 // And if the source is gone by now, this alone can finish it.
-                if phase == MigrationPhase::Complete {
+                // Not before the source has confirmed: without the end of its
+                // events the target would go live at once, and lose them.
+                if record.confirmed {
                     found.push(MigrationCheck::Repeat {
                         dest_node: target,
                         message: MigrationMessage::ActivateTarget {
@@ -4262,5 +4270,38 @@ mod tests {
         assert_eq!(list[0].source_node, 0x1111);
         assert_eq!(list[0].target_node, 0x2222);
         assert_eq!(list[0].retries, 0);
+    }
+
+    /// A source on this node acknowledges the cutover before it says where its
+    /// events end. A heartbeat in between must not have the target go live.
+    #[test]
+    fn the_target_is_not_activated_before_the_source_says_where_its_events_end() {
+        let (origin, source, target) = (0xAAAA, 0x1111, 0x2222);
+        let orch = MigrationOrchestrator::new(Arc::new(DaemonRegistry::new()), 0x3333);
+        orch.start_migration(origin, source, target).unwrap();
+        orch.on_snapshot_by_ref(origin, 0).unwrap();
+        orch.on_restore_complete(origin, 0).unwrap();
+        orch.on_replay_complete(origin, 0, CausalLink::genesis(origin, 0))
+            .unwrap();
+        orch.on_cutover_acknowledged(origin).unwrap();
+        assert_eq!(orch.status(origin), Some(MigrationPhase::Complete));
+        // The ends of the events in the repeated activations.
+        let activations = || {
+            std::thread::sleep(REPEAT_INTERVAL * 2);
+            let checks = orch.check_progress(&|_| false);
+            assert!(!checks.is_empty(), "it is time to repeat");
+            let ends = checks.into_iter().filter_map(|check| match check {
+                MigrationCheck::Repeat {
+                    message: MigrationMessage::ActivateTarget { final_through, .. },
+                    ..
+                } => Some(final_through),
+                _ => None,
+            });
+            ends.collect::<Vec<_>>()
+        };
+        assert_eq!(activations(), []);
+
+        orch.on_cleanup_complete_through(origin, Some(241)).unwrap();
+        assert_eq!(activations(), [Some(241)]);
     }
 }
