@@ -694,6 +694,10 @@ fn the_scheduler_queues_refuses_and_loads() {
 /// is full, so requests keep trying this one until its service is gone: they
 /// may be told that everything is busy, and never fail.
 ///
+/// Traffic runs only around the withdrawal. A test build checks credentials
+/// slowly, about 60 calls a second on a small CI machine, and every request here
+/// may call five times: three times the traffic took minutes to answer there.
+///
 /// RED against returning the refusal of a service that is already gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_withdrawn_model_fails_no_request_and_can_return() {
@@ -703,7 +707,7 @@ async fn a_withdrawn_model_fails_no_request_and_can_return() {
     federation.sites[1].occupy(MODEL, 6_000);
     let traffic = async {
         let mut calls = Vec::new();
-        for turn in 0..300u32 {
+        for turn in 0..100u32 {
             calls.push(async move {
                 tokio::time::sleep(Duration::from_millis(4) * turn).await;
                 ingress
@@ -715,7 +719,7 @@ async fn a_withdrawn_model_fails_no_request_and_can_return() {
         futures::future::join_all(calls).await
     };
     let swap = async {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         federation.sites[0].withdraw(MODEL).await.unwrap();
     };
     let (answers, ()) = tokio::join!(traffic, swap);
