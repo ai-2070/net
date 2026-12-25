@@ -10,12 +10,13 @@ use std::time::Duration;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
+use crate::adapter::net::compute::daemon::{DaemonError, MeshDaemon};
 use crate::adapter::net::compute::large_log::{read_entry, FinalLog};
 use crate::adapter::net::compute::large_moves::{
     Expected, FetchOrder, Move, KEEP_FOR_RETRY, PROGRESS_INTERVAL,
 };
-use crate::adapter::net::compute::large_snapshot::{ChunkReader, RefKind};
-use crate::adapter::net::compute::migration_source::HANDED_OVER_TTL;
+use crate::adapter::net::compute::large_snapshot::{ChunkList, ChunkReader, RefKind};
+use crate::adapter::net::compute::migration_source::{TakenSnapshot, HANDED_OVER_TTL};
 use crate::adapter::net::compute::migration_target::{RestoreContext, RestoredCopy, SnapshotId};
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
 use crate::adapter::net::compute::snapshot_proof::now_us;
@@ -338,14 +339,18 @@ struct SnapshotChunk {
 }
 
 /// A whole snapshot that has arrived here, and who brought it.
-struct Arrived {
+struct Arrived<'a> {
     snapshot: StateSnapshot,
+    /// Gives the daemon its state, if that is not in `snapshot`.
+    restore: Option<RestoreState<'a>>,
     id: SnapshotId,
     /// Whose word this is: the orchestrator, or the source if this node is the
     /// orchestrator.
     from_node: u64,
     orchestrator_node: u64,
 }
+
+type RestoreState<'a> = Box<dyn FnOnce(&mut dyn MeshDaemon) -> Result<(), DaemonError> + 'a>;
 
 /// Dispatcher for migration subprotocol (`0x0500`) messages.
 ///
@@ -439,6 +444,15 @@ const ORPHAN_AGE: Duration = Duration::from_secs(60 * 60);
 /// What `restored` knows a dated snapshot by.
 fn restored_key(daemon_origin: u64, id: &SnapshotId) -> Option<(u64, u64, [u8; 32])> {
     Some((daemon_origin, id.signed_at_us?, id.digest))
+}
+
+/// What a snapshot to be fetched is. The hash of its list stands for all of it,
+/// and not only for the state.
+fn large_id(snapshot: &SnapshotRef) -> SnapshotId {
+    SnapshotId {
+        digest: snapshot.list_hash,
+        signed_at_us: Some(snapshot.signed_at_us),
+    }
 }
 
 /// What a snapshot in messages is, by its proof.
@@ -645,7 +659,8 @@ impl MigrationSubprotocolHandler {
                     self.orchestrator
                         .check_size_hint(daemon_origin, target_node)?;
                     let large = self.orchestrator.large_moves();
-                    let room = large.log_room(self.local_node_id, target_node, from_node);
+                    let route = (self.local_node_id, target_node, from_node);
+                    let room = large.move_room(daemon_origin, route);
                     self.source_handler.start_snapshot_with_room(
                         daemon_origin,
                         target_node,
@@ -667,8 +682,8 @@ impl MigrationSubprotocolHandler {
                     }
                     other => other,
                 };
-                let mut snapshot = match started {
-                    Ok(snapshot) => snapshot,
+                let TakenSnapshot { snapshot, on_disk } = match started {
+                    Ok(taken) => taken,
                     Err(e) => {
                         let reason = match e {
                             MigrationError::AlreadyMigrating(_) => {
@@ -704,7 +719,8 @@ impl MigrationSubprotocolHandler {
                 // reply — the orchestrator consumes it, the SDK
                 // surfaces the reason, retry semantics kick in if
                 // applicable.
-                snapshot = match self.maybe_seal_envelope(snapshot, daemon_origin, target_node) {
+                let snapshot = match self.maybe_seal_envelope(snapshot, daemon_origin, target_node)
+                {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = self.source_handler.abort(daemon_origin);
@@ -737,7 +753,7 @@ impl MigrationSubprotocolHandler {
                     .unwrap_or(from_node);
                 let messages = self.orchestrator.snapshot_messages(
                     daemon_origin,
-                    &snapshot,
+                    TakenSnapshot { snapshot, on_disk },
                     target_node,
                     orch,
                 );
@@ -2000,6 +2016,7 @@ impl MigrationSubprotocolHandler {
             daemon_origin,
             Arrived {
                 snapshot,
+                restore: None,
                 id,
                 from_node,
                 orchestrator_node,
@@ -2022,10 +2039,7 @@ impl MigrationSubprotocolHandler {
         } else {
             from_node
         };
-        let id = SnapshotId {
-            digest: snapshot.digest,
-            signed_at_us: Some(snapshot.signed_at_us),
-        };
+        let id = large_id(&snapshot);
         let check = snapshot.check(
             RefKind::Snapshot,
             daemon_origin,
@@ -2081,11 +2095,11 @@ impl MigrationSubprotocolHandler {
     fn on_log_fetched(
         &self,
         order: &FetchOrder,
-        fetched: Result<Vec<([u8; 32], u32)>, String>,
+        fetched: Result<ChunkList, String>,
     ) -> Result<Vec<OutboundMigrationMessage>, MigrationError> {
         let mut outbound = Vec::new();
         let daemon_origin = order.daemon_origin;
-        let replayed = fetched.and_then(|chunks| self.replay_log(order, &chunks));
+        let replayed = fetched.and_then(|list| self.replay_log(order, &list.chunks));
         let large = self.orchestrator.large_moves();
         large.log_done(order, replayed.is_ok());
         if let Err(why) = replayed {
@@ -2123,7 +2137,9 @@ impl MigrationSubprotocolHandler {
                 }
             }
             if batch.is_empty() {
-                return Ok(());
+                return log
+                    .finish(&order.snapshot.digest)
+                    .map_err(|e| e.to_string());
             }
             let next = first.saturating_add(batch.len() as u64);
             let replayed = self
@@ -2147,13 +2163,13 @@ impl MigrationSubprotocolHandler {
         }
     }
 
-    /// Target side: all of `snapshot` is in its directory, in `chunks` as its
-    /// list says, or it could not be fetched.
+    /// Target side: all of `snapshot` is in its directory, in the chunks that
+    /// its list says, or it could not be fetched.
     pub(crate) fn on_snapshot_fetched(
         &self,
         daemon_origin: u64,
         snapshot: &Arc<SnapshotRef>,
-        fetched: Result<Vec<([u8; 32], u32)>, String>,
+        fetched: Result<ChunkList, String>,
     ) -> Result<Vec<OutboundMigrationMessage>, MigrationError> {
         let large = self.orchestrator.large_moves();
         let Some(order) = large.expected(daemon_origin, snapshot) else {
@@ -2163,26 +2179,18 @@ impl MigrationSubprotocolHandler {
             return self.on_log_fetched(&order, fetched);
         }
         let orchestrator_node = order.orchestrator_node;
-        let snapshot = fetched.and_then(|chunks| {
-            let mut reader = ChunkReader::new(&order.dir, &order.cipher, &chunks);
-            // All of it is here and has been checked, so this is not a claim
-            // any more.
-            let mut bytes = Vec::with_capacity(order.snapshot.total_len as usize);
-            std::io::Read::read_to_end(&mut reader, &mut bytes)
-                .map_err(|e| format!("the snapshot could not be read: {e}"))?;
-            if !reader.read_all_of(&order.snapshot.digest) {
-                return Err("the snapshot is not the one that the daemon signed".into());
-            }
-            StateSnapshot::from_owned_bytes(bytes.into())
+        let arrived = fetched.and_then(|list| {
+            let snapshot = StateSnapshot::from_bytes(&list.head)
                 .filter(|snapshot| {
-                    snapshot.through_seq == order.snapshot.seq_through
+                    snapshot.state.is_empty()
+                        && snapshot.through_seq == order.snapshot.seq_through
                         && snapshot.entity_id == order.snapshot.entity_id
                 })
-                .ok_or_else(|| "failed to parse the snapshot on the target".into())
+                .ok_or("failed to parse the snapshot on the target")?;
+            Ok((snapshot, list.chunks))
         });
-        large.forget_incoming(daemon_origin, None);
-        let snapshot = match snapshot {
-            Ok(snapshot) => snapshot,
+        let (snapshot, chunks) = match arrived {
+            Ok(arrived) => arrived,
             // Not `fail_migration`: a copy of the daemon that is here is from
             // another attempt, and this says nothing about it.
             Err(why) => {
@@ -2191,6 +2199,7 @@ impl MigrationSubprotocolHandler {
                     why,
                     "large snapshot did not arrive",
                 );
+                large.forget_incoming(daemon_origin, None);
                 let reason = crate::adapter::net::compute::MigrationFailureReason::StateFailed(why);
                 return Ok(vec![OutboundMigrationMessage {
                     dest_node: orchestrator_node,
@@ -2201,25 +2210,33 @@ impl MigrationSubprotocolHandler {
                 }]);
             }
         };
-        let source_node = order.snapshot.source_node;
+        // The daemon gets no byte that has not been checked with its chunk, and
+        // is not registered unless all of them together are what was signed.
+        let restore = |daemon: &mut dyn MeshDaemon| {
+            let mut state = ChunkReader::new(&order.dir, &order.cipher, &chunks);
+            daemon.restore_from(&mut state, order.snapshot.total_len)?;
+            state
+                .finish(&order.snapshot.digest)
+                .map_err(|e| DaemonError::RestoreFailed(e.to_string()))
+        };
         let arrived = Arrived {
             snapshot,
-            id: SnapshotId {
-                digest: order.snapshot.digest,
-                signed_at_us: Some(order.snapshot.signed_at_us),
-            },
+            restore: Some(Box::new(restore)),
+            id: large_id(&order.snapshot),
             from_node: if orchestrator_node == self.local_node_id {
-                source_node
+                order.snapshot.source_node
             } else {
                 orchestrator_node
             },
             orchestrator_node,
         };
-        let answer = self.restore_arrived(daemon_origin, arrived)?;
-        Ok(answer.unwrap_or_default())
+        let answer = self.restore_arrived(daemon_origin, arrived);
+        // Not before, as this keeps the chunks where they are.
+        large.forget_incoming(daemon_origin, None);
+        Ok(answer?.unwrap_or_default())
     }
 
-    /// Restore the daemon from a snapshot that is all here and checked.
+    /// Restore the daemon from a snapshot that is all here.
     fn restore_arrived(
         &self,
         daemon_origin: u64,
@@ -2230,6 +2247,7 @@ impl MigrationSubprotocolHandler {
             id,
             from_node,
             orchestrator_node,
+            restore,
         } = arrived;
         let seq_through = snapshot.through_seq;
 
@@ -2299,17 +2317,21 @@ impl MigrationSubprotocolHandler {
             };
 
             let daemon = inputs.daemon;
-            if let Err(e) = self.target_handler.restore_snapshot(
-                RestoreContext {
-                    daemon_origin,
-                    snapshot: &snapshot,
-                    source_node,
-                    orchestrator_node,
-                },
-                keypair,
-                move || daemon,
-                inputs.config,
-            ) {
+            let context = RestoreContext {
+                daemon_origin,
+                snapshot: &snapshot,
+                source_node,
+                orchestrator_node,
+            };
+            let target = &self.target_handler;
+            let (new, config) = (move || daemon, inputs.config);
+            let restored = match restore {
+                Some(restore) => {
+                    target.restore_snapshot_with(context, keypair, new, config, restore)
+                }
+                None => target.restore_snapshot(context, keypair, new, config),
+            };
+            if let Err(e) = restored {
                 // Factory is still registered — next `SnapshotReady` for
                 // this origin (e.g., from an orchestrator retry) can try
                 // again. On successful completion (`complete()`), the
@@ -2919,12 +2941,12 @@ mod tests {
                     chunk
                 };
                 let list = get(&order.snapshot.list_hash);
-                let chunks = order.snapshot.read_list(&order.cipher, &list).unwrap();
-                for (hash, _) in &chunks {
+                let list = order.snapshot.read_list(&order.cipher, &list).unwrap();
+                for (hash, _) in &list.chunks {
                     get(hash);
                 }
                 let target = &self.nodes[&TARGET].0;
-                let fetched = target.on_snapshot_fetched(self.origin, &order.snapshot, Ok(chunks));
+                let fetched = target.on_snapshot_fetched(self.origin, &order.snapshot, Ok(list));
                 answers.extend(fetched.unwrap());
             }
             answers

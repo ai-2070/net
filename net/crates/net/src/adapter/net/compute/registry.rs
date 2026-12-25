@@ -381,14 +381,15 @@ impl DaemonRegistry {
     pub(super) fn begin_move(
         &self,
         origin_hash: u64,
-        room: Option<super::large_log::LogRoom>,
-    ) -> Result<Option<(StateSnapshot, Arc<AtomicUsize>)>, DaemonError> {
+        room: super::large_moves::MoveRoom,
+    ) -> Result<Option<(super::migration_source::TakenSnapshot, Arc<AtomicUsize>)>, DaemonError>
+    {
         let arc = self
             .get_arc(origin_hash)
             .ok_or(DaemonError::NotFound(origin_hash))?;
         let mut host = arc.lock();
         self.guard_identity(origin_hash, &arc)?;
-        Ok(host.begin_move(room))
+        host.begin_move(room)
     }
 
     /// `DaemonHost::hand_over` for a registered daemon.

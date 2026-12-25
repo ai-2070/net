@@ -312,20 +312,9 @@ impl StateSnapshot {
     /// `try_to_bytes` and surface the error; the legacy `to_bytes`
     /// wrapper is kept for well-known-bounded test callers.
     pub fn try_to_bytes(&self) -> Result<Vec<u8>, SnapshotError> {
-        // Validates state and bindings sizes BEFORE the output buffer is
-        // allocated — a 4+ GiB heap allocation on a known-bad
+        // Validate state and bindings sizes BEFORE allocating the
+        // output buffer — a 4+ GiB heap allocation on a known-bad
         // input would itself be a (smaller) availability hit.
-        let parts = self.encoded_parts()?;
-        let mut buf = Vec::with_capacity(self.encoded_len() as usize);
-        for part in parts.iter() {
-            buf.extend_from_slice(part);
-        }
-        Ok(buf)
-    }
-
-    /// What [`Self::try_to_bytes`] returns, in three parts, of which the
-    /// state is not a copy.
-    pub(crate) fn encoded_parts(&self) -> Result<[Bytes; 3], SnapshotError> {
         let state_len =
             u32::try_from(self.state.len()).map_err(|_| SnapshotError::ExceedsWireFormat {
                 state_len: self.state.len(),
@@ -338,7 +327,15 @@ impl StateSnapshot {
             }
         })?;
 
-        let mut buf = Vec::new();
+        let envelope_bytes_len = if self.identity_envelope.is_some() {
+            IDENTITY_ENVELOPE_SIZE
+        } else {
+            0
+        };
+        let header_size = V1_MAGIC.len() + 1 + 32 + 8 + CAUSAL_LINK_SIZE + 8 + 4;
+        let trailer_size = 4 + self.bindings_bytes.len() + 1 + envelope_bytes_len;
+        let mut buf = Vec::with_capacity(header_size + self.state.len() + trailer_size);
+
         buf.extend_from_slice(&V1_MAGIC);
         buf.push(SNAPSHOT_VERSION);
         buf.extend_from_slice(self.entity_id.as_bytes());
@@ -346,7 +343,7 @@ impl StateSnapshot {
         buf.extend_from_slice(&self.chain_link.to_bytes());
         buf.extend_from_slice(&self.created_at.to_le_bytes());
         buf.extend_from_slice(&state_len.to_le_bytes());
-        let header = Bytes::from(std::mem::take(&mut buf));
+        buf.extend_from_slice(&self.state);
 
         buf.extend_from_slice(&bindings_len.to_le_bytes());
         buf.extend_from_slice(&self.bindings_bytes);
@@ -359,7 +356,7 @@ impl StateSnapshot {
             }
         }
 
-        Ok([header, self.state.clone(), Bytes::from(buf)])
+        Ok(buf)
     }
 
     /// Deserialize from bytes.
@@ -379,17 +376,8 @@ impl StateSnapshot {
     /// event before passing the snapshot to
     /// [`super::log::EntityLog::from_snapshot`].
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
-        Self::decode(data, Bytes::copy_from_slice)
-    }
-
-    /// [`Self::from_bytes`] without a copy of the state: it keeps `data`.
-    pub(crate) fn from_owned_bytes(data: Bytes) -> Option<Self> {
-        Self::decode(&data, |state| data.slice_ref(state))
-    }
-
-    fn decode(data: &[u8], keep: impl FnOnce(&[u8]) -> Bytes) -> Option<Self> {
         if data.len() >= V1_MAGIC.len() && data[..V1_MAGIC.len()] == V1_MAGIC {
-            Self::from_bytes_v2(&data[V1_MAGIC.len()..], keep)
+            Self::from_bytes_v2(&data[V1_MAGIC.len()..])
         } else {
             // No magic prefix → pre-magic-era v0 layout. Rejected
             // post-bump; rolling upgrade from that era is no
@@ -398,7 +386,7 @@ impl StateSnapshot {
         }
     }
 
-    fn from_bytes_v2(data: &[u8], keep: impl FnOnce(&[u8]) -> Bytes) -> Option<Self> {
+    fn from_bytes_v2(data: &[u8]) -> Option<Self> {
         let mut cursor = data;
         if cursor.remaining() < 1 {
             return None;
@@ -433,7 +421,7 @@ impl StateSnapshot {
         if cursor.remaining() < state_len {
             return None;
         }
-        let state = &cursor[..state_len];
+        let state = Bytes::copy_from_slice(&cursor[..state_len]);
         cursor = &cursor[state_len..];
 
         // v1 trailer — bindings (length-prefixed opaque bytes) then
@@ -484,7 +472,7 @@ impl StateSnapshot {
             entity_id,
             through_seq,
             chain_link,
-            state: keep(state),
+            state,
             horizon: ObservedHorizon::new(),
             created_at,
             bindings_bytes,

@@ -65,13 +65,18 @@ Above 64 MiB:
    phase 2:* the orchestrator passes the message on and the phases are its, so
    it has to know the message too. Every node of a version that does announces
    that (`net.compute.snapshot_by_ref@1`), whatever its own limit is.
+   *Changed in phase 5:* the chunks have the daemon's state alone. The rest of
+   the encoded snapshot, the chain, the subscriptions and the identity envelope,
+   is with the list, and its length is in the message. A target needs that rest
+   before it can restore a stream, and a source has the length of the state only
+   after it has written one.
 5. **The target checks before it spends anything.** It checks the proof, its own
    limit and the budget for all moves on the node, then fetches the list, checks
    that it adds up to the declared length, and only then fetches the chunks, at
    most `MAX_BLOB_CHUNKS_IN_FLIGHT` at a time. Each is verified by its hash as it
    arrives. What a peer that cannot sign for the daemon can cost it is one
    signature check.
-6. **It restores** from the whole snapshot, checks its digest, and goes on as
+6. **It restores** the daemon, checks the digest of the state, and goes on as
    after the last `SnapshotReady`. The phases after that do not change.
 
 The source and the target need a session with each other, since blob transfer
@@ -129,6 +134,24 @@ asked for a part of it.
 The daemon stands still from the cutover until the target has replayed the log. A
 very busy daemon with a very large state is away for as long as that takes.
 
+## A state that does not fit in memory twice
+
+`snapshot` returns the whole state and `restore` takes it, so a move needs its
+size again in memory at each end. A daemon that cannot afford this implements
+`MeshDaemon::write_snapshot` and `restore_from`, which write to a sink and read
+from a source. The state then goes to the disk as it is written, and at the
+target it comes from there. Only moves that may be large use them.
+
+*Corrected in phase 5:* the default of `write_snapshot` does not call `snapshot`
+but says that the daemon does not have it, and the runtime calls `snapshot`. That
+saves a copy. A daemon is locked while it writes, for as long as the disk takes,
+where `snapshot` takes as long as a copy in memory: that is the price.
+
+A snapshot does not carry the payload of the chain's last event. A small one is
+restored with the state in its place, as before. With a large one it is empty, as
+the state is not in memory. Neither is right, and the runtime logs a warning in
+both cases.
+
 ## Limits
 
 Set with `MigrationLimits`, on `DaemonRuntime::set_migration_limits`.
@@ -171,7 +194,7 @@ tests of issues 180, 181, 202 and 203 of the failure-mode audit stay as they are
 
 ## Assumed, for the owner to correct
 
-- Until phase 5, a large daemon needs about its own size again in memory at each
-  end while it moves: what `snapshot` returns, and what `restore` is given.
+- A large daemon that does not stream needs about its own size again in memory
+  at each end while it moves: what `snapshot` returns, and what `restore` is given.
 - The default stays at 64 MiB.
 - Requiring `dataforts` and a directory on both nodes for a large move is fine.

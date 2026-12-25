@@ -6,6 +6,10 @@
 //! snapshot has a random key of its own, sealed to the target as the identity
 //! envelope seals the daemon's seed. The chunks are encrypted with that key,
 //! and so is the list of their hashes, which is fetched like a chunk.
+//!
+//! The chunks have the daemon's state and nothing else, so that a daemon can
+//! write and read it as a stream. The rest of the snapshot is with the list: it
+//! is needed before the state, and known only after it.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +22,10 @@ use chacha20poly1305::{
 use super::migration::MigrationError;
 use super::snapshot_proof::{now_us, ProofCheck};
 use crate::adapter::net::identity::{volatile_zero, EntityId, EntityKeypair, SecretSeal};
+
+/// The most that a snapshot may have besides the state: subscriptions, above
+/// all.
+const MAX_HEAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// How much of a snapshot is in one chunk; the last has the rest.
 pub(crate) const CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -109,10 +117,12 @@ pub(crate) struct WrittenSnapshot {
     dir: PathBuf,
     /// The hashes, the list's among them.
     pub hashes: Vec<[u8; 32]>,
-    /// How long the snapshot is.
+    /// How much there is in the chunks.
     pub total_len: u64,
-    /// BLAKE3 of the snapshot.
+    /// BLAKE3 of that.
     pub digest: [u8; 32],
+    /// How much there is besides, with the list.
+    pub head_len: u32,
     /// BLAKE3 of the encrypted list.
     pub list_hash: [u8; 32],
     key: [u8; 32],
@@ -147,6 +157,7 @@ impl WrittenSnapshot {
             hashes: Vec::new(),
             total_len,
             digest: [1; 32],
+            head_len: 0,
             list_hash: [2; 32],
             key: [3; 32],
         }
@@ -173,22 +184,25 @@ pub(crate) fn remove_chunks(dir: &Path) {
     }
 }
 
-/// Cuts what is written to it into encrypted chunks, one file each.
-pub(crate) struct ChunkWriter<'a> {
+/// Called with the length of what has been written so far.
+pub(crate) type Progress = Box<dyn Fn(u64) + Send + Sync>;
+
+/// Cuts what is written to it into encrypted chunks, one file each. The files
+/// are deleted if this is dropped.
+pub(crate) struct ChunkWriter {
     written: WrittenSnapshot,
     cipher: ChunkCipher,
     digest: blake3::Hasher,
     list: Vec<u8>,
     buffer: Vec<u8>,
     next: u64,
-    /// Called with the length of what has been written so far, after each
-    /// chunk.
-    progress: &'a (dyn Fn(u64) + Sync),
+    /// Called after each chunk.
+    progress: Progress,
 }
 
-impl<'a> ChunkWriter<'a> {
+impl ChunkWriter {
     /// Write to `dir`, which does not exist yet.
-    pub(crate) fn new(dir: PathBuf, progress: &'a (dyn Fn(u64) + Sync)) -> io::Result<Self> {
+    pub(crate) fn new(dir: PathBuf, progress: Progress) -> io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let mut key = [0; 32];
         getrandom::fill(&mut key).map_err(|e| io::Error::other(format!("no random key: {e}")))?;
@@ -199,6 +213,7 @@ impl<'a> ChunkWriter<'a> {
                 hashes: Vec::new(),
                 total_len: 0,
                 digest: [0; 32],
+                head_len: 0,
                 list_hash: [0; 32],
                 key,
             },
@@ -236,19 +251,28 @@ impl<'a> ChunkWriter<'a> {
         Ok(())
     }
 
-    /// Write the rest and the list.
-    pub(crate) fn finish(mut self) -> io::Result<WrittenSnapshot> {
+    /// Write the rest, and the list with `head`.
+    pub(crate) fn finish(mut self, head: &[u8]) -> io::Result<WrittenSnapshot> {
+        if head.len() > MAX_HEAD_BYTES {
+            return Err(io::Error::other(format!(
+                "{} bytes besides the state are too many",
+                head.len()
+            )));
+        }
         if !self.buffer.is_empty() {
             self.write_chunk()?;
         }
-        let list = self.cipher.seal(LIST_INDEX, &self.list)?;
+        self.written.head_len = head.len() as u32;
+        let list = self
+            .cipher
+            .seal(LIST_INDEX, &[&self.list[..], head].concat())?;
         self.written.list_hash = self.store(&list)?;
         self.written.digest = *self.digest.finalize().as_bytes();
         Ok(self.written)
     }
 }
 
-impl Write for ChunkWriter<'_> {
+impl Write for ChunkWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let room = CHUNK_BYTES - self.buffer.len();
         let taken = room.min(data.len());
@@ -288,11 +312,14 @@ pub struct SnapshotRef {
     pub seq_through: u64,
     /// The node that has the daemon and serves the chunks.
     pub source_node: u64,
-    /// How long the encoded snapshot is.
+    /// How long the daemon's state is, or the log.
     pub total_len: u64,
     /// BLAKE3 of it.
     pub digest: [u8; 32],
-    /// BLAKE3 of the encrypted list of its chunks.
+    /// How long the rest of the encoded snapshot is. None for a log.
+    pub head_len: u32,
+    /// BLAKE3 of the encrypted list of the chunks and that rest. It names the
+    /// snapshot: no other has the same.
     pub list_hash: [u8; 32],
     /// The key of the chunks, sealed to the target.
     pub sealed_key: [u8; 80],
@@ -306,7 +333,7 @@ pub struct SnapshotRef {
 
 impl SnapshotRef {
     /// Its size on the wire.
-    pub const SIZE: usize = 32 + 8 + 8 + 8 + 32 + 32 + 80 + 8 + 64;
+    pub const SIZE: usize = 32 + 8 + 8 + 8 + 32 + 4 + 32 + 80 + 8 + 64;
 
     /// Every field has a fixed length, so there is one way to read it.
     fn transcript(&self, kind: RefKind, target_node: u64, orchestrator_node: u64) -> Vec<u8> {
@@ -368,6 +395,7 @@ impl SnapshotRef {
             source_node,
             total_len: written.total_len,
             digest: written.digest,
+            head_len: written.head_len,
             list_hash: written.list_hash,
             sealed_key: KEY_SEAL.seal(&target_static_pub, &written.key, &aad),
             signed_at_us,
@@ -419,24 +447,28 @@ impl SnapshotRef {
 
     /// How long the encrypted list has to be.
     pub(crate) fn list_len(&self) -> u64 {
-        self.chunks() * ENTRY_BYTES as u64 + TAG_BYTES as u64
+        self.chunks() * ENTRY_BYTES as u64 + u64::from(self.head_len) + TAG_BYTES as u64
     }
 
-    /// The chunks in `list`, as fetched. Fails unless they add up to the
+    /// How long the encoded snapshot is.
+    pub(crate) fn encoded_len(&self) -> u64 {
+        self.total_len.saturating_add(u64::from(self.head_len))
+    }
+
+    /// What is in `list`, as fetched. Fails unless the chunks add up to the
     /// length that was signed.
-    pub(crate) fn read_list(
-        &self,
-        cipher: &ChunkCipher,
-        list: &[u8],
-    ) -> io::Result<Vec<([u8; 32], u32)>> {
+    pub(crate) fn read_list(&self, cipher: &ChunkCipher, list: &[u8]) -> io::Result<ChunkList> {
         let list = cipher.open(LIST_INDEX, list)?;
         let wrong = || io::Error::other("the list of chunks does not add up to the snapshot");
-        if list.len() as u64 != self.chunks() * ENTRY_BYTES as u64 {
-            return Err(wrong());
-        }
+        let entries = usize::try_from(self.chunks())
+            .ok()
+            .and_then(|chunks| chunks.checked_mul(ENTRY_BYTES))
+            .filter(|entries| list.len().checked_sub(*entries) == Some(self.head_len as usize))
+            .ok_or_else(wrong)?;
+        let (entries, head) = list.split_at(entries);
         let mut left = self.total_len;
-        let mut chunks = Vec::with_capacity(list.len() / ENTRY_BYTES);
-        for entry in list.chunks_exact(ENTRY_BYTES) {
+        let mut chunks = Vec::with_capacity(entries.len() / ENTRY_BYTES);
+        for entry in entries.chunks_exact(ENTRY_BYTES) {
             let (hash, len) = entry.split_first_chunk().ok_or_else(wrong)?;
             let len = u32::from_le_bytes(len.try_into().map_err(|_| wrong())?);
             let plain = left.min(CHUNK_BYTES as u64);
@@ -446,7 +478,10 @@ impl SnapshotRef {
             left -= plain;
             chunks.push((*hash, len));
         }
-        Ok(chunks)
+        Ok(ChunkList {
+            chunks,
+            head: head.to_vec(),
+        })
     }
 
     /// Encode to [`Self::SIZE`] bytes.
@@ -457,6 +492,7 @@ impl SnapshotRef {
         out.extend_from_slice(&self.source_node.to_le_bytes());
         out.extend_from_slice(&self.total_len.to_le_bytes());
         out.extend_from_slice(&self.digest);
+        out.extend_from_slice(&self.head_len.to_le_bytes());
         out.extend_from_slice(&self.list_hash);
         out.extend_from_slice(&self.sealed_key);
         out.extend_from_slice(&self.signed_at_us.to_le_bytes());
@@ -471,6 +507,7 @@ impl SnapshotRef {
         let (source_node, rest) = rest.split_first_chunk()?;
         let (total_len, rest) = rest.split_first_chunk()?;
         let (digest, rest) = rest.split_first_chunk()?;
+        let (head_len, rest) = rest.split_first_chunk()?;
         let (list_hash, rest) = rest.split_first_chunk()?;
         let (sealed_key, rest) = rest.split_first_chunk()?;
         let (signed_at_us, rest) = rest.split_first_chunk()?;
@@ -481,6 +518,7 @@ impl SnapshotRef {
             source_node: u64::from_le_bytes(*source_node),
             total_len: u64::from_le_bytes(*total_len),
             digest: *digest,
+            head_len: u32::from_le_bytes(*head_len),
             list_hash: *list_hash,
             sealed_key: *sealed_key,
             signed_at_us: u64::from_le_bytes(*signed_at_us),
@@ -489,7 +527,17 @@ impl SnapshotRef {
     }
 }
 
-/// Reads a snapshot back from its chunks, all of which have arrived.
+/// The list of the chunks, and what comes with it.
+#[derive(Debug)]
+pub(crate) struct ChunkList {
+    /// The hash and the length of each, both encrypted.
+    pub chunks: Vec<([u8; 32], u32)>,
+    /// The encoded snapshot, with an empty state. Nothing for a log.
+    pub head: Vec<u8>,
+}
+
+/// Reads what is in the chunks, all of which have arrived. Each is checked
+/// before any of it is given out.
 pub(crate) struct ChunkReader<'a> {
     dir: &'a Path,
     cipher: &'a ChunkCipher,
@@ -518,11 +566,15 @@ impl<'a> ChunkReader<'a> {
         }
     }
 
-    /// Whether all has been read, and is what `digest` was made of.
-    pub(crate) fn read_all_of(&self, digest: &[u8; 32]) -> bool {
-        self.next == self.chunks.len()
-            && self.at == self.current.len()
-            && self.digest.finalize().as_bytes() == digest
+    /// Read what is left. Fails unless all of it together is what `digest` was
+    /// made of.
+    pub(crate) fn finish(mut self, digest: &[u8; 32]) -> io::Result<()> {
+        io::copy(&mut self, &mut io::sink())?;
+        if self.digest.finalize().as_bytes() == digest {
+            Ok(())
+        } else {
+            Err(io::Error::other("this is not what the daemon signed"))
+        }
     }
 }
 
@@ -551,6 +603,7 @@ mod tests {
 
     const TARGET: u64 = 2;
     const ORCHESTRATOR: u64 = 3;
+    const HEAD: &[u8] = b"all but the state";
 
     struct Sent {
         _dir: tempfile::TempDir,
@@ -572,11 +625,12 @@ mod tests {
     fn send() -> Sent {
         let dir = tempfile::tempdir().unwrap();
         let snapshot: Vec<u8> = (0..2 * CHUNK_BYTES + 10).map(|i| (i / 7) as u8).collect();
-        let progress = parking_lot::Mutex::new(Vec::new());
-        let note = |len| progress.lock().push(len);
-        let mut writer = ChunkWriter::new(dir.path().join("out"), &note).unwrap();
+        let progress = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let noted = progress.clone();
+        let note = Box::new(move |len| noted.lock().push(len));
+        let mut writer = ChunkWriter::new(dir.path().join("out"), note).unwrap();
         writer.write_all(&snapshot).unwrap();
-        let written = writer.finish().unwrap();
+        let written = writer.finish(HEAD).unwrap();
         let lens = [CHUNK_BYTES, 2 * CHUNK_BYTES, snapshot.len()].map(|len| len as u64);
         assert_eq!(*progress.lock(), lens);
         let (private, public) = secret();
@@ -607,12 +661,15 @@ mod tests {
         fn read(&self) -> io::Result<Vec<u8>> {
             let cipher = self.signed.open_key(&self.private).unwrap();
             let list = self.file(&self.signed.list_hash);
-            let chunks = self.signed.read_list(&cipher, &list)?;
-            let mut reader = ChunkReader::new(&self.written.dir, &cipher, &chunks);
-            let mut read = Vec::new();
-            reader.read_to_end(&mut read)?;
-            assert!(reader.read_all_of(&self.signed.digest));
-            assert!(!reader.read_all_of(&[0; 32]));
+            let list = self.signed.read_list(&cipher, &list)?;
+            assert_eq!(list.head, HEAD);
+            let reader = || ChunkReader::new(&self.written.dir, &cipher, &list.chunks);
+            let (mut whole, mut read) = (reader(), Vec::new());
+            whole.read_to_end(&mut read)?;
+            whole.finish(&self.signed.digest)?;
+            // Whether or not somebody has read it.
+            reader().finish(&self.signed.digest)?;
+            assert!(reader().finish(&[0; 32]).is_err());
             Ok(read)
         }
     }
@@ -665,11 +722,15 @@ mod tests {
             signed.read_list(&cipher, &sealed)
         };
         let len = sent.signed.total_len;
-        assert_eq!(read(&list, len).unwrap().len(), 3);
+        assert_eq!(read(&list, len).unwrap().chunks.len(), 3);
         assert!(read(&list, len + 1).is_err(), "a byte more");
         assert!(read(&list, len + CHUNK_BYTES as u64).is_err());
         assert!(read(&list[ENTRY_BYTES..], len).is_err(), "an entry less");
         assert!(read(&list[1..], len).is_err());
+        assert!(
+            read(&list[..list.len() - 1], len).is_err(),
+            "a shorter head"
+        );
         assert!(sent.signed.read_list(&cipher, &sealed[1..]).is_err());
         // A chunk of the snapshot is no list.
         let chunk = sent.file(&sent.written.hashes[2]);

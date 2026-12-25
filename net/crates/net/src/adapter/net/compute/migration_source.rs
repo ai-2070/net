@@ -13,7 +13,9 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use super::bindings::{MoveEntry, SubscriptionBinding};
-use super::large_log::{FinalLog, LogRoom};
+use super::large_log::FinalLog;
+use super::large_moves::MoveRoom;
+use super::large_snapshot::ChunkWriter;
 use super::migration::{MigrationError, MigrationPhase};
 use super::registry::DaemonRegistry;
 use crate::adapter::net::channel::ChannelName;
@@ -74,6 +76,13 @@ struct HandedOver {
     final_log: Option<Arc<FinalLog>>,
     final_through: u64,
     at: Instant,
+}
+
+/// The snapshot that a daemon moves with.
+pub(crate) struct TakenSnapshot {
+    /// All of it, or if there is something on disk all but the state.
+    pub snapshot: StateSnapshot,
+    pub on_disk: Option<ChunkWriter>,
 }
 
 /// How long a source can answer a repeated cutover for. Longer than an
@@ -144,18 +153,21 @@ impl MigrationSourceHandler {
         target_node: u64,
         orchestrator_node: u64,
     ) -> Result<StateSnapshot, MigrationError> {
-        self.start_snapshot_with_room(daemon_origin, target_node, orchestrator_node, None)
+        let room = MoveRoom::default();
+        // Without room there is nothing on disk.
+        self.start_snapshot_with_room(daemon_origin, target_node, orchestrator_node, room)
+            .map(|taken| taken.snapshot)
     }
 
-    /// [`Self::start_snapshot`], with `room` for more events during the move
-    /// than are kept in memory.
+    /// [`Self::start_snapshot`], with `room` for more state, and more events
+    /// during the move, than are kept in memory.
     pub(crate) fn start_snapshot_with_room(
         &self,
         daemon_origin: u64,
         target_node: u64,
         orchestrator_node: u64,
-        room: Option<LogRoom>,
-    ) -> Result<StateSnapshot, MigrationError> {
+        room: MoveRoom,
+    ) -> Result<TakenSnapshot, MigrationError> {
         // Pre-fix, the Vacant entry write-guard from
         // `migrations.entry(daemon_origin)` was held across
         // `daemon_registry.contains` and `daemon_registry.snapshot`,
@@ -239,7 +251,7 @@ impl MigrationSourceHandler {
             return Err(MigrationError::AlreadyMigrating(daemon_origin));
         }
 
-        let (snapshot, logged) = self
+        let (taken, logged) = self
             .daemon_registry
             .begin_move(daemon_origin, room)
             .map_err(|e| MigrationError::StateFailed(e.to_string()))?
@@ -268,12 +280,12 @@ impl MigrationSourceHandler {
             logged,
             final_events: Vec::new(),
             final_log: None,
-            final_through: snapshot.through_seq,
+            final_through: taken.snapshot.through_seq,
             joining: None,
             started_at: Instant::now(),
         }));
 
-        Ok(snapshot)
+        Ok(taken)
     }
 
     /// Recorded orchestrator for an active source-side migration.

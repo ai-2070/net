@@ -310,8 +310,10 @@ impl MigrationState {
         self.snapshot_size
     }
 
-    /// Let go of the state in the snapshot, which stays known otherwise.
-    pub(super) fn release_snapshot_state(&mut self) {
+    /// The state, of `size` bytes, is on disk: let go of what is in memory. The
+    /// snapshot stays known otherwise.
+    pub(super) fn snapshot_is_on_disk(&mut self, size: u64) {
+        self.snapshot_size = Some(size);
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.state = bytes::Bytes::new();
         }

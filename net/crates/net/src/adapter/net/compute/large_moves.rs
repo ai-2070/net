@@ -13,7 +13,8 @@ use tokio::sync::Notify;
 
 use super::large_log::LogRoom;
 use super::large_snapshot::{
-    chunk_path, hex, remove_chunks, ChunkCipher, ChunkWriter, RefKind, SnapshotRef, WrittenSnapshot,
+    chunk_path, hex, remove_chunks, ChunkCipher, ChunkWriter, Progress, RefKind, SnapshotRef,
+    WrittenSnapshot,
 };
 use super::migration::MigrationError;
 use super::orchestrator::{wire, MigrationMessage, MAX_SNAPSHOT_SIZE};
@@ -236,16 +237,92 @@ pub(crate) enum Move {
     Failed,
 }
 
+/// Room for the state of a daemon that writes it as a stream.
+pub(crate) struct StateRoom {
+    /// Does not exist yet.
+    dir: PathBuf,
+    /// From how many bytes on the state goes there.
+    memory_bytes: usize,
+    /// The most that the target accepts.
+    max_bytes: u64,
+    progress: Progress,
+}
+
+/// Where the source of a move can put what does not fit in memory.
+#[derive(Default)]
+pub(crate) struct MoveRoom {
+    pub state: Option<StateRoom>,
+    pub log: Option<LogRoom>,
+}
+
+/// Takes a daemon's state as it is written: in memory, or once it is too large
+/// for that on disk.
+pub(crate) struct StateWriter {
+    room: Option<StateRoom>,
+    max_bytes: u64,
+    memory: Vec<u8>,
+    chunks: Option<ChunkWriter>,
+}
+
+impl StateWriter {
+    pub(crate) fn new(room: StateRoom) -> Self {
+        Self {
+            max_bytes: room.max_bytes,
+            room: Some(room),
+            memory: Vec::new(),
+            chunks: None,
+        }
+    }
+
+    /// The state, and if it is on disk where.
+    pub(crate) fn finish(self) -> (bytes::Bytes, Option<ChunkWriter>) {
+        (self.memory.into(), self.chunks)
+    }
+}
+
+impl Write for StateWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let written = self
+            .chunks
+            .as_ref()
+            .map_or(self.memory.len() as u64, ChunkWriter::len);
+        if written.saturating_add(data.len() as u64) > self.max_bytes {
+            return Err(std::io::Error::other(format!(
+                "the state has more than the {} bytes that can be sent to the target",
+                self.max_bytes
+            )));
+        }
+        if let Some(chunks) = &mut self.chunks {
+            return chunks.write(data);
+        }
+        let room = self
+            .room
+            .take_if(|room| self.memory.len() + data.len() > room.memory_bytes);
+        let Some(room) = room else {
+            self.memory.extend_from_slice(data);
+            return Ok(data.len());
+        };
+        let mut chunks = ChunkWriter::new(room.dir, room.progress)?;
+        chunks.write_all(&std::mem::take(&mut self.memory))?;
+        self.chunks.insert(chunks).write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Two snapshots of a daemon with the same content are as good as each other:
 /// they differ in when they were taken, and in the random part of the envelope.
-fn content_of(snapshot: &StateSnapshot) -> [u8; 32] {
+/// `state` is the BLAKE3 of the state.
+fn content_of(snapshot: &StateSnapshot, state: &[u8; 32]) -> [u8; 32] {
     let mut content = blake3::Hasher::new();
     content.update(snapshot.entity_id.as_bytes());
     content.update(&snapshot.chain_link.to_bytes());
     content.update(&[u8::from(snapshot.identity_envelope.is_some())]);
     content.update(&(snapshot.bindings_bytes.len() as u64).to_le_bytes());
     content.update(&snapshot.bindings_bytes);
-    content.update(&snapshot.state);
+    content.update(state);
     *content.finalize().as_bytes()
 }
 
@@ -371,7 +448,7 @@ impl LargeMoves {
 
     /// Source side: room for a log that outgrows memory, if the target can
     /// fetch one from here.
-    pub(crate) fn log_room(&self, source: u64, target: u64, orchestrator: u64) -> Option<LogRoom> {
+    fn log_room(&self, source: u64, target: u64, orchestrator: u64) -> Option<LogRoom> {
         let max = self.limits.read().max_log_bytes;
         let node = self.node.read().clone()?;
         let max_bytes = max.min(node.announced_log_limit(target)?);
@@ -398,33 +475,55 @@ impl LargeMoves {
 
     /// Tell `orchestrator` that a snapshot or a log has come to `done` bytes.
     pub(crate) fn tell(&self, orchestrator: u64, daemon_origin: u64, done: u64) {
-        let message = MigrationMessage::SnapshotProgress {
-            daemon_origin,
-            done,
-        };
         let node = self.node.read().clone();
-        if let (Some(node), Ok(message)) = (node, wire::encode(&message)) {
-            node.send(orchestrator, message);
+        if let Some(node) = node {
+            tell(&*node, orchestrator, daemon_origin, done);
         }
     }
 
-    /// Source side: write `snapshot`, which is too large to be sent in
-    /// messages, for the target to fetch. Blocks while it does.
-    ///
-    /// `route` is this node, the target and the orchestrator.
-    pub(crate) fn write_out(
+    /// Source side: room for the state of a daemon that writes it as a stream,
+    /// if a large one can be sent to the target.
+    fn state_room(
         &self,
-        snapshot: &StateSnapshot,
-        keypair: &EntityKeypair,
+        daemon_origin: u64,
         (source, target, orchestrator): (u64, u64, u64),
-    ) -> Result<SnapshotRef, MigrationError> {
+    ) -> Option<StateRoom> {
+        let (node, _) = self.route((source, target, orchestrator)).ok()?;
+        let max_bytes = self.largest_to(target);
+        if !self.is_large(max_bytes) {
+            return None;
+        }
+        Some(StateRoom {
+            dir: self.dir("out")?.join(random_name().ok()?),
+            memory_bytes: if self.is_large(SMALL) {
+                1
+            } else {
+                SMALL as usize
+            },
+            max_bytes,
+            progress: progress_to(node, daemon_origin, (source, orchestrator)),
+        })
+    }
+
+    /// Source side: what a move from here can use besides memory. `route` is
+    /// this node, the target and the orchestrator.
+    pub(crate) fn move_room(&self, daemon_origin: u64, route: (u64, u64, u64)) -> MoveRoom {
+        let (source, target, orchestrator) = route;
+        MoveRoom {
+            state: self.state_room(daemon_origin, route),
+            log: self.log_room(source, target, orchestrator),
+        }
+    }
+
+    /// The node and the target's key, if a large snapshot can go this way.
+    fn route(
+        &self,
+        (source, target, orchestrator): (u64, u64, u64),
+    ) -> Result<(Arc<dyn MigrationNode>, [u8; 32]), MigrationError> {
         let refused = |why: &str| {
             MigrationError::StateFailed(format!("a snapshot over 64 MiB cannot be sent: {why}"))
         };
         let node = self.node()?;
-        if keypair.is_read_only() {
-            return Err(refused("the daemon runs without its private key"));
-        }
         if orchestrator != source && !node.knows_snapshot_refs(orchestrator) {
             return Err(refused("the orchestrator runs a version that cannot"));
         }
@@ -439,6 +538,28 @@ impl LargeMoves {
                  from the source to the target",
             )
         })?;
+        Ok((node, target_key))
+    }
+
+    /// Source side: write `snapshot`, which is too large to be sent in
+    /// messages, for the target to fetch. Blocks while it does. Its state is in
+    /// `state` if that is on disk already.
+    ///
+    /// `route` is this node, the target and the orchestrator.
+    pub(crate) fn write_out(
+        &self,
+        snapshot: &StateSnapshot,
+        state: Option<ChunkWriter>,
+        keypair: &EntityKeypair,
+        (source, target, orchestrator): (u64, u64, u64),
+    ) -> Result<SnapshotRef, MigrationError> {
+        let refused = |why: &str| {
+            MigrationError::StateFailed(format!("a snapshot over 64 MiB cannot be sent: {why}"))
+        };
+        let (node, target_key) = self.route((source, target, orchestrator))?;
+        if keypair.is_read_only() {
+            return Err(refused("the daemon runs without its private key"));
+        }
         let dir = self
             .dir("out")
             .ok_or_else(|| refused("the source has no chunk_dir"))?;
@@ -455,44 +576,46 @@ impl LargeMoves {
                 orchestrator,
             )
         };
-        // If the last attempt failed and nothing has changed since, the target
-        // may have some of its chunks. They are encrypted with a key that only
-        // that target gets, and are not encrypted again.
-        let content = content_of(snapshot);
-        let again = {
-            let mut outgoing = self.outgoing.lock();
-            let last = outgoing.get_mut(&origin);
-            last.filter(|last| (last.target, last.content) == (target, content))
-                .map(|last| {
-                    last.failed_at = None;
-                    Arc::clone(&last.written)
-                })
-        };
-        if let Some(written) = again {
-            return sign(&written);
-        }
-
-        let last = Mutex::new(Instant::now());
-        // An orchestrator on this node has no record to keep alive yet.
-        let progress = |done| {
-            let mut last = last.lock();
-            if orchestrator != source && last.elapsed() >= PROGRESS_INTERVAL {
-                *last = Instant::now();
-                self.tell(orchestrator, origin, done);
-            }
-        };
         let failed = |e: std::io::Error| {
             MigrationError::StateFailed(format!("the snapshot could not be written: {e}"))
         };
-        let dir = dir.join(random_name().map_err(failed)?);
-        let parts = snapshot
-            .encoded_parts()
+        let mut head = snapshot.clone();
+        head.state = bytes::Bytes::new();
+        let encoded = head
+            .try_to_bytes()
             .map_err(|e| MigrationError::StateFailed(e.to_string()))?;
-        let mut writer = ChunkWriter::new(dir, &progress).map_err(failed)?;
-        for part in &parts {
-            writer.write_all(part).map_err(failed)?;
+
+        // If the last attempt failed and nothing has changed since, the target
+        // may have some of its chunks. They are encrypted with a key that only
+        // that target gets, and are not encrypted again.
+        let again = |digest: &[u8; 32]| {
+            let content = content_of(&head, digest);
+            let mut outgoing = self.outgoing.lock();
+            let last = outgoing.get_mut(&origin);
+            let last = last.filter(|last| (last.target, last.content) == (target, content))?;
+            last.failed_at = None;
+            Some(Arc::clone(&last.written))
+        };
+        let written = match state {
+            Some(state) => state.finish(&encoded).map_err(failed)?,
+            None => {
+                let digest = *blake3::hash(&snapshot.state).as_bytes();
+                if let Some(written) = again(&digest) {
+                    return sign(&written);
+                }
+                let dir = dir.join(random_name().map_err(failed)?);
+                let progress = progress_to(node, origin, (source, orchestrator));
+                let mut state = ChunkWriter::new(dir, progress).map_err(failed)?;
+                state.write_all(&snapshot.state).map_err(failed)?;
+                state.finish(&encoded).map_err(failed)?
+            }
+        };
+        // What a daemon has written as a stream is only now known to be the
+        // same.
+        if let Some(written) = again(&written.digest) {
+            return sign(&written);
         }
-        let written = writer.finish().map_err(failed)?;
+        let content = content_of(&head, &written.digest);
         let signed = sign(&written)?;
 
         for hash in &written.hashes {
@@ -564,7 +687,7 @@ impl LargeMoves {
         snapshot: SnapshotRef,
     ) -> Result<Expected, String> {
         let limits = self.limits();
-        let total = snapshot.total_len;
+        let total = snapshot.encoded_len();
         let max = match kind {
             RefKind::Snapshot if !self.is_large(total) => {
                 return Err("a snapshot of up to 64 MiB is sent in parts".into());
@@ -612,7 +735,7 @@ impl LargeMoves {
                 .filter(|((origin, kind), _)| {
                     *origin != daemon_origin && *kind == RefKind::Snapshot
                 })
-                .map(|(_, order)| order.snapshot.total_len)
+                .map(|(_, order)| order.snapshot.encoded_len())
                 .sum::<u64>();
             let max = limits.max_inflight();
             if kind == RefKind::Snapshot && others.saturating_add(total) > max {
@@ -714,7 +837,7 @@ impl LargeMoves {
         };
         let incoming = self.incoming.lock();
         let snapshots = incoming.values().filter(|o| o.kind == RefKind::Snapshot);
-        let reserved: u64 = snapshots.map(|o| o.snapshot.total_len).sum();
+        let reserved: u64 = snapshots.map(|o| o.snapshot.encoded_len()).sum();
         drop(incoming);
         if left.iter().map(on_disk).sum::<u64>() + reserved > max {
             for dir in left {
@@ -766,6 +889,34 @@ fn incoming_name(daemon_origin: u64, list_hash: &[u8; 32]) -> String {
     format!("{daemon_origin:016x}-{}", hex(list_hash))
 }
 
+/// Tells the orchestrator now and then how far a snapshot has been written. One
+/// on this node has no record to keep alive yet.
+fn progress_to(
+    node: Arc<dyn MigrationNode>,
+    daemon_origin: u64,
+    (source, orchestrator): (u64, u64),
+) -> Progress {
+    let last = Mutex::new(Instant::now());
+    Box::new(move |done| {
+        let mut last = last.lock();
+        if orchestrator != source && last.elapsed() >= PROGRESS_INTERVAL {
+            *last = Instant::now();
+            tell(&*node, orchestrator, daemon_origin, done);
+        }
+    })
+}
+
+/// Tell `orchestrator` that a snapshot or a log has come to `done` bytes.
+fn tell(node: &dyn MigrationNode, orchestrator: u64, daemon_origin: u64, done: u64) {
+    let message = MigrationMessage::SnapshotProgress {
+        daemon_origin,
+        done,
+    };
+    if let Ok(message) = wire::encode(&message) {
+        node.send(orchestrator, message);
+    }
+}
+
 /// For a directory that nothing else uses.
 fn random_name() -> std::io::Result<String> {
     let mut name = [0; 16];
@@ -790,6 +941,40 @@ impl std::fmt::Debug for LargeMoves {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a daemon writes stays in memory up to a point, goes to disk from
+    /// there on, and is refused once there is too much for the target.
+    #[test]
+    fn a_stream_goes_to_disk_once_it_is_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = |name: &str| {
+            StateWriter::new(StateRoom {
+                dir: dir.path().join(name),
+                memory_bytes: 10,
+                max_bytes: 20,
+                progress: Box::new(|_| {}),
+            })
+        };
+        let mut small = writer("small");
+        small.write_all(b"0123456789").unwrap();
+        let (state, on_disk) = small.finish();
+        assert_eq!(state, &b"0123456789"[..]);
+        assert!(on_disk.is_none() && !dir.path().join("small").exists());
+
+        let mut large = writer("large");
+        for _ in 0..4 {
+            large.write_all(b"01234").unwrap();
+        }
+        assert!(large.write_all(b"0").is_err());
+        let (state, on_disk) = large.finish();
+        assert!(state.is_empty());
+        let written = on_disk.unwrap().finish(b"head").unwrap();
+        assert_eq!((written.total_len, written.head_len), (20, 4));
+        let whole = blake3::hash(b"01234012340123401234");
+        assert_eq!(written.digest, *whole.as_bytes());
+        drop(written);
+        assert!(!dir.path().join("large").exists());
+    }
 
     #[test]
     fn limits_have_to_be_usable() {

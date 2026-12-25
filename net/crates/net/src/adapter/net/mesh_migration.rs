@@ -28,7 +28,7 @@ use crate::adapter::net::compute::large_moves::{
     limit_in_tag, FetchOrder, MigrationNode, MAX_LOG_TAG_PREFIX, MAX_SNAPSHOT_TAG_PREFIX,
     SNAPSHOT_REF_TAG,
 };
-use crate::adapter::net::compute::large_snapshot::{ChunkCipher, SnapshotRef};
+use crate::adapter::net::compute::large_snapshot::{ChunkCipher, ChunkList, SnapshotRef};
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_BYTES};
 use crate::adapter::net::compute::{MigrationError, MigrationMessage, SUBPROTOCOL_MIGRATION};
 use crate::adapter::net::stream::{Reliability, StreamConfig, StreamError};
@@ -73,7 +73,7 @@ enum Work {
     /// This snapshot has been fetched, or could not be.
     Fetched {
         snapshot: Arc<SnapshotRef>,
-        chunks: Result<Vec<([u8; 32], u32)>, String>,
+        chunks: Result<ChunkList, String>,
     },
 }
 
@@ -641,10 +641,7 @@ mod large {
         queue_work(&node, &mesh.migration_inbox, order.daemon_origin, work);
     }
 
-    async fn fetch_all(
-        node: &Weak<MeshNode>,
-        order: &FetchOrder,
-    ) -> Result<Vec<([u8; 32], u32)>, String> {
+    async fn fetch_all(node: &Weak<MeshNode>, order: &FetchOrder) -> Result<ChunkList, String> {
         let snapshot = &order.snapshot;
         let failed = |e: io::Error| format!("the snapshot could not be stored: {e}");
         let hash = snapshot.list_hash;
@@ -663,13 +660,13 @@ mod large {
                 list.to_vec()
             }
         };
-        let chunks = snapshot
+        let list = snapshot
             .read_list(&order.cipher, &list)
             .map_err(|e| e.to_string())?;
 
         let mut done = 0;
         let mut told = Instant::now();
-        let mut arriving = stream::iter(chunks.clone())
+        let mut arriving = stream::iter(list.chunks.clone())
             .map(|(hash, len)| async move {
                 let kept = order.clone();
                 let here = blocking(move || Ok(kept.read(&hash).is_some())).await;
@@ -692,7 +689,7 @@ mod large {
         }
         // The restore that follows may take a while.
         tell(node, order, done);
-        Ok(chunks)
+        Ok(list)
     }
 
     fn tell(node: &Weak<MeshNode>, order: &FetchOrder, done: u64) {
@@ -905,6 +902,50 @@ mod network_tests {
         }
         fn restore(&mut self, state: Bytes) -> Result<(), DaemonError> {
             self.0 = state;
+            Ok(())
+        }
+    }
+
+    /// One that never has its state in one piece: `0` pieces of 1 MiB, each
+    /// with its number in every byte.
+    struct Pieces(usize);
+
+    impl MeshDaemon for Pieces {
+        fn name(&self) -> &str {
+            "pieces"
+        }
+        fn requirements(&self) -> CapabilityFilter {
+            CapabilityFilter::default()
+        }
+        fn process(&mut self, _: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+            Ok(vec![])
+        }
+        fn is_stateful(&self) -> bool {
+            true
+        }
+        fn snapshot(&self) -> Option<Bytes> {
+            panic!("all of the state at once")
+        }
+        fn write_snapshot(&self, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
+            for i in 0..self.0 {
+                out.write_all(&vec![i as u8; 1 << 20])?;
+            }
+            Ok(true)
+        }
+        fn restore(&mut self, _: Bytes) -> Result<(), DaemonError> {
+            panic!("all of the state at once")
+        }
+        fn restore_from(
+            &mut self,
+            state: &mut dyn std::io::Read,
+            len: u64,
+        ) -> Result<(), DaemonError> {
+            let mut piece = vec![0; 1 << 20];
+            for i in 0..len >> 20 {
+                state.read_exact(&mut piece).unwrap();
+                assert!(piece.iter().all(|byte| *byte == i as u8), "piece {i}");
+                self.0 += 1;
+            }
             Ok(())
         }
     }
@@ -1269,6 +1310,32 @@ mod network_tests {
             assert_eq!(seen.len(), all.len());
             assert!(seen == all, "every event once, in order");
             until("the target's chunks to go", || b.chunks() == 0).await;
+        }
+    }
+
+    /// A daemon that writes its state as a stream is never asked for all of it,
+    /// at either end. One whose state is too large stays.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_large_daemon_moves_as_a_stream() {
+        for driver in 0..3 {
+            let (peers, _) = large_peers::<3>(0, 1 << 20).await;
+            let [a, b, _] = &peers;
+            let driver = &peers[driver];
+            let keypair = EntityKeypair::generate();
+            let origin = keypair.origin_hash();
+            let config = DaemonHostConfig::default();
+            let host = DaemonHost::new(Box::new(Pieces(9)), keypair.clone(), config.clone());
+            a.daemons.register(host).unwrap();
+            let handler = b.mesh.migration_handler.load_full().unwrap();
+            let factories = handler.target_handler().factories();
+            factories
+                .register(keypair, config, || Box::new(Pieces(0)))
+                .unwrap();
+            driver.migrate(origin, a, b).await;
+            until("the migration", || !driver.drives(origin)).await;
+            assert!(b.daemons.contains(origin) && !a.daemons.contains(origin));
+            until("the chunks to go", || a.chunks() + b.chunks() == 0).await;
         }
     }
 

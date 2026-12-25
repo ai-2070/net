@@ -284,6 +284,24 @@ impl MigrationTargetHandler {
     where
         F: FnOnce() -> Box<dyn MeshDaemon>,
     {
+        let state = ctx.snapshot.state.clone();
+        let restore = |daemon: &mut dyn MeshDaemon| daemon.restore(state);
+        self.restore_snapshot_with(ctx, keypair, daemon_factory, config, restore)
+    }
+
+    /// [`Self::restore_snapshot`], with `restore` to give the daemon its state,
+    /// which is not in the snapshot.
+    pub(crate) fn restore_snapshot_with<F>(
+        &self,
+        ctx: RestoreContext<'_>,
+        keypair: EntityKeypair,
+        daemon_factory: F,
+        config: DaemonHostConfig,
+        restore: impl FnOnce(&mut dyn MeshDaemon) -> Result<(), DaemonError>,
+    ) -> Result<(), MigrationError>
+    where
+        F: FnOnce() -> Box<dyn MeshDaemon>,
+    {
         let RestoreContext {
             daemon_origin,
             snapshot,
@@ -306,7 +324,7 @@ impl MigrationTargetHandler {
 
         // Create daemon from snapshot
         let daemon = daemon_factory();
-        let host = DaemonHost::from_snapshot(daemon, keypair, snapshot, config)
+        let host = DaemonHost::from_snapshot_with(daemon, keypair, snapshot, config, restore)
             .map_err(|e| MigrationError::StateFailed(e.to_string()))?;
 
         let replayed_through = snapshot.through_seq;

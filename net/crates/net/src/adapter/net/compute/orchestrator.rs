@@ -12,9 +12,10 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use super::bindings::{MoveEntry, SubscriptionChange};
-use super::large_snapshot::SnapshotRef;
+use super::large_snapshot::{ChunkWriter, SnapshotRef};
 use super::migration::{MigrationError, MigrationFailureReason, MigrationPhase, MigrationState};
 use super::migration_source::MigrationSourceHandler;
+use super::migration_source::TakenSnapshot;
 use super::registry::DaemonRegistry;
 use super::snapshot_proof::SnapshotProof;
 use crate::adapter::net::continuity::superposition::SuperpositionState;
@@ -1782,17 +1783,18 @@ impl MigrationOrchestrator {
     pub(crate) fn snapshot_messages(
         &self,
         daemon_origin: u64,
-        snapshot: &StateSnapshot,
+        TakenSnapshot { snapshot, on_disk }: TakenSnapshot,
         target_node: u64,
         orchestrator_node: u64,
     ) -> Result<Vec<MigrationMessage>, MigrationError> {
-        let size = snapshot.encoded_len();
+        let written = on_disk.as_ref().map_or(0, ChunkWriter::len);
+        let size = snapshot.encoded_len().saturating_add(written);
         self.large.check_size(size, target_node)?;
-        if self.large.is_large(size) {
+        if on_disk.is_some() || self.large.is_large(size) {
             let keypair = self.daemon_registry.daemon_keypair(daemon_origin);
             let keypair = keypair.ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
             let route = (self.local_node_id, target_node, orchestrator_node);
-            let snapshot = self.large.write_out(snapshot, &keypair, route)?;
+            let snapshot = self.large.write_out(&snapshot, on_disk, &keypair, route)?;
             return Ok(vec![MigrationMessage::SnapshotByRef {
                 daemon_origin,
                 snapshot: Box::new(snapshot),
@@ -1883,7 +1885,8 @@ impl MigrationOrchestrator {
             let snapshot = match &self.source_handler {
                 Some(handler) => {
                     let local = self.local_node_id;
-                    let room = self.large.log_room(local, target_node, local);
+                    let route = (local, target_node, local);
+                    let room = self.large.move_room(daemon_origin, route);
                     handler.start_snapshot_with_room(daemon_origin, target_node, local, room)?
                 }
                 None => {
@@ -1911,14 +1914,19 @@ impl MigrationOrchestrator {
                          `MigrationDispatcher::new`. Direct orchestrator construction \
                          should call `MigrationOrchestrator::with_source_handler`."
                     );
-                    self.daemon_registry
+                    let snapshot = self
+                        .daemon_registry
                         .snapshot(daemon_origin)
                         .map_err(|e| MigrationError::StateFailed(e.to_string()))?
                         .ok_or_else(|| {
                             MigrationError::StateFailed(
                                 "daemon is stateless or snapshot failed".into(),
                             )
-                        })?
+                        })?;
+                    TakenSnapshot {
+                        snapshot,
+                        on_disk: None,
+                    }
                 }
             };
 
@@ -1939,11 +1947,16 @@ impl MigrationOrchestrator {
             // Before the migration is recorded, so that a snapshot that
             // cannot be sent leaves the daemon free to run on and to
             // migrate later.
+            let TakenSnapshot { snapshot, on_disk } = snapshot;
             let (snapshot, messages) = seal(snapshot)
                 .and_then(|snapshot| {
                     let here = self.local_node_id;
+                    let taken = TakenSnapshot {
+                        snapshot: snapshot.clone(),
+                        on_disk,
+                    };
                     let messages =
-                        self.snapshot_messages(daemon_origin, &snapshot, target_node, here)?;
+                        self.snapshot_messages(daemon_origin, taken, target_node, here)?;
                     Ok((snapshot, messages))
                 })
                 .inspect_err(|_| {
@@ -1953,9 +1966,8 @@ impl MigrationOrchestrator {
                 })?;
 
             state.set_snapshot(snapshot)?;
-            if matches!(messages[..], [MigrationMessage::SnapshotByRef { .. }]) {
-                // It is on disk, and may be 4 GiB.
-                state.release_snapshot_state();
+            if let [MigrationMessage::SnapshotByRef { snapshot, .. }] = &messages[..] {
+                state.snapshot_is_on_disk(snapshot.total_len);
             }
 
             let source_head = state

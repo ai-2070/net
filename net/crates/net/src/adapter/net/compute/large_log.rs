@@ -39,7 +39,7 @@ pub(crate) struct FinalLog {
 /// A log that is being written.
 pub(crate) struct LogWriter {
     room: LogRoom,
-    chunks: ChunkWriter<'static>,
+    chunks: ChunkWriter,
 }
 
 const EVENT: u8 = 0;
@@ -47,7 +47,7 @@ const SUBSCRIPTION: u8 = 1;
 
 impl LogWriter {
     pub(crate) fn new(room: LogRoom) -> io::Result<Self> {
-        let chunks = ChunkWriter::new(room.dir.clone(), &|_| {})?;
+        let chunks = ChunkWriter::new(room.dir.clone(), Box::new(|_| {}))?;
         Ok(Self { room, chunks })
     }
 
@@ -80,7 +80,7 @@ impl LogWriter {
 
     /// End the log, whose first entry comes after position `base`.
     pub(crate) fn finish(self, keypair: &EntityKeypair, base: u64) -> Result<FinalLog, String> {
-        let written = self.chunks.finish().map_err(|e| e.to_string())?;
+        let written = self.chunks.finish(&[]).map_err(|e| e.to_string())?;
         let signed = SnapshotRef::sign(
             RefKind::Log,
             &written,
@@ -192,14 +192,14 @@ mod tests {
 
         let cipher = log.signed.open_key(&private).unwrap();
         let list = std::fs::read(log.written.chunk(&log.signed.list_hash)).unwrap();
-        let chunks = log.signed.read_list(&cipher, &list).unwrap();
+        let chunks = log.signed.read_list(&cipher, &list).unwrap().chunks;
         let mut reader = ChunkReader::new(log.written.dir(), &cipher, &chunks);
         for entry in &entries {
             let read = read_entry(&mut reader).unwrap().unwrap();
             assert_eq!(format!("{read:?}"), format!("{entry:?}"));
         }
         while read_entry(&mut reader).unwrap().is_some() {}
-        assert!(reader.read_all_of(&log.signed.digest));
+        reader.finish(&log.signed.digest).unwrap();
 
         assert!(read_entry(&mut &[1, 0][..]).is_err(), "cut short");
         assert!(

@@ -26,8 +26,9 @@ pub mod standby_group;
 
 pub use bindings::{DaemonBindings, MoveEntry, SubscriptionBinding, SubscriptionChange};
 pub use daemon::{
-    DaemonControl, DaemonError, DaemonHealth, DaemonHostConfig, DaemonLifecycleEvent,
-    DaemonLifecycleObserver, DaemonStats, MeshDaemon,
+    read_state, restore_pieces, write_pieces, DaemonControl, DaemonError, DaemonHealth,
+    DaemonHostConfig, DaemonLifecycleEvent, DaemonLifecycleObserver, DaemonStats, MeshDaemon,
+    STATE_PIECE_BYTES,
 };
 pub use daemon_factory::{DaemonFactoryRegistry, FactoryEntry};
 pub use fork_group::{ForkGroup, ForkGroupConfig, ForkInfo};

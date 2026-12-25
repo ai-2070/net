@@ -7,12 +7,15 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use super::bindings::{DaemonBindings, MoveEntry, SubscriptionBinding, SubscriptionChange};
 use super::daemon::{DaemonError, DaemonHostConfig, DaemonStats, MeshDaemon};
 use super::large_log::{FinalLog, LogRoom, LogWriter};
+use super::large_moves::{MoveRoom, StateWriter};
+use super::migration_source::TakenSnapshot;
 use crate::adapter::net::behavior::capability::CapabilityFilter;
 use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::identity::EntityKeypair;
@@ -255,10 +258,23 @@ impl DaemonHost {
     /// `bindings_bytes` payload aborts the restore — attacker-controlled
     /// data must not slip past into the daemon's operational state.
     pub fn from_snapshot(
+        daemon: Box<dyn MeshDaemon>,
+        keypair: EntityKeypair,
+        snapshot: &StateSnapshot,
+        config: DaemonHostConfig,
+    ) -> Result<Self, DaemonError> {
+        let restore = |daemon: &mut dyn MeshDaemon| daemon.restore(snapshot.state.clone());
+        Self::from_snapshot_with(daemon, keypair, snapshot, config, restore)
+    }
+
+    /// [`Self::from_snapshot`], with `restore` to give the daemon its state,
+    /// which is not in `snapshot`.
+    pub(super) fn from_snapshot_with(
         mut daemon: Box<dyn MeshDaemon>,
         keypair: EntityKeypair,
         snapshot: &StateSnapshot,
         config: DaemonHostConfig,
+        restore: impl FnOnce(&mut dyn MeshDaemon) -> Result<(), DaemonError>,
     ) -> Result<Self, DaemonError> {
         // Validate snapshot belongs to this keypair
         if snapshot.entity_id != *keypair.entity_id() {
@@ -270,7 +286,7 @@ impl DaemonHost {
         }
 
         // Restore daemon state
-        daemon.restore(snapshot.state.clone())?;
+        restore(&mut *daemon)?;
 
         // Rebuild chain from snapshot head. Use the head event's
         // payload (NOT `snapshot.state`, which is the daemon's
@@ -402,26 +418,45 @@ impl DaemonHost {
 
     /// Take the snapshot this daemon moves to another node with, and log what
     /// it does from here on. Also returns the number of logged events.
-    /// `room` is for a log that outgrows memory.
+    /// `room` is for what outgrows memory.
     pub(super) fn begin_move(
         &mut self,
-        room: Option<LogRoom>,
-    ) -> Option<(StateSnapshot, Arc<AtomicUsize>)> {
-        let snapshot = self.take_snapshot()?;
+        room: MoveRoom,
+    ) -> Result<Option<(TakenSnapshot, Arc<AtomicUsize>)>, DaemonError> {
+        let mut taken = None;
+        if let Some(room) = room.state {
+            let mut state = StateWriter::new(room);
+            let written = self.daemon.write_snapshot(&mut state);
+            if written.map_err(|e| DaemonError::SnapshotFailed(e.to_string()))? {
+                let (state, on_disk) = state.finish();
+                let snapshot = self.snapshot_with(state);
+                taken = Some(TakenSnapshot { snapshot, on_disk });
+            }
+        }
+        let taken = taken.or_else(|| {
+            let snapshot = self.take_snapshot()?;
+            Some(TakenSnapshot {
+                snapshot,
+                on_disk: None,
+            })
+        });
+        let Some(taken) = taken else {
+            return Ok(None);
+        };
         let count = Arc::new(AtomicUsize::new(0));
         *self.moving.get_mut() = Some(MoveLog {
-            base: snapshot.through_seq,
+            base: taken.snapshot.through_seq,
             entries: Vec::new(),
             bytes: 0,
             len: 0,
             changes: Vec::new(),
             // It has to be signed by the daemon.
-            room: room.filter(|_| !self.keypair.is_read_only()),
+            room: room.log.filter(|_| !self.keypair.is_read_only()),
             writer: None,
             count: count.clone(),
             broken: None,
         });
-        Some((snapshot, count))
+        Ok(Some((taken, count)))
     }
 
     /// The subscriptions this daemon has now and has taken since the snapshot
@@ -498,6 +533,11 @@ impl DaemonHost {
     /// subscribed.
     pub fn take_snapshot(&self) -> Option<StateSnapshot> {
         let state = self.daemon.snapshot()?;
+        Some(self.snapshot_with(state))
+    }
+
+    /// A snapshot of all but the daemon's state, which is `state`.
+    fn snapshot_with(&self, state: Bytes) -> StateSnapshot {
         // The head event's REAL payload rides with the snapshot, so a
         // restore continues the chain from it. BUG_AUDIT_2026_11_14
         // STATE-03: it was left unset, and restore fell back to the
@@ -519,7 +559,7 @@ impl DaemonHost {
         if !bindings.is_empty() {
             snapshot.bindings_bytes = bindings.to_bytes();
         }
-        Some(snapshot)
+        snapshot
     }
 
     /// Restore this host's daemon state and chain head from a
