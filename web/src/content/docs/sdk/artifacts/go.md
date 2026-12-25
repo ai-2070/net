@@ -31,7 +31,7 @@ hash, err := net.BlobRefHash(ref)                          // the 32-byte addres
 // On the other peer:
 got, err := node.FetchBlob(holderID, hash[:])        // from a known holder
 got, err = node.FetchBlobDiscovered(hash[:])         // or let the mesh find one
-got, err = node.FetchBlobRef(holderID, ref)          // by reference, any size up to 256 MiB
+got, err = node.FetchBlobRef(holderID, ref)          // by reference, up to 256 MiB
 ```
 
 `Fetch` / `Exists` on the adapter are **local**: they read this node's own
