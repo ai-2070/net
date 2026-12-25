@@ -16238,6 +16238,10 @@ pub struct MeshNode {
     /// effect.
     chain_holders:
         tokio::sync::Mutex<std::collections::HashMap<u64, std::collections::HashSet<u64>>>,
+    /// The tip last asked for through [`Self::announce_chain_held`], per
+    /// origin. Set before the wait for `chain_holders`, so that whoever gets
+    /// that lock announces for everyone waiting behind it.
+    chain_tips: parking_lot::Mutex<std::collections::HashMap<u64, u64>>,
     /// Who currently claims each channel's replica-candidate tag: channel
     /// id → holder ids (one per placement resolver). A channel closed and
     /// reopened at once has two resolvers for a moment; the old one's
@@ -18404,6 +18408,7 @@ impl MeshNode {
             announce_mu: parking_lot::Mutex::new(()),
             baseline_rmw: tokio::sync::Mutex::new(()),
             chain_holders: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            chain_tips: parking_lot::Mutex::new(std::collections::HashMap::new()),
             replica_candidate_holders: parking_lot::Mutex::new(std::collections::HashMap::new()),
             announce_gate: Arc::new(parking_lot::Mutex::new(AnnounceGate {
                 last_broadcast_at: None,
@@ -55169,14 +55174,29 @@ impl MeshNode {
 
     /// [`Self::announce_chain`] on behalf of `holder` (one replication
     /// runtime), recording it as a claimant of `origin_hash`'s tag.
+    ///
+    /// The channels of one manager share an origin, and so the tag. When many
+    /// of them call at once (their leader is gone), the calls that waited
+    /// while another announced find the newest tip in place and send nothing:
+    /// an announcement copies and signs the whole capability set.
     pub(crate) async fn announce_chain_held(
         &self,
         holder: u64,
         origin_hash: u64,
         tip_seq: u64,
     ) -> Result<(), AdapterError> {
+        self.chain_tips.lock().insert(origin_hash, tip_seq);
         let mut holders = self.chain_holders.lock().await;
         holders.entry(origin_hash).or_default().insert(holder);
+        let newest = self.chain_tips.lock().get(&origin_hash).copied();
+        let tip_seq = newest.unwrap_or(tip_seq);
+        // The set itself says whether it is in place. A withdrawal, or an
+        // announcement that failed, since the tip was asked for shows there.
+        let hex = Self::chain_hex(origin_hash);
+        let tag = Tag::parse(&format!("causal:{hex}:{tip_seq}"));
+        if tag.is_ok_and(|tag| self.advertises_tag(&tag)) {
+            return Ok(());
+        }
         self.announce_chain(origin_hash, tip_seq).await
     }
 
@@ -55195,6 +55215,8 @@ impl MeshNode {
             }
             holders.remove(&origin_hash);
         }
+        // A claim that waits for the lock now announces the tip it asked for.
+        self.chain_tips.lock().remove(&origin_hash);
         self.withdraw_chain(origin_hash).await
     }
 
@@ -67319,6 +67341,40 @@ mod chain_helper_tests {
             )),
             "non-causal tag must survive"
         );
+    }
+
+    /// Audit issue 178. Channels of one origin that announce together share
+    /// an announcement, the newest tip wins, and a claim after a withdrawal
+    /// announces again although nobody asked for another tip.
+    #[tokio::test]
+    async fn chain_claims_made_together_share_an_announcement() {
+        const ORIGIN: u64 = 0x42;
+        let cfg = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x5A; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg).await.unwrap();
+        let versions = || node.capability_version.load(Ordering::Relaxed);
+        let advertised = |tip: u64| {
+            let hex = MeshNode::chain_hex(ORIGIN);
+            node.advertises_tag(&causal_tag(format!("{hex}:{tip}")))
+        };
+        let before = versions();
+        let busy = node.baseline_rmw.lock().await;
+        let claims = (0..50).map(|i| node.announce_chain_held(i, ORIGIN, i));
+        let (results, ()) = tokio::join!(futures::future::join_all(claims), async {
+            tokio::task::yield_now().await;
+            drop(busy);
+        });
+        assert!(results.iter().all(Result::is_ok));
+        assert!(advertised(49));
+        let sent = versions() - before;
+        assert!(sent <= 2, "{sent} announcements for 50 claims");
+
+        for holder in 0..50 {
+            assert!(advertised(49), "{holder} still claims it");
+            node.withdraw_chain_held(holder, ORIGIN).await.unwrap();
+        }
+        assert!(!advertised(49));
+        node.announce_chain_held(7, ORIGIN, 49).await.unwrap();
+        assert!(advertised(49));
     }
 
     #[test]
