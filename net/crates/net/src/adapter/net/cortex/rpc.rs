@@ -17,7 +17,7 @@
 
 use bytes::{Buf, BufMut, Bytes};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -2703,6 +2703,8 @@ impl RpcResponseSink {
             charge.latch_exhausted();
             return Err(RpcSinkClosed);
         }
+        // Held across the retry that a wakeup causes: see `ParkedPlace`.
+        let mut parked: Option<ParkedPlace> = None;
         loop {
             // Producer-gate closed mid-wait (§2.2): refused WITHOUT
             // latching — a retained clone cannot change the result the
@@ -2711,25 +2713,30 @@ impl RpcResponseSink {
                 return Err(RpcSinkClosed);
             }
             // 1 — byte reservation, call → caller → node.
-            let permit = match charge.registry.bytes().reserve(
-                charge.key.clone(),
-                charge.incarnation,
-                ByteDirection::Response,
-                len,
-            ) {
-                Ok(permit) => permit,
-                Err(refusal) if refusal.is_satisfiable_by_waiting() => {
-                    // Park until a release makes room — or until the
-                    // call retires (register-before-recheck, so a
-                    // concurrent wake cannot be missed).
-                    let notified = charge.registry.bytes().released.notified();
+            let reserved =
+                charge
+                    .registry
+                    .bytes()
+                    .reserve_or_park(&charge.key, charge.incarnation, len);
+            let permit = match reserved {
+                Ok(permit) => {
+                    if let Some(mut place) = parked.take() {
+                        place.used = true;
+                    }
+                    permit
+                }
+                Err(Some(place)) => {
+                    // Park until a release makes room for this item, or
+                    // until the call retires. Checked once parked, so a
+                    // retirement in between is not missed.
+                    let place = parked.insert(place);
                     if charge.registry.terminal_reason(&charge.key).is_some() {
                         return Err(RpcSinkClosed);
                     }
-                    notified.await;
+                    place.woken().await;
                     continue;
                 }
-                Err(_) => {
+                Err(None) => {
                     charge.latch_exhausted();
                     return Err(RpcSinkClosed);
                 }
@@ -4396,22 +4403,147 @@ struct ByteState {
     per_call: HashMap<(ProtectedCallKey, u64, ByteDirection), usize>,
     per_caller: HashMap<EntityId, usize>,
     node: usize,
+    /// Senders whose own call's or caller's budget is full. Only a release by
+    /// the same caller can make room for them.
+    parked_on_caller: HashMap<EntityId, BTreeMap<u64, ParkedSend>>,
+    /// Senders the node's budget had no room for. Any release may.
+    parked_on_node: BTreeMap<u64, ParkedSend>,
+    next_parked: u64,
+}
+
+/// A `send_wait` waiting for room to queue one response item.
+struct ParkedSend {
+    key: ProtectedCallKey,
+    incarnation: u64,
+    len: usize,
+    wake: Arc<Notify>,
+}
+
+impl ByteState {
+    /// Why `len` more bytes do not fit, checked call → caller → node, or
+    /// `None` when they do. `extra` is what each level has been promised
+    /// already.
+    fn refusal(
+        &self,
+        limits: &ByteLimits,
+        slot: &(ProtectedCallKey, u64, ByteDirection),
+        len: usize,
+        extra: (usize, usize, usize),
+    ) -> Option<ByteRefusal> {
+        let call = self.per_call.get(slot).copied().unwrap_or(0);
+        let caller = self.per_caller.get(&slot.0.caller).copied().unwrap_or(0);
+        for (held, promised, limit, full) in [
+            (call, extra.0, limits.per_call, ByteRefusal::CallBudgetFull),
+            (
+                caller,
+                extra.1,
+                limits.per_caller,
+                ByteRefusal::CallerBudgetFull,
+            ),
+            (
+                self.node,
+                extra.2,
+                limits.per_node,
+                ByteRefusal::NodeBudgetFull,
+            ),
+        ] {
+            let Some(next) = held
+                .checked_add(promised)
+                .and_then(|held| held.checked_add(len))
+            else {
+                return Some(ByteRefusal::Overflow);
+            };
+            if next > limit {
+                return Some(full);
+            }
+        }
+        None
+    }
+
+    /// Wake the parked senders that now fit together, oldest first, after room
+    /// was made on `caller`'s budget and the node's. The rest stay asleep.
+    fn wake_fitting(&mut self, limits: &ByteLimits, caller: &EntityId) {
+        let mut calls: HashMap<(ProtectedCallKey, u64), usize> = HashMap::new();
+        let mut callers: HashMap<EntityId, usize> = HashMap::new();
+        let mut node = 0;
+        let mut woken = Vec::new();
+        let on_caller = self.parked_on_caller.get(caller).into_iter().flatten();
+        for (id, parked) in on_caller.chain(&self.parked_on_node) {
+            if self.node + node >= limits.per_node {
+                break;
+            }
+            let call = (parked.key.clone(), parked.incarnation);
+            let extra = (
+                calls.get(&call).copied().unwrap_or(0),
+                callers.get(&parked.key.caller).copied().unwrap_or(0),
+                node,
+            );
+            let slot = (call.0.clone(), call.1, ByteDirection::Response);
+            if self.refusal(limits, &slot, parked.len, extra).is_none() {
+                *callers.entry(parked.key.caller.clone()).or_default() += parked.len;
+                *calls.entry(call).or_default() += parked.len;
+                node += parked.len;
+                woken.push((parked.key.caller.clone(), *id));
+            }
+        }
+        for (caller, id) in woken {
+            if let Some(parked) = self.unpark(&caller, id) {
+                parked.wake.notify_one();
+            }
+        }
+    }
+
+    /// Take a sender out of wherever it is parked: `None` if it was woken.
+    fn unpark(&mut self, caller: &EntityId, id: u64) -> Option<ParkedSend> {
+        if let Some(parked) = self.parked_on_node.remove(&id) {
+            return Some(parked);
+        }
+        let of_caller = self.parked_on_caller.get_mut(caller)?;
+        let parked = of_caller.remove(&id);
+        if of_caller.is_empty() {
+            self.parked_on_caller.remove(caller);
+        }
+        parked
+    }
+}
+
+/// A sender's place among the parked ones ([`ByteBudgets::reserve_or_park`]).
+///
+/// A wakeup stands for room set aside, so a sender that was woken and then did
+/// not use it (its call ended, its future was dropped) passes it on.
+struct ParkedPlace {
+    budgets: Arc<ByteBudgets>,
+    caller: EntityId,
+    id: u64,
+    wake: Arc<Notify>,
+    used: bool,
+}
+
+impl ParkedPlace {
+    async fn woken(&self) {
+        self.wake.notified().await;
+    }
+}
+
+impl Drop for ParkedPlace {
+    fn drop(&mut self) {
+        let mut state = self.budgets.state.lock();
+        if state.unpark(&self.caller, self.id).is_none() && !self.used {
+            state.wake_fitting(&self.budgets.limits, &self.caller);
+        }
+    }
 }
 
 /// The three-level byte budget of §2.7 (the model's `ByteBudgets`).
 ///
-/// Reservation is a short locked reservation that checks before it
-/// increments, in the documented order call → caller → node, rolling back
-/// everything it already acquired on a later refusal. `fetch_add` followed
+/// Reservation is a short locked reservation that checks every level, in the
+/// documented order call → caller → node, before it increments any. `fetch_add` followed
 /// by a check is explicitly not a hard bound: two racing producers would
 /// both observe an under-limit total after both had already published
 /// their increments.
 pub struct ByteBudgets {
     limits: ByteLimits,
     state: Mutex<ByteState>,
-    /// Wakes producers parked in `send_wait` on a full budget: any release
-    /// (or the owning call's retirement) makes them retry.
-    released: Notify,
     unsettled_drops: std::sync::atomic::AtomicUsize,
 }
 
@@ -4422,7 +4554,6 @@ impl ByteBudgets {
         Ok(Arc::new(Self {
             limits,
             state: Mutex::new(ByteState::default()),
-            released: Notify::new(),
             unsettled_drops: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
@@ -4445,9 +4576,9 @@ impl ByteBudgets {
         Ok(())
     }
 
-    /// Reserve `len` bytes for one item. Order: call → caller → node, each
-    /// level checked before it is incremented, each acquired level rolled
-    /// back if a later one refuses.
+    /// Reserve `len` bytes for one item. Every level is checked, in the order
+    /// call → caller → node, before any is charged, so a refusal leaves them
+    /// all as they were.
     pub fn reserve(
         self: &Arc<Self>,
         key: ProtectedCallKey,
@@ -4456,67 +4587,114 @@ impl ByteBudgets {
         len: usize,
     ) -> Result<ItemPermit, ByteRefusal> {
         self.validate_item(len)?;
-        let mut state = self.state.lock();
+        self.reserve_locked(&mut self.state.lock(), key, incarnation, direction, len)
+    }
 
-        // 1 — per call, per direction.
-        let call_slot = (key.clone(), incarnation, direction);
-        let call_cur = state.per_call.get(&call_slot).copied().unwrap_or(0);
-        let call_next = call_cur.checked_add(len).ok_or(ByteRefusal::Overflow)?;
-        if call_next > self.limits.per_call {
-            return Err(ByteRefusal::CallBudgetFull);
+    fn reserve_locked(
+        self: &Arc<Self>,
+        state: &mut ByteState,
+        key: ProtectedCallKey,
+        incarnation: u64,
+        direction: ByteDirection,
+        len: usize,
+    ) -> Result<ItemPermit, ByteRefusal> {
+        let slot = (key, incarnation, direction);
+        if let Some(refusal) = state.refusal(&self.limits, &slot, len, (0, 0, 0)) {
+            return Err(refusal);
         }
-        state.per_call.insert(call_slot, call_next);
-
-        // 2 — per caller. On refusal, undo (1).
-        let caller_cur = state.per_caller.get(&key.caller).copied().unwrap_or(0);
-        let caller_next = match caller_cur.checked_add(len) {
-            Some(next) if next <= self.limits.per_caller => next,
-            Some(_) => {
-                state
-                    .per_call
-                    .insert((key.clone(), incarnation, direction), call_cur);
-                return Err(ByteRefusal::CallerBudgetFull);
-            }
-            None => {
-                state
-                    .per_call
-                    .insert((key.clone(), incarnation, direction), call_cur);
-                return Err(ByteRefusal::Overflow);
-            }
-        };
-        state.per_caller.insert(key.caller.clone(), caller_next);
-
-        // 3 — per node. On refusal, undo (2) and (1).
-        let node_next = match state.node.checked_add(len) {
-            Some(next) if next <= self.limits.per_node => next,
-            Some(_) => {
-                state.per_caller.insert(key.caller.clone(), caller_cur);
-                state
-                    .per_call
-                    .insert((key.clone(), incarnation, direction), call_cur);
-                return Err(ByteRefusal::NodeBudgetFull);
-            }
-            None => {
-                state.per_caller.insert(key.caller.clone(), caller_cur);
-                state
-                    .per_call
-                    .insert((key.clone(), incarnation, direction), call_cur);
-                return Err(ByteRefusal::Overflow);
-            }
-        };
-        state.node = node_next;
-        drop(state);
-
+        *state.per_caller.entry(slot.0.caller.clone()).or_default() += len;
+        *state.per_call.entry(slot.clone()).or_default() += len;
+        state.node += len;
         Ok(ItemPermit {
             budgets: Arc::clone(self),
             charge: ByteCharge {
-                key,
+                key: slot.0,
                 incarnation,
                 direction,
                 len,
             },
             settled: false,
         })
+    }
+
+    /// [`Self::reserve`] for one response item, or a place among the parked
+    /// senders when only waiting can help. `Err(None)`: waiting cannot.
+    fn reserve_or_park(
+        self: &Arc<Self>,
+        key: &ProtectedCallKey,
+        incarnation: u64,
+        len: usize,
+    ) -> Result<ItemPermit, Option<ParkedPlace>> {
+        self.validate_item(len).map_err(|_| None)?;
+        let mut state = self.state.lock();
+        let refusal = match self.reserve_locked(
+            &mut state,
+            key.clone(),
+            incarnation,
+            ByteDirection::Response,
+            len,
+        ) {
+            Ok(permit) => return Ok(permit),
+            Err(refusal) if refusal.is_satisfiable_by_waiting() => refusal,
+            Err(_) => return Err(None),
+        };
+        // Under the same lock as the refusal, so no release falls between.
+        let id = state.next_parked;
+        state.next_parked += 1;
+        let wake = Arc::new(Notify::new());
+        let parked = ParkedSend {
+            key: key.clone(),
+            incarnation,
+            len,
+            wake: Arc::clone(&wake),
+        };
+        if refusal == ByteRefusal::NodeBudgetFull {
+            state.parked_on_node.insert(id, parked);
+        } else {
+            state
+                .parked_on_caller
+                .entry(key.caller.clone())
+                .or_default()
+                .insert(id, parked);
+        }
+        drop(state);
+        Err(Some(ParkedPlace {
+            budgets: Arc::clone(self),
+            caller: key.caller.clone(),
+            id,
+            wake,
+            used: false,
+        }))
+    }
+
+    /// Wake the parked senders of one call, which is over.
+    fn wake_call(&self, key: &ProtectedCallKey, incarnation: u64) {
+        let mut state = self.state.lock();
+        let on_caller = state.parked_on_caller.get(&key.caller);
+        let ended: Vec<u64> = on_caller
+            .into_iter()
+            .flatten()
+            .chain(&state.parked_on_node)
+            .filter(|(_, parked)| parked.incarnation == incarnation && parked.key == *key)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ended {
+            if let Some(parked) = state.unpark(&key.caller, id) {
+                parked.wake.notify_one();
+            }
+        }
+    }
+
+    /// How many senders are parked.
+    #[cfg(test)]
+    fn parked(&self) -> usize {
+        let state = self.state.lock();
+        state.parked_on_node.len()
+            + state
+                .parked_on_caller
+                .values()
+                .map(BTreeMap::len)
+                .sum::<usize>()
     }
 
     /// Aggregate bytes charged to the node.
@@ -4594,9 +4772,7 @@ impl ByteBudgets {
             .node
             .checked_sub(charge.len)
             .expect("byte permit released twice against the node budget");
-        drop(state);
-        // A released reservation may satisfy a parked `send_wait`.
-        self.released.notify_waiters();
+        state.wake_fitting(&self.limits, &charge.key.caller);
     }
 }
 
@@ -5892,7 +6068,7 @@ impl ProtectedCallRegistry {
         }
         // Wake `send_wait` producers parked on a full budget — retirement
         // is the interruption §2.7 requires of every satisfiable wait.
-        self.bytes.released.notify_waiters();
+        self.bytes.wake_call(key, incarnation);
         signal.fire(reason.clone());
         if let Some(hook) = on_retire {
             hook(reason);
@@ -5963,6 +6139,7 @@ impl ProtectedCallRegistry {
             }
         }
         drop(inner);
+        self.bytes.wake_call(key, incarnation);
         #[cfg(any(test, feature = "fixtures"))]
         {
             *self
@@ -15427,9 +15604,8 @@ mod tests {
     /// (which pins the caller-level leg), and the production twin of the S0
     /// model's `node_refusal_rolls_back_call_and_caller_reservations`.
     ///
-    /// Red witness (the S1_R brief Appendix inverse): **A3** (both counter
-    /// restorations deleted from [`ByteBudgets::reserve`]'s `NodeBudgetFull`
-    /// arm) reddens both exact-value asserts below.
+    /// RED against charging the call and the caller before the node's budget is
+    /// checked: both exact-value asserts below.
     #[test]
     fn node_budget_refusal_rolls_back_call_and_caller_reservations() {
         // Node-binding budgets: the node is the scarcest scope.
@@ -15485,6 +15661,64 @@ mod tests {
         a_first.release();
         assert_eq!(budgets.node_bytes(), 0);
         assert_eq!(budgets.unsettled_drops(), 0);
+    }
+
+    /// A release wakes the parked senders it makes room for, and no others; one
+    /// that does not use its turn passes it on. Failure-mode audit issue 206.
+    #[test]
+    fn a_release_wakes_only_the_senders_it_makes_room_for() {
+        use futures::FutureExt;
+        let budgets = ByteBudgets::new(ByteLimits {
+            per_call: 4,
+            per_caller: 6,
+            per_node: 10,
+        })
+        .expect("valid limits");
+        let key = |caller: u8, call_id| ProtectedCallKey {
+            caller: EntityId::from_bytes([caller; 32]),
+            call_id,
+        };
+        let hold = |caller, call_id, len| {
+            budgets
+                .reserve(key(caller, call_id), 1, ByteDirection::Response, len)
+                .expect("fits")
+        };
+        let park =
+            |caller, call_id, len| match budgets.reserve_or_park(&key(caller, call_id), 1, len) {
+                Err(Some(place)) => place,
+                _ => panic!("must have to wait"),
+            };
+        let awake = |place: &ParkedPlace| place.woken().now_or_never().is_some();
+
+        let (first, second, other) = (hold(1, 1, 3), hold(1, 2, 3), hold(2, 1, 1));
+        let (a, b) = (park(1, 3, 3), park(1, 4, 3));
+        other.release();
+        assert!(!awake(&a) && !awake(&b), "another caller's release");
+        first.release();
+        assert!(awake(&a), "the oldest that fits");
+        assert!(!awake(&b), "there is room for one");
+        drop(a);
+        assert!(awake(&b), "the unused turn is passed on");
+        let mut b = b;
+        b.used = true;
+        let taken = hold(1, 4, 3);
+        drop(b);
+
+        // The node is full: anybody's release helps, as far as it goes.
+        let node = hold(2, 1, 4);
+        let (c, d) = (park(3, 1, 2), park(4, 1, 1));
+        second.release();
+        assert!(awake(&c) && awake(&d), "both fit in the three released");
+        drop((c, d));
+        let e = park(5, 1, 4);
+        budgets.wake_call(&key(5, 1), 1);
+        assert!(awake(&e), "its call is over");
+        drop(e);
+        assert_eq!(budgets.parked(), 0);
+        for held in [taken, node] {
+            held.release();
+        }
+        assert_eq!(budgets.node_bytes(), 0);
     }
 
     /// S1_R Row 6 (F-6's Main ruling) — [`ItemPermit::transfer`]'s handoff
