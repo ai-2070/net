@@ -223,6 +223,46 @@ async fn a_peer_that_serves_no_blobs_says_so_at_once() {
     );
 }
 
+/// Peers that have gone silent do not hold up the search for a holder, not
+/// even when one of them served the last chunk. Each used to cost 10 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_peers_do_not_hold_up_discovery() {
+    let fetcher = build_node().await;
+    fetcher.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("f", Arc::new(Redex::new()))));
+    let mut holders = Vec::new();
+    for _ in 0..4 {
+        let node = build_node().await;
+        handshake(&fetcher, &node).await;
+        let store = Arc::new(MeshBlobAdapter::new("h", Arc::new(Redex::new())));
+        node.serve_blob_transfer(store.clone());
+        holders.push((node, store));
+    }
+    let (first, second) = (payload(3_000), payload(4_000));
+    let (first_hash, first_ref) = small_ref(&first);
+    let (second_hash, second_ref) = small_ref(&second);
+    holders[0].1.store(&first_ref, &first).await.expect("store");
+    holders[3]
+        .1
+        .store(&second_ref, &second)
+        .await
+        .expect("store");
+
+    let got = fetcher.transfer_fetch_chunk_discovered(first_hash).await;
+    assert_eq!(got.expect("all peers answer").as_ref(), first);
+
+    for (node, _) in &holders[..3] {
+        fetcher.block_peer(node.local_addr());
+    }
+    let asked = std::time::Instant::now();
+    let got = fetcher.transfer_fetch_chunk_discovered(second_hash).await;
+    assert_eq!(got.expect("one peer still answers").as_ref(), second);
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        asked.elapsed()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_fetch_chunk_not_found() {
     let node_a = build_node().await;

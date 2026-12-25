@@ -55802,17 +55802,36 @@ impl MeshNode {
         holder: u64,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
-        use super::dataforts::blob::transfer::{
-            next_transfer_stream_id_to, TransferControl, SEND_RETRIES,
-        };
+        // Our half of the pair's id space (BLOB-01): the holder fetching
+        // from us at the same moment cannot pick this id.
+        let stream_id = super::dataforts::blob::next_transfer_stream_id_to(self.node_id(), holder);
+        self.transfer_fetch_chunk_on(holder, stream_id, hash).await
+    }
+
+    /// Whether the holder a chunk is being fetched from on `stream_id` has
+    /// said that it has the chunk.
+    pub(crate) fn blob_transfer_answered(&self, stream_id: u64) -> bool {
+        self.blob_transfer_engine
+            .read()
+            .as_ref()
+            .and_then(|engine| engine.get_pending(stream_id))
+            .is_some_and(|transfer| transfer.total_bytes.is_some())
+    }
+
+    /// [`Self::transfer_fetch_chunk`] on a stream id the caller allocated
+    /// for `holder`.
+    pub(crate) async fn transfer_fetch_chunk_on(
+        self: &Arc<Self>,
+        holder: u64,
+        stream_id: u64,
+        hash: [u8; 32],
+    ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
+        use super::dataforts::blob::transfer::{TransferControl, SEND_RETRIES};
         use super::dataforts::blob::BlobError;
 
         let engine = self.blob_transfer_engine.read().clone().ok_or_else(|| {
             BlobError::Backend("blob transfer: engine not installed (serve_blob_transfer?)".into())
         })?;
-        // Our half of the pair's id space (BLOB-01): the holder fetching
-        // from us at the same moment cannot pick this id.
-        let stream_id = next_transfer_stream_id_to(self.node_id(), holder);
         let (tx, rx) = tokio::sync::oneshot::channel();
         engine.register_pending(stream_id, holder, hash, tx);
         // BLOB-02: the registration is owned by this call however it
@@ -55897,10 +55916,11 @@ impl MeshNode {
     }
 
     /// Fetch the chunk addressed by `hash` from whichever connected
-    /// peer holds it, without the caller naming a holder. Probes peers
-    /// in turn over the transfer transport: a peer that lacks the chunk
-    /// replies `NotFound` promptly (so misses are cheap), and the first
-    /// peer that serves the BLAKE3-verified bytes wins. Returns
+    /// peer holds it, without the caller naming a holder. Probes a few
+    /// peers at a time over the transfer transport: a peer that lacks the
+    /// chunk replies `NotFound` promptly (so misses are cheap), and the
+    /// first peer that serves the BLAKE3-verified bytes wins. The peer that
+    /// served the last chunk is asked first, on its own. Returns
     /// [`BlobError::NotFound`] if no connected peer has it (the caller
     /// may then fall back to its own backend or fail the read).
     ///
@@ -55918,52 +55938,35 @@ impl MeshNode {
     /// Probing sidesteps the ceiling entirely: the holder's prompt
     /// `NotFound` is the membership test. A future optimization can use
     /// a node-level "serves blobs" capability (one tag, no ceiling) or a
-    /// dedicated zero-byte probe frame to ORDER / prune candidates and
-    /// to stay robust against a silent peer; today each probe is bounded
-    /// by [`DISCOVERY_PROBE_TIMEOUT`] so one unresponsive peer can't
-    /// stall the whole search.
+    /// dedicated zero-byte probe frame to ORDER / prune candidates; today
+    /// a peer that is silent for half a second no longer holds up the
+    /// others, and is given up on after ten.
     ///
     /// [`BlobError::NotFound`]: super::dataforts::blob::BlobError::NotFound
-    /// [`DISCOVERY_PROBE_TIMEOUT`]: Self::transfer_fetch_chunk_discovered
     pub async fn transfer_fetch_chunk_discovered(
         self: &Arc<Self>,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
         use super::dataforts::blob::BlobError;
 
-        // Generous enough for a max-chunk (≤4 MiB) transfer from a
-        // healthy holder, tight enough that a silent peer only costs
-        // this once before the search moves on. A miss returns its
-        // `NotFound` long before this fires.
-        const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
         let mut candidates: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
-        let last = self.last_blob_holder.load(Ordering::Relaxed);
-        if let Some(at) = candidates.iter().position(|peer| *peer == last) {
-            candidates.swap(0, at);
-        }
         if candidates.is_empty() {
             return Err(BlobError::NotFound(format!(
                 "blob transfer: no connected peers to discover mesh://{}",
                 Self::blob_hex(&hash)
             )));
         }
-        for peer in candidates {
-            match tokio::time::timeout(
-                DISCOVERY_PROBE_TIMEOUT,
-                self.transfer_fetch_chunk(peer, hash),
-            )
-            .await
-            {
-                // First holder to serve the verified bytes wins.
-                Ok(Ok(bytes)) => {
-                    self.last_blob_holder.store(peer, Ordering::Relaxed);
-                    return Ok(bytes);
-                }
-                // Peer doesn't have it / transient error / went silent —
-                // try the next candidate.
-                Ok(Err(_)) | Err(_) => continue,
-            }
+        let last = self.last_blob_holder.load(Ordering::Relaxed);
+        let known = candidates.iter().position(|peer| *peer == last);
+        if let Some(at) = known {
+            candidates.swap(0, at);
+        }
+        let found =
+            super::dataforts::blob::fetch::discover_chunk(self, candidates, known.is_some(), hash)
+                .await;
+        if let Some((holder, bytes)) = found {
+            self.last_blob_holder.store(holder, Ordering::Relaxed);
+            return Ok(bytes);
         }
         Err(BlobError::NotFound(format!(
             "blob transfer: no connected peer served mesh://{}",

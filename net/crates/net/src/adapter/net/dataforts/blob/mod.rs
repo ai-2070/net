@@ -23,6 +23,7 @@ pub mod conformance;
 pub mod dispatch;
 pub mod erasure;
 pub mod error;
+pub(crate) mod fetch;
 pub mod fs;
 pub mod mesh;
 pub mod metrics;
