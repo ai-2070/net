@@ -1796,7 +1796,6 @@ impl MigrationSubprotocolHandler {
                     .orchestrator_policy
                     .permits(orchestrator_node, self.local_node_id)
         };
-        let factories = self.target_handler.factories();
         match proof {
             Some(proof) => {
                 // Not again for each chunk.

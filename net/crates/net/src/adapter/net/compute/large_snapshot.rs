@@ -129,6 +129,7 @@ pub(crate) struct WrittenSnapshot {
 }
 
 impl WrittenSnapshot {
+    #[cfg(test)]
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
