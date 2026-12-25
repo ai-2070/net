@@ -101,6 +101,31 @@ def test_async_recv_sees_streams_on_every_shard() -> None:
     asyncio.run(run())
 
 
+def test_an_event_ends_the_native_arrival_wait() -> None:
+    """Failure-mode audit issue 160: ``events()`` waits on this in place of a
+    10 ms poll. An event ends the wait; without one it lasts the timeout."""
+
+    async def run() -> None:
+        sender, receiver = await _async_pair()
+        try:
+            native = receiver._native
+            stream = sender.sync.open_stream(receiver.node_id, 7, reliability="reliable")
+            mark = native.arrival_mark()
+            assert await native.wait_for_arrivals(mark, 0.05) is False
+            waiting = asyncio.ensure_future(native.wait_for_arrivals(mark, 30.0))
+            await asyncio.sleep(0.05)
+            sender.sync.send_with_retry(stream, [b'{"a": 1}'])
+            assert await asyncio.wait_for(waiting, 10) is True
+            assert len(await receiver.recv(16)) == 1
+            with pytest.raises(ValueError):
+                await native.wait_for_arrivals("not a mark", 0.0)
+        finally:
+            await sender.shutdown()
+            await receiver.shutdown()
+
+    asyncio.run(run())
+
+
 def test_cancelling_an_events_loop_stops_it_cleanly() -> None:
     async def run() -> None:
         net_sdk = _sdk("net_sdk")

@@ -24,6 +24,7 @@ AWAITED = (
     "poll",
     "announce_capabilities",
     "push_to",
+    "wait_for_arrivals",
 )
 
 
@@ -93,8 +94,31 @@ def test_sync_only_verbs_go_to_the_sync_node(anode) -> None:
     sync_native.num_shards.assert_called_once_with()
 
 
-def test_events_yields_batches_and_sleeps_when_idle(anode, monkeypatch) -> None:
+def test_events_waits_for_arrivals_when_idle(anode, monkeypatch) -> None:
+    """Failure-mode audit issue 160: no polling on a timer. The mark is the
+    one read before the empty drain, so nothing that lands in it is missed."""
     node, _, async_native, _ = anode
+    async_native.poll.side_effect = [["e1"], [], ["e2"]]
+    async_native.arrival_mark.side_effect = ["m0", "m1", "m2"]
+    sleep = AsyncMock()
+    monkeypatch.setattr(mesh_mod.asyncio, "sleep", sleep)
+
+    async def run() -> list:
+        got = []
+        async for event in node.events():
+            got.append(event)
+            if len(got) == 2:
+                break
+        return got
+
+    assert asyncio.run(run()) == ["e1", "e2"]
+    async_native.wait_for_arrivals.assert_awaited_once_with("m1", 1.0)
+    sleep.assert_not_awaited()
+
+
+def test_events_sleeps_when_idle_on_a_binding_without_the_wait(anode, monkeypatch) -> None:
+    node, _, async_native, _ = anode
+    del async_native.wait_for_arrivals
     async_native.poll.side_effect = [["e1", "e2"], [], ["e3"]]
     # Without the idle sleep, `events()` would spin on an empty queue. Pin
     # that it backs off exactly once, after the one empty batch, for the
