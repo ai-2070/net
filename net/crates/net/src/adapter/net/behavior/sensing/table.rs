@@ -177,6 +177,16 @@ impl InterestTable {
         }
     }
 
+    /// How many rows `downstream` may hold. The per-peer cap bounds what a
+    /// peer can make this node keep. Leased rows are this node's own, one per
+    /// live lease, so the lease registry's bound is the one that counts.
+    fn cap(&self, downstream: DownstreamId) -> usize {
+        match downstream {
+            DownstreamId::LeasedLocal => super::MAX_LEASED_INTERESTS,
+            _ => self.max_interests_per_peer,
+        }
+    }
+
     /// Whether ANY entry exists for the key (live rows or not-yet-
     /// swept ones) — the refusal-tombstone GC's liveness input
     /// (SI-3 closure item 6).
@@ -251,7 +261,7 @@ impl InterestTable {
             .is_none_or(|entry| !entry.downstreams.contains_key(&downstream));
         if is_new_row {
             let held = self.per_downstream.get(&downstream).copied().unwrap_or(0);
-            if held >= self.max_interests_per_peer {
+            if held >= self.cap(downstream) {
                 return RegisterOutcome::OverCap;
             }
         }
@@ -305,7 +315,7 @@ impl InterestTable {
             }
             if entry.is_none_or(|entry| !entry.downstreams.contains_key(&downstream)) {
                 new_rows += 1;
-                if held + new_rows > self.max_interests_per_peer {
+                if held + new_rows > self.cap(downstream) {
                     return false;
                 }
             }

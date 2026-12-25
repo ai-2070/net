@@ -736,3 +736,43 @@ async fn a_withdrawn_model_fails_no_request_and_can_return() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// An ingress sees the load of every model at every site of a large fleet:
+/// more models than 64, and more pairs than 256, which were once the limits.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ingress_sees_every_model_of_a_large_fleet() {
+    const MODELS: usize = 90;
+    let models: Vec<ModelSpec> = (0..MODELS)
+        .map(|i| ModelSpec {
+            name: Box::leak(format!("m{i}").into_boxed_str()),
+            cold: None,
+        })
+        .collect();
+    let specs = ["a", "b", "c"].map(|name| {
+        let mut spec = site(name, 1, 1);
+        spec.pool_per_model = true;
+        spec.models = models.clone();
+        (spec, None)
+    });
+    let sites = specs.len();
+    let federation = Federation::assemble(specs.into(), &[""], Duration::ZERO, true)
+        .await
+        .unwrap();
+    let ingress = &federation.ingresses[0];
+    for model in &models {
+        ingress.watch(model.name).unwrap();
+    }
+    let begun = Instant::now();
+    loop {
+        let seen: usize = models.iter().map(|m| ingress.seen(m.name)).sum();
+        if seen == sites * MODELS {
+            break;
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(20),
+            "sees {seen} of {}",
+            sites * MODELS
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

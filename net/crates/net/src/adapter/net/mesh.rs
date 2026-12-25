@@ -4585,8 +4585,9 @@ pub struct MeshNodeConfig {
     /// Per-downstream inbound interest cap (plan §5
     /// `max_interests_per_peer`): the amplification bound on how
     /// many `(interest, provider)` rows one downstream — one peer
-    /// session, or this node's own LOCAL registrations — may hold in
-    /// the table. Registrations past the cap are refused
+    /// session, or this node's own direct LOCAL registrations — may hold
+    /// in the table. This node's leased watches have a bound of their own
+    /// (4096), since no peer can add to them. Registrations past the cap are refused
     /// ([`sensing::RegisterOutcome::OverCap`]); refreshes of existing
     /// rows are never capped. Default 512.
     pub max_interests_per_peer: usize,

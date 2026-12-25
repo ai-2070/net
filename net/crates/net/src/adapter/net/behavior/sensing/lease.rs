@@ -63,11 +63,13 @@ use super::identity::{
     strictest_sample_interval, AudienceScopeCommitment, Digest256, InterestSpec,
 };
 
-/// Max distinct sensing-interest keys one node will lease at once.
+/// Max distinct sensing-interest keys one node will lease at once: one for each
+/// capability at each provider it watches. An ingress to 20 sites with 50 models
+/// each needs 1000.
 ///
 /// Sized with `MAX_NODE_SLOTS`: both answer "how many distinct interest
 /// identities may this node retain node-global state for" (review-pass-2 §6).
-pub(crate) const MAX_LEASED_INTERESTS: usize = 256;
+pub(crate) const MAX_LEASED_INTERESTS: usize = 4096;
 
 /// Max live holders of ONE interest key.
 ///

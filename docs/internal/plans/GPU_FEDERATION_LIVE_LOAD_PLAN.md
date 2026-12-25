@@ -1,6 +1,6 @@
 # Live load for large GPU federations
 
-Status: agreed, 2026-12-25; step 1 done. Follows `GPU_FEDERATION_PLAN.md`.
+Status: agreed, 2026-12-25; step 1 and the limits of step 2 done. Follows `GPU_FEDERATION_PLAN.md`.
 
 **Goal:** 10 to 20 sites, 20 to 50 models each and a few ingresses, with load pushed as it changes.
 
@@ -47,6 +47,16 @@ Measured with simulated sites and three ingresses, every model on every site:
 - **20x50, a pool per model:** sees 768 of 3,000. 565 idle, 755 loaded. p95 30 ms.
 
 No watch was refused in any of them, so nothing says that pairs are missing. The load is light, so not seeing them does not show in the latency yet.
+
+## With the limits raised
+
+An ingress may now watch 4,096 pairs and hold 512 handles. A site still keeps at most 512 rows for any one peer. Same runs as the baseline:
+
+- **20x20, shared pools:** sees 1,200 of 1,200 in 1.2 s. 400 updates a second idle, 3,216 loaded. p95 27 ms.
+- **20x50, a pool per model:** sees 3,000 of 3,000 in 2.2 s. 999 idle, 1,129 loaded, 0.94 cores for all 23 nodes. p95 29 ms.
+- **20x50, shared pools:** sees 3,000 of 3,000 in 2.1 s. 995 idle, 7,896 loaded, 2.14 cores. p95 27 ms.
+
+So a pool per model works at full size, and pools as the unit is what shared pools still need: seven times the updates for the same requests.
 
 ## Care needed
 
