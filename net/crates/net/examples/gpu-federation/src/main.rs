@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use net_gpu_federation_ingress::federation::{Backend, Error, Federation, ModelSpec, SiteSpec};
+use net_gpu_federation_ingress::load::Load;
 use net_gpu_federation_ingress::nodes::{init, IngressFile, SiteFile};
 use net_gpu_federation_ingress::server::{Server, ServerConfig};
-use net_gpu_federation_ingress::{router, router_for};
+use net_gpu_federation_ingress::{check, load, router, router_for};
 use net_sdk::sensing::DEFAULT_PROVIDER_START_WITHIN;
 
 fn site(
@@ -40,7 +41,10 @@ const USAGE: &str = "usage:
   net-gpu-ingress [--listen ADDRESS] [--model NAME] [--server SITE URL SERVER_MODEL SLOTS]...
   net-gpu-ingress init DIR SITE=HOST:PORT...
   net-gpu-ingress site FILE --model NAME --server URL SERVER_MODEL SLOTS [--gpu NAME]
-  net-gpu-ingress ingress FILE --model NAME... [--listen ADDRESS]";
+  net-gpu-ingress ingress FILE --model NAME... [--listen ADDRESS]
+  net-gpu-ingress check site FILE --server URL SERVER_MODEL SLOTS
+  net-gpu-ingress check ingress FILE --model NAME...
+  net-gpu-ingress load FILE --model NAME [--users N] [--seconds N] [--rounds N] [--seed N]";
 
 type Args = std::iter::Skip<std::env::Args>;
 
@@ -85,6 +89,8 @@ async fn main() {
         Some("init") => run_init(std::env::args().skip(2)),
         Some("site") => run_site(std::env::args().skip(2)).await,
         Some("ingress") => run_ingress(std::env::args().skip(2)).await,
+        Some("check") => run_check(std::env::args().skip(2)).await,
+        Some("load") => run_load(std::env::args().skip(2)).await,
         _ => run_all(std::env::args().skip(1)).await,
     };
     if let Err(error) = result {
@@ -144,6 +150,47 @@ async fn run_ingress(mut args: Args) -> Result<(), Error> {
     let api_key = api_key()?;
     let ingress = IngressFile::read(&path)?.join(&path, &models).await?;
     serve(&listen, router_for(ingress, models, api_key)).await
+}
+
+async fn run_check(mut args: Args) -> Result<(), Error> {
+    let kind = value(&mut args)?;
+    let path = PathBuf::from(value(&mut args)?);
+    let (mut models, mut config) = (Vec::new(), None);
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--model" => models.push(value(&mut args)?),
+            "--server" => config = Some(server(&mut args)?),
+            // The site's own arguments work here too.
+            "--gpu" => drop(value(&mut args)?),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let ready = match (kind.as_str(), config) {
+        ("site", Some(config)) => check::site(&path, config).await?,
+        ("ingress", None) if !models.is_empty() => check::ingress(&path, &models).await?,
+        _ => return Err(USAGE.into()),
+    };
+    if !ready {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn run_load(mut args: Args) -> Result<(), Error> {
+    let path = PathBuf::from(value(&mut args)?);
+    let (mut model, mut load) = (None, Load::default());
+    while let Some(flag) = args.next() {
+        let value = value(&mut args)?;
+        match flag.as_str() {
+            "--model" => model = Some(value),
+            "--users" => load.users = value.parse::<usize>()?.max(1),
+            "--seconds" => load.seconds = value.parse::<u64>()?.max(1),
+            "--rounds" => load.rounds = value.parse::<usize>()?.max(1),
+            "--seed" => load.seed = value.parse()?,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    load::run(&path, &model.ok_or(USAGE)?, &load).await
 }
 
 const LISTEN: &str = "127.0.0.1:8080";

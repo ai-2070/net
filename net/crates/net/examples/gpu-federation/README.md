@@ -91,17 +91,63 @@ not be open to the network. The ingress runs anywhere that reaches the sites.
    .\net-gpu-ingress.exe ingress ingress.json --model qwen
    ```
 
+Before the first start, have each machine checked, as below.
+
 Start them in any order: the ingress keeps dialing, and uses a site once it
 answers. Until then a request gets `502`. Any of them can restart.
 
 - Each node keeps its state in a folder beside its file, such as
-  `pc-4090.state`. Keep the two together.
+  `pc-4090.state`. Keep the two together. Only one program can use a file at a
+  time; a second one says that it is already in use.
 - When a machine's address changes, edit it in `ingress.json`. A host name works
   too.
 - The files are good for 30 days. After that, or to add a site, run `init` into a
   new folder and replace all of them.
-- If a site is never used, check that its network is set to Private in Windows,
-  and that the port in `ingress.json` is the one it printed.
+- If a site is never used, run `check ingress`.
+
+### Check each machine
+
+Both commands print a line for each thing they try and, for what is wrong, how to
+fix it. They exit with 1 if anything would keep the node from working.
+
+On each server's machine, before its site starts:
+
+```powershell
+.\net-gpu-ingress.exe check site pc-4090.json --server http://localhost:8000 Qwen/Qwen3-8B 16
+```
+
+It tries the file, the port, the server and its model, measures how fast the
+server reads and writes, and counts how many requests it runs at once.
+
+On the ingress's machine, with the sites running and the ingress stopped:
+
+```powershell
+.\net-gpu-ingress.exe check ingress ingress.json --model qwen
+```
+
+It reaches every site, has each answer a request, and makes sure that each says
+how long a request would wait. Only this shows a firewall that is in the way.
+
+### Compare routing with taking turns
+
+With the sites running and the ingress stopped:
+
+```powershell
+.\net-gpu-ingress.exe load ingress.json --model qwen --users 16
+```
+
+It holds the same conversations three ways and prints the time to the first word
+and to the whole answer for each:
+
+- **requests in turn**: each request goes to the next site, as with a plain load
+  balancer.
+- **conversations in turn**: each conversation stays at the site it was dealt.
+- **routed by Net**: as the ingress would.
+
+All three go through Net, so they differ only in who picks the site. Each runs
+twice for 60 seconds, in a different order; `--rounds` and `--seconds` change
+that. Use more `--users` than your servers run at once, or nothing ever waits and
+the three come out alike.
 
 ## What it does
 

@@ -107,6 +107,23 @@ impl Server {
         let speeds = measured.ok().flatten()?;
         Some(*self.inner.speeds.get_or_init(|| speeds))
     }
+
+    /// Find out how many requests the server runs at once, by sending it
+    /// `sent`: the ones that begin before any is over run together. `sent`
+    /// itself means that many or more. `None` when it cannot be told.
+    pub async fn count_slots(&self, sent: usize) -> Option<usize> {
+        let one = |_| self.inner.begins_and_ends();
+        let all = futures::future::join_all((0..sent).map(one));
+        let times = tokio::time::timeout(MEASURE_WITHIN, all).await.ok()?;
+        let times = times.into_iter().collect::<Option<Vec<_>>>()?;
+        let first_over = times.iter().map(|(_, ends)| *ends).min()?;
+        Some(
+            times
+                .iter()
+                .filter(|(begins, _)| *begins < first_over)
+                .count(),
+        )
+    }
 }
 
 impl Drop for Server {
@@ -147,6 +164,33 @@ impl Inner {
         if moved {
             self.changed();
         }
+    }
+
+    /// When the first word of an answer arrives, and when it is complete.
+    async fn begins_and_ends(&self) -> Option<(Instant, Instant)> {
+        let body = json!({"model": self.config.model, "max_tokens": 64, "temperature": 0,
+            "stream": true,
+            "messages": [{"role": "user", "content": "Count from 1 to 200."}]});
+        let request = self.request(reqwest::Method::POST, "/v1/chat/completions");
+        let request = request.header("content-type", "application/json");
+        let response = request.body(body.to_string()).send().await.ok()?;
+        let mut bytes = response.error_for_status().ok()?.bytes_stream();
+        let (mut unread, mut begins) = (Vec::new(), None);
+        while let Some(more) = bytes.next().await {
+            unread.extend_from_slice(&more.ok()?);
+            while let Some(end) = unread.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = unread.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line);
+                let data = line
+                    .strip_prefix("data:")
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if begins.is_none() && !word(data).is_empty() {
+                    begins = Some(Instant::now());
+                }
+            }
+        }
+        Some((begins?, Instant::now()))
     }
 
     /// How long an answer of at most `tokens` to `prompt` takes, and the
@@ -236,6 +280,16 @@ impl Inner {
         }
         Some((body, wants_usage))
     }
+}
+
+/// The text in one event of a streamed answer. Some servers send events
+/// without any before the request has a slot.
+pub fn word(event: &str) -> String {
+    let event: Value = serde_json::from_str(event).unwrap_or_default();
+    let delta = &event["choices"][0]["delta"];
+    // Models that think first put that in a field of its own.
+    let text = ["content", "reasoning_content", "reasoning"].map(|field| delta[field].as_str());
+    text.into_iter().flatten().collect()
 }
 
 /// Requests a vLLM server holds, running and waiting, from its metrics.

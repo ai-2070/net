@@ -600,6 +600,12 @@ impl Pass {
         Ok(self.identity()?.entity_id().node_id())
     }
 
+    /// The Unix times, in seconds, that it is good from and until.
+    pub fn valid(&self) -> Result<std::ops::Range<u64>, Error> {
+        let membership = OrgMembershipCert::from_bytes(&self.membership)?;
+        Ok(membership.not_before..membership.not_after)
+    }
+
     /// The key others dial it with.
     pub fn public_key(&self) -> Result<[u8; 32], Error> {
         let identity = self.identity()?;
@@ -1763,6 +1769,46 @@ impl Ingress {
         Ok(Err(busy))
     }
 
+    /// Have `site` answer, however long that takes: no choice, no other site,
+    /// and waiting in line while it is full. For checking a site, and to
+    /// compare routing with.
+    pub async fn open_at(
+        &self,
+        site: u64,
+        model: &str,
+        request: &InferRequest,
+    ) -> Result<Answer, Error> {
+        let others: Vec<u64> = self.sites.lock().clone();
+        let others: Vec<u64> = others.into_iter().filter(|id| *id != site).collect();
+        let client = self.client.avoiding(&others);
+        let (service, patience) = (service(model), HashMap::new());
+        let mut busy = 0;
+        loop {
+            let opening = Placed::open(client.clone(), &service, request, &patience);
+            let mut stream = tokio::time::timeout(OPEN_WITHIN, opening)
+                .await
+                .map_err(|_| "it did not answer the call")??;
+            if stream.call.provider_node_id() != site {
+                return Err("it cannot be called; another site would have answered".into());
+            }
+            match stream.next().await {
+                Some(Ok(InferEvent::Busy { .. })) => {
+                    busy += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Some(first) => {
+                    return Ok(Answer {
+                        first: Some(first?),
+                        stream,
+                        busy,
+                        done: false,
+                    })
+                }
+                None => return Err(INCOMPLETE.into()),
+            }
+        }
+    }
+
     /// How long a request placed now may wait at each site: what was last
     /// heard, and the time that asking somewhere else instead would take.
     /// Taken before the choice, or an update between the two would have the
@@ -1840,13 +1886,19 @@ impl Ingress {
         Ok(outcome)
     }
 
+    /// The models `site` announces.
+    pub fn models_of(&self, site: u64) -> Vec<String> {
+        let Some(announced) = self.mesh.capabilities_of(site) else {
+            return Vec::new();
+        };
+        let views = announced.capabilities.views();
+        let models = views.models().iter();
+        models.map(|m| m.model_id.clone()).collect()
+    }
+
     /// Whether `site` announces `model`.
     fn offers(&self, site: u64, model: &str) -> bool {
-        let announced = self.mesh.capabilities_of(site);
-        announced.is_some_and(|announced| {
-            let views = announced.capabilities.views();
-            views.models().iter().any(|m| m.model_id == model)
-        })
+        self.models_of(site).iter().any(|m| m == model)
     }
 
     /// The prompt tokens a second a site announces for `model`.
@@ -1885,6 +1937,15 @@ impl Ingress {
 
     /// How many sites it has a readiness verdict from for `model`.
     pub fn seen(&self, model: &str) -> usize {
+        self.seen_at(model, &self.sites.lock())
+    }
+
+    /// Whether it has a readiness verdict from `site` for `model`.
+    pub fn sees(&self, site: u64, model: &str) -> bool {
+        self.seen_at(model, &[site]) == 1
+    }
+
+    fn seen_at(&self, model: &str, sites: &[u64]) -> usize {
         let wanted = capability(model);
         let mut watches = self.watches.lock();
         let watch = watches.iter_mut().find(|w| w.capability() == wanted);
@@ -1895,7 +1956,7 @@ impl Ingress {
             let row = snapshot.provider(**id);
             row.is_some_and(|row| row.viability() != SensedViability::Potential)
         };
-        self.sites.lock().iter().filter(known).count()
+        sites.iter().filter(known).count()
     }
 
     /// How many sites offer `model` without this ingress being able to watch
