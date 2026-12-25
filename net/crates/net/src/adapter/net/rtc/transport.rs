@@ -28,6 +28,12 @@ use super::config::RtcConfig;
 use super::stats::RtcStats;
 use super::RtcPeerId;
 
+/// How many times the reserved queue a packet may fill that must be
+/// delivered and whose sender can no longer be told to wait
+/// ([`RtcTransport::submit_owed`]). With the default 256 KiB this is 1 MiB,
+/// as much as one stream's window grows to by default.
+const OWED_FACTOR: usize = 4;
+
 /// Why a submission was refused. Every variant is an admission-time
 /// decision: nothing here can happen after acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +342,30 @@ impl RtcTransport {
     /// the channel closes with it still queued, which is counted
     /// ([`RtcStats::discarded_at_close`]).
     pub fn submit(&self, packet: &[u8], to: RtcPeerId) -> Result<(), RtcSubmitError> {
+        self.submit_within(packet, to, 1)
+    }
+
+    /// [`Self::submit`] for a packet that nobody waits for any more: one the
+    /// scheduler accepted earlier, or a resend. A refusal cannot slow its
+    /// sender down, it can only lose the packet.
+    ///
+    /// If the packet says it must be delivered, it may therefore queue past
+    /// the reservation, up to [`OWED_FACTOR`] times. Any other is refused as
+    /// `submit` would, which is what its sender agreed to.
+    pub fn submit_owed(&self, packet: &[u8], to: RtcPeerId) -> Result<(), RtcSubmitError> {
+        let factor = match net_wire::carrier::needs_delivery(packet) {
+            true => OWED_FACTOR,
+            false => 1,
+        };
+        self.submit_within(packet, to, factor)
+    }
+
+    fn submit_within(
+        &self,
+        packet: &[u8],
+        to: RtcPeerId,
+        factor: usize,
+    ) -> Result<(), RtcSubmitError> {
         // H1: the driver is gone. Nothing will ever pop this queue,
         // so admitting would be counting a packet as accepted that
         // cannot be written, discarded or retained.
@@ -353,8 +383,11 @@ impl RtcTransport {
         }
 
         // The advisory first: it is the cheaper read, and refusing
-        // early is exactly what it is for.
-        if slot.published_buffered.load(Ordering::Relaxed) > self.buffered_amount_advisory {
+        // early is exactly what it is for. It would tell nobody about a
+        // packet that is owed.
+        if factor == 1
+            && slot.published_buffered.load(Ordering::Relaxed) > self.buffered_amount_advisory
+        {
             self.stats.note_refused_advisory();
             return Err(RtcSubmitError::AdvisoryOver);
         }
@@ -390,12 +423,12 @@ impl RtcTransport {
             return Err(RtcSubmitError::UnknownPeer);
         }
         let (queue, bytes) = &mut *guard;
-        if queue.len() >= self.send_queue_packets {
+        if queue.len() >= self.send_queue_packets.saturating_mul(factor) {
             drop(guard);
             self.stats.note_refused_slots();
             return Err(RtcSubmitError::QueueFull);
         }
-        if *bytes + packet.len() > self.send_queue_bytes {
+        if *bytes + packet.len() > self.send_queue_bytes.saturating_mul(factor) {
             drop(guard);
             self.stats.note_refused_bytes();
             return Err(RtcSubmitError::BytesFull);
@@ -725,6 +758,28 @@ mod tests {
             ..RtcConfig::new()
         };
         RtcTransport::new(&config, Arc::new(RtcStats::default()))
+    }
+
+    /// A reliable packet the scheduler already accepted goes past the
+    /// reservation, to a bound of its own. Nothing else does.
+    #[test]
+    fn only_an_owed_packet_that_must_arrive_queues_past_the_reservation() {
+        let t = transport(2, 1 << 20, 1024);
+        let id = t.open_peer().expect("a slot");
+        let mut packet = [0u8; net_wire::protocol::HEADER_SIZE];
+        packet[..2].copy_from_slice(&net_wire::protocol::MAGIC.to_le_bytes());
+        let plain = packet;
+        packet[3] = net_wire::protocol::PacketFlags::RELIABLE.bits();
+        assert!(t.submit(&packet, id).is_ok());
+        assert!(t.submit(&packet, id).is_ok());
+
+        assert_eq!(t.submit(&packet, id), Err(RtcSubmitError::QueueFull));
+        assert_eq!(t.submit_owed(&plain, id), Err(RtcSubmitError::QueueFull));
+        t.publish_buffered(id.slot, 1 << 20);
+        for _ in 2..2 * OWED_FACTOR {
+            assert_eq!(t.submit_owed(&packet, id), Ok(()));
+        }
+        assert_eq!(t.submit_owed(&packet, id), Err(RtcSubmitError::QueueFull));
     }
 
     #[test]

@@ -744,11 +744,13 @@ async fn send_relayed(
 
 /// Submit one packet to a DataChannel from the scheduler drain.
 ///
-/// Admission is total, so a refusal is immediate and means the peer's
-/// reserved queue is full right now. The packet gets exactly one
-/// re-offer — the drain cannot park, and holding it would reorder the
-/// stream behind every later packet — and is then dropped **with a
-/// counter** (`RtcStats::drain_refused`), never silently.
+/// The scheduler took the packet, so its sender cannot be told to wait: a
+/// reliable one may queue past the peer's reservation
+/// (`RtcTransport::submit_owed`). A refusal is immediate and means there is
+/// no room for that either. The packet gets exactly one re-offer — the
+/// drain cannot park, and holding it would reorder the stream behind every
+/// later packet — and is then dropped **with a counter**
+/// (`RtcStats::drain_refused`), never silently.
 #[cfg(feature = "webrtc")]
 fn submit_rtc_with_one_retry(
     rtc: &arc_swap::ArcSwapOption<super::rtc::RtcTransport>,
@@ -764,14 +766,14 @@ fn submit_rtc_with_one_retry(
         dropped.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let first = match rtc.submit(packet, id) {
+    let first = match rtc.submit_owed(packet, id) {
         Ok(()) => return,
         Err(e) => e,
     };
     // Only *pressure* earns the second offer. An `UnknownPeer` is a
     // closed channel: re-offering it cannot succeed, and pretending
     // otherwise just delays the counter.
-    if first == super::rtc::RtcSubmitError::UnknownPeer || rtc.submit(packet, id).is_err() {
+    if first == super::rtc::RtcSubmitError::UnknownPeer || rtc.submit_owed(packet, id).is_err() {
         rtc.stats().note_drain_refused();
     }
 }

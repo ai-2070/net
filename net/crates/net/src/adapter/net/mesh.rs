@@ -944,7 +944,7 @@ fn resend_from_dispatch(
     let control_stats = ctx.control_stats.clone();
     tokio::spawn(async move {
         for p in packets {
-            if sink.send(&route.frame(&p), route.addr).await.is_ok() {
+            if sink.send_owed(&route.frame(&p), route.addr).await.is_ok() {
                 control_stats
                     .retransmit_packets_sent
                     .fetch_add(1, Ordering::Relaxed);
@@ -39020,7 +39020,7 @@ impl MeshNode {
                     let mut builder = pool.get();
                     for d in due {
                         let packet = rebuild_packet(&mut builder, &d);
-                        if sink.send(&addr.frame(&packet), addr.addr).await.is_ok() {
+                        if sink.send_owed(&addr.frame(&packet), addr.addr).await.is_ok() {
                             control_stats
                                 .retransmit_packets_sent
                                 .fetch_add(1, Ordering::Relaxed);
@@ -53003,7 +53003,7 @@ impl MeshNode {
         for packet in packets {
             if self
                 .sink
-                .send(&route.frame(&packet), route.addr)
+                .send_owed(&route.frame(&packet), route.addr)
                 .await
                 .is_ok()
             {

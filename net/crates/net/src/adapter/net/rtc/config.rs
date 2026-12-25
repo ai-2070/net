@@ -18,6 +18,9 @@ use std::time::Duration;
 pub const DEFAULT_SEND_QUEUE_PACKETS: usize = 256;
 
 /// Reserved outbound queue size per peer, in bytes.
+///
+/// Four times this and [`DEFAULT_SEND_QUEUE_PACKETS`] for reliable packets
+/// whose sender can no longer be told to wait: scheduled ones and resends.
 pub const DEFAULT_SEND_QUEUE_BYTES: usize = 256 * 1024;
 
 /// Advisory `buffered_amount` threshold, in bytes.
