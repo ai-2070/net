@@ -2090,12 +2090,15 @@ async fn teardown_subscriptions(inner: Arc<Inner>, bindings: Vec<SubscriptionBin
     leave_unheld_channels(&inner, bindings).await;
 }
 
+/// The publisher's node id, and the channel.
+type MembershipKey = (u64, ChannelName);
+
 /// One lock for each `(publisher, channel)` whose membership is changing. A
 /// publisher that does not answer holds up its own channels only.
 #[derive(Default)]
 struct MembershipLocks {
     /// Those that are held or waited for.
-    changing: Mutex<HashMap<(u64, ChannelName), Arc<tokio::sync::Mutex<()>>>>,
+    changing: Mutex<HashMap<MembershipKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl MembershipLocks {
