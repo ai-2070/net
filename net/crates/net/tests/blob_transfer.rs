@@ -461,3 +461,73 @@ async fn a_chunk_fetch_outgrows_the_default_window_on_a_slow_link() {
         "{round_trips:.1} round trips of {round_trip:?}"
     );
 }
+
+/// A lost request is sent again. It went out once and untracked, so losing
+/// that one packet failed the fetch after 15 s of waiting for data that
+/// nobody had been asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_chunk_request_is_sent_again() {
+    use net::adapter::net::dataforts::blob::is_transfer_stream_id;
+    use net::adapter::net::NetHeader;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (node_a, node_b) = (build_node().await, build_node().await);
+    let (a_id, b_id) = (node_a.node_id(), node_b.node_id());
+
+    // A link that loses the first `to_lose` packets of B's transfers.
+    let to_lose = Arc::new(AtomicUsize::new(0));
+    let bind = async || Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let (faces_a, faces_b) = (bind().await, bind().await);
+    let a_seen_by_b = faces_b.local_addr().unwrap();
+    for (from, to, dest, lossy) in [
+        (faces_b.clone(), faces_a.clone(), node_a.local_addr(), true),
+        (faces_a, faces_b, node_b.local_addr(), false),
+    ] {
+        let to_lose = to_lose.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                let Ok((n, _)) = from.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let of_a_transfer = NetHeader::from_bytes(&buf[..n])
+                    .is_some_and(|header| is_transfer_stream_id(header.stream_id));
+                let lost = lossy
+                    && of_a_transfer
+                    && to_lose
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok();
+                if !lost {
+                    let _ = to.send_to(&buf[..n], dest).await;
+                }
+            }
+        });
+    }
+    let accept = {
+        let node_a = node_a.clone();
+        tokio::spawn(async move { node_a.accept(b_id).await })
+    };
+    node_b
+        .connect(a_seen_by_b, node_a.public_key(), a_id)
+        .await
+        .expect("connect");
+    accept.await.unwrap().expect("accept");
+    node_a.start();
+    node_b.start();
+
+    let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
+    node_a.serve_blob_transfer(adapter_a.clone());
+    node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
+    let bytes = payload(100_000);
+    let (hash, blob_ref) = small_ref(&bytes);
+    adapter_a.store(&blob_ref, &bytes).await.expect("A store");
+
+    // The request, and the first time it is sent again.
+    to_lose.store(2, Ordering::SeqCst);
+    let fetch = node_b.transfer_fetch_chunk(a_id, hash);
+    let got = tokio::time::timeout(Duration::from_secs(8), fetch)
+        .await
+        .expect("asked again well before the idle limit");
+    assert_eq!(got.expect("fetch").as_ref(), bytes.as_slice());
+    assert_eq!(to_lose.load(Ordering::SeqCst), 0, "nothing was lost");
+}
