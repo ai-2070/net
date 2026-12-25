@@ -43,13 +43,12 @@
 //! they are the caller's explicit durability barriers.
 //!
 //! Each of the three files is held twice: once behind the appender's
-//! `Mutex<File>` (locked for `write_all`) and once behind a parallel
-//! worker `Mutex<File>` (locked only by [`DiskSegment::sync`] and
-//! [`DiskSegment::compact_to`]). The two slots are cloned from the
-//! same `OpenOptions::new().append(true)` handle via
-//! [`std::fs::File::try_clone`], so they share the underlying OS
-//! file — `sync_all` on either flushes the same pending writes — but
-//! the worker's `sync_all` doesn't contend with the appender's
+//! `Mutex` (locked for `write_all`) and once behind a parallel
+//! worker `Mutex` (locked only by [`DiskSegment::sync`] and
+//! [`DiskSegment::compact_to`]). The two slots hold one
+//! `OpenOptions::new().append(true)` handle in an `Arc`, so a channel
+//! costs three OS handles and `sync_all` through either slot flushes
+//! the same pending writes, but the worker's `sync_all` doesn't contend with the appender's
 //! `write_all`. Without this split, a high-cadence policy
 //! (`EveryN(1)`, byte-threshold-every-batch) would serialize every
 //! appender behind the worker's millisecond-range fsync.
@@ -214,26 +213,24 @@ pub(super) struct DiskSegment {
     /// Updated by `compact_to` after the manifest flip; read by
     /// the rollback paths to construct file paths.
     live_gen: AtomicU32,
-    idx_file: Mutex<File>,
-    dat_file: Mutex<File>,
+    idx_file: Mutex<Arc<File>>,
+    dat_file: Mutex<Arc<File>>,
     /// Per-entry timestamps (8 bytes each, little-endian unix
     /// nanos), parallel to `idx`. Same append cadence — every
     /// `append_entry` writes both, and rollback covers both
     /// together so no entry can be on disk without its timestamp.
-    ts_file: Mutex<File>,
-    /// Worker-only fsync handles. Cloned via [`File::try_clone`]
-    /// from the appender handles above; both clones share the
-    /// underlying OS file, so `sync_all` on the worker handle
-    /// flushes the same pending writes the appender just made.
+    ts_file: Mutex<Arc<File>>,
+    /// The same handles again, for the fsync worker alone: `sync_all`
+    /// here flushes the pending writes the appender just made.
     /// The point is that the worker doesn't go through the
-    /// appender's `Mutex<File>` — at high `EveryN` cadences the
+    /// appender's `Mutex` — at high `EveryN` cadences the
     /// worker would otherwise hold the appender's lock for the
     /// duration of `sync_all` (millisecond-range on Windows
     /// NVMe), stalling every concurrent `write_all`. Only
     /// [`Self::sync`] and [`Self::compact_to`] touch these.
-    worker_idx_file: Mutex<File>,
-    worker_dat_file: Mutex<File>,
-    worker_ts_file: Mutex<File>,
+    worker_idx_file: Mutex<Arc<File>>,
+    worker_dat_file: Mutex<Arc<File>>,
+    worker_ts_file: Mutex<Arc<File>>,
     /// Cached on-disk length of `dat`. Initialized at open from
     /// `dat_file.metadata().len()` AFTER all recovery truncations
     /// have settled. Bumped after each successful `dat.write_all`
@@ -696,13 +693,14 @@ impl DiskSegment {
             .open(&ts_path)
             .map_err(RedexError::io)?;
 
-        // Worker handles share the underlying OS file with the
-        // appender handles via `try_clone`, but live behind their
-        // own mutexes so the worker's `sync_all` never contends
+        // The worker uses the appender's handles, but behind its
+        // own mutexes, so its `sync_all` never contends
         // with the appender's `write_all`.
-        let worker_idx_file = idx_file.try_clone().map_err(RedexError::io)?;
-        let worker_dat_file = dat_file.try_clone().map_err(RedexError::io)?;
-        let worker_ts_file = ts_file.try_clone().map_err(RedexError::io)?;
+        let (idx_file, dat_file, ts_file) =
+            (Arc::new(idx_file), Arc::new(dat_file), Arc::new(ts_file));
+        let worker_idx_file = idx_file.clone();
+        let worker_dat_file = dat_file.clone();
+        let worker_ts_file = ts_file.clone();
 
         // Seed the on-disk length cache from the post-recovery
         // handles. From here on the append paths track lengths via
@@ -806,7 +804,7 @@ impl DiskSegment {
     /// handles. After a successful append, these must match the
     /// on-disk file lengths — that's the proof the worker handles
     /// share the same OS file as the appender handles
-    /// (`try_clone` correctness) and, after `compact_to`, that the
+    /// and, after `compact_to`, that the
     /// worker handles were re-cloned from the new appender handles
     /// rather than left pointing at the temp-dir placeholder.
     #[cfg(test)]
@@ -1399,7 +1397,7 @@ impl DiskSegment {
     /// logic on reopen already handles correctly.
     ///
     /// Goes through the *worker* handles, not the appender handles.
-    /// Both share the same OS file (via `try_clone` at open time),
+    /// Both slots hold the same handle,
     /// so `sync_all` here flushes the same pending writes the
     /// appender just made — but acquiring a lock the appender
     /// doesn't touch means the appender's `write_all` doesn't stall
@@ -1711,9 +1709,10 @@ impl DiskSegment {
             .append(true)
             .open(&next_ts_path)
             .map_err(RedexError::io)?;
-        let new_idx_worker = new_idx.try_clone().map_err(RedexError::io)?;
-        let new_dat_worker = new_dat.try_clone().map_err(RedexError::io)?;
-        let new_ts_worker = new_ts.try_clone().map_err(RedexError::io)?;
+        let (new_idx, new_dat, new_ts) = (Arc::new(new_idx), Arc::new(new_dat), Arc::new(new_ts));
+        let new_idx_worker = new_idx.clone();
+        let new_dat_worker = new_dat.clone();
+        let new_ts_worker = new_ts.clone();
 
         // Acquire all six file locks before the atomic flip. From
         // here through the cached-handle swap below we are the
@@ -3909,8 +3908,7 @@ mod tests {
         cleanup(&base);
     }
 
-    /// Worker-side file handles are cloned from the appender's via
-    /// `File::try_clone` so they share the same underlying OS file.
+    /// The worker's slots hold the appender's file handles.
     /// This is the contract that lets the background worker call
     /// `sync_all` without holding the appender's mutex; if a
     /// regression accidentally opened a separate file, the worker
@@ -3954,6 +3952,12 @@ mod tests {
         assert_eq!(dat_w, std::fs::metadata(&dat_path).unwrap().len());
         assert_eq!(idx_w, std::fs::metadata(&idx_path).unwrap().len());
         assert_eq!(ts_w, std::fs::metadata(&ts_path).unwrap().len());
+
+        // One OS handle per file, not one per slot (audit issue 147).
+        assert!(Arc::<File>::ptr_eq(
+            &recovered.disk.dat_file.lock(),
+            &recovered.disk.worker_dat_file.lock()
+        ));
 
         // sync() goes through the worker handles. It must succeed
         // without locking against the appender (the test runs
@@ -4261,7 +4265,7 @@ mod tests {
 
         // After successful compact, every cached file slot must
         // point at the new generation's idx/dat/ts. We probe via
-        // worker handle sizes (the worker handles are `try_clone`d
+        // worker handle sizes (the worker handles are cloned
         // from the appender slots, so divergence on EITHER kind
         // surfaces here).
         let live = recovered.disk.live_dir();
