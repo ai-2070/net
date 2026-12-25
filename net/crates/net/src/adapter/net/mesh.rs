@@ -4347,6 +4347,15 @@ pub struct MeshNodeConfig {
     /// last gives up on its stream, so a reader may pause, not stop.
     /// `usize::MAX` is no limit, as before. Default 64 MiB.
     pub inbound_queue_bytes: usize,
+    /// The most other nodes the proximity graph tracks, and through it the
+    /// origins whose pingwaves install a route. Past it, a node not known
+    /// yet is reached by its announcements' routes only. Raise it on a mesh
+    /// of more nodes; an entry is a few hundred bytes. Default 10,000.
+    pub proximity_max_nodes: usize,
+    /// The most directed edges the proximity graph keeps: one for each peer a
+    /// node's pingwaves arrive through. Raise it for a densely connected
+    /// mesh. Default 40,000.
+    pub proximity_max_edges: usize,
     /// Carry this node's Noise static public key in its signed
     /// capability announcement, so a peer that learns of it through a
     /// hub can open an endpoint-authenticated session to it (the key is
@@ -4832,6 +4841,8 @@ impl MeshNodeConfig {
             protected_call_limits: super::cortex::rpc::CallLimits::q1_defaults(),
             capability_reannounce_interval: Duration::from_secs(150),
             inbound_queue_bytes: 64 << 20,
+            proximity_max_nodes: ProximityConfig::default().max_nodes,
+            proximity_max_edges: ProximityConfig::default().max_edges,
             announce_noise_key: false,
             capability_parts: capability_parts_default(),
             enable_stream_ack_ranges: true,
@@ -5029,6 +5040,14 @@ impl MeshNodeConfig {
     /// [`Self::inbound_queue_bytes`].
     pub fn with_inbound_queue_bytes(mut self, bytes: usize) -> Self {
         self.inbound_queue_bytes = bytes;
+        self
+    }
+
+    /// Bound the proximity graph. See [`Self::proximity_max_nodes`] and
+    /// [`Self::proximity_max_edges`].
+    pub fn with_proximity_limits(mut self, nodes: usize, edges: usize) -> Self {
+        self.proximity_max_nodes = nodes;
+        self.proximity_max_edges = edges;
         self
     }
 
@@ -17160,7 +17179,13 @@ impl MeshNode {
         let graph_node_id = node_id_to_graph_id(node_id);
         let proximity_graph = Arc::new(ProximityGraph::new(
             graph_node_id,
-            ProximityConfig::default(),
+            ProximityConfig {
+                max_nodes: config.proximity_max_nodes,
+                max_edges: config.proximity_max_edges,
+                // The default's ratio: see the field.
+                max_seen_pingwaves: config.proximity_max_nodes.saturating_mul(4),
+                ..ProximityConfig::default()
+            },
         ));
 
         // Create the reroute policy. It removes candidates a failure
@@ -63921,6 +63946,34 @@ mod fold_publisher_helpers_tests {
         assert_eq!(gw.local_subnet(), SubnetId::GLOBAL);
         assert_eq!(gw.forwarded_count(), 0);
         assert_eq!(gw.dropped_count(), 0);
+    }
+
+    /// The proximity graph's limits come from the node's configuration, and
+    /// are the graph's own by default.
+    #[tokio::test]
+    async fn the_proximity_limits_are_configurable() {
+        let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x17u8; 32]);
+        let default = ProximityConfig::default();
+        assert_eq!(config.proximity_max_nodes, default.max_nodes);
+        assert_eq!(config.proximity_max_edges, default.max_edges);
+        assert_eq!(config.proximity_max_nodes * 4, default.max_seen_pingwaves);
+
+        for limit in [3, 100] {
+            let config = config.clone().with_proximity_limits(limit, 1_000);
+            let node = MeshNode::new(EntityKeypair::generate(), config)
+                .await
+                .expect("MeshNode::new");
+            for origin in 1..=10 {
+                let origin = node_id_to_graph_id(origin);
+                let addr = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+                node.proximity_graph.on_pingwave_from(
+                    EnhancedPingwave::new(origin, 1, 3),
+                    origin,
+                    addr,
+                );
+            }
+            assert_eq!(node.proximity_graph.node_count(), limit.min(10));
+        }
     }
 
     /// Neither this node's announcement nor another's that it forwards goes
