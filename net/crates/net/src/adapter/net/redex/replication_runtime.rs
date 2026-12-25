@@ -2416,11 +2416,7 @@ async fn on_inbound(
                             target = target,
                             "replication: NACK BadRange — local tail skipped to leader's first-retained seq"
                         ),
-                        Err(e) => tracing::trace!(
-                            from = from,
-                            error = %e,
-                            "replication: NACK BadRange — skip_to rejected, falling back to heartbeat retry"
-                        ),
+                        Err(e) => stuck_behind_retention(inputs, coordinator, state, from, target, e),
                     }
                 }
                 SyncNackError::Diverged => {
@@ -2628,10 +2624,8 @@ async fn apply_chunk(
             // strictly above local_next. Skip the local
             // sequence forward to first_seq and retry the
             // apply (the chunk's events line up with the
-            // new tail). On persistent files
-            // `skip_to` returns an error and we fall back
-            // to log+drop; the heartbeat-cycle recovery
-            // path catches us up on the next tick.
+            // new tail). A persistent file refuses the skip,
+            // and the replica stays where it is.
             coordinator.metrics().incr_skip_ahead();
             match inputs.file.skip_to(first_seq) {
                 Ok(()) => {
@@ -2703,14 +2697,7 @@ async fn apply_chunk(
                         }
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        from = from,
-                        first_seq = first_seq,
-                        error = %e,
-                        "replication: skip_to rejected; falling back to heartbeat-cycle recovery"
-                    );
-                }
+                Err(e) => stuck_behind_retention(inputs, coordinator, state, from, first_seq, e),
             }
         }
         Err(e) => {
@@ -2725,6 +2712,32 @@ async fn apply_chunk(
             );
         }
     }
+}
+
+/// The local file refused to skip to `first_kept`, the oldest event `leader`
+/// still has: this replica gets no further events from it. Asking again gets
+/// the same answer until an operator, or another leader, changes something, so
+/// say so and let the catch-up backoff space the attempts out.
+fn stuck_behind_retention(
+    inputs: &RuntimeInputs,
+    coordinator: &ReplicationCoordinator,
+    state: &RuntimeState,
+    leader: NodeId,
+    first_kept: u64,
+    error: super::RedexError,
+) {
+    coordinator.metrics().incr_behind_retention();
+    let now = tokio::time::Instant::now().into_std();
+    state.backoff.lock().record_empty(leader, now);
+    tracing::warn!(
+        channel = %inputs.channel.channel_name,
+        leader = format!("{leader:#x}"),
+        tail = inputs.file.next_seq(),
+        first_kept,
+        %error,
+        "replication: this replica is stuck: the leader has trimmed events it still needs, and \
+         its file cannot skip them; copy the leader's log here, or replicate to an in-memory file"
+    );
 }
 
 /// Whether this replica follows `leader` right now.
@@ -3859,6 +3872,63 @@ mod tests {
         assert_eq!(tick().await, [SYNC_FLAG_QUIET], "the replica restarted");
         replica_says(SYNC_FLAG_QUIET);
         assert_eq!(tick().await, []);
+    }
+
+    /// Audit issue 177. A persistent replica whose leader has trimmed what it
+    /// needs cannot skip there. It counts that, and asks less and less often.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_persistent_replica_behind_retention_backs_off() {
+        use crate::adapter::net::redex::config::RedexFileConfig;
+        use crate::adapter::net::redex::manager::Redex;
+        let dir = std::env::temp_dir().join(format!("behind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = RedexFileConfig::default().with_persistent(true);
+        let name = ChannelName::new("test/runtime").unwrap();
+        let mut inputs = build_inputs(0x10, vec![0x10, 0x20], 60_000);
+        inputs.file = Redex::new()
+            .with_persistent_dir(&dir)
+            .open_file(&name, config)
+            .unwrap();
+        inputs.tail_provider = Arc::new(|| 0);
+        let coordinator = replica_coordinator().await;
+        let recorder = Arc::new(RecorderDispatcher::default());
+        let dispatcher = recorder.clone() as Arc<dyn ReplicationDispatcher>;
+        let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(60_000)));
+        tracker
+            .lock()
+            .record_heartbeat(0x20, ReplicaRole::Leader, 100, Instant::now());
+        let state = build_state(tracker, build_budget());
+        for _ in 0..10 {
+            on_tick(&inputs, &coordinator, &dispatcher, &state).await;
+            let asked = recorder.sync_requests.lock().drain(..).next();
+            let Some((_, request)) = asked else {
+                continue;
+            };
+            let nack = SyncNack {
+                channel_id: inputs.channel_id,
+                since_seq: 0,
+                error_code: SyncNackError::BadRange,
+                leader_first_retained_seq: 50,
+                detail: String::new(),
+                request_id: request.request_id,
+            };
+            let event = Inbound::SyncNack {
+                from: 0x20,
+                msg: nack,
+            };
+            on_inbound(&inputs, &coordinator, &dispatcher, &state, event).await;
+        }
+        let stuck = &coordinator.metrics().behind_retention_total;
+        assert_eq!(
+            stuck.load(AtomicOrdering::Relaxed),
+            u64::from(CATCHUP_BACKOFF_THRESHOLD) + 1,
+            "ten ticks, and the replica stopped asking after the threshold"
+        );
+        assert_eq!(coordinator.role(), ReplicaRole::Replica);
+        drop(inputs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Audit issue 175. While a tick waits for a slow fsync the node still

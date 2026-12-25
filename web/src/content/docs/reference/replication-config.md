@@ -236,6 +236,7 @@ Per-channel atomic counters exposed via the `ReplicationMetricsRegistry`. Promet
 | `dataforts_replication_skip_ahead_total{channel}` | counter | `BadRange` NACKs received (replica fell more than `skip_threshold` behind).               |
 | `dataforts_replication_election_thrash_total{channel}` | counter | `MissedHeartbeats` transitions. > 1 per 30 s indicates instability.                  |
 | `dataforts_replication_candidacy_refused_total{channel}` | counter | This node could not advertise itself as a replica, because its capability set is full (8,192 tags). Retried every 30 s. |
+| `dataforts_replication_behind_retention_total{channel}` | counter | A persistent replica asked for events its leader has trimmed. It is stuck, and gets no further events, while this rises. |
 | `dataforts_replication_witness_withdrawals_total{channel}` | counter | Reserved for future witness-coordination phase.                                  |
 | `dataforts_replication_announce_divergence_total{channel}` | counter | A `* → Idle` transition's withdraw-chain call failed *after* the state cell already flipped. See below. |
 
@@ -257,6 +258,7 @@ For per-channel introspection (current role, manual transition for recovery), us
 | `skip_ahead_total` > 0                               | Replica fell more than `skip_threshold` behind; leader's retained range trimmed past replica's tail | Accept the data loss, or raise the leader's retention caps         |
 | `election_thrash_total` rising                       | Two replicas oscillating leadership under flaky connectivity              | Investigate the proximity graph; partition detector should fire if pathology is partition-shaped |
 | `candidacy_refused_total` rising | The node's capability set is full. Every replicated channel, and so every replicated blob chunk, adds a tag | The channel has no replica here. Spread channels or blobs over more nodes, or serve fewer tools from this one |
+| `behind_retention_total` rising | The leader's retention trimmed events a persistent replica still needed, or the replica is new. A persistent file cannot skip ahead | Keep the replica in memory, or give it a copy of the leader's channel directory, taken while the leader has the file closed. Raise the leader's retention caps so that a replica that was away can still catch up |
 
 ## Limits and non-goals
 
