@@ -1,0 +1,21 @@
+net/crates/net/tests/handshake_retry_resync.rs
+  s_77756dea984ca7::t_84a52173f0ff36 10-11,26-28,559-647
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_e9fcb2e1ac36b2 5586-5591,34876-34881,35365,36046,36054-36061,36065,36073,36077,60055-60056,60098-60103,60119-60134,60548-60552,60589,60595,60636-60651
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c289e9fc1c1d41094cd9ca61b411bc9bd336af8e",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
