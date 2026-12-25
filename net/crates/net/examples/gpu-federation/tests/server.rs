@@ -38,6 +38,8 @@ struct Fake {
     cuts_off: AtomicBool,
     completed: AtomicUsize,
     bodies: Mutex<Vec<Value>>,
+    /// Prompt words read a second, when that takes any time.
+    reads: AtomicUsize,
 }
 
 /// Counts a request as held until it is over or its client is gone.
@@ -59,6 +61,7 @@ impl Fake {
             cuts_off: AtomicBool::new(false),
             completed: AtomicUsize::new(0),
             bodies: Mutex::new(Vec::new()),
+            reads: AtomicUsize::new(0),
         });
         let app = Router::new()
             .route("/v1/models", get(models))
@@ -114,11 +117,18 @@ async fn complete(State(fake): State<Arc<Fake>>, Json(body): Json<Value>) -> Res
     let held = Held(fake.clone());
     let words = body["max_tokens"].as_u64().unwrap_or(16);
     let model = body["model"].clone();
-    let usage = json!({"prompt_tokens": 7, "completion_tokens": words,
+    let mut usage = json!({"prompt_tokens": 7, "completion_tokens": words,
         "prompt_tokens_details": {"cached_tokens": 5}});
     if body["stream"] != json!(true) {
         let _slot = fake.slots.acquire().await.unwrap();
-        tokio::time::sleep(PER_WORD * words.min(20) as u32).await;
+        let reads = fake.reads.load(Ordering::SeqCst);
+        if reads > 0 {
+            let prompt = body["messages"][0]["content"].as_str().unwrap_or_default();
+            let tokens = prompt.split_whitespace().count();
+            usage = json!({"prompt_tokens": tokens, "completion_tokens": words});
+            tokio::time::sleep(Duration::from_secs_f64(tokens as f64 / reads as f64)).await;
+        }
+        tokio::time::sleep(PER_WORD * words.min(64) as u32).await;
         let text: Vec<String> = (0..words).map(|n| format!("w{n}")).collect();
         fake.completed.fetch_add(1, Ordering::SeqCst);
         return Json(
@@ -399,4 +409,44 @@ async fn a_missing_model_is_reported_at_the_start() {
     config.model = "absent".into();
     let error = Server::connect(config).await.err().expect("refused");
     assert!(error.to_string().contains("org/Small-7B"), "{error}");
+}
+
+/// Two servers that differ only in speed: each finds out its own, the ingress
+/// hears of both, and a long prompt goes to the faster reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_prompt_goes_to_the_server_that_reads_faster() {
+    let mut sites = Vec::new();
+    for (name, reads) in [("a", 1_000), ("b", 4_000)] {
+        let (fake, config) = Fake::start(4).await;
+        fake.reads.store(reads, Ordering::SeqCst);
+        let server = Server::connect(config).await.unwrap();
+        let speeds = server.measure().await.expect("it can be measured");
+        // The stand-in's timers are a little late, never early.
+        let near =
+            |found: u32, real: usize| (real * 3 / 4..=real * 11 / 10).contains(&(found as usize));
+        assert!(near(speeds.reads, reads), "{speeds:?}");
+        assert!(near(speeds.writes, 100), "{speeds:?}");
+        sites.push((site(name, 4), Some(Arc::new(server) as Arc<dyn Backend>)));
+    }
+    let federation = Federation::stand_up_with(sites, &[""], Duration::ZERO, true).await;
+    let federation = Arc::new(federation.expect("stand up"));
+    let ingress = &federation.ingresses[0];
+    eventually("both announce their speed", || {
+        let known = |s: &net_gpu_federation_ingress::federation::Site| {
+            ingress.reading_speed(s.node().node_id(), "small").is_some()
+        };
+        federation.sites.iter().all(known)
+    })
+    .await;
+    let app = router(federation.clone(), 0, KEY.to_string());
+    for n in 0..6 {
+        let mut body = chat(false, 1);
+        body["prompt_cache_key"] = json!(format!("conversation-{n}"));
+        body["messages"][0]["content"] = json!(format!("{n} {}", "word ".repeat(2_000)));
+        let answer = post_chat(&app, body).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        text(answer).await;
+    }
+    let served = federation.sites.iter().map(|s| s.usage().len());
+    assert_eq!(served.collect::<Vec<_>>(), [0, 6]);
 }

@@ -193,6 +193,21 @@ pub struct UsageRecord {
 // A real cluster
 // ---------------------------------------------------------------------------
 
+/// Tokens a second for one request on an idle site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Speeds {
+    /// Prompt tokens.
+    pub reads: u32,
+    /// Tokens of the answer.
+    pub writes: u32,
+}
+
+/// How a site announces the speed at which it reads prompts for `model`. The
+/// capability schema has a field for the answer's speed only.
+fn reads_tag(model: &str) -> String {
+    format!("reads-tokens-per-sec:{model}=")
+}
+
 /// What runs a site's requests in place of the simulated [`Scheduler`].
 pub trait Backend: Send + Sync + 'static {
     /// How long a request sent now would wait. `None`: it would be refused.
@@ -201,6 +216,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Run a request, or `None` when it is refused and no work was done.
     /// Dropping the stream cancels it.
     fn run(&self, model: &str, request: &InferRequest) -> Option<BoxStream<'static, Piece>>;
+
+    /// How fast it reads and writes, when that is known.
+    fn speeds(&self) -> Option<Speeds> {
+        None
+    }
 
     /// Call `changed` whenever estimates move for a reason other than a
     /// request that starts or ends here.
@@ -1035,15 +1055,28 @@ impl Site {
             HardwareCapabilities::new().with_gpu(GpuInfo::new(GpuVendor::Nvidia, spec.gpu, 80));
         let offered = self.serves.lock();
         let models = spec.models.iter().filter(|m| offered.contains_key(m.name));
+        let speeds = match &self.shared.backend {
+            Some(backend) => backend.speeds(),
+            None => Some(Speeds {
+                reads: spec.prompt_tokens_per_sec(),
+                writes: spec.tokens_per_sec,
+            }),
+        };
         models.fold(
             CapabilitySet::new()
                 .with_hardware(hardware)
                 .with_limits(ResourceLimits::new().with_max_concurrent(spec.slots as u32))
                 .with_region_scope(spec.region),
             |caps, model| {
+                let caps = match speeds {
+                    Some(speeds) => {
+                        caps.add_tag(format!("{}{}", reads_tag(model.name), speeds.reads))
+                    }
+                    None => caps,
+                };
                 caps.add_tag(format!("model:{}", model.name)).add_model(
                     ModelCapability::new(model.name, "demo")
-                        .with_tokens_per_sec(spec.tokens_per_sec)
+                        .with_tokens_per_sec(speeds.map_or(0, |s| s.writes))
                         .with_loaded(model.cold.is_none()),
                 )
             },
@@ -1564,9 +1597,9 @@ impl Ingress {
         let mut reading = HashMap::new();
         if request.conversation.is_some() && reads.load(Ordering::Relaxed) {
             for site in self.sites.lock().iter() {
-                if let Some(speed) = self.announced_speed(*site, model) {
-                    let speed = f64::from(speed) * f64::from(READS_FASTER);
-                    let time = Duration::from_secs_f64(f64::from(request.tokens_in) / speed);
+                if let Some(speed) = self.reading_speed(*site, model) {
+                    let time = f64::from(request.tokens_in) / f64::from(speed);
+                    let time = Duration::from_secs_f64(time);
                     reading.insert(*site, time);
                 }
             }
@@ -1755,9 +1788,7 @@ impl Ingress {
     /// outage that everyone shares.
     async fn gone(&self, site: u64, model: &str) {
         let node = self.mesh.node();
-        let other = |id: &u64| {
-            *id != site && !node.peer_is_silent(*id) && self.announced_speed(*id, model).is_some()
-        };
+        let other = |id: &u64| *id != site && !node.peer_is_silent(*id) && self.offers(*id, model);
         while !(node.peer_is_silent(site) && self.sites.lock().iter().any(other)) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1809,16 +1840,23 @@ impl Ingress {
         Ok(outcome)
     }
 
-    /// The tokens a second a site announces for `model`.
-    fn announced_speed(&self, site: u64, model: &str) -> Option<u32> {
+    /// Whether `site` announces `model`.
+    fn offers(&self, site: u64, model: &str) -> bool {
+        let announced = self.mesh.capabilities_of(site);
+        announced.is_some_and(|announced| {
+            let views = announced.capabilities.views();
+            views.models().iter().any(|m| m.model_id == model)
+        })
+    }
+
+    /// The prompt tokens a second a site announces for `model`.
+    pub fn reading_speed(&self, site: u64, model: &str) -> Option<u32> {
         let announced = self.mesh.capabilities_of(site)?;
-        let speed = announced
-            .capabilities
-            .views()
-            .models()
-            .iter()
-            .find(|m| m.model_id == model)?
-            .tokens_per_sec;
+        let wanted = reads_tag(model);
+        let tags = announced.capabilities.tags.iter();
+        let speed = tags
+            .filter_map(|tag| tag.to_string().strip_prefix(&wanted)?.parse().ok())
+            .next()?;
         (speed > 0).then_some(speed)
     }
 
@@ -1858,6 +1896,19 @@ impl Ingress {
             row.is_some_and(|row| row.viability() != SensedViability::Potential)
         };
         self.sites.lock().iter().filter(known).count()
+    }
+
+    /// How many sites offer `model` without this ingress being able to watch
+    /// their load, because it is at the limit of what a node may watch.
+    pub fn unwatched(&self, model: &str) -> usize {
+        let wanted = capability(model);
+        let mut watches = self.watches.lock();
+        let watch = watches.iter_mut().find(|w| w.capability() == wanted);
+        let Some(Ok(snapshot)) = watch.map(|w| w.snapshot()) else {
+            return 0;
+        };
+        let providers = snapshot.providers().iter();
+        providers.filter(|row| !row.is_watched()).count()
     }
 
     /// Whether this ingress sees and can call every one of `sites` for

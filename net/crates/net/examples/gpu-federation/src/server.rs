@@ -15,7 +15,7 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use crate::federation::{Backend, Error, InferRequest, Piece, PIECE_BYTES};
+use crate::federation::{Backend, Error, InferRequest, Piece, Speeds, PIECE_BYTES};
 use crate::wait::Waits;
 
 /// How often the server is asked whether it is up and how much it holds.
@@ -23,6 +23,11 @@ const POLL: Duration = Duration::from_secs(1);
 /// A busy server answers late, so this is long.
 const POLL_WITHIN: Duration = Duration::from_secs(5);
 const CONNECT_WITHIN: Duration = Duration::from_secs(2);
+/// How long measuring its speed may take. LM Studio loads the model first.
+const MEASURE_WITHIN: Duration = Duration::from_secs(120);
+/// Four-digit numbers in the prompt that measures reading: one to two thousand
+/// tokens, which fits the smallest context window in use.
+const LONG_PROMPT: usize = 400;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -46,6 +51,7 @@ struct Inner {
     /// Cleared by any failure, set by the next poll that succeeds.
     up: AtomicBool,
     changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    speeds: OnceLock<Speeds>,
 }
 
 /// One server, which runs one model.
@@ -67,6 +73,7 @@ impl Server {
             http,
             up: AtomicBool::new(true),
             changed: OnceLock::new(),
+            speeds: OnceLock::new(),
         });
         let models: Value = serde_json::from_str(&inner.get("/v1/models").await?)?;
         let models: Vec<&str> = models["data"]
@@ -90,6 +97,15 @@ impl Server {
             }
         });
         Ok(Self { inner, poll })
+    }
+
+    /// Measure how fast the server reads a prompt and writes an answer, with
+    /// a few short requests of its own. For before the site joins: other work
+    /// on the server makes it look slow. `None` when it cannot be told.
+    pub async fn measure(&self) -> Option<Speeds> {
+        let measured = tokio::time::timeout(MEASURE_WITHIN, self.inner.measure()).await;
+        let speeds = measured.ok().flatten()?;
+        Some(*self.inner.speeds.get_or_init(|| speeds))
     }
 }
 
@@ -131,6 +147,65 @@ impl Inner {
         if moved {
             self.changed();
         }
+    }
+
+    /// How long an answer of at most `tokens` to `prompt` takes, and the
+    /// tokens in and out.
+    async fn time(&self, prompt: String, tokens: u32) -> Option<(f64, u32, u32)> {
+        let body = json!({"model": self.config.model, "max_tokens": tokens, "temperature": 0,
+            "messages": [{"role": "user", "content": prompt}]});
+        let begun = Instant::now();
+        let request = self.request(reqwest::Method::POST, "/v1/chat/completions");
+        let request = request.header("content-type", "application/json");
+        let response = request.body(body.to_string()).send().await.ok()?;
+        let answer = response.error_for_status().ok()?.text().await.ok()?;
+        let took = begun.elapsed().as_secs_f64();
+        let mut usage = Usage::default();
+        usage.read(&serde_json::from_str(&answer).ok()?);
+        Some((
+            took,
+            usage.tokens_in - usage.cached.min(usage.tokens_in),
+            usage.tokens_out,
+        ))
+    }
+
+    /// Everything is measured against a request that does next to nothing, so
+    /// the connection and the server's own overhead cancel out. The best of a
+    /// few tries counts: disturbances only ever add time.
+    async fn measure(&self) -> Option<Speeds> {
+        // New numbers each time, or the server has the prompt cached.
+        let numbers = |count: usize| -> String {
+            let number = |_| rand::random_range(1000..10_000).to_string();
+            (0..count).map(number).collect::<Vec<_>>().join(" ")
+        };
+        // This one may load the model.
+        self.time(numbers(1), 1).await?;
+        let (mut least, mut reads, mut writes) = (f64::MAX, f64::MAX, f64::MAX);
+        let mut least_read = 0;
+        let mut tokens = (0, 0);
+        for _ in 0..3 {
+            let (took, read, _) = self.time(numbers(1), 1).await?;
+            least = least.min(took);
+            least_read = read;
+            let (took, read, _) = self.time(numbers(LONG_PROMPT), 1).await?;
+            reads = reads.min(took);
+            tokens.0 = read;
+        }
+        for _ in 0..2 {
+            let prompt = format!("{} Count from 1 to 200.", numbers(1));
+            let (took, _, written) = self.time(prompt, 64).await?;
+            writes = writes.min(took);
+            tokens.1 = written;
+        }
+        let speed = |tokens: u32, took: f64| {
+            let took = took - least;
+            // Shorter than this is noise.
+            (tokens >= 16 && took > 0.002).then(|| (f64::from(tokens) / took) as u32)
+        };
+        Some(Speeds {
+            reads: speed(tokens.0.saturating_sub(least_read), reads)?,
+            writes: speed(tokens.1.saturating_sub(1), writes)?,
+        })
     }
 
     fn changed(&self) {
@@ -219,6 +294,10 @@ impl Backend for Server {
                 .flatten()
                 .boxed(),
         )
+    }
+
+    fn speeds(&self) -> Option<Speeds> {
+        self.inner.speeds.get().copied()
     }
 
     fn on_change(&self, changed: Box<dyn Fn() + Send + Sync>) {

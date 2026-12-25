@@ -45,6 +45,10 @@ the model's name and `system_fingerprint`.
   Studio. A wrong number makes the estimated waits wrong.
 - A server does not say how long a request will wait, so the site estimates it
   from the requests ahead and what the last ones took.
+- When a site starts, it sends its server a few short requests to measure how fast
+  it reads and writes, prints both, and announces them. A new conversation goes to
+  the idle site that would read its prompt first. Start a site while its server is
+  otherwise idle, or it will look slow. With LM Studio, this also loads the model.
 - vLLM's metrics also show requests that reach it some other way. LM Studio has
   none, so send it nothing else.
 - Set `NET_SERVER_KEY` if the servers want an API key. URLs are plain `http`.

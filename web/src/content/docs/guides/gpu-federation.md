@@ -196,7 +196,8 @@ prompt in half the time. Charge each **idle** site the time it would take to rea
 this one, and every other site the slowest of those times:
 
 ```rust
-// Per site, from the speed it announces (`capabilities_of`).
+// Per site, from the speed it announces (`capabilities_of`). Measure it: time a long
+// prompt with one token of answer when the site starts.
 let reading: HashMap<u64, Duration> = reading_times(&prompt);
 let slowest = reading.values().max().copied().unwrap_or_default();
 let org = org.charging(move |site| {
@@ -337,6 +338,11 @@ A sensing watch covers your own organization only. Calls sense a partner's sites
 from the first one on, but code that reads a watch does not see them.
 
 ## See the fleet
+
+A node watches at most 4,096 pairs of model and site. Past that, it logs a warning
+for each model with sites it cannot watch, and their rows in a snapshot say so with
+`is_watched()`. Such a site still gets requests, after those known to be ready. Split
+the models between ingresses to stay under the limit.
 
 Routing uses only the readiness above. For an operator's view, announce the facts
 that rarely change on the public plane. Any node on the mesh can read them:
