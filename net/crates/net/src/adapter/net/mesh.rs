@@ -1317,7 +1317,7 @@ mod redial;
 mod relay_announcements;
 #[cfg(feature = "cortex")]
 use super::behavior::service_descriptor::ServiceDescriptor;
-use super::reroute::ReroutePolicy;
+use super::reroute::{ReroutePolicy, RoutesThrough};
 use super::route::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use super::router::{NetRouter, RouterConfig};
 #[cfg(feature = "cortex")]
@@ -8164,7 +8164,7 @@ async fn run_route_withdrawal_flood(
     sink: PeerSink,
     peers: Arc<DashMap<u64, PeerInfo>>,
     partition_filter: PartitionFilter,
-    failed: HashSet<u64>,
+    failed: std::collections::HashSet<u64>,
     mut dests: Vec<u64>,
     exclude: Option<u64>,
 ) {
