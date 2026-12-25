@@ -194,6 +194,41 @@ impl OpenChunks {
     }
 }
 
+/// Chunks lately read while their files were closed, by hash, each with its
+/// payload size: no more of them than [`OpenChunks`] could keep open.
+struct ClosedReads {
+    lately: lru::LruCache<[u8; 32], u64>,
+    bytes: u64,
+}
+
+impl ClosedReads {
+    fn new() -> Self {
+        // Bounded by `note`.
+        Self {
+            lately: lru::LruCache::unbounded(),
+            bytes: 0,
+        }
+    }
+
+    fn note(&mut self, hash: [u8; 32], size: u64) {
+        self.bytes += size;
+        self.bytes -= self.lately.put(hash, size).unwrap_or(0);
+        while self.lately.len() > MAX_OPEN_CHUNKS || self.bytes > MAX_OPEN_CHUNK_BYTES {
+            let Some((_, size)) = self.lately.pop_lru() else {
+                break;
+            };
+            self.bytes -= size;
+        }
+    }
+
+    /// Whether `hash` was noted, which it no longer is after this.
+    fn take(&mut self, hash: &[u8; 32]) -> bool {
+        let size = self.lately.pop(hash);
+        self.bytes -= size.unwrap_or(0);
+        size.is_some()
+    }
+}
+
 /// Hash `bytes` with blake3, moving the work to the tokio blocking
 /// pool when `bytes.len() >= BLAKE3_OFFLOAD_THRESHOLD_BYTES`.
 /// Takes ownership of a `Vec<u8>` so the spawn_blocking closure
@@ -475,6 +510,9 @@ pub struct MeshBlobAdapter {
     /// means the next access pays the open cost once, then
     /// re-caches.
     chunk_file_cache: Arc<parking_lot::Mutex<OpenChunks>>,
+    /// Which closed chunks to open when they are next read, because they
+    /// were read a short while ago ([`Self::read_chunk`]).
+    closed_reads: Arc<parking_lot::Mutex<ClosedReads>>,
     /// Active-overflow knobs (v0.3 P1 surface). Held behind
     /// an `Arc<RwLock<_>>` so the boolean toggle + threshold
     /// updates are cheap, lock-free for the steady-state
@@ -584,6 +622,7 @@ impl MeshBlobAdapter {
             // PERF_AUDIT §6.7 — covers a typical tree walk's working
             // set (depth × fanout) without pinning much memory.
             chunk_file_cache: Arc::new(parking_lot::Mutex::new(OpenChunks::new())),
+            closed_reads: Arc::new(parking_lot::Mutex::new(ClosedReads::new())),
             overflow: Arc::new(parking_lot::RwLock::new(OverflowConfig::default())),
             overflow_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tree_node_cache: None,
@@ -3092,11 +3131,14 @@ impl MeshBlobAdapter {
         // channel name build + RedexFileConfig clone + Redex ACL
         // probe + replication validate + reopen-match.
         let not_found = || BlobError::NotFound(format!("mesh://{}", hex32(hash)));
-        // A closed chunk is read without opening its file. One that does
-        // not hash right goes on to the open, which repairs what it can.
-        if self.closes_chunk_files() {
+        // A closed chunk is read without opening its file, unless it was
+        // read that way a short while ago: opened, it is served from memory
+        // while it stays in use. One that does not hash right goes on to the
+        // open too, which repairs what it can.
+        if self.closes_chunk_files() && !self.closed_reads.lock().take(hash) {
             if let Some(bytes) = self.redex.read_first_of_closed(&Self::chunk_channel(hash)) {
                 if blake3::hash(&bytes) == *hash {
+                    self.closed_reads.lock().note(*hash, bytes.len() as u64);
                     return Ok(bytes);
                 }
             }
@@ -4561,6 +4603,46 @@ mod tests {
         adapter.delete_chunk(closed).await.unwrap();
         assert!(!adapter.chunk_exists(closed).unwrap());
         assert!(adapter.fetch_chunk(closed).await.is_err());
+    }
+
+    /// A chunk read twice in a row is opened, and read from memory after
+    /// that. Reading a blob larger than what can stay open, over and over,
+    /// opens nothing.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_chunk_read_again_is_kept_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunks =
+            store_chunks(&persistent_adapter(dir.path()), MAX_OPEN_CHUNKS + 1, 2_000).await;
+        let adapter = persistent_adapter(dir.path());
+        for _ in 0..3 {
+            for (hash, bytes) in &chunks {
+                assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+            }
+        }
+        assert_eq!(adapter.redex.build_count(), 0);
+
+        let (hash, bytes) = &chunks[0];
+        for _ in 0..5 {
+            assert_eq!(adapter.fetch_chunk(hash).await.unwrap(), bytes);
+        }
+        assert_eq!(adapter.redex.build_count(), 1);
+
+        adapter.delete_chunk(hash).await.unwrap();
+        assert!(adapter.fetch_chunk(hash).await.is_err());
+    }
+
+    #[test]
+    fn noted_reads_of_closed_chunks_are_bounded_in_bytes() {
+        let mut reads = ClosedReads::new();
+        for n in 0..40 {
+            reads.note([n; 32], BLOB_CHUNK_SIZE_BYTES);
+            reads.note([n; 32], BLOB_CHUNK_SIZE_BYTES);
+        }
+        assert_eq!(reads.bytes, MAX_OPEN_CHUNK_BYTES);
+        assert!(!reads.take(&[0; 32]));
+        assert!(reads.take(&[39; 32]) && !reads.take(&[39; 32]));
+        assert_eq!(reads.bytes, MAX_OPEN_CHUNK_BYTES - BLOB_CHUNK_SIZE_BYTES);
     }
 
     /// A closed chunk damaged on disk is not served, and storing it again
