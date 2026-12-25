@@ -12,7 +12,7 @@
 //! `org.call_duplex` per request and contains no provider selection.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ use net_sdk::capabilities::{
 };
 use net_sdk::gang::{IslandRecord, UnitSet};
 use net_sdk::identity::Identity;
-use net_sdk::mesh::{Mesh, MeshBuilder};
+use net_sdk::mesh::{Mesh, MeshBuilder, NoiseStaticKey};
 use net_sdk::mesh_rpc::{RequestStreamTyped, RpcError, RpcStatus, ServeHandle};
 use net_sdk::mesh_rpc_resilience::default_retryable;
 use net_sdk::org::types::{
@@ -500,8 +500,8 @@ pub struct Org {
     audience: OwnerAudienceCredential,
     psk: [u8; 32],
     dir: tempfile::TempDir,
-    /// Every member so far. A real node loads its own identity from disk.
-    members: Mutex<HashMap<String, Identity>>,
+    /// Every member so far.
+    members: Mutex<HashMap<String, Pass>>,
 }
 
 /// What a partner hands over to share one model: the grant, and the key that
@@ -517,9 +517,95 @@ impl Shared {
     }
 }
 
-struct Member {
-    mesh: Mesh,
-    identity: Identity,
+/// What makes a node a member of the organization: its identity, the network's
+/// key, and what the organization signed for it. Whoever holds a pass is that
+/// node, so it is a secret.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Pass {
+    #[serde(with = "hex")]
+    seed: Vec<u8>,
+    #[serde(with = "hex")]
+    psk: Vec<u8>,
+    #[serde(with = "hex")]
+    membership: Vec<u8>,
+    #[serde(with = "hex")]
+    audience: Vec<u8>,
+    /// Lets it call the organization's services.
+    #[serde(with = "hex")]
+    dispatcher: Vec<u8>,
+}
+
+/// Bytes as text in a pass that is kept in a file.
+mod hex {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(from)?;
+        let digits = text.as_bytes().chunks(2).map(std::str::from_utf8);
+        digits
+            .map(|pair| {
+                let pair = pair.map_err(D::Error::custom)?;
+                u8::from_str_radix(pair, 16).map_err(D::Error::custom)
+            })
+            .collect()
+    }
+}
+
+impl Pass {
+    fn identity(&self) -> Result<Identity, Error> {
+        Ok(Identity::from_bytes(&self.seed)?)
+    }
+
+    pub fn node_id(&self) -> Result<u64, Error> {
+        Ok(self.identity()?.entity_id().node_id())
+    }
+
+    /// The key others dial it with.
+    pub fn public_key(&self) -> Result<[u8; 32], Error> {
+        let identity = self.identity()?;
+        Ok(NoiseStaticKey::derive_from_identity(identity.keypair())?.public_key())
+    }
+
+    /// The node this pass is for, listening on `bind` and not yet started.
+    /// `dir` is its own and outlives it: the same directory again is the same
+    /// node after a restart.
+    async fn enter(&self, dir: &Path, bind: &str, sensing: bool) -> Result<Mesh, Error> {
+        let identity = self.identity()?;
+        let entity = identity.entity_id().clone();
+        let authority = dir.join("authority");
+        if !authority.exists() {
+            let cert = OrgMembershipCert::from_bytes(&self.membership)?;
+            let audience = OwnerAudienceCredential::decode_config(&self.audience)?;
+            NodeAuthority::adopt_with_audience(&authority, cert, &entity, 0, None, &audience)?;
+        }
+        let psk = self.psk.as_slice().try_into()?;
+        let mut builder = MeshBuilder::new(bind, &psk)?.identity(identity);
+        if sensing {
+            // Readiness is ordered by a boot counter that has to outlive the
+            // process, so it comes from a file.
+            let mut boot = FileIncarnation::new(dir.join("sensing.boot"));
+            builder = builder
+                .enable_sensing()
+                .sensing_incarnation(next_incarnation(&mut boot)?);
+        }
+        let mesh = builder.build().await?;
+        mesh.install_org_authority(&authority)?;
+        Ok(mesh)
+    }
+
+    /// The credentials that let it call the organization's services, and those
+    /// `shared` with it.
+    fn credentials(&self, shared: &HashMap<&'static str, Shared>) -> Result<OrgCredentials, Error> {
+        let membership = OrgMembershipCert::from_bytes(&self.membership)?;
+        let dispatcher = OrgDispatcherGrant::from_bytes(&self.dispatcher)?;
+        let grants = shared.values().map(|s| s.grant.clone()).collect();
+        let keys = shared.values().map(Shared::key).collect::<Result<_, _>>()?;
+        Ok(OrgCredentials::new(membership, dispatcher, grants, keys)?)
+    }
 }
 
 impl Org {
@@ -535,39 +621,35 @@ impl Org {
         })
     }
 
-    /// A node adopted into the organization, not yet started. The same name
-    /// again is the same node after a restart.
-    async fn member(&self, name: &str, sensing: bool) -> Result<Member, Error> {
-        let dir: PathBuf = self.dir.path().join(name);
-        let known = self.members.lock().get(name).cloned();
-        let identity = if let Some(identity) = known {
-            identity
-        } else {
-            let identity = Identity::generate();
-            let entity = identity.entity_id().clone();
-            let cert = OrgMembershipCert::try_issue(
-                &self.keypair,
-                entity.clone(),
-                1,
-                CREDENTIAL_TTL_SECS,
-            )?;
-            NodeAuthority::adopt_with_audience(&dir, cert, &entity, 0, None, &self.audience)?;
-            self.members.lock().insert(name.into(), identity.clone());
-            identity
-        };
+    /// A pass for a new member, good for `ttl_secs`.
+    pub fn admit(&self, ttl_secs: u64) -> Result<Pass, Error> {
+        let identity = Identity::generate();
+        let entity = identity.entity_id().clone();
+        let membership = OrgMembershipCert::try_issue(&self.keypair, entity.clone(), 1, ttl_secs)?;
+        let dispatcher =
+            OrgDispatcherGrant::try_issue(&self.keypair, entity, DispatcherScope::Any, ttl_secs)?;
+        Ok(Pass {
+            seed: identity.to_bytes().to_vec(),
+            psk: self.psk.to_vec(),
+            membership: membership.to_bytes(),
+            audience: self.audience.encode_config().to_vec(),
+            dispatcher: dispatcher.to_bytes(),
+        })
+    }
 
-        let mut builder = MeshBuilder::new("127.0.0.1:0", &self.psk)?.identity(identity.clone());
-        if sensing {
-            // Readiness is ordered by a boot counter that has to outlive the
-            // process, so it comes from a file.
-            let mut boot = FileIncarnation::new(self.dir.path().join(format!("{name}.boot")));
-            builder = builder
-                .enable_sensing()
-                .sensing_incarnation(next_incarnation(&mut boot)?);
-        }
-        let mesh = builder.build().await?;
-        mesh.install_org_authority(&dir)?;
-        Ok(Member { mesh, identity })
+    /// The member called `name`, not yet started. The same name again is the
+    /// same node after a restart.
+    async fn member(&self, name: &str, sensing: bool) -> Result<(Mesh, Pass), Error> {
+        let known = self.members.lock().get(name).cloned();
+        let pass = match known {
+            Some(pass) => pass,
+            None => self.admit(CREDENTIAL_TTL_SECS)?,
+        };
+        self.members.lock().insert(name.into(), pass.clone());
+        let dir = self.dir.path().join(name);
+        std::fs::create_dir_all(&dir)?;
+        let mesh = pass.enter(&dir, "127.0.0.1:0", sensing).await?;
+        Ok((mesh, pass))
     }
 
     /// Let `partner` discover, call and sense `model` on every site this
@@ -591,27 +673,6 @@ impl Org {
             grant,
             key: key.encode_config(),
         })
-    }
-
-    /// The credentials that let a member call the organization's services, and
-    /// those `shared` with it.
-    fn caller_credentials(
-        &self,
-        identity: &Identity,
-        shared: &HashMap<&'static str, Shared>,
-    ) -> Result<OrgCredentials, Error> {
-        let entity = identity.entity_id().clone();
-        let membership =
-            OrgMembershipCert::try_issue(&self.keypair, entity.clone(), 1, CREDENTIAL_TTL_SECS)?;
-        let dispatcher = OrgDispatcherGrant::try_issue(
-            &self.keypair,
-            entity,
-            DispatcherScope::Any,
-            CREDENTIAL_TTL_SECS,
-        )?;
-        let grants = shared.values().map(|s| s.grant.clone()).collect();
-        let keys = shared.values().map(Shared::key).collect::<Result<_, _>>()?;
-        Ok(OrgCredentials::new(membership, dispatcher, grants, keys)?)
     }
 }
 
@@ -768,8 +829,23 @@ impl Site {
         &self.mesh
     }
 
-    async fn stand_up(
-        org: &Org,
+    /// A site on its own machine, listening on `bind` and serving at once.
+    pub async fn join(
+        pass: &Pass,
+        dir: &Path,
+        bind: &str,
+        spec: SiteSpec,
+        backend: Arc<dyn Backend>,
+    ) -> Result<Self, Error> {
+        let mesh = pass.enter(dir, bind, true).await?;
+        let mut site = Self::on(mesh, spec, &HashMap::new(), Some(backend))?;
+        site.start().await?;
+        Ok(site)
+    }
+
+    /// A site on `mesh`, not yet started.
+    fn on(
+        mesh: Mesh,
         spec: SiteSpec,
         grants: &HashMap<&'static str, Shared>,
         backend: Option<Arc<dyn Backend>>,
@@ -779,7 +855,6 @@ impl Site {
         } else {
             OrgAccess::SameOrg
         };
-        let member = org.member(spec.name, true).await?;
         let shared = Arc::new(SiteShared {
             scheduler: Arc::new(Scheduler::new(&spec, Instant::now())),
             backend,
@@ -792,7 +867,7 @@ impl Site {
         });
 
         let site = Self {
-            mesh: Arc::new(member.mesh),
+            mesh: Arc::new(mesh),
             shared,
             access,
             serves: Mutex::new(HashMap::new()),
@@ -1296,7 +1371,58 @@ pub struct Ingress {
     pub partner_charge: Mutex<Option<Duration>>,
 }
 
+/// Where an ingress finds a site.
+#[derive(Clone)]
+pub struct SiteAddress {
+    pub node_id: u64,
+    pub public_key: [u8; 32],
+    pub address: std::net::SocketAddr,
+}
+
 impl Ingress {
+    /// An ingress on its own machine. Returns at once: it keeps dialing every
+    /// one of `sites`, and uses each as soon as it answers.
+    pub async fn join(
+        pass: &Pass,
+        dir: &Path,
+        sites: &[SiteAddress],
+        models: &[String],
+    ) -> Result<Self, Error> {
+        let mesh = pass.enter(dir, "0.0.0.0:0", true).await?;
+        let client = mesh.org(pass.credentials(&HashMap::new())?)?;
+        mesh.start()?;
+        mesh.announce_capabilities(CapabilitySet::new()).await?;
+        for site in sites {
+            let address = site.address.to_string();
+            mesh.keep_attached_via(site.node_id, &address, &site.public_key)?;
+        }
+        let ids = sites.iter().map(|site| site.node_id).collect();
+        let ingress = Self::on(mesh, client, ids, true);
+        for model in models {
+            let watch = SensingQuery::new(capability(model));
+            let watch = ingress.mesh.sensing()?.watch(watch)?;
+            ingress.watches.lock().push(watch);
+        }
+        Ok(ingress)
+    }
+
+    fn on(mesh: Mesh, client: OrgClient, sites: Vec<u64>, sensing: bool) -> Self {
+        Self {
+            mesh,
+            partner: false,
+            region: String::new(),
+            sites: Mutex::new(sites),
+            client,
+            sensing,
+            watches: Mutex::new(Vec::new()),
+            homes: Mutex::new(HashMap::new()),
+            prefers_home: AtomicBool::new(true),
+            insists: AtomicBool::new(true),
+            places_by_reading: AtomicBool::new(true),
+            partner_charge: Mutex::new(None),
+        }
+    }
+
     /// The client for one call: the partner's price, and for a conversation
     /// the time each idle site would take to read its prompt. The `home` that
     /// has it cached is charged nothing.
@@ -1680,7 +1806,8 @@ impl Federation {
         let mut sites = Vec::new();
         for (spec, backend) in specs {
             let owner = if spec.partner { &partner } else { &org };
-            sites.push(Site::stand_up(owner, spec, &shared, backend).await?);
+            let (mesh, _) = owner.member(spec.name, true).await?;
+            sites.push(Site::on(mesh, spec, &shared, backend)?);
         }
         let mut callers = Vec::new();
         let mut links = Vec::new();
@@ -1692,7 +1819,7 @@ impl Federation {
             } else {
                 (&org, &shared)
             };
-            let member = owner.member(&format!("ingress-{index}"), sensing).await?;
+            let (mesh, pass) = owner.member(&format!("ingress-{index}"), sensing).await?;
             // Protected calls need a direct session to the provider.
             for site in &sites {
                 let mut address = site.mesh.local_addr();
@@ -1703,33 +1830,20 @@ impl Federation {
                 }
                 let address = address.to_string();
                 let (accepted, connected) = tokio::join!(
-                    site.mesh.accept(member.mesh.node_id()),
-                    member
-                        .mesh
-                        .connect(&address, site.mesh.public_key(), site.node_id()),
+                    site.mesh.accept(mesh.node_id()),
+                    mesh.connect(&address, site.mesh.public_key(), site.node_id()),
                 );
                 accepted?;
                 connected?;
                 // Dial it again whenever it restarts or drops out.
-                member.mesh.keep_attached(site.node_id());
+                mesh.keep_attached(site.node_id());
             }
-            let client = member
-                .mesh
-                .org(owner.caller_credentials(&member.identity, granted)?)?;
-            callers.push(Ingress {
-                mesh: member.mesh,
-                partner: is_partner,
-                region: (*region).into(),
-                sites: Mutex::new(sites.iter().map(Site::node_id).collect()),
-                client,
-                sensing,
-                watches: Mutex::new(Vec::new()),
-                homes: Mutex::new(HashMap::new()),
-                prefers_home: AtomicBool::new(true),
-                insists: AtomicBool::new(true),
-                places_by_reading: AtomicBool::new(true),
-                partner_charge: Mutex::new(None),
-            });
+            let client = mesh.org(pass.credentials(granted)?)?;
+            let ids = sites.iter().map(Site::node_id).collect();
+            let mut ingress = Ingress::on(mesh, client, ids, sensing);
+            ingress.partner = is_partner;
+            ingress.region = (*region).into();
+            callers.push(ingress);
         }
         for site in &mut sites {
             site.start().await?;
@@ -1760,7 +1874,8 @@ impl Federation {
         let org = &self.orgs[usize::from(spec.partner)];
         let returns = org.members.lock().contains_key(spec.name);
         let region = spec.region;
-        let mut site = Site::stand_up(org, spec, &self.shared, None).await?;
+        let (mesh, _) = org.member(spec.name, true).await?;
+        let mut site = Site::on(mesh, spec, &self.shared, None)?;
         let (id, address) = (site.node_id(), site.mesh.local_addr());
         if returns {
             let mut ends = Vec::new();
