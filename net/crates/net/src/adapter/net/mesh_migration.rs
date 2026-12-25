@@ -906,9 +906,19 @@ mod network_tests {
         }
     }
 
-    /// One that never has its state in one piece: `0` pieces of 1 MiB, each
-    /// with its number in every byte.
-    struct Pieces(usize);
+    /// One that never has its state in one piece: `mib` pieces of 1 MiB, each
+    /// with its number in every byte, and how many events it has processed.
+    /// These have to come in order.
+    struct Pieces {
+        mib: usize,
+        seen: u64,
+    }
+
+    impl Pieces {
+        fn new(mib: usize) -> Self {
+            Self { mib, seen: 0 }
+        }
+    }
 
     impl MeshDaemon for Pieces {
         fn name(&self) -> &str {
@@ -917,8 +927,10 @@ mod network_tests {
         fn requirements(&self) -> CapabilityFilter {
             CapabilityFilter::default()
         }
-        fn process(&mut self, _: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
-            Ok(vec![])
+        fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+            assert_eq!(event.link.sequence, self.seen, "once and in order");
+            self.seen += 1;
+            Ok(vec![Bytes::copy_from_slice(&self.seen.to_le_bytes())])
         }
         fn is_stateful(&self) -> bool {
             true
@@ -927,9 +939,10 @@ mod network_tests {
             panic!("all of the state at once")
         }
         fn write_snapshot(&self, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
-            for i in 0..self.0 {
+            for i in 0..self.mib {
                 out.write_all(&vec![i as u8; 1 << 20])?;
             }
+            out.write_all(&self.seen.to_le_bytes())?;
             Ok(true)
         }
         fn restore(&mut self, _: Bytes) -> Result<(), DaemonError> {
@@ -944,8 +957,11 @@ mod network_tests {
             for i in 0..len >> 20 {
                 state.read_exact(&mut piece).unwrap();
                 assert!(piece.iter().all(|byte| *byte == i as u8), "piece {i}");
-                self.0 += 1;
+                self.mib += 1;
             }
+            let mut seen = [0; 8];
+            state.read_exact(&mut seen).unwrap();
+            self.seen = u64::from_le_bytes(seen);
             Ok(())
         }
     }
@@ -1325,12 +1341,12 @@ mod network_tests {
             let keypair = EntityKeypair::generate();
             let origin = keypair.origin_hash();
             let config = DaemonHostConfig::default();
-            let host = DaemonHost::new(Box::new(Pieces(9)), keypair.clone(), config.clone());
+            let host = DaemonHost::new(Box::new(Pieces::new(9)), keypair.clone(), config.clone());
             a.daemons.register(host).unwrap();
             let handler = b.mesh.migration_handler.load_full().unwrap();
             let factories = handler.target_handler().factories();
             factories
-                .register(keypair, config, || Box::new(Pieces(0)))
+                .register(keypair, config, || Box::new(Pieces::new(0)))
                 .unwrap();
             driver.migrate(origin, a, b).await;
             until("the migration", || !driver.drives(origin)).await;
@@ -1426,6 +1442,97 @@ mod network_tests {
         assert!(b.state(origin) == Some(before), "the state is whole");
         assert!(!a.daemons.contains(origin));
         until("the chunks to go", || a.chunks() + b.chunks() == 0).await;
+    }
+
+    /// How long a daemon stands still when its log does not fit in memory. It has
+    /// `NET_TEST_LARGE_MOVE_MIB` of state, 200 by default, and gets
+    /// `NET_TEST_LARGE_LOG_MIB` of events during the move, 100 by default.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "writes the state and the events to disk twice, encrypted"]
+    async fn a_large_daemon_stands_still_for_its_log() {
+        let mib = |name: &str, default| {
+            std::env::var(name).map_or(default, |mib| mib.parse::<usize>().unwrap())
+        };
+        let state = mib("NET_TEST_LARGE_MOVE_MIB", 200);
+        let log = mib("NET_TEST_LARGE_LOG_MIB", 100);
+        const EVENT: usize = 6000;
+        let events = ((log << 20) / EVENT) as u64;
+
+        let ([a, b], _) = large_peers::<2>(0, 64 << 20).await;
+        let keypair = EntityKeypair::generate();
+        let origin = keypair.origin_hash();
+        let config = DaemonHostConfig::default();
+        let daemon = Box::new(Pieces::new(state));
+        let host = DaemonHost::new(daemon, keypair.clone(), config.clone());
+        a.daemons.register(host).unwrap();
+        let handler = b.mesh.migration_handler.load_full().unwrap();
+        let target = handler.target_handler();
+        target
+            .factories()
+            .register(keypair, config, || Box::new(Pieces::new(0)))
+            .unwrap();
+
+        let started = Instant::now();
+        a.migrate(origin, &a, &b).await;
+        println!("{state} MiB written after {:?}", started.elapsed());
+        // The snapshot is taken, so all of these are logged.
+        let daemons = a.daemons.clone();
+        let busy = tokio::task::spawn_blocking(move || {
+            let payload = Bytes::from(vec![7; EVENT]);
+            let mut sent = 0;
+            loop {
+                let event = CausalEvent {
+                    link: crate::adapter::net::state::causal::CausalLink {
+                        origin_hash: 9,
+                        horizon_encoded: 0,
+                        sequence: sent,
+                        parent_hash: 0,
+                    },
+                    payload: if sent < events {
+                        payload.clone()
+                    } else {
+                        Bytes::new()
+                    },
+                    received_at: 0,
+                };
+                if daemons.deliver(origin, &event).is_err() {
+                    return (sent, Instant::now());
+                }
+                sent += 1;
+                if sent >= events {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let live = || b.daemons.contains(origin) && !target.is_migrating(origin);
+        while !live() {
+            assert!(started.elapsed() < Duration::from_secs(3600));
+            assert!(a.drives(origin) || live(), "the move failed");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let live_at = Instant::now();
+        let (sent, stopped_at) = busy.await.unwrap();
+        println!("live after {:?}", live_at - started);
+        println!(
+            "stood still for {:?} with {sent} events, {} MiB of them",
+            live_at.saturating_duration_since(stopped_at),
+            (sent.min(events) as usize * EVENT) >> 20,
+        );
+        assert!(sent >= events, "the log is as large as it should be");
+        let next = CausalEvent {
+            link: crate::adapter::net::state::causal::CausalLink {
+                origin_hash: 9,
+                horizon_encoded: 0,
+                sequence: sent,
+                parent_hash: 0,
+            },
+            payload: Bytes::new(),
+            received_at: 0,
+        };
+        let seen = b.daemons.deliver(origin, &next).unwrap();
+        assert_eq!(seen[0].payload[..], (sent + 1).to_le_bytes());
+        until("the target's chunks to go", || b.chunks() == 0).await;
     }
 
     /// How long a snapshot takes, for the plan.
