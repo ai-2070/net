@@ -364,7 +364,10 @@ downgrade.
 A registration is a single unacknowledged datagram, so a lost one is sent
 again without waiting for that renewal. If no live update has arrived 1 s
 after a registration, the worker repeats it, then waits 2 s, 4 s and so on
-up to `ttl/2`. Once updates arrive, only the ordinary renewal is left. This
+up to `ttl/2`. Once updates arrive, only the ordinary renewal is left. A new
+session with a provider starts this over: the provider may have restarted
+and forgotten every registration, and what it sent before does not count
+as an answer. This
 covers retained demand; a caller that keeps its own leases resends them
 itself.
 

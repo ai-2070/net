@@ -3377,6 +3377,8 @@ struct DispatchCtx {
     /// Cleared when a routed rotation replaces a peer's session.
     #[cfg(feature = "cortex")]
     reply_cache: PeerReplyCache,
+    /// Told of every session set up here.
+    retained_sensing: RetainedSensing,
     /// `0x0D02` intake: the budget and the engine's input. Both
     /// `None` on a node without RTC configured, which is what makes
     /// the dispatch arm inert there.
@@ -11272,8 +11274,12 @@ struct ArmedRefresh {
     /// the worker then looks at `deadline` whether anything was heard, and
     /// sends again only if not. See [`resend_delay`].
     renew_at: Instant,
-    /// Registrations sent in a row without hearing from the provider.
-    unanswered: u32,
+    /// Registrations before the last one that went without an answer.
+    /// `None`: none was sent since the session with the provider was set up.
+    unanswered: Option<u32>,
+    /// Updates that arrived before this do not count as an answer: they belong
+    /// to a session that is gone, and the provider may have restarted since.
+    heard_since: Option<Instant>,
 }
 
 /// How long the first registration of an installation may go unanswered before
@@ -11619,6 +11625,48 @@ impl SensingRefreshState {
             (Some(armed), Some(refused)) => Some(armed.min(refused)),
             (armed, refused) => armed.or(refused),
         }
+    }
+}
+
+/// The refresh schedule, as one cloneable handle for the paths that set up a
+/// session with a peer.
+#[derive(Clone)]
+struct RetainedSensing {
+    schedule: Arc<parking_lot::Mutex<SensingRefreshState>>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl RetainedSensing {
+    /// Register again, at once, with a provider this node has a new session
+    /// with. It may have restarted, and a restarted provider has forgotten
+    /// every registration: it used to read `Unknown` until the next renewal, up
+    /// to `ttl/2` later. A provider that did not restart takes a repeat as a
+    /// refresh.
+    fn on_session_installed(&self, peer: u64) {
+        let now = Instant::now();
+        let mut schedule = self.schedule.lock();
+        let to_peer = |key: &sensing::SensingLeaseKey| matches!(key, sensing::SensingLeaseKey::ExactProvider { provider, .. } if *provider == peer);
+        let keys: Vec<_> = schedule.armed.keys().copied().filter(to_peer).collect();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            let Some(record) = schedule.remove(&key) else {
+                continue;
+            };
+            schedule.insert(
+                key,
+                ArmedRefresh {
+                    deadline: now,
+                    renew_at: now,
+                    unanswered: None,
+                    heard_since: Some(now),
+                    ..record
+                },
+            );
+        }
+        drop(schedule);
+        self.wake.notify_one();
     }
 }
 
@@ -15764,7 +15812,7 @@ pub struct MeshNode {
     org_egress_lifecycle_gate: OrgEgressLifecycleGateSlot,
     /// THE node-owned exact-provider refresh schedule: one bounded due-set and
     /// one lazily spawned worker, never a timer per lease or per family.
-    sensing_refresh: parking_lot::Mutex<SensingRefreshState>,
+    sensing_refresh: Arc<parking_lot::Mutex<SensingRefreshState>>,
     /// Wakes the refresh worker when an EARLIER deadline is armed while it is
     /// parked, and when the schedule closes. `Notify::notify_one` stores a
     /// permit with no waiter registered, so an arm cannot be lost.
@@ -18435,7 +18483,7 @@ impl MeshNode {
             org_egress_lifecycle_seam: Arc::new(parking_lot::Mutex::new(None)),
             #[cfg(any(test, feature = "fixtures"))]
             org_egress_lifecycle_gate: Arc::new(parking_lot::Mutex::new(None)),
-            sensing_refresh: parking_lot::Mutex::new(SensingRefreshState {
+            sensing_refresh: Arc::new(parking_lot::Mutex::new(SensingRefreshState {
                 due: std::collections::BTreeMap::new(),
                 armed: HashMap::new(),
                 next_seq: 0,
@@ -18443,7 +18491,7 @@ impl MeshNode {
                 refused_retry_at: None,
                 worker: None,
                 terminal: false,
-            }),
+            })),
             sensing_refresh_wake: Arc::new(tokio::sync::Notify::new()),
             org_sensing_demand_counters: Arc::new(OrgSensingDemandCounters::default()),
             org_call_in_flight: Arc::new(DashMap::new()),
@@ -20938,6 +20986,13 @@ impl MeshNode {
         SensingRefreshOutcome::Renewed
     }
 
+    fn retained_sensing(&self) -> RetainedSensing {
+        RetainedSensing {
+            schedule: Arc::clone(&self.sensing_refresh),
+            wake: Arc::clone(&self.sensing_refresh_wake),
+        }
+    }
+
     /// ARM `key`'s installation for refresh.
     ///
     /// Takes the node by `Arc` deliberately: the worker holds a `Weak` back to
@@ -20981,6 +21036,7 @@ impl MeshNode {
             provenance,
             carried_expiry,
             Some(0),
+            None,
         )
     }
 
@@ -20996,6 +21052,7 @@ impl MeshNode {
         provenance: SensingArmProvenance,
         carried_expiry: Option<Instant>,
         unanswered: Option<u32>,
+        heard_since: Option<Instant>,
     ) -> bool {
         let now = Instant::now();
         let mut schedule = node.sensing_refresh.lock();
@@ -21097,7 +21154,8 @@ impl MeshNode {
                 installation_id,
                 period,
                 renew_at,
-                unanswered: unanswered.unwrap_or(0),
+                unanswered,
+                heard_since,
             },
         );
         Self::ensure_sensing_refresh_worker(node, &mut schedule);
@@ -21127,8 +21185,13 @@ impl MeshNode {
     /// Whether load updates for `key`'s live installation are arriving now.
     ///
     /// Only a live stream counts. A relay's cached answer does not: it shows
-    /// the relay was reached, not that the provider was.
-    fn sensing_provider_is_heard(&self, key: &sensing::SensingLeaseKey) -> bool {
+    /// the relay was reached, not that the provider was. Nor do updates from
+    /// before `since`.
+    fn sensing_provider_is_heard(
+        &self,
+        key: &sensing::SensingLeaseKey,
+        since: Option<Instant>,
+    ) -> bool {
         let sensing::SensingLeaseKey::ExactProvider { provider, .. } = key else {
             return false;
         };
@@ -21143,7 +21206,10 @@ impl MeshNode {
         self.lock_sensing_observations()
             .consumer_cells
             .get(&branch)
-            .is_some_and(|cell| cell.is_live_at(now))
+            .is_some_and(|cell| {
+                let last = cell.observation().map(|seen| seen.locally_observed_at);
+                cell.is_live_at(now) && last >= since
+            })
     }
 
     /// Put a record the worker took out back, to be renewed at its ordinary
@@ -21164,7 +21230,8 @@ impl MeshNode {
             key,
             ArmedRefresh {
                 deadline: record.renew_at,
-                unanswered: 0,
+                unanswered: Some(0),
+                heard_since: None,
                 ..record
             },
         );
@@ -21547,7 +21614,7 @@ impl MeshNode {
                         return;
                     }
                     // OFF the schedule lock, like the effect below.
-                    let heard = live.sensing_provider_is_heard(&key);
+                    let heard = live.sensing_provider_is_heard(&key, record.heard_since);
                     if heard && Instant::now() < record.renew_at {
                         live.keep_sensing_refresh(key, record);
                         drop(live);
@@ -21601,7 +21668,8 @@ impl MeshNode {
                             record.period,
                             provenance,
                             record.expires_at,
-                            (!heard).then(|| record.unanswered.saturating_add(1)),
+                            (!heard).then(|| record.unanswered.map_or(0, |n| n.saturating_add(1))),
+                            record.heard_since.filter(|_| !heard),
                         );
                     }
                     // COOPERATIVE PROGRESS. `Fire` reaches no other await, so a
@@ -30715,6 +30783,8 @@ impl MeshNode {
             }
         };
 
+        self.retained_sensing().on_session_installed(peer_node_id);
+
         PeerTransitionOutcome {
             owned: true,
             session_id: Some(session_id),
@@ -32759,6 +32829,7 @@ impl MeshNode {
             inbound: self.inbound.clone(),
             #[cfg(feature = "cortex")]
             reply_cache: self.peer_reply_cache(),
+            retained_sensing: self.retained_sensing(),
             #[cfg(feature = "webrtc")]
             rtc_signal_budget: self
                 .rtc_driver
@@ -36291,6 +36362,7 @@ impl MeshNode {
                     };
                     ctx.session_id_to_node
                         .insert(registered_session_id, peer_node_id);
+                    ctx.retained_sensing.on_session_installed(peer_node_id);
                     // Fresh session incarnation (Vacant or accepted
                     // rotation) → the peer's withdrawal seq counter
                     // restarts, so purge its gate history, exactly as the
