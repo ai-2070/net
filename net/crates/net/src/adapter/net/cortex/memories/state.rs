@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::super::change_log::ChangeLog;
 use super::super::checkpoint_own::StoredState;
 use super::dispatch::DISPATCH_MEMORY_DELETED;
 use super::filter::MemoriesFilter;
@@ -33,6 +34,10 @@ use super::types::{Memory, MemoryId};
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct MemoriesState {
     pub(super) memories: HashMap<MemoryId, Arc<Memory>>,
+    /// Which rows changed lately, for the watchers. Every change to a row is
+    /// noted here.
+    #[serde(skip)]
+    pub(super) changes: ChangeLog,
 }
 
 impl StoredState for MemoriesState {
@@ -48,6 +53,7 @@ impl StoredState for MemoriesState {
     fn overlay(&mut self, newer: Self, deleted: &BTreeSet<u64>) {
         self.memories.retain(|id, _| !deleted.contains(id));
         self.memories.extend(newer.memories);
+        self.changes.note_all();
     }
 }
 
