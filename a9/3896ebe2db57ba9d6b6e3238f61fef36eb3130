@@ -1,0 +1,19 @@
+net/crates/net/tests/sensing_lease.rs
+  s_77756dea984ca7::t_8e364347ec56fc 182-185,188,193-196,199-201,203-204,206-209,212-216,218-219,223,225,227
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a93896ebe2db57ba9d6b6e3238f61fef36eb3130",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
