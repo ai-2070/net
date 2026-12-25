@@ -458,6 +458,26 @@ A stream per call would remove the shared stall, about one round trip per loss. 
 is not worth the change at these numbers. `--loss` on the benchmark loses packets
 between regions, in ten thousandths.
 
+### A real server behind a site (2026-12-25)
+
+`examples/gpu-federation` can put a server with an OpenAI-style API behind each
+site (`server.rs`). Tested against a stand-in, not yet against a GPU.
+
+- **Request size.** A unary or streaming call to a protected service carries at
+  most one packet of request, about 8 KB, and each streamed item has the same
+  limit. The simulation sent token counts, so it never showed. Requests are now
+  duplex calls that upload the body in pieces. On four seeds of the chat
+  benchmark this is as fast as before (p95 441 against 528 ms, p99 4,143 against
+  4,089, within the usual spread).
+- **Estimated wait** (`wait.rs`): requests ahead, times the mean time of the last
+  64, over the slots. In a model with long-tailed answers it is right about
+  "starts within 2 s" for 87 to 100% of requests. With two slots it is off by 2
+  to 3 s on average, with sixteen by under 1 s.
+- **Dropped:** playing the queue forward with sampled answer lengths was no more
+  accurate, and the client's `max_tokens` was off by 3 to 39 s.
+- **Open:** all nodes still run in one process. Sites on separate machines need
+  their credentials handed out, which `Org` in the example does in memory.
+
 ### Across organizations (2026-12-24)
 
 The plan left this out because the SDK was thought not to express granted

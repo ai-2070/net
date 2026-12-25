@@ -75,6 +75,7 @@ fn request(tokens_out: u32) -> InferRequest {
         tokens_in: 1,
         tokens_out,
         conversation: None,
+        body: None,
     }
 }
 
@@ -225,6 +226,7 @@ async fn a_request_leaves_a_host_that_dies_over_its_prompt() {
     let request = InferRequest {
         tokens_in: 10_000,
         conversation: Some(1),
+        body: None,
         ..request(8)
     };
     let cut = async {

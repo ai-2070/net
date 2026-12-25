@@ -102,6 +102,15 @@ is shortest.
 Not ready is advice, not a refusal. If every site is not ready, calls still go
 out, so a site must be able to answer `Busy`.
 
+### Estimate the wait of a real server
+
+vLLM, LM Studio and similar servers do not say how long a request will wait.
+Estimate it: the requests ahead, times the mean of what the last ones took, over
+the number the server runs at once. Do not use the client's `max_tokens`. Answers
+end long before it, so it overstates the wait several times over.
+
+`examples/gpu-federation` does this for any server with an OpenAI-style API.
+
 ## An ingress
 
 The ingress is an ordinary node in the same organization, also built with
@@ -126,6 +135,17 @@ first token.
 
 One ingress senses at most 32 sites per model. Further sites stay callable but
 have no readiness.
+
+### Send prompts longer than 8 KB
+
+A request to a protected service has to fit in one packet, about 8 KB with its
+proof. So does each item of a streamed answer. Most real prompts are longer, and
+such a call fails with an encoding error.
+
+Serve with `serve_org_duplex` and call with `call_duplex` instead. The first item
+describes the request, the next ones carry the body in pieces, and the answer
+streams back as before. Site selection, `preferring` and cancelling work the same.
+`Upload` in the example does this.
 
 ### Return a conversation to its cache
 
