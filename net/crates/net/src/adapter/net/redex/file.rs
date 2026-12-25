@@ -2088,6 +2088,14 @@ impl RedexFile {
             .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Test-only: run `hook` at the start of the disk segment's next sync.
+    #[cfg(all(test, feature = "redex-disk"))]
+    pub(crate) fn on_next_sync_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        if let Some(disk) = self.disk() {
+            disk.on_next_sync(hook);
+        }
+    }
+
     /// Test-only: cumulative successful `sync()` count on the disk
     /// segment. `None` for heap-only files. Used by `FsyncPolicy`
     /// tests to assert cadence without racing real I/O.

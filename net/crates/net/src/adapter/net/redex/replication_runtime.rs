@@ -61,7 +61,8 @@ use super::replication_coordinator::{ChannelIdentity, CoordinatorError, Replicat
 use super::replication_heartbeat::HeartbeatTracker;
 use super::replication_range::{serve_range, RangeOutcome, RangePull, RangeStep, Taken};
 use super::replication_step::{
-    election_outcome, tick, OutboundMessage, TickInputs, SYNC_REQUEST_CHUNK_MAX_DEFAULT,
+    election_outcome, heartbeat_targets, tick, OutboundMessage, ReplicaRoleExt, TickInputs,
+    SYNC_REQUEST_CHUNK_MAX_DEFAULT,
 };
 use crate::adapter::net::behavior::placement::NodeId;
 use crate::error::AdapterError;
@@ -772,6 +773,9 @@ struct RuntimeState {
     pull: Arc<Mutex<Option<RangePull>>>,
     /// Whether this node's heartbeats are quiet, and since when.
     quiet: Arc<Mutex<QuietState>>,
+    /// Set for a tick that ran late: it may not take the leader's silence
+    /// for a failure ([`judge_silence`]).
+    hold_election: AtomicBool,
 }
 
 /// Ticks a channel must stay calm before its heartbeats go quiet
@@ -886,6 +890,47 @@ async fn durable_floor(file: &RedexFile, floor: &AtomicU64) -> Option<(u64, Stri
     let _ = file;
     floor.store(NO_DURABLE_FLOOR, AtomicOrdering::Release);
     None
+}
+
+/// [`durable_floor`], heartbeating while it takes long. The fsync of a busy
+/// disk, or of one that has many channels to sync, can outlast the time after
+/// which peers call this node dead. What is on its way to the disk is not
+/// claimed: the tail is held at `floor`.
+async fn durable_floor_with_heartbeats(
+    inputs: &RuntimeInputs,
+    coordinator: &ReplicationCoordinator,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    replica_set: &[NodeId],
+    floor: &AtomicU64,
+) -> Option<(u64, String)> {
+    let durable = floor.load(AtomicOrdering::Acquire);
+    let interval = Duration::from_millis(inputs.heartbeat_ms);
+    let mut wait = interval / 4;
+    let synced = durable_floor(&inputs.file, floor);
+    tokio::pin!(synced);
+    loop {
+        tokio::select! {
+            biased;
+            floor = &mut synced => return floor,
+            _ = tokio::time::sleep(wait) => wait = interval,
+        }
+        let role = coordinator.role();
+        if !role.emits_heartbeats() {
+            continue;
+        }
+        let msg = SyncHeartbeat {
+            channel_id: inputs.channel_id,
+            tail_seq: (inputs.tail_provider)().min(durable),
+            role,
+            wall_clock_ms: (inputs.wall_clock_provider)(),
+            features: SYNC_FEATURE_RANGES | SYNC_FEATURE_QUIET,
+        };
+        for target in heartbeat_targets(replica_set, inputs.self_node_id) {
+            if let Err(e) = dispatcher.send_heartbeat(target, msg.clone()).await {
+                tracing::trace!(target=?target, error=?e, "replication: heartbeat send failed");
+            }
+        }
+    }
 }
 
 /// Account for an applied response. `appended_from` is where its events began,
@@ -1003,6 +1048,7 @@ pub fn spawn_replication_runtime(
         verified: Arc::new(Mutex::new(None)),
         pull: Arc::new(Mutex::new(None)),
         quiet: Default::default(),
+        hold_election: AtomicBool::new(false),
         placement: inputs.replica_resolver.as_ref().map(|_| PlacementState {
             set: Mutex::new(inputs.replica_set.clone()),
             set_since: Mutex::new(tokio::time::Instant::now()),
@@ -1052,6 +1098,8 @@ async fn run(
         bootstrap_replica(&coordinator, &state.tracker).await;
     }
 
+    let mut last_tick = tokio::time::Instant::now();
+    let mut held = false;
     loop {
         // `biased;` makes tokio::select poll branches top-to-
         // bottom rather than randomly. Priority lane is checked
@@ -1089,6 +1137,17 @@ async fn run(
                 }
             }
             _ = interval.tick() => {
+                let since_last = last_tick.elapsed();
+                last_tick = tokio::time::Instant::now();
+                let late = since_last >= heartbeat_interval.saturating_mul(2);
+                let silent = judge_silence(
+                    &inputs, &coordinator, &dispatcher, &state, &mut inbox,
+                )
+                .await;
+                // One late tick is let off, not a run of them: a node that is
+                // always late must still notice a leader that is gone.
+                held = silent && late && !held;
+                state.hold_election.store(held, AtomicOrdering::Release);
                 on_tick(&inputs, &coordinator, &dispatcher, &state).await;
             }
             _ = pull_timer => {
@@ -1120,6 +1179,43 @@ async fn run(
             }
         }
     }
+}
+
+/// Whether the leader has been silent for too long, by everything that has
+/// reached this node: a tick that would find it silent first takes in what
+/// waits in `inbox`. The tick goes ahead of the inbox, so after a stall of this
+/// task it would otherwise judge by a heartbeat from before the stall, with
+/// newer ones waiting beside it.
+///
+/// A stall of the whole process also leaves heartbeats in the socket, where
+/// nothing here can see them. So a late tick (`RuntimeState::hold_election`)
+/// does not start an election: the next one, an interval later, may.
+async fn judge_silence(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    inbox: &mut mpsc::Receiver<Inbound>,
+) -> bool {
+    let silent = || {
+        coordinator.role() == ReplicaRole::Replica
+            && state
+                .tracker
+                .lock()
+                .is_leader_silent(tokio::time::Instant::now().into_std())
+    };
+    if !silent() {
+        return false;
+    }
+    // What is there now, and no more: a flood must not hold up the tick.
+    for _ in 0..inbox.len() {
+        match inbox.try_recv() {
+            // `Shutdown` rides the priority lane.
+            Ok(Inbound::Shutdown) | Err(_) => break,
+            Ok(event) => on_inbound(inputs, coordinator, dispatcher, state, event).await,
+        }
+    }
+    silent()
 }
 
 /// Which lag gauge the tick should update, if any. Leader emits the
@@ -1398,7 +1494,9 @@ async fn on_tick(
         verified,
         pull,
         quiet,
+        hold_election,
     } = state;
+    let hold_election = hold_election.swap(false, AtomicOrdering::AcqRel);
     // Source `now` from tokio's clock so the silence-detection
     // pass inside the tracker tick honors tokio::time::pause() in
     // tests and stays coherent with the tokio::time::interval that
@@ -1428,7 +1526,9 @@ async fn on_tick(
     // REPL-08: what is on disk bounds what is advertised. The raw tail
     // still drives catch-up below (the events are in the file), so the
     // replica never re-requests what it holds.
-    let floor = match durable_floor(&inputs.file, floor).await {
+    let synced =
+        durable_floor_with_heartbeats(inputs, coordinator, dispatcher, &replica_set, floor).await;
+    let floor = match synced {
         None => None,
         Some((durable, detail)) => {
             // A sync failure is disk trouble, so the pressure policy applies,
@@ -1494,7 +1594,7 @@ async fn on_tick(
     // tick(). Reading role here is cheap (a parking_lot mutex
     // load); holding both locks together is safe because role
     // observation never awaits.
-    let (outcome, lag_observation) = {
+    let (mut outcome, lag_observation) = {
         let t = tracker.lock();
         // Capture `current_role` inside the same critical section
         // that holds the tracker lock so a concurrent transition
@@ -1525,6 +1625,9 @@ async fn on_tick(
         let lag = observe_lag(current_role, &replica_set, inputs.self_node_id, &t, now);
         (outcome, lag)
     };
+    if hold_election {
+        outcome.transition = None;
+    }
     // Record lag gauges off the tracker lock.
     match lag_observation {
         LagObservation::Leader(d) => coordinator.metrics().record_leader_lag(d),
@@ -1808,6 +1911,7 @@ async fn on_inbound(
         verified: _,
         pull,
         quiet: _,
+        hold_election: _,
     } = state;
     // Peer-auth gate. Every inbound replication message must come
     // from a peer in the channel's configured replica_set; any
@@ -3275,6 +3379,7 @@ mod tests {
             verified: Arc::new(Mutex::new(None)),
             pull: Arc::new(Mutex::new(None)),
             quiet: Default::default(),
+            hold_election: AtomicBool::new(false),
         }
     }
 
@@ -3535,6 +3640,99 @@ mod tests {
         assert_eq!(coordinator.role(), ReplicaRole::Leader);
 
         handle.cancel().await;
+    }
+
+    /// A leader heartbeat for the test channel, from 0x20.
+    fn leader_heartbeat(tail_seq: u64) -> Inbound {
+        Inbound::Heartbeat {
+            from: 0x20,
+            msg: SyncHeartbeat {
+                channel_id: channel_id_for("test/runtime"),
+                tail_seq,
+                role: ReplicaRole::Leader,
+                wall_clock_ms: 0,
+                features: 0,
+            },
+        }
+    }
+
+    /// Audit issue 175. A replica that did not run for four intervals does
+    /// not elect itself while the leader's heartbeats wait in its inbox, nor
+    /// at once if they are still on their way; a leader that is gone is
+    /// noticed one interval later.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_replica_does_not_take_over_from_a_live_leader() {
+        const BEAT: Duration = Duration::from_millis(100);
+        let inputs = build_inputs(0x10, vec![0x10, 0x20], BEAT.as_millis() as u64);
+        let coordinator = replica_coordinator().await;
+        let dispatcher = Arc::new(RecorderDispatcher::default());
+        let handle =
+            spawn_replication_runtime(inputs, coordinator.clone(), dispatcher, build_budget());
+        for _ in 0..5 {
+            handle.dispatch(leader_heartbeat(42)).await.unwrap();
+            tokio::time::sleep(BEAT).await;
+        }
+        // Both are ready when the task runs again: the tick and the heartbeat.
+        handle.try_dispatch(leader_heartbeat(42)).unwrap();
+        tokio::time::advance(BEAT * 4).await;
+        tokio::time::sleep(BEAT / 10).await;
+        assert_eq!(coordinator.role(), ReplicaRole::Replica, "it was waiting");
+
+        // Again, with the heartbeat still in the socket.
+        tokio::time::advance(BEAT * 4).await;
+        tokio::time::sleep(BEAT / 10).await;
+        assert_eq!(coordinator.role(), ReplicaRole::Replica, "it is late");
+        handle.dispatch(leader_heartbeat(42)).await.unwrap();
+        tokio::time::sleep(BEAT * 2).await;
+        assert_eq!(coordinator.role(), ReplicaRole::Replica);
+
+        tokio::time::advance(BEAT * 4).await;
+        tokio::time::sleep(BEAT * 2).await;
+        assert_eq!(coordinator.role(), ReplicaRole::Leader, "nobody is there");
+        handle.cancel().await;
+    }
+
+    /// Audit issue 175. While a tick waits for a slow fsync the node still
+    /// heartbeats, and claims no more than was on disk before it.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn heartbeats_go_out_during_a_slow_sync() {
+        use crate::adapter::net::redex::config::RedexFileConfig;
+        use crate::adapter::net::redex::manager::Redex;
+        let dir = std::env::temp_dir().join(format!("slow-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = Redex::new()
+            .with_persistent_dir(&dir)
+            .open_file(
+                &ChannelName::new("test/runtime").unwrap(),
+                RedexFileConfig::default().with_persistent(true),
+            )
+            .unwrap();
+        file.append(b"durable").unwrap();
+        file.append(b"not yet").unwrap();
+        let mut inputs = build_inputs(0x10, vec![0x10, 0x20, 0x30], 100);
+        inputs.file = file.clone();
+        let tail = file.clone();
+        inputs.tail_provider = Arc::new(move || tail.next_seq());
+        let coordinator = replica_coordinator().await;
+        let recorder = Arc::new(RecorderDispatcher::default());
+        let dispatcher = recorder.clone() as Arc<dyn ReplicationDispatcher>;
+        let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
+        let state = build_state(tracker, build_budget());
+        state.durable_floor.store(1, AtomicOrdering::Release);
+        file.on_next_sync_for_test(|| std::thread::sleep(Duration::from_secs(1)));
+
+        on_tick(&inputs, &coordinator, &dispatcher, &state).await;
+        {
+            let sent = recorder.heartbeats.lock();
+            let (during, last) = sent.split_at(sent.len() - 2);
+            assert!(during.len() >= 6, "{} heartbeats", during.len());
+            assert!(during.iter().all(|(_, hb)| hb.tail_seq == 1));
+            assert!(last.iter().all(|(_, hb)| hb.tail_seq == 2));
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Chain-tag sink that returns `Ok` for the first `n` calls
@@ -3969,6 +4167,7 @@ mod tests {
                 verified: Arc::new(Mutex::new(None)),
                 pull: Arc::new(Mutex::new(None)),
                 quiet: Default::default(),
+                hold_election: AtomicBool::new(false),
             },
             event,
         )
@@ -4013,6 +4212,7 @@ mod tests {
                     verified: Arc::new(Mutex::new(None)),
                     pull: Arc::new(Mutex::new(None)),
                     quiet: Default::default(),
+                    hold_election: AtomicBool::new(false),
                 },
                 event,
             )
@@ -4951,6 +5151,7 @@ mod tests {
                 verified: Arc::new(Mutex::new(None)),
                 pull: Arc::new(Mutex::new(None)),
                 quiet: Default::default(),
+                hold_election: AtomicBool::new(false),
             },
             event,
         )
@@ -5031,6 +5232,7 @@ mod tests {
                 verified: Arc::new(Mutex::new(None)),
                 pull: Arc::new(Mutex::new(None)),
                 quiet: Default::default(),
+                hold_election: AtomicBool::new(false),
             },
             event,
         )
