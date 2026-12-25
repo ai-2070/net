@@ -1,0 +1,74 @@
+net/crates/net/sdk-ts/src/org/index.ts
+  s_77756dea984ca7::t_f16013eebd0886 204-216
+  s_77756dea984ca7::t_63be55e15fa4aa 203
+.claude/skills/net-event-bus/bindings/go.md
+  s_77756dea984ca7::t_e05242b3d7b8a7 97
+web/src/content/docs/sdk/go/README.md
+  s_77756dea984ca7::t_e05242b3d7b8a7 43-45
+web/src/content/docs/sdk/rust/README.md
+  s_77756dea984ca7::t_405110a0d0daad 45-46
+go/org_typed_live_test.go
+  s_77756dea984ca7::t_405110a0d0daad 94-99
+net/crates/net/tests/c_abi/SURFACE.md
+  s_77756dea984ca7::t_879974319a5e93 20
+  s_77756dea984ca7::t_f16013eebd0886 630
+net/crates/net/bindings/go/org-ffi/src/lib.rs
+  s_77756dea984ca7::t_f16013eebd0886 215-216,972-1012,2537,2540-2541
+net/crates/net/sdk-py/src/net_sdk/org/__init__.py
+  s_77756dea984ca7::t_f16013eebd0886 147-153,263-269,469-474
+  s_77756dea984ca7::t_237cef60a486b9 475
+net/crates/net/bindings/python/src/org.rs
+  s_77756dea984ca7::t_f16013eebd0886 302-316,605-613,615
+  s_77756dea984ca7::t_4f3ba28b4566bc 614,616
+web/src/content/docs/sdk/c/headers-and-linking.md
+  s_77756dea984ca7::t_405110a0d0daad 58
+net/crates/net/bindings/node/test/org_live.test.ts
+  s_77756dea984ca7::t_405110a0d0daad 206-207
+.claude/skills/net-event-bus/bindings/c.md
+  s_77756dea984ca7::t_99c9dab81543a6 22
+go/org.go
+  s_77756dea984ca7::t_f16013eebd0886 102-105,251
+  s_77756dea984ca7::t_99c9dab81543a6 250,722-747
+  s_77756dea984ca7::t_478a00a32bb5a6 748-749
+net/crates/net/bindings/python/python/net/org.py
+  s_77756dea984ca7::t_f16013eebd0886 154-160
+net/crates/net/include/net_org.h
+  s_77756dea984ca7::t_f16013eebd0886 124,126,312-322
+  s_77756dea984ca7::t_a6c0ab40d360ea 323
+web/src/content/docs/sdk/c/README.md
+  s_77756dea984ca7::t_405110a0d0daad 52-54,57
+.claude/skills/net-event-bus/org.md
+  s_77756dea984ca7::t_99c9dab81543a6 510
+  s_77756dea984ca7::t_e05242b3d7b8a7 516
+net/crates/net/bindings/python/python/net/_net.pyi
+  s_77756dea984ca7::t_f16013eebd0886 5949,6023
+web/src/content/docs/sdk/typescript/README.md
+  s_77756dea984ca7::t_405110a0d0daad 43-45
+net/crates/net/bindings/go/net-ffi/exports.baseline
+  s_77756dea984ca7::t_f16013eebd0886 454
+net/crates/net/bindings/python/tests/test_org_live.py
+  s_77756dea984ca7::t_405110a0d0daad 413,938-939
+web/src/content/docs/sdk/python/README.md
+  s_77756dea984ca7::t_405110a0d0daad 37-39
+net/crates/net/bindings/node/src/org.rs
+  s_77756dea984ca7::t_f16013eebd0886 184-199
+net/crates/net/bindings/node/org.ts
+  s_77756dea984ca7::t_f16013eebd0886 254-266
+  s_77756dea984ca7::t_0e2e4a6a6510d9 253
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1e71c0071440e5a1b85c66bb8e59af5df7991012",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
