@@ -30,13 +30,14 @@
 //! from subprotocol streams (which never set bit 61). The low 48 bits
 //! carry a per-transfer nonce, so bit 48 stays clear by construction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use super::error::BlobError;
 use super::mesh::MeshBlobAdapter;
@@ -178,6 +179,21 @@ pub(crate) const SEND_RETRIES: usize = 64;
 /// against a misbehaving holder spraying sparse high sequences.
 const MAX_REORDER_AHEAD: u64 = 1024;
 
+/// Chunks a node serves at once, to all peers and to one. A chunk's bytes are
+/// held until they are sent, so the first bounds that memory: 2 GiB of full
+/// chunks. The rest wait their turn. A directory fetch asks for fewer than
+/// the second at a time.
+const MAX_SERVING: usize = 512;
+const MAX_SERVING_PER_PEER: usize = 128;
+
+/// Requests of one peer that are served or waiting. Further ones are dropped:
+/// a peer gives up on a silent request long before that many are through.
+const MAX_REQUESTS_PER_PEER: usize = 4096;
+
+/// Chunks read from the store at once to be served, so that serving leaves
+/// most of the blocking pool to others.
+const MAX_SERVING_READS: usize = 16;
+
 // ── Wire frames ────────────────────────────────────────────────────
 
 /// Control frame, carried on a `SUBPROTOCOL_BLOB_TRANSFER` packet with
@@ -307,6 +323,79 @@ pub struct BlobTransferEngine {
     /// Shared with the engine this one replaced, if any (see
     /// [`Self::replacing`]).
     pending: Arc<DashMap<u64, PendingInbound>>,
+    /// Shared likewise.
+    serving: Arc<Serving>,
+}
+
+/// Admission to serving chunks: how many at once, by node and by peer.
+struct Serving {
+    slots: Semaphore,
+    reads: Semaphore,
+    peers: parking_lot::Mutex<HashMap<u64, PeerRequests>>,
+}
+
+struct PeerRequests {
+    slots: Arc<Semaphore>,
+    /// Requests served or waiting.
+    count: usize,
+}
+
+impl Serving {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slots: Semaphore::new(MAX_SERVING),
+            reads: Semaphore::new(MAX_SERVING_READS),
+            peers: parking_lot::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Count a request of `peer`, or `None` if it has too many already.
+    fn request(self: &Arc<Self>, peer: u64) -> Option<ServeRequest> {
+        let mut peers = self.peers.lock();
+        let requests = peers.entry(peer).or_insert_with(|| PeerRequests {
+            slots: Arc::new(Semaphore::new(MAX_SERVING_PER_PEER)),
+            count: 0,
+        });
+        if requests.count >= MAX_REQUESTS_PER_PEER {
+            return None;
+        }
+        requests.count += 1;
+        Some(ServeRequest {
+            peer_slots: Arc::clone(&requests.slots),
+            serving: Arc::clone(self),
+            peer,
+        })
+    }
+}
+
+/// One counted request, until it is dropped.
+struct ServeRequest {
+    serving: Arc<Serving>,
+    peer_slots: Arc<Semaphore>,
+    peer: u64,
+}
+
+impl ServeRequest {
+    /// Wait for this request's turn. The peer's own limit comes first, so a
+    /// request waiting on it holds nothing other peers need. `None` only if
+    /// a semaphore were closed, which none is.
+    async fn turn(&self) -> Option<(OwnedSemaphorePermit, SemaphorePermit<'_>)> {
+        let peer = Arc::clone(&self.peer_slots).acquire_owned().await.ok()?;
+        let node = self.serving.slots.acquire().await.ok()?;
+        Some((peer, node))
+    }
+}
+
+impl Drop for ServeRequest {
+    fn drop(&mut self) {
+        let mut peers = self.serving.peers.lock();
+        if let Some(requests) = peers.get_mut(&self.peer) {
+            requests.count -= 1;
+            if requests.count == 0 {
+                peers.remove(&self.peer);
+            }
+        }
+    }
 }
 
 impl BlobTransferEngine {
@@ -316,6 +405,7 @@ impl BlobTransferEngine {
             mesh: Arc::downgrade(mesh),
             adapter,
             pending: Arc::new(DashMap::new()),
+            serving: Serving::new(),
         }
     }
 
@@ -338,6 +428,7 @@ impl BlobTransferEngine {
             mesh: Arc::downgrade(mesh),
             adapter,
             pending: Arc::clone(&previous.pending),
+            serving: Arc::clone(&previous.serving),
         }
     }
 
@@ -483,12 +574,14 @@ impl BlobTransferEngine {
             }
         };
         let TransferControl::Request { hash } = control;
-        let Some(mesh) = self.mesh.upgrade() else {
+        let Some(request) = self.serving.request(requester) else {
+            tracing::debug!(requester, "blob transfer: too many requests from one peer");
             return;
         };
+        let mesh = self.mesh.clone();
         let adapter = self.adapter.clone();
         tokio::spawn(async move {
-            serve_chunk(mesh, adapter, requester, stream_id, hash).await;
+            serve_chunk(mesh, adapter, request, stream_id, hash).await;
         });
     }
 
@@ -687,13 +780,23 @@ pub(crate) fn refuse_request(mesh: Arc<MeshNode>, requester: u64, stream_id: u64
 
 /// Serving-side: read `hash` locally and stream it to `requester` on
 /// `stream_id` over a reliable, scheduled stream (FairScheduler).
+///
+/// The node is held weakly while the request waits, as it is while the
+/// stream drains (below).
 async fn serve_chunk(
-    mesh: Arc<MeshNode>,
+    mesh: Weak<MeshNode>,
     adapter: Arc<MeshBlobAdapter>,
-    requester: u64,
+    request: ServeRequest,
     stream_id: u64,
     hash: [u8; 32],
 ) {
+    let requester = request.peer;
+    let Some(turn) = request.turn().await else {
+        return;
+    };
+    let Some(mesh) = mesh.upgrade() else {
+        return;
+    };
     let cfg = StreamConfig::new()
         .with_reliability(Reliability::Reliable)
         .with_scheduled(true)
@@ -714,7 +817,10 @@ async fn serve_chunk(
     // `fetch_chunk` here is the local content-addressed read (this
     // branch has no peer-fetch fallback on the adapter), so a serving
     // node always answers from its own store — no recursion risk.
-    let local = adapter.fetch_chunk(&hash).await;
+    let local = {
+        let _read = request.serving.reads.acquire().await;
+        adapter.fetch_chunk(&hash).await
+    };
     match local {
         Ok(bytes) => {
             let header = TransferHeader::Found {
@@ -768,6 +874,10 @@ async fn serve_chunk(
             let _ = send_one(&mesh, &stream, postcard_event(&TransferHeader::NotFound)).await;
         }
     }
+
+    // The chunk is sent and its bytes let go of: the next one's turn.
+    drop(turn);
+    drop(request);
 
     // Close gracefully (H-7): wait until the receiver has acked every
     // sent byte (so NACK-driven resends can still fill gaps) before
@@ -828,6 +938,35 @@ mod tests {
             // bit 61 set.
             assert_ne!(id & TRANSFER_STREAM_FLAG, 0);
         }
+    }
+
+    /// One peer's requests wait for each other and not for its limit's worth
+    /// of anyone else's, and nothing is remembered about a peer once it has
+    /// no requests.
+    #[tokio::test]
+    async fn serving_is_limited_per_peer() {
+        use futures::FutureExt;
+        let serving = Serving::new();
+        let of = |peer| serving.request(peer).unwrap();
+        let first: Vec<_> = (0..MAX_SERVING_PER_PEER).map(|_| of(1)).collect();
+        let mut turns = Vec::new();
+        for request in &first {
+            turns.push(request.turn().await.unwrap());
+        }
+        let waiting = of(1);
+        assert!(waiting.turn().now_or_never().is_none());
+        let other = of(2);
+        assert!(other.turn().now_or_never().is_some());
+        turns.pop();
+        assert!(waiting.turn().now_or_never().is_some());
+
+        let more: Vec<_> = std::iter::from_fn(|| serving.request(1)).collect();
+        assert_eq!(first.len() + 1 + more.len(), MAX_REQUESTS_PER_PEER);
+
+        drop(turns);
+        drop((first, waiting, other, more));
+        assert!(serving.peers.lock().is_empty());
+        assert_eq!(serving.slots.available_permits(), MAX_SERVING);
     }
 
     #[test]
