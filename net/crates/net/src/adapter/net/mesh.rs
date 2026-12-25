@@ -1357,7 +1357,8 @@ use crate::error::AdapterError;
 use crate::event::{Batch, StoredEvent};
 
 /// The application's inbound event queues, one per shard, which
-/// [`MeshNode::poll_shard`] drains.
+/// [`MeshNode::poll_shard`] drains. The point-to-point adapter keeps its
+/// events in one too.
 type InboundQueues = Arc<InboundQueue>;
 
 /// See [`InboundQueues`]. What they hold is bounded
@@ -1366,44 +1367,54 @@ type InboundQueues = Arc<InboundQueue>;
 /// sent it.
 #[derive(Default)]
 pub(crate) struct InboundQueue {
-    shards: DashMap<u16, SegQueue<StoredEvent>>,
+    pub(super) shards: DashMap<u16, SegQueue<StoredEvent>>,
     /// Payload bytes the shards hold.
-    bytes: AtomicUsize,
-    /// Above this many, nothing more is queued. `usize::MAX` is no limit.
+    pub(super) bytes: AtomicUsize,
+    /// Events the shards hold.
+    events: AtomicUsize,
+    /// Above this many bytes, nothing more is queued. `usize::MAX` is no
+    /// limit.
     limit: usize,
+    /// The same for the number of events, which cost memory of their own
+    /// however small they are.
+    event_limit: usize,
     /// Events that found the queue full: fire-and-forget ones dropped, and
     /// reliable packets refused, which their senders keep and resend.
-    refused: AtomicU64,
+    pub(super) refused: AtomicU64,
     /// Raised on every push, so a bus subscriber waiting on this node's
     /// [`Adapter::arrivals`] polls at once (perf audit 86).
-    arrivals: Arc<crate::adapter::ArrivalSignal>,
+    pub(super) arrivals: Arc<crate::adapter::ArrivalSignal>,
 }
 
 impl InboundQueue {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize, event_limit: usize) -> Self {
         Self {
             limit,
+            event_limit,
             ..Default::default()
         }
     }
 
-    fn is_full(&self) -> bool {
+    pub(super) fn is_full(&self) -> bool {
         self.bytes.load(Ordering::Relaxed) >= self.limit
+            || self.events.load(Ordering::Relaxed) >= self.event_limit
     }
 
-    fn push(&self, shard: u16, event: StoredEvent) {
+    pub(super) fn push(&self, shard: u16, event: StoredEvent) {
         self.bytes.fetch_add(event.raw.len(), Ordering::Relaxed);
+        self.events.fetch_add(1, Ordering::Relaxed);
         self.shards.entry(shard).or_default().push(event);
         self.arrivals.signal();
     }
 
-    fn pop(&self, shard: u16) -> Option<StoredEvent> {
+    pub(super) fn pop(&self, shard: u16) -> Option<StoredEvent> {
         let event = self.shards.get(&shard)?.pop()?;
         self.bytes.fetch_sub(event.raw.len(), Ordering::Relaxed);
+        self.events.fetch_sub(1, Ordering::Relaxed);
         Some(event)
     }
 
-    fn has_more(&self, shard: u16) -> bool {
+    pub(super) fn has_more(&self, shard: u16) -> bool {
         self.shards
             .get(&shard)
             .is_some_and(|queue| !queue.is_empty())
@@ -16920,7 +16931,7 @@ impl MeshNode {
         config: MeshNodeConfig,
     ) -> Result<Self, AdapterError> {
         let node_id = identity.node_id();
-        let inbound = Arc::new(InboundQueue::new(config.inbound_queue_bytes));
+        let inbound = Arc::new(InboundQueue::new(config.inbound_queue_bytes, usize::MAX));
 
         // A zero heartbeat interval busy-loops the heartbeat task (a
         // pegged core) and a zero session timeout expires every session

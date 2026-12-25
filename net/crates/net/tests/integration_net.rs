@@ -936,6 +936,39 @@ async fn a_reliable_shard_delivers_everything_in_order_over_a_lossy_path() {
     receiver.shutdown().await.unwrap();
 }
 
+/// A reliable sender waits for a slow reader: the full queue refuses its
+/// packets, and nothing is lost, repeated or out of order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_queue_holds_a_reliable_sender_back() {
+    let (port1, port2) = find_available_ports().await;
+    let (mut from, to) = create_config_pair(port1, port2);
+    from.default_reliability = ReliabilityConfig::Full;
+    let mut from = net::adapter::net::NetAdapter::new(from).unwrap();
+    let mut to =
+        net::adapter::net::NetAdapter::new(to.with_inbound_queue(100_000, usize::MAX)).unwrap();
+    let (a, b) = tokio::join!(from.init(), to.init());
+    a.expect("sender init");
+    b.expect("receiver init");
+
+    let sending = async {
+        from.on_batch(numbered_batch(0..1_000, 1_000))
+            .await
+            .unwrap();
+        from.flush().await.expect("everything acknowledged");
+    };
+    let receiving = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(to.inbound_refused() > 0, "the queue filled up");
+        // The limit, and the one packet that crossed it.
+        assert!(to.inbound_queued_bytes() < 110_000);
+        numbers_received(&to, 1_000).await
+    };
+    let (_, numbers) = tokio::join!(sending, receiving);
+    assert_eq!(numbers, (0..1_000).collect::<Vec<_>>());
+    from.shutdown().await.unwrap();
+    to.shutdown().await.unwrap();
+}
+
 /// The sender's setting decides: a receiver left at the default acknowledges
 /// what a reliable sender sends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

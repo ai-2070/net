@@ -78,6 +78,16 @@ pub struct NetAdapterConfig {
     pub socket_send_buffer: Option<usize>,
     /// Number of shards (used to map stream IDs to shard IDs on receive)
     pub num_shards: u16,
+    /// The most event payload bytes held for `poll_shard`. Past it, or past
+    /// [`Self::inbound_queue_events`], a fire-and-forget event is dropped,
+    /// and a reliable packet is not accepted, so its sender keeps it and
+    /// sends it again. `NetAdapter::inbound_refused` counts both. A sender
+    /// whose packets wait longer than its retries last gives the connection
+    /// up, so a reader may pause, not stop. `usize::MAX` is no limit.
+    pub inbound_queue_bytes: usize,
+    /// The most events held for `poll_shard`, however small. `usize::MAX` is
+    /// no limit.
+    pub inbound_queue_events: usize,
     /// Entity keypair for L1 identity (optional — if absent, origin_hash stays 0)
     pub entity_keypair: Option<EntityKeypair>,
 }
@@ -97,6 +107,13 @@ impl NetAdapterConfig {
 
     /// Default handshake timeout
     pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Default for [`Self::inbound_queue_bytes`], the mesh node's own.
+    pub const DEFAULT_INBOUND_QUEUE_BYTES: usize = 64 << 20;
+
+    /// Default for [`Self::inbound_queue_events`]. An event takes about
+    /// 100 bytes beside its payload.
+    pub const DEFAULT_INBOUND_QUEUE_EVENTS: usize = 1 << 20;
 
     /// Upper bound on `packet_pool_size`. Pre-fix this was 1 << 20
     /// (1 048 576), which sounds defensive but `ThreadLocalPool::
@@ -141,6 +158,8 @@ impl NetAdapterConfig {
             socket_recv_buffer: None,
             socket_send_buffer: None,
             num_shards: 1,
+            inbound_queue_bytes: Self::DEFAULT_INBOUND_QUEUE_BYTES,
+            inbound_queue_events: Self::DEFAULT_INBOUND_QUEUE_EVENTS,
             entity_keypair: None,
         }
     }
@@ -171,6 +190,8 @@ impl NetAdapterConfig {
             socket_recv_buffer: None,
             socket_send_buffer: None,
             num_shards: 1,
+            inbound_queue_bytes: Self::DEFAULT_INBOUND_QUEUE_BYTES,
+            inbound_queue_events: Self::DEFAULT_INBOUND_QUEUE_EVENTS,
             entity_keypair: None,
         }
     }
@@ -178,6 +199,14 @@ impl NetAdapterConfig {
     /// Set the number of shards
     pub fn with_num_shards(mut self, num_shards: u16) -> Self {
         self.num_shards = num_shards;
+        self
+    }
+
+    /// Bound what is held for `poll_shard`. See
+    /// [`Self::inbound_queue_bytes`] and [`Self::inbound_queue_events`].
+    pub fn with_inbound_queue(mut self, bytes: usize, events: usize) -> Self {
+        self.inbound_queue_bytes = bytes;
+        self.inbound_queue_events = events;
         self
     }
 
@@ -248,6 +277,10 @@ impl NetAdapterConfig {
 
         if self.num_shards == 0 {
             return Err("num_shards must be > 0".into());
+        }
+
+        if self.inbound_queue_bytes == 0 || self.inbound_queue_events == 0 {
+            return Err("the inbound queue's limits must be > 0".into());
         }
 
         if self.packet_pool_size == 0 {
