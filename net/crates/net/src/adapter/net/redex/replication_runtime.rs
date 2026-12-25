@@ -3872,11 +3872,11 @@ mod tests {
         for _ in 0..=QUIET_AFTER_TICKS {
             tick().await;
         }
-        assert_eq!(tick().await, [], "the channel is quiet");
+        assert!(tick().await.is_empty(), "the channel is quiet");
         replica_says(0);
         assert_eq!(tick().await, [SYNC_FLAG_QUIET], "the replica restarted");
         replica_says(SYNC_FLAG_QUIET);
-        assert_eq!(tick().await, []);
+        assert!(tick().await.is_empty());
     }
 
     /// Audit issue 177. A persistent replica whose leader has trimmed what it
