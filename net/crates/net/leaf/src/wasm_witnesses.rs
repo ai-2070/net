@@ -198,6 +198,7 @@ fn pair() -> Pair {
     }));
 
     let inner = Rc::new(RefCell::new(Inner {
+        activity: Rc::default(),
         node,
         org_keypair,
         serve_queue: Rc::new(RefCell::new(VecDeque::new())),

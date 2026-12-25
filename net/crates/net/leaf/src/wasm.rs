@@ -53,6 +53,7 @@ use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::activity::Activity;
 use crate::anchor_control_plane::AnchorControlPlane;
 use crate::bootstrap::{
     classify_ice_failure_all, gloo_timer_sleep, stun_probe_outcomes, Credential,
@@ -435,6 +436,9 @@ struct InstalledChannel {
 /// closure holds a `Weak` to it, so a closed node's callbacks cannot
 /// resurrect it.
 pub(crate) struct Inner {
+    /// Told about every message from the network and every tick, for the
+    /// leader's proxied calls to wait on.
+    activity: Rc<Activity>,
     node: crate::node::LeafNode,
     /// The entity keypair shared with every org proof mint.
     ///
@@ -2137,6 +2141,7 @@ impl LeafNode {
             node,
             org_keypair,
             serve_queue: Rc::new(RefCell::new(VecDeque::new())),
+            activity: Rc::default(),
             transport: RtcLeafTransport::new(Rc::new(|_, _| {})),
             anchor,
             control,
@@ -2205,6 +2210,7 @@ impl LeafNode {
             inbox.borrow_mut().push_back((peer, bytes));
             if let Ok(mut guard) = inner.try_borrow_mut() {
                 guard.deliver();
+                guard.activity.notify();
             }
             // Outside the borrow, deliberately: a `stream_data`
             // listener is where an application answers, and the
@@ -5072,6 +5078,7 @@ fn start_ticker(inner: Weak<RefCell<Inner>>) {
                         .node
                         .note_carriers(|peer| guard.transport.is_reliable(peer));
                     guard.pump();
+                    guard.activity.notify();
                     false
                 }
             };
@@ -6509,7 +6516,7 @@ async fn first_request(call: &ServeCallState) -> Result<Vec<u8>, JsError> {
         if call.call.request_ended() || call.call.retired().is_some() {
             return Ok(Vec::new());
         }
-        gloo_timer_sleep(TICK_MS).await.ok();
+        call_activity(&call.call).await;
     }
 }
 
@@ -6817,7 +6824,7 @@ impl OrgResponseSinkHandle {
             match self.state.call.send(&payload.to_vec()) {
                 Ok(()) => return Ok(()),
                 Err(crate::rpc_stream::SinkError::WouldBlock) => {
-                    gloo_timer_sleep(TICK_MS).await.ok();
+                    call_activity(&self.state.call).await;
                 }
                 Err(error) => return Err(sink_error(error, "the response sink")),
             }
@@ -6853,7 +6860,7 @@ impl OrgResponseSinkHandle {
             if let Some(reason) = self.state.call.retired() {
                 return Ok(JsValue::from_str(retire_reason_text(reason)));
             }
-            gloo_timer_sleep(TICK_MS).await.ok();
+            call_activity(&self.state.call).await;
         }
     }
 }
@@ -6895,7 +6902,7 @@ impl OrgRequestStreamHandle {
             if self.state.call.request_ended() || self.state.call.retired().is_some() {
                 return org_stream_end();
             }
-            gloo_timer_sleep(TICK_MS).await.ok();
+            call_activity(&self.state.call).await;
         }
     }
 
@@ -6906,7 +6913,7 @@ impl OrgRequestStreamHandle {
             if let Some(reason) = self.state.call.retired() {
                 return Ok(JsValue::from_str(retire_reason_text(reason)));
             }
-            gloo_timer_sleep(TICK_MS).await.ok();
+            call_activity(&self.state.call).await;
         }
     }
 }
@@ -7396,6 +7403,20 @@ pub(crate) trait OrgServeCall {
     fn finish(&self, result: crate::rpc_wire::StreamHandlerResult);
     /// The retirement signal, once the call retires.
     fn retired(&self) -> Option<crate::rpc_stream::RetireReason>;
+    /// Notified whenever one of the readings above changes, if anything is.
+    fn activity(&self) -> Option<Rc<Activity>> {
+        None
+    }
+}
+
+/// Wait until it is worth reading `call` again.
+async fn call_activity(call: &Rc<dyn OrgServeCall>) {
+    match call.activity() {
+        Some(activity) => activity.changed().await,
+        None => {
+            gloo_timer_sleep(TICK_MS).await.ok();
+        }
+    }
 }
 
 impl OrgServeCall for crate::rpc_serve::ServeCall {
@@ -7525,7 +7546,12 @@ impl LeafNode {
         })
     }
 
-    /// The next response item of a backend-driven call.
+    /// See [`Inner::activity`].
+    pub(crate) fn activity(&self) -> Rc<Activity> {
+        Rc::clone(&self.inner.borrow().activity)
+    }
+
+    /// The next response item of a backend-driven call, if one is queued.
     pub(crate) fn backend_org_next(&self, call_id: u64) -> Option<Bytes> {
         with_node(&self.inner, |guard| guard.node.org_call_next(call_id))
     }

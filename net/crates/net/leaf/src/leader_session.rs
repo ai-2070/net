@@ -55,6 +55,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{BroadcastChannel, MessageEvent};
 
+use crate::activity::Activity;
 use crate::bootstrap::gloo_timer_sleep;
 use crate::error::{LeafError, Result, RpcError};
 use crate::identity::IdentitySecrets;
@@ -2202,6 +2203,8 @@ impl LeaderBackend for NodeBackend {
             self.node.backend_org_unserve(&service);
         }
         self.org.borrow_mut().release(from);
+        // Whatever still waits on its behalf finds nothing, and ends.
+        self.node.activity().notify();
     }
 
     fn perform(&mut self, from: ProxySide, request: LeaderRequest, reply: Replier) {
@@ -2212,6 +2215,10 @@ impl LeaderBackend for NodeBackend {
         // outlive the call anyway.
         let lease = self.lease.clone();
         let ops = self.ops.clone();
+        // A held reply waits for this. What is performed here can settle one
+        // too: a cancelled call, a finished or an unregistered serve.
+        let activity = node.activity();
+        activity.notify();
         match request {
             LeaderRequest::Call {
                 service,
@@ -2389,7 +2396,7 @@ impl LeaderBackend for NodeBackend {
                                 return;
                             }
                             Err(crate::rpc_stream::SinkError::WouldBlock) => {
-                                gloo_timer_sleep(ORG_PULL_MS).await.ok();
+                                activity.changed().await;
                             }
                             Err(error) => {
                                 reply.fail(reported(crate::wasm::sink_error(
@@ -2418,7 +2425,7 @@ impl LeaderBackend for NodeBackend {
                                 return;
                             }
                             Err(crate::rpc_stream::SinkError::WouldBlock) => {
-                                gloo_timer_sleep(ORG_PULL_MS).await.ok();
+                                activity.changed().await;
                             }
                             Err(error) => {
                                 reply.fail(reported(crate::wasm::sink_error(
@@ -2444,8 +2451,7 @@ impl LeaderBackend for NodeBackend {
                             return;
                         };
                         // The pull discipline: poll after each pump
-                        // (the node's own ticker runs it) with this
-                        // loop as the backstop.
+                        // (`Inner::activity` says when).
                         let polled = match node.backend_org_next(call_id) {
                             Some(item) => Some(Ok(item)),
                             None => node.backend_org_terminal(call_id).map(Err),
@@ -2489,7 +2495,7 @@ impl LeaderBackend for NodeBackend {
                                 return;
                             }
                             None => {
-                                gloo_timer_sleep(ORG_PULL_MS).await.ok();
+                                activity.changed().await;
                             }
                         }
                     }
@@ -2638,7 +2644,7 @@ impl LeaderBackend for NodeBackend {
                                 return;
                             }
                             Ok(None) => {
-                                gloo_timer_sleep(ORG_PULL_MS).await.ok();
+                                activity.changed().await;
                             }
                         }
                     }
@@ -2692,7 +2698,7 @@ impl LeaderBackend for NodeBackend {
                                 return;
                             }
                             Some(None) => {
-                                gloo_timer_sleep(ORG_PULL_MS).await.ok();
+                                activity.changed().await;
                             }
                         }
                     }
@@ -2717,7 +2723,7 @@ impl LeaderBackend for NodeBackend {
                                 return;
                             }
                             Some(Err(crate::rpc_stream::SinkError::WouldBlock)) => {
-                                gloo_timer_sleep(ORG_PULL_MS).await.ok();
+                                activity.changed().await;
                             }
                             Some(Err(error)) => {
                                 reply.fail(reported(crate::wasm::sink_error(
@@ -2803,7 +2809,7 @@ impl LeaderBackend for NodeBackend {
                                 return;
                             }
                             Some((None, false)) => {
-                                gloo_timer_sleep(ORG_PULL_MS).await.ok();
+                                activity.changed().await;
                             }
                         }
                     }
@@ -3685,7 +3691,7 @@ fn follower_id() -> Result<u64> {
 
 use crate::rpc_stream::{RetireReason, StreamTerminal};
 
-/// How often a pending org long-pull re-checks its queue.
+/// How long a registration waits before it declares itself again.
 const ORG_PULL_MS: i32 = 50;
 
 /// The next self-minted org correlation id: a fresh CSPRNG draw, never
@@ -3922,6 +3928,8 @@ pub(crate) struct ProxyServeCall {
     retired: Cell<Option<RetireReason>>,
     /// Whether a finish has been issued.
     finished: Cell<bool>,
+    /// Notified when any of `input`, `ended` and `retired` changes.
+    activity: Rc<Activity>,
 }
 
 impl ProxyServeCall {
@@ -3935,6 +3943,7 @@ impl ProxyServeCall {
             ended: Cell::new(false),
             retired: Cell::new(None),
             finished: Cell::new(false),
+            activity: Rc::default(),
         });
         let requests = state.clone();
         spawn_local(async move {
@@ -3947,6 +3956,7 @@ impl ProxyServeCall {
                     Ok(ProxyValue::Bytes(payload)) => match decode_org_envelope(&payload) {
                         Ok(crate::wasm::OrgPoll::Item(item)) => {
                             requests.input.borrow_mut().push_back(item);
+                            requests.activity.notify();
                         }
                         Ok(crate::wasm::OrgPoll::Terminal(StreamTerminal::Retired { reason })) => {
                             if requests.retired.get().is_none() {
@@ -3975,6 +3985,7 @@ impl ProxyServeCall {
                     }
                 }
             }
+            requests.activity.notify();
         });
         let retirement = state.clone();
         spawn_local(async move {
@@ -4008,6 +4019,7 @@ impl ProxyServeCall {
                 }
                 Ok(_) => {}
             }
+            retirement.activity.notify();
         });
         state
     }
@@ -4060,6 +4072,9 @@ impl crate::wasm::OrgServeCall for ProxyServeCall {
     }
     fn retired(&self) -> Option<RetireReason> {
         self.retired.get()
+    }
+    fn activity(&self) -> Option<Rc<Activity>> {
+        Some(Rc::clone(&self.activity))
     }
 }
 
