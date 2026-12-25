@@ -55679,7 +55679,9 @@ impl MeshNode {
         holder: u64,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
-        use super::dataforts::blob::transfer::{next_transfer_stream_id_to, TransferControl};
+        use super::dataforts::blob::transfer::{
+            next_transfer_stream_id_to, TransferControl, SEND_RETRIES,
+        };
         use super::dataforts::blob::BlobError;
 
         let engine = self.blob_transfer_engine.read().clone().ok_or_else(|| {
@@ -55711,24 +55713,27 @@ impl MeshNode {
             stream_id,
         };
 
-        // Open the receive stream RELIABLE up front so it tracks SACK and
-        // NACKs lost sequences. The holder sends RELIABLE data; the
-        // requester must mirror that reliability to recover drops —
-        // otherwise the receive stream (auto-created on first packet, or
-        // by the control send below) defaults to fire-and-forget and
-        // never asks for a retransmit. Receiver-only, so no scheduled
-        // flag / fairness weight is needed.
-        let _ = self.open_stream(
-            holder,
-            stream_id,
-            StreamConfig::new().with_reliability(super::Reliability::Reliable),
-        );
-
-        if let Err(e) = self
-            .send_transfer_control(holder, stream_id, &TransferControl::Request { hash })
-            .await
-        {
-            engine.cancel_pending(stream_id);
+        // Open the stream RELIABLE up front so it tracks SACK and NACKs lost
+        // sequences. The holder sends RELIABLE data; the requester must
+        // mirror that reliability to recover drops, or the receive stream
+        // (auto-created on the first packet) defaults to fire-and-forget and
+        // never asks for a retransmit.
+        //
+        // The request goes out on it as well, so it is resent until the
+        // holder has it. It used to be one untracked datagram: whenever that
+        // was lost, the fetch waited out the idle limit and failed.
+        let mut config = StreamConfig::new().with_reliability(super::Reliability::Reliable);
+        config.subprotocol_id = super::dataforts::blob::SUBPROTOCOL_BLOB_TRANSFER;
+        let request = postcard::to_allocvec(&TransferControl::Request { hash })
+            .map_err(|e| BlobError::Backend(format!("blob transfer: encode request: {e}")))?;
+        let sent = match self.open_stream(holder, stream_id, config) {
+            Ok(stream) => {
+                let request = [bytes::Bytes::from(request)];
+                self.send_with_retry(&stream, &request, SEND_RETRIES).await
+            }
+            Err(e) => Err(super::StreamError::Transport(e.to_string())),
+        };
+        if let Err(e) = sent {
             return Err(BlobError::Backend(format!(
                 "blob transfer: send request failed: {e}"
             )));
@@ -55841,50 +55846,6 @@ impl MeshNode {
             "blob transfer: no connected peer served mesh://{}",
             Self::blob_hex(&hash)
         )))
-    }
-
-    /// Send a blob-transfer control packet (subprotocol-tagged, tiny)
-    /// to `peer` on `stream_id`. Goes straight to the socket — control
-    /// is a single small packet; reliability is the requester's
-    /// timeout-and-retry, not per-packet retransmit.
-    async fn send_transfer_control(
-        &self,
-        peer: u64,
-        stream_id: u64,
-        control: &super::dataforts::blob::transfer::TransferControl,
-    ) -> Result<(), super::AdapterError> {
-        let (dest_addr, session) = match self.peers.get(&peer) {
-            Some(p) => (p.value().addr(), p.value().session.clone()),
-            None => {
-                return Err(super::AdapterError::Connection(format!(
-                    "transfer control: no session for {peer:#x}"
-                )))
-            }
-        };
-        let bytes = bytes::Bytes::from(postcard::to_allocvec(control).map_err(|e| {
-            super::AdapterError::Connection(format!("transfer control: encode failed: {e}"))
-        })?);
-        let pool = session.thread_local_pool();
-        let mut builder = pool.get();
-        let events = [bytes];
-        let debit = outbound_subprotocol_tx_seq(
-            &session,
-            stream_id,
-            super::dataforts::blob::SUBPROTOCOL_BLOB_TRANSFER,
-            &events,
-        );
-        let packet = builder.build_subprotocol(
-            stream_id,
-            debit.seq(),
-            &events,
-            PacketFlags::RELIABLE,
-            super::dataforts::blob::SUBPROTOCOL_BLOB_TRANSFER,
-        );
-        self.sink.send(&packet, dest_addr).await.map_err(|e| {
-            super::AdapterError::Connection(format!("transfer control: send failed: {e}"))
-        })?;
-        debit.commit();
-        Ok(())
     }
 }
 
