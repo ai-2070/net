@@ -1,0 +1,22 @@
+net/crates/net/sdk/examples/gpu_federation/federation.rs
+  s_77756dea984ca7::t_2bd43faa61448f 550-553,602,628
+  s_77756dea984ca7::t_5796dd478f5ece 15,31,503-504,520-549,554-601,603-608,624-627,629-642,644-646,648-652,832-848,870,1374-1381,1383-1425,1809-1810,1822,1833-1834,1839,1841-1846,1877-1878
+net/crates/net/sdk/src/mesh.rs
+  s_77756dea984ca7::t_d148aed1b921b6 54-57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3c78f2cbc0951051bea93067c718f4e555e05f2b",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
