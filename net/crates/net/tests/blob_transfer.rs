@@ -495,7 +495,7 @@ async fn a_lost_chunk_request_is_sent_again() {
                 let lost = lossy
                     && of_a_transfer
                     && to_lose
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                         .is_ok();
                 if !lost {
                     let _ = to.send_to(&buf[..n], dest).await;
