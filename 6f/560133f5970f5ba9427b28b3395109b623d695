@@ -1,0 +1,35 @@
+net/crates/net/src/adapter/net/behavior/sensing/table.rs
+  s_77756dea984ca7::t_a0e89f193c4fb0 180-189,264,318
+net/crates/net/docs/SENSING.md
+  s_77756dea984ca7::t_fd3a3d475c1f4d 86
+net/crates/net/sdk/tests/gpu_federation.rs
+  s_77756dea984ca7::t_f3865382780383 739-778
+net/crates/net/src/adapter/net/behavior/org_routing_registry.rs
+  s_77756dea984ca7::t_ea5acdec92ce21 49,51
+  s_77756dea984ca7::t_fd3a3d475c1f4d 48,53,4264,4271,4277,4291,4293,4301-4302,4305,4307-4309,4320,4327,4339,4341,5341-5344,5357,5366,5479-5480,5489,5497
+net/crates/net/src/adapter/net/behavior/sensing/lease.rs
+  s_77756dea984ca7::t_a0e89f193c4fb0 66-68
+  s_77756dea984ca7::t_ea5acdec92ce21 72
+net/crates/net/src/adapter/net/behavior/org_routing_state_tests.rs
+  s_77756dea984ca7::t_fd3a3d475c1f4d 662,668-677,699-700,722-723,732-736,745,752-753,779-787,812,814,823-826,887,889,899,1006-1007,1013,1023-1027,1033-1037,1439,1445,1458,1475
+docs/internal/plans/GPU_FEDERATION_LIVE_LOAD_PLAN.md
+  s_77756dea984ca7::t_7eed088f103add 3,51-60
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_9c7ebc6aed0330 4588-4590
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6f560133f5970f5ba9427b28b3395109b623d695",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
