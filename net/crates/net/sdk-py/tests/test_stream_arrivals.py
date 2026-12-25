@@ -74,6 +74,48 @@ def test_async_idle_waits_for_arrivals_instead_of_sleeping() -> None:
     assert bus.waits == [("m0", 5.0)]
 
 
+def test_idle_async_subscribers_hold_no_threads() -> None:
+    """Failure-mode audit issue 135: with an awaitable wait, idle subscribers
+    leave the default thread pool to others."""
+
+    class _IdleBus:
+        waiting = 0
+
+        def arrival_mark(self) -> str:
+            return "m"
+
+        def wait_for_arrivals(self, mark: str, timeout: float) -> bool:
+            raise AssertionError("the awaitable wait is preferred")
+
+        async def wait_for_arrivals_async(self, mark: str, timeout: float) -> bool:
+            self.waiting += 1
+            await asyncio.sleep(timeout)
+            return False
+
+        def poll(self, limit, cursor, filter, ordering):  # noqa: A002
+            return _Resp([])
+
+    async def run() -> None:
+        bus = _IdleBus()
+
+        async def consume() -> None:
+            async for _ in EventStream(bus, _opts()):  # type: ignore[arg-type]
+                pass
+
+        # More than the default pool has threads.
+        tasks = [asyncio.create_task(consume()) for _ in range(64)]
+        while bus.waiting < len(tasks):
+            await asyncio.sleep(0.005)
+        started = time.monotonic()
+        await asyncio.to_thread(lambda: None)
+        assert time.monotonic() - started < 2.0
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+
+
 def test_a_binding_without_the_wait_still_sleeps() -> None:
     class _OldBus:
         polls = 0

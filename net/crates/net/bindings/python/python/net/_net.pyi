@@ -261,6 +261,14 @@ class Net:
         """
         ...
 
+    async def wait_for_arrivals_async(self, mark: str, timeout: float) -> bool:
+        """
+        ``wait_for_arrivals`` as an awaitable: it holds no thread while it
+        waits, so any number of asyncio subscribers can be idle at once.
+        Cancelling the awaiting task ends the wait.
+        """
+        ...
+
     def num_shards(self) -> int:
         """Get the number of active shards."""
         ...

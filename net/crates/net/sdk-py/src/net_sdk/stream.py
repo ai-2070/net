@@ -103,6 +103,19 @@ class EventStream:
         else:
             self._bus.wait_for_arrivals(mark, seconds)
 
+    async def _idle_async(self, mark: Optional[str], seconds: float) -> None:
+        # ``_idle`` without holding a thread: the threads of the default pool
+        # are few, and the polls and the application's own ``to_thread``
+        # calls need them (failure-mode audit issue 135).
+        if mark is None:
+            await asyncio.sleep(seconds)
+            return
+        wait = getattr(self._bus, "wait_for_arrivals_async", None)
+        if wait is None:
+            await asyncio.to_thread(self._idle, mark, seconds)
+        else:
+            await wait(mark, seconds)
+
     def _poll(self):
         return self._bus.poll(
             limit=self._opts.limit,
@@ -228,12 +241,8 @@ class EventStream:
                 backoff = poll_interval
                 await asyncio.sleep(0)
             else:
-                # Exponential backoff when idle, cut short by any arrival;
-                # the wait runs off the event loop, like the poll.
-                if mark is None:
-                    await asyncio.sleep(backoff)
-                else:
-                    await asyncio.to_thread(self._idle, mark, backoff)
+                # Exponential backoff when idle, cut short by any arrival.
+                await self._idle_async(mark, backoff)
                 backoff = min(backoff * 2, max_backoff)
 
 
