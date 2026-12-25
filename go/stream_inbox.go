@@ -85,6 +85,12 @@ func (i *StreamInbox) Recv(timeout time.Duration) (*StreamData, error) {
 		buf    *C.uint8_t
 		length C.size_t
 	)
+	if ms > 0 {
+		if err := waitingStreams.enter(); err != nil {
+			return nil, err
+		}
+		defer waitingStreams.leave()
+	}
 	code := C.net_mesh_stream_inbox_recv(i.handle, C.uint32_t(ms), &from, &buf, &length)
 	if code == 0 {
 		return nil, nil

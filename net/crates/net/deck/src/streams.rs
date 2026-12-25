@@ -17,8 +17,10 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use net_sdk::dataforts::{BlobAdapter, BlobInventoryEntry, BlobListOptions, MeshBlobAdapter};
-use net_sdk::deck::{AdminAuditRecord, DeckClient, FailureRecord, LogFilter, LogRecord};
+use net_sdk::deck::{AdminAuditRecord, DeckClient, FailureRecord, LogFilter, LogLevel, LogRecord};
 use parking_lot::Mutex;
+
+use crate::tabs::logs::LogWindow;
 
 /// One observed nRPC call — caller, callee, method, latency,
 /// status. The deck-side model is observation-only today; the
@@ -146,6 +148,13 @@ impl LogsTail {
     pub fn snapshot(&self) -> Vec<LogRecord> {
         let g = self.records.lock();
         g.iter().cloned().collect()
+    }
+
+    /// The newest `capacity` records that pass the LOGS filters.
+    /// The LOGS tab reads this at frame rate, so it clones only
+    /// what it shows and not the whole ring.
+    pub fn window(&self, capacity: usize, min_level: LogLevel, search: &str) -> LogWindow {
+        LogWindow::of(self.records.lock().iter(), capacity, min_level, search)
     }
 
     /// Append a record, dropping the oldest if at capacity.
