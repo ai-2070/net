@@ -1,0 +1,24 @@
+net/crates/net/sdk/tests/sensing_consumer.rs
+  s_77756dea984ca7::t_3ab0342569cd8d 836-879,881,886-890
+  s_77756dea984ca7::t_59e6ae2dc0e065 880,882-885
+net/crates/net/tests/gang_claim_node.rs
+  s_77756dea984ca7::t_900d5c55ff0864 249-265,267
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_6b53bb9e7fdb22 9497-9517,53077-53080,53083-53084,53087,53091-53094,53098,53102-53106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fca73529844e634cd2ff7ce2c07c9407d89b17ea",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
