@@ -366,6 +366,51 @@ def test_hedge_does_not_wait_for_a_slow_primary() -> None:
         release.set()
 
 
+def test_hedge_cancels_the_calls_that_lost_and_only_those() -> None:
+    """Failure-mode audit issue 132: a losing call ran to its end."""
+    given: dict = {}
+    lost = threading.Event()
+
+    class _Raw:
+        def call(self, target, service, request, opts):
+            cancel = opts["cancel"]
+            given[target] = opts
+            if target == 3:
+                return b'"fast"'
+            if target == 2:
+                raise RuntimeError("down")
+            while not cancel.is_cancelled():
+                time.sleep(0.002)
+            lost.set()
+            raise RuntimeError("cancelled")
+
+    typed = TypedMeshRpc(_Raw())
+    policy = HedgePolicy(delay_ms=10, hedges=3)
+    assert typed.call_with_hedge_to([1, 2, 3, 4], "s", {}, policy, {"deadline_ms": 9}) == "fast"
+    assert lost.wait(5), "the call still out is cancelled"
+    assert set(given) == {1, 2, 3}
+    assert all(opts["deadline_ms"] == 9 for opts in given.values())
+    assert not given[2]["cancel"].is_cancelled()
+    assert not given[3]["cancel"].is_cancelled()
+
+
+def test_hedge_leaves_the_callers_own_cancel_alone() -> None:
+    given = []
+
+    class _Raw:
+        def call(self, target, service, request, opts):
+            given.append(opts)
+            if target == 1:
+                time.sleep(0.2)
+            return b"1"
+
+    typed = TypedMeshRpc(_Raw())
+    opts = {"cancel": Cancellable()}
+    typed.call_with_hedge_to([1, 2], "s", {}, HedgePolicy(delay_ms=5), opts)
+    assert given == [opts, opts]
+    assert not opts["cancel"].is_cancelled()
+
+
 def test_hedge_all_failing_surfaces_primary_error_deterministically() -> None:
     """When every target raises, the surfaced exception is the
     primary's (target index 0) regardless of completion order.
