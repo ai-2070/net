@@ -320,7 +320,7 @@ pub fn fetch_blob_stream(
 /// Pull the directory whose manifest is `manifest_ref` from `source` and
 /// reconstruct it under `dest`, returning what was written. `concurrency`
 /// bounds how many leaf files race for the transport at once
-/// ([`DEFAULT_FETCH_CONCURRENCY`] when `0`).
+/// (when `0`, [`DEFAULT_FETCH_CONCURRENCY`] and 64 more of at most 32 KiB).
 ///
 /// Manifest paths are validated to stay within `dest` (a hostile sender
 /// cannot escape the destination root). [`store_dir`] is the matching

@@ -57,6 +57,15 @@ pub const DIR_MANIFEST_VERSION: u8 = 1;
 /// this only bounds how many files race for the window at once.
 pub const DEFAULT_FETCH_CONCURRENCY: usize = 16;
 
+/// How many files of at most [`SMALL_FILE_BYTES`] are fetched at once besides,
+/// when the caller names no concurrency. Such a file takes one round trip, so
+/// on a long link their number is what limits a tree of them. Together they
+/// hold at most 2 MiB of the byte budget.
+const SMALL_FETCH_CONCURRENCY: usize = 64;
+
+/// A file whose bytes fit in what a stream may send before it hears back.
+const SMALL_FILE_BYTES: u64 = 32 * 1024;
+
 /// File size above which a single read/write is offloaded to the
 /// blocking pool (T-3). Below it the I/O is sub-millisecond, so doing it
 /// inline avoids `spawn_blocking` dispatch overhead — which at
@@ -109,8 +118,8 @@ pub const MAX_DIR_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 /// Tuning for [`fetch_dir_with`]. `Default` is what [`fetch_dir`] uses.
 #[derive(Debug, Clone, Copy)]
 pub struct FetchDirOptions {
-    /// Files fetched concurrently. `0` means
-    /// [`DEFAULT_FETCH_CONCURRENCY`].
+    /// Files fetched concurrently. `0`, the default, means
+    /// [`DEFAULT_FETCH_CONCURRENCY`] and 64 more of at most 32 KiB.
     pub concurrency: usize,
     /// Aggregate bytes in flight across all files and chunks. `0` means
     /// [`DEFAULT_INFLIGHT_BUDGET_BYTES`]. Raise it together with the
@@ -122,7 +131,7 @@ pub struct FetchDirOptions {
 impl Default for FetchDirOptions {
     fn default() -> Self {
         Self {
-            concurrency: DEFAULT_FETCH_CONCURRENCY,
+            concurrency: 0,
             inflight_bytes: DEFAULT_INFLIGHT_BUDGET_BYTES,
         }
     }
@@ -684,7 +693,7 @@ fn mode_of(_meta: &std::fs::Metadata) -> u32 {
 /// manifest, then each file) is fetched over the reliable scheduled
 /// stream transport via [`MeshNode::transfer_fetch_chunk`] against the
 /// single known `source`. File fetches run with bounded concurrency
-/// (`concurrency`, or [`DEFAULT_FETCH_CONCURRENCY`] when 0).
+/// (`concurrency`, or what [`FetchDirOptions::concurrency`] says when 0).
 ///
 /// # Atomicity
 ///
@@ -876,6 +885,10 @@ async fn reconstruct_tree(
         options.concurrency
     };
     let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let small_sem = match options.concurrency {
+        0 => Arc::new(tokio::sync::Semaphore::new(SMALL_FETCH_CONCURRENCY)),
+        _ => Arc::clone(&sem),
+    };
     // Aggregate in-flight byte budget (permits = bytes). A small file
     // reserves its size; a large file reserves per chunk while each is in
     // flight (`fetch_blob_to_file`), so many small files run wide and a
@@ -904,7 +917,10 @@ async fn reconstruct_tree(
         // a large file reserves per chunk instead.
         let in_flight = in_flight_byte_permits(blob_ref.size(), budget);
         let node = node.clone();
-        let sem = sem.clone();
+        let sem = match blob_ref.size() {
+            0..=SMALL_FILE_BYTES => small_sem.clone(),
+            _ => sem.clone(),
+        };
         let byte_sem = byte_sem.clone();
         let mode = *mode;
         tasks.spawn(async move {
@@ -930,7 +946,13 @@ async fn reconstruct_tree(
                             "dir fetch: byte semaphore closed".into(),
                         ))
                     })?;
-                    let bytes = fetch_blob(&node, BlobSource::Holder(source), &blob_ref).await?;
+                    let bytes = match &blob_ref {
+                        // What it reserved is all it may bring.
+                        BlobRef::Small { hash, size, .. } => {
+                            fetch_chunk_with_retry(&node, source, *hash, Some(*size)).await?
+                        }
+                        _ => fetch_blob(&node, BlobSource::Holder(source), &blob_ref).await?,
+                    };
                     let len = bytes.len() as u64;
                     // Offload only large writes (T-3); small files write inline.
                     if len > BLOCKING_FS_THRESHOLD {
@@ -1597,6 +1619,60 @@ fn hex(hash: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Small files are fetched far more at a time than others, since only
+    /// the round trip limits them, unless the caller says how many.
+    #[tokio::test]
+    async fn small_files_are_fetched_more_at_a_time() {
+        use crate::adapter::net::{EntityKeypair, MeshNodeConfig};
+        let node = async || {
+            let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32]);
+            let node = MeshNode::new(EntityKeypair::generate(), config);
+            Arc::new(node.await.unwrap())
+        };
+        let (holder, fetcher) = (node().await, node().await);
+        let (id, addr, key) = (holder.node_id(), holder.local_addr(), *holder.public_key());
+        let (accepted, connected) = tokio::join!(
+            holder.accept(fetcher.node_id()),
+            fetcher.connect(addr, &key, id)
+        );
+        accepted.unwrap();
+        connected.unwrap();
+        let redex = Arc::new(crate::adapter::net::redex::Redex::new());
+        let engine = fetcher.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("f", redex)));
+        // The holder never answers, so every request stays open.
+        fetcher.block_peer(addr);
+
+        let entries = (0..200u8).map(|n| {
+            let size = if n < 100 { SMALL_FILE_BYTES } else { 100_000 };
+            let blob = BlobRef::small("mesh://x", [n; 32], size).encode();
+            DirEntry {
+                path: format!("{n}"),
+                kind: EntryKind::File { mode: 0, blob },
+            }
+        });
+        let manifest = DirManifest {
+            version: DIR_MANIFEST_VERSION,
+            entries: entries.collect(),
+        };
+        let both = SMALL_FETCH_CONCURRENCY + DEFAULT_FETCH_CONCURRENCY;
+        for (concurrency, expected) in [(0, both), (3, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let options = FetchDirOptions {
+                concurrency,
+                ..FetchDirOptions::default()
+            };
+            let fetch = reconstruct_tree(&fetcher, id, &manifest, dir.path(), options);
+            tokio::pin!(fetch);
+            let mut most = 0;
+            for _ in 0..50 {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(20), &mut fetch).await;
+                most = most.max(engine.list_pending().len());
+            }
+            assert_eq!(most, expected);
+        }
+    }
 
     /// A file over one chunk is stored under the reference its bytes have
     /// when chunked in one piece, and hashing a directory gives the reference
