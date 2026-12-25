@@ -7,8 +7,8 @@
 //!
 //! The only direct responder is [`MeshNode::accept`], which is
 //! ONE-SHOT: it returns after its first success and stops listening,
-//! and the post-`start()` dispatch loop drops unsolicited direct
-//! handshakes rather than answering them. So a responder that was
+//! and after that the node only repeats the `msg2` it already sent, to
+//! copies of the `msg1` it answered. So a responder that was
 //! merely slow to be scheduled consumes the FIRST `msg1` it finds
 //! buffered and answers exactly that one. An initiator that minted a
 //! fresh handshake for its current attempt has already discarded the
@@ -23,6 +23,9 @@
 //!
 //! # Properties under test
 //!
+//! - **A lost datagram costs a moment, not the connection.** `msg1` is
+//!   sent again within an attempt, and a lost `msg2` is said again: by the
+//!   started node, or by its next `accept()`.
 //! - **A missed first window is survivable.** A responder scheduled
 //!   after attempt 1's window closed still connects, and the resulting
 //!   session is real — signed announcements decrypt in both
@@ -552,4 +555,93 @@ async fn a_wrong_psk_initiator_is_reported_as_a_decrypt_failure_not_a_bare_timeo
         responder.responder_handshakes_drained() > 0,
         "the mismatched msg1 must have been read and drained",
     );
+}
+
+/// A link to `target` that loses the first `msg1` and the first `msg2`.
+/// Returns where the initiator finds `target`.
+async fn link_that_loses_each_first_handshake(
+    initiator: SocketAddr,
+    target: SocketAddr,
+) -> SocketAddr {
+    let bind = async || Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let (faces_initiator, faces_target) = (bind().await, bind().await);
+    let seen = faces_initiator.local_addr().unwrap();
+    for (from, to, dest) in [
+        (faces_initiator.clone(), faces_target.clone(), target),
+        (faces_target, faces_initiator, initiator),
+    ] {
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            let mut lost = false;
+            loop {
+                let Ok((n, _)) = from.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let handshake =
+                    NetHeader::from_bytes(&buf[..n]).is_some_and(|h| h.flags.is_handshake());
+                if handshake && !std::mem::replace(&mut lost, true) {
+                    continue;
+                }
+                let _ = to.send_to(&buf[..n], dest).await;
+            }
+        });
+    }
+    seen
+}
+
+/// One long attempt, so that only resending within it can connect in time.
+fn one_long_attempt() -> MeshNodeConfig {
+    test_config().with_handshake(1, Duration::from_secs(10))
+}
+
+/// `accept()` returned when it had sent its `msg2`, and nothing on the node
+/// answered after that: a lost `msg2` left the responder connected and the
+/// initiator failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_started_responder_says_a_lost_msg2_again() {
+    let a = build_node_with_config([0xA1; 32], one_long_attempt()).await;
+    let b = build_node_with_config([0xB1; 32], one_long_attempt()).await;
+    let a_seen = link_that_loses_each_first_handshake(b.local_addr(), a.local_addr()).await;
+    let accepting = {
+        let (a, b_id) = (a.clone(), b.node_id());
+        tokio::spawn(async move {
+            a.accept(b_id).await.expect("accept");
+            a.start();
+        })
+    };
+    let started = Instant::now();
+    b.connect(a_seen, a.public_key(), a.node_id())
+        .await
+        .expect("a lost msg1 and a lost msg2 are both repaired");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    accepting.await.unwrap();
+    b.start();
+    assert_session_is_real(&a, &b).await;
+}
+
+/// The same while the responder waits for its next peer and has not started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accept_for_the_next_peer_says_a_lost_msg2_again() {
+    let a = build_node_with_config([0xA2; 32], one_long_attempt()).await;
+    let b = build_node_with_config([0xB2; 32], one_long_attempt()).await;
+    let c = build_node_with_config([0xC2; 32], one_long_attempt()).await;
+    let a_seen = link_that_loses_each_first_handshake(b.local_addr(), a.local_addr()).await;
+    let accepting = {
+        let (a, b_id, c_id) = (a.clone(), b.node_id(), c.node_id());
+        tokio::spawn(async move {
+            a.accept(b_id).await.expect("accept b");
+            a.accept(c_id).await.expect("accept c");
+            a.start();
+        })
+    };
+    b.connect(a_seen, a.public_key(), a.node_id())
+        .await
+        .expect("answered by the accept for c");
+    c.connect(a.local_addr(), a.public_key(), a.node_id())
+        .await
+        .expect("c connects as usual");
+    accepting.await.unwrap();
+    b.start();
+    c.start();
+    assert_session_is_real(&a, &b).await;
 }
