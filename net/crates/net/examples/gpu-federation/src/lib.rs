@@ -9,10 +9,12 @@
 //! through as they are, or simulates it. Then the text is filler and prompt
 //! tokens are counted as words. Everything between is real either way.
 
+pub mod check;
 // The example's own module. `tests/` of the SDK drives the parts unused here.
 #[allow(dead_code)]
 #[path = "../../../sdk/examples/gpu_federation/federation.rs"]
 pub mod federation;
+pub mod load;
 pub mod nodes;
 pub mod server;
 pub mod wait;
