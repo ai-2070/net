@@ -312,6 +312,18 @@ pub mod wire {
         }
     }
 
+    /// Whether an encoded message carries what a source hands over at the
+    /// cutover: events, or a change of subscription.
+    pub(crate) fn hands_over(message: &[u8]) -> bool {
+        match message.first() {
+            Some(&MSG_SUBSCRIPTION_CHANGED) => true,
+            // The number of events follows the origin. Without any it is a
+            // message of the orchestrator.
+            Some(&MSG_BUFFERED_EVENTS) => message.get(9..13).is_some_and(|n| n != [0; 4]),
+            _ => false,
+        }
+    }
+
     /// The daemon an encoded message is about: every message has it right
     /// after its type.
     pub fn daemon_origin(message: &[u8]) -> Option<u64> {
@@ -1473,6 +1485,8 @@ struct MigrationRecord {
     repeated: bool,
     /// The source's final sequence, once it has reported it.
     final_through: Option<u64>,
+    /// How far the target has said it has replayed.
+    replayed: u64,
     /// Whether the target can replay events and join channels early (see
     /// `ReplayComplete`).
     replays: bool,
@@ -1501,6 +1515,7 @@ impl MigrationRecord {
             sent_at: now,
             repeated: false,
             final_through: None,
+            replayed: 0,
             replays: false,
             joins: false,
             ended: false,
@@ -1557,6 +1572,9 @@ pub struct MigrationListItem {
 
 /// How long a migration may go without progress before it fails, unless
 /// [`MigrationOrchestrator::set_progress_timeout`] says otherwise.
+///
+/// Each piece of the snapshot that is sent is progress, and so is each part of
+/// the source's final events that the target replays.
 pub const DEFAULT_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often the message a handed-over migration waits on is repeated.
@@ -1988,6 +2006,7 @@ impl MigrationOrchestrator {
             return Err(MigrationError::StateFailed(why));
         }
         record.sent_at = Instant::now();
+        record.replayed = replayed_seq;
 
         // Sanity-check the wire-shipped head against the wire-shipped
         // replayed_seq. A mismatch signals either a buggy target or a
@@ -2155,6 +2174,19 @@ impl MigrationOrchestrator {
             let mut record = entry.lock();
             if !record.handed_over() {
                 let _ = record.advance();
+            }
+        }
+    }
+
+    /// Note how far the target has replayed the source's final events. Each
+    /// further one is progress, and puts off the next repeat, which has the
+    /// source send all of them again.
+    pub(crate) fn final_events_replayed(&self, daemon_origin: u64, replayed_seq: u64) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            let mut record = entry.lock();
+            if record.handed_over() && replayed_seq > record.replayed && record.advance().is_ok() {
+                record.replayed = replayed_seq;
+                record.sent_at = Instant::now();
             }
         }
     }
