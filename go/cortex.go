@@ -364,12 +364,17 @@ func (f *RedexFile) Tail(ctx context.Context, fromSeq uint64) (<-chan RedexEvent
 	if err := cortexErrorFromCode(code); err != nil {
 		return nil, nil, err
 	}
+	if err := waitingStreams.enter(); err != nil {
+		C.net_redex_tail_free(cursor)
+		return nil, nil, err
+	}
 
 	events := make(chan RedexEvent, 16)
 	errs := make(chan error, 1)
 	go func() {
 		defer func() {
 			C.net_redex_tail_free(cursor)
+			waitingStreams.leave()
 			close(events)
 			close(errs)
 		}()
@@ -668,6 +673,11 @@ func (t *TasksAdapter) SnapshotAndWatch(
 		C.net_tasks_watch_free(cursor)
 		return nil, nil, nil, fmt.Errorf("decode snapshot: %w", err)
 	}
+	// The pump holds the place until it ends.
+	if err := waitingStreams.enter(); err != nil {
+		C.net_tasks_watch_free(cursor)
+		return nil, nil, nil, err
+	}
 	updates, errs := pumpTasksWatch(ctx, cursor)
 	return snapshot, updates, errs, nil
 }
@@ -678,6 +688,7 @@ func pumpTasksWatch(ctx context.Context, cursor *C.net_tasks_watch_t) (<-chan []
 	go func() {
 		defer func() {
 			C.net_tasks_watch_free(cursor)
+			waitingStreams.leave()
 			close(data)
 			close(errs)
 		}()
@@ -989,6 +1000,11 @@ func (m *MemoriesAdapter) SnapshotAndWatch(
 		C.net_memories_watch_free(cursor)
 		return nil, nil, nil, fmt.Errorf("decode snapshot: %w", err)
 	}
+	// The pump holds the place until it ends.
+	if err := waitingStreams.enter(); err != nil {
+		C.net_memories_watch_free(cursor)
+		return nil, nil, nil, err
+	}
 	updates, errs := pumpMemoriesWatch(ctx, cursor)
 	return snapshot, updates, errs, nil
 }
@@ -999,6 +1015,7 @@ func pumpMemoriesWatch(ctx context.Context, cursor *C.net_memories_watch_t) (<-c
 	go func() {
 		defer func() {
 			C.net_memories_watch_free(cursor)
+			waitingStreams.leave()
 			close(data)
 			close(errs)
 		}()
