@@ -10,6 +10,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
+use crate::adapter::net::compute::migration_source::HANDED_OVER_TTL;
 use crate::adapter::net::compute::migration_target::{RestoreContext, RestoredCopy, SnapshotId};
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
 use crate::adapter::net::compute::snapshot_proof::now_us;
@@ -1475,6 +1476,7 @@ impl MigrationSubprotocolHandler {
                 "migration given up: its orchestrator failed; the daemon goes on here",
             );
         }
+        self.source_handler.forget_handovers(HANDED_OVER_TTL);
         for daemon_origin in self.target_handler.abandon_orphans(ORPHAN_AGE) {
             tracing::warn!(
                 origin = format!("{daemon_origin:#x}"),
