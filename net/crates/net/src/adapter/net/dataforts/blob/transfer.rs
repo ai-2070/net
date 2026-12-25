@@ -167,7 +167,7 @@ const TRANSFER_MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Retry budget for an individual stream send under backpressure.
-const SEND_RETRIES: usize = 64;
+pub(crate) const SEND_RETRIES: usize = 64;
 
 /// Cap on how far ahead of the next-expected sequence the receiver will
 /// buffer out-of-order transfer packets. The sender can't have more than
