@@ -174,7 +174,7 @@ impl SiteFile {
     pub async fn join(&self, path: &Path, spec: SiteSpec, server: Server) -> Result<Site, Error> {
         let bind = format!("0.0.0.0:{}", self.port);
         let server = std::sync::Arc::new(server);
-        Site::join(&self.pass, &state(path)?, &bind, spec, server).await
+        Site::join(&self.pass, &state(path)?, &bind, spec, Some(server)).await
     }
 }
 

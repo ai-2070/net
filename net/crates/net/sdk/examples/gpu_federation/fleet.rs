@@ -8,17 +8,18 @@ use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use serde::{Deserialize, Serialize};
 
-use crate::federation::{Error, Federation, InferRequest, ModelSpec, SiteSpec};
+use crate::federation::{Error, Federation, InferRequest, Ingress, ModelSpec, SiteSpec};
 use net_sdk::sensing::DEFAULT_PROVIDER_START_WITHIN;
 
-const INGRESSES: usize = 3;
+pub const INGRESSES: usize = 3;
 /// How long the ingresses may take to see everything.
-const PATIENCE: Duration = Duration::from_secs(30);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 /// How long the cost of doing nothing is measured.
-const IDLE: Duration = Duration::from_secs(5);
+pub const IDLE: Duration = Duration::from_secs(5);
 /// Requests a second for each site.
-const RATE: usize = 5;
+pub const RATE: usize = 5;
 /// Half a second of work each.
 const TOKENS: u32 = 50;
 
@@ -42,10 +43,123 @@ impl Fleet {
             pool_per_model: false,
         })
     }
+
+    pub fn model_names(&self) -> Vec<&'static str> {
+        (0..self.models).map(|i| name("model", i)).collect()
+    }
+
+    /// Site number `index`, offering all of `models`.
+    pub fn site(&self, index: usize, models: &[&'static str]) -> SiteSpec {
+        SiteSpec {
+            name: name("site", index),
+            region: "",
+            partner: false,
+            pool_per_model: self.pool_per_model,
+            gpu: "H100",
+            slots: if self.pool_per_model { 4 } else { 16 },
+            tokens_per_sec: 100,
+            queue: 16,
+            ready_within: DEFAULT_PROVIDER_START_WITHIN,
+            models: models
+                .iter()
+                .map(|name| ModelSpec { name, cold: None })
+                .collect(),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        let pools = if self.pool_per_model {
+            "a pool per model"
+        } else {
+            "one pool per site"
+        };
+        format!("{} sites, {} models, {pools}", self.sites, self.models)
+    }
+}
+
+fn name(kind: &str, i: usize) -> &'static str {
+    Box::leak(format!("{kind}-{i:02}").into_boxed_str())
+}
+
+/// How the requests of one ingress went.
+#[derive(Serialize, Deserialize)]
+pub struct Answers {
+    /// How long each answer took to begin.
+    first: Vec<Duration>,
+    busy: usize,
+    failed: Vec<String>,
+}
+
+impl Answers {
+    pub fn print(all: Vec<Self>) {
+        let (mut first, mut busy, mut failed) = (Vec::new(), 0, Vec::new());
+        for answers in all {
+            first.extend(answers.first);
+            busy += answers.busy;
+            failed.extend(answers.failed);
+        }
+        first.sort();
+        let at = |percent: usize| {
+            let wait = first.get((first.len() * percent / 100).min(first.len().max(1) - 1));
+            wait.map_or(0, |wait| wait.as_millis())
+        };
+        println!(
+            "  first token   p50 {} ms, p95 {} ms, p99 {} ms; {} answered, {busy} refused, {} failed",
+            at(50),
+            at(95),
+            at(99),
+            first.len(),
+            failed.len()
+        );
+        if let Some(error) = failed.first() {
+            println!("  first failure {error}");
+        }
+    }
+}
+
+/// Send `requests` through `ingress`, one every `gap`.
+pub async fn drive(
+    ingress: &Ingress,
+    models: &[&str],
+    seed: u64,
+    requests: usize,
+    gap: Duration,
+) -> Answers {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut running = Vec::new();
+    for index in 0..requests {
+        // A few models get most of the requests.
+        let skewed = rng.random::<f64>().powi(3) * models.len() as f64;
+        let model = models[skewed as usize];
+        running.push(async move {
+            tokio::time::sleep(gap * index as u32).await;
+            let request = InferRequest {
+                tokens_in: 100,
+                tokens_out: TOKENS,
+                conversation: None,
+                body: None,
+            };
+            let answer = ingress.infer(model, &request, 3, Duration::from_millis(50));
+            answer.await.map(|outcome| outcome.first_token)
+        });
+    }
+    let mut answers = Answers {
+        first: Vec::new(),
+        busy: 0,
+        failed: Vec::new(),
+    };
+    for outcome in futures::future::join_all(running).await {
+        match outcome {
+            Ok(Some(wait)) => answers.first.push(wait),
+            Ok(None) => answers.busy += 1,
+            Err(error) => answers.failed.push(error.to_string()),
+        }
+    }
+    answers
 }
 
 /// Processor time this process has used, where `ps` can tell.
-fn cpu() -> f64 {
+pub fn cpu() -> f64 {
     let pid = std::process::id().to_string();
     let output = std::process::Command::new("ps")
         .args(["-o", "time=", "-p", &pid])
@@ -85,34 +199,13 @@ pub async fn run(
     seed: u64,
     seconds: u64,
 ) -> Result<(), Error> {
-    let name = |kind: &str, i: usize| -> &'static str {
-        Box::leak(format!("{kind}-{i:02}").into_boxed_str())
-    };
-    let models: Vec<&'static str> = (0..fleet.models).map(|i| name("model", i)).collect();
-    let site = |i| SiteSpec {
-        name: name("site", i),
-        region: "",
-        partner: false,
-        pool_per_model: fleet.pool_per_model,
-        gpu: "H100",
-        slots: if fleet.pool_per_model { 4 } else { 16 },
-        tokens_per_sec: 100,
-        queue: 16,
-        ready_within: DEFAULT_PROVIDER_START_WITHIN,
-        models: models
-            .iter()
-            .map(|name| ModelSpec { name, cold: None })
-            .collect(),
-    };
-    let pools = if fleet.pool_per_model {
-        "a pool per model"
-    } else {
-        "one pool per site"
-    };
-    println!("{} sites, {} models, {pools}", fleet.sites, fleet.models);
+    let models = fleet.model_names();
+    println!("{}", fleet.describe());
 
     let begun = Instant::now();
-    let sites = (0..fleet.sites).map(|i| (site(i), None)).collect();
+    let sites = (0..fleet.sites)
+        .map(|i| (fleet.site(i, &models), None))
+        .collect();
     let federation = Federation::assemble(sites, &["a", "b", "c"], apart, true).await?;
     federation.lose(loss);
     println!("  connected in  {:.1} s", begun.elapsed().as_secs_f64());
@@ -147,56 +240,15 @@ pub async fn run(
     tokio::time::sleep(IDLE).await;
     println!("  idle          {}", cost.since(&federation));
 
-    let federation = Arc::new(federation);
-    let mut rng = StdRng::seed_from_u64(seed);
     let cost = Cost::now(&federation);
-    let requests = RATE * fleet.sites * seconds as usize;
-    let gap = Duration::from_secs(seconds) / requests as u32;
-    let mut tick = tokio::time::interval(gap);
-    let mut running = Vec::new();
-    for index in 0..requests {
-        tick.tick().await;
-        // A few models get most of the requests.
-        let skewed = rng.random::<f64>().powi(3) * models.len() as f64;
-        let model = models[skewed as usize];
-        let federation = federation.clone();
-        running.push(tokio::spawn(async move {
-            let request = InferRequest {
-                tokens_in: 100,
-                tokens_out: TOKENS,
-                conversation: None,
-                body: None,
-            };
-            let ingress = &federation.ingresses[index % INGRESSES];
-            let answer = ingress.infer(model, &request, 3, Duration::from_millis(50));
-            answer.await.map(|outcome| outcome.first_token)
-        }));
-    }
-    let (mut first, mut busy, mut failed) = (Vec::new(), 0, Vec::new());
-    for request in running {
-        match request.await? {
-            Ok(Some(wait)) => first.push(wait),
-            Ok(None) => busy += 1,
-            Err(error) => failed.push(error.to_string()),
-        }
-    }
+    let requests = RATE * fleet.sites * seconds as usize / INGRESSES;
+    let gap = Duration::from_secs(seconds) / requests.max(1) as u32;
+    let ingresses = federation.ingresses.iter().enumerate();
+    let answers = ingresses
+        .map(|(index, ingress)| drive(ingress, &models, seed + index as u64, requests, gap));
+    let answers = futures::future::join_all(answers).await;
     println!("  loaded        {}", cost.since(&federation));
-    first.sort();
-    let at = |percent: usize| {
-        let wait = first.get((first.len() * percent / 100).min(first.len().max(1) - 1));
-        wait.map_or(0, |wait| wait.as_millis())
-    };
-    println!(
-        "  first token   p50 {} ms, p95 {} ms, p99 {} ms; {} answered, {busy} refused, {} failed",
-        at(50),
-        at(95),
-        at(99),
-        first.len(),
-        failed.len()
-    );
-    if let Some(error) = failed.first() {
-        println!("  first failure {error}");
-    }
+    Answers::print(answers);
     Ok(())
 }
 

@@ -741,6 +741,33 @@ async fn a_withdrawn_model_fails_no_request_and_can_return() {
     }
 }
 
+/// A site that is killed and comes back is judged by its new load at once, not
+/// at the next renewal of the ingress's subscriptions 15 s later.
+///
+/// RED against a new session that leaves the subscriptions as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_site_is_seen_again_at_once() {
+    let specs = vec![site("a", 1, 8), site("b", 1, 8)];
+    // The site returns at the far end of its link, as at a fixed address.
+    let apart = Duration::from_millis(10);
+    let mut federation = Federation::stand_up_apart(specs, &["far"], apart, true)
+        .await
+        .unwrap();
+    // 60 s of work, so not ready. It is gone after the restart.
+    federation.sites[0].occupy(MODEL, 6_000);
+    let (a, b) = (federation.sites[0].node_id(), federation.sites[1].node_id());
+    until_ranked(&federation, &[b]).await;
+
+    drop(federation.sites.remove(0));
+    let back = federation.bring_up(site("a", 1, 8)).await.unwrap();
+    assert_eq!(back.node_id(), a, "the same node");
+    let begun = Instant::now();
+    while !federation.ingresses[0].ranked(MODEL).unwrap().contains(&a) {
+        assert!(begun.elapsed() < Duration::from_secs(6), "still not seen");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// An ingress sees the load of every model at every site of a large fleet:
 /// more models than 64, and more pairs than 256, which were once the limits.
 #[tokio::test(flavor = "multi_thread")]
