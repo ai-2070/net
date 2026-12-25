@@ -44,7 +44,7 @@ use std::time::Instant;
 
 use lru::LruCache;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
 
 use super::file::RedexFile;
@@ -59,6 +59,7 @@ use super::replication_catchup::{
 };
 use super::replication_coordinator::{ChannelIdentity, CoordinatorError, ReplicationCoordinator};
 use super::replication_heartbeat::HeartbeatTracker;
+use super::replication_limits::NodeLimits;
 use super::replication_range::{serve_range, RangeOutcome, RangePull, RangeStep, Taken};
 use super::replication_step::{
     election_outcome, heartbeat_targets, tick, OutboundMessage, ReplicaRoleExt, TickInputs,
@@ -776,6 +777,8 @@ struct RuntimeState {
     /// Set for a tick that ran late: it may not take the leader's silence
     /// for a failure ([`judge_silence`]).
     hold_election: AtomicBool,
+    /// What this channel shares with the others of its node.
+    limits: Arc<NodeLimits>,
 }
 
 /// Ticks a channel must stay calm before its heartbeats go quiet
@@ -1034,11 +1037,26 @@ pub const RUNTIME_PRIORITY_INBOX_CAPACITY: usize = 128;
 /// `Redex` drop (e.g. holding a raw `ReplicationRuntimeHandle`
 /// past the dispatcher's owner) MUST call `cancel()` before
 /// dropping the dispatcher; otherwise the cycle leaks both.
+///
+/// The channel shares its node-wide limits with no other. Channels that
+/// [`Redex::open_file`](super::Redex::open_file) starts share them.
 pub fn spawn_replication_runtime(
     inputs: RuntimeInputs,
     coordinator: Arc<ReplicationCoordinator>,
     dispatcher: Arc<dyn ReplicationDispatcher>,
     budget: Arc<Mutex<BandwidthBudget>>,
+) -> ReplicationRuntimeHandle {
+    let limits = Arc::new(NodeLimits::new());
+    spawn_limited_replication_runtime(inputs, coordinator, dispatcher, budget, limits)
+}
+
+/// [`spawn_replication_runtime`], within limits shared with other channels.
+pub(super) fn spawn_limited_replication_runtime(
+    inputs: RuntimeInputs,
+    coordinator: Arc<ReplicationCoordinator>,
+    dispatcher: Arc<dyn ReplicationDispatcher>,
+    budget: Arc<Mutex<BandwidthBudget>>,
+    limits: Arc<NodeLimits>,
 ) -> ReplicationRuntimeHandle {
     let state = RuntimeState {
         tracker: Arc::new(Mutex::new(HeartbeatTracker::new(inputs.heartbeat_ms))),
@@ -1050,6 +1068,7 @@ pub fn spawn_replication_runtime(
         pull: Arc::new(Mutex::new(None)),
         quiet: Default::default(),
         hold_election: AtomicBool::new(false),
+        limits,
         placement: inputs.replica_resolver.as_ref().map(|_| PlacementState {
             set: Mutex::new(inputs.replica_set.clone()),
             set_since: Mutex::new(tokio::time::Instant::now()),
@@ -1101,6 +1120,8 @@ async fn run(
 
     let mut last_tick = tokio::time::Instant::now();
     let mut held = false;
+    // The place in the queue for a turn, kept from one round to the next.
+    let mut next_turn = None;
     loop {
         // `biased;` makes tokio::select poll branches top-to-
         // bottom rather than randomly. Priority lane is checked
@@ -1108,7 +1129,21 @@ async fn run(
         // heartbeat flood saturating the low-priority lane can't
         // starve SyncResponse / SyncNack / Shutdown — they ride
         // the priority lane and get drained ahead of the flood.
-        let retry_at = state.pull.lock().as_ref().map(|p| p.retry_at);
+        let (retry_at, queued) = match state.pull.lock().as_ref() {
+            Some(pull) => ((!pull.queued).then_some(pull.retry_at), pull.queued),
+            None => (None, false),
+        };
+        if !queued {
+            next_turn = None;
+        } else if next_turn.is_none() {
+            next_turn = Some(Box::pin(NodeLimits::turn(state.limits.turns())));
+        }
+        let turn = async {
+            match next_turn.as_mut() {
+                Some(turn) => turn.await,
+                None => std::future::pending().await,
+            }
+        };
         let pull_timer = async {
             match retry_at {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -1150,6 +1185,10 @@ async fn run(
                 held = silent && late && !held;
                 state.hold_election.store(held, AtomicOrdering::Release);
                 on_tick(&inputs, &coordinator, &dispatcher, &state).await;
+            }
+            turn = turn => {
+                next_turn = None;
+                on_turn(&inputs, &coordinator, &dispatcher, &state, turn).await;
             }
             _ = pull_timer => {
                 on_pull_timeout(&inputs, &coordinator, &dispatcher, &state).await;
@@ -1496,6 +1535,7 @@ async fn on_tick(
         pull,
         quiet,
         hold_election,
+        limits: _,
     } = state;
     let hold_election = hold_election.swap(false, AtomicOrdering::AcqRel);
     // Source `now` from tokio's clock so the silence-detection
@@ -1684,10 +1724,18 @@ async fn on_tick(
                 // chunk twice. One older than half a tick is taken for lost:
                 // this is what restarts a chain whose request or response
                 // was dropped, and it is the retry there was before.
-                if pull.lock().is_some() {
+                {
                     // A range pull has its own retry timer, and drops itself
-                    // once its leader is no longer followed.
-                    continue;
+                    // once its leader is no longer followed. One that waits
+                    // for a turn finds out only then, so it ends here.
+                    let mut slot = pull.lock();
+                    if slot
+                        .as_ref()
+                        .is_some_and(|p| p.leader == target || !p.queued)
+                    {
+                        continue;
+                    }
+                    *slot = None;
                 }
                 let sent = outstanding.lock().newest(target);
                 let in_flight = Duration::from_millis(inputs.heartbeat_ms / 2);
@@ -1879,7 +1927,7 @@ async fn continue_catchup(
         }
     };
     if pulling {
-        return request_range(inputs, dispatcher, state).await;
+        return next_window(inputs, dispatcher, state).await;
     }
     if !behind {
         return;
@@ -1918,6 +1966,7 @@ async fn on_inbound(
         pull,
         quiet: _,
         hold_election: _,
+        limits,
     } = state;
     // Peer-auth gate. Every inbound replication message must come
     // from a peer in the channel's configured replica_set; any
@@ -2070,13 +2119,16 @@ async fn on_inbound(
                     // (REPL-02).
                     let admitted = {
                         let mut bb = budget.lock();
-                        bb.try_consume_response(
-                            byte_estimate,
-                            msg.class,
-                            resp.events.len() == 1,
-                            tokio::time::Instant::now().into_std(),
-                            inputs.background_fraction,
-                        )
+                        let (class, fraction) = (msg.class, inputs.background_fraction);
+                        let now = tokio::time::Instant::now().into_std();
+                        let single = resp.events.len() == 1;
+                        let bytes = byte_estimate;
+                        let within = bb.try_consume_response(bytes, class, single, now, fraction);
+                        let all = within && limits.admit(from, bytes, class, single, now, fraction);
+                        if within && !all {
+                            bb.refund(bytes);
+                        }
+                        all
                     };
                     if !admitted {
                         let nack = SyncNack {
@@ -2142,6 +2194,7 @@ async fn on_inbound(
                             let mut bb = budget.lock();
                             bb.refund(byte_estimate);
                         }
+                        limits.refund(from, byte_estimate);
                         tracing::trace!(from = from, error = ?e, "replication: SyncResponse send failed");
                     }
                 }
@@ -2297,6 +2350,7 @@ async fn on_inbound(
                     let wait = Duration::from_millis(inputs.heartbeat_ms / 4);
                     if let Some(p) = slot.as_mut() {
                         p.retry_at = tokio::time::Instant::now() + wait;
+                        p.turn = None;
                         p.refused();
                     }
                 } else if ours {
@@ -2704,6 +2758,57 @@ async fn start_pull(
     let digest = inputs.file.chain_digest_before(tail_seq);
     let pull = RangePull::new(leader, u64::from_le_bytes(id), tail_seq, digest, now);
     *state.pull.lock() = Some(pull);
+    next_window(inputs, dispatcher, state).await;
+}
+
+/// Go on with the pull once it has a turn: now if one is free, else when
+/// [`on_turn`] brings it. The turn it had goes to whoever has waited longest,
+/// so channels that are behind advance a window at a time, all of them.
+async fn next_window(
+    inputs: &RuntimeInputs,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+) {
+    {
+        let mut slot = state.pull.lock();
+        let Some(pull) = slot.as_mut() else {
+            return;
+        };
+        pull.turn = None;
+        pull.turn = state.limits.try_turn();
+        pull.queued = pull.turn.is_none();
+        if pull.queued {
+            return;
+        }
+    }
+    request_range(inputs, dispatcher, state).await;
+}
+
+/// A turn came for the pull that waited for one.
+async fn on_turn(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    turn: OwnedSemaphorePermit,
+) {
+    let Some(leader) = state.pull.lock().as_ref().map(|p| p.leader) else {
+        return;
+    };
+    let following = follows(coordinator, state, leader);
+    {
+        let mut slot = state.pull.lock();
+        let Some(pull) = slot
+            .as_mut()
+            .filter(|p| following && p.base_seq == inputs.file.next_seq())
+        else {
+            // The next tick starts over, if there is still something to fetch.
+            *slot = None;
+            return;
+        };
+        pull.turn = Some(turn);
+        pull.queued = false;
+    }
     request_range(inputs, dispatcher, state).await;
 }
 
@@ -2759,9 +2864,14 @@ async fn on_pull_timeout(
         *state.pull.lock() = None;
         return;
     }
-    let again = state.pull.lock().as_mut().is_some_and(RangePull::stalled);
+    // Without a turn the leader had refused, which is not a stall.
+    let again = state
+        .pull
+        .lock()
+        .as_mut()
+        .is_some_and(|p| p.turn.is_none() || p.stalled());
     if again {
-        request_range(inputs, dispatcher, state).await;
+        next_window(inputs, dispatcher, state).await;
     } else {
         *state.pull.lock() = None;
         let now = tokio::time::Instant::now().into_std();
@@ -2804,11 +2914,15 @@ async fn on_range_part(
                 return;
             }
             RangeStep::Gap => None,
-            RangeStep::WindowDone => Some((pull.base_seq, pull.prev_digest, pull.take_events())),
+            RangeStep::WindowDone => {
+                pull.turn = None;
+                Some((pull.base_seq, pull.prev_digest, pull.take_events()))
+            }
         }
     };
     match window {
-        None | Some((_, _, Taken::Partial)) => request_range(inputs, dispatcher, state).await,
+        None => request_range(inputs, dispatcher, state).await,
+        Some((_, _, Taken::Partial)) => next_window(inputs, dispatcher, state).await,
         Some((_, _, Taken::Nothing)) => *state.pull.lock() = None,
         Some((_, _, Taken::Malformed)) => {
             *state.pull.lock() = None;
@@ -2878,9 +2992,14 @@ async fn on_range_request(
                 let bytes: u64 = parts.iter().map(|p| p.bytes.len() as u64).sum();
                 let now = tokio::time::Instant::now().into_std();
                 let mut budget = state.budget.lock();
-                if budget.try_consume_with_class(bytes, msg.class, now, fraction) {
+                let within = budget.try_consume_with_class(bytes, msg.class, now, fraction);
+                let limits = &state.limits;
+                if within && limits.admit(from, bytes, msg.class, false, now, fraction) {
                     Ok((parts, bytes))
                 } else {
+                    if within {
+                        budget.refund(bytes);
+                    }
                     Err(refuse(SyncNackError::Backpressure, 0, String::new()))
                 }
             }
@@ -2901,6 +3020,7 @@ async fn on_range_request(
         if let Err(e) = dispatcher.send_range_part(from, part).await {
             // Give back what did not go out; the replica asks again.
             state.budget.lock().refund(unsent);
+            state.limits.refund(from, unsent);
             tracing::trace!(from = from, error = ?e, "replication: range part send failed");
             return;
         }
@@ -3386,6 +3506,7 @@ mod tests {
             pull: Arc::new(Mutex::new(None)),
             quiet: Default::default(),
             hold_election: AtomicBool::new(false),
+            limits: Arc::new(NodeLimits::new()),
         }
     }
 
@@ -4216,6 +4337,7 @@ mod tests {
                 pull: Arc::new(Mutex::new(None)),
                 quiet: Default::default(),
                 hold_election: AtomicBool::new(false),
+                limits: Arc::new(NodeLimits::new()),
             },
             event,
         )
@@ -4261,6 +4383,7 @@ mod tests {
                     pull: Arc::new(Mutex::new(None)),
                     quiet: Default::default(),
                     hold_election: AtomicBool::new(false),
+                    limits: Arc::new(NodeLimits::new()),
                 },
                 event,
             )
@@ -5200,6 +5323,7 @@ mod tests {
                 pull: Arc::new(Mutex::new(None)),
                 quiet: Default::default(),
                 hold_election: AtomicBool::new(false),
+                limits: Arc::new(NodeLimits::new()),
             },
             event,
         )
@@ -5281,6 +5405,7 @@ mod tests {
                 pull: Arc::new(Mutex::new(None)),
                 quiet: Default::default(),
                 hold_election: AtomicBool::new(false),
+                limits: Arc::new(NodeLimits::new()),
             },
             event,
         )
@@ -5831,6 +5956,15 @@ mod tests {
         leader_file: RedexFile,
         link: impl Fn() -> LossyLink,
     ) -> (RedexFile, [Arc<LossyLink>; 2]) {
+        linked_pair_within(leader_file, link, Arc::new(NodeLimits::new()))
+    }
+
+    /// [`linked_pair`], under limits that other pairs may share.
+    fn linked_pair_within(
+        leader_file: RedexFile,
+        link: impl Fn() -> LossyLink,
+        limits: Arc<NodeLimits>,
+    ) -> (RedexFile, [Arc<LossyLink>; 2]) {
         let replica_file = build_file_for_tests();
         let start = |me: NodeId, file: RedexFile| {
             let mut inputs = build_inputs(me, vec![0x10, 0x20], 100);
@@ -5842,8 +5976,13 @@ mod tests {
             let (coordinator, _registry) = build_coordinator(me, vec![0x10, 0x20]);
             let link = Arc::new(LossyLink { me, ..link() });
             inputs.quiet_when_idle = link.quiet;
-            let handle =
-                spawn_replication_runtime(inputs, coordinator, link.clone(), build_budget());
+            let handle = spawn_limited_replication_runtime(
+                inputs,
+                coordinator,
+                link.clone(),
+                build_budget(),
+                limits.clone(),
+            );
             (link, Arc::new(handle))
         };
         let (replica, replica_handle) = start(0x10, replica_file.clone());
@@ -5955,6 +6094,47 @@ mod tests {
         for link in links {
             assert!(link.range_messages.load(AtomicOrdering::Relaxed) > 4);
         }
+    }
+
+    /// Audit issue 176. Channels that fall behind together take turns: with
+    /// none free nothing is asked for, and with one free they all finish, on
+    /// a link that loses packets too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn channels_that_catch_up_together_take_turns() {
+        let limits = Arc::new(NodeLimits::with(1, u64::MAX));
+        let taken = limits.try_turn().unwrap();
+        let pairs: Vec<_> = (0..4)
+            .map(|_| {
+                let leader_file = build_file_for_tests();
+                for i in 0..60u8 {
+                    leader_file.append(&vec![i; 20_000]).unwrap();
+                }
+                let link = || LossyLink {
+                    lose_every: 50,
+                    ..Default::default()
+                };
+                linked_pair_within(leader_file, link, limits.clone())
+            })
+            .collect();
+        let asked = || -> usize {
+            let sent = |l: &Arc<LossyLink>| l.range_messages.load(AtomicOrdering::Relaxed);
+            pairs.iter().flat_map(|(_, links)| links).map(sent).sum()
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(asked(), 0, "every channel waits");
+        drop(taken);
+        for (file, _) in &pairs {
+            wait_for_tail(file, 60).await;
+        }
+        assert!(asked() > 0);
+        // The last window's turn is back.
+        for _ in 0..100 {
+            if limits.try_turn().is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("a turn was not given back");
     }
 
     /// A range reply is cut to the bandwidth budget. Whole windows used to go

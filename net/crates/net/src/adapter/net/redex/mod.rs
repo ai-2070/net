@@ -37,6 +37,7 @@ mod replication_config;
 mod replication_coordinator;
 mod replication_election;
 mod replication_heartbeat;
+mod replication_limits;
 mod replication_metrics;
 mod replication_placement;
 mod replication_range;

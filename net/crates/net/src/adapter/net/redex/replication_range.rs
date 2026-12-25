@@ -25,6 +25,7 @@ use std::collections::btree_map::{BTreeMap, Entry};
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
 use super::file::RedexFile;
@@ -213,8 +214,14 @@ pub(super) struct RangePull {
     pub(super) prefix_digest: Option<u64>,
     /// The leader's chain digest below `base_seq`.
     pub(super) prev_digest: Option<u64>,
-    /// When to ask again if nothing more arrives.
+    /// When to ask again if nothing more arrives, or if the leader refused.
     pub(super) retry_at: Instant,
+    /// This channel's share of what the node may have in flight at once
+    /// (`NodeLimits`). Held while a window is outstanding.
+    pub(super) turn: Option<OwnedSemaphorePermit>,
+    /// Waiting for a turn. Nothing is asked for until it comes, and
+    /// `retry_at` means nothing.
+    pub(super) queued: bool,
     /// Stream bytes from offset 0, without gaps.
     contiguous: BytesMut,
     /// Parts past a gap, by offset.
@@ -248,6 +255,8 @@ impl RangePull {
             prefix_digest,
             prev_digest: None,
             retry_at: now,
+            turn: None,
+            queued: false,
             contiguous: BytesMut::new(),
             ahead: BTreeMap::new(),
             window_start: 0,

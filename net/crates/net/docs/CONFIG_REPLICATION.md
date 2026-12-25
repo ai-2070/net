@@ -248,6 +248,12 @@ The denominator is currently a 1 Gbps placeholder; the
 proximity-graph throughput probe wires the measured peak in a
 follow-up.
 
+The channels of one manager also share two limits, which are not
+configurable: a leader sends one peer at most that 1 Gbps in total, and a
+replica asks for at most eight 256 KiB windows at once, which its channels
+take in turn. A thousand channels that fall behind together therefore catch
+up at the pace the socket can take, not all at once.
+
 ### `quiet_when_idle: bool`
 
 Let the channel's heartbeats go quiet while nothing changes. Default `false`.

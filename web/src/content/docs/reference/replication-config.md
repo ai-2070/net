@@ -138,6 +138,8 @@ The bandwidth budget is a token bucket; leaders reject `SyncRequest`s with `Sync
 
 The denominator is currently a 1 Gbps placeholder; the proximity-graph throughput probe wires the measured peak in a follow-up.
 
+The channels of one manager also share two limits, which are not configurable: a leader sends one peer at most that 1 Gbps in total, and a replica asks for at most eight 256 KiB windows at once, which its channels take in turn. A thousand channels that fall behind together therefore catch up at the pace the socket can take, not all at once.
+
 ### `default_bandwidth_class: BandwidthClass`
 
 The per-channel default class the runtime stamps on every emitted `SyncRequest`, unless the caller overrides it explicitly.

@@ -25,9 +25,10 @@ use super::replication::{ChannelId, ReplicaRole};
 use super::replication_budget::BandwidthBudget;
 use super::replication_config::PlacementStrategy;
 use super::replication_coordinator::{ChannelIdentity, ReplicationCoordinator};
+use super::replication_limits::{NodeLimits, LINK_BYTES_PER_S};
 use super::replication_metrics::{ReplicationMetricsRegistry, ReplicationMetricsSnapshot};
 use super::replication_router::RedexReplicationRouter;
-use super::replication_runtime::{spawn_replication_runtime, RuntimeInputs};
+use super::replication_runtime::{spawn_limited_replication_runtime, RuntimeInputs};
 use crate::adapter::net::MeshNode;
 
 #[cfg(feature = "redex-disk")]
@@ -49,6 +50,8 @@ struct ReplicationWiring {
     mesh: Arc<MeshNode>,
     router: Arc<RedexReplicationRouter>,
     metrics: Arc<ReplicationMetricsRegistry>,
+    /// What this manager's channels may do together.
+    limits: Arc<NodeLimits>,
 }
 
 /// The chain-tag sink a channel's coordinator uses.
@@ -353,6 +356,7 @@ impl Redex {
             mesh,
             router,
             metrics,
+            limits: Arc::new(NodeLimits::new()),
         }));
     }
 
@@ -867,16 +871,15 @@ impl Redex {
         let background_fraction = cfg.background_fraction;
         // TODO(plan-§6): wire the measured NIC peak from the
         // proximity-graph throughput probe here. Until that
-        // lands, use a 1 Gbps placeholder (125_000_000 B/s).
+        // lands, use a 1 Gbps placeholder (`LINK_BYTES_PER_S`).
         // The fraction arm of `BandwidthBudget::new` scales
         // this down. Operators with >1 Gbps links will see
         // under-utilization when budget_fraction approaches
         // 1.0 until this constant is replaced with the
         // measurement.
-        const NIC_PEAK_BYTES_PER_S: u64 = 125_000_000;
         let budget = Arc::new(Mutex::new(BandwidthBudget::new(
             budget_fraction,
-            NIC_PEAK_BYTES_PER_S,
+            LINK_BYTES_PER_S,
             Instant::now(),
         )));
 
@@ -942,11 +945,12 @@ impl Redex {
             quiet_when_idle,
         };
 
-        let handle = Arc::new(spawn_replication_runtime(
+        let handle = Arc::new(spawn_limited_replication_runtime(
             inputs,
             coordinator,
             wiring.mesh.clone() as Arc<dyn super::ReplicationDispatcher>,
             budget,
+            wiring.limits.clone(),
         ));
 
         // Register on the router; if a prior handle was registered
