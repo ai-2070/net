@@ -10,7 +10,6 @@ use std::time::Duration;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
-use crate::adapter::net::compute::daemon::{DaemonError, MeshDaemon};
 use crate::adapter::net::compute::large_log::{read_entry, FinalLog};
 use crate::adapter::net::compute::large_moves::{
     Expected, FetchOrder, Move, KEEP_FOR_RETRY, PROGRESS_INTERVAL,
@@ -21,10 +20,10 @@ use crate::adapter::net::compute::migration_target::{RestoreContext, RestoredCop
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
 use crate::adapter::net::compute::snapshot_proof::now_us;
 use crate::adapter::net::compute::{
-    Handover, MigrationCheck, MigrationError, MigrationMessage, MigrationOrchestrator,
-    MigrationPhase, MigrationSourceHandler, MigrationTargetHandler, MoveEntry, ProofCheck,
-    SnapshotProof, SnapshotReassembler, SnapshotRef, SubscriptionBinding, SubscriptionChange,
-    MAX_SNAPSHOT_AGE, MAX_SNAPSHOT_CHUNK_SIZE, MAX_SNAPSHOT_SIZE,
+    DaemonError, Handover, MeshDaemon, MigrationCheck, MigrationError, MigrationMessage,
+    MigrationOrchestrator, MigrationPhase, MigrationSourceHandler, MigrationTargetHandler,
+    MoveEntry, ProofCheck, SnapshotProof, SnapshotReassembler, SnapshotRef, SubscriptionBinding,
+    SubscriptionChange, MAX_SNAPSHOT_AGE, MAX_SNAPSHOT_CHUNK_SIZE, MAX_SNAPSHOT_SIZE,
 };
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::snapshot::StateSnapshot;
@@ -1787,8 +1786,6 @@ impl MigrationSubprotocolHandler {
         proof: Option<&SnapshotProof>,
         orchestrator_node: u64,
     ) -> Result<(), crate::adapter::net::compute::MigrationFailureReason> {
-        use crate::adapter::net::compute::MigrationFailureReason as Reason;
-
         let refused = refused::<()>;
         let named = || {
             self.target_handler
