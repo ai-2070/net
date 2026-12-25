@@ -113,7 +113,7 @@ const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 /// receiver NACK.
 const RETRANSMIT_TICK: Duration = Duration::from_millis(25);
 
-/// How often pending unary calls are checked against their sessions
+/// How often calls are checked against their sessions
 /// ([`MeshNode::spawn_rpc_pending_loop`]), so the longest a call without a
 /// deadline outlives the session it was sent on.
 #[cfg(feature = "cortex")]
@@ -3474,6 +3474,8 @@ struct DispatchCtx {
     /// `MeshNode`.
     #[cfg(feature = "cortex")]
     rpc_client_pending: Arc<crate::adapter::net::cortex::RpcClientPending>,
+    #[cfg(feature = "cortex")]
+    rpc_public_streams: Arc<super::cortex::rpc::PublicStreamCalls>,
     sensing_counters: Arc<sensing::SensingCounters>,
     /// SI-2a: over-cap refusal tally. See the matching field on
     /// `MeshNode`.
@@ -15103,6 +15105,10 @@ pub struct MeshNode {
     /// awaiting future.
     #[cfg(feature = "cortex")]
     rpc_client_pending: Arc<crate::adapter::net::cortex::RpcClientPending>,
+    /// The public streaming calls this node is serving, ended when their
+    /// caller's session is.
+    #[cfg(feature = "cortex")]
+    rpc_public_streams: Arc<super::cortex::rpc::PublicStreamCalls>,
     /// Node-wide logical response pumps ([`Self::LARGE_RESPONSE_PUMP_SLOTS`]
     /// of them), with no fragment queue.
     #[cfg(feature = "cortex")]
@@ -18063,6 +18069,8 @@ impl MeshNode {
             rpc_registration_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(feature = "cortex")]
             rpc_client_pending: Arc::new(crate::adapter::net::cortex::RpcClientPending::new()),
+            #[cfg(feature = "cortex")]
+            rpc_public_streams: Arc::default(),
             #[cfg(feature = "cortex")]
             rpc_large_response_slots: Arc::new(tokio::sync::Semaphore::new(
                 Self::LARGE_RESPONSE_PUMP_SLOTS,
@@ -24884,12 +24892,20 @@ impl MeshNode {
         self.service_descriptions.get(service)
     }
 
-    /// End every unary call whose session is no longer live, or whose caller
-    /// is gone.
+    /// End every call whose session is no longer live, and every unary call
+    /// whose caller is gone.
     #[cfg(feature = "cortex")]
-    fn retire_dead_unary_calls(&self) {
+    fn retire_dead_calls(&self) {
         self.rpc_client_pending
             .retire_unary(|node, session| self.rpc_session_is_live(node, session));
+        self.rpc_client_pending
+            .fail_lost_sessions(|node, session| self.rpc_session_is_live(node, session));
+    }
+
+    /// Where the public streaming calls this node serves are recorded.
+    #[cfg(feature = "cortex")]
+    pub(super) fn rpc_public_streams(&self) -> Arc<super::cortex::rpc::PublicStreamCalls> {
+        Arc::clone(&self.rpc_public_streams)
     }
 
     /// Topology epoch this node evaluates subnet authority against.
@@ -32474,6 +32490,8 @@ impl MeshNode {
             sensing_counters: self.sensing_counters.clone(),
             #[cfg(feature = "cortex")]
             rpc_client_pending: self.rpc_client_pending.clone(),
+            #[cfg(feature = "cortex")]
+            rpc_public_streams: self.rpc_public_streams.clone(),
             sensing_over_cap: self.sensing_over_cap.clone(),
             oversized_announcement_drops: self.oversized_announcement_drops.clone(),
             sensing_local_root: self.sensing_local_root,
@@ -36874,6 +36892,12 @@ impl MeshNode {
                 if let Some(from_node) = Self::rpc_session_peer(session, ctx) {
                     ctx.rpc_client_pending
                         .fail_stream(from_node, reset.stream_id);
+                    // Likewise the requests, and the CANCELs among them.
+                    ctx.rpc_public_streams.retire_stream(
+                        from_node,
+                        session.session_id(),
+                        reset.stream_id,
+                    );
                 }
                 // **NR6:** the reset ends that stream's RECEIVE
                 // lifetime, so its partial fragment groups end with
@@ -38873,9 +38897,10 @@ impl MeshNode {
         })
     }
 
-    /// End unary calls whose session has gone, every
-    /// [`RPC_PENDING_CHECK_INTERVAL`]. One pass over the pending calls for
-    /// the node, where each call used to arm a timer of its own.
+    /// End calls whose session has gone, every
+    /// [`RPC_PENDING_CHECK_INTERVAL`]: the ones this node made, and the public
+    /// streaming ones it serves. One pass over them for the node, not a timer
+    /// for each.
     ///
     /// Also ends every call to a peer that has said nothing for three
     /// heartbeats: a dead host sends no reset, and a stream's caller would
@@ -38883,7 +38908,12 @@ impl MeshNode {
     #[cfg(feature = "cortex")]
     fn spawn_rpc_pending_loop(&self) -> JoinHandle<()> {
         let pending = self.rpc_client_pending.clone();
+        let public_streams = self.rpc_public_streams.clone();
         let quiet_after = self.session_rotation_defer_window();
+        // What a WebRTC peer is evicted after. A UDP peer's session is kept
+        // ten times as long, in case the path heals, but its calls have ended
+        // on its own side by then (`quiet_after`).
+        let caller_gone_after = self.config.session_timeout.saturating_mul(3);
         let peers = self.peers.clone();
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
@@ -38899,6 +38929,15 @@ impl MeshNode {
                 }
                 pending
                     .retire_unary(|node, session| Self::holds_live_session(&peers, node, session));
+                pending.fail_lost_sessions(|node, session| {
+                    Self::holds_live_session(&peers, node, session)
+                });
+                public_streams.retire_lost(|peer, session| {
+                    Self::holds_live_session(&peers, peer, session)
+                        && peers
+                            .get(&peer)
+                            .is_some_and(|peer| peer.session.heard_within(caller_gone_after))
+                });
                 pending.fail_quiet(|node| {
                     !peers
                         .get(&node)
@@ -61554,10 +61593,10 @@ impl Adapter for MeshNode {
         #[cfg(feature = "cortex")]
         super::cortex::rpc::org_registry_retire_all(self.protected_call_registry_key);
         // The flag is up, so no session counts as live any more: every
-        // unary call still waiting ends here. One registered after this pass
+        // call still waiting ends here. A unary one registered after this pass
         // sees the flag itself.
         #[cfg(feature = "cortex")]
-        self.retire_dead_unary_calls();
+        self.retire_dead_calls();
         self.shutdown_notify.notify_waiters();
         self.router.stop();
 

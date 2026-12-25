@@ -3828,6 +3828,110 @@ impl ProtectedStreamOwners {
     }
 }
 
+/// A node's running PUBLIC streaming calls, so that one whose caller is gone
+/// ends. Nothing else would end it: with the session gone no CANCEL can come,
+/// a caller that set no deadline leaves none to expire, and the handler waits
+/// for input, for credit or for queue space that never arrives.
+///
+/// Protected calls are ended by the [`ProtectedCallRegistry`].
+#[derive(Default)]
+pub(crate) struct PublicStreamCalls {
+    next: std::sync::atomic::AtomicU64,
+    calls: Mutex<HashMap<u64, PublicStreamCall>>,
+}
+
+struct PublicStreamCall {
+    peer: u64,
+    session: u64,
+    request_stream: u64,
+    retire: Arc<StreamRetireSignal>,
+}
+
+impl PublicStreamCalls {
+    /// End every call whose caller's session `is_live(peer, session)` says is
+    /// gone.
+    pub(crate) fn retire_lost(&self, is_live: impl Fn(u64, u64) -> bool) {
+        // Collected first: `is_live` reads the peer table, and a call that
+        // ends takes this lock.
+        let calls: Vec<_> = self
+            .calls
+            .lock()
+            .values()
+            .map(|call| (call.peer, call.session, Arc::clone(&call.retire)))
+            .collect();
+        for (peer, session, retire) in calls {
+            if !is_live(peer, session) {
+                retire.fire(StreamTerminalReason::SessionReplaced);
+            }
+        }
+    }
+
+    /// End every call `peer` made over `request_stream` of `session`. The peer
+    /// gave up on frames it sent there and has ended all of these calls
+    /// itself; the CANCEL that said so may be among the frames.
+    pub(crate) fn retire_stream(&self, peer: u64, session: u64, request_stream: u64) {
+        for call in self.calls.lock().values() {
+            if (call.peer, call.session, call.request_stream) == (peer, session, request_stream) {
+                call.retire.fire(StreamTerminalReason::SessionReplaced);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.calls.lock().len()
+    }
+}
+
+/// Where one service's fold records its public streaming calls.
+#[derive(Clone)]
+pub(crate) struct PublicStreamOwner {
+    calls: Arc<PublicStreamCalls>,
+    request_stream: u64,
+}
+
+impl PublicStreamOwner {
+    /// `request_stream` is the stream callers send this service's requests on.
+    pub(crate) fn new(calls: Arc<PublicStreamCalls>, request_stream: u64) -> Self {
+        Self {
+            calls,
+            request_stream,
+        }
+    }
+
+    fn watch(&self, peer: u64, session: u64) -> PublicStreamWatch {
+        let id = self.calls.next.fetch_add(1, Ordering::Relaxed);
+        let retire = Arc::new(StreamRetireSignal::new());
+        self.calls.calls.lock().insert(
+            id,
+            PublicStreamCall {
+                peer,
+                session,
+                request_stream: self.request_stream,
+                retire: Arc::clone(&retire),
+            },
+        );
+        PublicStreamWatch {
+            calls: Arc::clone(&self.calls),
+            id,
+            retire,
+        }
+    }
+}
+
+/// One call's place in [`PublicStreamCalls`], given up when it is dropped.
+struct PublicStreamWatch {
+    calls: Arc<PublicStreamCalls>,
+    id: u64,
+    retire: Arc<StreamRetireSignal>,
+}
+
+impl Drop for PublicStreamWatch {
+    fn drop(&mut self) {
+        self.calls.calls.lock().remove(&self.id);
+    }
+}
+
 /// The fold-owned per-call state the supervisor removes at completion —
 /// the 1.3 form of §2.4's single removal point (the exact-incarnation
 /// registry of contract 3 lands in slice 1.4; the four-part key does the
@@ -3849,6 +3953,8 @@ struct StreamCallRegistration {
     /// gone at the same boundary as every other per-call map. `None` on
     /// the server-streaming fold (no request direction).
     senders: Option<RequestChunkSenders>,
+    /// Ends a PUBLIC call whose caller is gone. `None` for a protected one.
+    _public_watch: Option<PublicStreamWatch>,
 }
 
 impl StreamCallRegistration {
@@ -6369,8 +6475,9 @@ fn supervised_handler_result(
 /// `deadline` is `(monotonic end, expiry reason)` — `Timeout` for a
 /// §2.1 `Deadline` bound, `CredentialExpired` for the `Credential`
 /// clamp. `retire`/`gate` are `Some` for PROTECTED records (the §2.2
-/// supervisor contract) and `None` for public calls, whose documented
-/// behavior is preserved apart from the shared Q3 repairs (C6 nonzero
+/// supervisor contract). A public call has no `gate`, and its `retire`
+/// fires only when its caller is gone ([`PublicStreamCalls`]); its documented
+/// behavior is otherwise preserved apart from the shared Q3 repairs (C6 nonzero
 /// `deadline_ns` enforcement, C7 `Timeout` classification — the latter
 /// rides `cancel_wins == false` + the `Timeout` reason). `cancel_wins`
 /// keeps the PUBLIC fold's documented CANCEL-wins terminal override;
@@ -6932,6 +7039,9 @@ pub struct RpcServerStreamingFold {
     /// `streaming_chunks_emitted_total` from the pump task on
     /// every chunk.
     metrics: Option<Arc<crate::adapter::net::mesh_rpc_metrics::ServiceMetricsAtomic>>,
+    /// Where this fold's public calls are recorded, so that one whose caller
+    /// is gone ends. `None` in tests that drive a fold without a mesh.
+    public_calls: Option<PublicStreamOwner>,
 }
 
 impl RpcServerStreamingFold {
@@ -6953,7 +7063,14 @@ impl RpcServerStreamingFold {
             flow_control: Arc::new(Mutex::new(HashMap::new())),
             protected_calls: ProtectedStreamOwners::new(),
             metrics: None,
+            public_calls: None,
         }
+    }
+
+    /// Record public calls with the node, which ends one whose caller is gone.
+    pub(crate) fn with_public_calls(mut self, owner: PublicStreamOwner) -> Self {
+        self.public_calls = Some(owner);
+        self
     }
 
     /// Attach a per-service metrics handle. Hooks the spawned
@@ -7177,6 +7294,7 @@ impl RpcServerStreamingFold {
                 protected: self.protected_calls.clone(),
                 registry: call_ref,
                 senders: None,
+                _public_watch: None,
             },
         ));
         Ok(call)
@@ -7347,7 +7465,8 @@ impl RpcServerStreamingFold {
                 // enforced (C6) with a `Timeout` terminal (C7);
                 // `deadline_ns == 0` keeps meaning "no deadline"; the
                 // documented CANCEL-wins terminal override is preserved;
-                // and there is no §2.2 retire signal / producer gate —
+                // there is no producer gate, and the retire signal fires
+                // only when the caller is gone (`PublicStreamCalls`) —
                 // public calls retain their documented outstanding-call
                 // and lossy-sink behavior (Q3 / C9).
                 let deadline = (deadline_ns != 0).then(|| {
@@ -7361,13 +7480,17 @@ impl RpcServerStreamingFold {
                         StreamTerminalReason::Timeout,
                     )
                 });
+                let public_watch = self
+                    .public_calls
+                    .as_ref()
+                    .map(|owner| owner.watch(from_node, self.session_id));
                 tokio::spawn(run_stream_call_supervisor(
                     Arc::new(Mutex::new(StreamCallRecord::new_server_streaming())),
                     SupervisedHandler::ServerStreaming(handler, ctx),
                     metrics,
                     flow_sem,
                     None,
-                    None,
+                    public_watch.as_ref().map(|w| Arc::clone(&w.retire)),
                     deadline,
                     true,
                     emit,
@@ -7379,6 +7502,7 @@ impl RpcServerStreamingFold {
                         protected: self.protected_calls.clone(),
                         registry: None,
                         senders: None,
+                        _public_watch: public_watch,
                     },
                 ));
             }
@@ -7742,6 +7866,9 @@ pub struct RpcStreamingRequestFold {
     /// would gain request-side counters (e.g.
     /// `streaming_request_chunks_dropped_total`) in a follow-up.
     metrics: Option<Arc<crate::adapter::net::mesh_rpc_metrics::ServiceMetricsAtomic>>,
+    /// Where this fold's public calls are recorded, so that one whose caller
+    /// is gone ends. `None` in tests that drive a fold without a mesh.
+    public_calls: Option<PublicStreamOwner>,
 }
 
 impl RpcStreamingRequestFold {
@@ -7762,7 +7889,14 @@ impl RpcStreamingRequestFold {
             senders: Arc::new(Mutex::new(HashMap::new())),
             protected_calls: ProtectedStreamOwners::new(),
             metrics: None,
+            public_calls: None,
         }
+    }
+
+    /// Record public calls with the node, which ends one whose caller is gone.
+    pub(crate) fn with_public_calls(mut self, owner: PublicStreamOwner) -> Self {
+        self.public_calls = Some(owner);
+        self
     }
 
     /// Attach the request-direction grant emitter. Hands every
@@ -8027,6 +8161,10 @@ impl RpcStreamingRequestFold {
                 let cancel_probe = cancellation.clone();
                 let cancel_for_deadline = cancellation.clone();
                 let metrics = self.metrics.clone();
+                let public_watch = self
+                    .public_calls
+                    .as_ref()
+                    .map(|owner| owner.watch(from_node, self.session_id));
                 tokio::spawn(async move {
                     if let Some(m) = metrics.as_ref() {
                         m.handler_invocations_total
@@ -8051,44 +8189,64 @@ impl RpcStreamingRequestFold {
                     // cancel signal from a caller CANCEL (which keeps
                     // its documented CANCEL-wins override).
                     let mut deadline_expired: Option<String> = None;
-                    let outcome = if deadline_ns > 0 {
-                        let now_ns = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos() as u64)
-                            .unwrap_or(0);
-                        let remaining = deadline_ns.saturating_sub(now_ns);
-                        if remaining == 0 {
-                            if !cancel_for_deadline.is_cancelled() {
-                                deadline_expired = Some(
+                    let mut caller_gone: Option<StreamTerminalReason> = None;
+                    let run = async {
+                        if deadline_ns > 0 {
+                            let now_ns = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos() as u64)
+                                .unwrap_or(0);
+                            let remaining = deadline_ns.saturating_sub(now_ns);
+                            if remaining == 0 {
+                                if !cancel_for_deadline.is_cancelled() {
+                                    deadline_expired = Some(
+                                        "handler deadline_ns already expired at spawn".to_string(),
+                                    );
+                                }
+                                cancel_for_deadline.cancel();
+                                Ok(Err(RpcHandlerError::Internal(
                                     "handler deadline_ns already expired at spawn".to_string(),
-                                );
-                            }
-                            cancel_for_deadline.cancel();
-                            Ok(Err(RpcHandlerError::Internal(
-                                "handler deadline_ns already expired at spawn".to_string(),
-                            )))
-                        } else {
-                            match tokio::time::timeout(
-                                std::time::Duration::from_nanos(remaining),
-                                call_fut,
-                            )
-                            .await
-                            {
-                                Ok(o) => o,
-                                Err(_) => {
-                                    if !cancel_for_deadline.is_cancelled() {
-                                        deadline_expired =
-                                            Some("handler deadline_ns exceeded".to_string());
+                                )))
+                            } else {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_nanos(remaining),
+                                    call_fut,
+                                )
+                                .await
+                                {
+                                    Ok(o) => o,
+                                    Err(_) => {
+                                        if !cancel_for_deadline.is_cancelled() {
+                                            deadline_expired =
+                                                Some("handler deadline_ns exceeded".to_string());
+                                        }
+                                        cancel_for_deadline.cancel();
+                                        Ok(Err(RpcHandlerError::Internal(
+                                            "handler deadline_ns exceeded".to_string(),
+                                        )))
                                     }
-                                    cancel_for_deadline.cancel();
-                                    Ok(Err(RpcHandlerError::Internal(
-                                        "handler deadline_ns exceeded".to_string(),
-                                    )))
                                 }
                             }
+                        } else {
+                            call_fut.await
                         }
-                    } else {
-                        call_fut.await
+                    };
+                    let gone = async {
+                        match public_watch.as_ref() {
+                            Some(watch) => watch.retire.wait().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let outcome = tokio::select! {
+                        biased;
+                        reason = gone => {
+                            caller_gone = Some(reason);
+                            cancel_probe.cancel();
+                            Ok(Err(RpcHandlerError::Internal(
+                                "the caller's session is gone".to_string(),
+                            )))
+                        }
+                        outcome = run => outcome,
                     };
                     if let Some(m) = metrics.as_ref() {
                         m.handler_in_flight
@@ -8104,7 +8262,9 @@ impl RpcStreamingRequestFold {
                     // handler's terminal with Cancelled. C7 (Q3): a
                     // deadline expiry that no caller CANCEL preceded is
                     // typed `Timeout`.
-                    let terminal = if let Some(message) = deadline_expired {
+                    let terminal = if let Some(reason) = caller_gone {
+                        stream_terminal_payload(&reason)
+                    } else if let Some(message) = deadline_expired {
                         RpcResponsePayload {
                             status: RpcStatus::Timeout,
                             headers: vec![],
@@ -8324,6 +8484,7 @@ impl RpcStreamingRequestFold {
                     protected: self.protected_calls.clone(),
                     registry: Some(ref_for_call.clone()),
                     senders: Some(self.senders.clone()),
+                    _public_watch: None,
                 },
                 armed: true,
             });
@@ -8455,6 +8616,7 @@ impl RpcStreamingRequestFold {
                 protected: self.protected_calls.clone(),
                 registry: call_ref,
                 senders: Some(self.senders.clone()),
+                _public_watch: None,
             },
         ));
         // S2R (F-S2R-2): ownership transferred to the supervisor — its
@@ -8531,6 +8693,9 @@ pub struct RpcDuplexFold {
     /// `ServeHandle::drop` retires exactly these (Q3).
     protected_calls: ProtectedStreamOwners,
     metrics: Option<Arc<crate::adapter::net::mesh_rpc_metrics::ServiceMetricsAtomic>>,
+    /// Where this fold's public calls are recorded, so that one whose caller
+    /// is gone ends. `None` in tests that drive a fold without a mesh.
+    public_calls: Option<PublicStreamOwner>,
 }
 
 impl RpcDuplexFold {
@@ -8549,7 +8714,14 @@ impl RpcDuplexFold {
             flow_control: Arc::new(Mutex::new(HashMap::new())),
             protected_calls: ProtectedStreamOwners::new(),
             metrics: None,
+            public_calls: None,
         }
+    }
+
+    /// Record public calls with the node, which ends one whose caller is gone.
+    pub(crate) fn with_public_calls(mut self, owner: PublicStreamOwner) -> Self {
+        self.public_calls = Some(owner);
+        self
     }
 
     /// Attach the request-direction grant emitter. See
@@ -8815,8 +8987,8 @@ impl RpcDuplexFold {
                 // parked on credit the caller never sends. Public policy is
                 // the SS fold's: a nonzero `deadline_ns` is enforced (C6)
                 // with a `Timeout` terminal (C7), `0` means no deadline, a
-                // caller CANCEL wins, and there is no retire signal or
-                // producer gate. The supervisor's completion removes every
+                // caller CANCEL wins, there is no producer gate, and the
+                // retire signal fires only when the caller is gone. The supervisor's completion removes every
                 // per-call map entry, the response window included (RPC-08).
                 let deadline = (deadline_ns != 0).then(|| {
                     let now_ns = std::time::SystemTime::now()
@@ -8829,13 +9001,17 @@ impl RpcDuplexFold {
                         StreamTerminalReason::Timeout,
                     )
                 });
+                let public_watch = self
+                    .public_calls
+                    .as_ref()
+                    .map(|owner| owner.watch(from_node, self.session_id));
                 tokio::spawn(run_stream_call_supervisor(
                     Arc::new(Mutex::new(StreamCallRecord::new_duplex())),
                     SupervisedHandler::Duplex(self.handler.clone(), ctx, request_stream),
                     self.metrics.clone(),
                     flow_sem,
                     None,
-                    None,
+                    public_watch.as_ref().map(|w| Arc::clone(&w.retire)),
                     deadline,
                     true,
                     self.emit.clone(),
@@ -8847,6 +9023,7 @@ impl RpcDuplexFold {
                         protected: self.protected_calls.clone(),
                         registry: None,
                         senders: Some(self.senders.clone()),
+                        _public_watch: public_watch,
                     },
                 ));
             }
@@ -9044,6 +9221,7 @@ impl RpcDuplexFold {
                     protected: self.protected_calls.clone(),
                     registry: Some(ref_for_call.clone()),
                     senders: Some(self.senders.clone()),
+                    _public_watch: None,
                 },
                 armed: true,
             });
@@ -9170,6 +9348,7 @@ impl RpcDuplexFold {
                 protected: self.protected_calls.clone(),
                 registry: call_ref,
                 senders: Some(self.senders.clone()),
+                _public_watch: None,
             },
         ));
         // S2R (F-S2R-2): ownership transferred to the supervisor — its
@@ -9337,7 +9516,8 @@ fn has_marker(resp: &RpcResponsePayload, marker: &str) -> bool {
 }
 
 /// `true` when `resp` says the connection lost the call
-/// ([`RpcClientPending::fail_stream`], [`RpcClientPending::fail_quiet`]).
+/// ([`RpcClientPending::fail_stream`], [`RpcClientPending::fail_quiet`],
+/// [`RpcClientPending::fail_lost_sessions`]).
 pub(crate) fn is_connection_lost(resp: &RpcResponsePayload) -> bool {
     has_marker(resp, CONNECTION_LOST_MARKER)
 }
@@ -9427,9 +9607,18 @@ pub struct RpcClientPending {
     /// (loopback tests + paths with no session).
     senders: dashmap::DashMap<u64, (super::super::behavior::placement::NodeId, PendingEntry)>,
     fragment_bytes: Arc<std::sync::atomic::AtomicUsize>,
-    /// `(request stream, reply stream)` of each call, for
-    /// [`Self::fail_stream`]. An entry can outlive its call for a while.
-    streams: dashmap::DashMap<u64, (u64, u64)>,
+    /// What each call rides, for [`Self::fail_stream`] and
+    /// [`Self::fail_lost_sessions`]. An entry can outlive its call for a
+    /// while.
+    streams: dashmap::DashMap<u64, CallStreams>,
+}
+
+/// The streams a call's frames ride, and the session those streams are on.
+struct CallStreams {
+    request: u64,
+    reply: u64,
+    /// `None` when there was no session to send on.
+    session: Option<u64>,
 }
 
 /// How many entries of ended calls [`RpcClientPending::streams`] may keep
@@ -9450,13 +9639,26 @@ impl RpcClientPending {
         }
     }
 
-    /// Record which streams `call_id`'s frames ride. Call it after registering
-    /// the call and before sending the request.
-    pub(crate) fn bind_streams(&self, call_id: u64, request: u64, reply: u64) {
+    /// Record which streams `call_id`'s frames ride, on which session. Call it
+    /// after registering the call and before sending the request.
+    pub(crate) fn bind_streams(
+        &self,
+        call_id: u64,
+        request: u64,
+        reply: u64,
+        session: Option<u64>,
+    ) {
         if self.streams.len() >= 2 * self.senders.len() + ENDED_STREAMS_KEPT {
             self.streams.retain(|id, _| self.senders.contains_key(id));
         }
-        self.streams.insert(call_id, (request, reply));
+        self.streams.insert(
+            call_id,
+            CallStreams {
+                request,
+                reply,
+                session,
+            },
+        );
     }
 
     /// End every call to `node` that rides `stream_id`: frames on it were
@@ -9466,10 +9668,7 @@ impl RpcClientPending {
         let calls: Vec<u64> = self
             .streams
             .iter()
-            .filter(|entry| {
-                let (request, reply) = *entry.value();
-                request == stream_id || reply == stream_id
-            })
+            .filter(|entry| entry.value().request == stream_id || entry.value().reply == stream_id)
             .map(|entry| *entry.key())
             .collect();
         for call_id in calls {
@@ -9493,6 +9692,33 @@ impl RpcClientPending {
             };
             if is_quiet(node) {
                 self.lose(call_id, node, "the provider stopped answering");
+            }
+        }
+    }
+
+    /// End every streaming call whose session `is_live(node, session)` says is
+    /// gone. The provider files a call under the session it arrived on, so
+    /// after a replacement neither side's frames reach the other's call, and a
+    /// provider that restarted never knew of it. A caller that waits for the
+    /// next item, or in `finish` without a deadline, would wait forever.
+    ///
+    /// Unary calls have [`Self::retire_unary`].
+    pub(crate) fn fail_lost_sessions(&self, is_live: impl Fn(u64, u64) -> bool) {
+        // Collected first, as in `fail_quiet`.
+        let calls: Vec<(u64, Option<u64>)> = self
+            .streams
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().session))
+            .collect();
+        for (call_id, session) in calls {
+            let Some(node) = self.senders.get(&call_id).and_then(|entry| {
+                let (node, call) = entry.value();
+                (!matches!(call, PendingEntry::Unary { .. })).then_some(*node)
+            }) else {
+                continue;
+            };
+            if !session.is_some_and(|session| is_live(node, session)) {
+                self.lose(call_id, node, "the session the call was opened on is gone");
             }
         }
     }
@@ -11195,6 +11421,7 @@ mod tests {
             protected: ProtectedStreamOwners::new(),
             registry: None,
             senders: None,
+            _public_watch: None,
         };
         (record, flow_sem, gate, registration)
     }
@@ -12901,6 +13128,7 @@ mod tests {
             protected: ProtectedStreamOwners::new(),
             registry: None,
             senders: None,
+            _public_watch: None,
         };
         registration.complete_owning(Some(&own));
         assert!(flow_control.lock().contains_key(&key));
@@ -13600,6 +13828,70 @@ mod tests {
             entry: RedexEntry::new_heap(0, 0, buf.len() as u32, 0, 0),
             payload: bytes::Bytes::from(buf),
         }
+    }
+
+    /// A streaming call does not outlive the session it was opened on, though
+    /// its provider is heard from on a new one: neither side's frames reach
+    /// the other's call any more. Failure-mode audit issue 116.
+    #[test]
+    fn a_replaced_session_ends_the_streaming_calls_opened_on_it() {
+        const PROVIDER: u64 = 0x42;
+        const OLD: u64 = 1;
+        const NEW: u64 = 2;
+        let pending = RpcClientPending::new();
+        let mut download = pending.register_streaming(1, PROVIDER);
+        pending.bind_streams(1, 10, 11, Some(OLD));
+        let (mut duplex, _grants, sending) = pending.register_duplex_latched(2, PROVIDER);
+        pending.bind_streams(2, 10, 11, Some(OLD));
+        let (mut upload, _grants2, _) = pending.register_client_streaming_latched(3, PROVIDER);
+        pending.bind_streams(3, 10, 11, Some(OLD));
+        let mut successor = pending.register_streaming(4, PROVIDER);
+        pending.bind_streams(4, 10, 11, Some(NEW));
+
+        pending.fail_lost_sessions(|node, session| node == PROVIDER && session == OLD);
+        assert!(download.try_recv().is_err(), "its session is live");
+        assert!(matches!(
+            successor.try_recv(),
+            Ok(StreamItem::Error(resp)) if is_connection_lost(&resp)
+        ));
+
+        pending.fail_lost_sessions(|node, session| node == PROVIDER && session == NEW);
+        for stream in [&mut download, &mut duplex] {
+            assert!(matches!(
+                stream.try_recv(),
+                Ok(StreamItem::Error(resp)) if is_connection_lost(&resp)
+            ));
+        }
+        assert!(sending.get().is_some_and(is_connection_lost));
+        assert!(is_connection_lost(&upload.try_recv().expect("terminal")));
+        assert_eq!(pending.retained_for_test(), (0, 0));
+    }
+
+    /// A public call ends when its caller's session does, or when the caller
+    /// gave up on the stream that carried its frames, and only then. Failure-
+    /// mode audit issue 117.
+    #[test]
+    fn public_streams_end_with_their_session_or_request_stream() {
+        let calls = Arc::new(PublicStreamCalls::default());
+        let echo = PublicStreamOwner::new(Arc::clone(&calls), 10);
+        let other = PublicStreamOwner::new(Arc::clone(&calls), 20);
+        let gone = echo.watch(1, 100);
+        let reset = echo.watch(2, 200);
+        let other_service = other.watch(2, 200);
+        calls.retire_lost(|peer, session| (peer, session) == (2, 200));
+        calls.retire_stream(2, 200, 10);
+        assert_eq!(
+            gone.retire.taken(),
+            Some(StreamTerminalReason::SessionReplaced)
+        );
+        assert_eq!(
+            reset.retire.taken(),
+            Some(StreamTerminalReason::SessionReplaced)
+        );
+        assert_eq!(other_service.retire.taken(), None);
+        assert_eq!(calls.len(), 3);
+        drop((gone, reset, other_service));
+        assert_eq!(calls.len(), 0);
     }
 
     /// Happy path: register a call, drive the matching RESPONSE

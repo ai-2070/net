@@ -42,7 +42,8 @@ use super::single_flight::Turn;
 use super::tx_progress::RetryPacer;
 use crate::adapter::net::cancel_registry::CancelLease;
 use crate::adapter::net::cortex::rpc::{
-    ProtectedStreamOwners, RequestCallLiveness, StreamSendTerminal, StreamTerminalReason,
+    ProtectedStreamOwners, PublicStreamOwner, RequestCallLiveness, StreamSendTerminal,
+    StreamTerminalReason,
 };
 use crate::adapter::net::cortex::{
     build_trace_headers, encode_request_grant, encode_rpc_route, encode_stream_grant,
@@ -2434,6 +2435,9 @@ pub struct RpcStream {
     /// The call's deadline in Unix nanoseconds; 0 when it has none. Bounds
     /// a grant's wait for a full request-stream window.
     deadline_ns: u64,
+    /// Ends the stream at the call's deadline on this side: the provider
+    /// enforces it too, but may be unable to say so.
+    expiry: Option<StreamExpiry>,
     inner: tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
     /// Set true once we've yielded the terminal item (or an
     /// error). Subsequent polls return `None`.
@@ -2706,6 +2710,24 @@ fn classify_stream_terminal(resp: RpcResponsePayload, elapsed_ms: u64) -> RpcErr
     }
 }
 
+/// A streaming call's own deadline timer.
+type StreamExpiry = std::pin::Pin<Box<tokio::time::Sleep>>;
+
+fn stream_expiry(deadline: Option<Instant>) -> Option<StreamExpiry> {
+    deadline.map(|at| Box::pin(tokio::time::sleep_until(at.into())))
+}
+
+/// Ready once the deadline has passed; pending forever without one.
+fn poll_expiry(
+    expiry: &mut Option<StreamExpiry>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<()> {
+    match expiry {
+        Some(timer) => std::future::Future::poll(timer.as_mut(), cx),
+        None => std::task::Poll::Pending,
+    }
+}
+
 impl futures::Stream for RpcStream {
     type Item = Result<Bytes, RpcError>;
 
@@ -2764,7 +2786,14 @@ impl futures::Stream for RpcStream {
                 self.done = true;
                 std::task::Poll::Ready(None)
             }
-            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Pending => {
+                std::task::ready!(poll_expiry(&mut self.expiry, cx));
+                self.done = true;
+                self.observer.latch_timeout();
+                std::task::Poll::Ready(Some(Err(RpcError::Timeout {
+                    elapsed_ms: self.observer.elapsed_ms(),
+                })))
+            }
         }
     }
 }
@@ -3828,6 +3857,8 @@ impl Drop for DuplexSink {
 pub struct DuplexStream {
     inner: Arc<DuplexInner>,
     chunks_rx: tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
+    /// See [`RpcStream::expiry`].
+    expiry: Option<StreamExpiry>,
     done: bool,
     /// The response window (`CallOptions::stream_window_initial`), or
     /// `None` when the response side is not flow-controlled. This half
@@ -3917,7 +3948,16 @@ impl futures::Stream for DuplexStream {
                 self.done = true;
                 std::task::Poll::Ready(None)
             }
-            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Pending => {
+                std::task::ready!(poll_expiry(&mut self.expiry, cx));
+                // `clean_close` stays false: the provider's call may be
+                // running, and is owed the CANCEL that Drop sends.
+                self.done = true;
+                self.inner.observer.latch_timeout();
+                std::task::Poll::Ready(Some(Err(RpcError::Timeout {
+                    elapsed_ms: self.inner.observer.elapsed_ms(),
+                })))
+            }
         }
     }
 }
@@ -6807,6 +6847,10 @@ impl MeshNode {
         let metrics_for_bridge = Arc::clone(&metrics_handle);
         let fold = Arc::new(Mutex::new(
             RpcServerStreamingFold::new(handler as Arc<dyn RpcStreamingHandler>, emit)
+                .with_public_calls(PublicStreamOwner::new(
+                    self.rpc_public_streams(),
+                    MeshNode::publish_stream_id(&ChannelId::new(request_channel.clone())),
+                ))
                 .with_metrics(metrics_handle),
         ));
         // Q3/C9 (org-streaming §2.2): `ServeHandle::drop` retires this
@@ -7329,6 +7373,10 @@ impl MeshNode {
         let fold = Arc::new(Mutex::new(
             RpcStreamingRequestFold::new(handler as Arc<dyn RpcClientStreamingHandler>, emit_resp)
                 .with_grant_emitter(emit_grant)
+                .with_public_calls(PublicStreamOwner::new(
+                    self.rpc_public_streams(),
+                    MeshNode::publish_stream_id(&ChannelId::new(request_channel.clone())),
+                ))
                 .with_metrics(metrics_handle),
         ));
         let _ = grant_live.set(fold.lock().call_liveness());
@@ -7648,7 +7696,12 @@ impl MeshNode {
         let pending = self.rpc_client_pending();
         let (terminal_rx, grant_rx, send_terminal) =
             pending.register_client_streaming_latched(call_id, target_node_id);
-        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
+        pending.bind_streams(
+            call_id,
+            route.request_stream_id,
+            route.reply_stream_id,
+            self.peer_session_id(target_node_id),
+        );
 
         // Build the header set + flags we'll queue for the initial
         // REQUEST (deferred to the first send / finish).
@@ -7982,6 +8035,10 @@ impl MeshNode {
         let fold = Arc::new(Mutex::new(
             RpcDuplexFold::new(handler as Arc<dyn RpcDuplexHandler>, emit_resp)
                 .with_grant_emitter(emit_grant)
+                .with_public_calls(PublicStreamOwner::new(
+                    self.rpc_public_streams(),
+                    MeshNode::publish_stream_id(&ChannelId::new(request_channel.clone())),
+                ))
                 .with_metrics(metrics_handle),
         ));
         let _ = grant_live.set(fold.lock().call_liveness());
@@ -8302,7 +8359,12 @@ impl MeshNode {
         let pending = self.rpc_client_pending();
         let (chunks_rx, grant_rx, send_terminal) =
             pending.register_duplex_latched(call_id, target_node_id);
-        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
+        pending.bind_streams(
+            call_id,
+            route.request_stream_id,
+            route.reply_stream_id,
+            self.peer_session_id(target_node_id),
+        );
 
         let mut initial_flags = FLAG_RPC_CLIENT_STREAMING_REQUEST | FLAG_RPC_STREAMING_RESPONSE;
         let mut initial_headers: Vec<(String, Vec<u8>)> = Vec::new();
@@ -8372,6 +8434,7 @@ impl MeshNode {
         let stream = DuplexStream {
             inner,
             chunks_rx,
+            expiry: stream_expiry(opts.deadline),
             done: false,
             stream_window: Some(stream_window),
             grant_pending: 0,
@@ -8440,7 +8503,12 @@ impl MeshNode {
         // gate rejects RESPONSE frames whose from_node doesn't
         // match, so a leaked call_id alone can't spoof a reply.
         let rx = pending.register_streaming(call_id, target_node_id);
-        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
+        pending.bind_streams(
+            call_id,
+            route.request_stream_id,
+            route.reply_stream_id,
+            self.peer_session_id(target_node_id),
+        );
 
         // Build the REQUEST: STREAMING_RESPONSE flag plus optional
         // trace-context headers / propagate-trace flag, same as
@@ -8540,6 +8608,7 @@ impl MeshNode {
             self_origin,
             call_id,
             deadline_ns: opts.deadline.map(instant_to_unix_nanos).unwrap_or(0),
+            expiry: stream_expiry(opts.deadline),
             inner: rx,
             done: false,
             stream_window: Some(opts.stream_window()),
@@ -9331,7 +9400,12 @@ impl MeshNode {
                     reason: "RPC target session retired before dispatch".into(),
                 })?;
         let rx = pending.register_large(call_id, target_node_id, expected_session);
-        pending.bind_streams(call_id, route.request_stream_id, route.reply_stream_id);
+        pending.bind_streams(
+            call_id,
+            route.request_stream_id,
+            route.reply_stream_id,
+            Some(expected_session),
+        );
 
         // Install the RAII cleanup IMMEDIATELY after registration and
         // BEFORE the publish await below (review finding 1): a future
@@ -9462,7 +9536,7 @@ impl MeshNode {
 
         // The pending entry owns all incomplete fragments, and is retired on
         // session turnover even when the caller chose no deadline: by the
-        // node's pass over every pending call (`retire_dead_unary_calls`).
+        // node's pass over every pending call (`retire_dead_calls`).
         // Checked once here because the last such pass, at shutdown, may
         // have run before this entry existed.
         if !self.rpc_session_is_live(target_node_id, expected_session) {
