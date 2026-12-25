@@ -50,7 +50,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant as UpgradeInstant;
 
 use super::crypto::{handshake_prologue, CryptoError, NoiseHandshake, SessionKeys, StaticKeypair};
-use super::failure::{FailureDetector, FailureDetectorConfig, NodeStatus};
+use super::failure::{FailureDetector, FailureDetectorConfig, NodeStatus, PeerFailureEvent};
 use super::identity::{
     decode_identity_proof, encode_identity_proof, proof_transcript, verify_proof, EntityError,
     EntityId, EntityKeypair, IdentityChallengeStore, IdentityProofMsg, IdentityProofReject,
@@ -8118,15 +8118,22 @@ fn route_withdraw_damp_admit(
     fresh
 }
 
+/// Withdrawals one packet carries at most. The receiver counts each against
+/// [`MAX_INFLIGHT_ROUTE_WITHDRAW_CASCADES`], so one packet alone does not
+/// exceed that.
+const MAX_WITHDRAWALS_PER_PACKET: usize = MAX_INFLIGHT_ROUTE_WITHDRAW_CASCADES;
+
 /// RT-5 (REALTIME_ROUTING_AND_DISCOVERY_PLAN): flood a poison-reverse
-/// [`RouteWithdrawal`] — "`dest` is unreachable via ME" — to every
-/// connected peer except `dest` itself and `exclude` (split horizon
-/// toward the peer we learned the loss from). Damper-gated on
-/// `(dest, exclude)`; a suppressed flood returns early.
+/// [`RouteWithdrawal`] — "`dest` is unreachable via ME" — for each of
+/// `dests`, together, to every connected peer except `dests` themselves,
+/// `exclude` (split horizon toward the peer we learned the loss from) and
+/// the peers in `failed`, which would not get it. Damper-gated on
+/// `(dest, exclude)`; a flood with every destination suppressed returns
+/// early.
 ///
 /// Free `async` function so both entry points share one implementation:
-/// the failure-detector `on_failure` closure (which runs before `Self`
-/// exists in `MeshNode::new`) fires it via [`spawn_route_withdrawal_flood`]
+/// the failure-detector callback (which runs before `Self`
+/// exists in `MeshNode::new`) fires it
 /// on a detached task, while the dispatch-path cascade `await`s it
 /// DIRECTLY inside its in-flight-capped task so the AEAD-build + send
 /// work is counted against the cap instead of escaping into an untracked
@@ -8138,11 +8145,13 @@ async fn run_route_withdrawal_flood(
     sink: PeerSink,
     peers: Arc<DashMap<u64, PeerInfo>>,
     partition_filter: PartitionFilter,
-    dest: u64,
+    failed: HashSet<u64>,
+    mut dests: Vec<u64>,
     exclude: Option<u64>,
 ) {
     let now = std::time::Instant::now();
-    if !route_withdraw_damp_admit(&damper, (dest, exclude), now) {
+    dests.retain(|dest| route_withdraw_damp_admit(&damper, (*dest, exclude), now));
+    if dests.is_empty() {
         return;
     }
     // Opportunistic bound: the damper only grows with distinct
@@ -8153,12 +8162,12 @@ async fn run_route_withdrawal_flood(
     }
 
     // Snapshot targets (Arc clones only) — cheap even at high peer
-    // counts. The withdrawal's own `seq` is authored once here so
+    // counts. Each withdrawal's own `seq` is authored once here so
     // every peer sees the same value (per-dest ordering gate input).
     let mut targets: Vec<(PeerAddr, Arc<NetSession>)> = Vec::new();
     for entry in peers.iter() {
         let peer_id = *entry.key();
-        if peer_id == dest || Some(peer_id) == exclude {
+        if failed.contains(&peer_id) || dests.contains(&peer_id) || Some(peer_id) == exclude {
             continue;
         }
         let addr = entry.value().addr();
@@ -8170,54 +8179,37 @@ async fn run_route_withdrawal_flood(
     if targets.is_empty() {
         return;
     }
-    let payload = RouteWithdrawal {
-        dest,
-        seq: seq_counter.fetch_add(1, Ordering::Relaxed),
-    }
-    .to_bytes();
+    let events: Vec<Bytes> = dests
+        .iter()
+        .map(|&dest| {
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+            Bytes::copy_from_slice(&RouteWithdrawal { dest, seq }.to_bytes())
+        })
+        .collect();
     let stream_id = SUBPROTOCOL_ROUTE_WITHDRAW as u64;
-    let events = [Bytes::copy_from_slice(&payload)];
     for (addr, session) in targets {
-        let debit =
-            outbound_subprotocol_tx_seq(&session, stream_id, SUBPROTOCOL_ROUTE_WITHDRAW, &events);
-        let packet = {
-            let mut builder = session.thread_local_pool().get();
-            builder.build_subprotocol(
+        for events in events.chunks(MAX_WITHDRAWALS_PER_PACKET) {
+            let debit = outbound_subprotocol_tx_seq(
+                &session,
                 stream_id,
-                debit.seq(),
-                &events,
-                PacketFlags::NONE,
                 SUBPROTOCOL_ROUTE_WITHDRAW,
-            )
-        };
-        if sink.send(&packet, addr).await.is_ok() {
-            debit.commit();
+                events,
+            );
+            let packet = {
+                let mut builder = session.thread_local_pool().get();
+                builder.build_subprotocol(
+                    stream_id,
+                    debit.seq(),
+                    events,
+                    PacketFlags::NONE,
+                    SUBPROTOCOL_ROUTE_WITHDRAW,
+                )
+            };
+            if sink.send(&packet, addr).await.is_ok() {
+                debit.commit();
+            }
         }
     }
-}
-
-/// Fire-and-forget wrapper over [`run_route_withdrawal_flood`] for sync
-/// callers — the failure-detector `on_failure` callback, which must not
-/// block on socket I/O. The cascade path awaits the flood directly (see
-/// that fn's note on the in-flight cap), so it does NOT use this.
-fn spawn_route_withdrawal_flood(
-    seq_counter: &Arc<AtomicU64>,
-    damper: &Arc<DashMap<(u64, Option<u64>), std::time::Instant>>,
-    sink: &PeerSink,
-    peers: &Arc<DashMap<u64, PeerInfo>>,
-    partition_filter: &PartitionFilter,
-    dest: u64,
-    exclude: Option<u64>,
-) {
-    tokio::spawn(run_route_withdrawal_flood(
-        seq_counter.clone(),
-        damper.clone(),
-        sink.clone(),
-        peers.clone(),
-        partition_filter.clone(),
-        dest,
-        exclude,
-    ));
 }
 
 /// SI-2a: minimum gap between upstream sensing-interest updates for
@@ -17537,13 +17529,13 @@ impl MeshNode {
         let failure_cleanup_hook: FailureCleanupHook = Arc::default();
         #[cfg(test)]
         let failure_cleanup_hook_failure = failure_cleanup_hook.clone();
-        let failure_detector = FailureDetector::with_config(FailureDetectorConfig {
-            timeout: config.session_timeout,
-            miss_threshold: 3,
-            suspicion_threshold: 2,
-            cleanup_interval: Duration::from_secs(60),
-        })
-        .on_failure(move |failure_event| {
+        let rp_failures = rp_failure.clone();
+        let sink_withdraw = sink_failure.clone();
+        let peers_withdraw = peers_failure.clone();
+        let partition_filter_withdraw = partition_filter_failure.clone();
+        // Returns whether the mesh is to be told that the peer is unreachable
+        // through this node.
+        let on_peer_failure = move |failure_event: PeerFailureEvent, through: &RoutesThrough| {
             // The detector names the exact incarnation this verdict is
             // about. Everything below that only needs the identity
             // uses `node_id`; the reroute policy additionally takes
@@ -17568,7 +17560,7 @@ impl MeshNode {
                 )
             };
             if !failure_applies() {
-                return;
+                return false;
             }
             // SI-5 (§4.8): a Failed peer is a sensing event on BOTH
             // sides — run BEFORE the reroute policy below mutates
@@ -17680,7 +17672,8 @@ impl MeshNode {
                     *generation = generation.wrapping_add(1);
                 });
             }
-            rp_failure.on_failure_for_verdict(
+            rp_failure.on_failure_among(
+                through,
                 node_id,
                 failure_event.epoch,
                 failure_event.verdict_seq,
@@ -17789,7 +17782,7 @@ impl MeshNode {
             // Overtaken before the entity was unbound: the rest is the
             // fresh peer's.
             let Some(removed_entity_id) = cleanup else {
-                return;
+                return false;
             };
             if let Some(eid) = removed_entity_id {
                 // Same key the inbound announcement handler uses —
@@ -17803,7 +17796,8 @@ impl MeshNode {
                 origin_hash_to_node_failure
                     .remove_if(&origin_hash, |_, claimant| *claimant == node_id);
             }
-            // RT-5: tell the mesh this peer is unreachable via us —
+            // RT-5: tell the mesh this peer is unreachable via us (the
+            // caller does, for all that failed together) —
             // receivers drop their `(node_id, via=us)` routes within
             // one flood instead of waiting for the 3× session_timeout
             // age-out sweep.
@@ -17828,26 +17822,13 @@ impl MeshNode {
             // surviving local alternate takes over immediately and a
             // destination with none is truthfully unreachable until
             // that re-advertisement.
-            if !failure_applies() {
-                return;
-            }
-            if enable_route_withdraw {
-                spawn_route_withdrawal_flood(
-                    &route_withdraw_seq_failure,
-                    &route_withdraw_damper_failure,
-                    &sink_failure,
-                    &peers_failure,
-                    &partition_filter_failure,
-                    node_id,
-                    None,
-                );
-            }
+            //
             // Remove our now-dead direct edge to the failed peer so a
             // stale `(self → node_id)` edge can't keep masquerading as a
             // live hop in later `path_to` queries; a real fresh pingwave
             // re-inserts it if the peer comes back through some path.
             if !failure_applies() {
-                return;
+                return false;
             }
             proximity_graph_failure.remove_edge(
                 node_id_to_graph_id(local_node_id_failure),
@@ -17858,6 +17839,41 @@ impl MeshNode {
             // creation comment).
             #[cfg(feature = "nat-traversal")]
             upgrade_cache_failure.remove(&node_id);
+            true
+        };
+        let failure_detector = FailureDetector::with_config(FailureDetectorConfig {
+            timeout: config.session_timeout,
+            miss_threshold: 3,
+            suspicion_threshold: 2,
+            cleanup_interval: Duration::from_secs(60),
+        })
+        .on_failures(move |detector, failures| {
+            let through = rp_failures.routes_through(failures.iter().map(|f| f.node_id));
+            let mut unreachable: Vec<PeerFailureEvent> = failures
+                .iter()
+                .copied()
+                .filter(|failure| on_peer_failure(*failure, &through))
+                .collect();
+            if !enable_route_withdraw {
+                return;
+            }
+            // A peer may have recovered while the others were cleaned up.
+            unreachable
+                .retain(|f| rp_failures.failure_still_applies(f.node_id, f.epoch, f.verdict_seq));
+            if unreachable.is_empty() {
+                return;
+            }
+            // On a task of its own: this callback must not wait for sockets.
+            tokio::spawn(run_route_withdrawal_flood(
+                route_withdraw_seq_failure.clone(),
+                route_withdraw_damper_failure.clone(),
+                sink_withdraw.clone(),
+                peers_withdraw.clone(),
+                partition_filter_withdraw.clone(),
+                detector.failed_nodes().into_iter().collect(),
+                unreachable.iter().map(|f| f.node_id).collect(),
+                None,
+            ));
         })
         .on_recovery(move |recovery_event| {
             let node_id = recovery_event.node_id;
@@ -43848,7 +43864,8 @@ impl MeshNode {
                     sink,
                     peers,
                     partition_filter,
-                    dest,
+                    failure_detector.failed_nodes().into_iter().collect(),
+                    vec![dest],
                     Some(from_node),
                 )
                 .await;
@@ -63820,6 +63837,48 @@ mod fold_publisher_helpers_tests {
         assert_eq!(gw.local_subnet(), SubnetId::GLOBAL);
         assert_eq!(gw.forwarded_count(), 0);
         assert_eq!(gw.dropped_count(), 0);
+    }
+
+    /// Peers that fail together are withdrawn together: one packet to each
+    /// live peer, and none to a peer that is down.
+    #[tokio::test]
+    async fn peers_failing_together_cost_one_withdrawal_per_live_peer() {
+        let cfg = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x17u8; 32])
+            .with_session_timeout(Duration::from_millis(100));
+        let node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+        let addr = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        let (live, gone) = ([1u64, 2], [11u64, 12, 13]);
+        for peer in live.into_iter().chain(gone) {
+            node.test_install_session(peer, peer);
+            node.failure_detector.heartbeat(peer, addr);
+        }
+        let withdrawals_to = |peer: u64| {
+            let session = node.peers.get(&peer).unwrap().session.clone();
+            let stream = session.try_stream(u64::from(SUBPROTOCOL_ROUTE_WITHDRAW));
+            stream.map_or(0, |stream| stream.current_tx_seq())
+        };
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        for peer in live {
+            node.failure_detector.heartbeat(peer, addr);
+        }
+        let mut failed = node.failure_detector.check_all();
+        failed.sort_unstable();
+        assert_eq!(failed, gone);
+
+        let sent = async {
+            while live.iter().any(|peer| withdrawals_to(*peer) == 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .expect("the live peers are told");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(live.map(withdrawals_to), [1, 1]);
+        assert_eq!(gone.map(withdrawals_to), [0, 0, 0]);
     }
 
     // BUG_AUDIT_2026_11_14 PART-01: a failure callback that a recovery

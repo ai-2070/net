@@ -215,8 +215,10 @@ pub struct FailureDetector {
     config: FailureDetectorConfig,
     /// Per-node state
     nodes: DashMap<u64, NodeState>,
-    /// Failure callback, carrying the exact failed incarnation.
-    on_failure: Option<Arc<dyn Fn(PeerFailureEvent) + Send + Sync>>,
+    /// Failure callback, carrying the exact failed incarnations one
+    /// [`Self::check_all`] found.
+    #[allow(clippy::type_complexity)]
+    on_failures: Option<Arc<dyn Fn(&FailureDetector, &[PeerFailureEvent]) + Send + Sync>>,
     /// Recovery callback, carrying the recovered incarnation.
     on_recovery: Option<Arc<dyn Fn(PeerFailureEvent) + Send + Sync>>,
     /// Total failures detected
@@ -249,7 +251,7 @@ impl FailureDetector {
         Self {
             config,
             nodes: DashMap::new(),
-            on_failure: None,
+            on_failures: None,
             on_recovery: None,
             total_failures: AtomicU64::new(0),
             total_recoveries: AtomicU64::new(0),
@@ -284,11 +286,26 @@ impl FailureDetector {
 
     /// Set failure callback. Receives the exact failed incarnation —
     /// see [`PeerFailureEvent`].
-    pub fn on_failure<F>(mut self, f: F) -> Self
+    pub fn on_failure<F>(self, f: F) -> Self
     where
         F: Fn(PeerFailureEvent) + Send + Sync + 'static,
     {
-        self.on_failure = Some(Arc::new(f));
+        self.on_failures(move |_, events| {
+            for event in events {
+                f(*event);
+            }
+        })
+    }
+
+    /// Set the failure callback for all that one [`Self::check_all`] found
+    /// failed, so that work common to them is done once. Replaces
+    /// [`Self::on_failure`]. Called with at least one event, and with the
+    /// detector, no lock of which is held.
+    pub fn on_failures<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&FailureDetector, &[PeerFailureEvent]) + Send + Sync + 'static,
+    {
+        self.on_failures = Some(Arc::new(f));
         self
     }
 
@@ -448,10 +465,12 @@ impl FailureDetector {
             }
         }
 
-        if let Some(ref cb) = self.on_failure {
-            for event in &newly_failed {
-                cb(*event);
-            }
+        if let Some(cb) = self
+            .on_failures
+            .as_ref()
+            .filter(|_| !newly_failed.is_empty())
+        {
+            cb(self, &newly_failed);
         }
 
         newly_failed.into_iter().map(|e| e.node_id).collect()
