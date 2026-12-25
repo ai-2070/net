@@ -416,6 +416,54 @@ async fn hedge_all_failing_surfaces_primary_error_deterministically() {
     }
 }
 
+/// A primary that fails at once is not waited for: the backup fires then, not
+/// after the delay. Failure-mode audit issue 138.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_primary_brings_the_backup_forward() {
+    use net_sdk::mesh_rpc::{RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload};
+    struct Answer(Result<&'static [u8], &'static str>);
+    #[async_trait::async_trait]
+    impl RpcHandler for Answer {
+        async fn call(&self, _ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+            let body = self.0.map_err(|e| RpcHandlerError::Internal(e.into()))?;
+            Ok(RpcResponsePayload {
+                status: net_sdk::mesh_rpc::RpcStatus::Ok,
+                headers: vec![],
+                body: bytes::Bytes::from_static(body),
+            })
+        }
+    }
+    let psk = [0x42u8; 32];
+    let caller = build_mesh(&psk).await;
+    let primary = build_mesh(&psk).await;
+    let backup = build_mesh(&psk).await;
+    handshake(&caller, &primary).await;
+    handshake(&caller, &backup).await;
+    let _broken = primary
+        .serve_rpc("forward", Arc::new(Answer(Err("broken"))))
+        .expect("serve primary");
+    let _sound = backup
+        .serve_rpc("forward", Arc::new(Answer(Ok(b"backup"))))
+        .expect("serve backup");
+    let policy = HedgePolicy {
+        delay: Duration::from_secs(30),
+        hedges: 1,
+    };
+    let targets = [primary.inner().node_id(), backup.inner().node_id()];
+    let call = caller.call_with_hedge_to(
+        &targets,
+        "forward",
+        bytes::Bytes::new(),
+        CallOptions::default(),
+        &policy,
+    );
+    let reply = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the backup fires long before the delay")
+        .expect("the backup answers");
+    assert_eq!(&reply.body[..], b"backup");
+}
+
 /// Empty targets → immediate `RpcError::NoRoute`. Pin: no panic,
 /// no hang, error surfaces with a diagnostic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

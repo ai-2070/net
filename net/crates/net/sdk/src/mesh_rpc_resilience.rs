@@ -348,7 +348,8 @@ where
 pub struct HedgePolicy {
     /// Wait this long after the primary call before firing the
     /// first hedge. Subsequent hedges (if `hedges > 1`) fire at
-    /// `delay * idx` after the primary. Default: 50ms.
+    /// `delay * idx` after the primary. When every call fired so far
+    /// has failed, the next hedge fires at once. Default: 50ms.
     pub delay: Duration,
     /// Number of hedge requests to fire IN ADDITION to the
     /// primary. `1` is the canonical "primary + one backup"
@@ -373,7 +374,8 @@ impl Default for HedgePolicy {
 impl Mesh {
     /// Hedge across an explicit set of target node ids. The first
     /// element of `targets` is the primary (fired immediately);
-    /// subsequent elements are hedges fired at `policy.delay * idx`.
+    /// subsequent elements are hedges fired at `policy.delay * idx`,
+    /// or as soon as every call before them has failed.
     /// The first call to SUCCEED wins; errors are collected while
     /// any call is still in flight. Losing in-flight calls are
     /// dropped on the caller side.
@@ -520,7 +522,7 @@ async fn hedge_race(
     mut opts: CallOptions,
     delay: Duration,
 ) -> std::result::Result<RpcReply, RpcError> {
-    use futures::future::FutureExt;
+    use futures::stream::{FuturesUnordered, StreamExt};
 
     // Clone the underlying Arc<MeshNode> once; each spawned future
     // owns a clone for its `call(...)` invocation. Cheap (Arc bump).
@@ -538,65 +540,46 @@ async fn hedge_race(
     // the candidates carry no token.
     let cancelled = node.cancelled(opts.cancel_token.take().unwrap_or(0));
 
-    // Build one future per target. Each yields `(target_idx,
-    // result)` so the race below can attribute errors back to the
-    // original target position regardless of completion order.
-    // The first fires immediately; subsequent ones wait
-    // `delay * idx`.
-    let mut futures: Vec<
-        futures::future::BoxFuture<'static, (usize, std::result::Result<RpcReply, RpcError>)>,
-    > = targets
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(idx, target)| {
-            let node = Arc::clone(&node);
-            let service = service_owned.clone();
-            let payload = payload.clone();
-            let opts = opts.clone();
-            let wait = delay.saturating_mul(idx as u32);
-            async move {
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
-                let r = node.call(target, &service, payload, opts).await;
-                (idx, r)
-            }
-            .boxed()
-        })
-        .collect();
+    // One future per target, yielding `(target_idx, result)` so that errors
+    // are attributed to their target whatever the completion order.
+    let launch = |idx: usize| {
+        let node = Arc::clone(&node);
+        let service = service_owned.clone();
+        let payload = payload.clone();
+        let opts = opts.clone();
+        let target = targets[idx];
+        async move { (idx, node.call(target, &service, payload, opts).await) }
+    };
 
-    // Race them. Drop losers as they're left in `remaining`. If the
-    // first to resolve is `Ok`, return immediately. If every hedge
-    // errors, surface the **primary's** error deterministically —
-    // `select_all` resolves in completion order, so a naive "last
-    // error wins" semantic flips across runs depending on which
-    // hedge happened to lose its race. Tracking errors by their
-    // original target index and returning the lowest-indexed one
-    // makes the diagnostic stable.
+    // Race them. The first `Ok` wins and drops the rest. If every candidate
+    // errors, surface the **primary's** error: "last error wins" would flip
+    // across runs with the completion order.
     let mut errors: Vec<Option<RpcError>> = (0..targets.len()).map(|_| None).collect();
     let mut cancelled = std::pin::pin!(cancelled);
-    while !futures.is_empty() {
-        // `cancelled` first: a token cancelled before the hedge starts
-        // never fires a candidate.
-        let next =
-            match futures::future::select(cancelled.as_mut(), futures::future::select_all(futures))
-                .await
-            {
-                futures::future::Either::Left(((), _candidates)) => {
-                    return Err(RpcError::Cancelled)
-                }
-                futures::future::Either::Right((next, _)) => next,
-            };
-        let ((target_idx, result), _select_idx, remaining) = next;
-        match result {
-            Ok(reply) => return Ok(reply),
-            Err(e) => {
-                if target_idx < errors.len() {
-                    errors[target_idx] = Some(e);
-                }
-                futures = remaining;
-            }
+    let mut running = FuturesUnordered::new();
+    let started = Instant::now();
+    let mut launched = 0;
+    while launched < targets.len() || !running.is_empty() {
+        // Candidate `n` is due `n * delay` after the primary, or as soon as
+        // nothing is running: there is no answer to wait for then.
+        let wait = delay
+            .saturating_mul(launched as u32)
+            .saturating_sub(started.elapsed());
+        if launched < targets.len() && (running.is_empty() || wait.is_zero()) {
+            running.push(launch(launched));
+            launched += 1;
+            continue;
+        }
+        tokio::select! {
+            // Cancel first: a token cancelled before the hedge starts never
+            // fires a candidate (a pushed future has not been polled yet).
+            biased;
+            () = cancelled.as_mut() => return Err(RpcError::Cancelled),
+            Some((idx, result)) = running.next() => match result {
+                Ok(reply) => return Ok(reply),
+                Err(e) => errors[idx] = Some(e),
+            },
+            () = tokio::time::sleep(wait), if launched < targets.len() => {}
         }
     }
     // Prefer the primary's error (target_idx 0) when present;
