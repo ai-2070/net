@@ -9861,12 +9861,11 @@ struct OrgEgressCounters {
 
 /// Max organization datagrams pending on the ordered egress.
 ///
-/// Sized against the registry it drains: `MAX_LEASED_INTERESTS` (256) distinct
-/// interests can each have one transition in flight, and half of that is already
-/// far more consumer lag than a functioning socket produces — a `send_to` that
-/// cannot retire 128 datagrams is not slow, it is broken, and the eviction
-/// counter says so.
-const MAX_PENDING_ORG_EGRESS: usize = 128;
+/// One for every interest the registry admits, because a consumer that starts
+/// up acquires all of them at once, faster than a healthy socket takes them. An
+/// evicted registration is not sent again until its renewal at `ttl/2`, 15 s by
+/// default, and until then the provider's readiness is unknown.
+const MAX_PENDING_ORG_EGRESS: usize = sensing::MAX_LEASED_INTERESTS;
 
 /// How many refused releases the refresh worker discharges between yields.
 ///
@@ -10084,7 +10083,7 @@ impl OrderedSensingEgress {
         #[cfg(any(test, feature = "fixtures"))] gate: OrgEgressLifecycleGateSlot,
     ) -> Self {
         let queue = Arc::new(parking_lot::Mutex::new(EgressQueue {
-            pending: VecDeque::with_capacity(MAX_PENDING_ORG_EGRESS),
+            pending: VecDeque::new(),
             closed: false,
             in_flight: false,
         }));
