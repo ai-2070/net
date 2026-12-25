@@ -11290,15 +11290,20 @@ struct ArmedRefresh {
 const SENSING_RESEND_AFTER: Duration = Duration::from_secs(1);
 
 /// How long to wait for an answer after `unanswered` earlier registrations went
-/// without one: 1 s, 2 s, 4 s, and so on up to the renewal `period`.
+/// without one: 1 s three times, then 2 s, 4 s, and so on up to the renewal
+/// `period`.
 ///
 /// Registrations are single unacknowledged datagrams. Without this, one lost on
 /// the way was not sent again until its renewal at `ttl/2`, and the provider
-/// read `Unknown` for those 15 s. Doubling keeps a provider that is simply gone
-/// at the ordinary renewal rate after a few tries.
+/// read `Unknown` for those 15 s. A node with thousands of them on a bad link
+/// loses a few twice in a row, so the wait does not grow at once. Doubling after
+/// that keeps a provider that is simply gone at the ordinary renewal rate.
 fn resend_delay(unanswered: u32, period: Duration) -> Duration {
     SENSING_RESEND_AFTER
-        .saturating_mul(1u32.checked_shl(unanswered).unwrap_or(u32::MAX))
+        .saturating_mul(
+            1u32.checked_shl(unanswered.saturating_sub(2))
+                .unwrap_or(u32::MAX),
+        )
         .min(period)
 }
 

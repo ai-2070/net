@@ -3168,8 +3168,8 @@ mod tests {
         drop(family);
     }
 
-    /// A provider that never answers is asked again after 1 s and then 2 s, and
-    /// no more often than that: the wait doubles up to the ordinary renewal.
+    /// A provider that never answers is asked again three times, 1 s apart, and
+    /// then less often: the wait doubles up to the ordinary renewal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_unanswered_registration_is_resent_with_a_growing_wait() {
         let node = demand_node("unanswered", Duration::from_secs(30)).await;
@@ -3178,13 +3178,13 @@ mod tests {
         let demand = family.reconcile(TAG, &[provider]).expect("retain");
         let renewed = || node.org_sensing_demand_state_for_test().refresh_renewed;
         assert_eq!(renewed(), 0, "precondition: nothing is due yet");
-        until(&node, Duration::from_secs(6), "both resends", || {
-            renewed() >= 2
+        until(&node, Duration::from_secs(6), "three resends", || {
+            renewed() >= 3
         })
         .await;
-        // The next is 4 s after the second.
+        // The next is 2 s after the third.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(renewed(), 2, "the wait must grow");
+        assert_eq!(renewed(), 3, "the wait must grow");
         drop(demand);
         drop(family);
     }
