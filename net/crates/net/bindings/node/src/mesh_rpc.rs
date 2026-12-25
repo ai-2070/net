@@ -88,7 +88,23 @@ fn nrpc_err(kind: &str, detail: impl std::fmt::Display) -> Error {
 /// the kind segment (`no_route`, `timeout`, `server_error`,
 /// `transport`, `codec_encode`, `codec_decode`) to throw the
 /// appropriate typed error class.
+///
+/// An error whose handler already ran also carries a `cause` with the message
+/// [`HANDLER_RAN_CAUSE`]: the one place for it on a thrown error that leaves
+/// the message and `code` as they are.
 fn nrpc_err_from_inner(err: InnerRpcError) -> Error {
+    let handler_ran = err.handler_ran();
+    let mut error = nrpc_err_text(err);
+    if handler_ran {
+        error.set_cause(Error::from_reason(HANDLER_RAN_CAUSE));
+    }
+    error
+}
+
+/// What `handlerRan` in `errors.ts` looks for on a raw error's `cause`.
+const HANDLER_RAN_CAUSE: &str = "nrpc-handler-ran";
+
+fn nrpc_err_text(err: InnerRpcError) -> Error {
     match err {
         InnerRpcError::NoRoute { target, reason } => {
             nrpc_err("no_route", format!("target=0x{target:x} reason={reason}"))

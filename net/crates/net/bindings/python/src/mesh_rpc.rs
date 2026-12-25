@@ -121,7 +121,9 @@ create_exception!(
      string, `nrpc:server_error: status=0x… message=…` — not a `(status, \
      message)` pair. `net.mesh_rpc` parses the code back out of that text; if \
      you need it structurally, match on the prefix rather than indexing \
-     `args[1]`. (`RpcAppError` is the one that carries two values.)"
+     `args[1]`. (`RpcAppError` is the one that carries two values.) On an \
+     error a call raised, `handler_ran` is `True` when the handler already ran \
+     and only its reply was lost, so that calling again runs it again."
 );
 
 create_exception!(
@@ -176,6 +178,7 @@ create_exception!(
 pub(crate) const ERR_NRPC_PREFIX: &str = "nrpc:";
 
 fn rpc_error_to_pyerr(err: InnerRpcError) -> PyErr {
+    let handler_ran = err.handler_ran();
     match err {
         InnerRpcError::NoRoute { target, reason } => RpcNoRouteError::new_err(format!(
             "{ERR_NRPC_PREFIX}no_route: target=0x{target:x} reason={reason}"
@@ -185,9 +188,17 @@ fn rpc_error_to_pyerr(err: InnerRpcError) -> PyErr {
         }
         InnerRpcError::ServerError {
             status, message, ..
-        } => RpcServerError::new_err(format!(
-            "{ERR_NRPC_PREFIX}server_error: status=0x{status:04x} message={message}"
-        )),
+        } => {
+            let err = RpcServerError::new_err(format!(
+                "{ERR_NRPC_PREFIX}server_error: status=0x{status:04x} message={message}"
+            ));
+            // Best-effort: an error without the attribute reads as "not known
+            // to have run".
+            Python::attach(|py| {
+                let _ = err.value(py).setattr("handler_ran", handler_ran);
+            });
+            err
+        }
         InnerRpcError::Transport(e) => {
             RpcTransportError::new_err(format!("{ERR_NRPC_PREFIX}transport: {e}"))
         }

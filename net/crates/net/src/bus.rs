@@ -2940,6 +2940,20 @@ const DRAIN_FINALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 /// anything that should have woken it and did not, not a poll interval.
 const DRAIN_PARK_FALLBACK: Duration = Duration::from_millis(250);
 
+/// Take what is in `scratch` as a batch to send, leaving `scratch` with its
+/// room. A small batch gets memory of its own size: a new `scratch` for each
+/// cost 1,000 slots for one event.
+fn take_batch(
+    scratch: &mut Vec<crate::event::InternalEvent>,
+    capacity: usize,
+) -> Vec<crate::event::InternalEvent> {
+    if scratch.len() >= capacity / 2 {
+        std::mem::replace(scratch, Vec::with_capacity(capacity))
+    } else {
+        scratch.drain(..).collect()
+    }
+}
+
 /// Spawn a drain worker for a single shard.
 ///
 /// Uses a scratch `Vec` + `pop_batch_into` so the per-cycle
@@ -3102,7 +3116,7 @@ fn spawn_drain_worker_for_shard(
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 Some(_) => {
-                    let batch = std::mem::replace(&mut scratch, Vec::with_capacity(STEADY_BATCH));
+                    let batch = take_batch(&mut scratch, STEADY_BATCH);
                     let batch_len = batch.len();
                     if let Err(_send_err) = sender.send(batch).await {
                         // Steady-state: the only way the batch
@@ -3147,6 +3161,23 @@ mod tests {
     use super::*;
     use crate::shard::ScalingPolicy;
     use serde_json::json;
+
+    /// Audit issue 150. A small batch carries no spare room, a large one is
+    /// handed over as it is, and the worker keeps its buffer either way.
+    #[test]
+    fn a_batch_takes_the_memory_it_needs() {
+        let mut scratch = Vec::with_capacity(1_000);
+        for events in [1usize, 499, 1_000] {
+            let raw = |i: usize| bytes::Bytes::from(i.to_string());
+            scratch
+                .extend((0..events).map(|i| crate::event::InternalEvent::new(raw(i), i as u64, 0)));
+            let batch = take_batch(&mut scratch, 1_000);
+            assert!((0..events).all(|i| batch[i].raw == raw(i)));
+            assert_eq!(batch.len(), events);
+            assert!(batch.capacity() < events + 8, "{}", batch.capacity());
+            assert!(scratch.is_empty() && scratch.capacity() >= 1_000);
+        }
+    }
 
     /// PERF_AUDIT §1.1 — striped counter sums correctly across
     /// concurrent producers. Spawns 16 threads, each does 10_000

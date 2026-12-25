@@ -168,9 +168,9 @@ impl MemoriesWatcher {
             spec.order_by = Some(OrderBy::IdAsc);
         }
 
-        let initial = {
+        let (initial, mut seen) = {
             let guard = state.read();
-            spec.execute(&guard)
+            (spec.execute(&guard), guard.changes.count())
         };
         let (tx, rx) = watch::channel(initial.clone());
 
@@ -219,11 +219,17 @@ impl MemoriesWatcher {
                                 break;
                             }
                         }
+                        // The query runs over the whole store, so only
+                        // for a change that can alter its result.
                         let current = {
                             let guard = state.read();
-                            spec.execute(&guard)
+                            let matches = |id| guard.memories.get(&id).is_some_and(|row| spec.matches(row));
+                            let shown = last.iter().map(|row| row.id);
+                            let affected = guard.changes.affects(seen, matches, shown);
+                            seen = guard.changes.count();
+                            affected.then(|| spec.execute(&guard))
                         };
-                        if current != last {
+                        if let Some(current) = current.filter(|current| *current != last) {
                             if tx.send(current.clone()).is_err() {
                                 return;
                             }
@@ -268,6 +274,7 @@ mod tests {
 
         // Mutate state AFTER `stream()` computed the initial
         // (empty) snapshot but BEFORE the watcher task first polls.
+        state.write().changes.note(7);
         state.write().memories.insert(
             7,
             Arc::new(Memory {

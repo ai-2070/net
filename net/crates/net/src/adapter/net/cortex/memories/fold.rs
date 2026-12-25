@@ -65,6 +65,7 @@ impl RedexFold<MemoriesState> for MemoriesFold {
             DISPATCH_MEMORY_STORED => {
                 let p: MemoryStoredPayload =
                     postcard::from_bytes(tail).map_err(|e| RedexError::Decode(e.to_string()))?;
+                state.changes.note(p.id);
                 // Treat STORED as a content-update for an
                 // existing id: preserve `pinned` and `created_ns`,
                 // advance `updated_ns`, and overwrite the rest. A
@@ -104,6 +105,7 @@ impl RedexFold<MemoriesState> for MemoriesFold {
             DISPATCH_MEMORY_RETAGGED => {
                 let p: MemoryRetaggedPayload =
                     postcard::from_bytes(tail).map_err(|e| RedexError::Decode(e.to_string()))?;
+                state.changes.note(p.id);
                 if let Some(existing) = state.memories.get_mut(&p.id) {
                     let m = std::sync::Arc::make_mut(existing);
                     m.tags = p.tags;
@@ -113,6 +115,7 @@ impl RedexFold<MemoriesState> for MemoriesFold {
             DISPATCH_MEMORY_PINNED => {
                 let p: MemoryPinTogglePayload =
                     postcard::from_bytes(tail).map_err(|e| RedexError::Decode(e.to_string()))?;
+                state.changes.note(p.id);
                 if let Some(existing) = state.memories.get_mut(&p.id) {
                     let m = std::sync::Arc::make_mut(existing);
                     m.pinned = true;
@@ -122,6 +125,7 @@ impl RedexFold<MemoriesState> for MemoriesFold {
             DISPATCH_MEMORY_UNPINNED => {
                 let p: MemoryPinTogglePayload =
                     postcard::from_bytes(tail).map_err(|e| RedexError::Decode(e.to_string()))?;
+                state.changes.note(p.id);
                 if let Some(existing) = state.memories.get_mut(&p.id) {
                     let m = std::sync::Arc::make_mut(existing);
                     m.pinned = false;
@@ -131,6 +135,7 @@ impl RedexFold<MemoriesState> for MemoriesFold {
             DISPATCH_MEMORY_DELETED => {
                 let p: MemoryDeletedPayload =
                     postcard::from_bytes(tail).map_err(|e| RedexError::Decode(e.to_string()))?;
+                state.changes.note(p.id);
                 state.memories.remove(&p.id);
             }
             other => {

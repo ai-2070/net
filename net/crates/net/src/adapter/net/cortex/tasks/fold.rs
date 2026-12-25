@@ -67,6 +67,7 @@ impl RedexFold<TasksState> for TasksFold {
             DISPATCH_TASK_CREATED => {
                 let p: TaskCreatedPayload =
                     postcard::from_bytes(tail).map_err(|e| RedexError::Decode(e.to_string()))?;
+                state.changes.note(p.id);
                 state.tasks.insert(
                     p.id,
                     Task {
@@ -81,6 +82,7 @@ impl RedexFold<TasksState> for TasksFold {
             DISPATCH_TASK_RENAMED => {
                 let p: TaskRenamedPayload =
                     postcard::from_bytes(tail).map_err(|e| RedexError::Decode(e.to_string()))?;
+                state.changes.note(p.id);
                 if let Some(t) = state.tasks.get_mut(&p.id) {
                     t.title = p.new_title;
                     t.updated_ns = p.now_ns;
@@ -92,6 +94,7 @@ impl RedexFold<TasksState> for TasksFold {
             DISPATCH_TASK_COMPLETED => {
                 let p: TaskCompletedPayload =
                     postcard::from_bytes(tail).map_err(|e| RedexError::Decode(e.to_string()))?;
+                state.changes.note(p.id);
                 if let Some(t) = state.tasks.get_mut(&p.id) {
                     t.status = TaskStatus::Completed;
                     t.updated_ns = p.now_ns;
@@ -100,6 +103,7 @@ impl RedexFold<TasksState> for TasksFold {
             DISPATCH_TASK_DELETED => {
                 let p: TaskDeletedPayload =
                     postcard::from_bytes(tail).map_err(|e| RedexError::Decode(e.to_string()))?;
+                state.changes.note(p.id);
                 state.tasks.remove(&p.id);
             }
             other => {

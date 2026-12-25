@@ -263,7 +263,7 @@ async fn migration_to_unconnected_peer_fails_target_unavailable() {
             // unconnected node), or the subsequent send fails
             // (no peer_addr). Both are correct rejections of a
             // migration to a peer we have no session with. The
-            // previous `Ok(None)` fallback in `maybe_seal_local_snapshot`
+            // previous `Ok(None)` fallback of the sealing step
             // would silently proceed with unsealed bytes and surface
             // only the send-side failure; the current stricter
             // semantic may surface the seal-prerequisite error
@@ -1042,6 +1042,167 @@ async fn a_target_can_drive_the_migration() {
     assert_eq!(outputs[0].payload[..], 2u64.to_le_bytes());
 }
 
+/// A counter that takes its time where it is restored: over the restore, so
+/// that events arrive at its source meanwhile, and over the first of them.
+struct SlowStart {
+    counter: CounterDaemon,
+    restored: bool,
+}
+
+impl MeshDaemon for SlowStart {
+    fn name(&self) -> &str {
+        "counter"
+    }
+    fn requirements(&self) -> CapabilityFilter {
+        CapabilityFilter::default()
+    }
+    fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, CoreDaemonError> {
+        if std::mem::take(&mut self.restored) {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        self.counter.process(event)
+    }
+    fn snapshot(&self) -> Option<Bytes> {
+        self.counter.snapshot()
+    }
+    fn restore(&mut self, state: Bytes) -> Result<(), CoreDaemonError> {
+        std::thread::sleep(Duration::from_millis(200));
+        self.restored = true;
+        self.counter.restore(state)
+    }
+}
+
+/// `wait()` returned at `Complete`, when the source is done and the target may
+/// still be replaying. Until the target is live, a cancel or a timeout used to
+/// drop the record that gets it there, and the daemon was live nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_returns_once_the_target_is_live() {
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    for rt in [source_rt, target_rt] {
+        let new = || -> Box<dyn MeshDaemon> {
+            Box::new(SlowStart {
+                counter: CounterDaemon { count: 0 },
+                restored: false,
+            })
+        };
+        rt.register_factory("counter", new).unwrap();
+        rt.start().await.unwrap();
+        rt.mesh().start().expect("mesh start");
+    }
+    let identity = Identity::generate();
+    let origin = source_rt
+        .spawn("counter", identity.clone(), DaemonHostConfig::default())
+        .await
+        .expect("spawn")
+        .origin_hash;
+    target_rt
+        .register_migration_target_identity("counter", identity, DaemonHostConfig::default())
+        .expect("target identity");
+    let sender = {
+        let rt = source_rt.clone();
+        std::thread::spawn(move || {
+            let mut accepted = 0;
+            while rt
+                .deliver(origin, &make_event(0xA, accepted + 1, b"tick"))
+                .is_ok()
+            {
+                accepted += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            accepted
+        })
+    };
+    let source = source_rt.mesh().inner().node_id();
+    let target = target_rt.mesh().inner().node_id();
+    let migration = source_rt.start_migration(origin, source, target).await;
+    let migration = migration.expect("start");
+    let accepted = tokio::task::spawn_blocking(move || sender.join().unwrap());
+    let accepted = accepted.await.unwrap();
+
+    // The source has let go, and the target is not live yet.
+    let short = migration.clone().wait_with_timeout(Duration::ZERO).await;
+    assert!(
+        matches!(
+            short,
+            Err(DaemonError::MigrationFailed(
+                MigrationFailureReason::OutcomeUnknown(_)
+            ))
+        ),
+        "{short:?}"
+    );
+    migration.cancel().await.expect("nothing to undo");
+    assert!(migration.phase().is_some(), "it goes on");
+
+    tokio::time::timeout(Duration::from_secs(20), migration.wait())
+        .await
+        .expect("wait returns")
+        .expect("migrates");
+    assert_eq!(source_rt.migration_phase(origin), None, "confirmed");
+    assert_eq!((source_rt.daemon_count(), target_rt.daemon_count()), (0, 1));
+    let outputs = target_rt
+        .deliver(origin, &make_event(0xA, 1, b"tick"))
+        .expect("deliver on the target");
+    assert_eq!(outputs[0].payload[..], (accepted + 1).to_le_bytes());
+}
+
+/// The snapshot is taken, sealed, encoded and signed off the async workers.
+/// Here the only one goes on meanwhile.
+#[tokio::test(flavor = "current_thread")]
+async fn taking_a_snapshot_does_not_hold_up_the_runtime() {
+    struct SlowSnapshot;
+    impl MeshDaemon for SlowSnapshot {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn requirements(&self) -> CapabilityFilter {
+            CapabilityFilter::default()
+        }
+        fn process(&mut self, _event: &CausalEvent) -> Result<Vec<Bytes>, CoreDaemonError> {
+            Ok(vec![])
+        }
+        fn snapshot(&self) -> Option<Bytes> {
+            std::thread::sleep(Duration::from_millis(500));
+            Some(Bytes::new())
+        }
+        fn restore(&mut self, _state: Bytes) -> Result<(), CoreDaemonError> {
+            Ok(())
+        }
+    }
+    let pair = build_pair().await;
+    let source_rt = &pair.source_rt;
+    source_rt
+        .register_factory("slow", || Box::new(SlowSnapshot))
+        .unwrap();
+    source_rt.start().await.unwrap();
+    source_rt.mesh().start().expect("mesh start");
+    let daemon = source_rt
+        .spawn("slow", Identity::generate(), DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    let source = source_rt.mesh().inner().node_id();
+    let target = pair.target_rt.mesh().inner().node_id();
+
+    let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counter = ticks.clone();
+    let ticker = tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_millis(10)).await;
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    source_rt
+        .start_migration(daemon.origin_hash, source, target)
+        .await
+        .expect("start");
+    let ticks = ticks.load(std::sync::atomic::Ordering::Relaxed);
+    ticker.abort();
+    assert!(ticks >= 5, "{ticks} in half a second");
+}
+
 /// `MigrationOpts { retry_not_ready: None }` is the one-shot
 /// variant: any failure (retriable or not) surfaces verbatim; the
 /// SDK doesn't reinitiate. This test exercises the terminal branch
@@ -1486,7 +1647,7 @@ use net_sdk::compute::MigrationPhase;
 /// strict opt-in. When the local mesh cannot supply the target's
 /// X25519 static (e.g. this node was the NKpsk0 responder, so
 /// `snow` never surfaced the initiator's static), the previous
-/// `maybe_seal_local_snapshot` returned `Ok(None)` and
+/// sealing the local snapshot returned `Ok(None)` and
 /// `start_migration_with` proceeded with an **unsealed**
 /// snapshot — silently downgrading the migration below what the
 /// caller opted into.

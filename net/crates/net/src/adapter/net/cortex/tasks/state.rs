@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use super::super::change_log::ChangeLog;
 use super::super::checkpoint_own::StoredState;
 use super::dispatch::DISPATCH_TASK_DELETED;
 use super::filter::TasksFilter;
@@ -19,6 +20,10 @@ use super::types::{Task, TaskId, TaskStatus};
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct TasksState {
     pub(super) tasks: HashMap<TaskId, Task>,
+    /// Which rows changed lately, for the watchers. Every change to a row is
+    /// noted here.
+    #[serde(skip)]
+    pub(super) changes: ChangeLog,
 }
 
 impl StoredState for TasksState {
@@ -34,6 +39,7 @@ impl StoredState for TasksState {
     fn overlay(&mut self, newer: Self, deleted: &BTreeSet<u64>) {
         self.tasks.retain(|id, _| !deleted.contains(id));
         self.tasks.extend(newer.tasks);
+        self.changes.note_all();
     }
 }
 

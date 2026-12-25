@@ -45,11 +45,11 @@ use std::sync::Arc;
 
 use super::blob::{blob_adapter_arc, MeshBlobAdapterHandle};
 use super::mesh::{block_on, mesh_node_arc, write_string_out, MeshNodeHandle};
+use crate::adapter::net::dataforts::blob::fetch::{fetch_blob, fetch_chunk_with_retry, BlobSource};
 use crate::adapter::net::dataforts::blob::{BlobError, BlobRef, MeshBlobAdapter};
 use crate::adapter::net::dataforts::{
     fetch_dir as substrate_fetch_dir, store_dir as substrate_store_dir, DirError, DirManifest,
 };
-use crate::adapter::net::MeshNode;
 
 // ── Error codes (mirror `include/net_transport.h`) ──────────────────
 // Fresh band below the blob (-110..-120) / NAT (-130..-137) ranges so
@@ -176,35 +176,6 @@ unsafe fn read_path<'a>(p: *const c_char) -> Result<&'a Path, c_int> {
     }
 }
 
-/// Reassemble a whole blob (`Small` = one chunk, `Manifest` = ordered
-/// chunk list) from a known `source` over the transfer transport.
-async fn fetch_blob_bytes(
-    node: &Arc<MeshNode>,
-    source: u64,
-    blob_ref: &BlobRef,
-) -> Result<Vec<u8>, BlobError> {
-    match blob_ref {
-        BlobRef::Small { hash, .. } => Ok(node.transfer_fetch_chunk(source, *hash).await?.to_vec()),
-        BlobRef::Manifest {
-            chunks, total_size, ..
-        } => {
-            // Grown with verified bytes, never the advertised total up
-            // front (BLOB-11's sibling on the transport FFI).
-            let mut buf = Vec::with_capacity(
-                (*total_size).min(crate::adapter::net::dataforts::blob::BLOB_CHUNK_SIZE_BYTES)
-                    as usize,
-            );
-            for chunk in chunks {
-                buf.extend_from_slice(&node.transfer_fetch_chunk(source, chunk.hash).await?);
-            }
-            Ok(buf)
-        }
-        BlobRef::Tree { .. } => Err(BlobError::Backend(
-            "transfer: BlobRef::Tree not supported by the transport FFI".into(),
-        )),
-    }
-}
-
 // ── Public FFI ──────────────────────────────────────────────────────
 
 /// Install the blob-transfer engine on `node` over `adapter`. Required
@@ -257,7 +228,7 @@ pub unsafe extern "C" fn net_fetch_blob(
     };
     let hash = unsafe { read_hash(hash) };
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        block_on(async move { node_arc.transfer_fetch_chunk(holder_id, hash).await })
+        block_on(async move { fetch_chunk_with_retry(&node_arc, holder_id, hash, None).await })
     }));
     match outcome {
         Err(_) => NET_ERR_TRANSFER_PANIC,
@@ -434,7 +405,9 @@ pub unsafe extern "C" fn net_dir_manifest_read(
         return NET_ERR_DIR_INVALID_MANIFEST;
     }
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        block_on(async move { fetch_blob_bytes(&node_arc, source_id, &blob_ref).await })
+        block_on(
+            async move { fetch_blob(&node_arc, BlobSource::Holder(source_id), &blob_ref).await },
+        )
     }));
     let bytes = match outcome {
         Err(_) => return NET_ERR_TRANSFER_PANIC,

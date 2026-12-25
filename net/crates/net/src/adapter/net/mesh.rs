@@ -16361,6 +16361,10 @@ pub struct MeshNode {
     /// effect.
     chain_holders:
         tokio::sync::Mutex<std::collections::HashMap<u64, std::collections::HashSet<u64>>>,
+    /// The tip last asked for through [`Self::announce_chain_held`], per
+    /// origin. Set before the wait for `chain_holders`, so that whoever gets
+    /// that lock announces for everyone waiting behind it.
+    chain_tips: parking_lot::Mutex<std::collections::HashMap<u64, u64>>,
     /// Who currently claims each channel's replica-candidate tag: channel
     /// id → holder ids (one per placement resolver). A channel closed and
     /// reopened at once has two resolvers for a moment; the old one's
@@ -18533,6 +18537,7 @@ impl MeshNode {
             announce_mu: parking_lot::Mutex::new(()),
             baseline_rmw: tokio::sync::Mutex::new(()),
             chain_holders: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            chain_tips: parking_lot::Mutex::new(std::collections::HashMap::new()),
             replica_candidate_holders: parking_lot::Mutex::new(std::collections::HashMap::new()),
             announce_gate: Arc::new(parking_lot::Mutex::new(AnnounceGate {
                 last_broadcast_at: None,
@@ -53549,6 +53554,28 @@ impl MeshNode {
                 protocol::MAX_EVENT_SIZE,
             )));
         }
+        let events = vec![Bytes::copy_from_slice(payload)];
+        self.send_subprotocol_events_to_node(node_id, subprotocol_id, events)
+            .await
+    }
+
+    /// [`Self::send_subprotocol_to_node`] for several messages in one packet,
+    /// each an event frame of its own. For a subprotocol whose receiver reads
+    /// every event of a packet.
+    pub(crate) async fn send_subprotocol_events_to_node(
+        &self,
+        node_id: u64,
+        subprotocol_id: u16,
+        events: Vec<Bytes>,
+    ) -> Result<(), AdapterError> {
+        let size = EventFrame::calculate_size(&events);
+        if size > protocol::MAX_PAYLOAD_SIZE {
+            return Err(AdapterError::Fatal(format!(
+                "subprotocol {subprotocol_id:#06x}: {} events of {size} bytes do not fit one \
+                 packet",
+                events.len(),
+            )));
+        }
         // Snapshot the address + session and RELEASE the shard guard before
         // the send below awaits. `DashMap::get` hands back a per-shard read
         // guard, and this function is the one `peers` reader that used to
@@ -53590,7 +53617,6 @@ impl MeshNode {
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
 
-        let events = vec![Bytes::copy_from_slice(payload)];
         // N1: the receiver charges this frame's wire bytes to the
         // stream's credit ledger when it accounts the subprotocol, so
         // this producer debits them. Pre-fix a control frame sharing
@@ -55283,6 +55309,12 @@ impl MeshNode {
         self.user_caps.read().clone().unwrap_or_default()
     }
 
+    /// Whether the user-supplied baseline carries `tag`.
+    fn advertises_tag(&self, tag: &Tag) -> bool {
+        let caps = self.user_caps.read();
+        caps.as_ref().is_some_and(|caps| caps.tags.contains(tag))
+    }
+
     /// Advertise that this node holds the causal chain identified
     /// by `origin_hash` up to and including `tip_seq`. Emits the
     /// `causal:<hex>:<tip_seq>` reserved tag and re-broadcasts the
@@ -55364,11 +55396,12 @@ impl MeshNode {
     /// Whether this node's announced capabilities carry the replica-
     /// candidate tag for `channel_id`.
     pub fn advertises_replica_candidate(&self, channel_id: &[u8; 32]) -> bool {
-        let tag = Self::replica_candidate_tag(channel_id);
-        self.user_caps_snapshot()
-            .tags
-            .iter()
-            .any(|t| t.to_string() == tag)
+        // By reference: every channel's resolver asks this every tick, and
+        // each of them has put a tag into the set.
+        let Ok(tag) = Tag::parse(&Self::replica_candidate_tag(channel_id)) else {
+            return false;
+        };
+        self.advertises_tag(&tag)
     }
 
     /// Advertise this node as a replica candidate for `channel_id` and
@@ -55411,14 +55444,29 @@ impl MeshNode {
 
     /// [`Self::announce_chain`] on behalf of `holder` (one replication
     /// runtime), recording it as a claimant of `origin_hash`'s tag.
+    ///
+    /// The channels of one manager share an origin, and so the tag. When many
+    /// of them call at once (their leader is gone), the calls that waited
+    /// while another announced find the newest tip in place and send nothing:
+    /// an announcement copies and signs the whole capability set.
     pub(crate) async fn announce_chain_held(
         &self,
         holder: u64,
         origin_hash: u64,
         tip_seq: u64,
     ) -> Result<(), AdapterError> {
+        self.chain_tips.lock().insert(origin_hash, tip_seq);
         let mut holders = self.chain_holders.lock().await;
         holders.entry(origin_hash).or_default().insert(holder);
+        let newest = self.chain_tips.lock().get(&origin_hash).copied();
+        let tip_seq = newest.unwrap_or(tip_seq);
+        // The set itself says whether it is in place. A withdrawal, or an
+        // announcement that failed, since the tip was asked for shows there.
+        let hex = Self::chain_hex(origin_hash);
+        let tag = Tag::parse(&format!("causal:{hex}:{tip_seq}"));
+        if tag.is_ok_and(|tag| self.advertises_tag(&tag)) {
+            return Ok(());
+        }
         self.announce_chain(origin_hash, tip_seq).await
     }
 
@@ -55437,6 +55485,8 @@ impl MeshNode {
             }
             holders.remove(&origin_hash);
         }
+        // A claim that waits for the lock now announces the tip it asked for.
+        self.chain_tips.lock().remove(&origin_hash);
         self.withdraw_chain(origin_hash).await
     }
 
@@ -56051,19 +56101,43 @@ impl MeshNode {
         holder: u64,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
-        use super::dataforts::blob::transfer::{
-            next_transfer_stream_id_to, TransferControl, SEND_RETRIES,
-        };
+        // Our half of the pair's id space (BLOB-01): the holder fetching
+        // from us at the same moment cannot pick this id.
+        let stream_id = super::dataforts::blob::next_transfer_stream_id_to(self.node_id(), holder);
+        self.transfer_fetch_chunk_on(holder, stream_id, hash, None)
+            .await
+    }
+
+    /// Whether the holder a chunk is being fetched from on `stream_id` has
+    /// said that it has the chunk.
+    pub(crate) fn blob_transfer_answered(&self, stream_id: u64) -> bool {
+        self.blob_transfer_engine
+            .read()
+            .as_ref()
+            .and_then(|engine| engine.get_pending(stream_id))
+            .is_some_and(|transfer| transfer.total_bytes.is_some())
+    }
+
+    /// [`Self::transfer_fetch_chunk`] on a stream id the caller allocated
+    /// for `holder`, refusing a chunk that is not `declared_len` long.
+    pub(crate) async fn transfer_fetch_chunk_on(
+        self: &Arc<Self>,
+        holder: u64,
+        stream_id: u64,
+        hash: [u8; 32],
+        declared_len: Option<u64>,
+    ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
+        use super::dataforts::blob::transfer::{TransferControl, SEND_RETRIES};
         use super::dataforts::blob::BlobError;
 
         let engine = self.blob_transfer_engine.read().clone().ok_or_else(|| {
             BlobError::Backend("blob transfer: engine not installed (serve_blob_transfer?)".into())
         })?;
-        // Our half of the pair's id space (BLOB-01): the holder fetching
-        // from us at the same moment cannot pick this id.
-        let stream_id = next_transfer_stream_id_to(self.node_id(), holder);
         let (tx, rx) = tokio::sync::oneshot::channel();
         engine.register_pending(stream_id, holder, hash, tx);
+        if let Some(len) = declared_len {
+            engine.expect_len(stream_id, len);
+        }
         // BLOB-02: the registration is owned by this call however it
         // ends. Cleanup used to run only in the result and timeout arms,
         // so a caller that dropped the future (discovery's 10 s probe
@@ -56146,10 +56220,11 @@ impl MeshNode {
     }
 
     /// Fetch the chunk addressed by `hash` from whichever connected
-    /// peer holds it, without the caller naming a holder. Probes peers
-    /// in turn over the transfer transport: a peer that lacks the chunk
-    /// replies `NotFound` promptly (so misses are cheap), and the first
-    /// peer that serves the BLAKE3-verified bytes wins. Returns
+    /// peer holds it, without the caller naming a holder. Probes a few
+    /// peers at a time over the transfer transport: a peer that lacks the
+    /// chunk replies `NotFound` promptly (so misses are cheap), and the
+    /// first peer that serves the BLAKE3-verified bytes wins. The peer that
+    /// served the last chunk is asked first, on its own. Returns
     /// [`BlobError::NotFound`] if no connected peer has it (the caller
     /// may then fall back to its own backend or fail the read).
     ///
@@ -56167,57 +56242,49 @@ impl MeshNode {
     /// Probing sidesteps the ceiling entirely: the holder's prompt
     /// `NotFound` is the membership test. A future optimization can use
     /// a node-level "serves blobs" capability (one tag, no ceiling) or a
-    /// dedicated zero-byte probe frame to ORDER / prune candidates and
-    /// to stay robust against a silent peer; today each probe is bounded
-    /// by [`DISCOVERY_PROBE_TIMEOUT`] so one unresponsive peer can't
-    /// stall the whole search.
+    /// dedicated zero-byte probe frame to ORDER / prune candidates; today
+    /// a peer that is silent for half a second no longer holds up the
+    /// others, and is given up on after ten.
     ///
     /// [`BlobError::NotFound`]: super::dataforts::blob::BlobError::NotFound
-    /// [`DISCOVERY_PROBE_TIMEOUT`]: Self::transfer_fetch_chunk_discovered
     pub async fn transfer_fetch_chunk_discovered(
         self: &Arc<Self>,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
+        self.transfer_fetch_chunk_discovered_of(hash, None).await
+    }
+
+    /// [`Self::transfer_fetch_chunk_discovered`], refusing a chunk that is
+    /// not `declared_len` long.
+    pub(crate) async fn transfer_fetch_chunk_discovered_of(
+        self: &Arc<Self>,
+        hash: [u8; 32],
+        declared_len: Option<u64>,
+    ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
         use super::dataforts::blob::BlobError;
 
-        // Generous enough for a max-chunk (≤4 MiB) transfer from a
-        // healthy holder, tight enough that a silent peer only costs
-        // this once before the search moves on. A miss returns its
-        // `NotFound` long before this fires.
-        const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
         let mut candidates: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
-        let last = self.last_blob_holder.load(Ordering::Relaxed);
-        if let Some(at) = candidates.iter().position(|peer| *peer == last) {
-            candidates.swap(0, at);
-        }
         if candidates.is_empty() {
             return Err(BlobError::NotFound(format!(
                 "blob transfer: no connected peers to discover mesh://{}",
                 Self::blob_hex(&hash)
             )));
         }
-        for peer in candidates {
-            match tokio::time::timeout(
-                DISCOVERY_PROBE_TIMEOUT,
-                self.transfer_fetch_chunk(peer, hash),
-            )
-            .await
-            {
-                // First holder to serve the verified bytes wins.
-                Ok(Ok(bytes)) => {
-                    self.last_blob_holder.store(peer, Ordering::Relaxed);
-                    return Ok(bytes);
-                }
-                // Peer doesn't have it / transient error / went silent —
-                // try the next candidate.
-                Ok(Err(_)) | Err(_) => continue,
-            }
+        let last = self.last_blob_holder.load(Ordering::Relaxed);
+        let known = candidates.iter().position(|peer| *peer == last);
+        if let Some(at) = known {
+            candidates.swap(0, at);
         }
-        Err(BlobError::NotFound(format!(
-            "blob transfer: no connected peer served mesh://{}",
-            Self::blob_hex(&hash)
-        )))
+        let (holder, bytes) = super::dataforts::blob::fetch::discover_chunk(
+            self,
+            candidates,
+            known.is_some(),
+            hash,
+            declared_len,
+        )
+        .await?;
+        self.last_blob_holder.store(holder, Ordering::Relaxed);
+        Ok(bytes)
     }
 }
 
@@ -67569,6 +67636,40 @@ mod chain_helper_tests {
             )),
             "non-causal tag must survive"
         );
+    }
+
+    /// Audit issue 178. Channels of one origin that announce together share
+    /// an announcement, the newest tip wins, and a claim after a withdrawal
+    /// announces again although nobody asked for another tip.
+    #[tokio::test]
+    async fn chain_claims_made_together_share_an_announcement() {
+        const ORIGIN: u64 = 0x42;
+        let cfg = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x5A; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg).await.unwrap();
+        let versions = || node.capability_version.load(Ordering::Relaxed);
+        let advertised = |tip: u64| {
+            let hex = MeshNode::chain_hex(ORIGIN);
+            node.advertises_tag(&causal_tag(format!("{hex}:{tip}")))
+        };
+        let before = versions();
+        let busy = node.baseline_rmw.lock().await;
+        let claims = (0..50).map(|i| node.announce_chain_held(i, ORIGIN, i));
+        let (results, ()) = tokio::join!(futures::future::join_all(claims), async {
+            tokio::task::yield_now().await;
+            drop(busy);
+        });
+        assert!(results.iter().all(Result::is_ok));
+        assert!(advertised(49));
+        let sent = versions() - before;
+        assert!(sent <= 2, "{sent} announcements for 50 claims");
+
+        for holder in 0..50 {
+            assert!(advertised(49), "{holder} still claims it");
+            node.withdraw_chain_held(holder, ORIGIN).await.unwrap();
+        }
+        assert!(!advertised(49));
+        node.announce_chain_held(7, ORIGIN, 49).await.unwrap();
+        assert!(advertised(49));
     }
 
     #[test]

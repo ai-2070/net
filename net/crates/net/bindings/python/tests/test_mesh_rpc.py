@@ -115,6 +115,18 @@ def test_default_retryable_retries_timeout_and_transport() -> None:
     assert default_retryable(_err("RpcTransportError", "x")) is True
 
 
+def test_default_retryable_skips_an_error_whose_handler_ran() -> None:
+    """Only the reply was lost, and a retry runs the handler again. It still
+    says something about the provider's health."""
+    err = _err("RpcServerError", "nrpc:server_error: status=0x0006 message=x")
+    assert default_retryable(err) is True
+    err.handler_ran = False
+    assert default_retryable(err) is True
+    err.handler_ran = True
+    assert default_retryable(err) is False
+    assert default_breaker_failure(err) is True
+
+
 def test_default_retryable_server_error_status_classification() -> None:
     # Internal (0x0006), Backpressure (0x0004), server-Timeout (0x0003) → retry.
     # Both legacy (`status 0x...`) and canonical (`status=0x...`)

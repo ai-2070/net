@@ -22,7 +22,7 @@
 use bytes::Bytes;
 
 use super::adapter::BlobAdapter;
-use super::blob_ref::BlobRef;
+use super::blob_ref::{chunk_payload, BlobRef, Encoding};
 use super::error::BlobError;
 
 /// Classification of an event payload's wire shape.
@@ -250,6 +250,15 @@ pub async fn publish_blob<A: BlobAdapter + ?Sized>(
 /// round-trip guarantee. Failing fast at publish turns that poisoned
 /// ref into an immediate typed [`BlobError::UnsupportedScheme`],
 /// before any bytes hit the backend.
+///
+/// # Shape of the reference
+///
+/// A [`BlobRef::Small`], unless the payload is over the adapter's
+/// [`BlobAdapter::max_single_blob_bytes`] (16 MiB for
+/// [`MeshBlobAdapter`](super::MeshBlobAdapter), the most a peer can fetch
+/// as one chunk). Such a payload becomes a [`BlobRef::Manifest`] of 4 MiB
+/// chunks. `MeshBlobAdapter::fetch` returns at most 256 MiB of one; read a
+/// larger one with `fetch_range`.
 pub async fn publish_blob_ref<A: BlobAdapter + ?Sized>(
     adapter: &A,
     uri: impl Into<String>,
@@ -260,8 +269,15 @@ pub async fn publish_blob_ref<A: BlobAdapter + ?Sized>(
     if !accepted.is_empty() && !accepted.contains(&uri_scheme(&uri)) {
         return Err(BlobError::UnsupportedScheme(uri));
     }
-    let hash: [u8; 32] = blake3::hash(bytes).into();
-    let blob = BlobRef::small(uri, hash, bytes.len() as u64);
+    let splits = adapter
+        .max_single_blob_bytes()
+        .is_some_and(|max| bytes.len() as u64 > max);
+    let blob = if splits {
+        chunk_payload(bytes)?.into_blob_ref(uri, Encoding::Replicated)?
+    } else {
+        let hash: [u8; 32] = blake3::hash(bytes).into();
+        BlobRef::small(uri, hash, bytes.len() as u64)
+    };
     adapter.store(&blob, bytes).await?;
     Ok(blob)
 }
@@ -400,6 +416,41 @@ mod tests {
         blob.verify(&fetched).unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A payload over what one transfer carries is published in chunks a
+    /// peer can fetch; one that fits keeps its single hash. An adapter that
+    /// sets no limit is never handed a manifest.
+    #[tokio::test]
+    async fn a_blob_too_large_for_one_transfer_is_published_in_chunks() {
+        use super::super::transfer::TRANSFER_MAX_CHUNK_BYTES;
+        let redex = std::sync::Arc::new(crate::adapter::net::redex::Redex::new());
+        let adapter = super::super::MeshBlobAdapter::new("publish", redex);
+        let max = TRANSFER_MAX_CHUNK_BYTES as usize;
+
+        let fits = publish_blob_ref(&adapter, "mesh://fits", &vec![1; max])
+            .await
+            .unwrap();
+        assert!(fits.small_hash().is_some());
+
+        let payload = vec![2; max + 1];
+        let encoded = publish_blob(&adapter, "mesh://large", &payload)
+            .await
+            .unwrap();
+        let blob = BlobRef::decode(&encoded).unwrap().unwrap();
+        assert_eq!(blob.uri(), "mesh://large");
+        assert_eq!(blob.size(), payload.len() as u64);
+        assert_eq!(blob.chunks().len(), 5);
+        assert!(blob
+            .chunks()
+            .iter()
+            .all(|chunk| u64::from(chunk.size) <= TRANSFER_MAX_CHUNK_BYTES));
+        assert_eq!(resolve_payload(&encoded, &adapter).await.unwrap(), payload);
+
+        let unlimited = publish_blob_ref(&NoopAdapter::default(), "noop://x", &payload)
+            .await
+            .unwrap();
+        assert!(unlimited.small_hash().is_some());
     }
 
     /// `BlobRef::verify` hard-errors on the Manifest arm because

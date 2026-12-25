@@ -204,25 +204,21 @@ pub fn tick(inputs: TickInputs<'_>) -> StepOutcome {
     // Skip self even if it's listed — emitting a self-heartbeat
     // over the wire would be wasted bytes + a broadcast-loop
     // hazard. The local lag-from-self is always zero by definition.
-    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    for &peer in inputs.replica_set {
-        if peer == inputs.self_node_id {
-            continue;
-        }
-        if !seen.insert(peer) {
-            continue;
-        }
-        outcome.outbound.push(OutboundMessage::Heartbeat {
-            target: peer,
-            msg: SyncHeartbeat {
-                channel_id: inputs.channel_id,
-                tail_seq: inputs.tail_seq,
-                role: inputs.current_role,
-                wall_clock_ms: inputs.wall_clock_ms,
-                features: SYNC_FEATURE_RANGES | SYNC_FEATURE_QUIET,
-            },
-        });
-    }
+    let msg = SyncHeartbeat {
+        channel_id: inputs.channel_id,
+        tail_seq: inputs.tail_seq,
+        role: inputs.current_role,
+        wall_clock_ms: inputs.wall_clock_ms,
+        features: SYNC_FEATURE_RANGES | SYNC_FEATURE_QUIET,
+    };
+    outcome.outbound.extend(
+        heartbeat_targets(inputs.replica_set, inputs.self_node_id)
+            .into_iter()
+            .map(|target| OutboundMessage::Heartbeat {
+                target,
+                msg: msg.clone(),
+            }),
+    );
 
     // Leader-silence detection — only meaningful when we're a
     // Replica (we expect leader heartbeats). A Leader watching
@@ -287,6 +283,17 @@ pub fn tick(inputs: TickInputs<'_>) -> StepOutcome {
     outcome
 }
 
+/// The members of `replica_set` a heartbeat goes to: each once, without
+/// this node.
+pub(super) fn heartbeat_targets(replica_set: &[NodeId], self_node_id: NodeId) -> Vec<NodeId> {
+    let mut seen = std::collections::BTreeSet::new();
+    replica_set
+        .iter()
+        .copied()
+        .filter(|&peer| peer != self_node_id && seen.insert(peer))
+        .collect()
+}
+
 /// Compute the deterministic election winner from the runtime's
 /// current view + return the right [`PendingTransition`] for the
 /// coordinator. Called by the runtime when the coordinator is in
@@ -334,7 +341,7 @@ where
 /// Extension: which replica roles emit periodic heartbeats?
 /// Leader + Replica do; Candidate (transient) and Idle (not
 /// participating) stay silent.
-trait ReplicaRoleExt {
+pub(super) trait ReplicaRoleExt {
     fn emits_heartbeats(self) -> bool;
 }
 

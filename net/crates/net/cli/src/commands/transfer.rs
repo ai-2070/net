@@ -293,8 +293,8 @@ async fn run_recv_blob(
     };
     let started = Instant::now();
     // Stream the blob chunk-by-chunk straight to disk rather than
-    // assembling the whole payload in RAM first: peak memory is ~one chunk,
-    // so the practical size ceiling is free disk, not process memory.
+    // assembling the whole payload in RAM first: at most eight chunks (32
+    // MiB) are in memory, so the practical size ceiling is free disk, not process memory.
     // `fetch_blob_stream` yields verified chunks in manifest order, so
     // writing them sequentially preserves integrity (no whole-blob rehash).
     use futures::StreamExt as _;
@@ -499,25 +499,18 @@ async fn run_send_dir(args: SendDirArgs, output: Option<OutputFormat>) -> Result
         )));
     }
 
-    // `store_dir` walks the tree, content-addresses every leaf, builds
-    // the manifest, and stores everything into the adapter — returning
-    // the manifest `BlobRef` a peer fetches by. We need a real adapter
-    // for it to store into; persist it iff `--store` was given, else use
-    // an ephemeral in-memory one (manifest computed, bytes not retained).
-    let (adapter, staged) = match args.store.as_deref() {
-        Some(dir) => (
-            persistent_adapter(dir, "send-dir").await?,
-            Some(dir.display().to_string()),
-        ),
-        None => (
-            Arc::new(MeshBlobAdapter::new("send-dir", Arc::new(Redex::new()))),
-            None,
-        ),
-    };
-
-    let manifest_ref = transport::store_dir(&adapter, &args.path)
-        .await
-        .map_err(|e| sdk(format!("store_dir `{}`: {e}", args.path.display())))?;
+    // Both walk the tree, content-address every leaf and build the
+    // manifest, whose `BlobRef` a peer fetches by. `store_dir` also stores
+    // it all; without `--store` nothing is kept.
+    let staged = args.store.as_deref().map(|dir| dir.display().to_string());
+    let manifest_ref = match args.store.as_deref() {
+        Some(dir) => {
+            let adapter = persistent_adapter(dir, "send-dir").await?;
+            transport::store_dir(&adapter, &args.path).await
+        }
+        None => transport::hash_dir(&args.path).await,
+    }
+    .map_err(|e| sdk(format!("store_dir `{}`: {e}", args.path.display())))?;
 
     let view = SendDirView {
         remote_ref: hex::encode(manifest_ref.encode()),

@@ -257,11 +257,12 @@ link overrun it, and what is lost is sent again. Raise the limit to 4 MiB
 
 `send-blob` and `recv-blob` **stream to and from disk** — they never hold
 the whole blob in memory. `recv-blob` writes each verified chunk to
-its `<out>.partial.<nonce>` staging file as it arrives; `send-blob` reads the source (file or
+its `<out>.partial.<nonce>` staging file in order, with up to eight chunks
+(32 MiB) on their way or waiting for their turn; `send-blob` reads the source (file or
 stdin) one chunk at a time, hashing and (with `--store`) persisting each
 before reading the next. The store keeps its recently used chunks open, up
-to 64 of them or 64 MiB, so peak memory is roughly **one chunk** (4 MiB) plus
-that, and the practical size ceiling for a single file is free disk, not RAM.
+to 64 of them or 64 MiB, so peak memory for a send is roughly **one chunk**
+(4 MiB) plus that, and the practical size ceiling for a single file is free disk, not RAM.
 
 The one hard bound that remains is **per chunk**: the receiver rejects any
 single chunk whose declared length exceeds `TRANSFER_MAX_CHUNK_BYTES`
@@ -270,10 +271,10 @@ single chunk whose declared length exceeds `TRANSFER_MAX_CHUNK_BYTES`
 `send-dir` / `recv-dir` likewise don't buffer the whole tree — they
 content-address and fetch leaf files individually, bounded by
 `--concurrency` (recv side), so peak memory tracks a handful of in-flight
-leaves rather than the total transfer size. A large multi-chunk leaf
-streams to disk one chunk at a time too (like `recv-blob`), so even a
-directory containing one huge file stays bounded to ~one chunk per
-in-flight leaf.
+leaves rather than the total transfer size: at most 32 MiB of chunks for
+`recv-dir`, whatever the size of a leaf, and one chunk for each of the few
+leaves `send-dir` reads at once. Without `--store`, `send-dir` hashes the
+tree and keeps nothing.
 
 ---
 
