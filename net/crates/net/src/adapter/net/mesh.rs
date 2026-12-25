@@ -13554,6 +13554,15 @@ struct PeerRecipient {
     session: Arc<NetSession>,
 }
 
+/// Whether `peer` is down, as far as the failure detector knows. Such a peer
+/// stays in the peer table for some time, in case it recovers; announcements
+/// are not sent to it meanwhile. One that recovers is sent this node's own at
+/// once ([`MeshNode::push_after_recovery`]), and other origins' as they renew
+/// them.
+fn has_failed(detector: &FailureDetector, peer: u64) -> bool {
+    detector.status(peer) == NodeStatus::Failed
+}
+
 /// Snapshot every live peer as an OWNED [`PeerRecipient`] list.
 ///
 /// THE forwarding primitive: one place iterates the peer map, the iteration
@@ -13565,10 +13574,17 @@ struct PeerRecipient {
 /// is sent one datagram it will drop, which is the same best-effort semantics
 /// every forwarding path here already had — and strictly better than holding the
 /// map still to avoid it.
-fn snapshot_peers(peers: &DashMap<u64, PeerInfo>, exclude: Option<u64>) -> Vec<PeerRecipient> {
+///
+/// With `detector`, a peer it holds Failed is left out as well.
+fn snapshot_peers(
+    peers: &DashMap<u64, PeerInfo>,
+    exclude: Option<u64>,
+    detector: Option<&FailureDetector>,
+) -> Vec<PeerRecipient> {
     peers
         .iter()
         .filter(|entry| exclude != Some(entry.value().node_id))
+        .filter(|entry| detector.is_none_or(|d| !has_failed(d, entry.value().node_id)))
         .map(|entry| PeerRecipient {
             addr: entry.value().addr(),
             session: entry.value().session.clone(),
@@ -34503,7 +34519,7 @@ impl MeshNode {
             .retain(|_, (_, read_at)| now.duration_since(*read_at) < PINGWAVE_BATCH_TAKES_TTL);
         let mut chosen: Vec<&[u8; EnhancedPingwave::SIZE]> = Vec::with_capacity(pending.len());
         let mut datagram = Vec::with_capacity(4 + PINGWAVE_BATCH_MAX * EnhancedPingwave::SIZE);
-        for peer in snapshot_peers(&ctx.peers, None) {
+        for peer in snapshot_peers(&ctx.peers, None, None) {
             let addr = peer.addr;
             chosen.clear();
             chosen.extend(
@@ -49846,6 +49862,7 @@ impl MeshNode {
             }
         }
         let peers = ctx.peers.clone();
+        let failure_detector = ctx.failure_detector.clone();
         let sink = ctx.sink.clone();
         let partition_filter = ctx.partition_filter.clone();
 
@@ -49853,7 +49870,7 @@ impl MeshNode {
             // Snapshot FIRST (HOLD-2 item 2): this path used the borrowed
             // session AFTER awaiting, so the shard stayed wedged for the whole
             // fan-out rather than for one send.
-            for peer in snapshot_peers(&peers, Some(from_node)) {
+            for peer in snapshot_peers(&peers, Some(from_node), Some(&failure_detector)) {
                 if partition_filter.contains(&peer.addr) {
                     continue;
                 }
@@ -49934,6 +49951,7 @@ impl MeshNode {
             }
         }
         let peers = ctx.peers.clone();
+        let failure_detector = ctx.failure_detector.clone();
         let sink = ctx.sink.clone();
         let partition_filter = ctx.partition_filter.clone();
         let router = ctx.router.clone();
@@ -49958,6 +49976,7 @@ impl MeshNode {
             let recipients: Vec<PeerRecipient> = peers
                 .iter()
                 .filter(|entry| entry.value().node_id != sender_node_id)
+                .filter(|entry| !has_failed(&failure_detector, entry.value().node_id))
                 .filter(|entry| {
                     // Not to another tenant's session, and not to one
                     // that has not enrolled yet: a provisional session
@@ -49978,7 +49997,7 @@ impl MeshNode {
                 })
                 .collect();
             #[cfg(not(feature = "webrtc"))]
-            let recipients = snapshot_peers(&peers, Some(sender_node_id));
+            let recipients = snapshot_peers(&peers, Some(sender_node_id), Some(&failure_detector));
             for peer in recipients {
                 if Some(peer.addr) == next_hop_addr {
                     continue; // split horizon: that's our path to the origin
@@ -54672,6 +54691,9 @@ impl MeshNode {
     /// per-peer failure is logged and skipped rather than short-circuiting the
     /// fan-out. Shared by the immediate announce path and the RT-1 trailing-edge
     /// flush so the two can't drift (RT-1 review Finding 14).
+    ///
+    /// A peer that is down ([`has_failed`]) is left out, but keeps its marks:
+    /// they are dropped when it recovers or leaves the peer table.
     async fn broadcast_emission(&self, emission: &SendEmission) {
         let peers: Vec<(u64, u64)> = self
             .peers
@@ -54694,6 +54716,7 @@ impl MeshNode {
                 .retain_own_marks(|node_id| live.contains(&node_id));
             peers
                 .iter()
+                .filter(|(node_id, _)| !has_failed(&self.failure_detector, *node_id))
                 .map(|&(node_id, session)| {
                     (
                         node_id,
@@ -54705,6 +54728,7 @@ impl MeshNode {
         } else {
             peers
                 .iter()
+                .filter(|(node_id, _)| !has_failed(&self.failure_detector, *node_id))
                 .map(|&(node_id, _)| (node_id, Vec::new(), Vec::new()))
                 .collect()
         };
@@ -63837,6 +63861,63 @@ mod fold_publisher_helpers_tests {
         assert_eq!(gw.local_subnet(), SubnetId::GLOBAL);
         assert_eq!(gw.forwarded_count(), 0);
         assert_eq!(gw.dropped_count(), 0);
+    }
+
+    /// Neither this node's announcement nor another's that it forwards goes
+    /// to a peer that is down.
+    #[tokio::test]
+    async fn announcements_are_not_sent_to_a_failed_peer() {
+        use super::super::behavior::capability::{CapabilityAnnouncement, CapabilitySet};
+        let cfg = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x17u8; 32])
+            .with_session_timeout(Duration::from_millis(100));
+        let node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+        let addr = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        let origin = EntityKeypair::generate();
+        let (live, gone, origin_id) = (1u64, 2u64, origin.node_id());
+        for peer in [live, gone, origin_id] {
+            node.test_install_session(peer, peer);
+            node.failure_detector.heartbeat(peer, addr);
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        for peer in [live, origin_id] {
+            node.failure_detector.heartbeat(peer, addr);
+        }
+        assert_eq!(node.failure_detector.check_all(), [gone]);
+
+        let sent_to = |peer: u64| {
+            let session = node.peers.get(&peer).unwrap().session.clone();
+            [
+                SUBPROTOCOL_CAPABILITY_ANN,
+                super::super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_PART,
+            ]
+            .map(|id| {
+                let stream = session.try_stream(u64::from(id));
+                stream.map_or(0, |stream| stream.current_tx_seq())
+            })
+        };
+        node.announce_capabilities(CapabilitySet::new().add_tag("own"))
+            .await
+            .unwrap();
+        let own = sent_to(live);
+        assert!(own[0] + own[1] > 0, "the live peer got this node's own");
+        assert_eq!(sent_to(gone), [0, 0]);
+
+        let caps = CapabilitySet::new().add_tag("other");
+        let mut ann = CapabilityAnnouncement::new(origin_id, origin.entity_id().clone(), 1, caps);
+        ann.sign(&origin);
+        MeshNode::handle_capability_announcement(&ann.to_bytes(), origin_id, &node.dispatch_ctx());
+        let forwarded = async {
+            while sent_to(live)[0] == own[0] {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), forwarded)
+            .await
+            .expect("forwarded to the live peer");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(sent_to(gone), [0, 0]);
     }
 
     /// Peers that fail together are withdrawn together: one packet to each
