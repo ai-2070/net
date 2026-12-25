@@ -51434,6 +51434,22 @@ impl MeshNode {
         // why it cannot be an additional credential (one chain per
         // Subscribe on the wire). Capability filters still apply.
         //
+        // Every gate below that a chain has to pass verifies it whole. A peer
+        // that rejoins presents the same chains again, all of them on this
+        // task, so the signatures of one that passed before are not verified
+        // again ([`TokenCache::check_presented`]). Its expiry, revocation,
+        // roots, subject and scope are. A channel that requires no token
+        // passes without looking at the chain, so nothing is remembered.
+        let gate_presented = |gate: &dyn Fn(bool) -> bool| match (
+            ctx.token_cache.as_ref(),
+            presented_chain.as_ref(),
+        ) {
+            (Some(cache), Some(chain)) if cfg.token_required() => {
+                cache.check_presented(chain, gate)
+            }
+            _ => gate(false),
+        };
+
         // Yields the hash the group grant was verified against, which
         // is NOT the channel's — see `RetainedChain::grant_hash` for why
         // that distinction has to survive past this function.
@@ -51442,14 +51458,17 @@ impl MeshNode {
                 return (false, Some(AckReason::Unauthorized));
             }
             (Some(group), QueueGroupPolicy::TokenBound) => {
-                if !cfg.can_join_queue_group(
-                    &peer_entity,
-                    channel.as_str(),
-                    group,
-                    presented_chain.as_ref(),
-                    revocation,
-                    skew_secs,
-                ) || !cfg.caps_allow_subscribe(&peer_caps)
+                if !gate_presented(&|presigned| {
+                    cfg.queue_group_gate(
+                        &peer_entity,
+                        channel.as_str(),
+                        group,
+                        presented_chain.as_ref(),
+                        revocation,
+                        skew_secs,
+                        presigned,
+                    )
+                }) || !cfg.caps_allow_subscribe(&peer_caps)
                 {
                     tracing::debug!(
                         from_node = format!("{:#x}", from_node),
@@ -51465,14 +51484,17 @@ impl MeshNode {
         };
 
         if group_grant_hash.is_none()
-            && !cfg.can_subscribe(
-                &peer_caps,
-                &peer_entity,
-                requested_hash,
-                presented_chain.as_ref(),
-                revocation,
-                skew_secs,
-            )
+            && !gate_presented(&|presigned| {
+                cfg.subscribe_gate(
+                    &peer_caps,
+                    &peer_entity,
+                    requested_hash,
+                    presented_chain.as_ref(),
+                    revocation,
+                    skew_secs,
+                    presigned,
+                )
+            })
         {
             return (false, Some(AckReason::Unauthorized));
         }
@@ -77492,6 +77514,79 @@ mod identity_readiness_tests {
             (true, None),
             "re-authenticating restores admission"
         );
+    }
+
+    /// Audit issue 142: a chain presented again skips only its signatures.
+    /// Whatever could have changed since still refuses it, and so does any
+    /// other content, down to one bit of a signature.
+    #[tokio::test]
+    async fn a_chain_presented_again_is_still_checked_for_all_but_its_signatures() {
+        let (mut node, root) = publisher().await;
+        let subscriber = EntityKeypair::generate();
+        let other = EntityKeypair::generate();
+        let peer = subscriber.node_id();
+        let ctx = node.dispatch_ctx();
+        for peer in [&subscriber, &other] {
+            install_incarnation(&node, peer.node_id(), 0xA1);
+            prove(&node, &ctx, peer).expect("proof");
+        }
+        let refused = (false, Some(AckReason::Unauthorized));
+        let credential = credential_for(&root, subscriber.entity_id());
+
+        // A signature that does not verify is refused each time, and is not
+        // mistaken for the genuine chain once that is known.
+        let mut forged = credential.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        for _ in 0..2 {
+            assert_eq!(subscribe_verdict(&ctx, peer, Some(&forged)), refused);
+        }
+        for _ in 0..2 {
+            let verdict = subscribe_verdict(&ctx, peer, Some(&credential));
+            assert_eq!(verdict, (true, None));
+        }
+        assert_eq!(subscribe_verdict(&ctx, peer, Some(&forged)), refused);
+
+        // Someone else presenting it.
+        let verdict = subscribe_verdict(&ctx, other.node_id(), Some(&credential));
+        assert_eq!(verdict, refused);
+
+        // Expiry.
+        let channel = ChannelName::new(CHANNEL).expect("name");
+        let brief = TokenChain::single(PermissionToken::issue(
+            &root,
+            subscriber.entity_id().clone(),
+            TokenScope::SUBSCRIBE,
+            channel.hash(),
+            2,
+            0,
+        ))
+        .to_bytes();
+        let verdict = subscribe_verdict(&ctx, peer, Some(&brief));
+        assert_eq!(verdict, (true, None));
+        tokio::time::sleep(Duration::from_millis(3_100)).await;
+        assert_eq!(subscribe_verdict(&ctx, peer, Some(&brief)), refused);
+
+        // Revocation.
+        let cache = ctx.token_cache.as_ref().expect("token cache");
+        cache.revocation().revoke_below(root.entity_id(), 1);
+        assert_eq!(subscribe_verdict(&ctx, peer, Some(&credential)), refused);
+
+        // A channel that no longer names the issuer as a root.
+        let fresh = Arc::new(TokenCache::new());
+        let chain = TokenChain::from_bytes(&credential).unwrap();
+        assert!(fresh.check_presented(&chain, |known| !known));
+        drop(ctx);
+        let registry = Arc::new(ChannelConfigRegistry::new());
+        registry.insert(
+            ChannelConfig::new(ChannelId::new(channel))
+                .with_token_roots(vec![other.entity_id().clone()]),
+        );
+        let owned = Arc::get_mut(&mut node).expect("the only handle");
+        owned.set_channel_configs(registry);
+        owned.set_token_cache(fresh.clone());
+        let ctx = node.dispatch_ctx();
+        assert!(fresh.check_presented(&chain, |known| known), "known");
+        assert_eq!(subscribe_verdict(&ctx, peer, Some(&credential)), refused);
     }
 
     /// Identity readiness is not a way to launder someone else's grant:
