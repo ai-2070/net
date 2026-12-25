@@ -586,6 +586,78 @@ impl ServeHandle {
     }
 }
 
+/// The dispatcher every serve shape registers: hand a frame to the bridge's
+/// queue without waiting, since this runs on the task that receives every
+/// packet.
+///
+/// A frame that meets a full queue is dropped, though the transport has
+/// acknowledged it. It is counted
+/// ([`ServiceMetricsAtomic::inbound_queue_full_total`]), and a REQUEST is
+/// answered `Backpressure`, so its caller does not wait out its deadline, or
+/// forever without one. Answers in flight are bounded with the `NotFound` ones.
+pub(super) fn inbound_dispatcher(
+    mesh: &Arc<MeshNode>,
+    service: &str,
+    metrics: &Arc<ServiceMetricsAtomic>,
+    tx: mpsc::Sender<RpcInboundEvent>,
+) -> RpcInboundDispatcher {
+    // Weak: the mesh owns the dispatcher.
+    let mesh = Arc::downgrade(mesh);
+    let service: Arc<str> = Arc::from(service);
+    let metrics = Arc::clone(metrics);
+    Arc::new(move |ev| {
+        let Err(mpsc::error::TrySendError::Full(ev)) = tx.try_send(ev) else {
+            return;
+        };
+        let dropped = metrics
+            .inbound_queue_full_total
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if dropped.is_power_of_two() {
+            tracing::warn!(
+                service = %service,
+                dropped,
+                "nrpc: the service's queue is full; dropping frames"
+            );
+        }
+        let Some(meta) = ev
+            .payload
+            .get(..EVENT_META_SIZE)
+            .and_then(EventMeta::from_bytes)
+        else {
+            return;
+        };
+        // The checks of `bridge_origin_check`, for the frames worth answering.
+        if meta.dispatch != DISPATCH_RPC_REQUEST
+            || ev.from_node == 0
+            || meta.origin_hash != ev.origin_hash
+            || is_cross_service_request(&ev.payload, &service)
+        {
+            return;
+        }
+        let Some(mesh) = mesh.upgrade() else { return };
+        let Ok(permit) = mesh.rpc_not_found_permits().try_acquire_owned() else {
+            return;
+        };
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            let _permit = permit;
+            emit_terminal_refusal(
+                &mesh,
+                &service,
+                RpcStatus::Backpressure,
+                Bytes::from_static(
+                    b"the service's request queue is full; the call was not started",
+                ),
+                meta.origin_hash,
+                meta.seq_or_ts,
+                ev.from_node,
+            )
+            .await;
+        });
+    })
+}
+
 /// OA2-E0.2 P0 — cross-service confused-deputy guard for the serve
 /// bridges.
 ///
@@ -6152,8 +6224,8 @@ impl MeshNode {
         // Bridge: a tokio mpsc the inbound dispatcher pushes into.
         // The bridge task drains it and runs each event through
         // the fold. Bounded so a runaway publisher can't OOM the
-        // server; over-cap pushes drop the inbound event (which
-        // surfaces to the caller as a timeout).
+        // server; see `inbound_dispatcher` for what over-cap
+        // pushes do.
         let (tx, mut rx) = mpsc::channel::<RpcInboundEvent>(1024);
 
         // T1.2 cache: maps each caller's wire `origin_hash` to the
@@ -6261,12 +6333,7 @@ impl MeshNode {
 
         // Register the inbound dispatcher. Push into the mpsc;
         // the bridge task does the actual fold work.
-        let dispatcher: RpcInboundDispatcher = Arc::new(move |ev| {
-            // Best-effort send — over-cap means the bridge can't
-            // keep up; drop and let the caller time out. Logging
-            // here would spam.
-            let _ = tx.try_send(ev);
-        });
+        let dispatcher = inbound_dispatcher(self, service, &metrics_for_bridge, tx);
         // Register the service in `rpc_local_services` and refresh
         // the self-indexed announcement BEFORE installing the
         // dispatcher so the callee-side gate (in the bridge below)
@@ -6890,9 +6957,7 @@ impl MeshNode {
         // drive — without a live caller transport.
         #[cfg(any(test, feature = "fixtures"))]
         let test_inbound_tx = tx.clone();
-        let dispatcher: RpcInboundDispatcher = Arc::new(move |ev| {
-            let _ = tx.try_send(ev);
-        });
+        let dispatcher = inbound_dispatcher(self, service, &metrics_for_bridge, tx);
         // Register the service + refresh the self-indexed
         // announcement BEFORE installing the dispatcher, exactly as
         // the unary path does: the callee-side gate reads the local
@@ -7412,9 +7477,7 @@ impl MeshNode {
         // (see `ServeHandle::inject_inbound_for_test`).
         #[cfg(any(test, feature = "fixtures"))]
         let test_inbound_tx = tx.clone();
-        let dispatcher: RpcInboundDispatcher = Arc::new(move |ev| {
-            let _ = tx.try_send(ev);
-        });
+        let dispatcher = inbound_dispatcher(self, service, &metrics_for_bridge, tx);
         // The §8a drainer task (see the note above). Exits when `resp_tx`
         // (held by the emit closure and the bridge's denial path) is gone.
         let response_drain = tokio::spawn(drain_responses(
@@ -8074,9 +8137,7 @@ impl MeshNode {
         // (see `ServeHandle::inject_inbound_for_test`).
         #[cfg(any(test, feature = "fixtures"))]
         let test_inbound_tx = tx.clone();
-        let dispatcher: RpcInboundDispatcher = Arc::new(move |ev| {
-            let _ = tx.try_send(ev);
-        });
+        let dispatcher = inbound_dispatcher(self, service, &metrics_for_bridge, tx);
         // The §8a drainer task (see the note above). Exits when `resp_tx`
         // (held by the emit closure and the bridge's denial path) is gone.
         let response_drain = tokio::spawn(drain_responses(

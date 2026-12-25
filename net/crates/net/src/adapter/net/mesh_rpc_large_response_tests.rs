@@ -4,7 +4,8 @@
 use super::*;
 use crate::adapter::net::cortex::{
     encode_rpc_route, rpc::large_response, EventMeta, RpcContext, RpcHandler, RpcHandlerError,
-    RpcResponsePayload, RpcStatus, DISPATCH_RPC_RESPONSE, HEADER_NRPC_HANDLER_RAN,
+    RpcResponsePayload, RpcStatus, DISPATCH_RPC_REQUEST, DISPATCH_RPC_RESPONSE,
+    HEADER_NRPC_HANDLER_RAN,
 };
 use crate::adapter::net::mesh_rpc::{CallOptions, RpcError};
 use crate::adapter::net::session::TxAdmit;
@@ -707,6 +708,64 @@ async fn a_refused_large_reply_is_told_to_its_caller() {
         .any(|(name, _)| name == HEADER_NRPC_HANDLER_RAN));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(caller.rpc_client_pending_arc().retained_for_test(), (0, 0));
+    caller.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+/// A REQUEST that meets the service's full queue is answered and counted; any
+/// other frame is counted. Failure-mode audit issue 139.
+#[tokio::test]
+async fn a_request_that_meets_a_full_queue_is_answered() {
+    use crate::adapter::net::cortex::{RpcInboundEvent, RpcRequestPayload, DISPATCH_RPC_CANCEL};
+    let (caller, server) = connected_pair(true).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _serve = server
+        .serve_rpc("busy", Arc::new(SizedHandler(calls.clone())))
+        .unwrap();
+    // Subscribes the caller to the service's replies.
+    let options = CallOptions::default();
+    caller
+        .call(server.node_id(), "busy", Bytes::from_static(b"x"), options)
+        .await
+        .unwrap();
+
+    let origin = caller.identity.entity_id().origin_hash();
+    let frame = |dispatch: u8, call_id: u64| {
+        let mut payload = EventMeta::new(dispatch, 0, origin, call_id, 0)
+            .to_bytes()
+            .to_vec();
+        encode_rpc_route(&mut payload, 0);
+        RpcRequestPayload {
+            service: "busy".into(),
+            deadline_ns: 0,
+            flags: 0,
+            headers: vec![],
+            body: Bytes::new(),
+        }
+        .encode_into(&mut payload);
+        RpcInboundEvent {
+            session_id: 1,
+            channel_hash: 0,
+            origin_hash: origin,
+            from_node: caller.node_id(),
+            payload: payload.into(),
+        }
+    };
+    let metrics = server.rpc_metrics_arc().for_service("busy");
+    let (tx, _queue) = tokio::sync::mpsc::channel(1);
+    let dispatch = crate::adapter::net::mesh_rpc::inbound_dispatcher(&server, "busy", &metrics, tx);
+    let pending = caller.rpc_client_pending_arc();
+    let answer = pending.register(7, server.node_id());
+    dispatch(frame(DISPATCH_RPC_REQUEST, 6));
+    dispatch(frame(DISPATCH_RPC_REQUEST, 7));
+    dispatch(frame(DISPATCH_RPC_CANCEL, 6));
+    let answer = tokio::time::timeout(Duration::from_secs(5), answer)
+        .await
+        .expect("the refused call is answered")
+        .unwrap();
+    assert_eq!(answer.status, RpcStatus::Backpressure);
+    let dropped = metrics.inbound_queue_full_total.load(Ordering::Relaxed);
+    assert_eq!(dropped, 2);
     caller.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
 }
