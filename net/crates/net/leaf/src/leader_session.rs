@@ -59,7 +59,7 @@ use crate::bootstrap::gloo_timer_sleep;
 use crate::error::{LeafError, Result, RpcError};
 use crate::identity::IdentitySecrets;
 use crate::leader::{
-    call_in_use, decode_admitted, envelope, no_such_call, no_such_registration,
+    call_in_use, decode_admitted, envelope, follower_lock_name, no_such_call, no_such_registration,
     registration_refusal_is_transient, scope_name, FollowerEvent, GenerationLease, LeaderBackend,
     LeaderRequest, OrgRelay, ProxyClient, ProxyFailure, ProxyOutcome, ProxyServer, ProxySide,
     ProxyTransport, ProxyValue, Replier,
@@ -446,6 +446,12 @@ struct Shared {
     /// [`Bootstrap`]. Here so `close` can end one — the lock a
     /// parked bootstrap holds is the origin's only lock.
     bootstrap: RefCell<Option<Bootstrap>>,
+    /// The lock that tells the leader this follower's page still lives
+    /// ([`follower_lock_name`]). It belongs to `client`, and goes with it.
+    follower_lock: RefCell<Option<WebLock>>,
+    /// This page was hidden for good, as far as it could tell, and has taken
+    /// its leave of the leader.
+    away: Cell<bool>,
     vault: Rc<IdentityVault>,
     transport: Rc<BroadcastTransport>,
     channel: BroadcastChannel,
@@ -519,6 +525,8 @@ impl Lifecycle {
             queued: RefCell::new(Vec::new()),
             overflowed: Cell::new(0),
             bootstrap: RefCell::new(None),
+            follower_lock: RefCell::new(None),
+            away: Cell::new(false),
             vault,
             transport,
             channel,
@@ -526,6 +534,7 @@ impl Lifecycle {
         });
 
         install_channel_listener(&shared);
+        install_page_listeners(&shared)?;
 
         // One round of contention. `ifAvailable` so a follower learns
         // it is a follower immediately instead of blocking behind the
@@ -975,6 +984,7 @@ impl Lifecycle {
         }
         drop(server);
         *self.shared.client.borrow_mut() = None;
+        *self.shared.follower_lock.borrow_mut() = None;
         *self.shared.lease.borrow_mut() = None;
         self.shared.queued.borrow_mut().clear();
         // Releasing the lock is what triggers a follower's promotion,
@@ -1256,6 +1266,7 @@ async fn take_leadership(shared: &Rc<Shared>, previous: Option<u64>) -> Result<(
         }
     }
     *shared.client.borrow_mut() = None;
+    *shared.follower_lock.borrow_mut() = None;
 
     let connect_opts = shared.state.borrow().connect_opts.clone();
     let sink = event_sink(shared);
@@ -1302,6 +1313,7 @@ async fn take_leadership(shared: &Rc<Shared>, previous: Option<u64>) -> Result<(
     // follower learns the generation, and its declaration is already
     // in the registry reconciliation is about to read.
     replay_queued(shared);
+    watch_followers(shared);
     emit(
         shared,
         &format!("{{\"type\":\"leader_changed\",\"generation\":\"{generation}\"}}"),
@@ -1340,6 +1352,111 @@ fn attach_as_follower(shared: &Rc<Shared>) -> Result<()> {
     let mut client = ProxyClient::new(shared.transport.clone(), follower, declared, capabilities);
     client.attach();
     *shared.client.borrow_mut() = Some(client);
+    *shared.follower_lock.borrow_mut() = None;
+    spawn_local(hold_follower_lock(Rc::downgrade(shared), follower));
+    Ok(())
+}
+
+/// Take the lock that shows this tab is alive while it is `follower`, and
+/// tell the leader about it.
+///
+/// After the attach, not before: nothing about following waits for it. A
+/// context that refuses the lock is a follower whose crash goes unnoticed.
+async fn hold_follower_lock(shared: Weak<Shared>, follower: u64) {
+    let Some(scope) = shared.upgrade().map(|s| s.state.borrow().scope.clone()) else {
+        return;
+    };
+    let lock = match request_web_lock(&follower_lock_name(&scope, follower), false).await {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return,
+        Err(error) => {
+            report(&format!("taking this tab's follower lock: {error}"));
+            return;
+        }
+    };
+    let Some(shared) = shared.upgrade() else {
+        return;
+    };
+    // This tab may have been promoted, or attached again, meanwhile.
+    let mut client = shared.client.borrow_mut();
+    if let Some(client) = client.as_mut().filter(|c| c.follower_id() == follower) {
+        *shared.follower_lock.borrow_mut() = Some(lock);
+        client.hold_lock();
+    }
+}
+
+/// Wait for the lock of every follower that newly said it holds one. Getting
+/// it means that follower's page is gone, whether it said so or not.
+fn watch_followers(shared: &Rc<Shared>) {
+    let (followers, lease) = {
+        let mut server = shared.server.borrow_mut();
+        let Some(server) = server.as_mut() else {
+            return;
+        };
+        (server.take_pending_watches(), server.lease())
+    };
+    for follower in followers {
+        let name = follower_lock_name(&shared.state.borrow().scope, follower);
+        let shared = Rc::downgrade(shared);
+        let lease = lease.clone();
+        spawn_local(async move {
+            match request_web_lock(&name, false).await {
+                Ok(lock) => drop(lock),
+                Err(error) => {
+                    report(&format!("watching a follower: {error}"));
+                    return;
+                }
+            }
+            let Some(shared) = shared.upgrade().filter(|_| lease.is_live()) else {
+                return;
+            };
+            if let Some(server) = shared.server.borrow_mut().as_mut() {
+                server.depart(follower);
+            }
+            serve_releases(&shared).await;
+            reconcile(&shared).await;
+            flush_events(&shared);
+        });
+    }
+}
+
+/// Take this tab's leave of the leader when its page goes away, and come
+/// back if the browser brings the page back from its cache.
+fn install_page_listeners(shared: &Rc<Shared>) -> Result<()> {
+    let window = window()?;
+    let weak = Rc::downgrade(shared);
+    let hide = Closure::wrap(Box::new(move |_event: JsValue| {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        if let Ok(mut client) = shared.client.try_borrow_mut() {
+            if let Some(client) = client.as_mut() {
+                client.detach();
+                shared.away.set(true);
+            }
+        }
+    }) as Box<dyn FnMut(JsValue)>);
+    let weak = Rc::downgrade(shared);
+    let show = Closure::wrap(Box::new(move |_event: JsValue| {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        if !shared.away.replace(false) || shared.client.borrow().is_none() {
+            return;
+        }
+        // As a new follower: what this one held is gone.
+        let lost = shared.state.borrow().generation;
+        if let Err(error) = reattach(&shared, lost) {
+            report(&format!("re-attaching a restored page: {error}"));
+        }
+    }) as Box<dyn FnMut(JsValue)>);
+    for (event, listener) in [("pagehide", hide), ("pageshow", show)] {
+        window
+            .add_event_listener_with_callback(event, listener.as_ref().unchecked_ref())
+            .map_err(|e| js_err("listening for the page going away", &e))?;
+        // The window outlives the session; the closure must too.
+        listener.forget();
+    }
     Ok(())
 }
 
@@ -1647,6 +1764,7 @@ fn dispatch(shared: &Rc<Shared>, text: &str) {
         // reconciliation subscribes what is still wanted. Running the
         // release first means the two cannot argue about a channel
         // this message just gave up.
+        watch_followers(shared);
         let releasing = Rc::clone(shared);
         let reconciling = Rc::clone(shared);
         spawn_local(async move {
@@ -2071,6 +2189,19 @@ impl LeaderBackend for NodeBackend {
             ));
         }
         failed
+    }
+
+    fn release(&mut self, from: ProxySide) {
+        for stream in self.streams.release(from) {
+            stream.close();
+        }
+        // The node first: it settles the live calls of a service as it
+        // stops serving it, and only then do the relay's handles go.
+        let services = self.org.borrow().services_of(from);
+        for service in services {
+            self.node.backend_org_unserve(&service);
+        }
+        self.org.borrow_mut().release(from);
     }
 
     fn perform(&mut self, from: ProxySide, request: LeaderRequest, reply: Replier) {
@@ -2796,7 +2927,8 @@ impl LeaderBackend for NodeBackend {
                 // Evaluated unconditionally: a `debug_assert!`
                 // around the CALL would remove the dispatch from a
                 // release build entirely.
-                let unhandled = answer_stream_request(&self.streams.clone(), self, other, reply);
+                let unhandled =
+                    answer_stream_request(&self.streams.clone(), self, from, other, reply);
                 debug_assert!(
                     unhandled.is_none(),
                     "the stream arms prefilter, so nothing is handed back"
