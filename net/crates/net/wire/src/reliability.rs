@@ -2638,6 +2638,9 @@ mod tests {
         for seq in 0..10u64 {
             s.on_send(descriptor(seq, Bytes::from_static(b"x")));
         }
+        s.share
+            .path()
+            .set_least_round_trip(Duration::from_millis(5));
         let window = |s: &ReliableStream| s.share.path().window();
         let window0 = window(&s);
         let nack = NackPayload {
@@ -2684,12 +2687,11 @@ mod tests {
         let stream = || {
             let mut s = ReliableStream::with_settings(Duration::from_secs(2), 1000, 3);
             (0..10).for_each(|seq| s.on_send(descriptor(seq, Bytes::from_static(b"x"))));
+            // The path is long: what is acknowledged now was sent a while ago.
+            let round_trip = Duration::from_secs(8);
+            s.pending.iter_mut().for_each(|p| p.sent_at -= round_trip);
+            s.share.path().set_least_round_trip(round_trip);
             s
-        };
-        // An acknowledgement measures the round trip, which is next to nothing
-        // here. This makes the next one come before a resend could.
-        let far = |s: &ReliableStream| {
-            s.share.path().set_least_round_trip(Duration::from_secs(8));
         };
         let cut = |s: &ReliableStream| s.share.path().window() < crate::path::INITIAL_WINDOW_BYTES;
         let nack = |missing_bitmap| NackPayload {
@@ -2700,9 +2702,7 @@ mod tests {
         // 4 overtook 3, and 3 arrives right after, by itself or in a range.
         let mut s = stream();
         assert_eq!(s.on_nack(&nack(0)).len(), 1);
-        far(&s);
         s.on_ack_ranges(3, &[(4, 6)]);
-        far(&s);
         s.on_ack(6);
         assert!(!cut(&s) && s.suspects.is_empty());
         let mut s = stream();
@@ -2714,7 +2714,6 @@ mod tests {
         // Three later ones arrived: by the ranges, or by the NACK itself.
         let mut s = stream();
         s.on_nack(&nack(0));
-        far(&s);
         s.on_ack_ranges(3, &[(4, 6)]);
         assert!(!cut(&s), "only two");
         s.on_ack_ranges(3, &[(4, 7)]);
