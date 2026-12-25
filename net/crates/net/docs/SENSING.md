@@ -83,7 +83,7 @@ refused, and the (empty) table is skipped by the heartbeat sweep.
 |------|---------|---------|
 | `enable_sensing_coalescing` | `false` | master switch; off = fully inert |
 | `sensing_interest_ttl` | 30 s | soft-state lifetime; rows refresh at ttl/2, drop after 2 misses. Also the ceiling on what an inbound registration may request — a peer cannot pin rows past this |
-| `max_interests_per_peer` | 512 | per-downstream cap on `(interest, provider)` rows; over-cap registrations are refused, refreshes never are |
+| `max_interests_per_peer` | 512 | per-peer cap (this node's own leased watches have 4096) on `(interest, provider)` rows; over-cap registrations are refused, refreshes never are |
 | `attestation_cadence_floor` | 50 ms | sample intervals below this get a structured cadence refusal, not a stream |
 | `continuity_factor` (`k`) | 3 | `continuity_window = k × max(promised_cadence, own D)` (plan §4.5) |
 | `sensing_owner_root` | `None` (self) | the owner scope this node serves (plan §4.10). Set every fleet member to the owner's commitment so they accept each other's registrations; setting it explicitly also opts into fleet-membership admission for multi-hop coalescing |

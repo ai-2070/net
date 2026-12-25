@@ -28,6 +28,13 @@
 //! that reads its prompt first, and staying with a site that is too busy to be
 //! ready. `--load 140` is where the last one starts to matter.
 //!
+//! `--fleet 20x50` measures instead what it costs to watch 20 sites with 50
+//! models each, `--pool-per-model` with GPUs of its own for every model:
+//!
+//! ```text
+//! cargo run --release ... --example gpu_federation -- --fleet 20x50 --pool-per-model
+//! ```
+//!
 //! `model/model.py` runs the same federation in virtual time, for trying a
 //! policy over hundreds of seeds.
 //!
@@ -39,6 +46,7 @@
 // `tests/gpu_federation.rs` drives the parts this binary does not.
 #[allow(dead_code)]
 mod federation;
+mod fleet;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -71,6 +79,8 @@ struct Args {
     load: u64,
     /// Datagrams lost between regions, in ten thousand.
     loss: u64,
+    fleet: Option<fleet::Fleet>,
+    pool_per_model: bool,
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -83,6 +93,8 @@ fn parse_args() -> Result<Args, Error> {
         chat: false,
         load: 100,
         loss: 0,
+        fleet: None,
+        pool_per_model: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -93,6 +105,15 @@ fn parse_args() -> Result<Args, Error> {
             }
             "--chat" => {
                 args.chat = true;
+                continue;
+            }
+            "--pool-per-model" => {
+                args.pool_per_model = true;
+                continue;
+            }
+            "--fleet" => {
+                let size = it.next().ok_or("--fleet needs a size")?;
+                args.fleet = Some(fleet::Fleet::parse(&size)?);
                 continue;
             }
             _ => {}
@@ -122,6 +143,7 @@ fn sites(ready_within: Duration, uniform: bool) -> Vec<SiteSpec> {
         name,
         region,
         partner: false,
+        pool_per_model: false,
         gpu,
         slots,
         tokens_per_sec,
@@ -559,6 +581,10 @@ async fn chat(args: &Args) -> Result<(), Error> {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args = parse_args()?;
+    if let Some(mut fleet) = args.fleet {
+        fleet.pool_per_model = args.pool_per_model;
+        return fleet::run(&fleet, args.seed, args.seconds).await;
+    }
     if args.chat {
         return chat(&args).await;
     }

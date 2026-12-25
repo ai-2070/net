@@ -23,6 +23,7 @@ fn site(
         name,
         region,
         partner: false,
+        pool_per_model: false,
         gpu,
         slots,
         tokens_per_sec: 100,

@@ -45,15 +45,12 @@ use crate::adapter::net::identity::EntityId;
 /// Handles, not capabilities. One warmed capability costs one handle per
 /// AUTHORITY-SCOPED contributor it needs — Owner plus every DISCOVER audience
 /// the family actually leased for it — so a family holding two leased DISCOVER
-/// grants per capability warms ~21 capabilities, not 64. The plan's older
-/// "64 warmed capabilities per clone family" wording described a bound this
-/// registry has never enforced; OLB-2B.3b corrects it there to
-/// "64 retained authority-scoped route demands".
-pub(crate) const MAX_HANDLES_PER_FAMILY: usize = 64;
+/// grants per capability warms ~170 capabilities, not 512.
+pub(crate) const MAX_HANDLES_PER_FAMILY: usize = 512;
 /// Max distinct retained node slots.
-pub(crate) const MAX_NODE_SLOTS: usize = 256;
+pub(crate) const MAX_NODE_SLOTS: usize = 1024;
 /// Max slots rebuilt in ONE synchronous application. Work beyond this stays
-/// authoritative in `pending` and re-marks, so a 256-slot rebuild becomes several
+/// authoritative in `pending` and re-marks, so a 1024-slot rebuild becomes several
 /// yielding quanta rather than one unbroken burst.
 const APPLY_QUANTUM: usize = 64;
 
@@ -4264,20 +4261,20 @@ mod tests {
         let f = fixture();
         let family = f.family();
         let mut held = Vec::new();
-        for i in 0..62u32 {
+        for i in 0..MAX_HANDLES_PER_FAMILY - 2 {
             held.push(
                 family
                     .demand(key(1, &format!("nrpc:fill-{i}")))
                     .expect("fill"),
             );
         }
-        assert_eq!(family.handles(), 62);
+        assert_eq!(family.handles(), MAX_HANDLES_PER_FAMILY - 2);
         let before = no_effect(&f, &family);
 
         assert_eq!(
             family.demand_set(set(&[10, 11, 12], "nrpc:wide")).err(),
             Some(DemandRefused::FamilyAtCapacity),
-            "62 + 3 exceeds the 64-handle family budget"
+            "three more than the two handles left"
         );
         assert_eq!(
             no_effect(&f, &family),
@@ -4291,9 +4288,9 @@ mod tests {
         // through, so the refusal above was the budget and not the batching.
         let fits = family
             .demand_set(set(&[10, 11], "nrpc:wide"))
-            .expect("62 + 2 fits exactly");
+            .expect("two fit exactly");
         assert_eq!(fits.len(), 2);
-        assert_eq!(family.handles(), 64);
+        assert_eq!(family.handles(), MAX_HANDLES_PER_FAMILY);
     }
 
     /// W-A2 — the node bound is checked for every NEW distinct slot, and a
@@ -4301,14 +4298,15 @@ mod tests {
     #[test]
     fn a_demand_set_past_the_node_bound_retains_nothing() {
         let f = fixture();
-        // Fill the node to 255 with four families, none of which may exceed 64.
+        // Fill the node to one short of its bound, with as many families as
+        // the family bound takes.
         let mut fillers = Vec::new();
         let mut held = Vec::new();
-        for chunk in 0..4u32 {
+        for chunk in 0..MAX_NODE_SLOTS / MAX_HANDLES_PER_FAMILY {
             let filler = f.family();
-            for i in 0..64u32 {
-                let n = chunk * 64 + i;
-                if n == 255 {
+            for i in 0..MAX_HANDLES_PER_FAMILY {
+                let n = chunk * MAX_HANDLES_PER_FAMILY + i;
+                if n == MAX_NODE_SLOTS - 1 {
                     break;
                 }
                 held.push(
@@ -4319,14 +4317,14 @@ mod tests {
             }
             fillers.push(filler);
         }
-        assert_eq!(f.registry.retained_slots(), 255);
+        assert_eq!(f.registry.retained_slots(), MAX_NODE_SLOTS - 1);
 
         let family = f.family();
         let before = no_effect(&f, &family);
         assert_eq!(
             family.demand_set(set(&[20, 21], "nrpc:pair")).err(),
             Some(DemandRefused::NodeAtCapacity),
-            "255 + 2 new slots exceeds the 256-slot node bound"
+            "two new slots and room for one"
         );
         assert_eq!(
             no_effect(&f, &family),
@@ -4338,9 +4336,9 @@ mod tests {
         // One new slot still fits — so the refusal counted the set, not the call.
         let one = family
             .demand_set(set(&[20], "nrpc:pair"))
-            .expect("255 + 1 fits");
+            .expect("one fits");
         assert_eq!(one.len(), 1);
-        assert_eq!(f.registry.retained_slots(), 256);
+        assert_eq!(f.registry.retained_slots(), MAX_NODE_SLOTS);
     }
 
     /// W-A2b — an ALREADY-RETAINED key costs no node capacity, so a set that
@@ -5340,9 +5338,10 @@ mod tests {
         assert_eq!(f.registry.pending_slots(), 0);
     }
 
-    /// The 256 bound is STRUCTURAL on the pool plane too: pool ownership is
-    /// physically attached to the source slot, so a refused 257th slot owns no
-    /// cell and can publish no pool.
+    /// The node bound is STRUCTURAL on the pool plane too: pool ownership is
+    /// physically attached to the source slot, so a slot refused past the
+    /// bound (257th when the bound was 256) owns no cell and can publish no
+    /// pool.
     #[test]
     fn the_two_hundred_fifty_seventh_slot_can_publish_no_pool() {
         let f = fixture();
@@ -5355,7 +5354,7 @@ mod tests {
         }
         assert_eq!(f.registry.retained_slots(), MAX_NODE_SLOTS);
 
-        let refused = key(1, "nrpc:cap256");
+        let refused = key(1, &format!("nrpc:cap{MAX_NODE_SLOTS}"));
         let overflow = f.family();
         assert_eq!(
             overflow.demand(refused.clone()).err(),
@@ -5364,7 +5363,7 @@ mod tests {
 
         // Rebuild everything the node DOES retain, in as many quanta as it
         // takes, then count the pools.
-        for _ in 0..16 {
+        for _ in 0..=MAX_NODE_SLOTS / APPLY_QUANTUM {
             if f.registry.pending_slots() == 0 {
                 break;
             }
@@ -5477,8 +5476,8 @@ mod tests {
     /// consumes no identity, and the set is ordered so a per-key loop provably
     /// would.
     ///
-    /// The family holds 63 of 64 handles and asks for three NEW keys. A loop
-    /// admits the first (63 < 64), minting an incarnation, and refuses the
+    /// The family has one handle left and asks for three NEW keys. A loop
+    /// admits the first, minting an incarnation, and refuses the
     /// second. The prefix handle is then dropped, the slot retires, and every
     /// count returns to its starting value EXCEPT the identity high-water mark
     /// and the retirement counter — which is exactly why the assertion is total.
@@ -5487,7 +5486,7 @@ mod tests {
         let f = fixture();
         let family = f.family();
         let mut held = Vec::new();
-        for i in 0..63u32 {
+        for i in 0..MAX_HANDLES_PER_FAMILY - 1 {
             held.push(
                 family
                     .demand(key(1, &format!("nrpc:fill-{i}")))
@@ -5495,7 +5494,7 @@ mod tests {
             );
         }
         let before = no_effect(&f, &family);
-        assert_eq!(before.handles, 63);
+        assert_eq!(before.handles, MAX_HANDLES_PER_FAMILY - 1);
 
         assert_eq!(
             family.demand_set(set(&[40, 41, 42], "nrpc:late")).err(),

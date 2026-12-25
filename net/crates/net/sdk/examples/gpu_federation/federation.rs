@@ -235,7 +235,9 @@ pub struct SiteSpec {
     /// from it and grants ours the use of its models.
     pub partner: bool,
     pub gpu: &'static str,
-    /// Concurrent requests the pool runs.
+    /// Give every model GPUs of its own instead of one pool for all.
+    pub pool_per_model: bool,
+    /// Concurrent requests a pool runs.
     pub slots: usize,
     pub tokens_per_sec: u32,
     /// Requests that may wait for a slot before the site answers `Busy`.
@@ -781,8 +783,9 @@ impl Drop for SlowLink {
 
 struct SiteShared {
     spec: SiteSpec,
-    scheduler: Arc<Scheduler>,
-    /// Runs the requests instead of `scheduler`, when the cluster is real.
+    /// The pool behind each model. Models may share one.
+    pools: HashMap<&'static str, Arc<Scheduler>>,
+    /// Runs the requests instead of `pools`, when the cluster is real.
     backend: Option<Arc<dyn Backend>>,
     /// Per model on offer.
     readiness: Mutex<HashMap<&'static str, ReadinessRegistration>>,
@@ -794,11 +797,23 @@ struct SiteShared {
 }
 
 impl SiteShared {
-    /// Tell sensing that the scheduler's state moved. One pool serves every
-    /// model, so all of them are affected.
+    /// Tell sensing that the state of every pool moved.
     fn changed(&self) {
         for registration in self.readiness.lock().values() {
             registration.changed();
+        }
+    }
+
+    /// Tell sensing that the state of `model`'s pool moved, for every model
+    /// that shares it.
+    fn pool_changed(&self, model: &str) {
+        let Some(pool) = self.pools.get(model) else {
+            return;
+        };
+        for (other, registration) in self.readiness.lock().iter() {
+            if self.pools.get(other).is_some_and(|p| Arc::ptr_eq(p, pool)) {
+                registration.changed();
+            }
         }
     }
 
@@ -855,8 +870,23 @@ impl Site {
         } else {
             OrgAccess::SameOrg
         };
+        let now = Instant::now();
+        let mut pools = HashMap::new();
+        if spec.pool_per_model {
+            for model in &spec.models {
+                let models = vec![model.clone()];
+                let pool = SiteSpec {
+                    models,
+                    ..spec.clone()
+                };
+                pools.insert(model.name, Arc::new(Scheduler::new(&pool, now)));
+            }
+        } else {
+            let pool = Arc::new(Scheduler::new(&spec, now));
+            pools.extend(spec.models.iter().map(|m| (m.name, pool.clone())));
+        }
         let shared = Arc::new(SiteShared {
-            scheduler: Arc::new(Scheduler::new(&spec, Instant::now())),
+            pools,
             backend,
             spec,
             readiness: Mutex::new(HashMap::new()),
@@ -895,7 +925,7 @@ impl Site {
         let readiness = self.mesh.sensing()?.provide(
             CapabilityId::new(capability(model)),
             Arc::new(Readiness {
-                scheduler: self.shared.scheduler.clone(),
+                scheduler: self.shared.pools[model].clone(),
                 backend: self.shared.backend.clone(),
                 model,
                 ready_within: self.shared.spec.ready_within,
@@ -932,8 +962,8 @@ impl Site {
     /// Stop offering `model`: refuse new requests, finish those under way,
     /// then take the service down.
     pub async fn withdraw(&self, model: &'static str) -> Result<(), Error> {
-        self.shared.scheduler.withdraw(model);
-        self.shared.changed();
+        self.shared.pools[model].withdraw(model);
+        self.shared.pool_changed(model);
         while self.shared.active.lock().get(model).is_some_and(|n| *n > 0) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -983,13 +1013,18 @@ impl Site {
         self.pool_task = Some(tokio::spawn(async move {
             loop {
                 let now = Instant::now();
+                // The operator's view: one record for the whole site.
+                let pools = shared.pools.values();
+                let load = pools.clone().map(|p| p.load(now)).fold(0.0, f32::max);
+                let mut warm: Vec<String> = pools.flat_map(|p| p.warm(now)).collect();
+                warm.sort();
+                warm.dedup();
                 let record = IslandRecord {
-                    // One pool per node here, so the node id names it.
                     id: mesh.node_id(),
                     units: UnitSet::new((0..shared.spec.slots as u32).collect()),
                     host: mesh.node_id(),
-                    capabilities: shared.scheduler.warm(now),
-                    load: shared.scheduler.load(now),
+                    capabilities: warm,
+                    load,
                     p50_latency_us: PREFILL.as_micros() as u32,
                 };
                 if let Err(error) = mesh.publish_island_topology(record).await {
@@ -1023,22 +1058,23 @@ impl Site {
         *self.mesh.node().entity_id().as_bytes()
     }
 
+    /// The pool its first model runs in.
     pub fn scheduler(&self) -> &Scheduler {
-        &self.shared.scheduler
+        &self.shared.pools[self.shared.spec.models[0].name]
     }
 
     /// Take capacity out from under the mesh, as local work on the cluster
     /// would, and announce the change.
     pub fn occupy(&self, model: &'static str, tokens: u32) -> Option<Ticket> {
-        let ticket = self.shared.scheduler.admit(model, tokens, Instant::now());
-        self.shared.changed();
+        let ticket = self.shared.pools[model].admit(model, tokens, Instant::now());
+        self.shared.pool_changed(model);
         ticket
     }
 
     /// [`Scheduler::evict`], announced.
     pub fn evict(&self, model: &'static str, load: Duration) {
-        self.shared.scheduler.evict(model, load);
-        self.shared.changed();
+        self.shared.pools[model].evict(model, load);
+        self.shared.pool_changed(model);
     }
 
     pub fn usage(&self) -> Vec<UsageRecord> {
@@ -1088,19 +1124,19 @@ async fn infer(
 ) -> Result<(), String> {
     let name = site.spec.name.to_string();
     let arrived = Instant::now();
-    let Some(ticket) = site.scheduler.admit_request(model, &request, arrived) else {
+    let Some(ticket) = site.pools[model].admit_request(model, &request, arrived) else {
         *site.refused.lock() += 1;
         return sink.send_wait(&InferEvent::Busy { site: name }).await;
     };
-    site.changed();
+    site.pool_changed(model);
     // The slot is reserved until `finish` even if the caller hangs up, so the
     // edge for its release must not depend on this handler surviving.
     let release = site.clone();
     tokio::spawn(async move {
         tokio::time::sleep_until(ticket.start.into()).await;
-        release.changed();
+        release.pool_changed(model);
         tokio::time::sleep_until(ticket.finish.into()).await;
-        release.changed();
+        release.pool_changed(model);
     });
 
     let chunk =
@@ -1399,9 +1435,7 @@ impl Ingress {
         let ids = sites.iter().map(|site| site.node_id).collect();
         let ingress = Self::on(mesh, client, ids, true);
         for model in models {
-            let watch = SensingQuery::new(capability(model));
-            let watch = ingress.mesh.sensing()?.watch(watch)?;
-            ingress.watches.lock().push(watch);
+            ingress.watch(model)?;
         }
         Ok(ingress)
     }
@@ -1684,6 +1718,32 @@ impl Ingress {
         Ok(Vec::new())
     }
 
+    /// Keep readiness for `model` flowing, from every site that offers it.
+    pub fn watch(&self, model: &str) -> Result<(), Error> {
+        let wanted = capability(model);
+        let mut watches = self.watches.lock();
+        if !watches.iter().any(|w| w.capability() == wanted) {
+            let query = SensingQuery::new(wanted);
+            watches.push(self.mesh.sensing()?.watch(query)?);
+        }
+        Ok(())
+    }
+
+    /// How many sites it has a readiness verdict from for `model`.
+    pub fn seen(&self, model: &str) -> usize {
+        let wanted = capability(model);
+        let mut watches = self.watches.lock();
+        let watch = watches.iter_mut().find(|w| w.capability() == wanted);
+        let Some(Ok(snapshot)) = watch.map(|w| w.snapshot()) else {
+            return 0;
+        };
+        let known = |id: &&u64| {
+            let row = snapshot.provider(**id);
+            row.is_some_and(|row| row.viability() != SensedViability::Potential)
+        };
+        self.sites.lock().iter().filter(known).count()
+    }
+
     /// Whether this ingress sees and can call every one of `sites` for
     /// `model`, and has a readiness verdict from each when it senses.
     fn settled(&self, model: &str, sites: &[u64]) -> Result<bool, Error> {
@@ -1717,15 +1777,9 @@ impl Ingress {
         if !sites.iter().all(|id| node.direct_round_trip(*id).is_some()) {
             return Ok(false);
         }
-        let mut watches = self.watches.lock();
+        self.watch(model)?;
         let wanted = capability(model);
-        if !watches.iter().any(|w| w.capability() == wanted) {
-            watches.push(
-                self.mesh
-                    .sensing()?
-                    .watch(SensingQuery::new(wanted.clone()))?,
-            );
-        }
+        let mut watches = self.watches.lock();
         let Some(watch) = watches.iter_mut().find(|w| w.capability() == wanted) else {
             return Ok(false);
         };
@@ -1785,6 +1839,18 @@ impl Federation {
     /// [`Self::stand_up_apart`], with what runs each site's requests. `None`
     /// simulates it.
     pub async fn stand_up_with(
+        specs: Vec<(SiteSpec, Option<Arc<dyn Backend>>)>,
+        regions: &[&str],
+        apart: Duration,
+        sensing: bool,
+    ) -> Result<Self, Error> {
+        let federation = Self::assemble(specs, regions, apart, sensing).await?;
+        federation.settle().await?;
+        Ok(federation)
+    }
+
+    /// [`Self::stand_up_with`], without waiting until every call can be made.
+    pub async fn assemble(
         specs: Vec<(SiteSpec, Option<Arc<dyn Backend>>)>,
         regions: &[&str],
         apart: Duration,
@@ -1855,16 +1921,14 @@ impl Federation {
                 .announce_capabilities(CapabilitySet::new())
                 .await?;
         }
-        let federation = Self {
+        Ok(Self {
             sites,
             ingresses: callers,
             links: Mutex::new(links),
             apart,
             shared,
             orgs: [org, partner],
-        };
-        federation.settle().await?;
-        Ok(federation)
+        })
     }
 
     /// Bring a site up while everything else runs. A new name joins: every
@@ -1910,7 +1974,7 @@ impl Federation {
     pub async fn offer(&self, site: &Site, model: &'static str) -> Result<(), Error> {
         let spec = site.spec().models.iter().find(|m| m.name == model);
         let spec = spec.ok_or("the site has no such model")?;
-        site.shared.scheduler.offer(spec, Instant::now());
+        site.shared.pools[model].offer(spec, Instant::now());
         site.serve(model, &self.shared)?;
         let public = site.public_capabilities();
         site.mesh.announce_capabilities(public).await?;

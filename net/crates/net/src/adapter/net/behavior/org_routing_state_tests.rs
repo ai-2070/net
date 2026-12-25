@@ -659,14 +659,22 @@ fn a_spent_family_budget_refuses_from_the_registry_every_time() {
     let f = fixture();
     let state = f.state(credentials(Vec::new()));
     let leased = ConsumerGrantSnapshot::empty();
-    for i in 0..64u32 {
+    for i in 0..MAX_HANDLES_PER_FAMILY {
         assert_eq!(
             state.route_handle(&cap(&format!("nrpc:c{i}")), &leased),
             RouteLookup::Warm
         );
     }
-    assert_eq!(state.handles(), 64, "the budget is exactly spent");
-    assert_eq!(state.entries(), 64, "64 grantless capabilities fit");
+    assert_eq!(
+        state.handles(),
+        MAX_HANDLES_PER_FAMILY,
+        "the budget is exactly spent"
+    );
+    assert_eq!(
+        state.entries(),
+        MAX_HANDLES_PER_FAMILY,
+        "grantless capabilities cost one each"
+    );
 
     for i in 0..3u32 {
         assert_eq!(
@@ -688,8 +696,8 @@ fn a_spent_family_budget_refuses_from_the_registry_every_time() {
 }
 
 /// **The residual-capacity schedule, kept executable.** A refusal of a WIDE
-/// demand set says nothing about a NARROW one that still fits: at 62 of 64 a
-/// width-3 capability is refused, and a width-1 capability must still warm.
+/// demand set says nothing about a NARROW one that still fits: with two handles
+/// left a width-3 capability is refused, and a width-1 capability must still warm.
 ///
 /// This is the exact cross-capability regression that justified removing the
 /// family-global refusal record — one wide refusal answered every later
@@ -711,8 +719,8 @@ fn a_wide_refusal_does_not_poison_residual_capacity() {
     }
     let state = f.state(credentials(grants));
 
-    // 62 of 64 spent: two handles remain.
-    fill_to_total(&state, &leased, 62);
+    // Two handles remain.
+    fill_to_total(&state, &leased, MAX_HANDLES_PER_FAMILY - 2);
     let entries = state.entries();
 
     // `wide` needs Owner + two leased audiences = 3, and only 2 remain.
@@ -721,7 +729,11 @@ fn a_wide_refusal_does_not_poison_residual_capacity() {
         RouteLookup::Cold(ColdReason::Refused(DemandRefused::FamilyAtCapacity)),
         "a width-3 set does not fit in two handles"
     );
-    assert_eq!(state.handles(), 62, "and it retained none of them");
+    assert_eq!(
+        state.handles(),
+        MAX_HANDLES_PER_FAMILY - 2,
+        "and it retained none of them"
+    );
     assert_eq!(state.entries(), entries, "and published no entry");
 
     // The two spare handles are STILL SPENDABLE by a DIFFERENT capability.
@@ -730,15 +742,15 @@ fn a_wide_refusal_does_not_poison_residual_capacity() {
         RouteLookup::Warm,
         "a wide refusal must not poison residual capacity"
     );
-    assert_eq!(state.handles(), 63);
+    assert_eq!(state.handles(), MAX_HANDLES_PER_FAMILY - 1);
     assert_eq!(state.entries(), entries + 1);
 }
 
 /// Option-A accounting: the family bound is on DEMANDS, not capabilities.
 ///
 /// This is the property the plan text was corrected to state. One leased
-/// DISCOVER grant per capability costs two demands, so 32 capabilities fit and
-/// the 33rd is refused — under a "64 warmed capabilities" bound it would not be.
+/// DISCOVER grant per capability costs two demands, so the family is full with
+/// 32 capabilities fewer than its bound, and the next is refused.
 #[test]
 fn the_family_bound_counts_demands_not_capabilities() {
     let f = fixture();
@@ -764,6 +776,15 @@ fn the_family_bound_counts_demands_not_capabilities() {
     }
     assert_eq!(state.handles(), 64, "two demands per capability");
     assert_eq!(state.entries(), 32, "so 32 capabilities, not 64");
+    // Spend the rest on capabilities without a grant, one demand each.
+    for i in 0..MAX_HANDLES_PER_FAMILY - 64 {
+        assert_eq!(
+            state.route_handle(&cap(&format!("nrpc:plain{i}")), &leased),
+            RouteLookup::Warm
+        );
+    }
+    assert_eq!(state.handles(), MAX_HANDLES_PER_FAMILY);
+    assert_eq!(state.entries(), MAX_HANDLES_PER_FAMILY - 32);
     assert_eq!(
         state.route_handle(&cap("nrpc:c32"), &leased),
         RouteLookup::Cold(ColdReason::Refused(DemandRefused::FamilyAtCapacity)),
@@ -788,9 +809,9 @@ fn a_full_node_refuses_every_attempt_until_a_retirement() {
     let f = fixture();
     let mut held = Vec::new();
     let mut fillers = Vec::new();
-    for chunk in 0..4u32 {
+    for chunk in 0..MAX_NODE_SLOTS / MAX_HANDLES_PER_FAMILY {
         let filler = f.registry.new_family().expect("family");
-        for i in 0..64u32 {
+        for i in 0..MAX_HANDLES_PER_FAMILY {
             held.push(
                 filler
                     .demand(SlotKey {
@@ -799,7 +820,10 @@ fn a_full_node_refuses_every_attempt_until_a_retirement() {
                             audience_handle: [0x5A; 32],
                         })
                         .expect("private"),
-                        capability: cap(&format!("nrpc:fill{}", chunk * 64 + i)),
+                        capability: cap(&format!(
+                            "nrpc:fill{}",
+                            chunk * MAX_HANDLES_PER_FAMILY + i
+                        )),
                     })
                     .expect("fill"),
             );
@@ -860,9 +884,9 @@ fn a_narrowed_demand_warms_on_a_full_node_without_a_retirement() {
     // capacity: it creates nothing, so being full cannot refuse it.
     let mut held = Vec::new();
     let mut fillers = Vec::new();
-    for chunk in 0..4u32 {
+    for chunk in 0..MAX_NODE_SLOTS / MAX_HANDLES_PER_FAMILY {
         let filler = f.registry.new_family().expect("family");
-        for i in 0..64u32 {
+        for i in 0..MAX_HANDLES_PER_FAMILY {
             let key = if (chunk, i) == (0, 0) {
                 owner_key(&capability)
             } else {
@@ -872,7 +896,7 @@ fn a_narrowed_demand_warms_on_a_full_node_without_a_retirement() {
                         audience_handle: [0x5A; 32],
                     })
                     .expect("private"),
-                    capability: cap(&format!("nrpc:fill{}", chunk * 64 + i)),
+                    capability: cap(&format!("nrpc:fill{}", chunk * MAX_HANDLES_PER_FAMILY + i)),
                 }
             };
             held.push(filler.demand(key).expect("fill"));
@@ -979,14 +1003,14 @@ fn a_refused_entry_retains_no_partial_demand() {
     let state = f.state(credentials(grants));
     let leased_ref = &leased;
 
-    // Spend 63 of 64 handles on grantless capabilities.
-    for i in 0..63u32 {
+    // Spend all handles but one on grantless capabilities.
+    for i in 0..MAX_HANDLES_PER_FAMILY - 1 {
         assert_eq!(
             state.route_handle(&cap(&format!("nrpc:c{i}")), leased_ref),
             RouteLookup::Warm
         );
     }
-    assert_eq!(state.handles(), 63);
+    assert_eq!(state.handles(), MAX_HANDLES_PER_FAMILY - 1);
     let slots = f.registry.retained_slots();
     let identities = f.registry.allocated_ids_for_test();
 
@@ -996,13 +1020,21 @@ fn a_refused_entry_retains_no_partial_demand() {
         state.route_handle(&cap("nrpc:wide"), leased_ref),
         RouteLookup::Cold(ColdReason::Refused(DemandRefused::FamilyAtCapacity))
     );
-    assert_eq!(state.handles(), 63, "not one handle of the set was kept");
+    assert_eq!(
+        state.handles(),
+        MAX_HANDLES_PER_FAMILY - 1,
+        "not one handle of the set was kept"
+    );
     assert_eq!(
         f.registry.retained_slots(),
         slots,
         "and no slot was created"
     );
-    assert_eq!(state.entries(), 63, "and no index entry was published");
+    assert_eq!(
+        state.entries(),
+        MAX_HANDLES_PER_FAMILY - 1,
+        "and no index entry was published"
+    );
     assert!(
         state.warm(&cap("nrpc:wide")).is_none(),
         "a refused capability is not warm"
@@ -1404,13 +1436,13 @@ fn a_refused_rederivation_leaves_the_entry_exactly_as_it_was() {
         RouteLookup::Warm
     );
     // Spend the family's whole budget, so the width-2 upgrade cannot fit.
-    for i in 0..63u32 {
+    for i in 0..MAX_HANDLES_PER_FAMILY - 1 {
         assert_eq!(
             state.route_handle(&cap(&format!("nrpc:c{i}")), &unleased),
             RouteLookup::Warm
         );
     }
-    assert_eq!(state.handles(), 64);
+    assert_eq!(state.handles(), MAX_HANDLES_PER_FAMILY);
     let entries = state.entries();
     let slots = f.registry.retained_slots();
 
@@ -1423,7 +1455,7 @@ fn a_refused_rederivation_leaves_the_entry_exactly_as_it_was() {
 
     assert_eq!(
         state.handles(),
-        64,
+        MAX_HANDLES_PER_FAMILY,
         "nothing was released for a refused set"
     );
     assert_eq!(state.entries(), entries);
@@ -1440,7 +1472,7 @@ fn a_refused_rederivation_leaves_the_entry_exactly_as_it_was() {
         state.route_handle(&capability, &leased),
         RouteLookup::Cold(ColdReason::Refused(DemandRefused::FamilyAtCapacity))
     );
-    assert_eq!(state.handles(), 64);
+    assert_eq!(state.handles(), MAX_HANDLES_PER_FAMILY);
 }
 
 // ---------------- §4.3: replacement is charged on the PROJECTED footprint
