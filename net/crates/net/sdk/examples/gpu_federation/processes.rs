@@ -53,9 +53,8 @@ enum Command {
     /// Answer once every model is seen at every site: how many are, and the
     /// seconds since the node was told to begin.
     SeeAll,
-    /// Watch for [`WATCH`], and answer with how many are seen at the end and
-    /// for how many seconds some were not.
-    Watch,
+    /// Answer with what [`watch`] finds.
+    Watch { site: u64 },
     /// What it has spent so far.
     Cost,
     /// Send requests, and answer with how they went.
@@ -116,7 +115,7 @@ pub async fn node() -> Result<(), Error> {
                 let seen = until(ingress()?, &models, |seen| seen == all).await;
                 say(&(seen, begun.elapsed().as_secs_f64()))?;
             }
-            Command::Watch => say(&watch(ingress()?, &models, all).await)?,
+            Command::Watch { site } => say(&watch(ingress()?, &models, all, site).await)?,
             Command::Cost => {
                 let site = site.as_ref();
                 say(&Spent {
@@ -147,16 +146,24 @@ async fn until(ingress: &Ingress, models: &[&str], enough: impl Fn(usize) -> boo
     }
 }
 
-async fn watch(ingress: &Ingress, models: &[&str], all: usize) -> (usize, f64) {
-    let (begun, mut last, mut blind) = (Instant::now(), Instant::now(), Duration::ZERO);
+/// How many pairs are in sight after [`WATCH`], and for how many seconds some
+/// were not: of `site`, and of the others.
+async fn watch(ingress: &Ingress, models: &[&str], all: usize, site: u64) -> (usize, f64, f64) {
+    let (begun, mut last) = (Instant::now(), Instant::now());
+    let (mut there, mut elsewhere) = (Duration::ZERO, Duration::ZERO);
     loop {
-        let seen = models.iter().map(|model| ingress.seen(model)).sum();
-        if seen < all {
-            blind += last.elapsed();
+        let seen: usize = models.iter().map(|model| ingress.seen(model)).sum();
+        let here = models.iter().filter(|model| ingress.sees(site, model));
+        let here = here.count();
+        if here < models.len() {
+            there += last.elapsed();
+        }
+        if seen - here.min(seen) < all - models.len() {
+            elsewhere += last.elapsed();
         }
         last = Instant::now();
         if begun.elapsed() > WATCH {
-            return (seen, blind.as_secs_f64());
+            return (seen, there.as_secs_f64(), elsewhere.as_secs_f64());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -347,19 +354,23 @@ pub async fn run(
     Answers::print(answers);
 
     for node in &mut ingresses {
-        node.write(&Command::Watch)?;
+        node.write(&Command::Watch {
+            site: addresses[0].0,
+        })?;
     }
     // Killed, not shut down: nobody is told.
     drop(sites.remove(0));
     let mut site = site(0, &passes[0], addresses[0].2.to_string())?;
     let _: SocketAddr = site.read()?;
     sites.insert(0, site);
-    let answers: Vec<(usize, f64)> = ingresses
+    let answers: Vec<(usize, f64, f64)> = ingresses
         .iter_mut()
         .map(Node::read)
         .collect::<Result<_, _>>()?;
-    let seen: usize = answers.iter().map(|(seen, _)| seen).sum();
-    let blind = answers.iter().map(|(_, blind)| *blind).fold(0.0, f64::max);
-    println!("  site restarted out of sight for {blind:.1} s; then {seen} of {all}");
+    let seen: usize = answers.iter().map(|(seen, ..)| seen).sum();
+    let there = answers.iter().map(|a| a.1).fold(0.0, f64::max);
+    let elsewhere = answers.iter().map(|a| a.2).fold(0.0, f64::max);
+    println!("  site restarted out of sight for {there:.1} s; then {seen} of {all}");
+    println!("  other sites   some model out of sight for {elsewhere:.1} s of {WATCH:?}");
     Ok(())
 }
