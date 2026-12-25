@@ -179,52 +179,52 @@ async fn releasing_one_ticket_leaves_another_key_untouched() {
     );
 }
 
-/// A refused registration (interest table over `max_interests_per_peer`)
-/// fails the acquisition, rolls the holder back, and does NOT wedge the
-/// lease as "installed": once capacity frees, the next acquire registers.
+/// This node's own leases have a bound of their own: `max_interests_per_peer`
+/// limits what a peer can make it keep. An acquire past that bound is refused,
+/// leaves no lease entry, and does NOT wedge: once capacity frees, the same
+/// interest registers.
 #[tokio::test]
 async fn overcap_rolls_back_and_does_not_wedge_the_lease() {
+    const BOUND: u64 = 4096;
     let cfg = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), PSK)
         .with_sensing_coalescing(true)
         .with_max_interests_per_peer(1);
     let node = node_with(cfg).await;
-
-    let spec_a = spec_for(node.sensing_local_root(), PROVIDER);
-    let spec_b = spec_for(node.sensing_local_root(), OTHER_PROVIDER);
-    let key_b = SensingLeaseKey::ExactProvider {
-        audience: spec_b.audience,
-        interest_digest: spec_b.interest_digest(),
-        provider: OTHER_PROVIDER,
+    let provider = |index: u64| 0x1_0000 + index;
+    let acquire = |index: u64| {
+        let spec = spec_for(node.sensing_local_root(), provider(index));
+        node.acquire_sensing_interest_lease(&spec, provider(index), D)
     };
 
-    // Fill the one Local slot.
-    let ta = node
-        .acquire_sensing_interest_lease(&spec_a, PROVIDER, D)
-        .expect("first acquire fits");
+    let mut held: Vec<_> = (0..BOUND)
+        .map(|index| acquire(index).expect("within the bound"))
+        .collect();
 
-    // The second distinct interest overflows the table — the acquire fails
-    // and nothing is left wedged in the lease registry.
-    let err = node
-        .acquire_sensing_interest_lease(&spec_b, OTHER_PROVIDER, D)
-        .expect_err("over capacity");
+    let spec = spec_for(node.sensing_local_root(), provider(BOUND));
+    let err = acquire(BOUND).expect_err("over capacity");
     assert!(
-        matches!(err, SensingRegistrationError::OverCapacity),
+        matches!(
+            err,
+            SensingRegistrationError::LeaseAtCapacity(LeaseRefused::NodeAtCapacity)
+        ),
         "got {err:?}"
     );
+    let key = SensingLeaseKey::ExactProvider {
+        audience: spec.audience,
+        interest_digest: spec.interest_digest(),
+        provider: provider(BOUND),
+    };
     assert!(
-        node.sensing_lease_entry_for_test(&key_b).is_none(),
-        "the rolled-back acquire left no lease entry"
+        node.sensing_lease_entry_for_test(&key).is_none(),
+        "the refused acquire left no lease entry"
     );
 
     // Free capacity, then the same interest registers cleanly (recovery).
-    node.try_release_sensing_interest_lease(ta)
+    node.try_release_sensing_interest_lease(held.pop().expect("held"))
         .expect("the release must not be refused");
-    let _tb = node
-        .acquire_sensing_interest_lease(&spec_b, OTHER_PROVIDER, D)
-        .expect("recovers once capacity frees");
-    let key_b_row = ProviderInterestKey::new(spec_b.key(), OTHER_PROVIDER);
+    let _recovered = acquire(BOUND).expect("recovers once capacity frees");
     assert!(node
-        .sensing_downstreams(&key_b_row)
+        .sensing_downstreams(&ProviderInterestKey::new(spec.key(), provider(BOUND)))
         .contains(&DownstreamId::LeasedLocal));
 }
 
