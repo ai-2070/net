@@ -18,6 +18,7 @@
 # edited: net_compute_start_migration_with_progress_timeout added by hand (intended C-ABI addition: the migration progress timeout, a v0.50 open item)
 # edited: net_mesh_open_stream_terminals and net_mesh_stream_terminals_{recv,close,free} added by hand (intended C-ABI addition: the end of a stream)
 # edited: net_mesh_{keep_attached,keep_attached_via,release_attached,attached_peers} added by hand (intended C-ABI addition: keep-attached, a v0.49 open item)
+# edited: net_fetch_blob_ref added by hand (intended C-ABI addition: fetching a blob of several chunks by its encoded ref)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -197,6 +198,7 @@ net_delegate_token
 net_dir_manifest_read
 net_fetch_blob
 net_fetch_blob_discovered
+net_fetch_blob_ref
 net_fetch_dir
 net_ffi_abi_version
 net_flush

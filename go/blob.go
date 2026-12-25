@@ -286,7 +286,8 @@ func (a *MeshBlobAdapter) Store(blobRefBytes, data []byte) error {
 // substrate `MeshBlobAdapter`).
 //
 // Over 16 MiB, the most a peer can fetch as one chunk, the BlobRef is a
-// manifest of 4 MiB chunks and has no single content hash.
+// manifest of 4 MiB chunks and has no single content hash; a peer fetches
+// it with FetchBlobRef.
 func (a *MeshBlobAdapter) Publish(uri string, data []byte) ([]byte, error) {
 	cURI := C.CString(uri)
 	defer C.free(unsafe.Pointer(cURI))
@@ -520,6 +521,9 @@ var (
 	ErrDirPathInvalid = fmt.Errorf("%w: unsafe directory path", ErrTransfer)
 	// ErrDirIO - filesystem I/O failed while reconstructing a tree.
 	ErrDirIO = fmt.Errorf("%w: directory I/O failed", ErrTransfer)
+	// ErrTransferTooLarge - the blob is over the 256 MiB FetchBlobRef
+	// returns. Nothing was fetched.
+	ErrTransferTooLarge = fmt.Errorf("%w: blob is larger than one call returns", ErrTransfer)
 )
 
 // ErrFeatureNotBuilt - libnet was built without the features this call
@@ -564,6 +568,8 @@ func transferErrorFromInt(code int) error {
 		return ErrDirPathInvalid
 	case -213:
 		return ErrDirIO
+	case -214:
+		return ErrTransferTooLarge
 	case -107:
 		return fmt.Errorf("%w: %w", ErrTransfer, ErrFeatureNotBuilt)
 	default:

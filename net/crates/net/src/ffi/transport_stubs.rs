@@ -63,6 +63,18 @@ pub unsafe extern "C" fn net_fetch_blob_discovered(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_fetch_blob_ref(
+    _node: *const c_void,
+    _holder_id: u64,
+    _blob_ref: *const u8,
+    _blob_ref_len: usize,
+    _out_bytes: *mut *mut u8,
+    _out_len: *mut usize,
+) -> c_int {
+    NET_ERR_FEATURE_NOT_BUILT
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn net_store_dir(
     _adapter: *const c_void,
     _root_path: *const c_char,
@@ -138,6 +150,17 @@ mod tests {
                 net_fetch_blob_discovered(
                     null,
                     std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                NET_ERR_FEATURE_NOT_BUILT
+            );
+            assert_eq!(
+                net_fetch_blob_ref(
+                    null,
+                    0,
+                    std::ptr::null(),
+                    0,
                     std::ptr::null_mut(),
                     std::ptr::null_mut()
                 ),

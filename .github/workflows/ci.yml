@@ -5329,7 +5329,7 @@ jobs:
             TestBlobCloseRacesInFlightFetches \
             TestBlobTwoNodeFetch || exit 1
 
-      - name: Witness roster — Go transfer binding (10)
+      - name: Witness roster — Go transfer binding (12)
         working-directory: go
         run: |
           set -uo pipefail
@@ -5341,6 +5341,8 @@ jobs:
             TestTransferDirManifestNotAManifest \
             TestTransferFetchDirRefusesRootDestination \
             TestTransferFetchBlobDiscovered \
+            TestTransferFetchBlobRef \
+            TestTransferFetchBlobRefRefusals \
             TestTransferEmptyManifestRefIsRefusedBeforeCgo \
             TestTransferStoreDirAfterClose \
             TestTransferStoreDirMissingRoot \

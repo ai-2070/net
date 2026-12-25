@@ -1400,7 +1400,8 @@ pub unsafe extern "C" fn net_mesh_blob_adapter_store(
 /// elsewhere.
 ///
 /// Over 16 MiB, the most a peer can fetch as one chunk, the ref is a
-/// manifest of 4 MiB chunks, for which [`net_blob_ref_hash`] fails.
+/// manifest of 4 MiB chunks, for which [`net_blob_ref_hash`] fails; a
+/// peer fetches it with `net_fetch_blob_ref`.
 ///
 /// Returns `0` on success (caller frees `*out_ref` via
 /// [`net_blob_free_buffer`]), `NET_ERR_BLOB_*` on adapter-side

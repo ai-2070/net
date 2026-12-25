@@ -4,11 +4,13 @@
  *
  * A holder node publishes content into its blob adapter; a reader node
  * fetches it by address (from the known holder, then by discovery) and
- * fetches a whole directory tree, compared byte for byte. Then the refusals
+ * fetches a blob of several chunks by its encoded ref and a whole directory
+ * tree, compared byte for byte. Then the refusals
  * the transfer surface documents, each checked for its code:
  *
  *   - fetching before net_serve_blob_transfer installed the engine;
  *   - an address nobody holds, from the holder and by discovery;
+ *   - an encoded ref that is cut short, or claims more than one call returns;
  *   - a directory manifest whose entry escapes the destination root, built
  *     here as the postcard bytes of a DirManifest (version 1, one Dir entry
  *     "../escape") and published as an ordinary blob — the fetch must refuse
@@ -33,6 +35,7 @@
 #include "loaded_module.h"
 
 #define BIG_LEN 5000
+#define LARGE_LEN (16u * 1024 * 1024 + 5)
 
 static int same_file(const char* path, const unsigned char* want, size_t want_len) {
     size_t len = 0;
@@ -48,7 +51,10 @@ static int run(void) {
     net_redex_t *redex_h, *redex_r;
     net_mesh_blob_adapter_t *store_h, *store_r;
     uint64_t holder_id;
-    unsigned char payload[4096], big[BIG_LEN], hash[32], ghost[32];
+    unsigned char payload[4096], big[BIG_LEN], hash[32], ghost[32], claims[128];
+    unsigned char* large;
+    uint8_t* large_ref = NULL;
+    size_t large_ref_len = 0;
     uint8_t *ref = NULL, *out = NULL, *manifest = NULL, *empty_manifest = NULL, *foreign = NULL;
     size_t ref_len = 0, out_len = 0, manifest_len = 0, empty_manifest_len = 0, foreign_len = 0;
     char *json = NULL;
@@ -126,6 +132,49 @@ static int run(void) {
     /* net_transport.h: "NULL or zero-length is a no-op". */
     net_transport_free_buffer(NULL, 0);
     CU_SURVIVED("net_transport_free_buffer: NULL is a no-op");
+
+    /* ---- a blob of several chunks, by its encoded ref ---- */
+
+    CU_CHECK_RC("net_fetch_blob_ref: a one-chunk ref", net_fetch_blob_ref(reader, holder_id, ref, ref_len, &out, &out_len),
+                NET_TRANSPORT_OK);
+    CU_CHECK("net_fetch_blob_ref: the same bytes",
+             out != NULL && out_len == sizeof payload && memcmp(out, payload, out_len) == 0);
+    net_transport_free_buffer(out, out_len);
+    large = malloc(LARGE_LEN);
+    CU_CHECK("large blob: allocated", large != NULL);
+    if (large != NULL) {
+        for (i = 0; i < LARGE_LEN; i++) {
+            large[i] = (unsigned char)(i ^ (i >> 8) ^ (i >> 16));
+        }
+        CU_CHECK_RC("publish over 16 MiB on the holder",
+                    net_mesh_blob_adapter_publish(store_h, (const uint8_t*)"mesh:c2/large", 13, large,
+                                                  LARGE_LEN, &large_ref, &large_ref_len),
+                    0);
+        CU_CHECK("a blob of several chunks has no single hash",
+                 net_blob_ref_hash(large_ref, large_ref_len, hash) != 0);
+        CU_CHECK_RC("net_fetch_blob_ref: a manifest ref",
+                    net_fetch_blob_ref(reader, holder_id, large_ref, large_ref_len, &out, &out_len),
+                    NET_TRANSPORT_OK);
+        CU_CHECK("net_fetch_blob_ref: every chunk, in order",
+                 out != NULL && out_len == LARGE_LEN && memcmp(out, large, out_len) == 0);
+        net_transport_free_buffer(out, out_len);
+        net_blob_free_buffer(large_ref, large_ref_len);
+        free(large);
+    }
+    CU_CHECK_RC("net_fetch_blob_ref: half a ref is INVALID_ARGUMENT",
+                net_fetch_blob_ref(reader, holder_id, ref, 20, &out, &out_len),
+                NET_ERR_TRANSFER_INVALID_ARGUMENT);
+    CU_CHECK("net_fetch_blob_ref: a refusal leaves (NULL, 0)", out == NULL && out_len == 0);
+    /* The size of a one-chunk ref: a little-endian u64 after the magic, the
+     * version and the hash. 512 MiB is more than one call returns. */
+    memcpy(claims, ref, ref_len < sizeof claims ? ref_len : sizeof claims);
+    memset(claims + 37, 0, 8);
+    claims[37 + 3] = 0x20;
+    CU_CHECK_RC("net_fetch_blob_ref: a claim of 512 MiB is TOO_LARGE",
+                net_fetch_blob_ref(reader, holder_id, claims, ref_len, &out, &out_len),
+                NET_ERR_TRANSFER_TOO_LARGE);
+    out = NULL;
+    out_len = 0;
 
     /* ---- a directory tree, store -> inspect -> fetch ---- */
 
@@ -269,6 +318,7 @@ int main(void) {
         CLM_FN(net_serve_blob_transfer),
         CLM_FN(net_fetch_blob),
         CLM_FN(net_fetch_blob_discovered),
+        CLM_FN(net_fetch_blob_ref),
         CLM_FN(net_store_dir),
         CLM_FN(net_fetch_dir),
         CLM_FN(net_dir_manifest_read),

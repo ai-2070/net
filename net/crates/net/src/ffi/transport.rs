@@ -88,6 +88,8 @@ pub const NET_ERR_DIR_PATH_INVALID: c_int = -211;
 // variant). Left as a gap so the eventual code keeps its planned value.
 /// Filesystem I/O failed during directory reconstruction.
 pub const NET_ERR_DIR_IO: c_int = -213;
+/// The blob is larger than one call returns; nothing was fetched.
+pub const NET_ERR_TRANSFER_TOO_LARGE: c_int = -214;
 
 /// Map a substrate [`BlobError`] to a transport error code.
 fn blob_err_code(e: &BlobError) -> c_int {
@@ -163,6 +165,26 @@ unsafe fn read_blob_ref(ptr: *const u8, len: usize) -> Result<BlobRef, c_int> {
         Ok(None) => Err(NET_ERR_TRANSFER_INVALID_ARGUMENT),
         Err(e) => Err(blob_err_code(&e)),
     }
+}
+
+/// The largest blob [`net_fetch_blob_ref`] returns.
+const MAX_FETCH_BLOB_REF_BYTES: u64 =
+    crate::adapter::net::dataforts::blob::mesh::MAX_BULK_FETCH_BYTES;
+
+/// Decode the reference given to [`net_fetch_blob_ref`], refusing what that
+/// function does not fetch. Every refusal is made on the reference alone.
+fn decode_fetchable_ref(encoded: &[u8]) -> Result<BlobRef, c_int> {
+    let blob_ref = match BlobRef::decode(encoded) {
+        Ok(Some(blob_ref)) => blob_ref,
+        Ok(None) | Err(_) => return Err(NET_ERR_TRANSFER_INVALID_ARGUMENT),
+    };
+    if matches!(blob_ref, BlobRef::Tree { .. }) {
+        return Err(NET_ERR_TRANSFER_INVALID_ARGUMENT);
+    }
+    if blob_ref.size() > MAX_FETCH_BLOB_REF_BYTES {
+        return Err(NET_ERR_TRANSFER_TOO_LARGE);
+    }
+    Ok(blob_ref)
 }
 
 /// Convert a C path string to a `Path`. Returns `Err` on NULL / bad UTF-8.
@@ -268,6 +290,54 @@ pub unsafe extern "C" fn net_fetch_blob_discovered(
         // the caller can distinguish it from a named-holder miss.
         Ok(Err(BlobError::NotFound(_))) => NET_ERR_TRANSFER_ALL_PEERS_FAILED,
         Ok(Err(e)) => blob_err_code(&e),
+    }
+}
+
+/// Fetch the whole blob that the encoded [`BlobRef`]
+/// (`blob_ref`, `blob_ref_len`) names from the known holder `holder_id`:
+/// one chunk, or every chunk of a manifest, as
+/// `net_mesh_blob_adapter_publish` returns them. On success writes a
+/// freshly-allocated buffer to `out_bytes` / `out_len` (free with
+/// [`net_transport_free_buffer`]); on any error they are `(NULL, 0)`.
+///
+/// Returns `NET_ERR_TRANSFER_INVALID_ARGUMENT` for a malformed or a tree
+/// reference, and `NET_ERR_TRANSFER_TOO_LARGE` for a blob over 256 MiB,
+/// both before anything is fetched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_fetch_blob_ref(
+    node: *const MeshNodeHandle,
+    holder_id: u64,
+    blob_ref: *const u8,
+    blob_ref_len: usize,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    if node.is_null() || blob_ref.is_null() || out_bytes.is_null() || out_len.is_null() {
+        return NET_ERR_TRANSFER_NULL_POINTER;
+    }
+    unsafe {
+        *out_bytes = ptr::null_mut();
+        *out_len = 0;
+    }
+    if blob_ref_len > isize::MAX as usize {
+        return NET_ERR_TRANSFER_INVALID_ARGUMENT;
+    }
+    let node_arc = match mesh_node_arc(unsafe { &*node }) {
+        Some(n) => n,
+        None => return NET_ERR_TRANSFER_SHUTTING_DOWN,
+    };
+    let encoded = unsafe { std::slice::from_raw_parts(blob_ref, blob_ref_len) };
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let blob_ref = decode_fetchable_ref(encoded)?;
+        block_on(
+            async move { fetch_blob(&node_arc, BlobSource::Holder(holder_id), &blob_ref).await },
+        )
+        .map_err(|e| blob_err_code(&e))
+    }));
+    match outcome {
+        Err(_) => NET_ERR_TRANSFER_PANIC,
+        Ok(Ok(bytes)) => unsafe { write_bytes_out(&bytes, out_bytes, out_len) },
+        Ok(Err(code)) => code,
     }
 }
 
@@ -462,6 +532,7 @@ mod tests {
             NET_ERR_DIR_INVALID_MANIFEST,
             NET_ERR_DIR_PATH_INVALID,
             NET_ERR_DIR_IO,
+            NET_ERR_TRANSFER_TOO_LARGE,
         ];
         for (i, a) in codes.iter().enumerate() {
             assert!(*a < 0, "code {a} must be negative");
@@ -496,6 +567,43 @@ mod tests {
         );
     }
 
+    /// What `net_fetch_blob_ref` does not fetch is refused by the reference
+    /// alone, whatever its size field or chunk list claims.
+    #[test]
+    fn only_references_that_can_be_fetched_whole_are_accepted() {
+        use crate::adapter::net::dataforts::blob::{ChunkRef, Encoding, BLOB_CHUNK_SIZE_BYTES};
+        let manifest = |chunks: u64| {
+            let chunk = ChunkRef {
+                hash: [7; 32],
+                size: BLOB_CHUNK_SIZE_BYTES as u32,
+            };
+            BlobRef::manifest(
+                "mesh://m",
+                Encoding::Replicated,
+                vec![chunk; chunks as usize],
+            )
+            .unwrap()
+        };
+        let most = MAX_FETCH_BLOB_REF_BYTES / BLOB_CHUNK_SIZE_BYTES;
+        let refusal = |encoded: &[u8]| decode_fetchable_ref(encoded).err();
+        assert_eq!(refusal(&manifest(most).encode()), None);
+        assert_eq!(
+            refusal(&manifest(most + 1).encode()),
+            Some(NET_ERR_TRANSFER_TOO_LARGE)
+        );
+        let small = |size| BlobRef::small("mesh://s", [7; 32], size).encode();
+        assert_eq!(refusal(&small(5)), None);
+        assert_eq!(
+            refusal(&small(MAX_FETCH_BLOB_REF_BYTES + 1)),
+            Some(NET_ERR_TRANSFER_TOO_LARGE)
+        );
+
+        let whole = manifest(3).encode();
+        for malformed in [&b""[..], b"not a reference", &whole[..whole.len() / 2]] {
+            assert_eq!(refusal(malformed), Some(NET_ERR_TRANSFER_INVALID_ARGUMENT));
+        }
+    }
+
     #[test]
     fn null_pointers_are_rejected_without_deref() {
         // No handle / out-params → NULL pointer code, no UB.
@@ -504,6 +612,17 @@ mod tests {
                 ptr::null(),
                 0,
                 ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, NET_ERR_TRANSFER_NULL_POINTER);
+        let rc = unsafe {
+            net_fetch_blob_ref(
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
                 ptr::null_mut(),
                 ptr::null_mut(),
             )
