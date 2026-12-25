@@ -71,6 +71,8 @@ pub const NET_COMPUTE_ERR_NULL: c_int = -1;
 pub const NET_COMPUTE_ERR_CALL_FAILED: c_int = -2;
 /// Kind already registered on `net_compute_register_factory`.
 pub const NET_COMPUTE_ERR_DUPLICATE_KIND: c_int = -3;
+/// A string argument is not valid UTF-8.
+pub const NET_COMPUTE_ERR_INVALID_UTF8: c_int = -5;
 
 // =========================================================================
 // Structured error formatter (mirrors NAPI / PyO3)
@@ -3661,7 +3663,7 @@ pub extern "C" fn net_compute_register_placement_filter(
             let bytes = std::slice::from_raw_parts(id_ptr as *const u8, id_len);
             match std::str::from_utf8(bytes) {
                 Ok(s) => s.to_string(),
-                Err(_) => return -5,
+                Err(_) => return NET_COMPUTE_ERR_INVALID_UTF8,
             }
         };
 
