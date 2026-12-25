@@ -192,7 +192,10 @@ impl ReadinessEvaluator for Evaluator {
             }
         } else {
             // A provider-defined detail code: diagnostics, never semantics.
-            ReadinessEvaluation::NotReady { reason: 7 }
+            ReadinessEvaluation::NotReady {
+                reason: 7,
+                estimated_start: None,
+            }
         }
     }
 }

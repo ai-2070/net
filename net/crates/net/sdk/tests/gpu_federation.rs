@@ -823,3 +823,45 @@ async fn models_that_share_a_pool_share_its_updates() {
     );
     wait_for(models.len()).await;
 }
+
+/// With the model cold everywhere, a request loads it where that is quickest,
+/// and the next one, from another ingress, waits for that copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_model_is_loaded_where_that_is_quickest_and_only_once() {
+    // Both ways round, so that no fixed order passes.
+    for quick in [0, 1] {
+        let specs = [0, 1].map(|index| {
+            let mut spec = site(["a", "b"][index], 4, 4);
+            let load = if index == quick { 4 } else { 9 };
+            spec.models[0].cold = Some(Duration::from_secs(load));
+            (spec, None)
+        });
+        let federation = Federation::assemble(specs.into(), &["", ""], Duration::ZERO, true)
+            .await
+            .unwrap();
+        for ingress in &federation.ingresses {
+            ingress.watch(MODEL).unwrap();
+        }
+        // Both say they are not ready, and when they could be.
+        let begun = Instant::now();
+        while federation.ingresses.iter().any(|i| i.seen(MODEL) < 2) {
+            assert!(begun.elapsed() < SETTLE, "not both seen");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ask = |ingress: usize| {
+            let ingress = &federation.ingresses[ingress];
+            async move {
+                let request = request();
+                let answer = ingress.infer(MODEL, &request, 1, Duration::ZERO).await;
+                answer.unwrap().site.expect("answered")
+            }
+        };
+        let second = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            ask(1).await
+        };
+        let name = ["a", "b"][quick];
+        let answers = tokio::join!(ask(0), second);
+        assert_eq!(answers, (name.to_string(), name.to_string()));
+    }
+}

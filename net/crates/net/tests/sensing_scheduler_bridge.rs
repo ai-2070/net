@@ -83,7 +83,10 @@ impl ReadinessEvaluator for FlagEvaluator {
                 estimated_start: Some(Duration::from_millis(self.start_ms.load(Ordering::Relaxed))),
             }
         } else {
-            ReadinessEvaluation::NotReady { reason: 7 }
+            ReadinessEvaluation::NotReady {
+                reason: 7,
+                estimated_start: None,
+            }
         }
     }
 }

@@ -15,7 +15,8 @@
 //!
 //! One rule is the evaluator's own: a `Ready` value whose estimated start
 //! exceeds the request's provider-start bound answers `NotReady`, with
-//! [`START_BOUND_EXCEEDED`]. That bound is the signed predicate
+//! [`START_BOUND_EXCEEDED`] and the estimate, so callers with no ready provider
+//! can still pick the soonest. That bound is the signed predicate
 //! ([`SensingQuery::start_within`](super::SensingQuery::start_within)), and a
 //! provider that cannot start in time does not hold it. A `Ready` value with
 //! no estimate holds every bound; the provider has claimed nothing it could
@@ -63,11 +64,15 @@ impl ReadinessValue {
                 match (estimated_start, bound) {
                     (Some(start), Some(bound)) if start > bound => ReadinessEvaluation::NotReady {
                         reason: START_BOUND_EXCEEDED,
+                        estimated_start,
                     },
                     _ => ReadinessEvaluation::Ready { estimated_start },
                 }
             }
-            Self::NotReady { reason } => ReadinessEvaluation::NotReady { reason },
+            Self::NotReady { reason } => ReadinessEvaluation::NotReady {
+                reason,
+                estimated_start: None,
+            },
             Self::Unevaluable => ReadinessEvaluation::TemporarilyUnevaluable,
         }
     }
@@ -229,7 +234,8 @@ mod tests {
                 Some(ms(100))
             ),
             ReadinessEvaluation::NotReady {
-                reason: START_BOUND_EXCEEDED
+                reason: START_BOUND_EXCEEDED,
+                estimated_start: Some(ms(150)),
             },
             "a provider that cannot start in time does not hold the predicate"
         );
@@ -270,7 +276,10 @@ mod tests {
         );
         assert_eq!(
             ask(ReadinessValue::NotReady { reason: 7 }, None),
-            ReadinessEvaluation::NotReady { reason: 7 }
+            ReadinessEvaluation::NotReady {
+                reason: 7,
+                estimated_start: None
+            }
         );
         assert_eq!(
             ask(ReadinessValue::Unevaluable, None),

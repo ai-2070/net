@@ -90,6 +90,11 @@ pub enum ReadinessEvaluation {
         /// Provider-defined compact detail code (queue full, model
         /// cold, disk pressure, …) — diagnostics, never semantics.
         reason: u16,
+        /// When it could start after all, if it can tell: a model that is
+        /// loading, a queue longer than the bound. Callers with no ready
+        /// provider try the soonest first. `None` says nothing, as when
+        /// a request would be refused.
+        estimated_start: Option<Duration>,
     },
     /// This capability cannot answer this (C, L) shape at all.
     UnsupportedPredicate,
@@ -133,7 +138,7 @@ pub const fn project_evaluation(
 ) -> (AttestedStatus, StatusReason) {
     match evaluation {
         ReadinessEvaluation::Ready { .. } => (AttestedStatus::Ready, StatusReason::None),
-        ReadinessEvaluation::NotReady { reason } => {
+        ReadinessEvaluation::NotReady { reason, .. } => {
             (AttestedStatus::NotReady, StatusReason::Provider(*reason))
         }
         ReadinessEvaluation::UnsupportedPredicate => (
@@ -836,7 +841,10 @@ mod tests {
                     estimated_start: Some(Duration::from_millis(5)),
                 }
             } else {
-                ReadinessEvaluation::NotReady { reason: 42 }
+                ReadinessEvaluation::NotReady {
+                    reason: 42,
+                    estimated_start: None,
+                }
             }
         }
     }
@@ -870,7 +878,10 @@ mod tests {
         );
         assert_eq!(
             busy.evaluate(&request(&id, &ok, &latency)),
-            ReadinessEvaluation::NotReady { reason: 42 },
+            ReadinessEvaluation::NotReady {
+                reason: 42,
+                estimated_start: None
+            },
         );
         assert_eq!(
             idle.evaluate(&request(&id, &alien, &latency)),
@@ -888,7 +899,10 @@ mod tests {
             (S::Ready, StatusReason::None),
         );
         assert_eq!(
-            project_evaluation(&ReadinessEvaluation::NotReady { reason: 7 }),
+            project_evaluation(&ReadinessEvaluation::NotReady {
+                reason: 7,
+                estimated_start: None
+            }),
             (S::NotReady, StatusReason::Provider(7)),
         );
         // The three Unknown-projecting variants stay distinguishable
@@ -971,6 +985,7 @@ mod tests {
         fn evaluate(&self, _request: &EvaluationRequest<'_>) -> ReadinessEvaluation {
             ReadinessEvaluation::NotReady {
                 reason: self.marker,
+                estimated_start: None,
             }
         }
     }
@@ -985,7 +1000,7 @@ mod tests {
         };
         let (_, evaluator) = evaluators.installed(capability)?;
         match evaluator.evaluate(&request) {
-            ReadinessEvaluation::NotReady { reason } => Some(reason),
+            ReadinessEvaluation::NotReady { reason, .. } => Some(reason),
             other => panic!("marker evaluator answered {other:?}"),
         }
     }
@@ -1404,7 +1419,10 @@ mod tests {
 
     impl ReadinessEvaluator for ReentrantOnDrop {
         fn evaluate(&self, _request: &EvaluationRequest<'_>) -> ReadinessEvaluation {
-            ReadinessEvaluation::NotReady { reason: 1 }
+            ReadinessEvaluation::NotReady {
+                reason: 1,
+                estimated_start: None,
+            }
         }
     }
 

@@ -40,7 +40,7 @@
 //!         if self.accepting.load(Ordering::Relaxed) {
 //!             ReadinessEvaluation::Ready { estimated_start: None }
 //!         } else {
-//!             ReadinessEvaluation::NotReady { reason: 1 }
+//!             ReadinessEvaluation::NotReady { reason: 1, estimated_start: None }
 //!         }
 //!     }
 //! }
