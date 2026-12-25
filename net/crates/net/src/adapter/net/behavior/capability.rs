@@ -2737,6 +2737,24 @@ fn is_hop_count_zero(v: &u8) -> bool {
 /// same forwarding-depth contract.
 pub const MAX_CAPABILITY_HOPS: u8 = 16;
 
+/// What tells copies of one announcement apart, read from the encoded form
+/// without building the rest of it. Nothing here has been verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct AnnouncementId {
+    pub(crate) node_id: u64,
+    pub(crate) version: u64,
+    #[serde(default)]
+    pub(crate) hop_count: u8,
+}
+
+impl AnnouncementId {
+    /// `None` when `data` is not an announcement. The converse does not
+    /// hold: only [`CapabilityAnnouncement::from_bytes`] checks the rest.
+    pub(crate) fn peek(data: &[u8]) -> Option<Self> {
+        serde_json::from_slice(data).ok()
+    }
+}
+
 /// 64-byte signature wrapper with serde support
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Signature64(pub [u8; 64]);
@@ -4632,6 +4650,18 @@ mod tests {
         // budgeting — explicit pin makes the change visible.
         assert_eq!(MAX_ALLOW_LIST_LEN, 64);
     }
+    #[test]
+    fn a_peeked_id_is_the_decoded_one() {
+        let entity = super::super::super::identity::EntityId::from_bytes([0xAA; 32]);
+        let mut ann = CapabilityAnnouncement::new(7, entity, 9, sample_capability_set());
+        for hop_count in [0, 3] {
+            ann.hop_count = hop_count;
+            let id = AnnouncementId::peek(&ann.to_bytes()).unwrap();
+            assert_eq!((id.node_id, id.version, id.hop_count), (7, 9, hop_count));
+        }
+        assert_eq!(AnnouncementId::peek(b"{}"), None);
+    }
+
     /// M1 regression — pre-fix, `from_bytes` accepted any allow-list
     /// length the wire delivered; a malicious or buggy peer could
     /// ship a million-entry `allowed_nodes` and the receiver would

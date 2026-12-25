@@ -7,6 +7,7 @@
 
 use dashmap::DashMap;
 use ed25519_dalek::Signature;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1262,6 +1263,44 @@ pub struct TokenCache {
     /// slots for expired ones only when there can be some. 0 until the
     /// first walk.
     earliest_expiry: AtomicU64,
+    /// Presented chains whose signatures are known to verify.
+    verified_chains: parking_lot::Mutex<VerifiedChains>,
+}
+
+/// The fingerprints of chains whose signatures all verified: those seen
+/// lately and, until there are too many, those before them.
+///
+/// A signature over given bytes cannot stop verifying, so an entry is never
+/// wrong, whatever happens to the token: that it is in here says nothing about
+/// expiry, revocation, roots or whose it is.
+#[derive(Default)]
+struct VerifiedChains {
+    recent: HashSet<[u8; 32]>,
+    older: HashSet<[u8; 32]>,
+}
+
+/// Entries in each half of [`VerifiedChains`], 32 bytes each.
+const VERIFIED_CHAINS: usize = 8_192;
+
+impl VerifiedChains {
+    fn insert(&mut self, fingerprint: [u8; 32]) {
+        if self.recent.len() >= VERIFIED_CHAINS {
+            self.older = std::mem::take(&mut self.recent);
+        }
+        self.recent.insert(fingerprint);
+    }
+
+    /// Whether it is in here. One about to be forgotten is kept.
+    fn contains(&mut self, fingerprint: &[u8; 32]) -> bool {
+        if self.recent.contains(fingerprint) {
+            return true;
+        }
+        let known = self.older.contains(fingerprint);
+        if known {
+            self.insert(*fingerprint);
+        }
+        known
+    }
 }
 
 /// Per-issuer revocation floor. Bumping an issuer's floor invalidates
@@ -1348,6 +1387,7 @@ impl TokenCache {
             clock_skew_secs: 0,
             wildcard_inserted: AtomicBool::new(false),
             earliest_expiry: AtomicU64::new(0),
+            verified_chains: parking_lot::Mutex::default(),
         }
     }
 
@@ -1365,7 +1405,27 @@ impl TokenCache {
             clock_skew_secs: skew_secs.min(MAX_TOKEN_CLOCK_SKEW_SECS),
             wildcard_inserted: AtomicBool::new(false),
             earliest_expiry: AtomicU64::new(0),
+            verified_chains: parking_lot::Mutex::default(),
         }
+    }
+
+    /// Decide `gate` for a presented `chain`. `gate` is told whether the
+    /// signatures of this very chain, bit for bit, verified before, and may
+    /// then leave them out ([`TokenChain::verify_authorizes_presigned`]);
+    /// everything else it has to check each time. It returns whether it
+    /// passed, which must mean that the signatures verified.
+    pub(crate) fn check_presented(
+        &self,
+        chain: &TokenChain,
+        gate: impl FnOnce(bool) -> bool,
+    ) -> bool {
+        let fingerprint = chain.fingerprint();
+        let presigned = self.verified_chains.lock().contains(&fingerprint);
+        let passed = gate(presigned);
+        if passed && !presigned {
+            self.verified_chains.lock().insert(fingerprint);
+        }
+        passed
     }
 
     /// Create an empty token cache that shares the supplied
@@ -1380,6 +1440,7 @@ impl TokenCache {
             clock_skew_secs: 0,
             wildcard_inserted: AtomicBool::new(false),
             earliest_expiry: AtomicU64::new(0),
+            verified_chains: parking_lot::Mutex::default(),
         }
     }
 

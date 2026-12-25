@@ -421,7 +421,11 @@ impl EventBus {
                 Box::new(JetStreamAdapter::new(js_config.clone())?)
             }
             #[cfg(feature = "net")]
-            AdapterConfig::Net(net_config) => Box::new(NetAdapter::new((**net_config).clone())?),
+            AdapterConfig::Net(net_config) => {
+                // One receive queue for each of this side's shards.
+                let net_config = (**net_config).clone().with_num_shards(config.num_shards);
+                Box::new(NetAdapter::new(net_config)?)
+            }
         };
 
         Self::new_with_adapter(config, adapter).await
