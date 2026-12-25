@@ -50,6 +50,10 @@ from net import (  # type: ignore[attr-defined]
 )
 
 
+# The longest `AsyncMeshNode.events` waits in one go. Every arrival ends the
+# wait, so this only bounds how late it notices a node that was shut down.
+_MAX_ARRIVAL_WAIT = 1.0
+
 Reliability = Literal["fire_and_forget", "reliable"]
 
 # Mesh-channel vocabulary. Each `Literal` lists exactly the strings the
@@ -1270,16 +1274,25 @@ class AsyncMeshNode:
     async def events(self, limit: int = 256, idle_sleep: float = 0.01) -> Any:
         """Yield received events as they arrive, forever.
 
-        The shard queue has no push notification, so this drains with
-        :meth:`recv` and sleeps ``idle_sleep`` seconds when it comes back
-        empty. Cancel the consuming task (or ``break``) to stop.
+        This drains with :meth:`recv` and, when it comes back empty, waits
+        until the node receives something. On a native module without that
+        wait it sleeps ``idle_sleep`` seconds instead. Cancel the consuming
+        task (or ``break``) to stop.
         """
+        wait = getattr(self._native, "wait_for_arrivals", None)
         while True:
+            # Read before the drain, so an event that lands during it ends
+            # the wait at once.
+            mark = None if wait is None else self._native.arrival_mark()
             batch = await self.recv(limit)
             for event in batch:
                 yield event
-            if not batch:
+            if batch:
+                continue
+            if wait is None:
                 await asyncio.sleep(idle_sleep)
+            else:
+                await wait(mark, _MAX_ARRIVAL_WAIT)
 
     def num_shards(self) -> int:
         return self._sync.num_shards()

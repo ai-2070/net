@@ -3788,19 +3788,17 @@ impl App {
                 // Live records come from the streaming tail
                 // (Phase 4); a paused snapshot is a frozen Vec
                 // captured at `[p]`-toggle time.
-                let live;
-                let records: &[net_sdk::deck::LogRecord] = match &self.logs_paused {
-                    Some(frozen) => frozen,
-                    None => {
-                        live = self.logs_tail.snapshot();
-                        &live
-                    }
+                // The grid is never taller than the body.
+                let rows = chunks[3].height as usize;
+                let (level, search) = (self.logs_min_level, self.logs_search.as_str());
+                let log = match &self.logs_paused {
+                    Some(frozen) => tabs::logs::LogWindow::of(frozen.iter(), rows, level, search),
+                    None => self.logs_tail.window(rows, level, search),
                 };
                 tabs::logs::render(
                     frame,
                     chunks[3],
-                    self.tick,
-                    records,
+                    &log,
                     tabs::logs::LogsView {
                         min_level: self.logs_min_level,
                         paused: self.logs_paused.is_some(),

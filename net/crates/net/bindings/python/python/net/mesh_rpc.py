@@ -1397,6 +1397,10 @@ class TypedMeshRpc:
         """Hedge typed call across the listed targets. First reply
         wins; if every target fails, the surfaced error is the
         primary's (target index 0) for stable diagnostics.
+
+        The calls still out when one answers are cancelled, unless
+        ``opts`` carries a ``cancel`` or ``cancel_token``: the caller's
+        own stays the caller's.
         """
         req_bytes = _json_encode(request)
         # `opts["validate"]` applies as on `call`: the request is checked
@@ -1404,11 +1408,17 @@ class TypedMeshRpc:
         # returned.
         opts, check_request, check_reply = _call_checks(opts)
         check_request(req_bytes)
-        resp_bytes = run_hedge(
-            policy,
-            list(targets),
-            lambda t: self._raw.call(t, service, req_bytes, opts),
+        own_cancel = opts is not None and (
+            opts.get("cancel") is not None or opts.get("cancel_token") is not None
         )
+
+        def call(target: int, cancel: Any) -> Any:
+            call_opts = opts
+            if cancel is not None and not own_cancel:
+                call_opts = {**(opts or {}), "cancel": cancel}
+            return self._raw.call(target, service, req_bytes, call_opts)
+
+        resp_bytes = _race_hedge(policy, list(targets), call)
         check_reply(resp_bytes)
         return _json_decode(resp_bytes)
 
@@ -2304,14 +2314,28 @@ def run_hedge(
     primary's exception (lowest target index with a recorded
     error) for deterministic diagnostics.
     """
+    return _race_hedge(policy, targets, lambda target, _cancel: op(target))
+
+
+def _race_hedge(
+    policy: HedgePolicy,
+    targets: Sequence[int],
+    op: Callable[[int, Any], Any],
+) -> Any:
+    """:func:`run_hedge`, handing each call a :class:`Cancellable` that is
+    cancelled if the call is still out once the race is over (``None`` for
+    a call that has nothing to race).
+    """
     if not targets:
         # Match the Rust SDK + Node binding's NoRoute on empty.
         raise RpcNoRouteError("hedge: empty targets list")
     if policy.hedges == 0 or len(targets) == 1:
-        return op(targets[0])
+        return op(targets[0], None)
 
     fanout = min(len(targets), 1 + policy.hedges)
     selected = list(targets[:fanout])
+    cancels = [Cancellable() for _ in selected]
+    finished = [False] * fanout
     results: list[tuple[bool, Any]] = [(False, None)] * fanout
     done_event = threading.Event()
     # Set with the first success, or when the last target has failed.
@@ -2326,14 +2350,16 @@ def run_hedge(
             if done_event.wait(timeout=(policy.delay_ms * idx) / 1000.0):
                 return  # Winner already resolved before our hedge fires.
         try:
-            value = op(target)
+            value = op(target, cancels[idx])
             with lock:
+                finished[idx] = True
                 if not done_event.is_set():
                     results[idx] = (True, value)
                     done_event.set()
                     settled.set()
         except BaseException as e:
             with lock:
+                finished[idx] = True
                 results[idx] = (False, e)
                 running -= 1
                 if running == 0:
@@ -2347,10 +2373,17 @@ def run_hedge(
         t.start()
 
     # Not for every thread: a slow target would hold back the answer that
-    # hedging got from a fast one. The losers finish on their own.
-    settled.wait()
-    with lock:
-        outcome = list(results)
+    # hedging got from a fast one.
+    try:
+        settled.wait()
+    finally:
+        # Also when the wait was interrupted: nobody wants the calls now.
+        done_event.set()
+        with lock:
+            outcome = list(results)
+            lost = [c for c, over in zip(cancels, finished) if not over]
+        for cancel in lost:
+            cancel.cancel()
 
     # First successful result wins (we set done_event under lock).
     for ok, value in outcome:

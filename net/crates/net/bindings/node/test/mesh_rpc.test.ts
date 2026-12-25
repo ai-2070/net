@@ -580,6 +580,50 @@ describe('HedgePolicy', () => {
     ).rejects.toThrow('failed 1')
   })
 
+  // Failure-mode audit issue 132: a losing call was left to run to its end.
+  it('cancels the calls that lost, and only those', async () => {
+    const cancelled: bigint[] = []
+    const passed: unknown[] = []
+    let next = 100n
+    const lost: Array<(err: Error) => void> = []
+    const raw = {
+      reserveCancelToken: () => next++,
+      cancelCall: (token: bigint) => {
+        cancelled.push(token)
+        for (const reject of lost) reject(new Error('nrpc:cancelled: lost'))
+      },
+      call: (
+        target: bigint,
+        _service: string,
+        _req: Buffer,
+        opts?: { cancelToken?: bigint; deadlineMs?: number },
+      ) => {
+        passed.push(opts)
+        if (target === 3n) return Promise.resolve(Buffer.from('"fast"'))
+        if (target === 2n) return Promise.reject(new Error('nrpc:timeout: x'))
+        return new Promise<Buffer>((_, reject) => lost.push(reject))
+      },
+    }
+    const typed = new TypedMeshRpc(raw as unknown as RawMeshRpc)
+    const policy = new HedgePolicy({ hedges: 3, delayMs: 5 })
+    const targets = [1n, 2n, 3n, 4n]
+    const opts = { deadlineMs: 900 }
+    expect(await typed.callWithHedgeTo(targets, 's', {}, opts, policy)).toBe(
+      'fast',
+    )
+    // 100 is still out, 101 has failed, 102 answered, 103 never started.
+    expect(cancelled).toEqual([100n])
+    expect(passed).toEqual([100n, 101n, 102n].map((cancelToken) => ({ ...opts, cancelToken })))
+
+    // The caller's own token is left alone.
+    cancelled.length = 0
+    passed.length = 0
+    const own = { cancelToken: 7n }
+    await typed.callWithHedgeTo([1n, 3n], 's', {}, own, policy)
+    expect(passed).toEqual([own, own])
+    expect(cancelled).toEqual([])
+  })
+
   it('clamps hedges and delayMs to >= 0', () => {
     const p = new HedgePolicy({ hedges: -1, delayMs: -100 })
     expect(p.hedges).toBe(0)

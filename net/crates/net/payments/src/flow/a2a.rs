@@ -797,7 +797,34 @@ struct RecordRef {
 /// mid-payment is *awaited* rather than polled.
 pub struct A2aPurchaseStore {
     path: PathBuf,
-    waiters: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// The keys somebody in this process is working on, and how many hold a
+    /// [`Waiter`] for each.
+    waiters: parking_lot::Mutex<HashMap<String, (usize, Arc<tokio::sync::Notify>)>>,
+}
+
+/// One caller's hold on a key's notify; the last one to go removes the key.
+struct Waiter<'a> {
+    store: &'a A2aPurchaseStore,
+    key_id: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Waiter<'_> {
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut waiters = self.store.waiters.lock();
+        if let Some((holders, _)) = waiters.get_mut(&self.key_id) {
+            *holders -= 1;
+            if *holders == 0 {
+                waiters.remove(&self.key_id);
+            }
+        }
+    }
 }
 
 /// What [`A2aPurchaseStore::begin_prepare`] resolved the key to.
@@ -869,18 +896,20 @@ impl A2aPurchaseStore {
     /// The per-key notify handle. In-process only by construction — a
     /// cross-process sibling is served by the file and the caller's
     /// bounded re-read.
-    fn waiter(&self, key_id: &str) -> Arc<tokio::sync::Notify> {
+    fn waiter(&self, key_id: &str) -> Waiter<'_> {
         let mut waiters = self.waiters.lock();
-        waiters.entry(key_id.to_string()).or_default().clone()
+        let (holders, notify) = waiters.entry(key_id.to_string()).or_default();
+        *holders += 1;
+        Waiter {
+            store: self,
+            key_id: key_id.to_string(),
+            notify: Arc::clone(notify),
+        }
     }
 
     fn wake(&self, key_id: &str) {
-        let waiter = {
-            let waiters = self.waiters.lock();
-            waiters.get(key_id).cloned()
-        };
-        if let Some(waiter) = waiter {
-            waiter.notify_waiters();
+        if let Some((_, notify)) = self.waiters.lock().get(key_id) {
+            notify.notify_waiters();
         }
     }
 
@@ -3204,5 +3233,34 @@ fn classify_refusal(
         })
     } else {
         Err(message.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Failure-mode audit issue 163: a key's notify is shared by everyone
+    /// waiting on it and goes with the last of them.
+    #[tokio::test]
+    async fn a_waiter_leaves_nothing_behind() {
+        let store = A2aPurchaseStore::new("unused.json");
+        let first = store.waiter("task");
+        let second = store.waiter("task");
+        let _other = store.waiter("other");
+        {
+            let woken = second.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            drop(first);
+            store.wake("task");
+            tokio::time::timeout(std::time::Duration::from_secs(5), woken)
+                .await
+                .expect("the second caller is still woken");
+        }
+        drop(second);
+        let left: Vec<String> = store.waiters.lock().keys().cloned().collect();
+        assert_eq!(left, ["other"]);
+        store.wake("task");
     }
 }

@@ -61,6 +61,54 @@ d('MeshDB factory + runner (slice 1)', () => {
     return r;
   };
 
+  // The store hands a scan its events in batches of 256.
+  it.each([255, 256, 257, 512, 700])(
+    'a range of %i events is returned whole and in order',
+    async (size) => {
+      const reader = new InMemoryChainReader();
+      for (let seq = 0; seq < size + 5; seq++) {
+        reader.append(1n, BigInt(seq), Buffer.from(String(seq)));
+      }
+      const query = MeshQuery.between(1n, 0n, BigInt(size));
+      const stream = await new MeshQueryRunner(reader).execute(query);
+      const rows = await stream.toArray();
+      const expected = Array.from({ length: size }, (_, seq) => String(seq));
+      expect(rows.map((r) => Buffer.from(r.payload).toString())).toEqual(expected);
+      expect(rows.map((r) => String(r.seq))).toEqual(expected);
+    },
+  );
+
+  // Failure-mode audit issue 218: a scan held the store's lock from end to
+  // end, so an append on the event loop waited for all of it.
+  it('append does not wait for a scan', async () => {
+    const reader = new InMemoryChainReader();
+    const total = 200_000;
+    for (let seq = 0; seq < total; seq++) {
+      reader.append(1n, BigInt(seq), Buffer.from('{}'));
+    }
+    const query = MeshQuery.sum(MeshQuery.between(1n, 0n, BigInt(total)), 'seq');
+    const runner = new MeshQueryRunner(reader);
+    const ratios: number[] = [];
+    // The best of three: another process can hold up one append at any time.
+    for (let round = 0; round < 3; round++) {
+      const started = performance.now();
+      let running = true;
+      const scan = runner.execute(query).then(() => {
+        running = false;
+      });
+      let longest = 0;
+      while (running) {
+        const before = performance.now();
+        reader.append(2n, 0n, Buffer.alloc(0));
+        longest = Math.max(longest, performance.now() - before);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await scan;
+      ratios.push(longest / (performance.now() - started));
+    }
+    expect(Math.min(...ratios)).toBeLessThan(0.5);
+  }, 60_000);
+
   it('latest returns the tip row', async () => {
     const reader = seed([
       [0xabn, 1n, Buffer.from('v1')],

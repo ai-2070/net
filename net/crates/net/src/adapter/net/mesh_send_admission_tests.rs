@@ -552,6 +552,64 @@ async fn a_full_inbound_queue_holds_reliable_events_back_until_read() {
     assert_eq!(b.inbound_queued_bytes(), 0);
 }
 
+/// Failure-mode audit 120: a queue that is not read stops the sender by its
+/// window. Nothing is refused, which it would take for loss and answer by
+/// cutting the window that all its streams to the peer share, and it waits as
+/// long as it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unread_inbound_queue_is_not_taken_for_loss() {
+    const LIMIT: usize = 4 << 20;
+    const EVENTS: u64 = 1_500;
+    const STREAM: u64 = 0x4000_0000_0000_00D3;
+    let (a, b) = queue_pair(LIMIT).await;
+    let stream = reliable_stream(&a, &b, STREAM, DEFAULT_STREAM_WINDOW_BYTES);
+    let sending = tokio::spawn({
+        let a = a.clone();
+        async move {
+            for i in 0..EVENTS {
+                let mut body = vec![b'.'; 4096];
+                body[..8].copy_from_slice(&i.to_le_bytes());
+                a.send_blocking(&stream, &[Bytes::from(body)])
+                    .await
+                    .unwrap_or_else(|e| panic!("event {i}: {e}"));
+            }
+        }
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while b.inbound_queued_bytes() < LIMIT / 2 {
+        assert!(tokio::time::Instant::now() < deadline, "not filled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stats = a.control_plane_stats();
+    let resent = || stats.retransmit_packets_sent.load(Ordering::Relaxed);
+    let (held, before) = (b.inbound_queued_bytes(), resent());
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(b.inbound_queued_bytes(), held, "the sender has stopped");
+    assert_eq!(resent(), before, "and has nothing to send again");
+    assert_eq!(b.inbound_refused(), 0);
+    assert!(!sending.is_finished());
+
+    let mut got = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while got.len() < EVENTS as usize {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} of {EVENTS} events arrived",
+            got.len()
+        );
+        got.extend(drain_queue(&b).await);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    sending.await.unwrap();
+    let order: Vec<u64> = got
+        .iter()
+        .map(|raw| u64::from_le_bytes(raw[..8].try_into().unwrap()))
+        .collect();
+    assert_eq!(order, (0..EVENTS).collect::<Vec<_>>());
+}
+
 /// Issue 62: a fire-and-forget event that finds the queue full is dropped
 /// and counted; nothing will send it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

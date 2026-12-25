@@ -1277,18 +1277,21 @@ pub struct PyInMemoryChainReader {
 
 #[derive(Default)]
 struct InMemoryStore {
-    chains: Mutex<std::collections::BTreeMap<u64, std::collections::BTreeMap<SeqNum, Vec<u8>>>>,
+    chains:
+        Mutex<std::collections::BTreeMap<u64, std::collections::BTreeMap<SeqNum, bytes::Bytes>>>,
 }
 
 impl ChainReader for InMemoryStore {
     fn read_one(&self, origin: u64, seq: SeqNum) -> Option<Vec<u8>> {
-        self.chains.lock().get(&origin)?.get(&seq).cloned()
+        let payload = self.chains.lock().get(&origin)?.get(&seq)?.clone();
+        Some(payload.to_vec())
     }
 
-    // Hands each event over in place: the executor charges what it
-    // keeps as it arrives, so the range is never copied out whole
-    // (BUG_AUDIT_2026_11_14 MDB-10). The executor never calls back
-    // into the reader from `visit`, so holding the lock is safe.
+    // Hands the events over a batch at a time: the executor charges what
+    // it keeps as it arrives, so the range is never copied out whole
+    // (BUG_AUDIT_2026_11_14 MDB-10). The lock is held only to take a
+    // batch (which shares the payloads), so `append` never waits for a
+    // scan; an event appended during one may or may not be seen by it.
     fn for_each_in_range(
         &self,
         origin: u64,
@@ -1296,16 +1299,26 @@ impl ChainReader for InMemoryStore {
         end: SeqNum,
         visit: &mut dyn FnMut(SeqNum, &[u8]) -> std::ops::ControlFlow<()>,
     ) {
-        if start >= end {
-            return;
-        }
-        let chains = self.chains.lock();
-        let Some(chain) = chains.get(&origin) else {
-            return;
-        };
-        for (seq, payload) in chain.range(start..end) {
-            if visit(*seq, payload).is_break() {
-                return;
+        const BATCH: usize = 256;
+        let mut from = std::ops::Bound::Included(start);
+        let mut batch: Vec<(SeqNum, bytes::Bytes)> = Vec::new();
+        while start < end {
+            batch.clear();
+            if let Some(chain) = self.chains.lock().get(&origin) {
+                let events = chain.range((from, std::ops::Bound::Excluded(end)));
+                batch.extend(events.take(BATCH).map(|(seq, p)| (*seq, p.clone())));
+            }
+            for (seq, payload) in &batch {
+                if visit(*seq, payload).is_break() {
+                    return;
+                }
+            }
+            match batch.last() {
+                // `end` is past it, so the range left is never inverted.
+                Some((last, _)) if batch.len() == BATCH && last.0 + 1 < end.0 => {
+                    from = std::ops::Bound::Excluded(*last);
+                }
+                _ => return,
             }
         }
     }
@@ -1332,7 +1345,7 @@ impl PyInMemoryChainReader {
             .lock()
             .entry(origin)
             .or_default()
-            .insert(SeqNum(seq), payload);
+            .insert(SeqNum(seq), payload.into());
     }
 
     /// Tip of chain `origin`, or `None` if unknown.
@@ -1521,7 +1534,9 @@ impl PyAsyncMeshQueryRunner {
     }
 
     /// Execute `query` asynchronously. Returns an awaitable
-    /// resolving to the full row list.
+    /// resolving to the full row list. The query runs on the
+    /// blocking pool: it scans in memory without yielding, and the
+    /// workers serve every other awaitable.
     #[pyo3(signature = (query, options=None))]
     fn execute<'py>(
         &self,
@@ -1534,17 +1549,19 @@ impl PyAsyncMeshQueryRunner {
         let executor = self.executor.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             use futures::StreamExt;
-            let running = executor
-                .execute_with(plan, opts)
+            let handle = tokio::runtime::Handle::current();
+            let query = async move {
+                let mut stream = executor.execute_with(plan, opts).await?.rows;
+                let mut out: Vec<PyResultRow> = Vec::new();
+                while let Some(row) = stream.next().await {
+                    out.push(row?.into());
+                }
+                Ok::<_, MeshError>(out)
+            };
+            tokio::task::spawn_blocking(move || handle.block_on(query))
                 .await
-                .map_err(map_mesh_error)?;
-            let mut stream = running.rows;
-            let mut out: Vec<PyResultRow> = Vec::new();
-            while let Some(item) = stream.next().await {
-                let row = item.map_err(map_mesh_error)?;
-                out.push(row.into());
-            }
-            Ok::<Vec<PyResultRow>, PyErr>(out)
+                .map_err(|e| MeshDbError::new_err(format!("query task failed: {e}")))?
+                .map_err(map_mesh_error)
         })
     }
 }
