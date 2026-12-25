@@ -867,12 +867,28 @@ async fn connected_over(
     net::adapter::net::NetAdapter,
     Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let queue = NetAdapterConfig::DEFAULT_INBOUND_QUEUE_BYTES;
+    connected_with_queue(lose, sender, receiver, queue).await
+}
+
+/// [`connected_over`], with a limit on the receiver's inbound queue.
+async fn connected_with_queue(
+    lose: u64,
+    sender: ReliabilityConfig,
+    receiver: ReliabilityConfig,
+    queue: usize,
+) -> (
+    net::adapter::net::NetAdapter,
+    net::adapter::net::NetAdapter,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
     let (port1, port2) = find_available_ports().await;
     let (mut from, mut to) = create_config_pair(port1, port2);
     let (path, cut) = lossy_path(to.bind_addr, lose).await;
     from.peer_addr = path;
     from.default_reliability = sender;
     to.default_reliability = receiver;
+    to.inbound_queue_bytes = queue;
     let mut from = net::adapter::net::NetAdapter::new(from).unwrap();
     let mut to = net::adapter::net::NetAdapter::new(to).unwrap();
     let (a, b) = tokio::join!(from.init(), to.init());
@@ -936,8 +952,9 @@ async fn a_reliable_shard_delivers_everything_in_order_over_a_lossy_path() {
     receiver.shutdown().await.unwrap();
 }
 
-/// A reliable sender waits for a slow reader: the full queue refuses its
-/// packets, and nothing is lost, repeated or out of order.
+/// A limit smaller than the sender's credit is reached before the sender
+/// stops: the full queue refuses its packets, and nothing is lost, repeated or
+/// out of order if the reader is back in time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_queue_holds_a_reliable_sender_back() {
     let (port1, port2) = find_available_ports().await;
@@ -967,6 +984,59 @@ async fn a_full_queue_holds_a_reliable_sender_back() {
     assert_eq!(numbers, (0..1_000).collect::<Vec<_>>());
     from.shutdown().await.unwrap();
     to.shutdown().await.unwrap();
+}
+
+/// A reader that stops for longer than a packet is resent stops the sender,
+/// not the connection: nothing is refused or given up on, the sender takes no
+/// more, and every event comes in order once they are read. That the grants
+/// which say so are lost for some seconds makes no difference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_stops_holds_the_sender_and_not_the_connection() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const LIMIT: usize = 4 << 20;
+    const BATCHES: u64 = 400;
+    let full = ReliabilityConfig::Full;
+    let (sender, receiver, cut) = connected_with_queue(0, full, full, LIMIT).await;
+    let sent = AtomicU64::new(0);
+
+    // 12 MB, in batches of 30 events.
+    let sending = async {
+        for i in 0..BATCHES {
+            let batch = numbered_batch(i * 30..(i + 1) * 30, 1_000);
+            sender.on_batch(batch).await.expect("sent");
+            sent.store(i + 1, Ordering::Relaxed);
+        }
+        sender.flush().await.expect("everything acknowledged");
+    };
+    let receiving = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (held, taken) = (
+            receiver.inbound_queued_bytes(),
+            sent.load(Ordering::Relaxed),
+        );
+        assert!(held >= LIMIT / 2, "the queue filled up: {held}");
+        // Longer than all retries of a packet: at most 2 s for each of 8.
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        assert_eq!(receiver.inbound_queued_bytes(), held, "the sender waits");
+        assert!(held < LIMIT * 3 / 4 + 100_000, "within its credit: {held}");
+        assert_eq!(sent.load(Ordering::Relaxed), taken, "and takes no more");
+        assert!(taken < BATCHES);
+        assert_eq!(receiver.inbound_refused(), 0);
+        assert!(sender.is_healthy().await && receiver.is_healthy().await);
+
+        cut.store(true, Ordering::Relaxed);
+        let mut numbers = numbers_received(&receiver, taken as usize * 30).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        cut.store(false, Ordering::Relaxed);
+        let rest = BATCHES as usize * 30 - numbers.len();
+        numbers.extend(numbers_received(&receiver, rest).await);
+        numbers
+    };
+    let (_, numbers) = tokio::join!(sending, receiving);
+    assert_eq!(numbers, (0..BATCHES * 30).collect::<Vec<_>>());
+    assert!(sender.is_healthy().await && receiver.is_healthy().await);
+    sender.shutdown().await.unwrap();
+    receiver.shutdown().await.unwrap();
 }
 
 /// The sender's setting decides: a receiver left at the default acknowledges

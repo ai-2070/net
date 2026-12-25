@@ -1205,7 +1205,7 @@ impl NetAdapter {
     fn process_packet(
         data: Bytes,
         source: std::net::SocketAddr,
-        session: &NetSession,
+        session: &Arc<NetSession>,
         inbound: &InboundQueues,
         num_shards: u16,
     ) -> adapter_reliability::Feedback {
@@ -1352,8 +1352,9 @@ impl NetAdapter {
             // it. So one that would have to wait for others, with no room to
             // keep it, is not accepted.
             let next_expected = reliable.then(|| stream.with_reliability(|r| r.rx_ack_seq()));
-            // Nor is one the application's queue has no room for: the
-            // sender's retransmissions then wait for the queue's reader.
+            // Nor is one the application's queue has no room for. A sender
+            // that honours its credit stops before that; one that does not
+            // resends, and gives the connection up if it takes too long.
             let queue_full = next_expected.is_some_and(|next| seq >= next) && inbound.is_full();
             if queue_full {
                 inbound.refused.fetch_add(1, Ordering::Relaxed);
@@ -1370,7 +1371,20 @@ impl NetAdapter {
             fresh.then(|| {
                 stream.update_rx_seq(seq);
                 if reliable {
-                    stream.on_bytes_consumed(datagram_len);
+                    let consumed = stream.on_bytes_consumed(datagram_len);
+                    // Past half full, the sender is acknowledged but gets no
+                    // credit for it: it stops at the end of its window, with
+                    // nothing to resend, until the queue is read.
+                    if let Some(consumed) = consumed.filter(|_| inbound.holds_credit()) {
+                        let ack_seq = stream.with_reliability(|r| r.rx_ack_seq());
+                        inbound.consumed_to_report(
+                            session,
+                            stream_id,
+                            consumed,
+                            ack_seq,
+                            datagram_len,
+                        );
+                    }
                 }
                 net_wire::session::StreamLifetime {
                     session_id: session.session_id(),
@@ -1627,6 +1641,7 @@ impl Adapter for NetAdapter {
 
         let link = Arc::new(adapter_reliability::ReliableLink::new(
             session.clone(),
+            self.inbound.clone(),
             self.config.default_reliability.is_reliable(),
         ));
         self.link = Some(link.clone());
@@ -1735,6 +1750,10 @@ impl Adapter for NetAdapter {
                 break;
             };
             events.push(event);
+        }
+
+        if let Some(link) = &self.link {
+            link.queue_read();
         }
 
         let has_more = self.inbound.has_more(shard_id);

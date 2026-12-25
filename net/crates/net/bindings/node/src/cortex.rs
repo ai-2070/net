@@ -646,6 +646,10 @@ pub struct RedexFileConfigJs {
     /// Drop entries older than this many milliseconds at the next
     /// retention sweep.
     pub retention_max_age_ms: Option<BigInt>,
+    /// Let a persistent file grow an eighth past its count or byte cap
+    /// before a sweep trims it to the cap, so that a full log is not
+    /// rewritten at every sweep. Age stays exact. Defaults to `false`.
+    pub retention_slack: Option<bool>,
     /// Opt the channel into cross-node replication. When set, the
     /// owning `Redex` must have called `enableReplication(mesh)`
     /// first — otherwise `openFile` rejects with a typed
@@ -698,6 +702,10 @@ pub struct ReplicationConfigJs {
     /// silence, so this is for channels written once or rarely.
     /// Defaults to `false`; blob chunk channels always have it on.
     pub quiet_when_idle: Option<bool>,
+    /// The most catch-up data this node sends one peer, in bytes per
+    /// second, for all its channels with the same value together. At least
+    /// 262144 (one 256 KiB window). Defaults to 125000000 (1 Gbit/s).
+    pub peer_sync_bytes_per_s: Option<BigInt>,
 }
 
 /// JS-side config for `Redex.enableGravityForGreedy`. Locked
@@ -884,6 +892,10 @@ fn resolve_replication_config(cfg: ReplicationConfigJs) -> Result<InnerReplicati
     if let Some(quiet) = cfg.quiet_when_idle {
         out = out.with_quiet_when_idle(quiet);
     }
+    if let Some(rate) = cfg.peer_sync_bytes_per_s {
+        let rate = redex_bigint_u64("replication.peer_sync_bytes_per_s", rate)?;
+        out = out.with_peer_sync_bytes_per_s(rate);
+    }
     // Validate fail-fast so a malformed config can't reach
     // `open_file`. The core revalidates there too, but the
     // binding-side error gives a cleaner stack trace.
@@ -941,6 +953,7 @@ fn resolve_redex_file_config(cfg: Option<RedexFileConfigJs>) -> Result<RedexFile
         let ms = redex_bigint_u64("retention_max_age_ms", ms)?;
         out.retention_max_age_ns = Some(ms.saturating_mul(1_000_000));
     }
+    out.retention_slack = c.retention_slack.unwrap_or(false);
     if let Some(rep) = c.replication {
         out.replication = Some(resolve_replication_config(rep)?);
     }

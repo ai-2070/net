@@ -313,6 +313,7 @@ class Redex:
         retention_max_events: Optional[int] = None,
         retention_max_bytes: Optional[int] = None,
         retention_max_age_ms: Optional[int] = None,
+        retention_slack: bool = False,
         replication: bool = False,
         replication_factor: Optional[int] = None,
         replication_heartbeat_ms: Optional[int] = None,
@@ -323,6 +324,7 @@ class Redex:
         replication_budget_fraction: Optional[float] = None,
         replication_placement_metadata: Optional[Dict[str, str]] = None,
         replication_quiet_when_idle: Optional[bool] = None,
+        replication_peer_sync_bytes_per_s: Optional[int] = None,
     ) -> "RedexFile":
         """Open (or get) a raw RedEX file for domain-agnostic persistent
         logging. Bypasses the CortEX fold layer — use when you want an
@@ -331,6 +333,10 @@ class Redex:
         `fsync_every_n` and `fsync_interval_ms` are mutually exclusive.
         With neither set, close / explicit sync are the only disk
         barriers (`FsyncPolicy::Never`).
+
+        `retention_slack=True` lets a persistent file grow an eighth past
+        its count or byte cap before a sweep trims it to the cap, so that a
+        full log is not rewritten at every sweep. Age stays exact.
 
         `persistent=True` requires this Redex to have been constructed
         with a `persistent_dir`; otherwise raises `RedexError`.
@@ -352,6 +358,11 @@ class Redex:
         and nothing changes. A replica that fails meanwhile is noticed
         after 20 times the usual silence, so it is for channels written
         once or rarely. Blob chunk channels always have it on.
+
+        `replication_peer_sync_bytes_per_s` is the most catch-up data this
+        node sends one peer, in bytes per second, for all its channels with
+        the same value together: at least 262144, by default 125000000
+        (1 Gbit/s).
         """
         ...
     def enable_replication(self, mesh: "NetMesh") -> None:

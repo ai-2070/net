@@ -109,6 +109,27 @@ pub(crate) fn compute_eviction_count(
     drop
 }
 
+/// [`compute_eviction_count`] for a sweep that need not trim a file that is
+/// at most an eighth over its count and byte caps: nothing if it is and no
+/// entry is too old, else the full count.
+pub(crate) fn compute_eviction_count_with_slack(
+    entries: &[RedexEntry],
+    timestamps: &[u64],
+    now_ns: u64,
+    cfg: &RedexFileConfig,
+) -> usize {
+    let loosened = |cap: Option<u64>| cap.map(|cap| cap.saturating_add(cap / 8));
+    let loose = RedexFileConfig {
+        retention_max_events: loosened(cfg.retention_max_events),
+        retention_max_bytes: loosened(cfg.retention_max_bytes),
+        ..cfg.clone()
+    };
+    if compute_eviction_count(entries, timestamps, now_ns, &loose) == 0 {
+        return 0;
+    }
+    compute_eviction_count(entries, timestamps, now_ns, cfg)
+}
+
 /// Total on-disk / in-memory size attributable to one entry: the
 /// 20-byte index record plus the heap payload, if any. Inline entries
 /// carry their payload inside the 20 bytes and contribute nothing
