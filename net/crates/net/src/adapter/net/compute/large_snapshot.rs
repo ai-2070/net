@@ -30,9 +30,11 @@ const MAX_HEAD_BYTES: usize = 4 * 1024 * 1024;
 /// How much of a snapshot is in one chunk; the last has the rest.
 pub(crate) const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg_attr(not(feature = "dataforts"), allow(dead_code))]
 const TAG_BYTES: usize = 16;
 
 /// One entry of the list: a chunk's hash and its length, both encrypted.
+#[cfg_attr(not(feature = "dataforts"), allow(dead_code))]
 const ENTRY_BYTES: usize = 32 + 4;
 
 /// Keeps this signature from being taken for any other the key has made, that
@@ -442,11 +444,13 @@ impl SnapshotRef {
     }
 
     /// How many chunks it has.
+    #[cfg_attr(not(feature = "dataforts"), allow(dead_code))]
     fn chunks(&self) -> u64 {
         self.total_len.div_ceil(CHUNK_BYTES as u64)
     }
 
     /// How long the encrypted list has to be.
+    #[cfg_attr(not(feature = "dataforts"), allow(dead_code))]
     pub(crate) fn list_len(&self) -> u64 {
         self.chunks() * ENTRY_BYTES as u64 + u64::from(self.head_len) + TAG_BYTES as u64
     }
@@ -458,6 +462,7 @@ impl SnapshotRef {
 
     /// What is in `list`, as fetched. Fails unless the chunks add up to the
     /// length that was signed.
+    #[cfg_attr(not(feature = "dataforts"), allow(dead_code))]
     pub(crate) fn read_list(&self, cipher: &ChunkCipher, list: &[u8]) -> io::Result<ChunkList> {
         let list = cipher.open(LIST_INDEX, list)?;
         let wrong = || io::Error::other("the list of chunks does not add up to the snapshot");

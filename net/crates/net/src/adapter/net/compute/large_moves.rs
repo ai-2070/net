@@ -12,9 +12,10 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
 
 use super::large_log::LogRoom;
+#[cfg(feature = "dataforts")]
+use super::large_snapshot::chunk_path;
 use super::large_snapshot::{
-    chunk_path, hex, remove_chunks, ChunkCipher, ChunkWriter, Progress, RefKind, SnapshotRef,
-    WrittenSnapshot,
+    hex, remove_chunks, ChunkCipher, ChunkWriter, Progress, RefKind, SnapshotRef, WrittenSnapshot,
 };
 use super::migration::MigrationError;
 use super::orchestrator::{wire, MigrationMessage, MAX_SNAPSHOT_SIZE};
