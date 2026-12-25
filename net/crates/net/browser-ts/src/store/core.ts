@@ -35,6 +35,7 @@ import { applyPatch, type PatchOutcome } from './patch.js';
 import type { WireOp } from './wire.js';
 import type {
   Cancel,
+  Parse,
   ReadonlyState,
   SelectorOptions,
   StateUpdate,
@@ -65,6 +66,8 @@ interface Transaction<S extends object> {
  */
 export class StoreCore<S extends object, A extends ActionSpec, I extends InputSpec> {
   readonly #definition: StoreDefinition<S, A, I>;
+  /** `definition.entities`, with setters fenced off while one runs. */
+  readonly #entityParsers: { readonly [collection: string]: Parse<unknown> } | undefined;
   readonly #subscriptions = new Set<Subscription<S>>();
   readonly #statusListeners = new Set<
     (status: StoreStatus, previous: StoreStatus) => void
@@ -83,6 +86,16 @@ export class StoreCore<S extends object, A extends ActionSpec, I extends InputSp
     phase?: StorePhase;
   }) {
     this.#definition = options.definition;
+    const parsers = options.definition.entities;
+    this.#entityParsers =
+      parsers === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(parsers).map(([collection, parse]) => [
+              collection,
+              (raw: unknown) => this.runReadOnly(() => parse(raw)),
+            ]),
+          );
     // Validate and freeze once at construction: from here on the only
     // way in is a commit, and every commit reconciles against this.
     this.#state = reconcile(undefined, this.#validate(options.initialState));
@@ -375,18 +388,24 @@ export class StoreCore<S extends object, A extends ActionSpec, I extends InputSp
    * Refusals are returned, not thrown: a delta that does not apply is
    * a recoverable divergence (§1.8 resynchronization), not a caller
    * error.
+   *
+   * A delta that touches only entities of collections declared in
+   * `definition.entities` is validated entity by entity, under the
+   * contract {@link applyEntities} relies on: the whole-document
+   * validator would cost O(world) for every delta.
    */
   applyDelta(ops: readonly WireOp[]): PatchOutcome<S> {
     this.#refuseWhenClosed();
-    const outcome = applyPatch(this.#state, ops, raw => this.#validate(raw));
+    const outcome = applyPatch(this.#state, ops, raw => this.#validate(raw), this.#entityParsers);
     // `applyPatch` has ALREADY run the validator on the patched
     // document — that is what it was handed one for. Committing
     // through the validating path ran it a second time, and a
     // validator is not required to be idempotent: a parser that
     // derives or normalizes a field applied its transformation twice,
     // so the outcome this returns and the document a subscriber sees
-    // were different values. One validation per document.
-    if (outcome.ok && outcome.changed) this.#publish(outcome.next);
+    // were different values. One validation per document. It is
+    // reconciled as well, so it is installed as it is.
+    if (outcome.ok && outcome.changed) this.#install(outcome.next);
     return outcome;
   }
 
@@ -461,9 +480,9 @@ export class StoreCore<S extends object, A extends ActionSpec, I extends InputSp
 
   /**
    * Install a document that is ALREADY reconciled against the current one
-   * and frozen, and tell the subscribers. Only {@link applyEntities}
-   * builds such a document itself; everything else comes through
-   * {@link #publish}.
+   * and frozen, and tell the subscribers. {@link applyEntities} and
+   * `applyPatch` build such documents themselves; everything else comes
+   * through {@link #publish}.
    */
   #install(next: S): void {
     const previous = this.#state;

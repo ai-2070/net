@@ -7,6 +7,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { createLocalMesh } from '../../src/local.js';
+import { StoreCore } from '../../src/store/core.js';
 import { defineStore } from '../../src/store/definition.js';
 import { StoreError } from '../../src/store/errors.js';
 import { hostStore, type HostedStoreHandle } from '../../src/store/host.js';
@@ -284,5 +285,62 @@ describe('defineStore entities', () => {
 
   it('refuses a collection that is not an entity map in empty()', () => {
     expect(() => defineStore({ ...base, entities: { tick: parseShip } })).toThrow(/not a record of entities/);
+  });
+});
+
+describe('a delta of entities only', () => {
+  const replica = (): StoreCore<World, Actions, Inputs> => {
+    const core = new StoreCore<World, Actions, Inputs>({ definition: world, initialState: world.empty() });
+    core.applySnapshot({ ships: { a: { x: 1, z: 1 }, b: { x: 2, z: 2 } }, tick: 3 });
+    return core;
+  };
+
+  it('validates the changed entities, not the document', () => {
+    const core = replica();
+    const before = core.getState();
+    const states = calls.state;
+    const ships = calls.ship;
+    const outcome = core.applyDelta([
+      { o: 'r', p: ['ships', 'a', 'x'], val: 9 },
+      { o: 'r', p: ['ships', 'c'], val: { x: 5, z: 5 } },
+      { o: 'x', p: ['ships', 'b'] },
+    ]);
+    expect(outcome.ok && outcome.changed).toBe(true);
+    expect(core.getState()).toEqual({ ships: { a: { x: 9, z: 1 }, c: { x: 5, z: 5 } }, tick: 3 });
+    expect(calls.state).toBe(states);
+    expect(calls.ship).toBe(ships + 2);
+    expect(core.getState()).not.toBe(before);
+    expect(Object.isFrozen(core.getState().ships['a'])).toBe(true);
+  });
+
+  it('keeps the untouched entities and an equal document', () => {
+    const core = replica();
+    const before = core.getState();
+    core.applyDelta([{ o: 'r', p: ['ships', 'a'], val: { x: 1, z: 1 } }]);
+    expect(core.getState()).toBe(before);
+    core.applyDelta([{ o: 'r', p: ['ships', 'a', 'x'], val: 7 }]);
+    expect(core.getState().ships['b']).toBe(before.ships['b']);
+  });
+
+  it('refuses an entity its parser refuses, and changes nothing', () => {
+    const core = replica();
+    const before = core.getState();
+    const outcome = core.applyDelta([
+      { o: 'r', p: ['ships', 'b', 'x'], val: 8 },
+      { o: 'r', p: ['ships', 'a', 'x'], val: 'east' },
+    ]);
+    expect(outcome).toMatchObject({ ok: false, reason: 'invalid-state', resync: true });
+    expect(core.getState()).toBe(before);
+  });
+
+  it('runs the document validator when anything else changes', () => {
+    const core = replica();
+    const states = calls.state;
+    core.applyDelta([
+      { o: 'r', p: ['ships', 'a', 'x'], val: 9 },
+      { o: 'r', p: ['tick'], val: 4 },
+    ]);
+    expect(calls.state).toBe(states + 1);
+    expect(core.getState().tick).toBe(4);
   });
 });
