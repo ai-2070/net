@@ -1,0 +1,128 @@
+# Migrating daemons with up to 4 GiB of state
+
+## Status
+
+**Started 2026-12-25.** The owner asked for the old limit back and for the work
+to begin. The table is updated with each phase.
+
+| Phase | What | State |
+|---|---|---|
+| 1 | Settings, the target's announcement of its limit, refusals | Open |
+| 2 | `SnapshotByRef`: encrypted chunks, fetch, verify, restore | Open |
+| 3 | Clean-up and retry | Open |
+| 4 | A larger event log | Open |
+| 5 | Streaming `snapshot` and `restore`, the bindings, the docs | Open |
+
+Paths are relative to `net/crates/net/src/adapter/net/`.
+
+## The problem
+
+A daemon can move only if its encoded snapshot is at most 64 MiB
+(`MAX_SNAPSHOT_SIZE`, `compute/orchestrator.rs`). Until `571b63019`
+(2026-05-03) the limit was about 4 GiB, what `StateSnapshot` can hold
+(`state_len: u32`). The advertised 28 TB was never reached.
+
+The cap was added because a target buffers a snapshot in memory while its parts
+arrive, under a total that the sender declares. A hostile peer could make a node
+hold about 4 GiB for each snapshot it never finished. Raising the constant would
+bring that back, so the large snapshot has to travel differently.
+
+**Goal:** a daemon whose encoded snapshot is up to 4 GiB can migrate, to a target
+whose operator allows it.
+
+**Not goals:** more than 4 GiB, a new `StateSnapshot` format, or sending only
+what changed since an earlier move.
+
+## Design
+
+Up to 64 MiB nothing changes: the same `SnapshotReady` chunks, the same proof,
+and nodes of older versions keep working.
+
+Above 64 MiB:
+
+1. **The target says what it takes.** It announces the largest snapshot it
+   accepts. The source reads that before it calls `snapshot()`. No announcement,
+   as from an older version, means 64 MiB, and the source refuses the move with
+   `SnapshotTooLarge` as it does today.
+2. **The source cuts the encoded snapshot into 4 MiB chunks** and encrypts each
+   for the target. Blob transfer serves whoever has a session and names a hash,
+   and a daemon's state must not be readable on those terms. The key is derived
+   for this one move, and sealed to the target as the identity envelope already
+   seals the daemon's seed (`identity/envelope.rs`). A chunk is bound to its
+   index, so chunks cannot be exchanged.
+3. **It lists the chunks' hashes and lengths.** At 4 GiB that is 1,024 entries,
+   about 50 KB, too much for one migration message, so the list is a chunk too.
+4. **It sends `SnapshotByRef`,** a new migration message: the total length, the
+   hash of the list, the sealed key, `seq_through`, and a `SnapshotProof`. The
+   proof covers all of these, the orchestrator and the target. Its signature has
+   a domain of its own, so that it cannot be taken for the proof of a small
+   snapshot, or the other way round.
+5. **The target checks before it spends anything.** It checks the proof, its own
+   limit and the budget for all moves on the node, then fetches the list, checks
+   that it adds up to the declared length, and only then fetches the chunks, at
+   most `MAX_BLOB_CHUNKS_IN_FLIGHT` at a time. Each is verified by its hash as it
+   arrives. What a peer that cannot sign for the daemon can cost it is one
+   signature check.
+6. **It restores** from the whole snapshot, checks its digest, and goes on as
+   after the last `SnapshotReady`. The phases after that do not change.
+
+The source and the target need a session with each other, since blob transfer
+serves only peers it has one with. A small snapshot can go through the
+orchestrator. A large one without that session is refused with an error that
+says so.
+
+Both nodes need the `dataforts` feature and a directory for the chunks. A node
+without either announces 64 MiB.
+
+## Where the chunks are
+
+In a directory of the migration's own, not in the node's blob store. Nothing in
+the blob store is reclaimed today (audit issue 127), and its sweep must not learn
+about migrations. They are written encrypted, at both ends, and are deleted when
+the move completes, when it is aborted, and at start for moves that a crash cut
+short. A retry of the same snapshot to the same target reuses what is there.
+
+## Limits
+
+- `max_migration_snapshot_bytes`: what a node accepts, 64 MiB by default and at
+  most 4 GiB. Large moves are opt-in for the operator of the target.
+- `max_migration_inflight_bytes`: for all moves into a node together.
+- `max_migration_log_bytes`: the events kept for the target during a move
+  (`MAX_LOGGED_BYTES`, and `MAX_PENDING_BUFFER_BYTES` at the target), 64 MiB by
+  default. Past 64 MiB they go to disk. The count limit of 1,000,000 grows with it.
+- Timeouts count progress, a chunk that arrived or an event that was replayed,
+  and not the time since the start.
+
+One event of more than about 7 KB still breaks a move off. That is a limit of
+the message format, not of the state, and is not part of this.
+
+## Phases
+
+Each is committed and pushed by itself and leaves the tree working. A large
+snapshot is refused until phase 2 is in.
+
+1. **Settings, announcement, refusals.** Tests: a source refuses before it calls
+   `snapshot()`; a target refuses what is over its limit without reserving
+   anything; an older target gets today's error; the defaults change nothing.
+2. **`SnapshotByRef`.** Tests: a 200 MiB daemon moves between two nodes; a chunk,
+   a list, a length or a key that was changed is refused; a proof does not pass
+   for another target, orchestrator or message; a peer that knows a hash reads
+   only ciphertext. 4 GiB once by hand, with the result recorded here.
+3. **Clean-up and retry.** Tests: end either node in the middle of the transfer
+   and at each later phase; the daemon runs on exactly one node, a retry fetches
+   only what is missing, and no chunk is left over.
+4. **The event log.** Test: a daemon that is busy throughout a slow move has
+   every event, once and in order, on the target.
+5. **Streaming.** `MeshDaemon` gets methods that write the state to a sink and
+   read it from a source, with defaults that call `snapshot` and `restore`. Then
+   Node, Python, Go, the TypeScript SDK and the docs.
+
+In every phase the daemon must never end up on both nodes or on neither. The
+tests of issues 180, 181, 202 and 203 of the failure-mode audit stay as they are.
+
+## Assumed, for the owner to correct
+
+- Until phase 5, a large daemon needs about its own size again in memory at each
+  end while it moves.
+- The default stays at 64 MiB.
+- Requiring `dataforts` and a directory on both nodes for a large move is fine.
