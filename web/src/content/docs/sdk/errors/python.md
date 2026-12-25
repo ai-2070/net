@@ -135,6 +135,8 @@ and classifies through the same `org:` vocabulary — never the `RpcError` famil
 default retry predicate treats a `RpcServerError` whose status will not parse as
 **retryable** and emits a `RuntimeWarning` — fail-open by design, so a formatter
 change cannot silently disable retry. If you see that warning, the message format
-has drifted, not your code.
+has drifted, not your code. It does not retry a `RpcServerError` whose `handler_ran`
+is `True`: the handler ran and only its large reply was lost, so a retry would run it
+again. Your own `RetryPolicy(retryable=...)` decides instead when you pass one.
 
 Next: back to [the SDK index](/docs/sdk/python).

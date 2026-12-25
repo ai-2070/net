@@ -702,7 +702,7 @@ const native = require('./index') as NativeBindings
 // modules. The TS source compiles this `import` to a `require`
 // of the sibling `./errors.js`, which `prepublishOnly` emits
 // alongside `mesh_rpc.js`.
-import { extractMessage } from './errors'
+import { extractMessage, handlerRan } from './errors'
 
 // ============================================================================
 // JSON codec.
@@ -2189,6 +2189,15 @@ const STATUS_BACKPRESSURE = 0x0004
 const STATUS_TIMEOUT = 0x0003
 
 export function defaultRetryable(err: unknown): boolean {
+  // The handler ran and only its reply was lost: a retry would run it again.
+  return !handlerRan(err) && isTransient(err)
+}
+
+/**
+ * The errors that say the provider or the way to it is in trouble, whether or
+ * not the call may be repeated.
+ */
+function isTransient(err: unknown): boolean {
   // Per Rust SDK: NoRoute + Codec are caller-fixable / terminal
   // and never retried. Timeout (caller-side) and Transport
   // always retry. ServerError retries only for canonical
@@ -2279,8 +2288,9 @@ export interface RetryPolicyOptions {
 /**
  * Retry policy. Defaults: 3 attempts, 50ms→1s exponential backoff,
  * full-half jitter on, retryable predicate matches the Rust SDK's
- * `default_retryable` (skips RpcCodecError, RpcNoRouteError, and
- * non-transient ServerError statuses).
+ * `default_retryable` (skips RpcCodecError, RpcNoRouteError,
+ * non-transient ServerError statuses, and any error whose handler
+ * already ran).
  */
 export class RetryPolicy {
   readonly maxAttempts: number
@@ -2463,10 +2473,10 @@ const DEFAULT_BREAKER = Object.freeze({
 })
 
 export function defaultBreakerFailure(err: unknown): boolean {
-  // Mirror default_retryable — same set of "transient infra
-  // failures" counts toward tripping; codec / no-route / app
-  // errors don't.
-  return defaultRetryable(err)
+  // Mirror default_breaker_failure — the "transient infra
+  // failures" count toward tripping, also when the handler had
+  // already run; codec / no-route / app errors don't.
+  return isTransient(err)
 }
 
 // BreakerOpenError extends `Error` (not RpcError) so its identity

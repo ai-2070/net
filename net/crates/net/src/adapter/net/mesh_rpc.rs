@@ -400,6 +400,17 @@ pub enum RpcError {
     Cancelled,
 }
 
+impl RpcError {
+    /// Whether the handler already ran and only its reply was lost
+    /// ([`HEADER_NRPC_HANDLER_RAN`]), so that calling again runs it again.
+    ///
+    /// [`HEADER_NRPC_HANDLER_RAN`]: crate::adapter::net::cortex::HEADER_NRPC_HANDLER_RAN
+    pub fn handler_ran(&self) -> bool {
+        matches!(self, Self::ServerError { headers, .. }
+            if headers.iter().any(|(name, _)| name == crate::adapter::net::cortex::HEADER_NRPC_HANDLER_RAN))
+    }
+}
+
 /// Which side of the call surfaced a [`RpcError::Codec`] failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecDirection {
