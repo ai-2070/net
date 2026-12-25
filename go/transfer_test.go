@@ -5,6 +5,7 @@ package net
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -286,6 +287,72 @@ func TestTransferFetchBlobDiscovered(t *testing.T) {
 		if _, err := p.b.FetchBlobDiscovered(make([]byte, n)); !errors.Is(err, ErrTransferInvalidArgument) {
 			t.Fatalf("%d-byte hash: want ErrTransferInvalidArgument, got %v", n, err)
 		}
+	}
+}
+
+// A blob over 16 MiB is published as a manifest of chunks, which has no
+// single hash for FetchBlob; the encoded ref fetches it whole.
+func TestTransferFetchBlobRef(t *testing.T) {
+	p := newTransferPair(t)
+	large := make([]byte, 16<<20+5)
+	for i := range large {
+		large[i] = byte(i ^ i>>8 ^ i>>16)
+	}
+	for _, data := range [][]byte{[]byte("one chunk"), {}, large} {
+		ref, err := p.adA.Publish("mesh://go/whole", data)
+		if err != nil {
+			t.Fatalf("Publish %d bytes: %v", len(data), err)
+		}
+		got, err := p.b.FetchBlobRef(p.a.NodeID(), ref)
+		if err != nil {
+			t.Fatalf("FetchBlobRef of %d bytes: %v", len(data), err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Fatalf("FetchBlobRef returned %d bytes that differ, want %d", len(got), len(data))
+		}
+		if _, err := BlobRefHash(ref); (err != nil) != (len(data) == len(large)) {
+			t.Fatalf("BlobRefHash of a %d-byte blob: %v", len(data), err)
+		}
+	}
+}
+
+// What cannot be fetched whole is refused by the reference alone: a node
+// with no engine and no peers still gives the same answers.
+func TestTransferFetchBlobRefRefusals(t *testing.T) {
+	p := newTransferPair(t)
+	ref, err := p.adA.Publish("mesh://go/claims", []byte("small content"))
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	// The size of a one-chunk ref: a little-endian u64 after the 4-byte
+	// magic, the version byte and the 32-byte hash.
+	claims := func(size uint64) []byte {
+		out := bytes.Clone(ref)
+		binary.LittleEndian.PutUint64(out[37:45], size)
+		return out
+	}
+	lone, err := NewMeshNode(MeshConfig{BindAddr: "127.0.0.1:0", PskHex: meshPsk})
+	if err != nil {
+		t.Fatalf("NewMeshNode: %v", err)
+	}
+	defer lone.Shutdown()
+	for name, tc := range map[string]struct {
+		ref  []byte
+		want error
+	}{
+		"over 256 MiB": {claims(256<<20 + 1), ErrTransferTooLarge},
+		"empty":        {nil, ErrTransferInvalidArgument},
+		"not a ref":    {[]byte("not a reference"), ErrTransferInvalidArgument},
+		"cut short":    {ref[:40], ErrTransferInvalidArgument},
+	} {
+		got, err := lone.FetchBlobRef(p.a.NodeID(), tc.ref)
+		if !errors.Is(err, tc.want) || !errors.Is(err, ErrTransfer) || got != nil {
+			t.Fatalf("%s: want %v, got %d bytes, %v", name, tc.want, len(got), err)
+		}
+	}
+	// At the limit it is not refused for its size.
+	if _, err := lone.FetchBlobRef(p.a.NodeID(), claims(256<<20)); !errors.Is(err, ErrTransferEngineNotInstalled) {
+		t.Fatalf("at the limit: want ErrTransferEngineNotInstalled, got %v", err)
 	}
 }
 

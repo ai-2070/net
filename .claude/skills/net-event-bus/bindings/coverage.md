@@ -229,7 +229,7 @@ why this is `not exposed` and not `n/a`.
 `Exists` / `Publish`, the overflow controls, trees (`StoreTree` with Replicated or
 Reed-Solomon encoding, `FetchRange`, `RepairBlob`, the tree-node cache) and
 `StoreDir`, and `DescribeBlobRef` decodes refs; `MeshNode` has `FetchBlob`,
-`FetchBlobDiscovered`, `FetchDir` and `DirManifestRead`; the process-wide
+`FetchBlobDiscovered`, `FetchBlobRef`, `FetchDir` and `DirManifestRead`; the process-wide
 registry takes filesystem adapters and, through `RegisterBlobAdapter`, adapters
 written in Go.
 

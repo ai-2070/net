@@ -347,6 +347,10 @@ export interface RedexFileConfig {
   /** Drop entries older than this many milliseconds at the next
    *  retention sweep. */
   retentionMaxAgeMs?: bigint;
+  /** Let a persistent file grow an eighth past its count or byte cap
+   *  before a sweep trims it to the cap, so that a full log is not
+   *  rewritten at every sweep. Age stays exact. Default `false`. */
+  retentionSlack?: boolean;
   /** Replicate this channel across nodes. The owning `Redex` must have
    *  called {@link Redex.enableReplication} first. Unset for a
    *  single-node channel. */
@@ -367,6 +371,7 @@ function toNapiFileConfig(
     retentionMaxEvents: c.retentionMaxEvents,
     retentionMaxBytes: c.retentionMaxBytes,
     retentionMaxAgeMs: c.retentionMaxAgeMs,
+    retentionSlack: c.retentionSlack,
     replication: c.replication,
   };
   return out;

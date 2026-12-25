@@ -280,6 +280,7 @@ func TestABIStabilityTransferCodes(t *testing.T) {
 		"NET_ERR_DIR_INVALID_MANIFEST":          ErrDirInvalidManifest,
 		"NET_ERR_DIR_PATH_INVALID":              ErrDirPathInvalid,
 		"NET_ERR_DIR_IO":                        ErrDirIO,
+		"NET_ERR_TRANSFER_TOO_LARGE":            ErrTransferTooLarge,
 		// Mapped, but to a message rather than a dedicated sentinel.
 		"NET_ERR_TRANSFER_CANCELLED":     ErrTransfer,
 		"NET_ERR_TRANSFER_NULL_POINTER":  ErrTransfer,

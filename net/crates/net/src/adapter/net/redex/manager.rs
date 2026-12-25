@@ -25,8 +25,9 @@ use super::replication::{ChannelId, ReplicaRole};
 use super::replication_batch::BatchingDispatcher;
 use super::replication_budget::BandwidthBudget;
 use super::replication_config::PlacementStrategy;
+use super::replication_config::PEER_SYNC_BYTES_PER_S_DEFAULT;
 use super::replication_coordinator::{ChannelIdentity, ReplicationCoordinator};
-use super::replication_limits::{NodeLimits, LINK_BYTES_PER_S};
+use super::replication_limits::NodeLimits;
 use super::replication_metrics::{ReplicationMetricsRegistry, ReplicationMetricsSnapshot};
 use super::replication_router::RedexReplicationRouter;
 use super::replication_runtime::{spawn_limited_replication_runtime, RuntimeInputs};
@@ -887,7 +888,7 @@ impl Redex {
         let background_fraction = cfg.background_fraction;
         // TODO(plan-§6): wire the measured NIC peak from the
         // proximity-graph throughput probe here. Until that
-        // lands, use a 1 Gbps placeholder (`LINK_BYTES_PER_S`).
+        // lands, use a 1 Gbps placeholder (`PEER_SYNC_BYTES_PER_S_DEFAULT`).
         // The fraction arm of `BandwidthBudget::new` scales
         // this down. Operators with >1 Gbps links will see
         // under-utilization when budget_fraction approaches
@@ -895,7 +896,7 @@ impl Redex {
         // measurement.
         let budget = Arc::new(Mutex::new(BandwidthBudget::new(
             budget_fraction,
-            LINK_BYTES_PER_S,
+            PEER_SYNC_BYTES_PER_S_DEFAULT,
             Instant::now(),
         )));
 

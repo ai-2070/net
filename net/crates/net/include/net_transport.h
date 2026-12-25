@@ -44,7 +44,7 @@
  *
  * # Memory
  *   Byte buffers returned via (out_bytes, out_len) — net_fetch_blob,
- *   net_fetch_blob_discovered, net_store_dir — are owned by the caller
+ *   net_fetch_blob_discovered, net_fetch_blob_ref, net_store_dir — are owned by the caller
  *   and MUST be freed with net_transport_free_buffer(ptr, len). The
  *   JSON string from net_dir_manifest_read is freed with
  *   net_free_string (see net.go.h). A successful call with no bytes
@@ -95,6 +95,7 @@ extern "C" {
  * in TRANSPORT_SDK_PLAN.md but unused today — DirError has no symlink
  * variant). Left as a gap so the eventual code keeps its planned value. */
 #define NET_ERR_DIR_IO                      -213  /* filesystem I/O failed on fetch    */
+#define NET_ERR_TRANSFER_TOO_LARGE          -214  /* blob over what one call returns   */
 
 /* ── Shared opaque handles (defined identically in net.go.h) ──────── *
  * Guarded so a translation unit that also includes net.go.h does not
@@ -140,6 +141,24 @@ int net_fetch_blob_discovered(const net_meshnode_t* node,
                               const uint8_t* hash,
                               uint8_t** out_bytes,
                               size_t* out_len);
+
+/*
+ * Fetch the whole blob named by the encoded BlobRef (blob_ref,
+ * blob_ref_len) from the known holder `holder_id`: the ref
+ * net_mesh_blob_adapter_publish writes, whether the blob is one chunk or,
+ * over 16 MiB, a manifest of several. On success writes a
+ * freshly-allocated buffer to (*out_bytes, *out_len); free with
+ * net_transport_free_buffer. Both are set to (NULL, 0) on entry, so they
+ * read that on any non-OK return. Refused before anything is fetched: a
+ * blob over 256 MiB with NET_ERR_TRANSFER_TOO_LARGE, and a malformed or a
+ * tree ref with NET_ERR_TRANSFER_INVALID_ARGUMENT.
+ */
+int net_fetch_blob_ref(const net_meshnode_t* node,
+                       uint64_t holder_id,
+                       const uint8_t* blob_ref,
+                       size_t blob_ref_len,
+                       uint8_t** out_bytes,
+                       size_t* out_len);
 
 /*
  * Store the local directory tree at `root_path` as content-addressed
@@ -188,7 +207,7 @@ int net_dir_manifest_read(const net_meshnode_t* node,
 
 /*
  * Free a byte buffer returned by net_fetch_blob / net_fetch_blob_discovered
- * / net_store_dir. NULL or zero-length is a no-op. `len` MUST be the
+ * / net_fetch_blob_ref / net_store_dir. NULL or zero-length is a no-op. `len` MUST be the
  * length the producing call wrote to *out_len (the deallocation layout
  * is length-sensitive). Do not call twice on the same pointer.
  */

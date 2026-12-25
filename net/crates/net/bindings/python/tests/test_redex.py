@@ -205,6 +205,22 @@ def test_sweep_retention_enforces_a_cap_that_append_leaves_alone() -> None:
     assert _retained(b) == [3, 4]
 
 
+def test_retention_slack_reaches_the_config(tmp_path) -> None:
+    redex = Redex(persistent_dir=str(tmp_path))
+    for slack, left in [(True, 9), (False, 8)]:
+        file = redex.open_file(
+            f"test/slack/{left}",
+            persistent=True,
+            retention_max_events=8,
+            retention_slack=slack,
+        )
+        for _ in range(9):
+            file.append(b"event")
+        file.sweep_retention()
+        assert len(file) == left
+        file.close()
+
+
 def test_sweep_retention_leaves_an_uncapped_file_untouched() -> None:
     file = Redex().open_file("test/sweep/uncapped")
     for _ in range(5):
@@ -342,6 +358,30 @@ def test_disable_replication_stops_every_channel_runtime():
         assert r.replication_runtime_count() == 0
         assert r.replication_prometheus_text() == ""
         assert f.append(b"still a local log") == 0
+    finally:
+        r.disable_replication()
+        mesh.shutdown()
+
+
+def test_peer_sync_rate_reaches_the_channel_config():
+    """As below, and a rate under one sync window is refused."""
+    mesh = net.NetMesh("127.0.0.1:0", "7b" * 32)
+    r = Redex()
+    try:
+        r.enable_replication(mesh)
+        kwargs = dict(
+            replication=True,
+            replication_placement="pinned",
+            replication_pinned_nodes=[mesh.node_id],
+        )
+        rate = "replication_peer_sync_bytes_per_s"
+        with pytest.raises(net.RedexError, match="peer_sync_bytes_per_s 0 below"):
+            r.open_file("py/rate", **{rate: 0}, **kwargs)
+        r.open_file("py/rate", **{rate: 262_144}, **kwargs)
+        with pytest.raises(net.RedexError, match="different"):
+            r.open_file("py/rate", **kwargs)
+        with pytest.raises(net.RedexError, match=rate):
+            r.open_file("py/rate-stray", **{rate: 262_144})
     finally:
         r.disable_replication()
         mesh.shutdown()

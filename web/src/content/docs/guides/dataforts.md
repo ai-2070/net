@@ -121,8 +121,9 @@ streams any reader and chunks it. Go's `Publish` hashes and stores a byte slice
 and returns the encoded reference as `[]byte`. TypeScript and Python have neither:
 you compute the BLAKE3 digest yourself, build a single-hash `BlobRef` from it, and
 `store` verifies the digest against the bytes before persisting. Go's
-`BlobRefHash` returns an error for a multi-chunk reference, so the Go blob fetch
-covers single-chunk blobs; move larger content in Go as a
+`BlobRefHash` returns an error for a multi-chunk reference, which `Publish` makes
+of a blob over 16 MiB. Fetch one with `mesh.FetchBlobRef(holderID, ref)`, which takes
+the encoded reference and returns up to 256 MiB; move larger content in Go as a
 [directory](#directory-trees-with-store_dir-and-fetch_dir).
 
 Storing is content-addressed. Storing the same bytes twice yields the same `BlobRef`; the runtime deduplicates automatically and never stores the same content twice on the same node. The hash is BLAKE3, chunked with content-defined chunking — so editing the middle of a file doesn't invalidate the chunks at the start or end, and the unchanged chunks dedupe across versions.

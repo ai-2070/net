@@ -46,6 +46,42 @@ func TestRedexFileAppendReadRange(t *testing.T) {
 	}
 }
 
+// RetentionSlack reaches the native config: a file just over its cap is left
+// alone by a sweep, and trimmed without the switch.
+func TestRedexRetentionSlackReachesTheConfig(t *testing.T) {
+	r := NewRedex(t.TempDir())
+	if r == nil {
+		t.Fatal("NewRedex returned nil")
+	}
+	defer r.Free()
+	for slack, want := range map[bool]int{true: 9, false: 8} {
+		f, err := r.OpenFile(fmt.Sprintf("go/slack/%v", slack), &RedexFileConfig{
+			Persistent: true, RetentionMaxEvents: 8, RetentionSlack: slack,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 9; i++ {
+			if _, err := f.Append([]byte("event")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.SweepRetention(); err != nil {
+			t.Fatal(err)
+		}
+		events, err := f.ReadRange(0, 9)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != want {
+			t.Errorf("slack %v: %d events left, want %d", slack, len(events), want)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Retention is not applied on append. Until SweepRetention existed, a cap
 // set in RedexFileConfig was never enforced on an unreplicated channel: the
 // config was accepted and nothing ever acted on it.

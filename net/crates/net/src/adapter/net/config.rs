@@ -80,15 +80,30 @@ pub struct NetAdapterConfig {
     /// An `EventBus` built from this configuration sets it to its own
     /// `num_shards`.
     pub num_shards: u16,
-    /// The most event payload bytes held for `poll_shard`. Past it, or past
-    /// [`Self::inbound_queue_events`], a fire-and-forget event is dropped,
-    /// and a reliable packet is not accepted, so its sender keeps it and
-    /// sends it again. `NetAdapter::inbound_refused` counts both. A sender
-    /// whose packets wait longer than its retries last gives the connection
-    /// up, so a reader may pause, not stop. `usize::MAX` is no limit.
+    /// The most event payload bytes held for `poll_shard`. `usize::MAX` is no
+    /// limit.
+    ///
+    /// **A reliable sender waits for a slow reader.** From half of this on,
+    /// or a quarter of [`Self::inbound_queue_events`], it gets no more
+    /// credit. It sends what it has credit for, 1 MiB for each of its shards
+    /// and 16 MiB in all, and then `on_batch` waits until events are read,
+    /// however long that takes. Nothing is lost or resent. An `EventBus`
+    /// waits its `adapter_timeout` for a batch, and drops it if that runs
+    /// out, as with any adapter that is too slow.
+    ///
+    /// **At the limit**, a reliable packet is not accepted, and its sender
+    /// sends it again until its retries run out, which ends the connection.
+    /// That is left for a sender of an older version, which takes no notice
+    /// of its credit, and for a limit under twice the credit above.
+    ///
+    /// **A fire-and-forget sender** is told nothing and never waits. Its
+    /// events are dropped at the limit.
+    ///
+    /// `NetAdapter::inbound_refused` counts the events dropped and the
+    /// packets not accepted.
     pub inbound_queue_bytes: usize,
     /// The most events held for `poll_shard`, however small. `usize::MAX` is
-    /// no limit.
+    /// no limit. See [`Self::inbound_queue_bytes`].
     pub inbound_queue_events: usize,
     /// Entity keypair for L1 identity (optional — if absent, origin_hash stays 0)
     pub entity_keypair: Option<EntityKeypair>,

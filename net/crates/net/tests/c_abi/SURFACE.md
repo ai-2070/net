@@ -10,7 +10,7 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 230 | 105 | 122 |
+| `net.go.h` | 231 | 106 | 123 |
 | `net.h` | 43 | 28 | 34 |
 | `net_cortex.h` | 117 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
@@ -21,7 +21,7 @@ both.
 | `net_rpc.h` | 85 | 10 | 17 |
 | `net_sensing.h` | 16 | 0 | 0 |
 | `net_subnet.h` | 4 | 3 | 3 |
-| `net_transport.h` | 7 | 7 | 7 |
+| `net_transport.h` | 8 | 8 | 8 |
 
 ## `net.go.h`
 
@@ -121,6 +121,7 @@ both.
 | `net_dir_manifest_read` | transfer | – | – |
 | `net_fetch_blob` | transfer | double_free_fetch_blob, leak_fetch_blob | objectstore |
 | `net_fetch_blob_discovered` | transfer | – | – |
+| `net_fetch_blob_ref` | transfer | – | – |
 | `net_fetch_dir` | transfer | – | – |
 | `net_flush` | – | – | – |
 | `net_free_bytes` | streams | – | tokenchannel |
@@ -767,6 +768,7 @@ both.
 | `net_dir_manifest_read` | transfer | – | – |
 | `net_fetch_blob` | transfer | double_free_fetch_blob, leak_fetch_blob | objectstore |
 | `net_fetch_blob_discovered` | transfer | – | – |
+| `net_fetch_blob_ref` | transfer | – | – |
 | `net_fetch_dir` | transfer | – | – |
 | `net_serve_blob_transfer` | transfer | double_free_fetch_blob, leak_fetch_blob | objectstore |
 | `net_store_dir` | transfer | – | – |
