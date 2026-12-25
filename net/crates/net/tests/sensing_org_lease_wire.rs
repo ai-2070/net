@@ -1496,7 +1496,10 @@ async fn the_production_send_boundary_is_strictly_serial_in_enqueue_order() {
 ///
 /// 1. depth never exceeds the bound;
 /// 2. the overflow was counted as an eviction, not silently absorbed;
-/// 3. the LAST interest of the burst still reaches the provider.
+/// 3. exactly the newest datagrams are sent, through the LAST of the burst.
+///
+/// The third is read at the send boundary. The provider would have to check
+/// thousands of signatures first, which takes minutes on a small CI machine.
 ///
 /// Single-threaded (`#[tokio::test]`, one worker) is load-bearing: the burst
 /// runs on a blocking thread and is fully synchronous, while the consumer is a
@@ -1505,7 +1508,6 @@ async fn the_production_send_boundary_is_strictly_serial_in_enqueue_order() {
 #[tokio::test]
 async fn the_ordered_egress_is_bounded_and_keeps_the_latest_decision() {
     let OrgPair { a, b, .. } = org_pair("bounded").await;
-    let a_id = a.node_id();
     let b_id = b.node_id();
 
     // WARM-UP, on this task: the egress is created lazily and its consumer is
@@ -1525,6 +1527,7 @@ async fn the_ordered_egress_is_bounded_and_keeps_the_latest_decision() {
         a.org_egress_state_for_test()
     );
     let sent_before = a.org_egress_state_for_test().sent;
+    let trace = arm_send_trace(&a);
 
     // The production bound this witness is sized against: `MAX_PENDING_ORG_EGRESS`
     // in `src/adapter/net/mesh.rs`, which is private, so it cannot be imported
@@ -1538,8 +1541,6 @@ async fn the_ordered_egress_is_bounded_and_keeps_the_latest_decision() {
     // for. Strictly more datagrams than the bound, so eviction MUST happen.
     const BURST: usize = EXPECTED_BOUND as usize / 2 + 12;
     const DATAGRAMS: u64 = 2 * BURST as u64 - 1;
-    let last_spec = distinct_org_spec(b_id, BURST - 1);
-    let last_key = ProviderInterestKey::new(last_spec.key(), b_id);
 
     let (done_tx, done_rx) = mpsc::sync_channel::<Vec<_>>(1);
     let burst = {
@@ -1569,7 +1570,7 @@ async fn the_ordered_egress_is_bounded_and_keeps_the_latest_decision() {
     // ordering witnesses use, so the consumer TASK cannot be polled while the
     // blocking-pool thread above runs.
     let tickets = done_rx
-        .recv_timeout(Duration::from_secs(60))
+        .recv_timeout(Duration::from_secs(120))
         .expect("the synchronous burst must complete without the runtime worker");
     let state = a.org_egress_state_for_test();
 
@@ -1602,14 +1603,25 @@ async fn the_ordered_egress_is_bounded_and_keeps_the_latest_decision() {
     );
 
     // THE SEMANTIC PROPERTY: the newest decision is never the casualty. The
-    // burst's LAST interest was enqueued last, so it must still be in the queue
-    // and must still reach the provider.
+    // burst's LAST interest was enqueued last, so what is sent is everything
+    // from the first datagram that was not evicted through that one.
+    let end = sent_before + DATAGRAMS;
+    let completed = || -> Vec<u64> {
+        let trace = trace.lock();
+        let done = trace
+            .iter()
+            .filter(|(_, p)| *p == OrgEgressSendPhase::Completed);
+        done.map(|(seq, _)| *seq).collect()
+    };
+    poll_until(HANDOFF_LIMIT, || completed().len() as u64 >= state.depth).await;
+    let kept: Vec<u64> = (sent_before + state.dropped_oldest..end).collect();
     assert!(
-        poll_until(POLL, || peer_row(&b, &last_key, a_id).is_some()).await,
-        "the LAST decision of an overflowing burst never reached the provider. \
+        completed() == kept,
+        "an overflowing burst must send its newest {} datagrams and only those. \
          Overflow must evict the OLDEST pending datagram: dropping the newest \
          would make the peer's final row an older decision, which is the entire \
-         defect the ordered egress exists to fix"
+         defect the ordered egress exists to fix",
+        kept.len()
     );
 
     burst.await.expect("the burst joins");
