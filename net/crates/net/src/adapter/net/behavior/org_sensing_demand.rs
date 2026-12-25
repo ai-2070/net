@@ -2413,17 +2413,17 @@ mod tests {
         // An EARLIER deadline is still allowed — that is deadline precision,
         // not postponement.
         //
-        // FIVE SECONDS, not a millisecond: an arm the real worker can already
+        // HALF A SECOND, not a millisecond: an arm the real worker can already
         // consume before the read below turns this assertion into a race
         // against the schedule it is trying to observe (exact-head CI failed
-        // exactly there). Five seconds is strictly earlier than the 15 s
-        // cadence and strictly later than this test.
+        // exactly there). It is earlier than the first look for an answer, 1 s
+        // after the registration, and later than the read.
         let installation = node.sensing_refresh_installation(&key).expect("installed");
         assert!(MeshNode::arm_sensing_refresh(
             &node,
             key,
             installation,
-            Duration::from_secs(5),
+            Duration::from_millis(500),
             SensingArmProvenance::Established,
             None,
         ));
@@ -3168,6 +3168,27 @@ mod tests {
         drop(family);
     }
 
+    /// A provider that never answers is asked again after 1 s and then 2 s, and
+    /// no more often than that: the wait doubles up to the ordinary renewal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unanswered_registration_is_resent_with_a_growing_wait() {
+        let node = demand_node("unanswered", Duration::from_secs(30)).await;
+        let family = OrgSensingFamily::mint(&node).expect("mint");
+        let provider = node.node_id().wrapping_add(1);
+        let demand = family.reconcile(TAG, &[provider]).expect("retain");
+        let renewed = || node.org_sensing_demand_state_for_test().refresh_renewed;
+        assert_eq!(renewed(), 0, "precondition: nothing is due yet");
+        until(&node, Duration::from_secs(6), "both resends", || {
+            renewed() >= 2
+        })
+        .await;
+        // The next is 4 s after the second.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(renewed(), 2, "the wait must grow");
+        drop(demand);
+        drop(family);
+    }
+
     /// An EARLIER deadline armed while the worker is parked shortens the park.
     ///
     /// One worker with absolute deadlines is only correct if an arm inside the
@@ -3711,9 +3732,9 @@ mod tests {
     /// adoption renews immediately and the cadence starts from that renewal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn adopting_an_unarmed_installation_renews_it_at_once() {
-        // Fifteen-second period: an arm grounded in join time could not
-        // possibly renew inside this test, so a renewal here is proof the
-        // adoption was recognized rather than a timing coincidence.
+        // An arm grounded in join time first acts 1 s later, when it looks for
+        // an answer. Anything sooner is proof the adoption was recognized
+        // rather than a timing coincidence.
         let node = demand_node("adopt", Duration::from_secs(30)).await;
         let family = OrgSensingFamily::mint(&node).expect("mint");
         let (adopted, established) = (
@@ -3741,6 +3762,8 @@ mod tests {
         let demand = family
             .reconcile(TAG, &[adopted, established])
             .expect("retain both");
+        let established_arm = node.sensing_refresh_arm_for_test(&established_key);
+        assert!(established_arm.is_some(), "the established key is armed");
         let state = node.org_sensing_demand_state_for_test();
         assert_eq!(
             state.refresh_adopted, 1,
@@ -3752,12 +3775,14 @@ mod tests {
         // can look between those two steps and find no record at all.
         until(
             &node,
-            Duration::from_secs(5),
+            Duration::from_millis(900),
             "the adoption renewed and re-armed on a grounded cadence",
             || {
+                // More than the 1 s a first registration waits for an answer:
+                // only a renewal that already happened arms this far out.
                 node.sensing_refresh_arm_for_test(&adopted_key)
                     .is_some_and(|(deadline, _)| {
-                        deadline > Instant::now() + Duration::from_secs(10)
+                        deadline > Instant::now() + Duration::from_millis(1_050)
                     })
             },
         )
@@ -3766,14 +3791,12 @@ mod tests {
             node.org_sensing_demand_state_for_test().refresh_renewed >= 1,
             "and the renewal itself must have happened"
         );
-        // The ESTABLISHED key is fresh by construction: a full period away, and
-        // deliberately NOT renewed immediately.
-        let untouched = node
-            .sensing_refresh_arm_for_test(&established_key)
-            .expect("armed");
-        assert!(
-            untouched.0 > Instant::now() + Duration::from_secs(10),
-            "an established installation must not be adopted: {untouched:?}"
+        // The ESTABLISHED key is fresh by construction, and deliberately NOT
+        // renewed immediately: its first record still stands.
+        assert_eq!(
+            node.sensing_refresh_arm_for_test(&established_key),
+            established_arm,
+            "an established installation must not be adopted"
         );
         assert_eq!(
             node.org_sensing_demand_state_for_test().refresh_adopted,

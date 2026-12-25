@@ -405,6 +405,12 @@ impl ObservationCell {
         self.projected()
     }
 
+    /// Whether a live stream from the provider is arriving at `now`: continuity
+    /// is established and its window has not run out.
+    pub(crate) fn is_live_at(&self, now: Instant) -> bool {
+        self.continuity == Continuity::Established && now < self.deadline
+    }
+
     /// The instant this cell stops vouching (fixtures/tests only).
     ///
     /// Exposed so a witness can assert the EXACT boundary — `deadline - 1ns`
