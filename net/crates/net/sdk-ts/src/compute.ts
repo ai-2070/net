@@ -641,7 +641,8 @@ export class MigrationHandle {
   /**
    * Like {@link wait} with a caller-controlled timeout (in
    * milliseconds). On timeout the orchestrator record is aborted
-   * and the promise rejects with {@link DaemonError}.
+   * and the promise rejects with {@link DaemonError}. Past `cutover`
+   * the migration goes on instead, and the error is `outcome-unknown`.
    */
   async waitWithTimeout(timeoutMs: bigint): Promise<void> {
     try {

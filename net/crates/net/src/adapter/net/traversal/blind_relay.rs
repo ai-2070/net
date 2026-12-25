@@ -62,7 +62,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -975,6 +975,9 @@ struct Shared {
     /// loses the signed proof), forcing the client's mid-registration TCP
     /// fallback (NAT-05).
     udp_drop_registers: std::sync::atomic::AtomicBool,
+    /// Test seam: tunnels numbered below this bring nothing and get nothing,
+    /// without being closed.
+    dead_tunnels: AtomicU64,
 }
 
 impl BlindRelay {
@@ -1020,6 +1023,7 @@ impl BlindRelay {
                             next_tunnel: AtomicU64::new(0),
                             udp_blocked: std::sync::atomic::AtomicBool::new(false),
                             udp_drop_registers: std::sync::atomic::AtomicBool::new(false),
+                            dead_tunnels: AtomicU64::new(0),
                         }),
                         listener,
                     });
@@ -1054,6 +1058,14 @@ impl BlindRelay {
         self.shared
             .udp_drop_registers
             .store(drop, Ordering::Relaxed);
+    }
+
+    /// Test seam: from now on the tunnels open at this moment carry nothing
+    /// either way, as if the network had lost them without a word.
+    #[doc(hidden)]
+    pub fn kill_tunnels_for_test(&self) {
+        let open = self.shared.next_tunnel.load(Ordering::Relaxed);
+        self.shared.dead_tunnels.store(open, Ordering::Relaxed);
     }
 
     /// Serve until the task is dropped/aborted.
@@ -1169,7 +1181,9 @@ impl Shared {
         // scheduling gap, and a reader that checked it straight after OK
         // saw 0 (the coverage-only flake of
         // `cancelling_the_relay_ends_its_accepted_tunnels`).
-        let endpoint = tunnel_endpoint(self.next_tunnel.fetch_add(1, Ordering::Relaxed));
+        let number = self.next_tunnel.fetch_add(1, Ordering::Relaxed);
+        let endpoint = tunnel_endpoint(number);
+        let dead = || number < self.dead_tunnels.load(Ordering::Relaxed);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(TUNNEL_QUEUE);
         self.tunnels.lock().insert(endpoint, tx);
         self.core
@@ -1186,6 +1200,9 @@ impl Shared {
         let (mut reader, mut writer) = stream.into_split();
         let write = async {
             while let Some(frame) = rx.recv().await {
+                if dead() {
+                    continue;
+                }
                 if write_tunnel_frame(&mut writer, &frame).await.is_err() {
                     break;
                 }
@@ -1198,6 +1215,9 @@ impl Shared {
                     Ok(Some(frame)) => frame,
                     _ => break,
                 };
+                if dead() {
+                    continue;
+                }
                 let now = Instant::now();
                 if let Action::Send { to, bytes } =
                     self.core.handle(endpoint, &frame, unix_now(), now)
@@ -1356,6 +1376,13 @@ const RELAY_REPLY_WAIT: Duration = Duration::from_millis(1_500);
 const RELAY_ATTEMPTS: u32 = 3;
 /// UDP attempts before a request falls back to the TCP tunnel.
 const RELAY_UDP_ATTEMPTS: u32 = 2;
+/// How long a tunnel may bring nothing before it counts as dead, unless the
+/// registration it carries lasts longer. The relay ends one after
+/// [`RelayConfig::channel_idle`], and this is the default of that. A device
+/// hears the answer to each refresh, and a session has its heartbeats.
+const TUNNEL_IDLE: Duration = Duration::from_secs(120);
+/// How often a device that reaches its relay through a tunnel tries UDP again.
+const UDP_RETRY: Duration = Duration::from_secs(300);
 /// Bound on connecting a tunnel and reading its status byte.
 const TUNNEL_CONNECT_WAIT: Duration = Duration::from_secs(5);
 
@@ -1386,6 +1413,17 @@ pub struct RelayClient {
     ingress: TunnelIngress,
     /// Serializes tunnel opens to this relay.
     opening: tokio::sync::Mutex<()>,
+    /// When the relay was last heard through a tunnel.
+    heard: Arc<Mutex<Instant>>,
+    /// Seconds a tunnel may bring nothing ([`TUNNEL_IDLE`] or more).
+    idle_secs: Arc<AtomicU64>,
+    /// Whether this node has opened a channel through the tunnel. The relay
+    /// knows such a channel by the endpoint it was opened from, so it ends
+    /// with the tunnel. The channels others opened to this node do not: they
+    /// follow its registration.
+    joined: AtomicBool,
+    /// When to try UDP again.
+    udp_retry_at: Mutex<Instant>,
     replies_tx: tokio::sync::mpsc::Sender<Message>,
     replies: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Message>>,
     /// Where splice offers go while this node accepts splices.
@@ -1409,6 +1447,10 @@ impl RelayClient {
             tunnels,
             ingress,
             opening: tokio::sync::Mutex::new(()),
+            heard: Arc::new(Mutex::new(Instant::now())),
+            idle_secs: Arc::new(AtomicU64::new(TUNNEL_IDLE.as_secs())),
+            joined: AtomicBool::new(false),
+            udp_retry_at: Mutex::new(Instant::now() + UDP_RETRY),
             replies_tx,
             replies: tokio::sync::Mutex::new(replies),
             offers: Mutex::new(None),
@@ -1443,21 +1485,10 @@ impl RelayClient {
     }
 
     /// One request/reply exchange. While a tunnel to this relay is up, over
-    /// it (one endpoint for everything this node holds at the relay). Else
-    /// over UDP, and when UDP gets no answer, over a freshly opened tunnel:
-    /// TCP is the last resort, never the first try.
-    async fn exchange<R>(
-        &self,
-        request: &Message,
-        accept: impl Fn(&Message) -> Option<R>,
-    ) -> Result<R, RelayError> {
-        self.exchange_path(request, accept)
-            .await
-            .map(|(reply, _)| reply)
-    }
-
-    /// [`Self::exchange`], also reporting the path that carried the answered
-    /// request.
+    /// it (one endpoint for everything this node holds at the relay). Else, or
+    /// if the tunnel turns out to be dead, over UDP, and when UDP gets no
+    /// answer, over a freshly opened tunnel: TCP is the last resort, never the
+    /// first try. Also reports the path that carried the answered request.
     async fn exchange_path<R>(
         &self,
         request: &Message,
@@ -1467,6 +1498,7 @@ impl RelayClient {
         while replies.try_recv().is_ok() {}
         let bytes = request.encode();
         if let Some(tx) = self.tunnels.tunnel_sender(self.relay) {
+            let asked = Instant::now();
             match self
                 .attempts(&mut replies, &bytes, Some(&tx), RELAY_ATTEMPTS, &accept)
                 .await
@@ -1475,6 +1507,12 @@ impl RelayClient {
                 // (its task has not removed it yet): forget it and take
                 // the ordinary UDP-then-new-tunnel path (NAT-05 review).
                 Err(RelayError::Closed) => self.tunnels.remove_if(self.relay, &tx),
+                // Its far end may be gone without a word: a changed network,
+                // or a firewall that lost its state.
+                Err(RelayError::Timeout) if self.silent_since(asked) => {
+                    tracing::info!(relay = %self.relay, "blind relay tunnel is dead");
+                    self.tunnels.remove_if(self.relay, &tx);
+                }
                 answered => return answered.map(|reply| (reply, RelayPath::Tunnel)),
             }
         }
@@ -1504,6 +1542,7 @@ impl RelayClient {
         let bytes = request.encode();
         match (path, self.tunnels.tunnel_sender(self.relay)) {
             (RelayPath::Tunnel, Some(tx)) => {
+                let asked = Instant::now();
                 match self
                     .attempts(&mut replies, &bytes, Some(&tx), RELAY_ATTEMPTS, &accept)
                     .await
@@ -1512,6 +1551,10 @@ impl RelayClient {
                     // request: the path is gone, which the caller treats
                     // as a path change and restarts on (NAT-05 review).
                     Err(RelayError::Closed) => {
+                        self.tunnels.remove_if(self.relay, &tx);
+                        Err(RelayError::Timeout)
+                    }
+                    Err(RelayError::Timeout) if self.silent_since(asked) => {
                         self.tunnels.remove_if(self.relay, &tx);
                         Err(RelayError::Timeout)
                     }
@@ -1526,10 +1569,70 @@ impl RelayClient {
         }
     }
 
+    /// Whether nothing has come through a tunnel since `asked`. A tunnel that
+    /// only is behind, because a lot of data is ahead of the request, still
+    /// brings something.
+    fn silent_since(&self, asked: Instant) -> bool {
+        *self.heard.lock() < asked
+    }
+
+    /// One exchange over UDP although a tunnel is up.
+    async fn exchange_udp<R>(
+        &self,
+        request: &Message,
+        accept: impl Fn(&Message) -> Option<R>,
+    ) -> Option<R> {
+        let mut replies = self.replies.lock().await;
+        while replies.try_recv().is_ok() {}
+        let bytes = request.encode();
+        self.attempts(&mut replies, &bytes, None, RELAY_UDP_ATTEMPTS, &accept)
+            .await
+            .ok()
+    }
+
+    /// Every [`UDP_RETRY`], register over UDP and give the tunnel up if that
+    /// works. `None` leaves everything as it was, for the ordinary refresh.
+    ///
+    /// Not while this node has a channel of its own through the tunnel: the
+    /// session on it would break.
+    async fn move_to_udp(&self, keypair: &EntityKeypair) -> Option<(RegistrationId, Duration)> {
+        if !self.tunneled() || self.joined.load(Ordering::SeqCst) {
+            return None;
+        }
+        {
+            let mut at = self.udp_retry_at.lock();
+            let now = Instant::now();
+            if now < *at {
+                return None;
+            }
+            *at = now + UDP_RETRY;
+        }
+        let hello = Message::Hello {
+            entity: keypair.entity_id().clone(),
+        };
+        let (nonce, observed) = self.exchange_udp(&hello, accept_challenge).await?;
+        let register = sign_register(keypair, nonce, observed);
+        let expected = registration_id(keypair.entity_id());
+        let registered = self
+            .exchange_udp(&register, |m| accept_registered(m, &expected))
+            .await?;
+        // `bind` notes that it is about to open a channel before it waits for
+        // this lock, and looks for the tunnel once it has it.
+        let _replies = self.replies.lock().await;
+        if self.joined.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Some(tx) = self.tunnels.tunnel_sender(self.relay) {
+            self.tunnels.remove_if(self.relay, &tx);
+        }
+        tracing::info!(relay = %self.relay, "blind relay: UDP answers again, tunnel closed");
+        Some(registered)
+    }
+
     /// Open (or reuse) the TCP tunnel to this relay: `[TUNNEL][0; 16]`, one
     /// status byte, then `u16`-length-prefixed datagrams both ways. The
     /// tunnel is installed for the node's send path and removed when its
-    /// stream ends; received datagrams go to the node's relay ingress.
+    /// stream ends or brings nothing for [`TUNNEL_IDLE`]; received datagrams go to the node's relay ingress.
     async fn open_tunnel(&self) -> Result<tokio::sync::mpsc::Sender<Vec<u8>>, RelayError> {
         let _serial = self.opening.lock().await;
         if let Some(tx) = self.tunnels.tunnel_sender(self.relay) {
@@ -1555,7 +1658,12 @@ impl RelayClient {
         .map_err(|_| RelayError::Timeout)??;
         let (mut reader, mut writer) = stream.into_split();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(TUNNEL_QUEUE);
+        *self.heard.lock() = Instant::now();
+        *self.udp_retry_at.lock() = Instant::now() + UDP_RETRY;
+        self.joined.store(false, Ordering::SeqCst);
         self.tunnels.install(relay, tx.clone());
+        let heard = self.heard.clone();
+        let idle_secs = self.idle_secs.clone();
         let mine = tx.downgrade();
         let tunnels = self.tunnels.clone();
         let ingress = self.ingress.clone();
@@ -1568,7 +1676,11 @@ impl RelayClient {
                 }
             };
             let read = async {
-                while let Some(frame) = read_tunnel_frame(&mut reader).await {
+                loop {
+                    let idle = Duration::from_secs(idle_secs.load(Ordering::Relaxed));
+                    let frame = tokio::time::timeout(idle, read_tunnel_frame(&mut reader));
+                    let Ok(Some(frame)) = frame.await else { break };
+                    *heard.lock() = Instant::now();
                     if ingress.send((frame, relay)).await.is_err() {
                         break;
                     }
@@ -1628,6 +1740,22 @@ impl RelayClient {
         &self,
         keypair: &EntityKeypair,
     ) -> Result<(RegistrationId, Duration), RelayError> {
+        let registered = match self.move_to_udp(keypair).await {
+            Some(registered) => registered,
+            None => self.register_on_path(keypair).await?,
+        };
+        // The answers to the refreshes may be all that a tunnel brings.
+        let idle = registered.1.max(TUNNEL_IDLE);
+        self.idle_secs.store(idle.as_secs(), Ordering::Relaxed);
+        Ok(registered)
+    }
+
+    /// [`Self::register`] over the tunnel if there is one, else over UDP with
+    /// the tunnel as the last resort.
+    async fn register_on_path(
+        &self,
+        keypair: &EntityKeypair,
+    ) -> Result<(RegistrationId, Duration), RelayError> {
         let hello = Message::Hello {
             entity: keypair.entity_id().clone(),
         };
@@ -1641,23 +1769,11 @@ impl RelayClient {
         // so two rounds cover it; a third covers a tunnel that dropped
         // between the two requests.
         for _ in 0..3 {
-            let ((nonce, observed), path) = self
-                .exchange_path(&hello, |m| match m {
-                    Message::Challenge { nonce, observed } => Some((*nonce, *observed)),
-                    _ => None,
-                })
-                .await?;
+            let ((nonce, observed), path) = self.exchange_path(&hello, accept_challenge).await?;
             let registered = self
-                .exchange_on(
-                    &sign_register(keypair, nonce, observed),
-                    path,
-                    |m| match m {
-                        Message::Registered { id, ttl_secs } if *id == expected => {
-                            Some((*id, Duration::from_secs(u64::from(*ttl_secs))))
-                        }
-                        _ => None,
-                    },
-                )
+                .exchange_on(&sign_register(keypair, nonce, observed), path, |m| {
+                    accept_registered(m, &expected)
+                })
                 .await;
             match registered {
                 Err(RelayError::Timeout) => match (path, self.tunneled()) {
@@ -1666,7 +1782,8 @@ impl RelayClient {
                     (RelayPath::Udp, false) => {
                         self.open_tunnel().await?;
                     }
-                    // A live tunnel that did not answer is a real timeout.
+                    // A tunnel that brings other things but no answer: a real
+                    // timeout.
                     (RelayPath::Tunnel, true) => return Err(RelayError::Timeout),
                     // The path changed under us (a tunnel opened or closed
                     // concurrently): restart the challenge on the new one.
@@ -1680,11 +1797,40 @@ impl RelayClient {
 
     /// Open a channel to registration `id`; the relayed endpoint to use.
     pub async fn bind(&self, id: RegistrationId) -> Result<u32, RelayError> {
-        self.exchange(&Message::Bind { id }, |m| match m {
-            Message::Bound { id: bound, channel } if *bound == id => Some(*channel),
-            _ => None,
-        })
-        .await
+        // Before the request, see `move_to_udp`, and after it, as it may have
+        // opened the tunnel.
+        if self.tunneled() {
+            self.joined.store(true, Ordering::SeqCst);
+        }
+        let (channel, path) = self
+            .exchange_path(&Message::Bind { id }, |m| match m {
+                Message::Bound { id: bound, channel } if *bound == id => Some(*channel),
+                _ => None,
+            })
+            .await?;
+        if path == RelayPath::Tunnel {
+            self.joined.store(true, Ordering::SeqCst);
+        }
+        Ok(channel)
+    }
+}
+
+fn accept_challenge(message: &Message) -> Option<([u8; 16], SocketAddr)> {
+    match message {
+        Message::Challenge { nonce, observed } => Some((*nonce, *observed)),
+        _ => None,
+    }
+}
+
+fn accept_registered(
+    message: &Message,
+    expected: &RegistrationId,
+) -> Option<(RegistrationId, Duration)> {
+    match message {
+        Message::Registered { id, ttl_secs } if id == expected => {
+            Some((*id, Duration::from_secs(u64::from(*ttl_secs))))
+        }
+        _ => None,
     }
 }
 
@@ -2756,6 +2902,111 @@ mod tests {
         );
         drop(registration);
         relay_task.abort();
+    }
+
+    async fn tunneled_relay() -> (Arc<BlindRelay>, tokio::task::JoinHandle<()>) {
+        let relay = BlindRelay::bind("127.0.0.1:0".parse().unwrap(), RelayConfig::default());
+        let relay = Arc::new(relay.await.unwrap());
+        relay.block_udp_for_test(true);
+        let running = relay.clone();
+        (relay, tokio::spawn(async move { running.run().await }))
+    }
+
+    /// A tunnel that the network lost was asked again and again until the
+    /// operating system gave up on it, and the relay forgot the device
+    /// meanwhile. The next refresh now finds another way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tunnel_that_died_silently_is_replaced() {
+        for udp_answers in [false, true] {
+            let (relay, task) = tunneled_relay().await;
+            let addr = relay.local_addr().unwrap();
+            let device = mesh_node().await;
+            device.start();
+            let registration = device.relay_register(addr).await.unwrap();
+            assert!(device.relay_tunneled(addr));
+            relay.kill_tunnels_for_test();
+            relay.block_udp_for_test(!udp_answers);
+
+            let keypair = device.entity_keypair_arc();
+            let refreshed = registration.client.register(&keypair);
+            let refreshed = tokio::time::timeout(Duration::from_secs(30), refreshed).await;
+            refreshed.expect("no hang").expect("refreshed");
+            assert_eq!(device.relay_tunneled(addr), !udp_answers);
+            let endpoint = relay
+                .core()
+                .device_endpoint(&registration.id(), Instant::now());
+            assert_eq!(is_tunnel_endpoint(&endpoint.unwrap()), !udp_answers);
+            assert_ne!(endpoint, Some(tunnel_endpoint(0)));
+            task.abort();
+        }
+    }
+
+    /// Without a request to notice it, a tunnel that brings nothing ends by
+    /// itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_idle_tunnel_ends() {
+        let (relay, task) = tunneled_relay().await;
+        let addr = relay.local_addr().unwrap();
+        let device = mesh_node().await;
+        device.start();
+        let registration = device.relay_register(addr).await.unwrap();
+        registration.client.idle_secs.store(1, Ordering::Relaxed);
+        // The limit is read before each frame.
+        assert!(registration.client.open_tunnel().await.is_ok());
+        relay
+            .shared
+            .deliver(
+                tunnel_endpoint(0),
+                Message::Offer { splice: [1; 16] }.encode(),
+            )
+            .await;
+        let started = Instant::now();
+        while device.relay_tunneled(addr) {
+            assert!(started.elapsed() < Duration::from_secs(20), "still there");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        task.abort();
+    }
+
+    /// A device goes back to UDP once it answers again, and those that reached
+    /// it through the tunnel still do. A node with a channel of its own stays:
+    /// the relay would drop what it sends on that from another endpoint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_device_goes_back_to_udp_when_it_answers() {
+        use crate::adapter::net::ChannelName;
+
+        let (relay, task) = tunneled_relay().await;
+        let addr = relay.local_addr().unwrap();
+        let (device, joiner) = (mesh_node().await, mesh_node().await);
+        device.start();
+        joiner.start();
+        let registration = device.relay_register(addr).await.unwrap();
+        let joiners_own = joiner.relay_register(addr).await.unwrap();
+        let via = joiner.relay_bind(addr, registration.id()).await.unwrap();
+        joiner
+            .connect_via_endpoint(via, device.public_key(), device.node_id())
+            .await
+            .expect("handshake through the tunnels");
+        assert!(device.relay_tunneled(addr) && joiner.relay_tunneled(addr));
+
+        relay.block_udp_for_test(false);
+        for (node, registration) in [(&device, &registration), (&joiner, &joiners_own)] {
+            let keypair = node.entity_keypair_arc();
+            registration.client.register(&keypair).await.unwrap();
+            assert!(node.relay_tunneled(addr), "it is not time yet");
+            *registration.client.udp_retry_at.lock() = Instant::now();
+            registration.client.register(&keypair).await.unwrap();
+        }
+        assert!(!device.relay_tunneled(addr));
+        assert!(joiner.relay_tunneled(addr), "it has a channel there");
+
+        let subscribed =
+            joiner.subscribe_channel(device.node_id(), ChannelName::new("relay.back").unwrap());
+        tokio::time::timeout(Duration::from_secs(5), subscribed)
+            .await
+            .expect("no hang")
+            .expect("the session goes on");
+        task.abort();
     }
 
     /// NAT-07: accepted TCP connections were detached tasks holding the

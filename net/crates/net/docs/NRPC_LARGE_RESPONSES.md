@@ -46,8 +46,8 @@ A node holds at most 64 large responses, sent or waiting
 `Backpressure` ("sender capacity exhausted; no fragments sent") —
 distinguishable from a handler failure — before any fragment is emitted.
 Every error that stands in for a large response carries the header
-`nrpc-handler-ran`, and the Rust SDK's default retry policy does not retry a
-call that failed with it. Small replies retain the existing bounded
+`nrpc-handler-ran`, and the default retry policies in Rust, Node and Python do
+not retry a call that failed with it. Small replies retain the existing bounded
 drainer and do not consume these slots. Each admitted response retains at most
 1 MiB of encoded fragment backing storage; encoding temporarily also holds the
 handler's original response. This is not a bound on application-handler memory.

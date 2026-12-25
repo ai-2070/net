@@ -63,6 +63,7 @@ All extend `RpcError`, so catching the base handles the whole family:
 | `RpcNoRouteError` | No provider currently reachable | Yes — topology may settle |
 | `RpcTransportError` | Connection failed mid-call | Yes, with backoff |
 | `RpcServerError` | Handler returned a typed error status | No — inspect `.status` |
+| `RpcServerError` with `.handlerRan` | The handler ran and only its large reply was lost | No — a retry runs it again |
 | `RpcCancelledError` | Cancelled by the caller or a dropped stream | No |
 | `RpcCodecError` | Request or response failed to encode/decode | No — bug |
 | `RpcCapabilityDeniedError` | Caller lacks the capability to invoke | No — get a credential |

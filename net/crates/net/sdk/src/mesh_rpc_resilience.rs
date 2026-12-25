@@ -30,8 +30,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use serde::{de::DeserializeOwned, Serialize};
 
-use net::adapter::net::cortex::HEADER_NRPC_HANDLER_RAN;
-
 use crate::mesh::Mesh;
 use crate::mesh_rpc::{
     CallOptions, CallOptionsTyped, CodecDirection, RpcError, RpcReply, RpcStatus,
@@ -126,12 +124,10 @@ impl RetryPolicy {
 /// local bug), or `ServerError` for `Application` / `NotFound` /
 /// `Unauthorized` / `UnknownVersion` / `Cancelled` (those are
 /// caller-fixable or terminal), nor any `ServerError` whose reply says the
-/// handler had already run ([`HEADER_NRPC_HANDLER_RAN`]): only its reply was
+/// handler had already run ([`RpcError::handler_ran`]): only its reply was
 /// lost, and a retry would run it again.
 pub fn default_retryable(err: &RpcError) -> bool {
-    let handler_ran = matches!(err, RpcError::ServerError { headers, .. }
-        if headers.iter().any(|(name, _)| name == HEADER_NRPC_HANDLER_RAN));
-    !handler_ran && is_transient(err)
+    !err.handler_ran() && is_transient(err)
 }
 
 /// The errors that say the provider or the way to it is in trouble, whether

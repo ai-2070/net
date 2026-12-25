@@ -532,6 +532,55 @@ async fn subscriptions_changed_during_a_move_are_the_targets() {
     assert!(members(&dropped).is_empty());
 }
 
+/// Every membership change used to take one lock over its exchange with the
+/// publisher, so one that does not answer held up all the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_publisher_does_not_hold_up_other_channels() {
+    let trio = build_trio().await;
+    let Trio {
+        source_rt,
+        target_rt,
+        publisher,
+    } = &trio;
+    source_rt
+        .register_factory("echo-counter", echo_factory())
+        .unwrap();
+    source_rt.start().await.unwrap();
+    source_rt.mesh().start().expect("mesh start");
+    publisher.start().expect("mesh start");
+    // Not started, so it answers nothing.
+    let silent = target_rt.mesh().inner().node_id();
+    let answers = publisher.inner().node_id();
+    let channel = ChannelName::new("sensors/any").unwrap();
+    publisher.register_channel(
+        ChannelConfig::new(ChannelId::new(channel.clone())).with_visibility(Visibility::Global),
+    );
+    let daemon = source_rt
+        .spawn(
+            "echo-counter",
+            Identity::generate(),
+            DaemonHostConfig::default(),
+        )
+        .await
+        .expect("spawn")
+        .origin_hash;
+
+    let (rt, other) = (source_rt.clone(), channel.clone());
+    let stuck =
+        tokio::spawn(async move { rt.subscribe_channel(daemon, silent, other, None).await });
+    sleep(Duration::from_millis(100)).await;
+    source_rt
+        .subscribe_channel(daemon, answers, channel, None)
+        .await
+        .expect("subscribe");
+    assert!(!stuck.is_finished(), "the other one still waits");
+
+    // Nor is a stop held up. The subscribe finds the daemon gone.
+    source_rt.stop(daemon).await.expect("stop");
+    assert!(!stuck.is_finished());
+    assert!(stuck.await.unwrap().is_err());
+}
+
 async fn wait_until<F: FnMut() -> bool>(total: Duration, step: Duration, mut cond: F) -> bool {
     let deadline = tokio::time::Instant::now() + total;
     loop {

@@ -399,6 +399,21 @@ impl RsEncoder {
             .reconstruct_data(shards)
             .map_err(|e| BlobError::Backend(format!("RS reconstruct_data failed: {:?}", e)))
     }
+
+    /// Reconstruct every missing shard, parity included. Otherwise as
+    /// [`Self::reconstruct_data`].
+    pub fn reconstruct(&self, shards: &mut [Option<Vec<u8>>]) -> Result<(), BlobError> {
+        let expected = self.params.k as usize + self.params.m as usize;
+        if shards.len() != expected {
+            return Err(BlobError::Backend(format!(
+                "RS reconstruct: expected {expected} shard slots, got {}",
+                shards.len()
+            )));
+        }
+        self.rs
+            .reconstruct(shards)
+            .map_err(|e| BlobError::Backend(format!("RS reconstruct failed: {:?}", e)))
+    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────

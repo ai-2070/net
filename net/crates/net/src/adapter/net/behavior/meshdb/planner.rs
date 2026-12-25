@@ -1022,8 +1022,15 @@ where
                         .map_err(|e| MeshError::PlannerError {
                             detail: format!("Discovered predicate rebuild failed: {e:?}"),
                         })?;
-                let candidates =
-                    capability_bridge::filter_by_predicate(self.capability_fold, &predicate);
+                // Only a node that advertises a chain can name one.
+                let holders = self.capability_fold.with_state_and_index(|_, index| {
+                    nodes_tagged(index, |tag| parse_causal_origin_str(tag).is_some())
+                });
+                let candidates = capability_bridge::filter_publishers_by_predicate(
+                    self.capability_fold,
+                    holders,
+                    &predicate,
+                );
                 // Walk every matched node's caps + extract
                 // origins from `causal:<hex>*` tags. Dedupe +
                 // sort lex for determinism (BTreeSet is
@@ -2481,7 +2488,9 @@ mod tests {
         let hex = chain_hex(origin);
         let mut caps = CapabilitySet::new().add_tag("dataforts.blob.storage");
         caps.tags.insert(causal_tag(hex));
-        let fold = index_with(vec![(42, caps)]);
+        // A match that holds no chain does not count.
+        let no_chain = CapabilitySet::new().add_tag("dataforts.blob.storage");
+        let fold = index_with(vec![(42, caps), (43, no_chain)]);
         let pred = Predicate::Exists {
             key: TagKey {
                 axis: TaxonomyAxis::Dataforts,

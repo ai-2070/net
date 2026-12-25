@@ -224,6 +224,85 @@ async fn a_peer_that_serves_no_blobs_says_so_at_once() {
     );
 }
 
+/// Peers that have gone silent do not hold up the search for a holder, not
+/// even when one of them served the last chunk. Each used to cost 10 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_peers_do_not_hold_up_discovery() {
+    let fetcher = build_node().await;
+    fetcher.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("f", Arc::new(Redex::new()))));
+    let mut holders = Vec::new();
+    for _ in 0..4 {
+        let node = build_node().await;
+        handshake(&fetcher, &node).await;
+        let store = Arc::new(MeshBlobAdapter::new("h", Arc::new(Redex::new())));
+        node.serve_blob_transfer(store.clone());
+        holders.push((node, store));
+    }
+    let (first, second) = (payload(3_000), payload(4_000));
+    let (first_hash, first_ref) = small_ref(&first);
+    let (second_hash, second_ref) = small_ref(&second);
+    holders[0].1.store(&first_ref, &first).await.expect("store");
+    holders[3]
+        .1
+        .store(&second_ref, &second)
+        .await
+        .expect("store");
+
+    let got = fetcher.transfer_fetch_chunk_discovered(first_hash).await;
+    assert_eq!(got.expect("all peers answer").as_ref(), first);
+
+    for (node, _) in &holders[..3] {
+        fetcher.block_peer(node.local_addr());
+    }
+    let asked = std::time::Instant::now();
+    let got = fetcher.transfer_fetch_chunk_discovered(second_hash).await;
+    assert_eq!(got.expect("one peer still answers").as_ref(), second);
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        asked.elapsed()
+    );
+}
+
+/// A whole blob is fetched several chunks at a time and arrives in order,
+/// from a named holder and from whichever peer has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_blob_is_fetched_several_chunks_at_a_time() {
+    use net::adapter::net::dataforts::blob::{fetch_blob, publish_blob_ref, BlobSource};
+
+    let (holder, fetcher) = (build_node().await, build_node().await);
+    handshake(&fetcher, &holder).await;
+    let store = Arc::new(MeshBlobAdapter::new("h", Arc::new(Redex::new())));
+    holder.serve_blob_transfer(store.clone());
+    let engine =
+        fetcher.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("f", Arc::new(Redex::new()))));
+
+    // Every chunk differs, and the last is short.
+    let bytes: Vec<u8> = (0..18u32 * 1024 * 256 + 7)
+        .flat_map(|n| n.to_le_bytes())
+        .collect();
+    let blob_ref = publish_blob_ref(&*store, "mesh://whole", &bytes)
+        .await
+        .expect("publish");
+    assert_eq!(blob_ref.chunks().len(), 5);
+
+    for source in [BlobSource::Holder(holder.node_id()), BlobSource::AnyPeer] {
+        let mut most = 0;
+        let fetch = fetch_blob(&fetcher, source, &blob_ref);
+        tokio::pin!(fetch);
+        let got = loop {
+            tokio::select! {
+                got = &mut fetch => break got,
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                    most = most.max(engine.list_pending().len());
+                }
+            }
+        };
+        assert!(got.expect("fetch") == bytes, "{source:?}: wrong bytes");
+        assert!(most > 1, "{source:?}: {most} chunk at a time");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_fetch_chunk_not_found() {
     let node_a = build_node().await;
