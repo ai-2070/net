@@ -7,11 +7,15 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use super::bindings::{DaemonBindings, MoveEntry, SubscriptionBinding, SubscriptionChange};
 use super::daemon::{DaemonError, DaemonHostConfig, DaemonStats, MeshDaemon};
+use super::large_log::{FinalLog, LogRoom, LogWriter};
+use super::large_moves::{MoveRoom, StateWriter};
+use super::migration_source::TakenSnapshot;
 use crate::adapter::net::behavior::capability::CapabilityFilter;
 use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::identity::EntityKeypair;
@@ -87,8 +91,17 @@ struct MoveLog {
     /// it. An event's own sequence does not say where it goes: that counts
     /// its sender's events, and a daemon can have many senders.
     base: u64,
+    /// All of them, until there are too many to keep in memory.
     entries: Vec<MoveEntry>,
     bytes: usize,
+    /// How many there have been.
+    len: u64,
+    /// What of them are changes of subscriptions.
+    changes: Vec<SubscriptionChange>,
+    /// Where they go once there are too many, if the target can fetch them.
+    room: Option<LogRoom>,
+    /// All of them, once there are.
+    writer: Option<LogWriter>,
     /// How many of them are events, for those who do not hold the host.
     count: Arc<AtomicUsize>,
     /// Why the log no longer leads to the daemon's state.
@@ -110,22 +123,67 @@ impl MoveLog {
             self.break_off(format!(
                 "{what} of {bytes} bytes arrived during the move, and at most {max} can be sent on"
             ));
-        } else if self.entries.len() >= MAX_LOGGED_EVENTS || self.bytes + bytes > MAX_LOGGED_BYTES {
-            self.break_off("too many events arrived during the move to send on".into());
         } else {
-            self.bytes += bytes;
-            if matches!(entry, MoveEntry::Event(_)) {
+            let event = match &entry {
+                MoveEntry::Event(_) => true,
+                MoveEntry::Subscription(change) => {
+                    self.changes.push(change.clone());
+                    false
+                }
+            };
+            if let Err(why) = self.keep(entry, bytes) {
+                self.break_off(why);
+                return;
+            }
+            self.len += 1;
+            if event {
                 self.count.fetch_add(1, Ordering::Relaxed);
             }
-            self.entries.push(entry);
         }
+    }
+
+    fn keep(&mut self, entry: MoveEntry, bytes: usize) -> Result<(), String> {
+        let failed = |e: std::io::Error| format!("the events of the move could not be kept: {e}");
+        if let Some(writer) = &mut self.writer {
+            return writer.write(&entry).map_err(failed);
+        }
+        let max = self.room.as_ref().map_or(MAX_LOGGED_BYTES, |room| {
+            room.memory_bytes.min(MAX_LOGGED_BYTES)
+        });
+        if self.entries.len() < MAX_LOGGED_EVENTS && self.bytes + bytes <= max {
+            self.bytes += bytes;
+            self.entries.push(entry);
+            return Ok(());
+        }
+        let Some(room) = self.room.take() else {
+            return Err("too many events arrived during the move to send on".into());
+        };
+        // From here on none are kept in memory. The caller waits for the first
+        // ones to be written, once.
+        let mut writer = LogWriter::new(room).map_err(failed)?;
+        for entry in std::mem::take(&mut self.entries) {
+            writer.write(&entry).map_err(failed)?;
+        }
+        writer.write(&entry).map_err(failed)?;
+        self.writer = Some(writer);
+        Ok(())
     }
 
     fn break_off(&mut self, why: String) {
         self.entries = Vec::new();
+        self.writer = None;
         self.count.store(0, Ordering::Relaxed);
         self.broken = Some(why);
     }
+}
+
+/// What a daemon has done since its snapshot, when it stops.
+pub(super) struct FinalEntries {
+    /// All of it, or nothing if it is in `log`.
+    pub entries: Vec<MoveEntry>,
+    pub log: Option<Arc<FinalLog>>,
+    /// The position of the last entry.
+    pub through: u64,
 }
 
 impl DaemonHost {
@@ -200,10 +258,23 @@ impl DaemonHost {
     /// `bindings_bytes` payload aborts the restore — attacker-controlled
     /// data must not slip past into the daemon's operational state.
     pub fn from_snapshot(
+        daemon: Box<dyn MeshDaemon>,
+        keypair: EntityKeypair,
+        snapshot: &StateSnapshot,
+        config: DaemonHostConfig,
+    ) -> Result<Self, DaemonError> {
+        let restore = |daemon: &mut dyn MeshDaemon| daemon.restore(snapshot.state.clone());
+        Self::from_snapshot_with(daemon, keypair, snapshot, config, restore)
+    }
+
+    /// [`Self::from_snapshot`], with `restore` to give the daemon its state,
+    /// which is not in `snapshot`.
+    pub(super) fn from_snapshot_with(
         mut daemon: Box<dyn MeshDaemon>,
         keypair: EntityKeypair,
         snapshot: &StateSnapshot,
         config: DaemonHostConfig,
+        restore: impl FnOnce(&mut dyn MeshDaemon) -> Result<(), DaemonError>,
     ) -> Result<Self, DaemonError> {
         // Validate snapshot belongs to this keypair
         if snapshot.entity_id != *keypair.entity_id() {
@@ -215,7 +286,7 @@ impl DaemonHost {
         }
 
         // Restore daemon state
-        daemon.restore(snapshot.state.clone())?;
+        restore(&mut *daemon)?;
 
         // Rebuild chain from snapshot head. Use the head event's
         // payload (NOT `snapshot.state`, which is the daemon's
@@ -347,31 +418,57 @@ impl DaemonHost {
 
     /// Take the snapshot this daemon moves to another node with, and log what
     /// it does from here on. Also returns the number of logged events.
-    pub(super) fn begin_move(&mut self) -> Option<(StateSnapshot, Arc<AtomicUsize>)> {
-        let snapshot = self.take_snapshot()?;
+    /// `room` is for what outgrows memory.
+    pub(super) fn begin_move(
+        &mut self,
+        room: MoveRoom,
+    ) -> Result<Option<(TakenSnapshot, Arc<AtomicUsize>)>, DaemonError> {
+        let mut taken = None;
+        if let Some(room) = room.state {
+            let mut state = StateWriter::new(room);
+            let written = self.daemon.write_snapshot(&mut state);
+            if written.map_err(|e| DaemonError::SnapshotFailed(e.to_string()))? {
+                let (state, on_disk) = state.finish();
+                let snapshot = self.snapshot_with(state);
+                taken = Some(TakenSnapshot { snapshot, on_disk });
+            }
+        }
+        let taken = taken.or_else(|| {
+            let snapshot = self.take_snapshot()?;
+            Some(TakenSnapshot {
+                snapshot,
+                on_disk: None,
+            })
+        });
+        let Some(taken) = taken else {
+            return Ok(None);
+        };
         let count = Arc::new(AtomicUsize::new(0));
         *self.moving.get_mut() = Some(MoveLog {
-            base: snapshot.through_seq,
+            base: taken.snapshot.through_seq,
             entries: Vec::new(),
             bytes: 0,
+            len: 0,
+            changes: Vec::new(),
+            // It has to be signed by the daemon.
+            room: room.log.filter(|_| !self.keypair.is_read_only()),
+            writer: None,
             count: count.clone(),
             broken: None,
         });
-        Some((snapshot, count))
+        Ok(Some((taken, count)))
     }
 
     /// The subscriptions this daemon has now and has taken since the snapshot
     /// it moves with.
     pub(super) fn subscriptions_since_snapshot(&mut self) -> Vec<SubscriptionBinding> {
         let mut held: Vec<SubscriptionBinding> = Vec::new();
-        let entries = self.moving.get_mut().iter().flat_map(|log| &log.entries);
-        for entry in entries {
-            if let MoveEntry::Subscription(change) = entry {
-                let new = &change.binding;
-                held.retain(|old| (old.publisher, &old.channel) != (new.publisher, &new.channel));
-                if change.held {
-                    held.push(new.clone());
-                }
+        let changes = self.moving.get_mut().iter().flat_map(|log| &log.changes);
+        for change in changes {
+            let new = &change.binding;
+            held.retain(|old| (old.publisher, &old.channel) != (new.publisher, &new.channel));
+            if change.held {
+                held.push(new.clone());
             }
         }
         held
@@ -383,28 +480,41 @@ impl DaemonHost {
     /// Fails, and the daemon goes on here, if the target could not reach this
     /// daemon's state: the log broke off, or it has entries and the target
     /// `replays` none.
-    pub(super) fn hand_over(&mut self, replays: bool) -> Result<(Vec<MoveEntry>, u64), String> {
+    pub(super) fn hand_over(&mut self, replays: bool) -> Result<FinalEntries, String> {
         let Some(log) = self.moving.get_mut().take() else {
             return Err("the daemon was replaced during the move".into());
         };
         if let Some(why) = log.broken {
             return Err(why);
         }
-        let count = log.entries.len();
+        let count = log.len;
         if count > 0 && !replays {
             return Err(format!(
                 "{count} events or subscription changes arrived during the move, and the target's \
                  version cannot replay them"
             ));
         }
+        // Before the daemon stops, as it goes on here if this fails.
+        let written = match log.writer {
+            Some(writer) => Some(Arc::new(writer.finish(&self.keypair, log.base)?)),
+            None => None,
+        };
         self.handed_over = true;
-        Ok((log.entries, log.base.saturating_add(count as u64)))
+        Ok(FinalEntries {
+            entries: log.entries,
+            log: written,
+            through: log.base.saturating_add(count),
+        })
     }
 
     /// The move has ended and the daemon stays.
     pub(super) fn end_move(&mut self) {
         *self.moving.get_mut() = None;
         self.handed_over = false;
+    }
+
+    pub(super) fn snapshot_size_hint(&self) -> Option<u64> {
+        self.daemon.snapshot_size_hint()
     }
 
     /// Whether the daemon has been handed over to another node. A
@@ -423,6 +533,11 @@ impl DaemonHost {
     /// subscribed.
     pub fn take_snapshot(&self) -> Option<StateSnapshot> {
         let state = self.daemon.snapshot()?;
+        Some(self.snapshot_with(state))
+    }
+
+    /// A snapshot of all but the daemon's state, which is `state`.
+    fn snapshot_with(&self, state: Bytes) -> StateSnapshot {
         // The head event's REAL payload rides with the snapshot, so a
         // restore continues the chain from it. BUG_AUDIT_2026_11_14
         // STATE-03: it was left unset, and restore fell back to the
@@ -444,7 +559,7 @@ impl DaemonHost {
         if !bindings.is_empty() {
             snapshot.bindings_bytes = bindings.to_bytes();
         }
-        Some(snapshot)
+        snapshot
     }
 
     /// Restore this host's daemon state and chain head from a

@@ -3048,6 +3048,17 @@ class DaemonRuntime:
     def __init__(self, mesh: NetMesh) -> None:
         """Build a compute runtime against an existing ``NetMesh``."""
         ...
+    def set_migration_limits(
+        self,
+        *,
+        max_snapshot_bytes: Optional[int] = None,
+        max_inflight_bytes: Optional[int] = None,
+        max_log_bytes: Optional[int] = None,
+        chunk_dir: Optional[str] = None,
+    ) -> None:
+        """Let daemons with more than 64 MiB of state move to or from this
+        node. Call it before ``start``, which announces the limits."""
+        ...
     def start(self) -> None:
         """Transition to ``Ready`` and install the migration subprotocol
         handler. Idempotent; raises on a runtime that is shutting down."""
@@ -3061,7 +3072,8 @@ class DaemonRuntime:
     def register_factory(self, kind: str, factory: Callable[[], Any]) -> None:
         """Register a factory under ``kind``. It must return an object
         with a ``process(event)`` method and optional ``snapshot()`` /
-        ``restore(state)``. Registering the same ``kind`` twice raises."""
+        ``restore(state)``, and for a large state ``snapshot_chunk(offset)`` /
+        ``restore_chunk(chunk, offset, total)``. Registering the same ``kind`` twice raises."""
         ...
     def spawn(
         self,
@@ -4662,6 +4674,17 @@ class AsyncDaemonRuntime:
     def register_factory(
         self, kind: str, factory: Callable[[], Any]
     ) -> None: ...
+    def set_migration_limits(
+        self,
+        *,
+        max_snapshot_bytes: Optional[int] = None,
+        max_inflight_bytes: Optional[int] = None,
+        max_log_bytes: Optional[int] = None,
+        chunk_dir: Optional[str] = None,
+    ) -> None:
+        """Let daemons with more than 64 MiB of state move to or from this
+        node. Call it before ``start``, which announces the limits."""
+        ...
     async def start(self) -> None: ...
     async def shutdown(self) -> None: ...
     async def spawn(

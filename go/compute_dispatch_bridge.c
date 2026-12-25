@@ -36,6 +36,15 @@ int bridgeRestore(uint64_t daemon_id, const uint8_t* state, size_t state_len) {
     return goComputeRestore(daemon_id, (uint8_t*)state, state_len);
 }
 
+int bridgeSnapshotChunk(uint64_t daemon_id, uint64_t offset, uint8_t** out_ptr, size_t* out_len) {
+    return goComputeSnapshotChunk(daemon_id, offset, out_ptr, out_len);
+}
+
+int bridgeRestoreChunk(uint64_t daemon_id, const uint8_t* chunk, size_t chunk_len,
+                       uint64_t offset, uint64_t total) {
+    return goComputeRestoreChunk(daemon_id, (uint8_t*)chunk, chunk_len, offset, total);
+}
+
 void bridgeFree(uint64_t daemon_id) {
     goComputeFree(daemon_id);
 }

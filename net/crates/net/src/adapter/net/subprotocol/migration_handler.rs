@@ -10,14 +10,20 @@ use std::time::Duration;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
-use crate::adapter::net::compute::migration_source::HANDED_OVER_TTL;
+use crate::adapter::net::compute::large_log::{read_entry, FinalLog};
+use crate::adapter::net::compute::large_moves::{
+    Expected, FetchOrder, Move, KEEP_FOR_RETRY, PROGRESS_INTERVAL,
+};
+use crate::adapter::net::compute::large_snapshot::{ChunkList, ChunkReader, RefKind};
+use crate::adapter::net::compute::migration_source::{TakenSnapshot, HANDED_OVER_TTL};
 use crate::adapter::net::compute::migration_target::{RestoreContext, RestoredCopy, SnapshotId};
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
 use crate::adapter::net::compute::snapshot_proof::now_us;
 use crate::adapter::net::compute::{
-    Handover, MigrationCheck, MigrationError, MigrationMessage, MigrationOrchestrator,
-    MigrationPhase, MigrationSourceHandler, MigrationTargetHandler, MoveEntry, ProofCheck,
-    SnapshotProof, SnapshotReassembler, SubscriptionBinding, SubscriptionChange, MAX_SNAPSHOT_AGE,
+    DaemonError, Handover, MeshDaemon, MigrationCheck, MigrationError, MigrationMessage,
+    MigrationOrchestrator, MigrationPhase, MigrationSourceHandler, MigrationTargetHandler,
+    MoveEntry, ProofCheck, SnapshotProof, SnapshotReassembler, SnapshotRef, SubscriptionBinding,
+    SubscriptionChange, MAX_SNAPSHOT_AGE, MAX_SNAPSHOT_CHUNK_SIZE, MAX_SNAPSHOT_SIZE,
 };
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::snapshot::StateSnapshot;
@@ -331,6 +337,20 @@ struct SnapshotChunk {
     proof: Option<SnapshotProof>,
 }
 
+/// A whole snapshot that has arrived here, and who brought it.
+struct Arrived<'a> {
+    snapshot: StateSnapshot,
+    /// Gives the daemon its state, if that is not in `snapshot`.
+    restore: Option<RestoreState<'a>>,
+    id: SnapshotId,
+    /// Whose word this is: the orchestrator, or the source if this node is the
+    /// orchestrator.
+    from_node: u64,
+    orchestrator_node: u64,
+}
+
+type RestoreState<'a> = Box<dyn FnOnce(&mut dyn MeshDaemon) -> Result<(), DaemonError> + 'a>;
+
 /// Dispatcher for migration subprotocol (`0x0500`) messages.
 ///
 /// Wraps the three handler halves — orchestrator, source, target —
@@ -421,9 +441,65 @@ fn ask_to_join(
 const ORPHAN_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// What `restored` knows a dated snapshot by.
-fn restored_key(daemon_origin: u64, proof: &SnapshotProof) -> Option<(u64, u64, [u8; 32])> {
-    let date = proof.date.as_ref()?;
-    Some((daemon_origin, date.signed_at_us, proof.digest))
+fn restored_key(daemon_origin: u64, id: &SnapshotId) -> Option<(u64, u64, [u8; 32])> {
+    Some((daemon_origin, id.signed_at_us?, id.digest))
+}
+
+/// What a snapshot to be fetched is. The hash of its list stands for all of it,
+/// and not only for the state.
+fn large_id(snapshot: &SnapshotRef) -> SnapshotId {
+    SnapshotId {
+        digest: snapshot.list_hash,
+        signed_at_us: Some(snapshot.signed_at_us),
+    }
+}
+
+/// What a snapshot in messages is, by its proof.
+fn proven_id(proof: &SnapshotProof) -> SnapshotId {
+    SnapshotId {
+        digest: proof.digest,
+        signed_at_us: proof.date.as_ref().map(|date| date.signed_at_us),
+    }
+}
+
+/// The answer to a snapshot that this node does not take.
+fn refused<T>(why: &str) -> Result<T, crate::adapter::net::compute::MigrationFailureReason> {
+    use crate::adapter::net::compute::MigrationFailureReason as Reason;
+    Err(Reason::StateFailed(format!("target refused: {why}")))
+}
+
+/// The message that names a log for the target to fetch.
+fn name_log(
+    daemon_origin: u64,
+    dest_node: u64,
+    log: &FinalLog,
+) -> Result<OutboundMigrationMessage, MigrationError> {
+    let message = MigrationMessage::LogByRef {
+        daemon_origin,
+        log: Box::new(log.signed.clone()),
+    };
+    Ok(OutboundMigrationMessage {
+        dest_node,
+        payload: wire::encode(&message)?,
+    })
+}
+
+/// Refuse a snapshot that was signed too long ago, in microseconds since the
+/// Unix epoch.
+fn check_age(
+    signed_at_us: u64,
+) -> Result<(), crate::adapter::net::compute::MigrationFailureReason> {
+    let age = now_us().abs_diff(signed_at_us);
+    if age > MAX_SNAPSHOT_AGE.as_micros() as u64 {
+        return refused(&format!(
+            "the snapshot was signed {} seconds away from this node's \
+             time, more than the {} allowed. It is an old one, or the \
+             clocks of the two nodes differ",
+            age / 1_000_000,
+            MAX_SNAPSHOT_AGE.as_secs(),
+        ));
+    }
+    Ok(())
 }
 
 impl MigrationSubprotocolHandler {
@@ -578,30 +654,35 @@ impl MigrationSubprotocolHandler {
                 // on a reply that never comes. The orchestrator passed the
                 // policy gate above, so naming the cause discloses nothing
                 // to an unauthorized peer.
-                let started =
-                    match self
-                        .source_handler
-                        .start_snapshot(daemon_origin, target_node, from_node)
+                let start = || {
+                    self.orchestrator
+                        .check_size_hint(daemon_origin, target_node)?;
+                    let large = self.orchestrator.large_moves();
+                    let route = (self.local_node_id, target_node, from_node);
+                    let room = large.move_room(daemon_origin, route);
+                    self.source_handler.start_snapshot_with_room(
+                        daemon_origin,
+                        target_node,
+                        from_node,
+                        room,
+                    )
+                };
+                let started = match start() {
+                    // A stale attempt from this same orchestrator: it
+                    // admits one migration per origin, so a new TakeSnapshot
+                    // from it means it has given that attempt up (its abort
+                    // did not reach this node). Supersede it.
+                    Err(MigrationError::AlreadyMigrating(_))
+                        if self.source_handler.orchestrator_node(daemon_origin)
+                            == Some(from_node) =>
                     {
-                        // A stale attempt from this same orchestrator: it
-                        // admits one migration per origin, so a new TakeSnapshot
-                        // from it means it has given that attempt up (its abort
-                        // did not reach this node). Supersede it.
-                        Err(MigrationError::AlreadyMigrating(_))
-                            if self.source_handler.orchestrator_node(daemon_origin)
-                                == Some(from_node) =>
-                        {
-                            let _ = self.source_handler.abort(daemon_origin);
-                            self.source_handler.start_snapshot(
-                                daemon_origin,
-                                target_node,
-                                from_node,
-                            )
-                        }
-                        other => other,
-                    };
-                let mut snapshot = match started {
-                    Ok(snapshot) => snapshot,
+                        let _ = self.source_handler.abort(daemon_origin);
+                        start()
+                    }
+                    other => other,
+                };
+                let TakenSnapshot { snapshot, on_disk } = match started {
+                    Ok(taken) => taken,
                     Err(e) => {
                         let reason = match e {
                             MigrationError::AlreadyMigrating(_) => {
@@ -637,7 +718,8 @@ impl MigrationSubprotocolHandler {
                 // reply — the orchestrator consumes it, the SDK
                 // surfaces the reason, retry semantics kick in if
                 // applicable.
-                snapshot = match self.maybe_seal_envelope(snapshot, daemon_origin, target_node) {
+                let snapshot = match self.maybe_seal_envelope(snapshot, daemon_origin, target_node)
+                {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = self.source_handler.abort(daemon_origin);
@@ -664,36 +746,20 @@ impl MigrationSubprotocolHandler {
                 // consumes the reply and retry semantics kick in,
                 // the same shape as `maybe_seal_envelope` failure
                 // above. So does a snapshot larger than any target accepts.
-                let through_seq = snapshot.through_seq;
-                let chunks = snapshot
-                    .try_to_bytes()
-                    .map_err(|e| format!("snapshot serialization failed: {e}"))
-                    .and_then(|bytes| {
-                        crate::adapter::net::compute::orchestrator::chunk_snapshot(
-                            daemon_origin,
-                            bytes,
-                            through_seq,
-                        )
-                        .map_err(|e| e.to_string())
-                    });
                 let orch = self
                     .source_handler
                     .orchestrator_node(daemon_origin)
                     .unwrap_or(from_node);
-                let chunks = chunks.and_then(|mut chunks| {
-                    if let Some(keypair) = self
-                        .orchestrator
-                        .daemon_registry()
-                        .daemon_keypair(daemon_origin)
-                    {
-                        SnapshotProof::sign(&mut chunks, &keypair, target_node, orch)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    Ok(chunks)
-                });
-                let chunks = match chunks {
-                    Ok(chunks) => chunks,
-                    Err(detail) => {
+                let messages = self.orchestrator.snapshot_messages(
+                    daemon_origin,
+                    TakenSnapshot { snapshot, on_disk },
+                    target_node,
+                    orch,
+                );
+                let messages = match messages {
+                    Ok(messages) => messages,
+                    Err(e) => {
+                        let detail = e.to_string();
                         let _ = self.source_handler.abort(daemon_origin);
                         let reason =
                             crate::adapter::net::compute::MigrationFailureReason::StateFailed(
@@ -709,7 +775,7 @@ impl MigrationSubprotocolHandler {
                         return Ok(outbound);
                     }
                 };
-                for chunk in chunks {
+                for chunk in messages {
                     outbound.push(OutboundMigrationMessage {
                         dest_node: orch,
                         payload: wire::encode(&chunk)?,
@@ -857,6 +923,100 @@ impl MigrationSubprotocolHandler {
                             outbound.extend(out);
                         }
                     }
+                }
+            }
+
+            MigrationMessage::SnapshotByRef {
+                daemon_origin,
+                snapshot,
+            } => {
+                // Peer-auth gate, as for `SnapshotReady`: from the source to
+                // its orchestrator, and from there to the target.
+                if let Some(source) = self.orchestrator.source_node(daemon_origin) {
+                    require_peer(daemon_origin, from_node, Some(source))?;
+                    self.orchestrator
+                        .on_snapshot_by_ref(daemon_origin, snapshot.seq_through)?;
+                } else {
+                    let target = &self.target_handler;
+                    let named = target
+                        .active_orchestrator_node(daemon_origin)
+                        .or_else(|| target.factories().expected_orchestrator(daemon_origin));
+                    require_peer(daemon_origin, from_node, named)?;
+                }
+                match self.orchestrator.target_node(daemon_origin) {
+                    Some(target) if target != self.local_node_id => {
+                        let large = self.orchestrator.large_moves();
+                        // It says which limit it has, so it knows the message.
+                        if let Err(e) = large.check_accepted(snapshot.encoded_len(), target) {
+                            let reason =
+                                crate::adapter::net::compute::MigrationFailureReason::StateFailed(
+                                    e.to_string(),
+                                );
+                            // Before the record goes, as in `check_progress`.
+                            if let Some(callback) = &self.failure_callback {
+                                callback(daemon_origin, reason.clone());
+                            }
+                            let failed = self
+                                .orchestrator
+                                .abort_migration_with_reason(daemon_origin, reason)?;
+                            outbound.push(OutboundMigrationMessage {
+                                dest_node: from_node,
+                                payload: wire::encode(&failed)?,
+                            });
+                            return Ok(outbound);
+                        }
+                        outbound.push(OutboundMigrationMessage {
+                            dest_node: target,
+                            payload: wire::encode(&MigrationMessage::SnapshotByRef {
+                                daemon_origin,
+                                snapshot,
+                            })?,
+                        });
+                    }
+                    _ => outbound.extend(self.expect_large(daemon_origin, *snapshot, from_node)?),
+                }
+            }
+
+            MigrationMessage::SnapshotProgress { daemon_origin, .. } => {
+                // Peer-auth gate: source or target→orchestrator.
+                let parties = [
+                    self.orchestrator.source_node(daemon_origin),
+                    self.orchestrator.target_node(daemon_origin),
+                ];
+                if parties.contains(&Some(from_node)) {
+                    self.orchestrator.snapshot_piece_sent(daemon_origin);
+                }
+                if parties[1] == Some(from_node) {
+                    self.orchestrator.log_moved_on(daemon_origin);
+                }
+            }
+
+            MigrationMessage::LogByRef { daemon_origin, log } => {
+                let target = &self.target_handler;
+                let Some(orchestrator) = target.active_orchestrator_node(daemon_origin) else {
+                    return Ok(outbound); // it is live here already
+                };
+                // Peer-auth gate: source→target.
+                require_peer(daemon_origin, from_node, target.source_node(daemon_origin))?;
+                let check = log.check(
+                    RefKind::Log,
+                    daemon_origin,
+                    self.local_node_id,
+                    orchestrator,
+                );
+                let ProofCheck::SignedAt(at) = check else {
+                    return Err(MigrationError::StateFailed(
+                        "the daemon has not signed this log for this migration".into(),
+                    ));
+                };
+                if target.note_log(daemon_origin, log.seq_through, at) {
+                    // The source has stopped the daemon, so this is not the end
+                    // of the migration: the orchestrator has the log named
+                    // again.
+                    let large = self.orchestrator.large_moves();
+                    large
+                        .expect(RefKind::Log, daemon_origin, orchestrator, *log)
+                        .map_err(MigrationError::StateFailed)?;
                 }
             }
 
@@ -1185,6 +1345,9 @@ impl MigrationSubprotocolHandler {
                 self.reassemblers.remove_if(&daemon_origin, |_, incoming| {
                     known || incoming.lock().from_node == from_node
                 });
+                self.orchestrator
+                    .large_moves()
+                    .forget_incoming(daemon_origin, (!known).then_some(from_node));
 
                 // Cleanup completeness: neither `StandbyGroup` nor
                 // `CapabilityIndex` holds per-daemon
@@ -1398,6 +1561,9 @@ impl MigrationSubprotocolHandler {
                 payload: wire::encode(&events_msg)?,
             });
         }
+        if let Some(log) = self.source_handler.final_log(daemon_origin) {
+            outbound.push(name_log(daemon_origin, target_node, &log)?);
+        }
 
         // Acknowledge cutover to the local orchestrator. When the
         // orchestrator lives on a different node, this local call
@@ -1457,6 +1623,9 @@ impl MigrationSubprotocolHandler {
                 payload: wire::encode(&events)?,
             });
         }
+        if let Some(log) = &done.final_log {
+            outbound.push(name_log(daemon_origin, done.target_node, log)?);
+        }
         outbound.push(OutboundMigrationMessage {
             dest_node: done.orchestrator_node,
             payload: wire::encode(&MigrationMessage::CleanupComplete {
@@ -1479,6 +1648,7 @@ impl MigrationSubprotocolHandler {
             );
         }
         self.source_handler.forget_handovers(HANDED_OVER_TTL);
+        self.sweep_chunks(KEEP_FOR_RETRY);
         for daemon_origin in self.target_handler.abandon_orphans(ORPHAN_AGE) {
             tracing::warn!(
                 origin = format!("{daemon_origin:#x}"),
@@ -1509,6 +1679,9 @@ impl MigrationSubprotocolHandler {
                     if tell.contains(&self.local_node_id) {
                         let _ = self.target_handler.abort(daemon_origin);
                         self.reassemblers.remove(&daemon_origin);
+                        self.orchestrator
+                            .large_moves()
+                            .forget_incoming(daemon_origin, None);
                     }
                     let aborted = self
                         .orchestrator
@@ -1529,6 +1702,31 @@ impl MigrationSubprotocolHandler {
                 Some(OutboundMigrationMessage { dest_node, payload })
             })
             .collect()
+    }
+
+    /// Delete the chunks of large daemons that have moved, and of moves that
+    /// failed `keep` ago.
+    fn sweep_chunks(&self, keep: Duration) {
+        let large = self.orchestrator.large_moves();
+        let source = &self.source_handler;
+        large.sweep_outgoing(
+            |origin| match source.is_migrating(origin) {
+                true => Move::Moving,
+                false if source.has_handed_over(origin) => Move::Done,
+                false => Move::Failed,
+            },
+            keep,
+        );
+        let target = &self.target_handler;
+        large.sweep_incoming(
+            |origin| match target.is_migrating(origin) {
+                true => Move::Moving,
+                // The last word about it, which `abort` takes back.
+                false if target.orchestrator_node(origin).is_some() => Move::Done,
+                false => Move::Failed,
+            },
+            keep,
+        );
     }
 
     /// Target side: drain the remaining events, go live, and acknowledge
@@ -1588,9 +1786,7 @@ impl MigrationSubprotocolHandler {
         proof: Option<&SnapshotProof>,
         orchestrator_node: u64,
     ) -> Result<(), crate::adapter::net::compute::MigrationFailureReason> {
-        use crate::adapter::net::compute::MigrationFailureReason as Reason;
-
-        let refused = |why: &str| Err(Reason::StateFailed(format!("target refused: {why}")));
+        let refused = refused::<()>;
         let named = || {
             self.target_handler
                 .factories()
@@ -1600,7 +1796,6 @@ impl MigrationSubprotocolHandler {
                     .orchestrator_policy
                     .permits(orchestrator_node, self.local_node_id)
         };
-        let factories = self.target_handler.factories();
         match proof {
             Some(proof) => {
                 // Not again for each chunk.
@@ -1627,18 +1822,8 @@ impl MigrationSubprotocolHandler {
                                  migration policy names",
                             );
                         }
-                        ProofCheck::SignedAt(at)
-                            if now_us().abs_diff(at) > MAX_SNAPSHOT_AGE.as_micros() as u64 =>
-                        {
-                            return refused(&format!(
-                                "the snapshot was signed {} seconds away from this node's \
-                                 time, more than the {} allowed. It is an old one, or the \
-                                 clocks of the two nodes differ",
-                                now_us().abs_diff(at) / 1_000_000,
-                                MAX_SNAPSHOT_AGE.as_secs(),
-                            ));
-                        }
-                        ProofCheck::Undated | ProofCheck::SignedAt(_) => {}
+                        ProofCheck::SignedAt(at) => check_age(at)?,
+                        ProofCheck::Undated => {}
                     }
                 }
             }
@@ -1652,10 +1837,28 @@ impl MigrationSubprotocolHandler {
                 }
             }
         }
+        // No source cuts one into more parts than this.
+        let parts = MAX_SNAPSHOT_SIZE.div_ceil(MAX_SNAPSHOT_CHUNK_SIZE);
+        if shape.1 as usize > parts {
+            return refused("the snapshot is larger than 64 MiB");
+        }
+        self.admit_daemon(daemon_origin, proof.map(proven_id).as_ref())
+    }
+
+    /// The part of [`Self::admit_snapshot`] that does not depend on how the
+    /// snapshot comes.
+    fn admit_daemon(
+        &self,
+        daemon_origin: u64,
+        id: Option<&SnapshotId>,
+    ) -> Result<(), crate::adapter::net::compute::MigrationFailureReason> {
+        use crate::adapter::net::compute::MigrationFailureReason as Reason;
+
+        let factories = self.target_handler.factories();
         if self.target_handler.is_migrating(daemon_origin) {
             return Ok(());
         }
-        let restored = proof.and_then(|proof| restored_key(daemon_origin, proof));
+        let restored = id.and_then(|id| restored_key(daemon_origin, id));
         if restored.is_some_and(|key| self.restored.lock().contains(&key)) {
             return refused("this snapshot has been restored here before");
         }
@@ -1797,6 +2000,253 @@ impl MigrationSubprotocolHandler {
             }
         };
 
+        let id = match &proof {
+            Some(proof) => proven_id(proof),
+            None => SnapshotId {
+                digest: *blake3::hash(&assembled_bytes).as_bytes(),
+                signed_at_us: None,
+            },
+        };
+        drop(assembled_bytes);
+        self.restore_arrived(
+            daemon_origin,
+            Arrived {
+                snapshot,
+                restore: None,
+                id,
+                from_node,
+                orchestrator_node,
+            },
+        )
+    }
+
+    /// Target side: a snapshot is to be fetched. Everything is checked before
+    /// anything is reserved or asked for, and what somebody costs who cannot
+    /// sign for the daemon is one signature check.
+    fn expect_large(
+        &self,
+        daemon_origin: u64,
+        snapshot: SnapshotRef,
+        from_node: u64,
+    ) -> Result<Vec<OutboundMigrationMessage>, MigrationError> {
+        let drives = self.orchestrator.is_migrating(daemon_origin);
+        let orchestrator_node = if drives {
+            self.local_node_id
+        } else {
+            from_node
+        };
+        let id = large_id(&snapshot);
+        let check = snapshot.check(
+            RefKind::Snapshot,
+            daemon_origin,
+            self.local_node_id,
+            orchestrator_node,
+        );
+        let admitted = match check {
+            ProofCheck::SignedAt(at) => {
+                check_age(at).and_then(|()| self.admit_daemon(daemon_origin, Some(&id)))
+            }
+            _ => refused("the daemon has not signed this snapshot for this migration"),
+        };
+        let large = self.orchestrator.large_moves();
+        let admitted = admitted.and_then(|()| {
+            large
+                .expect(
+                    RefKind::Snapshot,
+                    daemon_origin,
+                    orchestrator_node,
+                    snapshot,
+                )
+                .or_else(|why| refused(&why))
+        });
+        let reason = match admitted {
+            Ok(Expected::New | Expected::Already) => return Ok(Vec::new()),
+            Err(reason) => reason,
+        };
+        tracing::debug!(
+            origin = format!("{daemon_origin:#x}"),
+            from = format!("{from_node:#x}"),
+            %reason,
+            "large snapshot refused",
+        );
+        Ok(vec![OutboundMigrationMessage {
+            dest_node: from_node,
+            payload: wire::encode(&MigrationMessage::MigrationFailed {
+                daemon_origin,
+                reason,
+            })?,
+        }])
+    }
+
+    /// The file of the chunk with this hash, if it is part of a daemon on its
+    /// way from here.
+    #[cfg(feature = "dataforts")]
+    pub(crate) fn moving_chunk(&self, hash: &[u8; 32]) -> Option<std::path::PathBuf> {
+        let served = self.orchestrator.large_moves().served_chunk(hash);
+        served.or_else(|| self.source_handler.final_log_chunk(hash))
+    }
+
+    /// Target side: the log of `order` has arrived, or could not be fetched.
+    /// Replay it, and go live if that is what the daemon waits for.
+    fn on_log_fetched(
+        &self,
+        order: &FetchOrder,
+        fetched: Result<ChunkList, String>,
+    ) -> Result<Vec<OutboundMigrationMessage>, MigrationError> {
+        let mut outbound = Vec::new();
+        let daemon_origin = order.daemon_origin;
+        let replayed = fetched.and_then(|list| self.replay_log(order, &list.chunks));
+        let large = self.orchestrator.large_moves();
+        large.log_done(order, replayed.is_ok());
+        if let Err(why) = replayed {
+            tracing::warn!(
+                origin = format!("{daemon_origin:#x}"),
+                why,
+                "the log of a move could not be replayed; it is tried again",
+            );
+            return Ok(outbound);
+        }
+        if self.target_handler.take_ready_activation(daemon_origin) {
+            self.activate_and_ack(daemon_origin, order.orchestrator_node, &mut outbound)?;
+        }
+        Ok(outbound)
+    }
+
+    /// Replay a log a little at a time, as it may be larger than what is kept
+    /// in memory. What an earlier attempt has replayed is passed over.
+    ///
+    /// Each chunk is authentic by itself: the daemon has signed the hash of the
+    /// list, and the list has the hashes of the chunks.
+    fn replay_log(&self, order: &FetchOrder, chunks: &[([u8; 32], u32)]) -> Result<(), String> {
+        /// Entries, each of which fits in a message.
+        const BATCH: usize = 1024;
+        let daemon_origin = order.daemon_origin;
+        let mut log = ChunkReader::new(&order.dir, &order.cipher, chunks);
+        let mut first = order.snapshot.seq_through.saturating_add(1);
+        let mut told = std::time::Instant::now();
+        loop {
+            let mut batch = Vec::new();
+            while batch.len() < BATCH {
+                match read_entry(&mut log).map_err(|e| e.to_string())? {
+                    Some(entry) => batch.push(entry),
+                    None => break,
+                }
+            }
+            if batch.is_empty() {
+                return log
+                    .finish(&order.snapshot.digest)
+                    .map_err(|e| e.to_string());
+            }
+            let next = first.saturating_add(batch.len() as u64);
+            let replayed = self
+                .target_handler
+                .replay_from(daemon_origin, first, batch)
+                .map_err(|e| e.to_string())?;
+            if replayed < next - 1 {
+                return Err(format!("replayed to {replayed}, and not to {}", next - 1));
+            }
+            first = next;
+            if told.elapsed() >= PROGRESS_INTERVAL {
+                told = std::time::Instant::now();
+                if order.orchestrator_node == self.local_node_id {
+                    // A message would wait until this is over.
+                    self.orchestrator.log_moved_on(daemon_origin);
+                } else {
+                    let large = self.orchestrator.large_moves();
+                    large.tell(order.orchestrator_node, daemon_origin, first);
+                }
+            }
+        }
+    }
+
+    /// Target side: all of `snapshot` is in its directory, in the chunks that
+    /// its list says, or it could not be fetched.
+    pub(crate) fn on_snapshot_fetched(
+        &self,
+        daemon_origin: u64,
+        snapshot: &Arc<SnapshotRef>,
+        fetched: Result<ChunkList, String>,
+    ) -> Result<Vec<OutboundMigrationMessage>, MigrationError> {
+        let large = self.orchestrator.large_moves();
+        let Some(order) = large.expected(daemon_origin, snapshot) else {
+            return Ok(Vec::new()); // given up meanwhile
+        };
+        if order.kind == RefKind::Log {
+            return self.on_log_fetched(&order, fetched);
+        }
+        let orchestrator_node = order.orchestrator_node;
+        let arrived = fetched.and_then(|list| {
+            let snapshot = StateSnapshot::from_bytes(&list.head)
+                .filter(|snapshot| {
+                    snapshot.state.is_empty()
+                        && snapshot.through_seq == order.snapshot.seq_through
+                        && snapshot.entity_id == order.snapshot.entity_id
+                })
+                .ok_or("failed to parse the snapshot on the target")?;
+            Ok((snapshot, list.chunks))
+        });
+        let (snapshot, chunks) = match arrived {
+            Ok(arrived) => arrived,
+            // Not `fail_migration`: a copy of the daemon that is here is from
+            // another attempt, and this says nothing about it.
+            Err(why) => {
+                tracing::warn!(
+                    origin = format!("{daemon_origin:#x}"),
+                    why,
+                    "large snapshot did not arrive",
+                );
+                large.forget_incoming(daemon_origin, None);
+                let reason = crate::adapter::net::compute::MigrationFailureReason::StateFailed(why);
+                return Ok(vec![OutboundMigrationMessage {
+                    dest_node: orchestrator_node,
+                    payload: wire::encode(&MigrationMessage::MigrationFailed {
+                        daemon_origin,
+                        reason,
+                    })?,
+                }]);
+            }
+        };
+        // The daemon gets no byte that has not been checked with its chunk, and
+        // is not registered unless all of them together are what was signed.
+        let restore = |daemon: &mut dyn MeshDaemon| {
+            let mut state = ChunkReader::new(&order.dir, &order.cipher, &chunks);
+            daemon.restore_from(&mut state, order.snapshot.total_len)?;
+            state
+                .finish(&order.snapshot.digest)
+                .map_err(|e| DaemonError::RestoreFailed(e.to_string()))
+        };
+        let arrived = Arrived {
+            snapshot,
+            restore: Some(Box::new(restore)),
+            id: large_id(&order.snapshot),
+            from_node: if orchestrator_node == self.local_node_id {
+                order.snapshot.source_node
+            } else {
+                orchestrator_node
+            },
+            orchestrator_node,
+        };
+        let answer = self.restore_arrived(daemon_origin, arrived);
+        // Not before, as this keeps the chunks where they are.
+        large.forget_incoming(daemon_origin, None);
+        Ok(answer?.unwrap_or_default())
+    }
+
+    /// Restore the daemon from a snapshot that is all here.
+    fn restore_arrived(
+        &self,
+        daemon_origin: u64,
+        arrived: Arrived,
+    ) -> Result<Option<Vec<OutboundMigrationMessage>>, MigrationError> {
+        let Arrived {
+            snapshot,
+            id,
+            from_node,
+            orchestrator_node,
+            restore,
+        } = arrived;
+        let seq_through = snapshot.through_seq;
+
         // Who drives the migration, and where the daemon comes from. This
         // node knows both if it is the orchestrator itself; the snapshot then
         // came straight from the source. Otherwise it came from the
@@ -1816,16 +2266,6 @@ impl MigrationSubprotocolHandler {
         // Another snapshot is another attempt: the last one ended without
         // this node hearing of it, and its copy lacks what the daemon has
         // done since.
-        let id = SnapshotId {
-            digest: match &proof {
-                Some(proof) => proof.digest,
-                None => *blake3::hash(&assembled_bytes).as_bytes(),
-            },
-            signed_at_us: proof
-                .as_ref()
-                .and_then(|proof| proof.date.as_ref())
-                .map(|date| date.signed_at_us),
-        };
         let copy = self.target_handler.make_way(
             daemon_origin,
             &id,
@@ -1873,17 +2313,21 @@ impl MigrationSubprotocolHandler {
             };
 
             let daemon = inputs.daemon;
-            if let Err(e) = self.target_handler.restore_snapshot(
-                RestoreContext {
-                    daemon_origin,
-                    snapshot: &snapshot,
-                    source_node,
-                    orchestrator_node,
-                },
-                keypair,
-                move || daemon,
-                inputs.config,
-            ) {
+            let context = RestoreContext {
+                daemon_origin,
+                snapshot: &snapshot,
+                source_node,
+                orchestrator_node,
+            };
+            let target = &self.target_handler;
+            let (new, config) = (move || daemon, inputs.config);
+            let restored = match restore {
+                Some(restore) => {
+                    target.restore_snapshot_with(context, keypair, new, config, restore)
+                }
+                None => target.restore_snapshot(context, keypair, new, config),
+            };
+            if let Err(e) = restored {
                 // Factory is still registered — next `SnapshotReady` for
                 // this origin (e.g., from an orchestrator retry) can try
                 // again. On successful completion (`complete()`), the
@@ -1898,10 +2342,7 @@ impl MigrationSubprotocolHandler {
             }
 
             self.target_handler.note_snapshot(daemon_origin, id);
-            if let Some(key) = proof
-                .as_ref()
-                .and_then(|proof| restored_key(daemon_origin, proof))
-            {
+            if let Some(key) = restored_key(daemon_origin, &id) {
                 let oldest = now_us().saturating_sub(MAX_SNAPSHOT_AGE.as_micros() as u64);
                 let mut restored = self.restored.lock();
                 restored.retain(|(_, signed_at, _)| *signed_at >= oldest);
@@ -2184,6 +2625,10 @@ fn first_position(through: Option<u64>, count: usize) -> u64 {
 mod tests {
     use super::*;
     use crate::adapter::net::behavior::capability::CapabilityFilter;
+    #[cfg(feature = "dataforts")]
+    use crate::adapter::net::compute::large_moves::MigrationNode;
+    #[cfg(feature = "dataforts")]
+    use crate::adapter::net::compute::large_snapshot::ChunkCipher;
     use crate::adapter::net::compute::orchestrator::wire;
     use crate::adapter::net::compute::{
         DaemonError, DaemonFactoryRegistry, DaemonHost, DaemonHostConfig, DaemonRegistry,
@@ -2321,6 +2766,58 @@ mod tests {
         dead: Vec<u64>,
         /// The channels a node was asked to join early, and by whom.
         asked: Arc<Mutex<Vec<(u64, SubscriptionBinding)>>>,
+        /// Set if every snapshot counts as large.
+        #[cfg(feature = "dataforts")]
+        large: Option<LargeNet>,
+    }
+
+    /// The directories of the nodes, and what they have been told to fetch.
+    #[cfg(feature = "dataforts")]
+    struct LargeNet {
+        dir: tempfile::TempDir,
+        wanted: Arc<Mutex<Vec<FetchOrder>>>,
+    }
+
+    /// A node that has a session with every other, and leaves the fetching to
+    /// [`Net::deliver`].
+    #[cfg(feature = "dataforts")]
+    struct NodeInNet {
+        id: u64,
+        wanted: Arc<Mutex<Vec<FetchOrder>>>,
+    }
+
+    #[cfg(feature = "dataforts")]
+    impl NodeInNet {
+        fn private(id: u64) -> x25519_dalek::StaticSecret {
+            x25519_dalek::StaticSecret::from([id as u8; 32])
+        }
+    }
+
+    #[cfg(feature = "dataforts")]
+    impl MigrationNode for NodeInNet {
+        fn announced_snapshot_limit(&self, _: u64) -> Option<u64> {
+            Some(1 << 30)
+        }
+        fn announced_log_limit(&self, _: u64) -> Option<u64> {
+            Some(1 << 30)
+        }
+        fn knows_snapshot_refs(&self, _: u64) -> bool {
+            true
+        }
+        fn static_key_of(&self, peer: u64) -> Option<[u8; 32]> {
+            let private = Self::private(peer);
+            Some(*x25519_dalek::PublicKey::from(&private).as_bytes())
+        }
+        fn has_session(&self, _: u64) -> bool {
+            true
+        }
+        fn open_key(&self, snapshot: &SnapshotRef) -> Option<ChunkCipher> {
+            snapshot.open_key(&Self::private(self.id))
+        }
+        fn fetch(&self, order: FetchOrder) {
+            self.wanted.lock().push(order);
+        }
+        fn send(&self, _: u64, _: Vec<u8>) {}
     }
 
     const SOURCE: u64 = 0x1111;
@@ -2389,7 +2886,87 @@ mod tests {
                 forged: Vec::new(),
                 dead: Vec::new(),
                 asked,
+                #[cfg(feature = "dataforts")]
+                large: None,
             }
+        }
+
+        /// [`Self::new`], with every snapshot sent as a large one is.
+        #[cfg(feature = "dataforts")]
+        fn large(orchestrator: u64, lose: impl FnMut(u8, u64) -> bool + 'static) -> Self {
+            let mut net = Self::new(orchestrator, lose);
+            let large = LargeNet {
+                dir: tempfile::tempdir().unwrap(),
+                wanted: Arc::default(),
+            };
+            for (id, (handler, _)) in &net.nodes {
+                let moves = handler.orchestrator().large_moves();
+                let limits = crate::adapter::net::compute::MigrationLimits::new()
+                    .with_max_snapshot_bytes(1 << 30)
+                    .with_max_log_bytes(1 << 30)
+                    .with_chunk_dir(large.dir.path().join(id.to_string()));
+                moves.set_limits(limits).unwrap();
+                moves
+                    .large_from
+                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                moves.attach(Arc::new(NodeInNet {
+                    id: *id,
+                    wanted: Arc::clone(&large.wanted),
+                }));
+            }
+            net.large = Some(large);
+            net
+        }
+
+        /// Fetch what `TARGET` has been told to, if both nodes are up.
+        #[cfg(feature = "dataforts")]
+        fn fetch(&self) -> Vec<OutboundMigrationMessage> {
+            let mut answers = Vec::new();
+            let Some(large) = &self.large else {
+                return answers;
+            };
+            let wanted = std::mem::take(&mut *large.wanted.lock());
+            for order in wanted {
+                if [SOURCE, TARGET].iter().any(|id| self.dead.contains(id)) {
+                    continue;
+                }
+                let source = &self.nodes[&SOURCE].0;
+                let get = |hash: &[u8; 32]| {
+                    let chunk = std::fs::read(source.moving_chunk(hash).unwrap()).unwrap();
+                    order.store(hash, &chunk).unwrap();
+                    chunk
+                };
+                let list = get(&order.snapshot.list_hash);
+                let list = order.snapshot.read_list(&order.cipher, &list).unwrap();
+                for (hash, _) in &list.chunks {
+                    get(hash);
+                }
+                let target = &self.nodes[&TARGET].0;
+                let fetched = target.on_snapshot_fetched(self.origin, &order.snapshot, Ok(list));
+                answers.extend(fetched.unwrap());
+            }
+            answers
+        }
+
+        /// The directories of moves that are left, once every live node has
+        /// been told not to keep any.
+        #[cfg(feature = "dataforts")]
+        fn chunks_left(&self) -> Vec<std::path::PathBuf> {
+            let dir = self.large.as_ref().unwrap().dir.path();
+            let mut left = Vec::new();
+            for (id, (handler, _)) in &self.nodes {
+                if self.dead.contains(id) {
+                    continue;
+                }
+                handler.sweep_chunks(Duration::ZERO);
+                handler.sweep_chunks(Duration::ZERO);
+                for kind in ["out", "in"] {
+                    let moves = std::fs::read_dir(dir.join(id.to_string()).join(kind));
+                    let moves = moves.into_iter().flatten();
+                    left.extend(moves.map(|entry| entry.unwrap().path()));
+                }
+            }
+            left
         }
 
         fn orchestrator(&self, id: u64) -> &Arc<MigrationOrchestrator> {
@@ -2460,6 +3037,8 @@ mod tests {
                 for answer in answers.unwrap_or_default() {
                     queue.push_back((to, answer));
                 }
+                #[cfg(feature = "dataforts")]
+                queue.extend(self.fetch().into_iter().map(|answer| (TARGET, answer)));
             }
         }
 
@@ -2939,6 +3518,211 @@ mod tests {
         }
     }
 
+    /// The message types of a large move.
+    #[cfg(feature = "dataforts")]
+    const LARGE_TYPES: [u8; 10] = [
+        wire::MSG_TAKE_SNAPSHOT,
+        wire::MSG_SNAPSHOT_BY_REF,
+        wire::MSG_RESTORE_COMPLETE,
+        wire::MSG_REPLAY_COMPLETE,
+        wire::MSG_CUTOVER_NOTIFY,
+        wire::MSG_CLEANUP_COMPLETE,
+        wire::MSG_FAILED,
+        wire::MSG_BUFFERED_EVENTS,
+        wire::MSG_ACTIVATE_TARGET,
+        wire::MSG_ACTIVATE_ACK,
+    ];
+
+    /// A large move is as safe as a small one when messages are lost, and
+    /// leaves nothing on disk.
+    #[cfg(feature = "dataforts")]
+    #[test]
+    fn a_large_move_that_loses_a_message_still_ends() {
+        use crate::adapter::net::compute::MigrationFailureReason as Reason;
+        for orchestrator in [SOURCE, TARGET, 0x3333] {
+            for lost in LARGE_TYPES {
+                for times in [1, usize::MAX] {
+                    let case = format!("from {orchestrator:#x}, type {lost} lost {times} times");
+                    let mut left = times;
+                    let mut net = Net::large(orchestrator, move |kind, _| {
+                        assert_ne!(kind, wire::MSG_SNAPSHOT_READY);
+                        let lose = kind == lost && left > 0;
+                        left -= usize::from(lose);
+                        lose
+                    });
+                    net.start(orchestrator);
+                    net.orchestrator(orchestrator)
+                        .set_progress_timeout(net.origin, Duration::from_millis(150));
+                    net.run_until_over(orchestrator);
+                    let failures = net.failures.lock().clone();
+                    let live = net.live_on();
+                    match failures.first() {
+                        None => {
+                            assert_eq!(live, [TARGET], "{case}");
+                            assert_eq!(value(&net, TARGET), 100, "{case}");
+                        }
+                        Some(Reason::OutcomeUnknown(_)) => {
+                            assert_eq!(times, usize::MAX, "{case}");
+                            assert!(live.len() <= 1, "{case}: {live:?}");
+                            continue; // a restored copy may still need its own
+                        }
+                        Some(_) => assert_eq!(live, [SOURCE], "{case}: {failures:?}"),
+                    }
+                    // A target that has not heard of the end keeps its copy,
+                    // and what it came from, until that is dropped.
+                    let target = net.nodes[&TARGET].0.target_handler();
+                    target.abandon_orphans(Duration::ZERO);
+                    let _ = net.nodes[&SOURCE].0.source_handler().abort(net.origin);
+                    let large = net.orchestrator(TARGET).large_moves();
+                    large.forget_incoming(net.origin, None);
+                    assert_eq!(net.chunks_left(), [] as [std::path::PathBuf; 0], "{case}");
+                }
+            }
+        }
+    }
+
+    /// So is one whose log is large: whichever message is lost, once or always,
+    /// the target goes live with every entry or not at all.
+    #[cfg(feature = "dataforts")]
+    #[test]
+    fn a_large_log_that_loses_a_message_is_replayed_once() {
+        use crate::adapter::net::compute::MigrationFailureReason as Reason;
+        let lossy = LARGE_TYPES.into_iter().chain([wire::MSG_LOG_BY_REF, 0xFF]);
+        for (lost, times) in lossy.flat_map(|lost| [1, usize::MAX].map(|times| (lost, times))) {
+            let case = format!("type {lost} lost {times} times");
+            let named = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut net = Net::large(0x3333, |_, _| false);
+            let (origin, mut sent, mut left) = (net.origin, false, times);
+            let (source, count) = (net.nodes[&SOURCE].1.clone(), named.clone());
+            net.lose = Box::new(move |kind, from| {
+                if kind == wire::MSG_RESTORE_COMPLETE && !std::mem::replace(&mut sent, true) {
+                    for from in 0..3000 {
+                        source.deliver(origin, &event(from)).unwrap();
+                    }
+                    let name = crate::adapter::net::channel::ChannelName::new("taken").unwrap();
+                    let taken = |host: &DaemonHost| host.record_subscription(0xA, name, None);
+                    source.with_host(origin, taken).unwrap();
+                }
+                // Three thousand events would be some messages of their own.
+                assert!(kind != wire::MSG_BUFFERED_EVENTS || from != SOURCE);
+                let named = kind == wire::MSG_LOG_BY_REF;
+                count.fetch_add(usize::from(named), std::sync::atomic::Ordering::Relaxed);
+                let lose = kind == lost && left > 0;
+                left -= usize::from(lose);
+                lose
+            });
+            net.start(0x3333);
+            net.orchestrator(0x3333)
+                .set_progress_timeout(origin, Duration::from_millis(1500));
+            net.run_until_over(0x3333);
+            let failures = net.failures.lock().clone();
+            let live = net.live_on();
+            match failures.first() {
+                None => {
+                    assert_eq!(live, [TARGET], "{case}");
+                    assert_eq!(value(&net, TARGET), 100 + 3000, "{case}");
+                    let ledger = net.nodes[&TARGET]
+                        .1
+                        .with_host(origin, |host| host.bindings_snapshot());
+                    assert_eq!(ledger.unwrap().subscriptions.len(), 1, "{case}");
+                    assert!(named.load(std::sync::atomic::Ordering::Relaxed) > 0);
+                    let source = net.nodes[&SOURCE].0.source_handler();
+                    source.forget_handovers(Duration::ZERO);
+                    assert!(net.chunks_left().is_empty(), "{case}");
+                }
+                Some(Reason::OutcomeUnknown(_)) => {
+                    assert_eq!(times, usize::MAX, "{case}");
+                    assert!(live.len() <= 1, "{case}: {live:?}");
+                }
+                Some(_) => assert_eq!(live, [SOURCE], "{case}: {failures:?}"),
+            }
+        }
+    }
+
+    /// Nobody but the source names a log, and only one that the daemon has
+    /// signed for this move.
+    #[cfg(feature = "dataforts")]
+    #[test]
+    fn a_target_fetches_only_the_log_of_its_source() {
+        let mut net = Net::large(0x3333, |_, _| false);
+        let (origin, source) = (net.origin, net.nodes[&SOURCE].1.clone());
+        // The log itself does not arrive.
+        net.lose = Box::new(move |kind, _| {
+            if kind == wire::MSG_RESTORE_COMPLETE {
+                source.deliver(origin, &event(1)).unwrap();
+            }
+            kind == wire::MSG_LOG_BY_REF
+        });
+        net.start(0x3333);
+        let done = net.nodes[&SOURCE].0.source_handler().handed_over(origin);
+        let signed = done.unwrap().final_log.unwrap().signed.clone();
+        let target = &net.nodes[&TARGET].0;
+        let send = |signed: &SnapshotRef, from| {
+            let message = MigrationMessage::LogByRef {
+                daemon_origin: origin,
+                log: Box::new(signed.clone()),
+            };
+            target.handle_message(&wire::encode(&message).unwrap(), from)
+        };
+        let wanted = || net.large.as_ref().unwrap().wanted.lock().len();
+        let mut changed = signed.clone();
+        changed.seq_through += 1;
+        assert!(send(&signed, 0x6666).is_err(), "not the source");
+        assert!(send(&changed, SOURCE).is_err(), "not what was signed");
+        assert_eq!(wanted(), 0);
+        send(&signed, SOURCE).unwrap();
+        send(&signed, SOURCE).unwrap();
+        assert_eq!(wanted(), 1, "once");
+        // From here on the copy may be the only one, so it stays.
+        let handler = target.target_handler();
+        assert!(handler.abandon_orphans(Duration::ZERO).is_empty());
+    }
+
+    /// Either node dies at any message of a large move: never two daemons, and
+    /// the daemon stays where it was if the source is up and had not let go.
+    #[cfg(feature = "dataforts")]
+    #[test]
+    fn a_large_move_survives_the_death_of_either_node() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for dead in [SOURCE, TARGET] {
+            for at in LARGE_TYPES {
+                let case = format!("{dead:#x} dies at message type {at}");
+                let died = Arc::new(AtomicBool::new(false));
+                let flag = died.clone();
+                let mut net = Net::large(0x3333, move |kind, _| {
+                    let now = flag.load(Ordering::Relaxed) || kind == at;
+                    flag.store(now, Ordering::Relaxed);
+                    now
+                });
+                net.start(0x3333);
+                if !died.load(Ordering::Relaxed) {
+                    continue; // not a message of an undisturbed migration
+                }
+                let orchestrator = net.orchestrator(0x3333).clone();
+                orchestrator.set_progress_timeout(net.origin, Duration::from_millis(100));
+                let phase = orchestrator.status(net.origin).unwrap();
+                let undone = !matches!(phase, MigrationPhase::Cutover | MigrationPhase::Complete);
+                net.dead.push(dead);
+                net.lose = Box::new(|_, _| false);
+                net.run_until_over(0x3333);
+                let live = net.live_on();
+                assert!(live.len() <= 1, "{case}: {live:?}");
+                if dead == TARGET && undone {
+                    assert_eq!(live, [SOURCE], "{case}");
+                    assert_eq!(net.chunks_left(), [] as [std::path::PathBuf; 0], "{case}");
+                    // The target comes back, and the daemon moves after all.
+                    net.dead.clear();
+                    net.failures.lock().clear();
+                    net.start(0x3333);
+                    net.run_until_over(0x3333);
+                    assert_eq!(*net.failures.lock(), [], "{case}");
+                    assert_eq!(net.live_on(), [TARGET], "{case}");
+                    assert_eq!(net.chunks_left(), [] as [std::path::PathBuf; 0], "{case}");
+                }
+            }
+        }
+    }
+
     /// The source's final events survive a loss: the repeated cutover brings
     /// the same events and the same frontier, not a confirmation without them.
     #[test]
@@ -3292,6 +4076,259 @@ mod tests {
         let target = net.nodes[&TARGET].0.target_handler();
         assert_eq!(target.abandon_orphans(Duration::ZERO), [net.origin]);
         assert!(!net.nodes[&TARGET].1.contains(net.origin));
+    }
+
+    /// The node of a target, which fetches nothing and notes what it should.
+    #[cfg(feature = "dataforts")]
+    #[derive(Default)]
+    struct NodeOfTarget(Mutex<Vec<FetchOrder>>);
+
+    #[cfg(feature = "dataforts")]
+    impl NodeOfTarget {
+        fn private() -> x25519_dalek::StaticSecret {
+            x25519_dalek::StaticSecret::from([5; 32])
+        }
+    }
+
+    #[cfg(feature = "dataforts")]
+    impl MigrationNode for NodeOfTarget {
+        fn announced_snapshot_limit(&self, _: u64) -> Option<u64> {
+            None
+        }
+        fn announced_log_limit(&self, _: u64) -> Option<u64> {
+            None
+        }
+        fn knows_snapshot_refs(&self, _: u64) -> bool {
+            false
+        }
+        fn static_key_of(&self, _: u64) -> Option<[u8; 32]> {
+            None
+        }
+        fn has_session(&self, peer: u64) -> bool {
+            peer == SOURCE
+        }
+        fn open_key(&self, snapshot: &SnapshotRef) -> Option<ChunkCipher> {
+            snapshot.open_key(&Self::private())
+        }
+        fn fetch(&self, order: FetchOrder) {
+            self.0.lock().push(order);
+        }
+        fn send(&self, _: u64, _: Vec<u8>) {}
+    }
+
+    /// Nothing is fetched or reserved for a large snapshot that the daemon has
+    /// not signed for this very delivery, or that is over a limit.
+    #[cfg(feature = "dataforts")]
+    #[test]
+    fn a_target_checks_a_large_snapshot_before_it_fetches_any_of_it() {
+        use crate::adapter::net::compute::large_snapshot::WrittenSnapshot;
+        const MIB: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let net = Net::new(0x3333, |_, _| false);
+        let target = &net.nodes[&TARGET].0;
+        let large = target.orchestrator().large_moves();
+        let limits = crate::adapter::net::compute::MigrationLimits::new()
+            .with_max_snapshot_bytes(200 * MIB)
+            .with_chunk_dir(dir.path());
+        large.set_limits(limits).unwrap();
+        let node = Arc::new(NodeOfTarget::default());
+        large.attach(node.clone());
+        let fetching = || node.0.lock().len();
+
+        let daemons = [(); 2].map(|()| EntityKeypair::generate());
+        for keypair in &daemons {
+            let new = || Box::new(TestDaemon { value: 0 }) as Box<dyn MeshDaemon>;
+            let config = DaemonHostConfig::default();
+            let factories = target.target_handler().factories();
+            factories.register(keypair.clone(), config, new).unwrap();
+        }
+        let key_of_target = *x25519_dalek::PublicKey::from(&NodeOfTarget::private()).as_bytes();
+        // By default what a good source sends.
+        let signed = |keypair: &EntityKeypair, mib, source, (to, key), orchestrator, at| {
+            let written = WrittenSnapshot::claimed(mib * MIB);
+            let by = (keypair, at);
+            let kind = RefKind::Snapshot;
+            SnapshotRef::sign_at(kind, &written, by, 0, source, (to, key), orchestrator).unwrap()
+        };
+        let to = (TARGET, key_of_target);
+        // The answer: why not, or nothing.
+        let send = |keypair: &EntityKeypair, snapshot: &SnapshotRef, from| {
+            let message = MigrationMessage::SnapshotByRef {
+                daemon_origin: keypair.origin_hash(),
+                snapshot: Box::new(snapshot.clone()),
+            };
+            let answers = target.handle_message(&wire::encode(&message).unwrap(), from);
+            let answers = answers.unwrap();
+            let answer = answers.first().map(|a| wire::decode(&a.payload).unwrap());
+            answer.map(|answer| match answer {
+                MigrationMessage::MigrationFailed { reason, .. } => reason.to_string(),
+                other => panic!("{other:?}"),
+            })
+        };
+        let [first, second] = &daemons;
+        let good = signed(first, 150, SOURCE, to, 0x3333, now_us());
+        let old = now_us() - 2 * MAX_SNAPSHOT_AGE.as_micros() as u64;
+        let mut longer = good.clone();
+        longer.total_len += 1;
+        for (snapshot, from, why) in [
+            (&good, 0x6666, "has not signed"),
+            (&longer, 0x3333, "has not signed"),
+            (
+                &signed(second, 150, SOURCE, to, 0x3333, now_us()),
+                0x3333,
+                "has not signed",
+            ),
+            (
+                &signed(first, 150, SOURCE, (9, key_of_target), 0x3333, now_us()),
+                0x3333,
+                "has not signed",
+            ),
+            (
+                &signed(first, 150, SOURCE, to, 0x3333, old),
+                0x3333,
+                "old one",
+            ),
+            (
+                &signed(first, 201, SOURCE, to, 0x3333, now_us()),
+                0x3333,
+                "this node accepts",
+            ),
+            (
+                &signed(first, 64, SOURCE, to, 0x3333, now_us()),
+                0x3333,
+                "sent in parts",
+            ),
+            (
+                &signed(first, 150, 9, to, 0x3333, now_us()),
+                0x3333,
+                "no session with the source",
+            ),
+            (
+                &signed(first, 150, SOURCE, (TARGET, [9; 32]), 0x3333, now_us()),
+                0x3333,
+                "not sealed to this node",
+            ),
+        ] {
+            let answer = send(first, snapshot, from).expect("refused");
+            assert!(answer.contains(why), "{answer}, not {why}");
+            assert_eq!(fetching(), 0, "{why}");
+        }
+
+        assert_eq!(send(first, &good, 0x3333), None);
+        assert_eq!(send(first, &good, 0x3333), None, "a repeat");
+        assert_eq!(fetching(), 1);
+        let more = signed(second, 100, SOURCE, to, 0x3333, now_us());
+        let answer = send(second, &more, 0x3333).expect("refused");
+        assert!(answer.contains("on their way to this node"), "{answer}");
+
+        // Somebody else cannot end the fetch; the orchestrator can, and what
+        // was reserved is free again.
+        let failed = wire::encode(&MigrationMessage::MigrationFailed {
+            daemon_origin: first.origin_hash(),
+            reason: crate::adapter::net::compute::MigrationFailureReason::NotReady,
+        });
+        let failed = failed.unwrap();
+        target.handle_message(&failed, 0x6666).unwrap();
+        assert!(send(second, &more, 0x3333).is_some());
+        target.handle_message(&failed, 0x3333).unwrap();
+        assert_eq!(send(second, &more, 0x3333), None);
+        assert_eq!(fetching(), 2);
+    }
+
+    /// A daemon that knows how much state it has, and whose state is not
+    /// needed to refuse it.
+    struct KnowsItsSize(u64);
+
+    impl MeshDaemon for KnowsItsSize {
+        fn name(&self) -> &str {
+            "knows its size"
+        }
+        fn requirements(&self) -> CapabilityFilter {
+            CapabilityFilter::default()
+        }
+        fn process(&mut self, _event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+            Ok(vec![])
+        }
+        fn snapshot(&self) -> Option<Bytes> {
+            panic!("not asked for a snapshot that the target would refuse");
+        }
+        fn snapshot_size_hint(&self) -> Option<u64> {
+            Some(self.0)
+        }
+        fn restore(&mut self, _state: Bytes) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    /// The limit is looked at before `snapshot()`, wherever the migration is
+    /// driven from.
+    #[test]
+    fn a_daemon_that_is_too_large_is_not_asked_for_a_snapshot() {
+        let reg = Arc::new(DaemonRegistry::new());
+        let kp = EntityKeypair::generate();
+        let origin = kp.origin_hash();
+        let daemon = Box::new(KnowsItsSize(MAX_SNAPSHOT_SIZE as u64 + 1));
+        reg.register(DaemonHost::new(daemon, kp, DaemonHostConfig::default()))
+            .unwrap();
+        let source = Arc::new(MigrationSourceHandler::new(reg.clone()));
+        let orch = MigrationOrchestrator::new(reg.clone(), 0x1111);
+        let orch = Arc::new(orch.with_source_handler(source.clone()));
+        let refused = orch.start_migration(origin, 0x1111, 0x2222);
+        assert!(
+            matches!(
+                refused,
+                Err(MigrationError::SnapshotTooLarge {
+                    max: MAX_SNAPSHOT_SIZE,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        let target = Arc::new(MigrationTargetHandler::new(reg));
+        let handler = MigrationSubprotocolHandler::new(orch, source.clone(), target, 0x1111);
+        let take = wire::encode(&MigrationMessage::TakeSnapshot {
+            daemon_origin: origin,
+            target_node: 0x2222,
+        });
+        let answer = handler.handle_message(&take.unwrap(), 0x1111).unwrap();
+        let answer = wire::decode(&answer[0].payload).unwrap();
+        assert!(matches!(answer, MigrationMessage::MigrationFailed { .. }));
+        assert!(!source.is_migrating(origin));
+    }
+
+    /// Nothing is kept of a snapshot that says it is larger than any source
+    /// may send in parts. It used to be refused once 64 MiB of it had come.
+    #[test]
+    fn a_target_refuses_too_many_chunks_at_the_first() {
+        let keypair = EntityKeypair::generate();
+        let daemon = DaemonHost::new(
+            Box::new(TestDaemon { value: 1 }),
+            keypair.clone(),
+            DaemonHostConfig::default(),
+        );
+        let net = Net::new(0x3333, |_, _| false);
+        let target = &net.nodes[&TARGET].0;
+        let new = || Box::new(TestDaemon { value: 0 }) as Box<dyn MeshDaemon>;
+        target
+            .target_handler()
+            .factories()
+            .register(keypair.clone(), DaemonHostConfig::default(), new)
+            .unwrap();
+        let most = MAX_SNAPSHOT_SIZE.div_ceil(MAX_SNAPSHOT_CHUNK_SIZE) as u32;
+        for (total, taken) in [(most, true), (most + 1, false)] {
+            let mut chunks = signed_chunks(&daemon.take_snapshot().unwrap(), 1, &keypair, 0x3333);
+            if let MigrationMessage::SnapshotReady { total_chunks, .. } = &mut chunks[0] {
+                *total_chunks = total;
+            }
+            SnapshotProof::sign(&mut chunks, &keypair, TARGET, 0x3333).unwrap();
+            let chunk = wire::encode(&chunks[0]).unwrap();
+            let answers = target.handle_message(&chunk, 0x3333).unwrap();
+            assert_eq!(answers.is_empty(), taken, "{total} chunks");
+            assert_eq!(
+                target.reassemblers.remove(&keypair.origin_hash()).is_some(),
+                taken
+            );
+        }
     }
 
     /// A daemon whose state no target would accept.

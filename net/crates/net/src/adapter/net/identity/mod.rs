@@ -12,6 +12,7 @@ mod state;
 mod token;
 
 pub use entity::{EntityError, EntityId, EntityKeypair};
+pub(crate) use envelope::{volatile_zero, SecretSeal};
 pub use envelope::{
     EnvelopeError, IdentityEnvelope, IDENTITY_ENVELOPE_SIZE, IDENTITY_ENVELOPE_VERSION,
 };

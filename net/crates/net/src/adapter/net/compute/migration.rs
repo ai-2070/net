@@ -140,6 +140,8 @@ pub struct MigrationState {
     phase: MigrationPhase,
     /// Snapshot taken from source (set in Snapshot phase).
     snapshot: Option<StateSnapshot>,
+    /// How much state it had.
+    snapshot_size: Option<u64>,
     /// Monotonic instant when migration started. Pre-fix this
     /// was a `u64` of wall-clock nanoseconds, and `elapsed_ms`
     /// did `current_timestamp().saturating_sub(self.started_at)`
@@ -174,6 +176,7 @@ impl MigrationState {
             target_node,
             phase: MigrationPhase::Snapshot,
             snapshot: None,
+            snapshot_size: None,
             started_at: now,
             phase_entered_at: now,
             retry_count: 0,
@@ -196,6 +199,7 @@ impl MigrationState {
                 self.daemon_origin,
             )));
         }
+        self.snapshot_size = Some(snapshot.state.len() as u64);
         self.snapshot = Some(snapshot);
         self.phase = MigrationPhase::Transfer;
         self.phase_entered_at = std::time::Instant::now();
@@ -303,7 +307,16 @@ impl MigrationState {
     /// when the orchestrator advanced past Snapshot via
     /// `force_phase` without calling `set_snapshot`).
     pub fn snapshot_size_bytes(&self) -> Option<u64> {
-        self.snapshot.as_ref().map(|s| s.state.len() as u64)
+        self.snapshot_size
+    }
+
+    /// The state, of `size` bytes, is on disk: let go of what is in memory. The
+    /// snapshot stays known otherwise.
+    pub(super) fn snapshot_is_on_disk(&mut self, size: u64) {
+        self.snapshot_size = Some(size);
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.state = bytes::Bytes::new();
+        }
     }
 
     /// Get the daemon origin hash.

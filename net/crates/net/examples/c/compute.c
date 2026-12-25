@@ -136,6 +136,25 @@ static int on_restore(uint64_t daemon_id, const uint8_t* state, size_t state_len
     return 0;
 }
 
+/* This program's daemons have eight bytes of state, and no use for pieces. */
+static int on_snapshot_chunk(uint64_t daemon_id, uint64_t offset, uint8_t** out_ptr, size_t* out_len) {
+    (void)daemon_id;
+    (void)offset;
+    *out_ptr = NULL;
+    *out_len = 0;
+    return NET_COMPUTE_OK;
+}
+
+static int on_restore_chunk(uint64_t daemon_id, const uint8_t* chunk, size_t chunk_len, uint64_t offset,
+                            uint64_t total) {
+    (void)daemon_id;
+    (void)chunk;
+    (void)chunk_len;
+    (void)offset;
+    (void)total;
+    return NET_COMPUTE_CHUNKS_UNSUPPORTED;
+}
+
 static void on_free(uint64_t daemon_id) {
     cu_mutex_lock(lock);
     if (daemon_id < MAX_DAEMONS) {
@@ -365,6 +384,8 @@ int main(void) {
         CLM_FN(net_compute_runtime_start),
         CLM_FN(net_compute_set_callback_free),
         CLM_FN(net_compute_set_dispatcher),
+        CLM_FN(net_compute_set_chunk_dispatcher),
+        CLM_FN(net_compute_runtime_set_migration_limits),
         CLM_FN(net_compute_spawn),
         CLM_FN(net_compute_runtime_deliver),
         CLM_FN(net_compute_runtime_snapshot),
@@ -436,6 +457,15 @@ int main(void) {
     CU_CHECK_RC("net_compute_set_dispatcher", net_compute_set_dispatcher(on_process, on_snapshot, on_restore, on_free,
                                                                         on_factory),
                 0);
+    CU_CHECK_RC("net_compute_set_chunk_dispatcher: NULL is NET_COMPUTE_ERR_NULL",
+                net_compute_set_chunk_dispatcher(NULL, NULL), NET_COMPUTE_ERR_NULL);
+    CU_CHECK_RC("net_compute_set_chunk_dispatcher", net_compute_set_chunk_dispatcher(on_snapshot_chunk, on_restore_chunk),
+                0);
+    rc = net_compute_runtime_set_migration_limits(rt, 1u << 30, 0, 0, NULL, 0, &err);
+    CU_CHECK("migration limits: a large one needs a directory", error_mentions(rc, err, "max_snapshot_bytes"));
+    err = NULL;
+    CU_CHECK_RC("net_compute_runtime_set_migration_limits: the defaults",
+                net_compute_runtime_set_migration_limits(rt, 0, 0, 0, NULL, 0, &err), 0);
     CU_CHECK_RC("net_compute_register_factory_with_func: counter",
                 net_compute_register_factory_with_func(rt, "counter", 7), 0);
     CU_CHECK_RC("net_compute_register_factory_with_func: counter again is NET_COMPUTE_ERR_DUPLICATE_KIND",

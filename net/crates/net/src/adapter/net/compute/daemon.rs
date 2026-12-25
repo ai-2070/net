@@ -4,6 +4,8 @@
 //! It consumes causal events and produces output events. The runtime handles
 //! chain building, horizon tracking, and snapshot packaging.
 
+use std::io::{self, Read, Write};
+
 use bytes::Bytes;
 
 use crate::adapter::net::behavior::capability::{CapabilityFilter, CapabilitySet};
@@ -97,6 +99,29 @@ pub trait MeshDaemon: Send + Sync {
         None
     }
 
+    /// Write to `out` what [`Self::snapshot`] would return, a piece at a time,
+    /// and return `true`. The default returns `false`, and `snapshot` is
+    /// called.
+    ///
+    /// For a daemon with so much state that a second copy of it in memory is
+    /// too much. Only a move to a node that accepts more than 64 MiB uses this,
+    /// with [`Self::restore_from`] on that node; everything else goes on using
+    /// `snapshot` and `restore`. The daemon processes no events while this
+    /// runs, which for a large state is as long as the disk takes.
+    fn write_snapshot(&self, out: &mut dyn Write) -> io::Result<bool> {
+        let _ = out;
+        Ok(false)
+    }
+
+    /// About how many bytes [`Self::snapshot`] would return now, if that is
+    /// known without taking one.
+    ///
+    /// A daemon that says so is not asked for a snapshot which the target of
+    /// its migration would not accept.
+    fn snapshot_size_hint(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether this daemon carries persistent state that
     /// migration / restart paths must preserve.
     ///
@@ -140,6 +165,17 @@ pub trait MeshDaemon: Send + Sync {
             )));
         }
         Ok(())
+    }
+
+    /// Restore from the `len` bytes that `state` yields, which are what
+    /// [`Self::snapshot`] or [`Self::write_snapshot`] gave on the node that the
+    /// daemon comes from.
+    ///
+    /// Called instead of [`Self::restore`] for a state that has not been sent
+    /// in messages, which are those over 64 MiB. The default reads all of it
+    /// and calls `restore`.
+    fn restore_from(&mut self, state: &mut dyn Read, len: u64) -> Result<(), DaemonError> {
+        self.restore(read_state(state, len)?)
     }
 
     /// Self-reported health. Polled by the MeshOS supervisor on
@@ -341,6 +377,57 @@ pub trait DaemonLifecycleObserver: Send + Sync + 'static {
     fn observe(&self, event: DaemonLifecycleEvent);
 }
 
+/// All of the `len` bytes that `state` yields: what the default of
+/// [`MeshDaemon::restore_from`] gives to [`MeshDaemon::restore`].
+pub fn read_state(state: &mut dyn Read, len: u64) -> Result<Bytes, DaemonError> {
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    state
+        .read_to_end(&mut bytes)
+        .map_err(|e| DaemonError::RestoreFailed(e.to_string()))?;
+    Ok(bytes.into())
+}
+
+/// How much of a state [`restore_pieces`] gives out at a time.
+pub const STATE_PIECE_BYTES: usize = 4 * 1024 * 1024;
+
+/// [`MeshDaemon::write_snapshot`] for a daemon that gives its state in pieces,
+/// as those of the language bindings do. `piece` is asked for what comes at an
+/// offset, until it has nothing. A daemon with nothing at offset 0 is asked for
+/// a [`MeshDaemon::snapshot`] instead.
+pub fn write_pieces(
+    out: &mut dyn Write,
+    mut piece: impl FnMut(u64) -> io::Result<Option<Bytes>>,
+) -> io::Result<bool> {
+    let mut offset = 0;
+    while let Some(bytes) = piece(offset)?.filter(|bytes| !bytes.is_empty()) {
+        out.write_all(&bytes)?;
+        offset += bytes.len() as u64;
+    }
+    Ok(offset > 0)
+}
+
+/// [`MeshDaemon::restore_from`] for a daemon that takes its state in pieces:
+/// `put` gets each with its offset. All but the last have
+/// [`STATE_PIECE_BYTES`].
+pub fn restore_pieces(
+    state: &mut dyn Read,
+    mut put: impl FnMut(&[u8], u64) -> Result<(), DaemonError>,
+) -> Result<(), DaemonError> {
+    let mut piece = Vec::new();
+    let mut offset = 0;
+    loop {
+        piece.clear();
+        let mut next = Read::take(&mut *state, STATE_PIECE_BYTES as u64);
+        next.read_to_end(&mut piece)
+            .map_err(|e| DaemonError::RestoreFailed(e.to_string()))?;
+        if piece.is_empty() {
+            return Ok(());
+        }
+        put(&piece, offset)?;
+        offset += piece.len() as u64;
+    }
+}
+
 /// Errors from daemon operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonError {
@@ -414,6 +501,32 @@ pub struct DaemonStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_state_in_pieces_arrives_whole() {
+        let state: Vec<u8> = (0..STATE_PIECE_BYTES + 9).map(|i| (i / 5) as u8).collect();
+        let mut out = Vec::new();
+        let some = write_pieces(&mut out, |offset| {
+            let rest = &state[offset as usize..];
+            Ok(Some(Bytes::copy_from_slice(
+                &rest[..rest.len().min(1 << 20)],
+            )))
+        });
+        assert!(some.unwrap() && out == state);
+        assert!(!write_pieces(&mut out, |_| Ok(None)).unwrap(), "nothing");
+        assert!(write_pieces(&mut out, |_| Err(io::Error::other("no"))).is_err());
+
+        let (mut read, mut offsets) = (Vec::new(), Vec::new());
+        let put = |piece: &[u8], offset| {
+            offsets.push(offset);
+            read.extend_from_slice(piece);
+            Ok(())
+        };
+        restore_pieces(&mut &state[..], put).unwrap();
+        assert!(read == state);
+        assert_eq!(offsets, [0, STATE_PIECE_BYTES as u64]);
+        assert!(read_state(&mut &state[..], 1).unwrap() == state);
+    }
 
     /// Minimal daemon that doesn't override the new
     /// `required_capabilities` / `optional_capabilities` methods.

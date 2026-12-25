@@ -6014,7 +6014,8 @@ fn synthesize_compute_not_supported_reply(payload: &[u8]) -> Option<Bytes> {
     let msg = mig_wire::decode(payload).ok()?;
     let origin = match msg {
         MigrationMessage::TakeSnapshot { daemon_origin, .. }
-        | MigrationMessage::SnapshotReady { daemon_origin, .. } => daemon_origin,
+        | MigrationMessage::SnapshotReady { daemon_origin, .. }
+        | MigrationMessage::SnapshotByRef { daemon_origin, .. } => daemon_origin,
         _ => return None,
     };
     let reply = MigrationMessage::MigrationFailed {
@@ -26160,7 +26161,8 @@ impl MeshNode {
     /// cleanup path — the mesh must not hold a live handler
     /// pointing at a runtime that is no longer serving daemons.
     pub fn set_migration_handler(&self, handler: Arc<MigrationSubprotocolHandler>) {
-        self.migration_handler.store(Some(handler));
+        self.migration_handler.store(Some(Arc::clone(&handler)));
+        self.attach_migration_handler(&handler);
     }
 
     /// Uninstall the migration subprotocol handler. After this
@@ -30825,6 +30827,8 @@ impl MeshNode {
         // iteration. `set` only fails if already set (a re-start); the
         // existing weak is equally valid, so ignore the result.
         let _ = self.self_weak.set(Arc::downgrade(self));
+        #[cfg(feature = "dataforts")]
+        self.serve_moving_chunks();
         // Only a start that actually TRANSITIONED the node spawns the
         // upgrade scanner. `start` is documented idempotent and
         // `start_inner` also refuses while an `accept()` is in flight —
@@ -54285,8 +54289,11 @@ impl MeshNode {
         };
         let caps = caps
             .add_tag(migration::MIGRATION_STREAM_TAG.to_string())
+            .add_tag(crate::adapter::net::compute::large_moves::SNAPSHOT_REF_TAG.to_string())
             .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string())
             .add_tag(PINGWAVE_BATCH_CAPABILITY_TAG.to_string());
+        let limits = self.migration_limit_tags();
+        let caps = limits.into_iter().fold(caps, |caps, tag| caps.add_tag(tag));
         #[cfg(feature = "meshdb")]
         let caps = caps.add_tag(super::behavior::meshdb::transport::MESHDB_STREAM_TAG.to_string());
 

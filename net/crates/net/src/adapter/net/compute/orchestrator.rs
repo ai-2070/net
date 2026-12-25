@@ -12,8 +12,10 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use super::bindings::{MoveEntry, SubscriptionChange};
+use super::large_snapshot::{ChunkWriter, SnapshotRef};
 use super::migration::{MigrationError, MigrationFailureReason, MigrationPhase, MigrationState};
 use super::migration_source::MigrationSourceHandler;
+use super::migration_source::TakenSnapshot;
 use super::registry::DaemonRegistry;
 use super::snapshot_proof::SnapshotProof;
 use crate::adapter::net::continuity::superposition::SuperpositionState;
@@ -125,6 +127,36 @@ pub enum MigrationMessage {
         /// target takes the snapshot only from an orchestrator it has named
         /// itself. Trailing on the wire, ignored by older decoders.
         proof: Option<SnapshotProof>,
+    },
+
+    /// Phase 1→2, instead of [`Self::SnapshotReady`] for a snapshot too large
+    /// for it: the target fetches the snapshot from its source. Never sent to a
+    /// node that has not announced that it knows this message.
+    SnapshotByRef {
+        /// Origin hash of daemon being migrated.
+        daemon_origin: u64,
+        /// What to fetch, signed by the daemon.
+        snapshot: Box<SnapshotRef>,
+    },
+
+    /// Source to target, after the cutover: what the daemon has done since its
+    /// snapshot, for the target to fetch. Instead of the events themselves, if
+    /// they are too many. Only sent to a node that announces a limit for it.
+    LogByRef {
+        /// Origin hash of daemon being migrated.
+        daemon_origin: u64,
+        /// What to fetch, signed by the daemon.
+        log: Box<SnapshotRef>,
+    },
+
+    /// Source or target to orchestrator: a large snapshot is being written or
+    /// fetched, or a log fetched or replayed. Only sent to a node that has
+    /// announced that it knows this message.
+    SnapshotProgress {
+        /// Origin hash of daemon being migrated.
+        daemon_origin: u64,
+        /// How many bytes of it are through.
+        done: u64,
     },
 
     /// Phase 2→3: Target restored daemon from snapshot.
@@ -295,6 +327,12 @@ pub mod wire {
     pub const MSG_JOIN_CHANNEL: u8 = 11;
     /// Wire type byte for [`MigrationMessage::ChannelJoined`].
     pub const MSG_CHANNEL_JOINED: u8 = 12;
+    /// Wire type: a snapshot for the target to fetch.
+    pub const MSG_SNAPSHOT_BY_REF: u8 = 13;
+    /// Wire type: a large snapshot has come further.
+    pub const MSG_SNAPSHOT_PROGRESS: u8 = 14;
+    /// Wire type: a log for the target to fetch.
+    pub const MSG_LOG_BY_REF: u8 = 15;
 
     /// Bits of the byte that says what the target can do. Older nodes send 1
     /// for `REPLAYS`, and take any value but 0 for it.
@@ -305,7 +343,7 @@ pub mod wire {
     /// daemon pointless: it begins an attempt, or it ends one.
     pub fn starts_over(message: &[u8]) -> bool {
         match message.first() {
-            Some(&MSG_TAKE_SNAPSHOT | &MSG_FAILED) => true,
+            Some(&MSG_TAKE_SNAPSHOT | &MSG_FAILED | &MSG_SNAPSHOT_BY_REF) => true,
             // Origin and `seq_through` come before the chunk's index.
             Some(&MSG_SNAPSHOT_READY) => message.get(17..21) == Some(&[0; 4]),
             _ => false,
@@ -479,6 +517,27 @@ pub mod wire {
                 if let Some(proof) = proof {
                     buf.extend_from_slice(&proof.to_bytes());
                 }
+            }
+            MigrationMessage::SnapshotByRef {
+                daemon_origin,
+                snapshot,
+            } => {
+                buf.put_u8(MSG_SNAPSHOT_BY_REF);
+                buf.put_u64_le(*daemon_origin);
+                buf.extend_from_slice(&snapshot.to_bytes());
+            }
+            MigrationMessage::LogByRef { daemon_origin, log } => {
+                buf.put_u8(MSG_LOG_BY_REF);
+                buf.put_u64_le(*daemon_origin);
+                buf.extend_from_slice(&log.to_bytes());
+            }
+            MigrationMessage::SnapshotProgress {
+                daemon_origin,
+                done,
+            } => {
+                buf.put_u8(MSG_SNAPSHOT_PROGRESS);
+                buf.put_u64_le(*daemon_origin);
+                buf.put_u64_le(*done);
             }
             MigrationMessage::RestoreComplete {
                 daemon_origin,
@@ -704,6 +763,38 @@ pub mod wire {
                     chunk_index,
                     total_chunks,
                     proof,
+                })
+            }
+            kind @ (MSG_SNAPSHOT_BY_REF | MSG_LOG_BY_REF) => {
+                let truncated =
+                    || MigrationError::StateFailed("truncated SnapshotByRef or LogByRef".into());
+                if cur.remaining() < 8 {
+                    return Err(truncated());
+                }
+                let daemon_origin = cur.get_u64_le();
+                let rest = cur.copy_to_bytes(cur.remaining());
+                let snapshot = Box::new(SnapshotRef::from_bytes(&rest).ok_or_else(truncated)?);
+                Ok(if kind == MSG_LOG_BY_REF {
+                    MigrationMessage::LogByRef {
+                        daemon_origin,
+                        log: snapshot,
+                    }
+                } else {
+                    MigrationMessage::SnapshotByRef {
+                        daemon_origin,
+                        snapshot,
+                    }
+                })
+            }
+            MSG_SNAPSHOT_PROGRESS => {
+                if cur.remaining() < 16 {
+                    return Err(MigrationError::StateFailed(
+                        "truncated SnapshotProgress".into(),
+                    ));
+                }
+                Ok(MigrationMessage::SnapshotProgress {
+                    daemon_origin: cur.get_u64_le(),
+                    done: cur.get_u64_le(),
                 })
             }
             MSG_RESTORE_COMPLETE => {
@@ -1616,6 +1707,10 @@ pub enum MigrationCheck {
 pub struct MigrationOrchestrator {
     /// In-flight migrations: daemon_origin → record.
     migrations: DashMap<u64, Mutex<MigrationRecord>>,
+    /// Daemons whose migration is being started here. Taking and writing a
+    /// large snapshot can last minutes, and other migrations must not wait for
+    /// that as they would for a shard of `migrations`.
+    starting: DashMap<u64, ()>,
     /// Local daemon registry (for taking snapshots on local daemons).
     daemon_registry: Arc<DaemonRegistry>,
     /// Local node ID.
@@ -1633,6 +1728,8 @@ pub struct MigrationOrchestrator {
     /// this as `None`; the fallback is direct-snapshot behavior
     /// with a `tracing::warn!` flagging the gap.
     source_handler: Option<Arc<MigrationSourceHandler>>,
+    /// What this node allows for large daemons.
+    large: Arc<super::large_moves::LargeMoves>,
 }
 
 impl MigrationOrchestrator {
@@ -1645,9 +1742,11 @@ impl MigrationOrchestrator {
     pub fn new(daemon_registry: Arc<DaemonRegistry>, local_node_id: u64) -> Self {
         Self {
             migrations: DashMap::new(),
+            starting: DashMap::new(),
             daemon_registry,
             local_node_id,
             source_handler: None,
+            large: Arc::default(),
         }
     }
 
@@ -1658,6 +1757,57 @@ impl MigrationOrchestrator {
     pub fn with_source_handler(mut self, source_handler: Arc<MigrationSourceHandler>) -> Self {
         self.source_handler = Some(source_handler);
         self
+    }
+
+    /// What this node allows for daemons with more than 64 MiB of state, to
+    /// be set before the message handler is given to a node.
+    pub fn large_moves(&self) -> &Arc<super::large_moves::LargeMoves> {
+        &self.large
+    }
+
+    /// Whether `target` accepts the daemon, as far as the daemon can say
+    /// without a snapshot.
+    pub(crate) fn check_size_hint(
+        &self,
+        daemon_origin: u64,
+        target: u64,
+    ) -> Result<(), MigrationError> {
+        match self.daemon_registry.snapshot_size_hint(daemon_origin) {
+            Some(size) => self.large.check_size(size, target),
+            None => Ok(()),
+        }
+    }
+
+    /// The messages that bring `snapshot`, of a daemon on this node, to
+    /// `target_node` by way of `orchestrator_node`.
+    pub(crate) fn snapshot_messages(
+        &self,
+        daemon_origin: u64,
+        TakenSnapshot { snapshot, on_disk }: TakenSnapshot,
+        target_node: u64,
+        orchestrator_node: u64,
+    ) -> Result<Vec<MigrationMessage>, MigrationError> {
+        let written = on_disk.as_ref().map_or(0, ChunkWriter::len);
+        let size = snapshot.encoded_len().saturating_add(written);
+        self.large.check_size(size, target_node)?;
+        if on_disk.is_some() || self.large.is_large(size) {
+            let keypair = self.daemon_registry.daemon_keypair(daemon_origin);
+            let keypair = keypair.ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
+            let route = (self.local_node_id, target_node, orchestrator_node);
+            let snapshot = self.large.write_out(&snapshot, on_disk, &keypair, route)?;
+            return Ok(vec![MigrationMessage::SnapshotByRef {
+                daemon_origin,
+                snapshot: Box::new(snapshot),
+            }]);
+        }
+        let bytes = snapshot.try_to_bytes().map_err(|e| {
+            MigrationError::StateFailed(format!("snapshot serialization failed: {e}"))
+        })?;
+        let mut chunks = chunk_snapshot(daemon_origin, bytes, snapshot.through_seq)?;
+        if let Some(keypair) = self.daemon_registry.daemon_keypair(daemon_origin) {
+            SnapshotProof::sign(&mut chunks, &keypair, target_node, orchestrator_node)?;
+        }
+        Ok(chunks)
     }
 
     /// Shared handle to the daemon registry this orchestrator was
@@ -1695,13 +1845,21 @@ impl MigrationOrchestrator {
         target_node: u64,
         seal: impl FnOnce(StateSnapshot) -> Result<StateSnapshot, MigrationError>,
     ) -> Result<Vec<MigrationMessage>, MigrationError> {
-        // Atomic check-and-insert via entry() to prevent TOCTOU races
-        let entry = match self.migrations.entry(daemon_origin) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                return Err(MigrationError::AlreadyMigrating(daemon_origin));
+        // One start at a time, and none next to a recorded migration. The
+        // claim is taken before the look, so of two starts one sees the other.
+        if self.starting.insert(daemon_origin, ()).is_some() {
+            return Err(MigrationError::AlreadyMigrating(daemon_origin));
+        }
+        struct Claim<'a>(&'a DashMap<u64, ()>, u64);
+        impl Drop for Claim<'_> {
+            fn drop(&mut self) {
+                self.0.remove(&self.1);
             }
-            dashmap::mapref::entry::Entry::Vacant(entry) => entry,
-        };
+        }
+        let _claim = Claim(&self.starting, daemon_origin);
+        if self.migrations.contains_key(&daemon_origin) {
+            return Err(MigrationError::AlreadyMigrating(daemon_origin));
+        }
 
         let mut state = MigrationState::new(daemon_origin, source_node, target_node);
 
@@ -1718,13 +1876,18 @@ impl MigrationOrchestrator {
             // (`migration_handler.rs:310-312`); we mirror that
             // here.
             //
+            self.check_size_hint(daemon_origin, target_node)?;
+
             // `orchestrator_node` is `local_node_id` here — for a
             // self-initiated local migration the orchestrator IS this
             // node, so the source handler's reply-routing field
             // points back to us.
             let snapshot = match &self.source_handler {
                 Some(handler) => {
-                    handler.start_snapshot(daemon_origin, target_node, self.local_node_id)?
+                    let local = self.local_node_id;
+                    let route = (local, target_node, local);
+                    let room = self.large.move_room(daemon_origin, route);
+                    handler.start_snapshot_with_room(daemon_origin, target_node, local, room)?
                 }
                 None => {
                     // Surface the unwired-source-handler path
@@ -1751,14 +1914,19 @@ impl MigrationOrchestrator {
                          `MigrationDispatcher::new`. Direct orchestrator construction \
                          should call `MigrationOrchestrator::with_source_handler`."
                     );
-                    self.daemon_registry
+                    let snapshot = self
+                        .daemon_registry
                         .snapshot(daemon_origin)
                         .map_err(|e| MigrationError::StateFailed(e.to_string()))?
                         .ok_or_else(|| {
                             MigrationError::StateFailed(
                                 "daemon is stateless or snapshot failed".into(),
                             )
-                        })?
+                        })?;
+                    TakenSnapshot {
+                        snapshot,
+                        on_disk: None,
+                    }
                 }
             };
 
@@ -1779,14 +1947,17 @@ impl MigrationOrchestrator {
             // Before the migration is recorded, so that a snapshot that
             // cannot be sent leaves the daemon free to run on and to
             // migrate later.
+            let TakenSnapshot { snapshot, on_disk } = snapshot;
             let (snapshot, messages) = seal(snapshot)
                 .and_then(|snapshot| {
-                    let bytes = snapshot
-                        .try_to_bytes()
-                        .map_err(|e| MigrationError::StateFailed(e.to_string()))?;
-                    let mut chunks = chunk_snapshot(daemon_origin, bytes, snapshot.through_seq)?;
-                    self.sign_snapshot(daemon_origin, target_node, &mut chunks)?;
-                    Ok((snapshot, chunks))
+                    let here = self.local_node_id;
+                    let taken = TakenSnapshot {
+                        snapshot: snapshot.clone(),
+                        on_disk,
+                    };
+                    let messages =
+                        self.snapshot_messages(daemon_origin, taken, target_node, here)?;
+                    Ok((snapshot, messages))
                 })
                 .inspect_err(|_| {
                     if let Some(handler) = &self.source_handler {
@@ -1795,6 +1966,9 @@ impl MigrationOrchestrator {
                 })?;
 
             state.set_snapshot(snapshot)?;
+            if let [MigrationMessage::SnapshotByRef { snapshot, .. }] = &messages[..] {
+                state.snapshot_is_on_disk(snapshot.total_len);
+            }
 
             let source_head = state
                 .snapshot()
@@ -1803,14 +1977,16 @@ impl MigrationOrchestrator {
 
             let superposition = SuperpositionState::new(daemon_origin, source_head);
 
-            entry.insert(Mutex::new(MigrationRecord::new(state, superposition)));
+            let record = MigrationRecord::new(state, superposition);
+            self.migrations.insert(daemon_origin, Mutex::new(record));
 
             Ok(messages)
         } else {
             let source_head = CausalLink::genesis(daemon_origin, 0);
             let superposition = SuperpositionState::new(daemon_origin, source_head);
 
-            entry.insert(Mutex::new(MigrationRecord::new(state, superposition)));
+            let record = MigrationRecord::new(state, superposition);
+            self.migrations.insert(daemon_origin, Mutex::new(record));
 
             Ok(vec![MigrationMessage::TakeSnapshot {
                 daemon_origin,
@@ -1952,6 +2128,27 @@ impl MigrationOrchestrator {
             total_chunks,
             proof: None,
         })
+    }
+
+    /// Handle a snapshot that the target is to fetch (phase 1→2), which
+    /// reaches `seq_through`.
+    pub(crate) fn on_snapshot_by_ref(
+        &self,
+        daemon_origin: u64,
+        seq_through: u64,
+    ) -> Result<(), MigrationError> {
+        let entry = self
+            .migrations
+            .get(&daemon_origin)
+            .ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
+        let mut record = entry.lock();
+        record.advance()?;
+        if record.state.phase() == MigrationPhase::Snapshot {
+            record.state.force_phase(MigrationPhase::Transfer);
+        }
+        record.snapshot_through = Some(seq_through);
+        record.superposition.advance(MigrationPhase::Transfer);
+        Ok(())
     }
 
     /// Handle restore complete on target (phase 2→3).
@@ -2184,13 +2381,25 @@ impl MigrationOrchestrator {
         }
     }
 
-    /// Note that a piece of `daemon_origin`'s snapshot has been sent. A large
-    /// one on a slow link takes longer than the progress timeout.
+    /// Note that a piece of `daemon_origin`'s snapshot has been sent, or of a
+    /// large one that the target has fetched it. A large one on a slow link
+    /// takes longer than the progress timeout.
     pub fn snapshot_piece_sent(&self, daemon_origin: u64) {
         if let Some(entry) = self.migrations.get(&daemon_origin) {
             let mut record = entry.lock();
             if !record.handed_over() {
                 let _ = record.advance();
+            }
+        }
+    }
+
+    /// Note that the target has come further with the log it fetches. That puts
+    /// off the next repeat too, which would only name the log again.
+    pub(crate) fn log_moved_on(&self, daemon_origin: u64) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            let mut record = entry.lock();
+            if record.handed_over() && record.advance().is_ok() {
+                record.sent_at = Instant::now();
             }
         }
     }
@@ -3137,6 +3346,33 @@ mod tests {
         let all: Vec<u8> = (wire::MSG_TAKE_SNAPSHOT..=wire::MSG_SUBSCRIPTION_CHANGED).collect();
         assert_eq!(types, all, "every type is covered");
         assert_eq!(wire::daemon_origin(&[0; 8]), None);
+    }
+
+    /// So is what belongs to a large snapshot.
+    #[test]
+    fn a_snapshot_to_fetch_is_encoded_and_starts_over() {
+        let daemon_origin = 0x1122_3344_5566_7788;
+        let bytes: Vec<u8> = (0..SnapshotRef::SIZE).map(|i| i as u8).collect();
+        let snapshot = Box::new(SnapshotRef::from_bytes(&bytes).unwrap());
+        let by_ref = MigrationMessage::SnapshotByRef {
+            daemon_origin,
+            snapshot,
+        };
+        let log = Box::new(SnapshotRef::from_bytes(&bytes).unwrap());
+        let log = MigrationMessage::LogByRef { daemon_origin, log };
+        let progress = MigrationMessage::SnapshotProgress {
+            daemon_origin,
+            done: 9,
+        };
+        for (message, starts_over) in [(by_ref, true), (log, false), (progress, false)] {
+            let encoded = wire::encode(&message).unwrap();
+            assert!(encoded.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES);
+            assert_eq!(wire::daemon_origin(&encoded), Some(daemon_origin));
+            assert_eq!(wire::starts_over(&encoded), starts_over);
+            let decoded = wire::decode(&encoded).unwrap();
+            assert_eq!(format!("{decoded:?}"), format!("{message:?}"));
+            assert!(wire::decode(&encoded[..encoded.len() - 1]).is_err());
+        }
     }
 
     #[test]

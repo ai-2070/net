@@ -44,6 +44,9 @@ struct TargetMigrationState {
     /// the frontier it named. Activation runs once `replayed_through` (the
     /// contiguous frontier actually applied) reaches it.
     deferred_activation: Option<u64>,
+    /// The source has named a log for this node to fetch, so it has stopped
+    /// its copy.
+    log_named: bool,
     /// Running byte total of `pending_events` payload sizes for
     /// the BufferFull cap below. Tracked alongside the map so the
     /// cap check is O(1) — otherwise a wire-driven OOM would
@@ -99,6 +102,7 @@ impl TargetMigrationState {
     fn may_be_handed_over(&self) -> bool {
         self.phase == MigrationPhase::Cutover
             || self.deferred_activation.is_some()
+            || self.log_named
             || !self.pending_events.is_empty()
     }
 
@@ -280,6 +284,24 @@ impl MigrationTargetHandler {
     where
         F: FnOnce() -> Box<dyn MeshDaemon>,
     {
+        let state = ctx.snapshot.state.clone();
+        let restore = |daemon: &mut dyn MeshDaemon| daemon.restore(state);
+        self.restore_snapshot_with(ctx, keypair, daemon_factory, config, restore)
+    }
+
+    /// [`Self::restore_snapshot`], with `restore` to give the daemon its state,
+    /// which is not in the snapshot.
+    pub(crate) fn restore_snapshot_with<F>(
+        &self,
+        ctx: RestoreContext<'_>,
+        keypair: EntityKeypair,
+        daemon_factory: F,
+        config: DaemonHostConfig,
+        restore: impl FnOnce(&mut dyn MeshDaemon) -> Result<(), DaemonError>,
+    ) -> Result<(), MigrationError>
+    where
+        F: FnOnce() -> Box<dyn MeshDaemon>,
+    {
         let RestoreContext {
             daemon_origin,
             snapshot,
@@ -302,7 +324,7 @@ impl MigrationTargetHandler {
 
         // Create daemon from snapshot
         let daemon = daemon_factory();
-        let host = DaemonHost::from_snapshot(daemon, keypair, snapshot, config)
+        let host = DaemonHost::from_snapshot_with(daemon, keypair, snapshot, config, restore)
             .map_err(|e| MigrationError::StateFailed(e.to_string()))?;
 
         let replayed_through = snapshot.through_seq;
@@ -322,6 +344,7 @@ impl MigrationTargetHandler {
                 phase: MigrationPhase::Restore,
                 replayed_through,
                 deferred_activation: None,
+                log_named: false,
                 pending_events: BTreeMap::new(),
                 changed_subscriptions: Vec::new(),
                 pending_bytes: 0,
@@ -438,6 +461,26 @@ impl MigrationTargetHandler {
         let entry = self.migrations.get(&daemon_origin)?;
         let source_node = entry.lock().source_node;
         Some(source_node)
+    }
+
+    /// The source has named a log that starts after position `base`, signed at
+    /// `signed_at_us`. Whether it is to be replayed on this node's copy: not if
+    /// that is live already, or if the log is from before the copy's snapshot
+    /// or leaves a gap after it.
+    pub(crate) fn note_log(&self, daemon_origin: u64, base: u64, signed_at_us: u64) -> bool {
+        let Some(entry) = self.migrations.get(&daemon_origin) else {
+            return false;
+        };
+        let mut state = entry.lock();
+        let snapshot_at = state.snapshot.and_then(|it| it.signed_at_us);
+        let fits = state.phase != MigrationPhase::Cutover
+            && base <= state.replayed_through
+            && snapshot_at.is_none_or(|at| at <= signed_at_us);
+        if fits {
+            state.log_named = true;
+            state.touched_at = Instant::now();
+        }
+        fits
     }
 
     /// The orchestrator has named the source.

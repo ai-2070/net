@@ -54,8 +54,8 @@ use thiserror::Error;
 
 pub use ::net::adapter::net::compute::{
     DaemonBindings, DaemonError as CoreDaemonError, DaemonHostConfig, DaemonStats, MeshDaemon,
-    MigrationError, MigrationFailureReason, MigrationPhase, PlacementDecision, SchedulerError,
-    SubscriptionBinding, SUBPROTOCOL_MIGRATION,
+    MigrationError, MigrationFailureReason, MigrationLimits, MigrationPhase, PlacementDecision,
+    SchedulerError, SubscriptionBinding, SUBPROTOCOL_MIGRATION,
 };
 pub use ::net::adapter::net::state::causal::{CausalEvent, CausalLink};
 pub use ::net::adapter::net::state::snapshot::StateSnapshot;
@@ -415,6 +415,41 @@ impl DaemonRuntime {
                  handler already captured the previous policy"
                     .into(),
             ))),
+            State::ShuttingDown => Err(DaemonError::ShuttingDown),
+        }
+    }
+
+    /// Let daemons with more than 64 MiB of state move to or from this node.
+    ///
+    /// The defaults accept what every version does. For more, both nodes need
+    /// the `dataforts` feature and a directory for the encrypted chunks of
+    /// such a snapshot, and the target a larger `max_snapshot_bytes`:
+    ///
+    /// ```no_run
+    /// # use net_sdk::compute::{DaemonRuntime, MigrationLimits};
+    /// # fn f(runtime: &DaemonRuntime) -> Result<(), Box<dyn std::error::Error>> {
+    /// runtime.set_migration_limits(
+    ///     MigrationLimits::new()
+    ///         .with_max_snapshot_bytes(1 << 30)
+    ///         .with_chunk_dir("/var/lib/net/moves"),
+    /// )?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Must be called before [`Self::start`], which announces the limit.
+    /// Fails if the limits cannot be used.
+    pub fn set_migration_limits(&self, limits: MigrationLimits) -> Result<(), DaemonError> {
+        let failed = |why: String| DaemonError::Core(CoreDaemonError::ProcessFailed(why));
+        match self.state() {
+            State::Registering => self
+                .inner
+                .orchestrator
+                .large_moves()
+                .set_limits(limits)
+                .map_err(failed),
+            State::Ready => Err(failed(
+                "migration limits must be set before start(), which announces them".into(),
+            )),
             State::ShuttingDown => Err(DaemonError::ShuttingDown),
         }
     }
@@ -1621,7 +1656,9 @@ impl DaemonRuntime {
         };
         let unexpected = match msgs.first() {
             Some(
-                MigrationMessage::TakeSnapshot { .. } | MigrationMessage::SnapshotReady { .. },
+                MigrationMessage::TakeSnapshot { .. }
+                | MigrationMessage::SnapshotReady { .. }
+                | MigrationMessage::SnapshotByRef { .. },
             ) => None,
             Some(other) => Some(format!(
                 "orchestrator returned unexpected initial migration message: {other:?}"

@@ -1022,3 +1022,72 @@ func TestDeliver_ProcessMayReenterSnapshotOfAnotherDaemon(t *testing.T) {
 		t.Errorf("the restored counter stepped to %d, want 3", got)
 	}
 }
+
+// chunkedDaemon has its state in pieces only.
+type chunkedDaemon struct{ state []byte }
+
+func (d *chunkedDaemon) Process(CausalEvent) ([][]byte, error) {
+	return [][]byte{d.state}, nil
+}
+
+func (d *chunkedDaemon) SnapshotChunk(offset uint64) ([]byte, error) {
+	rest := d.state[offset:]
+	return rest[:min(len(rest), 3)], nil
+}
+
+func (d *chunkedDaemon) RestoreChunk(chunk []byte, offset, total uint64) error {
+	if offset != uint64(len(d.state)) || offset+uint64(len(chunk)) > total {
+		return errors.New("out of place")
+	}
+	d.state = append(d.state, chunk...)
+	return nil
+}
+
+func TestSnapshot_InChunks(t *testing.T) {
+	m := newLocalMesh(t)
+	defer m.Shutdown()
+	rt, err := NewDaemonRuntime(m)
+	if err != nil {
+		t.Fatalf("NewDaemonRuntime: %v", err)
+	}
+	defer rt.Close()
+	if err := rt.SetMigrationLimits(MigrationLimits{MaxSnapshotBytes: 1 << 30}); err == nil {
+		t.Error("a large limit without a directory was accepted")
+	}
+	if err := rt.SetMigrationLimits(MigrationLimits{}); err != nil {
+		t.Errorf("the defaults: %v", err)
+	}
+	if err := rt.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := rt.SetMigrationLimits(MigrationLimits{}); err == nil {
+		t.Error("limits were accepted after they had been announced")
+	}
+
+	id := newTestIdentity(t)
+	defer id.Close()
+	h, err := rt.Spawn("chunked", id, &chunkedDaemon{state: []byte("ten bytes.")}, nil)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	snap, err := rt.Snapshot(h.OriginHash())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if err := rt.Stop(h.OriginHash()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	h.Close()
+	restored, err := rt.SpawnFromSnapshot("chunked", id, snap, &chunkedDaemon{}, nil)
+	if err != nil {
+		t.Fatalf("SpawnFromSnapshot: %v", err)
+	}
+	defer restored.Close()
+	out, err := rt.Deliver(restored.OriginHash(), CausalEvent{OriginHash: 1, Sequence: 1})
+	if err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	if string(out[0]) != "ten bytes." {
+		t.Errorf("restored %q", out[0])
+	}
+}

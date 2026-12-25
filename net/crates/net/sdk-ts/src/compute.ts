@@ -367,6 +367,20 @@ export interface MeshDaemon {
   snapshot?(): Buffer | null;
   /** Optional: restore state from a snapshot produced by `snapshot`. */
   restore?(state: Buffer): void;
+  /**
+   * Optional: the piece of the state that begins at `offset`, of any
+   * length, or `null` at the end. For a state that is too large to have in
+   * one piece. Used instead of `snapshot` for a move to a node that accepts
+   * more than 64 MiB ({@link DaemonRuntime.setMigrationLimits}). The daemon
+   * processes nothing until the last piece is written. A daemon without
+   * `snapshot` is asked for its pieces wherever a snapshot is needed.
+   */
+  snapshotChunk?(offset: number): Buffer | null;
+  /**
+   * Optional: take the next piece of the state, for such a move. A daemon
+   * without `restore` gets every state this way.
+   */
+  restoreChunk?(piece: StateChunk): void;
 
   /**
    * Phase 6 of `CAPABILITY_SYSTEM_SDK_PLAN.md` — hard placement
@@ -403,12 +417,60 @@ export interface MeshDaemon {
   optionalCapabilities?: import('./capabilities').CapabilitySet;
 }
 
+/** A piece of a daemon's state. The pieces come in order. */
+export interface StateChunk {
+  readonly chunk: Buffer;
+  /** Where in the state the piece begins. */
+  readonly offset: number;
+  /** How many bytes the whole state has. */
+  readonly total: number;
+}
+
+/**
+ * How large a daemon a node lets move, and what it spends on that. See
+ * {@link DaemonRuntime.setMigrationLimits}. All sizes are in bytes.
+ */
+export interface MigrationLimits {
+  /** The largest snapshot the node accepts: 64 MiB (default) to 4 GiB. */
+  readonly maxSnapshotBytes?: bigint;
+  /**
+   * The most that the large snapshots on their way to the node may add up
+   * to. By default as much as one of them.
+   */
+  readonly maxInflightBytes?: bigint;
+  /**
+   * The most that the log of what a daemon does during its move may take:
+   * 64 MiB (default) to 4 GiB.
+   */
+  readonly maxLogBytes?: bigint;
+  /**
+   * Where the encrypted chunks of large snapshots are kept while a daemon
+   * moves. A directory for this alone. Large moves need one on both nodes.
+   */
+  readonly chunkDir?: string;
+}
+
+/** The chunk methods of `instance`, bound, as native takes them. */
+function chunkMethods(
+  instance: MeshDaemon,
+): [
+  ((offset: number) => Buffer | null) | undefined,
+  ((piece: StateChunk) => unknown) | undefined,
+] {
+  return [
+    instance.snapshotChunk?.bind(instance),
+    instance.restoreChunk?.bind(instance),
+  ];
+}
+
 /** The {@link MeshDaemon} members native reads off a factory's result. */
 const MESH_DAEMON_KEYS = [
   'name',
   'process',
   'snapshot',
   'restore',
+  'snapshotChunk',
+  'restoreChunk',
   'requiredCapabilities',
   'optionalCapabilities',
 ] as const;
@@ -711,6 +773,20 @@ export class DaemonRuntime {
   }
 
   /**
+   * Let daemons with more than 64 MiB of state move to or from this node.
+   * Call it before {@link start}, which announces the limits. Throws
+   * {@link DaemonError} if they cannot be used, for instance because the
+   * native module was built without the `dataforts` feature.
+   */
+  setMigrationLimits(limits: MigrationLimits): void {
+    try {
+      this.inner.setMigrationLimits({ ...limits });
+    } catch (e) {
+      toDaemonError(e);
+    }
+  }
+
+  /**
    * Promote to `Ready`. Installs the migration subprotocol handler.
    * Idempotent on an already-ready runtime; rejects on a runtime
    * that has been shut down.
@@ -888,6 +964,7 @@ export class DaemonRuntime {
               callbackTimeoutMs: config.callbackTimeoutMs,
             }
           : undefined,
+        ...chunkMethods(instance),
       );
       return new DaemonHandle(handle);
     } catch (e) {
@@ -951,6 +1028,7 @@ export class DaemonRuntime {
               callbackTimeoutMs: config.callbackTimeoutMs,
             }
           : undefined,
+        ...chunkMethods(instance),
       );
       return new DaemonHandle(handle);
     } catch (e) {

@@ -1226,7 +1226,10 @@ impl InnerChainReader for InMemoryStore {
         const BATCH: usize = 256;
         let mut from = std::ops::Bound::Included(start);
         let mut batch: Vec<(SeqNum, bytes::Bytes)> = Vec::new();
-        while start < end {
+        if start >= end {
+            return;
+        }
+        loop {
             batch.clear();
             if let Some(chain) = self.chains.lock().get(&origin) {
                 let events = chain.range((from, std::ops::Bound::Excluded(end)));

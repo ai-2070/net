@@ -381,13 +381,15 @@ impl DaemonRegistry {
     pub(super) fn begin_move(
         &self,
         origin_hash: u64,
-    ) -> Result<Option<(StateSnapshot, Arc<AtomicUsize>)>, DaemonError> {
+        room: super::large_moves::MoveRoom,
+    ) -> Result<Option<(super::migration_source::TakenSnapshot, Arc<AtomicUsize>)>, DaemonError>
+    {
         let arc = self
             .get_arc(origin_hash)
             .ok_or(DaemonError::NotFound(origin_hash))?;
         let mut host = arc.lock();
         self.guard_identity(origin_hash, &arc)?;
-        Ok(host.begin_move())
+        host.begin_move(room)
     }
 
     /// `DaemonHost::hand_over` for a registered daemon.
@@ -395,7 +397,7 @@ impl DaemonRegistry {
         &self,
         origin_hash: u64,
         replays: bool,
-    ) -> Result<(Vec<super::bindings::MoveEntry>, u64), String> {
+    ) -> Result<super::host::FinalEntries, String> {
         let gone = || "the daemon was removed during the move".to_string();
         let arc = self.get_arc(origin_hash).ok_or_else(gone)?;
         let mut host = arc.lock();
@@ -514,6 +516,13 @@ impl DaemonRegistry {
         // silently discarded when the final Arc drops.
         self.guard_identity(origin_hash, &arc)?;
         Ok(f(&host))
+    }
+
+    /// [`MeshDaemon::snapshot_size_hint`](super::MeshDaemon::snapshot_size_hint)
+    /// of a registered daemon.
+    pub(super) fn snapshot_size_hint(&self, origin_hash: u64) -> Option<u64> {
+        let hint = self.with_host(origin_hash, |host| host.snapshot_size_hint());
+        hint.ok().flatten()
     }
 
     /// Clone the signing keypair of a locally-registered daemon.

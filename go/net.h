@@ -1341,6 +1341,23 @@ int                     net_compute_runtime_start(
     net_compute_runtime_t* handle,
     char** err_out);
 
+/* Let daemons with more than 64 MiB of state move to or from this
+ * node. Call it before `net_compute_runtime_start`, which announces
+ * the limits. Sizes are in bytes, 0 is the default. `chunk_dir` is
+ * `chunk_dir_len` bytes of UTF-8, or NULL for none: a directory for
+ * the encrypted chunks of such moves alone. Returns NET_COMPUTE_OK,
+ * NET_COMPUTE_ERR_NULL on a NULL handle, NET_COMPUTE_ERR_INVALID_UTF8,
+ * or NET_COMPUTE_ERR_CALL_FAILED with a detail in `*err_out` (free via
+ * `net_compute_free_cstring`). */
+int                     net_compute_runtime_set_migration_limits(
+    net_compute_runtime_t* handle,
+    uint64_t max_snapshot_bytes,
+    uint64_t max_inflight_bytes,
+    uint64_t max_log_bytes,
+    const char* chunk_dir,
+    size_t chunk_dir_len,
+    char** err_out);
+
 /* Tear down the runtime. `*err_out` carries detail on failure. */
 int                     net_compute_runtime_shutdown(
     net_compute_runtime_t* handle,
@@ -1439,6 +1456,37 @@ int                     net_compute_set_dispatcher(
     net_compute_restore_fn restore,
     net_compute_free_fn free,
     net_compute_factory_fn factory);
+
+/* The piece of the daemon's state that begins at `offset`, of any
+ * length, in a malloc'd buffer as for `net_compute_snapshot_fn`, or
+ * NULL at the end. Called until then, for a move that may be larger
+ * than 64 MiB. A daemon that does not have its state in pieces returns
+ * NULL at once, and is asked for a snapshot. */
+typedef int (*net_compute_snapshot_chunk_fn)(
+    uint64_t daemon_id,
+    uint64_t offset,
+    uint8_t** out_ptr,
+    size_t* out_len);
+
+/* Take the next piece of the daemon's state, which has `total` bytes.
+ * The first call has no piece, and asks whether the daemon takes any:
+ * return NET_COMPUTE_CHUNKS_UNSUPPORTED if not, and
+ * `net_compute_restore_fn` gets the whole state. */
+typedef int (*net_compute_restore_chunk_fn)(
+    uint64_t daemon_id,
+    const uint8_t* chunk_ptr,
+    size_t chunk_len,
+    uint64_t offset,
+    uint64_t total);
+
+#define NET_COMPUTE_CHUNKS_UNSUPPORTED  1
+
+/* Install the optional dispatcher for daemons that give and take their
+ * state in pieces. After `net_compute_set_callback_free`; the first
+ * call wins. NET_COMPUTE_ERR_NULL if either pointer is NULL. */
+int                     net_compute_set_chunk_dispatcher(
+    net_compute_snapshot_chunk_fn snapshot_chunk,
+    net_compute_restore_chunk_fn restore_chunk);
 
 /* Push one output payload into the outputs vec. Called by Go's
  * process trampoline. Copies `len` bytes. */
