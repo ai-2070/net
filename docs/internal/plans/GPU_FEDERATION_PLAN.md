@@ -475,8 +475,7 @@ site (`server.rs`). Tested against a stand-in, not yet against a GPU.
   to 3 s on average, with sixteen by under 1 s.
 - **Dropped:** playing the queue forward with sampled answer lengths was no more
   accurate, and the client's `max_tokens` was off by 3 to 39 s.
-- **Open:** all nodes still run in one process. Sites on separate machines need
-  their credentials handed out, which `Org` in the example does in memory.
+- **Separate machines:** see `GPU_FEDERATION_SEPARATE_MACHINES_PLAN.md`.
 
 ### Across organizations (2026-12-24)
 

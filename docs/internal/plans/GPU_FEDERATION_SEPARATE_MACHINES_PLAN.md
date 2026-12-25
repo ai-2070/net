@@ -1,6 +1,6 @@
 # GPU federation on separate machines
 
-Status: proposed, 2026-12-25. Follows `GPU_FEDERATION_PLAN.md`.
+Status: built, 2026-12-25; not yet run on Windows or a real GPU. Follows `GPU_FEDERATION_PLAN.md`.
 
 **Goal:** Net carries inference traffic between two Windows 11 PCs on a LAN (vLLM on one, LM Studio on the other). Today every node runs in one process, which reaches the servers over plain HTTP.
 
@@ -25,6 +25,14 @@ All three are modes of `net-gpu-ingress` in `examples/gpu-federation`. The curre
 - Three real processes on one machine with stand-in servers: ingress started first, a site joining late, a site killed and restarted, a long prompt and a long answer.
 - The 26 live federation tests, the example's own tests and the SDK suite. The chat benchmark must not slow down.
 - Not testable here: Windows itself and a real GPU. The first run at home covers both.
+
+## Results
+
+Separate processes on one Mac, ten runs of `tests/nodes.rs`:
+
+- A site is used about 0.8 s after it starts, with the ingress already waiting.
+- A killed site is used again 0.8 to 2.4 s after it restarts, the ingress after 0.3 to 0.4 s.
+- The chat benchmark is unchanged: p95 449 ms and p99 4,023 ms, against 441 and 4,143.
 
 ## Limits
 
