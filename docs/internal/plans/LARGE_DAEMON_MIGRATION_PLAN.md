@@ -57,10 +57,14 @@ Above 64 MiB:
 3. **It lists the chunks' hashes and lengths.** At 4 GiB that is 1,024 entries,
    about 50 KB, too much for one migration message, so the list is a chunk too.
 4. **It sends `SnapshotByRef`,** a new migration message: the total length, the
-   hash of the list, the sealed key, `seq_through`, and a `SnapshotProof`. The
-   proof covers all of these, the orchestrator and the target. Its signature has
-   a domain of its own, so that it cannot be taken for the proof of a small
-   snapshot, or the other way round.
+   digest of the snapshot, the hash of the list, the sealed key, `seq_through`,
+   the source, the date, and the daemon's signature over all of these, the
+   orchestrator and the target. The signature has a domain of its own, so that
+   it cannot be taken for the proof of a small snapshot, or the other way round.
+   A daemon that runs without its private key cannot move this way. *Added in
+   phase 2:* the orchestrator passes the message on and the phases are its, so
+   it has to know the message too. Every node of a version that does announces
+   that (`net.compute.snapshot_by_ref@1`), whatever its own limit is.
 5. **The target checks before it spends anything.** It checks the proof, its own
    limit and the budget for all moves on the node, then fetches the list, checks
    that it adds up to the declared length, and only then fetches the chunks, at
@@ -73,7 +77,13 @@ Above 64 MiB:
 The source and the target need a session with each other, since blob transfer
 serves only peers it has one with. A small snapshot can go through the
 orchestrator. A large one without that session is refused with an error that
-says so.
+says so. The source also has to know the target's key, which it does if it
+opened the session: of a peer that connected to it, it does not. Identity
+transport has the same condition.
+
+While it writes, and while the target fetches, the orchestrator hears of it once
+a second (`SnapshotProgress`, *added in phase 2*). Otherwise its progress
+timeout would end every move of more than a minute.
 
 Both nodes need the `dataforts` feature and a directory for the chunks. A node
 without either announces 64 MiB.
@@ -130,6 +140,6 @@ tests of issues 180, 181, 202 and 203 of the failure-mode audit stay as they are
 ## Assumed, for the owner to correct
 
 - Until phase 5, a large daemon needs about its own size again in memory at each
-  end while it moves.
+  end while it moves: what `snapshot` returns, and what `restore` is given.
 - The default stays at 64 MiB.
 - Requiring `dataforts` and a directory on both nodes for a large move is fine.

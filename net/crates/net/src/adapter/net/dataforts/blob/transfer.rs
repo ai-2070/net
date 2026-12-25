@@ -339,7 +339,8 @@ pub struct TransferStatus {
 /// the requester-side pending map.
 pub struct BlobTransferEngine {
     mesh: Weak<MeshNode>,
-    adapter: Arc<MeshBlobAdapter>,
+    /// `None` on a node that only serves the chunks of daemons that move.
+    adapter: Option<Arc<MeshBlobAdapter>>,
     /// Shared with the engine this one replaced, if any (see
     /// [`Self::replacing`]).
     pending: Arc<DashMap<u64, PendingInbound>>,
@@ -423,7 +424,18 @@ impl BlobTransferEngine {
     pub fn new(mesh: &Arc<MeshNode>, adapter: Arc<MeshBlobAdapter>) -> Self {
         Self {
             mesh: Arc::downgrade(mesh),
-            adapter,
+            adapter: Some(adapter),
+            pending: Arc::new(DashMap::new()),
+            serving: Serving::new(),
+        }
+    }
+
+    /// An engine for a node that has no blobs. It can fetch, and serves the
+    /// chunks of daemons that move ([`MeshNode::moving_chunk`]).
+    pub(crate) fn without_blobs(mesh: Weak<MeshNode>) -> Self {
+        Self {
+            mesh,
+            adapter: None,
             pending: Arc::new(DashMap::new()),
             serving: Serving::new(),
         }
@@ -446,7 +458,7 @@ impl BlobTransferEngine {
     ) -> Self {
         Self {
             mesh: Arc::downgrade(mesh),
-            adapter,
+            adapter: Some(adapter),
             pending: Arc::clone(&previous.pending),
             serving: Arc::clone(&previous.serving),
         }
@@ -823,7 +835,7 @@ pub(crate) fn refuse_request(mesh: Arc<MeshNode>, requester: u64, stream_id: u64
 /// stream drains (below).
 async fn serve_chunk(
     mesh: Weak<MeshNode>,
-    adapter: Arc<MeshBlobAdapter>,
+    adapter: Option<Arc<MeshBlobAdapter>>,
     request: ServeRequest,
     stream_id: u64,
     hash: [u8; 32],
@@ -857,7 +869,19 @@ async fn serve_chunk(
     // node always answers from its own store — no recursion risk.
     let local = {
         let _read = request.serving.reads.acquire().await;
-        adapter.fetch_chunk(&hash).await
+        match (mesh.moving_chunk(&hash), adapter) {
+            // Encrypted for the node that it moves to.
+            (Some(path), _) => {
+                let read = tokio::task::spawn_blocking(move || std::fs::read(path)).await;
+                match read {
+                    Ok(Ok(bytes)) => Ok(Bytes::from(bytes)),
+                    Ok(Err(e)) => Err(BlobError::Backend(e.to_string())),
+                    Err(e) => Err(BlobError::Backend(e.to_string())),
+                }
+            }
+            (None, Some(adapter)) => adapter.fetch_chunk(&hash).await,
+            (None, None) => Err(BlobError::NotFound("transfer: no blobs here".into())),
+        }
     };
     match local {
         Ok(bytes) => {

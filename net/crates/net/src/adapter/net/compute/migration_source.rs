@@ -29,7 +29,6 @@ struct SourceMigrationState {
     /// orchestrator.
     orchestrator_node: u64,
     phase: MigrationPhase,
-    snapshot: Option<StateSnapshot>,
     /// How many events the daemon has processed since the snapshot.
     logged: Arc<AtomicUsize>,
     /// Those events, and the position of the last one, from the cutover on.
@@ -249,7 +248,6 @@ impl MigrationSourceHandler {
             target_node,
             orchestrator_node,
             phase: MigrationPhase::Snapshot,
-            snapshot: Some(snapshot.clone()),
             logged,
             final_events: Vec::new(),
             final_through: snapshot.through_seq,

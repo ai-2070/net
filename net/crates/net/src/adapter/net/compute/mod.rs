@@ -12,6 +12,7 @@ pub mod fork_group;
 pub mod group_coord;
 mod host;
 pub mod large_moves;
+pub(crate) mod large_snapshot;
 mod migration;
 pub mod migration_source;
 pub mod migration_target;
@@ -32,6 +33,7 @@ pub use fork_group::{ForkGroup, ForkGroupConfig, ForkInfo};
 pub use group_coord::{GroupCoordinator, GroupError, GroupHealth, MemberInfo};
 pub use host::DaemonHost;
 pub use large_moves::{LargeMoves, MigrationLimits, MAX_LARGE_SNAPSHOT_SIZE};
+pub use large_snapshot::SnapshotRef;
 pub use migration::{
     MigrationError, MigrationFailureReason, MigrationPhase, MigrationState, SUBPROTOCOL_MIGRATION,
 };

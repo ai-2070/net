@@ -1656,7 +1656,9 @@ impl DaemonRuntime {
         };
         let unexpected = match msgs.first() {
             Some(
-                MigrationMessage::TakeSnapshot { .. } | MigrationMessage::SnapshotReady { .. },
+                MigrationMessage::TakeSnapshot { .. }
+                | MigrationMessage::SnapshotReady { .. }
+                | MigrationMessage::SnapshotByRef { .. },
             ) => None,
             Some(other) => Some(format!(
                 "orchestrator returned unexpected initial migration message: {other:?}"

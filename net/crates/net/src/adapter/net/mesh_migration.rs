@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -24,7 +24,10 @@ use tokio::sync::Notify;
 use super::MeshNode;
 use crate::adapter::net::behavior::fold::capability::capability_tags_for;
 use crate::adapter::net::behavior::fold::{CapabilityFold, Fold};
-use crate::adapter::net::compute::large_moves::{limit_in_tag, MigrationNode};
+use crate::adapter::net::compute::large_moves::{
+    limit_in_tag, FetchOrder, MigrationNode, SNAPSHOT_REF_TAG,
+};
+use crate::adapter::net::compute::large_snapshot::{ChunkCipher, SnapshotRef};
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_BYTES};
 use crate::adapter::net::compute::{MigrationError, MigrationMessage, SUBPROTOCOL_MIGRATION};
 use crate::adapter::net::stream::{Reliability, StreamConfig, StreamError};
@@ -57,10 +60,30 @@ const MAX_LOOPBACK_HOPS: u8 = 32;
 
 /// One message waiting for the handler.
 struct Queued {
-    payload: Bytes,
+    work: Work,
     from_node: u64,
     /// How many times a message led to another to this node itself.
     hops: u8,
+}
+
+/// What the handler is given.
+enum Work {
+    Message(Bytes),
+    /// The snapshot with this list has been fetched, or could not be.
+    Fetched {
+        list_hash: [u8; 32],
+        chunks: Result<Vec<([u8; 32], u32)>, String>,
+    },
+}
+
+impl Work {
+    /// How much it counts for [`MAX_QUEUED_BYTES`].
+    fn len(&self) -> usize {
+        match self {
+            Self::Message(payload) => payload.len(),
+            Self::Fetched { .. } => 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -81,7 +104,7 @@ impl MigrationInbox {
     /// start the daemon's task.
     fn push(&self, daemon_origin: u64, message: Queued) -> bool {
         let mut queues = self.queues.lock();
-        let bytes = queues.bytes.saturating_add(message.payload.len());
+        let bytes = queues.bytes.saturating_add(message.work.len());
         if bytes > MAX_QUEUED_BYTES {
             drop(queues);
             tracing::warn!(
@@ -106,7 +129,7 @@ impl MigrationInbox {
         let mut queues = self.queues.lock();
         let next = queues.by_daemon.get_mut(&daemon_origin)?.pop_front();
         match &next {
-            Some(message) => queues.bytes -= message.payload.len(),
+            Some(message) => queues.bytes -= message.work.len(),
             None => {
                 queues.by_daemon.remove(&daemon_origin);
             }
@@ -320,10 +343,19 @@ fn queue(
     // Too short to name a daemon: the handler will say what is wrong with it.
     let daemon_origin = wire::daemon_origin(&payload).unwrap_or(0);
     let message = Queued {
-        payload,
+        work: Work::Message(payload),
         from_node,
         hops,
     };
+    queue_work(node, inbox, daemon_origin, message);
+}
+
+fn queue_work(
+    node: &Weak<MeshNode>,
+    inbox: &Arc<MigrationInbox>,
+    daemon_origin: u64,
+    message: Queued,
+) {
     if inbox.push(daemon_origin, message) {
         tokio::spawn(work(node.clone(), Arc::clone(inbox), daemon_origin));
     }
@@ -341,8 +373,11 @@ async fn work(node: Weak<MeshNode>, inbox: Arc<MigrationInbox>, daemon_origin: u
             continue;
         };
         let hops = message.hops;
-        let handled = tokio::task::spawn_blocking(move || {
-            handler.handle_message(&message.payload, message.from_node)
+        let handled = tokio::task::spawn_blocking(move || match message.work {
+            Work::Message(payload) => handler.handle_message(&payload, message.from_node),
+            Work::Fetched { list_hash, chunks } => {
+                handler.on_snapshot_fetched(daemon_origin, &list_hash, chunks)
+            }
         });
         match handled.await {
             Ok(Ok(answers)) => mesh.queue_migration(answers, hops + 1),
@@ -423,8 +458,13 @@ impl MeshNode {
     pub(super) fn attach_migration_handler(&self, handler: &MigrationSubprotocolHandler) {
         let large = handler.orchestrator().large_moves();
         large.attach(Arc::new(NodeLink {
+            node: Arc::clone(&self.self_weak),
             capabilities: Arc::clone(&self.capability_fold),
+            // `StaticSecret` wipes itself, and the key does not leave here.
+            private: x25519_dalek::StaticSecret::from(self.static_keypair.private),
         }));
+        #[cfg(feature = "dataforts")]
+        self.serve_moving_chunks();
         // Peers learn a larger limit from an announcement. One that was sent
         // before this does not have it.
         let node = self.self_weak.get().and_then(Weak::upgrade);
@@ -469,13 +509,213 @@ impl MeshNode {
 
 /// What the migration handler asks of the node.
 struct NodeLink {
+    /// Set once the node starts.
+    node: Arc<OnceLock<Weak<MeshNode>>>,
     capabilities: Arc<Fold<CapabilityFold>>,
+    private: x25519_dalek::StaticSecret,
+}
+
+impl NodeLink {
+    fn node(&self) -> Option<Arc<MeshNode>> {
+        self.node.get()?.upgrade()
+    }
 }
 
 impl MigrationNode for NodeLink {
     fn announced_snapshot_limit(&self, peer: u64) -> Option<u64> {
         let tags = capability_tags_for(&self.capabilities, peer);
         tags.iter().find_map(|tag| limit_in_tag(tag))
+    }
+
+    fn knows_snapshot_refs(&self, peer: u64) -> bool {
+        let tags = capability_tags_for(&self.capabilities, peer);
+        tags.iter().any(|tag| tag == SNAPSHOT_REF_TAG)
+    }
+
+    fn static_key_of(&self, peer: u64) -> Option<[u8; 32]> {
+        self.node()?.peer_static_x25519(peer)
+    }
+
+    fn has_session(&self, peer: u64) -> bool {
+        self.node()
+            .is_some_and(|node| node.peers.contains_key(&peer))
+    }
+
+    fn open_key(&self, snapshot: &SnapshotRef) -> Option<ChunkCipher> {
+        snapshot.open_key(&self.private)
+    }
+
+    #[cfg(feature = "dataforts")]
+    fn fetch(&self, order: FetchOrder) {
+        if let Some(node) = self.node.get() {
+            tokio::spawn(large::fetch(node.clone(), order));
+        }
+    }
+
+    /// Without the feature no limit over 64 MiB can be set, so nothing is
+    /// fetched.
+    #[cfg(not(feature = "dataforts"))]
+    fn fetch(&self, _order: FetchOrder) {}
+
+    fn send(&self, dest_node: u64, payload: Vec<u8>) {
+        if let Some(node) = self.node() {
+            node.queue_migration(vec![OutboundMigrationMessage { dest_node, payload }], 0);
+        }
+    }
+}
+
+/// Fetching large snapshots.
+#[cfg(feature = "dataforts")]
+mod large {
+    use std::io;
+    use std::time::Instant;
+
+    use futures::stream::{self, StreamExt};
+
+    use super::*;
+    use crate::adapter::net::compute::large_moves::PROGRESS_INTERVAL;
+    use crate::adapter::net::compute::large_snapshot::chunk_path;
+    use crate::adapter::net::dataforts::blob::fetch::fetch_chunk_with_retry;
+    use crate::adapter::net::dataforts::blob::transfer::BlobTransferEngine;
+    use crate::adapter::net::dataforts::blob::MAX_BLOB_CHUNKS_IN_FLIGHT;
+
+    /// How many times a chunk is asked for before the move fails. A session
+    /// may be replaced under a transfer that lasts minutes. The migration's
+    /// own timeout ends one that gets nowhere.
+    const ATTEMPTS: u32 = 5;
+    const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+    impl MeshNode {
+        /// Have the blob transfer serve the chunks of daemons that move, also
+        /// on a node that has no blobs.
+        pub(in super::super) fn serve_moving_chunks(&self) {
+            let moves = {
+                let handler = self.migration_handler.load();
+                handler
+                    .as_ref()
+                    .is_some_and(|h| h.orchestrator().large_moves().limits().chunk_dir.is_some())
+            };
+            let Some(node) = self.self_weak.get().filter(|_| moves) else {
+                return;
+            };
+            let mut engine = self.blob_transfer_engine.write();
+            if engine.is_none() {
+                *engine = Some(Arc::new(BlobTransferEngine::without_blobs(node.clone())));
+            }
+        }
+
+        /// The chunk with this hash, if it is part of a daemon on its way from
+        /// here.
+        pub(crate) fn moving_chunk(&self, hash: &[u8; 32]) -> Option<std::path::PathBuf> {
+            let handler = self.migration_handler.load();
+            let large = handler.as_ref()?.orchestrator().large_moves();
+            large.served_chunk(hash)
+        }
+    }
+
+    /// Fetch a snapshot, and give the handler the list of its chunks.
+    pub(super) async fn fetch(node: Weak<MeshNode>, order: FetchOrder) {
+        let chunks = tokio::select! {
+            biased;
+            _ = order.stop.notified() => return,
+            chunks = fetch_all(&node, &order) => chunks,
+        };
+        let Some(mesh) = node.upgrade() else {
+            return;
+        };
+        let work = Queued {
+            work: Work::Fetched {
+                list_hash: order.snapshot.list_hash,
+                chunks,
+            },
+            from_node: mesh.node_id,
+            hops: 0,
+        };
+        queue_work(&node, &mesh.migration_inbox, order.daemon_origin, work);
+    }
+
+    async fn fetch_all(
+        node: &Weak<MeshNode>,
+        order: &FetchOrder,
+    ) -> Result<Vec<([u8; 32], u32)>, String> {
+        let snapshot = &order.snapshot;
+        let failed = |e: io::Error| format!("the snapshot could not be stored: {e}");
+        let dir = order.dir.clone();
+        blocking(move || std::fs::create_dir_all(dir))
+            .await
+            .map_err(failed)?;
+        let list = fetch_chunk(node, order, snapshot.list_hash, snapshot.list_len()).await?;
+        let chunks = snapshot
+            .read_list(&order.cipher, &list)
+            .map_err(|e| e.to_string())?;
+
+        let mut done = 0;
+        let mut told = Instant::now();
+        let mut arriving = stream::iter(chunks.clone())
+            .map(|(hash, len)| async move {
+                let chunk = fetch_chunk(node, order, hash, u64::from(len)).await?;
+                let path = chunk_path(&order.dir, &hash);
+                blocking(move || std::fs::write(path, chunk))
+                    .await
+                    .map_err(|e| format!("the snapshot could not be stored: {e}"))?;
+                Ok::<_, String>(u64::from(len))
+            })
+            .buffer_unordered(MAX_BLOB_CHUNKS_IN_FLIGHT);
+        while let Some(len) = arriving.next().await {
+            done += len?;
+            if told.elapsed() >= PROGRESS_INTERVAL {
+                told = Instant::now();
+                tell(node, order, done);
+            }
+        }
+        // The restore that follows may take a while.
+        tell(node, order, done);
+        Ok(chunks)
+    }
+
+    fn tell(node: &Weak<MeshNode>, order: &FetchOrder, done: u64) {
+        let message = MigrationMessage::SnapshotProgress {
+            daemon_origin: order.daemon_origin,
+            done,
+        };
+        if let (Some(node), Ok(payload)) = (node.upgrade(), wire::encode(&message)) {
+            let dest_node = order.orchestrator_node;
+            node.queue_migration(vec![OutboundMigrationMessage { dest_node, payload }], 0);
+        }
+    }
+
+    /// One chunk from the source, which hashes to `hash`.
+    async fn fetch_chunk(
+        node: &Weak<MeshNode>,
+        order: &FetchOrder,
+        hash: [u8; 32],
+        len: u64,
+    ) -> Result<Bytes, String> {
+        let mut attempt = 1;
+        loop {
+            let Some(mesh) = node.upgrade() else {
+                return Err("the node has stopped".into());
+            };
+            let source = order.snapshot.source_node;
+            let e = match fetch_chunk_with_retry(&mesh, source, hash, Some(len)).await {
+                Ok(chunk) => return Ok(chunk),
+                Err(e) => e,
+            };
+            drop(mesh);
+            if attempt == ATTEMPTS {
+                return Err(format!("a chunk of the snapshot could not be fetched: {e}"));
+            }
+            attempt += 1;
+            tokio::time::sleep(RETRY_AFTER).await;
+        }
+    }
+
+    async fn blocking<T: Send + 'static>(
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        tokio::task::spawn_blocking(work)
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e)))
     }
 }
 
@@ -485,7 +725,7 @@ mod tests {
 
     fn message(payload: &'static [u8], from_node: u64) -> Queued {
         Queued {
-            payload: Bytes::from_static(payload),
+            work: Work::Message(Bytes::from_static(payload)),
             from_node,
             hops: 0,
         }
@@ -500,7 +740,12 @@ mod tests {
             inbox.push(2, message(b"c", 12)),
             "another daemon's does not"
         );
-        let next = |daemon| inbox.next(daemon).map(|m| (m.payload, m.from_node));
+        let next = |daemon| {
+            inbox.next(daemon).map(|m| match m.work {
+                Work::Message(payload) => (payload, m.from_node),
+                Work::Fetched { .. } => panic!("nothing was fetched"),
+            })
+        };
         assert_eq!(next(1), Some((Bytes::from_static(b"a"), 10)));
         assert_eq!(next(1), Some((Bytes::from_static(b"b"), 11)));
         // The task has not ended yet, so it will see this one.
@@ -586,7 +831,7 @@ mod tests {
     fn what_waits_is_bounded() {
         let inbox = MigrationInbox::default();
         let big = |from_node| Queued {
-            payload: Bytes::from(vec![0; MAX_QUEUED_BYTES / 2]),
+            work: Work::Message(Bytes::from(vec![0; MAX_QUEUED_BYTES / 2])),
             from_node,
             hops: 0,
         };
@@ -643,6 +888,8 @@ mod network_tests {
         mesh: Arc<MeshNode>,
         daemons: Arc<DaemonRegistry>,
         orchestrator: Arc<MigrationOrchestrator>,
+        /// Where it keeps the chunks of large snapshots.
+        dir: tempfile::TempDir,
     }
 
     fn state(len: usize) -> Bytes {
@@ -652,6 +899,21 @@ mod network_tests {
     /// `N` connected nodes. The first has a daemon with `len` bytes of state
     /// and every other can restore it.
     async fn peers<const N: usize>(len: usize, announce: bool) -> ([Peer; N], u64) {
+        connected(len, announce, None).await
+    }
+
+    /// Peers that accept daemons of up to 4 GiB, and move those of more than
+    /// `large_from` bytes the way of a large one.
+    #[cfg(feature = "dataforts")]
+    async fn large_peers<const N: usize>(len: usize, large_from: u64) -> ([Peer; N], u64) {
+        connected(len, true, Some(large_from)).await
+    }
+
+    async fn connected<const N: usize>(
+        len: usize,
+        announce: bool,
+        large_from: Option<u64>,
+    ) -> ([Peer; N], u64) {
         let keypair = EntityKeypair::generate();
         let origin = keypair.origin_hash();
         let mut peers = Vec::new();
@@ -674,6 +936,15 @@ mod network_tests {
             let source = Arc::new(MigrationSourceHandler::new(daemons.clone()));
             let orchestrator = MigrationOrchestrator::new(daemons.clone(), mesh.node_id());
             let orchestrator = Arc::new(orchestrator.with_source_handler(source.clone()));
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(from) = large_from {
+                let large = orchestrator.large_moves();
+                let limits = crate::adapter::net::compute::MigrationLimits::new()
+                    .with_max_snapshot_bytes(crate::adapter::net::compute::MAX_LARGE_SNAPSHOT_SIZE)
+                    .with_chunk_dir(dir.path());
+                large.set_limits(limits).unwrap();
+                large.large_from.store(from, Ordering::Relaxed);
+            }
             let target = MigrationTargetHandler::new_with_factories(daemons.clone(), factories);
             let hooks = MigrationHandlerHooks {
                 orchestrator_policy: MigrationOrchestratorPolicy::AnyAdmittedPeer,
@@ -690,6 +961,7 @@ mod network_tests {
                 mesh,
                 daemons,
                 orchestrator,
+                dir,
             });
         }
         for (i, a) in peers.iter().enumerate() {
@@ -784,7 +1056,9 @@ mod network_tests {
         use crate::adapter::net::compute::MigrationLimits;
         let ([a, b], _) = peers::<2>(1, true).await;
         let link = NodeLink {
+            node: Arc::clone(&a.mesh.self_weak),
             capabilities: Arc::clone(&a.mesh.capability_fold),
+            private: x25519_dalek::StaticSecret::from([1; 32]),
         };
         let announced = || link.announced_snapshot_limit(b.mesh.node_id());
         assert_eq!(announced(), None, "the default says nothing");
@@ -884,6 +1158,115 @@ mod network_tests {
         })
         .await;
         assert_eq!((open(&a, to_b), open(&b, to_a)), (1, 1));
+    }
+
+    #[cfg(feature = "dataforts")]
+    impl Peer {
+        /// The chunks it has on disk.
+        fn chunks(&self) -> usize {
+            let count = |dir: std::path::PathBuf| match std::fs::read_dir(dir) {
+                Ok(entries) => entries.count(),
+                Err(_) => 0,
+            };
+            let moves = ["out", "in"].map(|kind| self.dir.path().join(kind));
+            let dirs = moves.iter().filter_map(|dir| std::fs::read_dir(dir).ok());
+            dirs.flatten().map(|dir| count(dir.unwrap().path())).sum()
+        }
+
+        fn drives(&self, origin: u64) -> bool {
+            self.orchestrator.is_migrating(origin)
+        }
+    }
+
+    /// Move a daemon that counts as large, driven by each kind of node.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_large_daemon_moves_by_reference() {
+        let len = 9 << 20;
+        for driver in 0..3 {
+            let (peers, origin) = large_peers::<3>(len, 1 << 20).await;
+            let [a, b, _] = &peers;
+            let driver = &peers[driver];
+            driver.migrate(origin, a, b).await;
+            until("the migration", || !driver.drives(origin)).await;
+            assert!(b.state(origin) == Some(state(len)), "the state is whole");
+            assert!(!a.daemons.contains(origin));
+            until("the chunks to go", || a.chunks() + b.chunks() == 0).await;
+        }
+    }
+
+    /// Somebody else who knows a hash gets the chunk, and it says nothing.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_that_knows_a_hash_reads_only_ciphertext() {
+        let len = 5 << 20;
+        let ([a, b, c], origin) = large_peers::<3>(len, 1 << 20).await;
+        let (source, target) = (a.mesh.node_id(), b.mesh.node_id());
+        // Begun, and not sent.
+        let messages = a.orchestrator.start_migration(origin, source, target);
+        let messages = messages.unwrap();
+        let [MigrationMessage::SnapshotByRef { snapshot, .. }] = &messages[..] else {
+            panic!("{} messages", messages.len());
+        };
+        // Its list, which c has no key for, and by that no chunk either.
+        let list = c.mesh.transfer_fetch_chunk(source, snapshot.list_hash);
+        assert_eq!(list.await.unwrap().len() as u64, snapshot.list_len());
+        assert!(snapshot
+            .open_key(&x25519_dalek::StaticSecret::from(
+                c.mesh.static_keypair.private
+            ))
+            .is_none());
+        let private = x25519_dalek::StaticSecret::from(b.mesh.static_keypair.private);
+        assert!(snapshot.open_key(&private).is_some());
+    }
+
+    /// The source loses a chunk: the move fails, and the daemon goes on there.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_large_daemon_stays_if_its_snapshot_cannot_be_fetched() {
+        let len = 9 << 20;
+        let ([a, b], origin) = large_peers::<2>(len, 1 << 20).await;
+        let (source, target) = (a.mesh.node_id(), b.mesh.node_id());
+        let first = a.orchestrator.start_migration(origin, source, target);
+        let first = first.unwrap();
+        let out = std::fs::read_dir(a.dir.path().join("out")).unwrap().next();
+        let largest = std::fs::read_dir(out.unwrap().unwrap().path())
+            .unwrap()
+            .map(|file| file.unwrap())
+            .max_by_key(|file| file.metadata().unwrap().len());
+        std::fs::remove_file(largest.unwrap().path()).unwrap();
+        a.mesh
+            .send_migration_message(target, &first[0])
+            .await
+            .unwrap();
+        until("the failure", || !a.drives(origin)).await;
+        assert!(a.state(origin) == Some(state(len)));
+        assert!(!b.daemons.contains(origin));
+        until("the chunks to go", || a.chunks() + b.chunks() == 0).await;
+    }
+
+    /// The real sizes, in megabytes: 200 by default, or what is in
+    /// `NET_TEST_LARGE_MOVE_MIB`.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "writes the state to disk twice, encrypted"]
+    async fn a_really_large_daemon_moves() {
+        let mib = std::env::var("NET_TEST_LARGE_MOVE_MIB");
+        let mib: usize = mib.map_or(200, |mib| mib.parse().unwrap());
+        let len = (mib << 20) - 1024;
+        let ([a, b], origin) = large_peers::<2>(len, 64 << 20).await;
+        let before = a.state(origin).unwrap();
+        let started = Instant::now();
+        a.migrate(origin, &a, &b).await;
+        println!("{mib} MiB written after {:?}", started.elapsed());
+        while a.drives(origin) {
+            assert!(started.elapsed() < Duration::from_secs(3600));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("{mib} MiB moved after {:?}", started.elapsed());
+        assert!(b.state(origin) == Some(before), "the state is whole");
+        assert!(!a.daemons.contains(origin));
+        until("the chunks to go", || a.chunks() + b.chunks() == 0).await;
     }
 
     /// How long a snapshot takes, for the plan.

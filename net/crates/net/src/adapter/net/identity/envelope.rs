@@ -92,10 +92,11 @@ pub const IDENTITY_ENVELOPE_VERSION: u8 = 1;
 /// leading version byte.
 pub const IDENTITY_ENVELOPE_SIZE: usize = 1 + 32 + 80 + 32 + 64;
 
-/// Domain separator for the sealed-box AEAD key derivation.
-const KDF_DOMAIN_KEY: &[u8] = b"net-identity-envelope";
-/// Domain separator for nonce derivation.
-const KDF_DOMAIN_NONCE: &[u8] = b"net-identity-nonce";
+/// How the envelope seals the daemon's seed.
+const SEED_SEAL: SecretSeal = SecretSeal {
+    key_domain: b"net-identity-envelope",
+    nonce_domain: b"net-identity-nonce",
+};
 
 /// The ed25519 seed is 32 bytes; the sealed payload is the seed
 /// plus the AEAD's 16-byte Poly1305 tag plus a 32-byte ephemeral
@@ -228,30 +229,6 @@ impl IdentityEnvelope {
             .map_err(EnvelopeError::from)?
             .to_owned();
 
-        // Ephemeral X25519 keypair. `StaticSecret` is zeroize-on-drop,
-        // so `eph_sk` is wiped as soon as the function returns.
-        //
-        // Aborts on `getrandom` failure rather than
-        // panic-unwinding through the FFI boundary; same
-        // rationale as `EntityKeypair::generate`. A predictable
-        // X25519 ephemeral secret defeats the envelope's forward
-        // secrecy, so termination is the only safe response.
-        let mut rng_bytes = [0u8; 32];
-        if let Err(e) = getrandom::fill(&mut rng_bytes) {
-            eprintln!(
-                "FATAL: IdentityEnvelope::seal getrandom failure ({e:?}); aborting to avoid weak X25519 ephemeral"
-            );
-            std::process::abort();
-        }
-        let eph_sk = X25519Secret::from(rng_bytes);
-        volatile_zero(&mut rng_bytes);
-        let eph_pk = X25519Pub::from(&eph_sk);
-        let target_pk = X25519Pub::from(target_static_pub);
-
-        let shared = eph_sk.diffie_hellman(&target_pk);
-        let mut key = derive_key(shared.as_bytes(), KDF_DOMAIN_KEY);
-        let nonce = derive_nonce(eph_pk.as_bytes(), &target_static_pub);
-
         // Bind `chain_link` to the AEAD via AAD so a tampered link
         // breaks BOTH the attestation signature (already covered)
         // AND the AEAD tag. With `aad: &[]` the chain_link would
@@ -259,32 +236,14 @@ impl IdentityEnvelope {
         // swap the on-the-wire chain_link for a different one (and
         // re-attest) wouldn't also break the AEAD, narrowing the
         // verification surface.
-        let aad_bytes = chain_link.to_bytes();
-        let aead = XChaCha20Poly1305::new((&key).into());
-        let ciphertext = aead
-            .encrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: &seed,
-                    aad: &aad_bytes,
-                },
-            )
-            .expect("XChaCha20Poly1305 encrypt with fresh key+nonce cannot fail on 32-byte msg");
-        debug_assert_eq!(ciphertext.len(), SEED_LEN + TAG_LEN);
+        let sealed_seed = SEED_SEAL.seal(&target_static_pub, &seed, &chain_link.to_bytes());
 
         // Wipe the local copy of the seed — the AEAD has already
         // consumed it, and we hold the ciphertext only from here on.
         // The source keypair retains its own seed inside
         // `EntityKeypair`; this wipe is about the short-lived `to_owned`
-        // copy we made for the `Payload.msg`.
+        // copy we made for the seal.
         volatile_zero(&mut seed);
-        // Derived AEAD key: also a function of a secret (the shared
-        // DH output). Scrub so the stack frame doesn't retain it.
-        volatile_zero(&mut key);
-
-        let mut sealed_seed = [0u8; 80];
-        sealed_seed[..EPH_PK_LEN].copy_from_slice(eph_pk.as_bytes());
-        sealed_seed[EPH_PK_LEN..].copy_from_slice(&ciphertext);
 
         let transcript = attestation_transcript(&target_static_pub, chain_link);
         let sig = source_kp
@@ -370,16 +329,7 @@ impl IdentityEnvelope {
         }
 
         // Step 3: seal_open.
-        let (eph_pk_bytes, ct) = self.sealed_seed.split_at(EPH_PK_LEN);
-        #[expect(
-            clippy::unwrap_used,
-            reason = "split_at(EPH_PK_LEN) where EPH_PK_LEN == 32; <[u8; 32]>::try_from(&[u8] of length 32) is infallible"
-        )]
-        let eph_pk = X25519Pub::from(<[u8; 32]>::try_from(eph_pk_bytes).unwrap());
-        let shared = target_static_priv.diffie_hellman(&eph_pk);
-        let mut key = derive_key(shared.as_bytes(), KDF_DOMAIN_KEY);
-        let nonce = derive_nonce(eph_pk.as_bytes(), &self.target_static_pub);
-
+        //
         // AAD must match what `seal` used so the AEAD tag binds
         // the chain_link to the ciphertext. A tampered link will
         // fail the signature check above AND the AEAD tag here.
@@ -393,40 +343,13 @@ impl IdentityEnvelope {
         // are rejected at `from_bytes`'s version check, so by the
         // time we reach this AEAD attempt, the AAD is known
         // unambiguous.
-        let aad = chain_link.to_bytes();
-        let aead = XChaCha20Poly1305::new((&key).into());
-        let mut seed_vec = match aead.decrypt((&nonce).into(), Payload { msg: ct, aad: &aad }) {
-            Ok(v) => v,
-            Err(_) => {
-                // Scrub the derived AEAD `key` BEFORE returning
-                // Err so the key (a function of the shared DH
-                // output — sensitive material) doesn't sit on
-                // the stack until natural drop. `[u8; 32]`'s
-                // default Drop does NOT zeroize, so an early
-                // return via `?` would leak it.
-                volatile_zero(&mut key);
-                return Err(EnvelopeError::SealOpenFailed);
-            }
-        };
-        if seed_vec.len() != SEED_LEN {
-            // Even on a length-mismatch error, scrub the buffer
-            // before dropping — it holds (partial) decrypted secret
-            // material regardless of length.
-            volatile_zero(&mut seed_vec);
-            volatile_zero(&mut key);
-            return Err(EnvelopeError::SealOpenFailed);
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&seed_vec);
-        // AEAD returned an owned `Vec<u8>` holding the decrypted seed.
-        // Its `Drop` does NOT zeroize — `alloc::Vec` frees the backing
-        // storage without scrubbing, so a later allocation could
-        // observe the seed bytes in reused heap memory. Wipe through
-        // a volatile write before drop runs. Length-only wipe is
-        // enough because XChaCha20Poly1305::decrypt returns a tight
-        // Vec (len == capacity == SEED_LEN on the happy path we
-        // validated above).
-        volatile_zero(&mut seed_vec);
+        let mut seed = SEED_SEAL
+            .open(
+                target_static_priv,
+                &self.sealed_seed,
+                &chain_link.to_bytes(),
+            )
+            .ok_or(EnvelopeError::SealOpenFailed)?;
 
         // The derived ed25519 public key MUST match `signer_pub` —
         // otherwise the sender sealed a seed that doesn't correspond
@@ -436,7 +359,6 @@ impl IdentityEnvelope {
         // this before the signer_pub check so an early-return on
         // mismatch doesn't leave secret material on the stack.
         volatile_zero(&mut seed);
-        volatile_zero(&mut key);
         if kp.entity_id().as_bytes() != &self.signer_pub {
             return Err(EnvelopeError::InvalidAttestation);
         }
@@ -514,6 +436,94 @@ fn attestation_transcript(
     out
 }
 
+/// Seals a 32-byte secret to a node's X25519 key: the sealed-box construction
+/// in the module docs. Each use has domain separators of its own.
+pub(crate) struct SecretSeal {
+    /// Domain separator for the AEAD key derivation, at most 32 bytes.
+    pub key_domain: &'static [u8],
+    /// Domain separator for nonce derivation, at most 32 bytes.
+    pub nonce_domain: &'static [u8],
+}
+
+impl SecretSeal {
+    /// `ephemeral_pk (32) || ciphertext and tag (48)`.
+    #[expect(
+        clippy::expect_used,
+        reason = "XChaCha20Poly1305 with a freshly-derived key+nonce cannot fail on a 32-byte msg"
+    )]
+    pub(crate) fn seal(
+        &self,
+        target_static_pub: &[u8; 32],
+        secret: &[u8; 32],
+        aad: &[u8],
+    ) -> [u8; 80] {
+        // Ephemeral X25519 keypair. `StaticSecret` is zeroize-on-drop,
+        // so `eph_sk` is wiped as soon as the function returns.
+        //
+        // Aborts on `getrandom` failure rather than
+        // panic-unwinding through the FFI boundary; same
+        // rationale as `EntityKeypair::generate`. A predictable
+        // X25519 ephemeral secret defeats the envelope's forward
+        // secrecy, so termination is the only safe response.
+        let mut rng_bytes = [0u8; 32];
+        if let Err(e) = getrandom::fill(&mut rng_bytes) {
+            eprintln!(
+                "FATAL: sealing a secret: getrandom failure ({e:?}); aborting to avoid weak X25519 ephemeral"
+            );
+            std::process::abort();
+        }
+        let eph_sk = X25519Secret::from(rng_bytes);
+        volatile_zero(&mut rng_bytes);
+        let eph_pk = X25519Pub::from(&eph_sk);
+        let shared = eph_sk.diffie_hellman(&X25519Pub::from(*target_static_pub));
+        let mut key = derive_key(shared.as_bytes(), self.key_domain);
+        let nonce = derive_nonce(eph_pk.as_bytes(), target_static_pub, self.nonce_domain);
+
+        let aead = XChaCha20Poly1305::new((&key).into());
+        let ciphertext = aead
+            .encrypt((&nonce).into(), Payload { msg: secret, aad })
+            .expect("XChaCha20Poly1305 encrypt with fresh key+nonce cannot fail on 32-byte msg");
+        debug_assert_eq!(ciphertext.len(), SEED_LEN + TAG_LEN);
+        // Derived AEAD key: also a function of a secret (the shared
+        // DH output). Scrub so the stack frame doesn't retain it.
+        volatile_zero(&mut key);
+
+        let mut sealed = [0u8; 80];
+        sealed[..EPH_PK_LEN].copy_from_slice(eph_pk.as_bytes());
+        sealed[EPH_PK_LEN..].copy_from_slice(&ciphertext);
+        sealed
+    }
+
+    /// What [`Self::seal`] sealed, if it was to this key and with this `aad`.
+    /// The caller wipes it.
+    pub(crate) fn open(
+        &self,
+        target_static_priv: &X25519Secret,
+        sealed: &[u8; 80],
+        aad: &[u8],
+    ) -> Option<[u8; 32]> {
+        let (eph_pk, ct) = sealed.split_first_chunk::<EPH_PK_LEN>()?;
+        let shared = target_static_priv.diffie_hellman(&X25519Pub::from(*eph_pk));
+        let mut key = derive_key(shared.as_bytes(), self.key_domain);
+        let target_static_pub = X25519Pub::from(target_static_priv);
+        let nonce = derive_nonce(eph_pk, target_static_pub.as_bytes(), self.nonce_domain);
+        let aead = XChaCha20Poly1305::new((&key).into());
+        let opened = aead.decrypt((&nonce).into(), Payload { msg: ct, aad });
+        // Scrub the derived AEAD `key` on every way out: `[u8; 32]`'s
+        // default Drop does NOT zeroize.
+        volatile_zero(&mut key);
+        let mut opened = opened.ok()?;
+        let secret = <[u8; SEED_LEN]>::try_from(&opened[..]).ok();
+        // The AEAD returned an owned `Vec<u8>` holding the secret.
+        // Its `Drop` does NOT zeroize — `alloc::Vec` frees the backing
+        // storage without scrubbing, so a later allocation could
+        // observe the bytes in reused heap memory. Length-only wipe is
+        // enough because XChaCha20Poly1305::decrypt returns a tight Vec.
+        volatile_zero(&mut opened);
+        secret
+    }
+}
+
 /// Domain-separated key derivation. We already use BLAKE2s-MAC
 /// elsewhere in the identity layer (for `origin_hash` / `node_id`);
 /// reusing it keeps the primitive surface minimal.
@@ -541,7 +551,7 @@ fn derive_key(shared: &[u8; 32], label: &[u8]) -> [u8; 32] {
 /// AEAD returns a tight buffer on the happy path, so this is
 /// sufficient; callers that know the Vec has excess capacity should
 /// truncate first or use a different primitive.
-fn volatile_zero(buf: &mut [u8]) {
+pub(crate) fn volatile_zero(buf: &mut [u8]) {
     for byte in buf.iter_mut() {
         // SAFETY: `byte` is a valid mutable reference for the
         // lifetime of this call, which is all `write_volatile` needs.
@@ -554,10 +564,10 @@ fn volatile_zero(buf: &mut [u8]) {
 /// XChaCha nonce.
 #[expect(
     clippy::expect_used,
-    reason = "Blake2sMac::new_from_slice rejects only keys longer than 32 bytes; KDF_DOMAIN_NONCE is a short compile-time-constant label"
+    reason = "Blake2sMac::new_from_slice rejects only keys longer than 32 bytes; the labels are short compile-time constants"
 )]
-fn derive_nonce(eph_pk: &[u8; 32], target_pk: &[u8; 32]) -> [u8; 24] {
-    let mut mac = <Blake2sMac<U32> as KeyInit>::new_from_slice(KDF_DOMAIN_NONCE)
+fn derive_nonce(eph_pk: &[u8; 32], target_pk: &[u8; 32], label: &[u8]) -> [u8; 24] {
+    let mut mac = <Blake2sMac<U32> as KeyInit>::new_from_slice(label)
         .expect("BLAKE2s accepts variable-length keys");
     Mac::update(&mut mac, eph_pk);
     Mac::update(&mut mac, target_pk);

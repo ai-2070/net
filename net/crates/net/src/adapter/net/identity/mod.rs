@@ -15,6 +15,7 @@ pub use entity::{EntityError, EntityId, EntityKeypair};
 pub use envelope::{
     EnvelopeError, IdentityEnvelope, IDENTITY_ENVELOPE_SIZE, IDENTITY_ENVELOPE_VERSION,
 };
+pub(crate) use envelope::{volatile_zero, SecretSeal};
 pub use origin::OriginStamp;
 pub use proof::{
     decode as decode_identity_proof, encode as encode_identity_proof, proof_transcript,
