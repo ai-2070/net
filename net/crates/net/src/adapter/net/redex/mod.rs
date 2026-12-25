@@ -31,6 +31,7 @@ mod index;
 mod manager;
 mod ordered;
 mod replication;
+mod replication_batch;
 mod replication_budget;
 mod replication_catchup;
 mod replication_config;

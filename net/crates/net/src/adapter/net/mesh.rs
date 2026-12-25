@@ -53305,6 +53305,28 @@ impl MeshNode {
                 protocol::MAX_EVENT_SIZE,
             )));
         }
+        let events = vec![Bytes::copy_from_slice(payload)];
+        self.send_subprotocol_events_to_node(node_id, subprotocol_id, events)
+            .await
+    }
+
+    /// [`Self::send_subprotocol_to_node`] for several messages in one packet,
+    /// each an event frame of its own. For a subprotocol whose receiver reads
+    /// every event of a packet.
+    pub(crate) async fn send_subprotocol_events_to_node(
+        &self,
+        node_id: u64,
+        subprotocol_id: u16,
+        events: Vec<Bytes>,
+    ) -> Result<(), AdapterError> {
+        let size = EventFrame::calculate_size(&events);
+        if size > protocol::MAX_PAYLOAD_SIZE {
+            return Err(AdapterError::Fatal(format!(
+                "subprotocol {subprotocol_id:#06x}: {} events of {size} bytes do not fit one \
+                 packet",
+                events.len(),
+            )));
+        }
         // Snapshot the address + session and RELEASE the shard guard before
         // the send below awaits. `DashMap::get` hands back a per-shard read
         // guard, and this function is the one `peers` reader that used to
@@ -53346,7 +53368,6 @@ impl MeshNode {
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
 
-        let events = vec![Bytes::copy_from_slice(payload)];
         // N1: the receiver charges this frame's wire bytes to the
         // stream's credit ledger when it accounts the subprotocol, so
         // this producer debits them. Pre-fix a control frame sharing
