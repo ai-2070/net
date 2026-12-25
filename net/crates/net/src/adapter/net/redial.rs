@@ -762,7 +762,8 @@ impl MeshNode {
     /// [`Self::keep_attached_via`]).
     ///
     /// A kept peer is redialed whenever its session is missing, goes quiet
-    /// for three heartbeat intervals, is suspected by the failure detector,
+    /// for three heartbeat intervals (on a node with sensing, about two
+    /// seconds), is suspected by the failure detector,
     /// or a newer capability era from it arrives through a third party (its
     /// process was replaced) and its session no longer answers a probe.
     pub fn keep_attached(&self, node_id: u64) -> bool {

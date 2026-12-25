@@ -119,9 +119,10 @@ const RETRANSMIT_TICK: Duration = Duration::from_millis(25);
 #[cfg(feature = "cortex")]
 const RPC_PENDING_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// How long a peer that owes us a reply may say nothing before it is asked
-/// whether it is there ([`MeshNode::ask_quiet_providers`]), and how often it
-/// is asked again.
+/// How long a peer that owes us a reply, or that is kept attached, may say
+/// nothing before it is asked
+/// whether it is there ([`MeshNode::ask_quiet_peers`]), and how often it
+/// is asked again while a call waits. Without a call, once a second.
 #[cfg(feature = "cortex")]
 const RPC_QUIET_BEFORE_ASKING: Duration = Duration::from_secs(1);
 #[cfg(feature = "cortex")]
@@ -39410,7 +39411,7 @@ impl MeshNode {
                         .is_some_and(|peer| peer.session.heard_within(quiet_after))
                 });
                 if let Some(node) = self_weak.get().and_then(std::sync::Weak::upgrade) {
-                    node.ask_quiet_providers(&mut asked);
+                    node.ask_quiet_peers(&mut asked);
                     // Silent may mean restarted: find out, and dial it again.
                     node.redial
                         .wake_for_silent(&mut silent, |peer| node.peer_is_silent(peer));
@@ -39419,26 +39420,30 @@ impl MeshNode {
         })
     }
 
-    /// Probe each peer that a call is waiting on and that has gone quiet, so
-    /// [`Self::peer_is_silent`] learns of a host that vanished with the request
-    /// already delivered: nothing is resent then, and nothing else would tell.
+    /// Probe each peer that a call is waiting on, or that is kept attached, and
+    /// that has gone quiet. [`Self::peer_is_silent`] then learns of a host that
+    /// vanished with the request already delivered: nothing is resent then, and
+    /// nothing else would tell. A kept peer that restarted is dialed again
+    /// within seconds, not after three missed heartbeats.
     ///
     /// Only peers that answered a round-trip probe before are asked. A browser
     /// peer never does, and must not look dead for it.
     #[cfg(feature = "cortex")]
-    fn ask_quiet_providers(self: &Arc<Self>, asked: &mut HashMap<u64, std::time::Instant>) {
+    fn ask_quiet_peers(self: &Arc<Self>, asked: &mut HashMap<u64, std::time::Instant>) {
         let mut waiting_on = self.rpc_client_pending.called_nodes();
         // The first call to a provider subscribes to its replies before it is
         // pending, which can hang on a dead host just as well.
         waiting_on.extend(self.org_call_in_flight.iter().map(|entry| *entry.key()));
-        asked.retain(|peer, _| waiting_on.contains(peer));
-        for peer in waiting_on {
+        let kept = self.redial.kept_peers();
+        asked.retain(|peer, _| waiting_on.contains(peer) || kept.contains(peer));
+        let kept = kept.into_iter().filter(|peer| !waiting_on.contains(peer));
+        let kept = kept.map(|peer| (peer, RPC_QUIET_BEFORE_ASKING));
+        let waiting_on = waiting_on.iter().map(|peer| (*peer, RPC_ASK_AGAIN));
+        for (peer, ask_again) in waiting_on.chain(kept).collect::<Vec<_>>() {
             let answers_in_time = self
                 .direct_round_trip(peer)
                 .is_some_and(|round_trip| 2 * round_trip < net_wire::session::SILENT_AFTER);
-            let asked_lately = asked
-                .get(&peer)
-                .is_some_and(|at| at.elapsed() < RPC_ASK_AGAIN);
+            let asked_lately = asked.get(&peer).is_some_and(|at| at.elapsed() < ask_again);
             if !answers_in_time || asked_lately {
                 continue;
             }

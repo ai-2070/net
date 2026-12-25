@@ -1018,8 +1018,8 @@ impl Mesh {
     }
 
     /// Keep `node_id` attached: redial it whenever its session is missing,
-    /// goes quiet for three heartbeat intervals, is suspected by the failure
-    /// detector, or a newer capability era from it shows its process was
+    /// goes quiet for three heartbeat intervals (with sensing, about two
+    /// seconds), is suspected by the failure detector, or a newer capability era from it shows its process was
     /// replaced and its session no longer answers. Uses the address and key
     /// of the session this node last opened to it; returns `false` when this
     /// node never dialed it (the handshake needs the peer's Noise key — see
