@@ -93,8 +93,20 @@ without either announces 64 MiB.
 In a directory of the migration's own, not in the node's blob store. Nothing in
 the blob store is reclaimed today (audit issue 127), and its sweep must not learn
 about migrations. They are written encrypted, at both ends, and are deleted when
-the move completes, when it is aborted, and at start for moves that a crash cut
-short. A retry of the same snapshot to the same target reuses what is there.
+the move completes.
+
+*Corrected in phase 3:* deleting them when a move is aborted, and at every start,
+would leave a retry nothing to go on from. After a move that failed they are kept
+for ten minutes, on a target also over a restart. A source deletes what an
+earlier run has left at once, as the keys are gone with that run, and so are its
+daemons. What a target keeps gives way to a new snapshot that needs the room.
+
+A retry takes a new snapshot, and its key would be a new one, so nothing of the
+last attempt would match. The source therefore compares the content: if the
+daemon's state, chain and subscriptions are as they were, and the target is the
+same node, it signs the snapshot it has written already again. A daemon that has
+done something since, or that does not encode the same state to the same bytes,
+is sent anew.
 
 ## Limits
 

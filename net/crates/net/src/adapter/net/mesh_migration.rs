@@ -69,9 +69,9 @@ struct Queued {
 /// What the handler is given.
 enum Work {
     Message(Bytes),
-    /// The snapshot with this list has been fetched, or could not be.
+    /// This snapshot has been fetched, or could not be.
     Fetched {
-        list_hash: [u8; 32],
+        snapshot: Arc<SnapshotRef>,
         chunks: Result<Vec<([u8; 32], u32)>, String>,
     },
 }
@@ -375,8 +375,8 @@ async fn work(node: Weak<MeshNode>, inbox: Arc<MigrationInbox>, daemon_origin: u
         let hops = message.hops;
         let handled = tokio::task::spawn_blocking(move || match message.work {
             Work::Message(payload) => handler.handle_message(&payload, message.from_node),
-            Work::Fetched { list_hash, chunks } => {
-                handler.on_snapshot_fetched(daemon_origin, &list_hash, chunks)
+            Work::Fetched { snapshot, chunks } => {
+                handler.on_snapshot_fetched(daemon_origin, &snapshot, chunks)
             }
         });
         match handled.await {
@@ -574,7 +574,6 @@ mod large {
 
     use super::*;
     use crate::adapter::net::compute::large_moves::PROGRESS_INTERVAL;
-    use crate::adapter::net::compute::large_snapshot::chunk_path;
     use crate::adapter::net::dataforts::blob::fetch::fetch_chunk_with_retry;
     use crate::adapter::net::dataforts::blob::transfer::BlobTransferEngine;
     use crate::adapter::net::dataforts::blob::MAX_BLOB_CHUNKS_IN_FLIGHT;
@@ -625,7 +624,7 @@ mod large {
         };
         let work = Queued {
             work: Work::Fetched {
-                list_hash: order.snapshot.list_hash,
+                snapshot: Arc::clone(&order.snapshot),
                 chunks,
             },
             from_node: mesh.node_id,
@@ -640,11 +639,22 @@ mod large {
     ) -> Result<Vec<([u8; 32], u32)>, String> {
         let snapshot = &order.snapshot;
         let failed = |e: io::Error| format!("the snapshot could not be stored: {e}");
-        let dir = order.dir.clone();
-        blocking(move || std::fs::create_dir_all(dir))
+        let hash = snapshot.list_hash;
+        let kept = order.clone();
+        let list = match blocking(move || Ok(kept.read(&hash)))
             .await
-            .map_err(failed)?;
-        let list = fetch_chunk(node, order, snapshot.list_hash, snapshot.list_len()).await?;
+            .map_err(failed)?
+        {
+            Some(list) => list,
+            None => {
+                let list = fetch_chunk(node, order, hash, snapshot.list_len()).await?;
+                let (kept, copy) = (order.clone(), list.clone());
+                blocking(move || kept.store(&hash, &copy))
+                    .await
+                    .map_err(failed)?;
+                list.to_vec()
+            }
+        };
         let chunks = snapshot
             .read_list(&order.cipher, &list)
             .map_err(|e| e.to_string())?;
@@ -653,11 +663,15 @@ mod large {
         let mut told = Instant::now();
         let mut arriving = stream::iter(chunks.clone())
             .map(|(hash, len)| async move {
-                let chunk = fetch_chunk(node, order, hash, u64::from(len)).await?;
-                let path = chunk_path(&order.dir, &hash);
-                blocking(move || std::fs::write(path, chunk))
-                    .await
-                    .map_err(|e| format!("the snapshot could not be stored: {e}"))?;
+                let kept = order.clone();
+                let here = blocking(move || Ok(kept.read(&hash).is_some())).await;
+                if !here.map_err(failed)? {
+                    let chunk = fetch_chunk(node, order, hash, u64::from(len)).await?;
+                    let kept = order.clone();
+                    blocking(move || kept.store(&hash, &chunk))
+                        .await
+                        .map_err(failed)?;
+                }
                 Ok::<_, String>(u64::from(len))
             })
             .buffer_unordered(MAX_BLOB_CHUNKS_IN_FLIGHT);
@@ -1221,9 +1235,10 @@ mod network_tests {
     }
 
     /// The source loses a chunk: the move fails, and the daemon goes on there.
+    /// The retry goes on from what has arrived.
     #[cfg(feature = "dataforts")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_large_daemon_stays_if_its_snapshot_cannot_be_fetched() {
+    async fn a_retry_fetches_only_what_is_missing() {
         let len = 9 << 20;
         let ([a, b], origin) = large_peers::<2>(len, 1 << 20).await;
         let (source, target) = (a.mesh.node_id(), b.mesh.node_id());
@@ -1234,7 +1249,9 @@ mod network_tests {
             .unwrap()
             .map(|file| file.unwrap())
             .max_by_key(|file| file.metadata().unwrap().len());
-        std::fs::remove_file(largest.unwrap().path()).unwrap();
+        let lost = largest.unwrap().path();
+        let chunk = std::fs::read(&lost).unwrap();
+        std::fs::remove_file(&lost).unwrap();
         a.mesh
             .send_migration_message(target, &first[0])
             .await
@@ -1242,6 +1259,18 @@ mod network_tests {
         until("the failure", || !a.drives(origin)).await;
         assert!(a.state(origin) == Some(state(len)));
         assert!(!b.daemons.contains(origin));
+        assert_eq!((a.chunks(), b.chunks()), (3, 3), "kept for a retry");
+
+        // The daemon has done nothing since, so the next attempt only fetches
+        // what is missing: there is nothing else to get.
+        for file in std::fs::read_dir(lost.parent().unwrap()).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        std::fs::write(&lost, chunk).unwrap();
+        a.migrate(origin, &a, &b).await;
+        until("the retry", || !a.drives(origin)).await;
+        assert!(b.state(origin) == Some(state(len)));
+        assert!(!a.daemons.contains(origin));
         until("the chunks to go", || a.chunks() + b.chunks() == 0).await;
     }
 

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,9 @@ use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
 
-use super::large_snapshot::{chunk_path, hex, ChunkCipher, ChunkWriter, SnapshotRef};
+use super::large_snapshot::{
+    chunk_path, hex, ChunkCipher, ChunkWriter, SnapshotRef, WrittenSnapshot,
+};
 use super::migration::MigrationError;
 use super::orchestrator::{wire, MigrationMessage, MAX_SNAPSHOT_SIZE};
 use super::snapshot_proof::now_us;
@@ -31,6 +33,9 @@ pub(crate) const MAX_SNAPSHOT_TAG_PREFIX: &str = "net.compute.max_snapshot@";
 pub(crate) const SNAPSHOT_REF_TAG: &str = "net.compute.snapshot_by_ref@1";
 
 const SMALL: u64 = MAX_SNAPSHOT_SIZE as u64;
+
+/// How long the chunks of a move that has failed are kept for another attempt.
+pub(crate) const KEEP_FOR_RETRY: Duration = Duration::from_secs(600);
 
 /// How often a node says how far a large snapshot has come.
 pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
@@ -86,6 +91,10 @@ impl MigrationLimits {
     pub fn with_chunk_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.chunk_dir = Some(dir.into());
         self
+    }
+
+    fn max_inflight(&self) -> u64 {
+        self.max_inflight_bytes.unwrap_or(self.max_snapshot_bytes)
     }
 
     /// Whether these can be used, and if not why.
@@ -153,6 +162,21 @@ pub(crate) struct FetchOrder {
     pub stop: Arc<Notify>,
 }
 
+impl FetchOrder {
+    /// Whether the chunk with this hash is here, from an earlier attempt.
+    pub(crate) fn read(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
+        let chunk = std::fs::read(chunk_path(&self.dir, hash)).ok()?;
+        // Not one whose writing was cut short.
+        (blake3::hash(&chunk).as_bytes() == hash).then_some(chunk)
+    }
+
+    /// Keep a chunk that has arrived and hashes to `hash`.
+    pub(crate) fn store(&self, hash: &[u8; 32], chunk: &[u8]) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        std::fs::write(chunk_path(&self.dir, hash), chunk)
+    }
+}
+
 /// Whether [`LargeMoves::expect`] took a snapshot.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Expected {
@@ -164,8 +188,36 @@ pub(crate) enum Expected {
 
 /// A large snapshot that this node serves to a target.
 struct Outgoing {
-    dir: PathBuf,
-    hashes: Vec<[u8; 32]>,
+    written: Arc<WrittenSnapshot>,
+    target: u64,
+    /// What [`content_of`] says of it.
+    content: [u8; 32],
+    /// Since when the move is over and has failed.
+    failed_at: Option<Instant>,
+}
+
+/// What has become of a move from this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Move {
+    /// It goes on.
+    Moving,
+    /// The daemon is gone.
+    Done,
+    /// The daemon has stayed.
+    Failed,
+}
+
+/// Two snapshots of a daemon with the same content are as good as each other:
+/// they differ in when they were taken, and in the random part of the envelope.
+fn content_of(snapshot: &StateSnapshot) -> [u8; 32] {
+    let mut content = blake3::Hasher::new();
+    content.update(snapshot.entity_id.as_bytes());
+    content.update(&snapshot.chain_link.to_bytes());
+    content.update(&[u8::from(snapshot.identity_envelope.is_some())]);
+    content.update(&(snapshot.bindings_bytes.len() as u64).to_le_bytes());
+    content.update(&snapshot.bindings_bytes);
+    content.update(&snapshot.state);
+    *content.finalize().as_bytes()
 }
 
 /// This node's part in moving large daemons, shared by the orchestrator and
@@ -316,6 +368,34 @@ impl LargeMoves {
             .ok_or_else(|| refused("the source has no chunk_dir"))?;
 
         let origin = keypair.origin_hash();
+        let sign = |written: &WrittenSnapshot| {
+            SnapshotRef::sign(
+                written,
+                keypair,
+                snapshot.through_seq,
+                source,
+                (target, target_key),
+                orchestrator,
+                now_us(),
+            )
+        };
+        // If the last attempt failed and nothing has changed since, the target
+        // may have some of its chunks. They are encrypted with a key that only
+        // that target gets, and are not encrypted again.
+        let content = content_of(snapshot);
+        let again = {
+            let mut outgoing = self.outgoing.lock();
+            let last = outgoing.get_mut(&origin);
+            last.filter(|last| (last.target, last.content) == (target, content))
+                .map(|last| {
+                    last.failed_at = None;
+                    Arc::clone(&last.written)
+                })
+        };
+        if let Some(written) = again {
+            return sign(&written);
+        }
+
         let last = std::cell::Cell::new(Instant::now());
         // An orchestrator on this node has no record to keep alive yet.
         let progress = |done| {
@@ -346,22 +426,16 @@ impl LargeMoves {
             writer.write_all(part).map_err(failed)?;
         }
         let written = writer.finish().map_err(failed)?;
-        let signed = SnapshotRef::sign(
-            &written,
-            keypair,
-            snapshot.through_seq,
-            source,
-            (target, target_key),
-            orchestrator,
-            now_us(),
-        )?;
+        let signed = sign(&written)?;
 
         for hash in &written.hashes {
             self.served.insert(*hash, chunk_path(&written.dir, hash));
         }
         let outgoing = Outgoing {
-            dir: written.dir.clone(),
-            hashes: written.hashes.clone(),
+            written: Arc::new(written),
+            target,
+            content,
+            failed_at: None,
         };
         dir.0 = None;
         let last = self.outgoing.lock().insert(origin, outgoing);
@@ -372,18 +446,32 @@ impl LargeMoves {
     }
 
     fn discard(&self, outgoing: Outgoing) {
-        for hash in &outgoing.hashes {
+        for hash in &outgoing.written.hashes {
             self.served.remove(hash);
         }
-        drop(RemoveDir(Some(outgoing.dir)));
+        drop(RemoveDir(Some(outgoing.written.dir.clone())));
     }
 
-    /// Stop serving the snapshots of the daemons that are not `moving` from
-    /// here any more. To be called now and then.
-    pub(crate) fn sweep_outgoing(&self, moving: impl Fn(u64) -> bool) {
+    /// Stop serving the snapshots of the daemons that have moved, and of those
+    /// whose move failed `keep` ago. `state` tells what has become of a move.
+    /// To be called now and then.
+    pub(crate) fn sweep_outgoing(&self, state: impl Fn(u64) -> Move, keep: Duration) {
         let over: Vec<Outgoing> = {
             let mut outgoing = self.outgoing.lock();
-            let over: Vec<u64> = outgoing.keys().copied().filter(|o| !moving(*o)).collect();
+            let over: Vec<u64> = outgoing
+                .iter_mut()
+                .filter_map(|(origin, outgoing)| {
+                    let over = match state(*origin) {
+                        Move::Moving => false,
+                        Move::Done => true,
+                        Move::Failed => {
+                            let since = outgoing.failed_at.get_or_insert_with(Instant::now);
+                            since.elapsed() >= keep
+                        }
+                    };
+                    over.then_some(*origin)
+                })
+                .collect();
             over.iter().filter_map(|o| outgoing.remove(o)).collect()
         };
         for outgoing in over {
@@ -431,7 +519,7 @@ impl LargeMoves {
             daemon_origin,
             orchestrator_node,
             cipher: Arc::new(cipher),
-            dir: dir.join(hex(&snapshot.list_hash)),
+            dir: dir.join(incoming_name(daemon_origin, &snapshot.list_hash)),
             snapshot: Arc::new(snapshot),
             stop: Arc::default(),
         };
@@ -450,9 +538,7 @@ impl LargeMoves {
                 .filter(|(origin, _)| **origin != daemon_origin)
                 .map(|(_, order)| order.snapshot.total_len)
                 .sum::<u64>();
-            let max = limits
-                .max_inflight_bytes
-                .unwrap_or(limits.max_snapshot_bytes);
+            let max = limits.max_inflight();
             if others.saturating_add(total) > max {
                 return Err(format!(
                     "{others} bytes of other snapshots are on their way to this node, and it \
@@ -461,25 +547,26 @@ impl LargeMoves {
             }
             if let Some(last) = incoming.insert(daemon_origin, order.clone()) {
                 last.stop.notify_one();
-                if last.dir != order.dir {
-                    drop(RemoveDir(Some(last.dir)));
-                }
             }
         }
+        self.make_room(&order, limits.max_inflight());
         node.fetch(order);
         Ok(Expected::New)
     }
 
-    /// The fetch of `daemon_origin`'s snapshot with this list, unless it is
-    /// not wanted any more.
-    pub(crate) fn expected(&self, daemon_origin: u64, list_hash: &[u8; 32]) -> Option<FetchOrder> {
+    /// The fetch of this very `snapshot`, unless it is not wanted any more.
+    pub(crate) fn expected(
+        &self,
+        daemon_origin: u64,
+        snapshot: &Arc<SnapshotRef>,
+    ) -> Option<FetchOrder> {
         let incoming = self.incoming.lock();
         let order = incoming.get(&daemon_origin)?;
-        (order.snapshot.list_hash == *list_hash).then(|| order.clone())
+        Arc::ptr_eq(&order.snapshot, snapshot).then(|| order.clone())
     }
 
-    /// End the fetch of `daemon_origin`'s snapshot and delete what has
-    /// arrived. With `by`, only if that node is its orchestrator.
+    /// End the fetch of `daemon_origin`'s snapshot. What has arrived is kept
+    /// for a while. With `by`, only if that node is its orchestrator.
     pub(crate) fn forget_incoming(&self, daemon_origin: u64, by: Option<u64>) {
         let order = {
             let mut incoming = self.incoming.lock();
@@ -491,17 +578,89 @@ impl LargeMoves {
         };
         if let Some(order) = order {
             order.stop.notify_one();
-            drop(RemoveDir(Some(order.dir)));
         }
     }
 
-    /// Delete what an earlier run of this node has left: the key of what it
-    /// was sending is gone with it.
-    pub(crate) fn clear_leftovers(&self) {
-        for kind in ["out", "in"] {
-            drop(RemoveDir(self.dir(kind)));
+    /// The directories of what has come to this node, with the daemon.
+    fn arrived(&self) -> Vec<(u64, PathBuf)> {
+        let entries = self.dir("in").and_then(|dir| std::fs::read_dir(dir).ok());
+        let entries = entries.into_iter().flatten().flatten();
+        entries
+            .map(|entry| {
+                let name = entry.file_name();
+                let origin = name.to_str().and_then(|name| name.get(..16));
+                let origin = origin.and_then(|origin| u64::from_str_radix(origin, 16).ok());
+                (origin.unwrap_or(0), entry.path())
+            })
+            .collect()
+    }
+
+    /// Whether `dir` is where a fetch puts its chunks now.
+    fn is_fetching_to(&self, dir: &Path) -> bool {
+        self.incoming.lock().values().any(|order| order.dir == dir)
+    }
+
+    /// Delete what is left of other attempts, so that it takes no more than
+    /// `max` together with `order` and the other fetches: all there is of the
+    /// same daemon, and the rest if that is not enough.
+    fn make_room(&self, order: &FetchOrder, max: u64) {
+        let mut left = Vec::new();
+        for (origin, dir) in self.arrived() {
+            if self.is_fetching_to(&dir) {
+                continue;
+            }
+            if origin == order.daemon_origin {
+                drop(RemoveDir(Some(dir)));
+            } else {
+                left.push(dir);
+            }
+        }
+        let on_disk = |dir: &PathBuf| -> u64 {
+            let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            files.filter_map(|f| Some(f.metadata().ok()?.len())).sum()
+        };
+        let incoming = self.incoming.lock();
+        let reserved: u64 = incoming.values().map(|o| o.snapshot.total_len).sum();
+        drop(incoming);
+        if left.iter().map(on_disk).sum::<u64>() + reserved > max {
+            for dir in left {
+                drop(RemoveDir(Some(dir)));
+            }
         }
     }
+
+    /// Delete what has come to this node for a daemon that is `Done` moving,
+    /// or that has not come further for `keep` and is not `Moving`. To be
+    /// called now and then.
+    pub(crate) fn sweep_incoming(&self, state: impl Fn(u64) -> Move, keep: Duration) {
+        for (origin, dir) in self.arrived() {
+            if self.is_fetching_to(&dir) {
+                continue;
+            }
+            let modified = std::fs::metadata(&dir).and_then(|dir| dir.modified());
+            let age = modified.ok().and_then(|at| at.elapsed().ok());
+            let over = match state(origin) {
+                Move::Moving => false,
+                Move::Done => true,
+                Move::Failed => age.is_none_or(|age| age >= keep),
+            };
+            if over {
+                drop(RemoveDir(Some(dir)));
+            }
+        }
+    }
+
+    /// Delete what an earlier run of this node was sending, whose key is gone,
+    /// and what it was given too long ago to go on with.
+    pub(crate) fn clear_leftovers(&self) {
+        drop(RemoveDir(self.dir("out")));
+        self.sweep_incoming(|_| Move::Failed, KEEP_FOR_RETRY);
+    }
+}
+
+/// The directory of a daemon's snapshot with this list.
+fn incoming_name(daemon_origin: u64, list_hash: &[u8; 32]) -> String {
+    format!("{daemon_origin:016x}-{}", hex(list_hash))
 }
 
 /// Removes a directory of chunks when it is dropped.

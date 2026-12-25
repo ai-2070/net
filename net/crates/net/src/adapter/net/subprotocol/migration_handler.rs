@@ -10,7 +10,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
-use crate::adapter::net::compute::large_moves::Expected;
+use crate::adapter::net::compute::large_moves::{Expected, Move, KEEP_FOR_RETRY};
 use crate::adapter::net::compute::large_snapshot::ChunkReader;
 use crate::adapter::net::compute::migration_source::HANDED_OVER_TTL;
 use crate::adapter::net::compute::migration_target::{RestoreContext, RestoredCopy, SnapshotId};
@@ -1570,9 +1570,7 @@ impl MigrationSubprotocolHandler {
             );
         }
         self.source_handler.forget_handovers(HANDED_OVER_TTL);
-        self.orchestrator
-            .large_moves()
-            .sweep_outgoing(|origin| self.source_handler.is_migrating(origin));
+        self.sweep_chunks(KEEP_FOR_RETRY);
         for daemon_origin in self.target_handler.abandon_orphans(ORPHAN_AGE) {
             tracing::warn!(
                 origin = format!("{daemon_origin:#x}"),
@@ -1626,6 +1624,31 @@ impl MigrationSubprotocolHandler {
                 Some(OutboundMigrationMessage { dest_node, payload })
             })
             .collect()
+    }
+
+    /// Delete the chunks of large daemons that have moved, and of moves that
+    /// failed `keep` ago.
+    fn sweep_chunks(&self, keep: Duration) {
+        let large = self.orchestrator.large_moves();
+        let source = &self.source_handler;
+        large.sweep_outgoing(
+            |origin| match source.is_migrating(origin) {
+                true => Move::Moving,
+                false if source.has_handed_over(origin) => Move::Done,
+                false => Move::Failed,
+            },
+            keep,
+        );
+        let target = &self.target_handler;
+        large.sweep_incoming(
+            |origin| match target.is_migrating(origin) {
+                true => Move::Moving,
+                // The last word about it, which `abort` takes back.
+                false if target.orchestrator_node(origin).is_some() => Move::Done,
+                false => Move::Failed,
+            },
+            keep,
+        );
     }
 
     /// Target side: drain the remaining events, go live, and acknowledge
@@ -1971,16 +1994,16 @@ impl MigrationSubprotocolHandler {
         }])
     }
 
-    /// Target side: all of the snapshot with this list is in its directory,
-    /// with `chunks` as the list says, or it could not be fetched.
+    /// Target side: all of `snapshot` is in its directory, in `chunks` as its
+    /// list says, or it could not be fetched.
     pub(crate) fn on_snapshot_fetched(
         &self,
         daemon_origin: u64,
-        list_hash: &[u8; 32],
+        snapshot: &Arc<SnapshotRef>,
         fetched: Result<Vec<([u8; 32], u32)>, String>,
     ) -> Result<Vec<OutboundMigrationMessage>, MigrationError> {
         let large = self.orchestrator.large_moves();
-        let Some(order) = large.expected(daemon_origin, list_hash) else {
+        let Some(order) = large.expected(daemon_origin, snapshot) else {
             return Ok(Vec::new()); // given up meanwhile
         };
         let orchestrator_node = order.orchestrator_node;
@@ -2428,6 +2451,10 @@ fn first_position(through: Option<u64>, count: usize) -> u64 {
 mod tests {
     use super::*;
     use crate::adapter::net::behavior::capability::CapabilityFilter;
+    #[cfg(feature = "dataforts")]
+    use crate::adapter::net::compute::large_moves::{FetchOrder, MigrationNode};
+    #[cfg(feature = "dataforts")]
+    use crate::adapter::net::compute::large_snapshot::ChunkCipher;
     use crate::adapter::net::compute::orchestrator::wire;
     use crate::adapter::net::compute::{
         DaemonError, DaemonFactoryRegistry, DaemonHost, DaemonHostConfig, DaemonRegistry,
@@ -2565,6 +2592,55 @@ mod tests {
         dead: Vec<u64>,
         /// The channels a node was asked to join early, and by whom.
         asked: Arc<Mutex<Vec<(u64, SubscriptionBinding)>>>,
+        /// Set if every snapshot counts as large.
+        #[cfg(feature = "dataforts")]
+        large: Option<LargeNet>,
+    }
+
+    /// The directories of the nodes, and what they have been told to fetch.
+    #[cfg(feature = "dataforts")]
+    struct LargeNet {
+        dir: tempfile::TempDir,
+        wanted: Arc<Mutex<Vec<FetchOrder>>>,
+    }
+
+    /// A node that has a session with every other, and leaves the fetching to
+    /// [`Net::deliver`].
+    #[cfg(feature = "dataforts")]
+    struct NodeInNet {
+        id: u64,
+        wanted: Arc<Mutex<Vec<FetchOrder>>>,
+    }
+
+    #[cfg(feature = "dataforts")]
+    impl NodeInNet {
+        fn private(id: u64) -> x25519_dalek::StaticSecret {
+            x25519_dalek::StaticSecret::from([id as u8; 32])
+        }
+    }
+
+    #[cfg(feature = "dataforts")]
+    impl MigrationNode for NodeInNet {
+        fn announced_snapshot_limit(&self, _: u64) -> Option<u64> {
+            Some(1 << 30)
+        }
+        fn knows_snapshot_refs(&self, _: u64) -> bool {
+            true
+        }
+        fn static_key_of(&self, peer: u64) -> Option<[u8; 32]> {
+            let private = Self::private(peer);
+            Some(*x25519_dalek::PublicKey::from(&private).as_bytes())
+        }
+        fn has_session(&self, _: u64) -> bool {
+            true
+        }
+        fn open_key(&self, snapshot: &SnapshotRef) -> Option<ChunkCipher> {
+            snapshot.open_key(&Self::private(self.id))
+        }
+        fn fetch(&self, order: FetchOrder) {
+            self.wanted.lock().push(order);
+        }
+        fn send(&self, _: u64, _: Vec<u8>) {}
     }
 
     const SOURCE: u64 = 0x1111;
@@ -2633,7 +2709,86 @@ mod tests {
                 forged: Vec::new(),
                 dead: Vec::new(),
                 asked,
+                #[cfg(feature = "dataforts")]
+                large: None,
             }
+        }
+
+        /// [`Self::new`], with every snapshot sent as a large one is.
+        #[cfg(feature = "dataforts")]
+        fn large(orchestrator: u64, lose: impl FnMut(u8, u64) -> bool + 'static) -> Self {
+            let mut net = Self::new(orchestrator, lose);
+            let large = LargeNet {
+                dir: tempfile::tempdir().unwrap(),
+                wanted: Arc::default(),
+            };
+            for (id, (handler, _)) in &net.nodes {
+                let moves = handler.orchestrator().large_moves();
+                let limits = crate::adapter::net::compute::MigrationLimits::new()
+                    .with_max_snapshot_bytes(1 << 30)
+                    .with_chunk_dir(large.dir.path().join(id.to_string()));
+                moves.set_limits(limits).unwrap();
+                moves
+                    .large_from
+                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                moves.attach(Arc::new(NodeInNet {
+                    id: *id,
+                    wanted: Arc::clone(&large.wanted),
+                }));
+            }
+            net.large = Some(large);
+            net
+        }
+
+        /// Fetch what `TARGET` has been told to, if both nodes are up.
+        #[cfg(feature = "dataforts")]
+        fn fetch(&self) -> Vec<OutboundMigrationMessage> {
+            let mut answers = Vec::new();
+            let Some(large) = &self.large else {
+                return answers;
+            };
+            let wanted = std::mem::take(&mut *large.wanted.lock());
+            for order in wanted {
+                if [SOURCE, TARGET].iter().any(|id| self.dead.contains(id)) {
+                    continue;
+                }
+                let source = self.orchestrator(SOURCE).large_moves();
+                let get = |hash: &[u8; 32]| {
+                    let chunk = std::fs::read(source.served_chunk(hash).unwrap()).unwrap();
+                    order.store(hash, &chunk).unwrap();
+                    chunk
+                };
+                let list = get(&order.snapshot.list_hash);
+                let chunks = order.snapshot.read_list(&order.cipher, &list).unwrap();
+                for (hash, _) in &chunks {
+                    get(hash);
+                }
+                let target = &self.nodes[&TARGET].0;
+                let fetched = target.on_snapshot_fetched(self.origin, &order.snapshot, Ok(chunks));
+                answers.extend(fetched.unwrap());
+            }
+            answers
+        }
+
+        /// The directories of moves that are left, once every live node has
+        /// been told not to keep any.
+        #[cfg(feature = "dataforts")]
+        fn chunks_left(&self) -> Vec<std::path::PathBuf> {
+            let dir = self.large.as_ref().unwrap().dir.path();
+            let mut left = Vec::new();
+            for (id, (handler, _)) in &self.nodes {
+                if self.dead.contains(id) {
+                    continue;
+                }
+                handler.sweep_chunks(Duration::ZERO);
+                handler.sweep_chunks(Duration::ZERO);
+                for kind in ["out", "in"] {
+                    let moves = std::fs::read_dir(dir.join(id.to_string()).join(kind));
+                    let moves = moves.into_iter().flatten();
+                    left.extend(moves.map(|entry| entry.unwrap().path()));
+                }
+            }
+            left
         }
 
         fn orchestrator(&self, id: u64) -> &Arc<MigrationOrchestrator> {
@@ -2704,6 +2859,8 @@ mod tests {
                 for answer in answers.unwrap_or_default() {
                     queue.push_back((to, answer));
                 }
+                #[cfg(feature = "dataforts")]
+                queue.extend(self.fetch().into_iter().map(|answer| (TARGET, answer)));
             }
         }
 
@@ -3183,6 +3340,114 @@ mod tests {
         }
     }
 
+    /// The message types of a large move.
+    #[cfg(feature = "dataforts")]
+    const LARGE_TYPES: [u8; 10] = [
+        wire::MSG_TAKE_SNAPSHOT,
+        wire::MSG_SNAPSHOT_BY_REF,
+        wire::MSG_RESTORE_COMPLETE,
+        wire::MSG_REPLAY_COMPLETE,
+        wire::MSG_CUTOVER_NOTIFY,
+        wire::MSG_CLEANUP_COMPLETE,
+        wire::MSG_FAILED,
+        wire::MSG_BUFFERED_EVENTS,
+        wire::MSG_ACTIVATE_TARGET,
+        wire::MSG_ACTIVATE_ACK,
+    ];
+
+    /// A large move is as safe as a small one when messages are lost, and
+    /// leaves nothing on disk.
+    #[cfg(feature = "dataforts")]
+    #[test]
+    fn a_large_move_that_loses_a_message_still_ends() {
+        use crate::adapter::net::compute::MigrationFailureReason as Reason;
+        for orchestrator in [SOURCE, TARGET, 0x3333] {
+            for lost in LARGE_TYPES {
+                for times in [1, usize::MAX] {
+                    let case = format!("from {orchestrator:#x}, type {lost} lost {times} times");
+                    let mut left = times;
+                    let mut net = Net::large(orchestrator, move |kind, _| {
+                        assert_ne!(kind, wire::MSG_SNAPSHOT_READY);
+                        let lose = kind == lost && left > 0;
+                        left -= usize::from(lose);
+                        lose
+                    });
+                    net.start(orchestrator);
+                    net.orchestrator(orchestrator)
+                        .set_progress_timeout(net.origin, Duration::from_millis(150));
+                    net.run_until_over(orchestrator);
+                    let failures = net.failures.lock().clone();
+                    let live = net.live_on();
+                    match failures.first() {
+                        None => {
+                            assert_eq!(live, [TARGET], "{case}");
+                            assert_eq!(value(&net, TARGET), 100, "{case}");
+                        }
+                        Some(Reason::OutcomeUnknown(_)) => {
+                            assert_eq!(times, usize::MAX, "{case}");
+                            assert!(live.len() <= 1, "{case}: {live:?}");
+                            continue; // a restored copy may still need its own
+                        }
+                        Some(_) => assert_eq!(live, [SOURCE], "{case}: {failures:?}"),
+                    }
+                    // A target that has not heard of the end keeps its copy,
+                    // and what it came from, until that is dropped.
+                    let target = net.nodes[&TARGET].0.target_handler();
+                    target.abandon_orphans(Duration::ZERO);
+                    let _ = net.nodes[&SOURCE].0.source_handler().abort(net.origin);
+                    let large = net.orchestrator(TARGET).large_moves();
+                    large.forget_incoming(net.origin, None);
+                    assert_eq!(net.chunks_left(), [] as [std::path::PathBuf; 0], "{case}");
+                }
+            }
+        }
+    }
+
+    /// Either node dies at any message of a large move: never two daemons, and
+    /// the daemon stays where it was if the source is up and had not let go.
+    #[cfg(feature = "dataforts")]
+    #[test]
+    fn a_large_move_survives_the_death_of_either_node() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for dead in [SOURCE, TARGET] {
+            for at in LARGE_TYPES {
+                let case = format!("{dead:#x} dies at message type {at}");
+                let died = Arc::new(AtomicBool::new(false));
+                let flag = died.clone();
+                let mut net = Net::large(0x3333, move |kind, _| {
+                    let now = flag.load(Ordering::Relaxed) || kind == at;
+                    flag.store(now, Ordering::Relaxed);
+                    now
+                });
+                net.start(0x3333);
+                if !died.load(Ordering::Relaxed) {
+                    continue; // not a message of an undisturbed migration
+                }
+                let orchestrator = net.orchestrator(0x3333).clone();
+                orchestrator.set_progress_timeout(net.origin, Duration::from_millis(100));
+                let phase = orchestrator.status(net.origin).unwrap();
+                let undone = !matches!(phase, MigrationPhase::Cutover | MigrationPhase::Complete);
+                net.dead.push(dead);
+                net.lose = Box::new(|_, _| false);
+                net.run_until_over(0x3333);
+                let live = net.live_on();
+                assert!(live.len() <= 1, "{case}: {live:?}");
+                if dead == TARGET && undone {
+                    assert_eq!(live, [SOURCE], "{case}");
+                    assert_eq!(net.chunks_left(), [] as [std::path::PathBuf; 0], "{case}");
+                    // The target comes back, and the daemon moves after all.
+                    net.dead.clear();
+                    net.failures.lock().clear();
+                    net.start(0x3333);
+                    net.run_until_over(0x3333);
+                    assert_eq!(*net.failures.lock(), [], "{case}");
+                    assert_eq!(net.live_on(), [TARGET], "{case}");
+                    assert_eq!(net.chunks_left(), [] as [std::path::PathBuf; 0], "{case}");
+                }
+            }
+        }
+    }
+
     /// The source's final events survive a loss: the repeated cutover brings
     /// the same events and the same frontier, not a confirmation without them.
     #[test]
@@ -3541,7 +3806,7 @@ mod tests {
     /// The node of a target, which fetches nothing and notes what it should.
     #[cfg(feature = "dataforts")]
     #[derive(Default)]
-    struct NodeOfTarget(Mutex<Vec<crate::adapter::net::compute::large_moves::FetchOrder>>);
+    struct NodeOfTarget(Mutex<Vec<FetchOrder>>);
 
     #[cfg(feature = "dataforts")]
     impl NodeOfTarget {
@@ -3551,7 +3816,7 @@ mod tests {
     }
 
     #[cfg(feature = "dataforts")]
-    impl crate::adapter::net::compute::large_moves::MigrationNode for NodeOfTarget {
+    impl MigrationNode for NodeOfTarget {
         fn announced_snapshot_limit(&self, _: u64) -> Option<u64> {
             None
         }
@@ -3564,13 +3829,10 @@ mod tests {
         fn has_session(&self, peer: u64) -> bool {
             peer == SOURCE
         }
-        fn open_key(
-            &self,
-            snapshot: &SnapshotRef,
-        ) -> Option<crate::adapter::net::compute::large_snapshot::ChunkCipher> {
+        fn open_key(&self, snapshot: &SnapshotRef) -> Option<ChunkCipher> {
             snapshot.open_key(&Self::private())
         }
-        fn fetch(&self, order: crate::adapter::net::compute::large_moves::FetchOrder) {
+        fn fetch(&self, order: FetchOrder) {
             self.0.lock().push(order);
         }
         fn send(&self, _: u64, _: Vec<u8>) {}

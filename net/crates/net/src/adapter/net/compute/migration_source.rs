@@ -391,6 +391,11 @@ impl MigrationSourceHandler {
         self.handed_over.retain(|_, done| done.at.elapsed() < age);
     }
 
+    /// Whether this source has handed `daemon_origin` over, not long ago.
+    pub(crate) fn has_handed_over(&self, daemon_origin: u64) -> bool {
+        self.handed_over.contains_key(&daemon_origin)
+    }
+
     /// Whether the daemon is live here with no migration under way.
     pub fn runs_here(&self, daemon_origin: u64) -> bool {
         self.daemon_registry.contains(daemon_origin) && !self.is_migrating(daemon_origin)
