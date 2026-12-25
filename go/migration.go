@@ -261,7 +261,9 @@ func clampTimeoutToU64Ms(d time.Duration) uint64 {
 }
 
 // WaitWithTimeout is like Wait but aborts the migration on
-// timeout and returns a *MigrationError describing the stall.
+// timeout and returns a *MigrationError describing the stall. Past
+// `cutover` the migration goes on instead, and the error is
+// MigrationErrKindOutcomeUnknown.
 //
 // A zero or negative timeout aborts immediately — see
 // [`clampTimeoutToU64Ms`] for why.
@@ -281,7 +283,7 @@ func (h *MigrationHandle) WaitWithTimeout(timeout time.Duration) error {
 }
 
 // Cancel requests cancellation. Best-effort; past `cutover` the
-// routing flip is irreversible.
+// routing flip is irreversible, and this returns nil without aborting.
 func (h *MigrationHandle) Cancel() error {
 	h.mu.RLock()
 	defer h.mu.RUnlock()

@@ -1042,6 +1042,113 @@ async fn a_target_can_drive_the_migration() {
     assert_eq!(outputs[0].payload[..], 2u64.to_le_bytes());
 }
 
+/// A counter that takes its time where it is restored: over the restore, so
+/// that events arrive at its source meanwhile, and over the first of them.
+struct SlowStart {
+    counter: CounterDaemon,
+    restored: bool,
+}
+
+impl MeshDaemon for SlowStart {
+    fn name(&self) -> &str {
+        "counter"
+    }
+    fn requirements(&self) -> CapabilityFilter {
+        CapabilityFilter::default()
+    }
+    fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, CoreDaemonError> {
+        if std::mem::take(&mut self.restored) {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        self.counter.process(event)
+    }
+    fn snapshot(&self) -> Option<Bytes> {
+        self.counter.snapshot()
+    }
+    fn restore(&mut self, state: Bytes) -> Result<(), CoreDaemonError> {
+        std::thread::sleep(Duration::from_millis(200));
+        self.restored = true;
+        self.counter.restore(state)
+    }
+}
+
+/// `wait()` returned at `Complete`, when the source is done and the target may
+/// still be replaying. Until the target is live, a cancel or a timeout used to
+/// drop the record that gets it there, and the daemon was live nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_returns_once_the_target_is_live() {
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    for rt in [source_rt, target_rt] {
+        let new = || -> Box<dyn MeshDaemon> {
+            Box::new(SlowStart {
+                counter: CounterDaemon { count: 0 },
+                restored: false,
+            })
+        };
+        rt.register_factory("counter", new).unwrap();
+        rt.start().await.unwrap();
+        rt.mesh().start().expect("mesh start");
+    }
+    let identity = Identity::generate();
+    let origin = source_rt
+        .spawn("counter", identity.clone(), DaemonHostConfig::default())
+        .await
+        .expect("spawn")
+        .origin_hash;
+    target_rt
+        .register_migration_target_identity("counter", identity, DaemonHostConfig::default())
+        .expect("target identity");
+    let sender = {
+        let rt = source_rt.clone();
+        std::thread::spawn(move || {
+            let mut accepted = 0;
+            while rt
+                .deliver(origin, &make_event(0xA, accepted + 1, b"tick"))
+                .is_ok()
+            {
+                accepted += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            accepted
+        })
+    };
+    let source = source_rt.mesh().inner().node_id();
+    let target = target_rt.mesh().inner().node_id();
+    let migration = source_rt.start_migration(origin, source, target).await;
+    let migration = migration.expect("start");
+    let accepted = tokio::task::spawn_blocking(move || sender.join().unwrap());
+    let accepted = accepted.await.unwrap();
+
+    // The source has let go, and the target is not live yet.
+    let short = migration.clone().wait_with_timeout(Duration::ZERO).await;
+    assert!(
+        matches!(
+            short,
+            Err(DaemonError::MigrationFailed(
+                MigrationFailureReason::OutcomeUnknown(_)
+            ))
+        ),
+        "{short:?}"
+    );
+    migration.cancel().await.expect("nothing to undo");
+    assert!(migration.phase().is_some(), "it goes on");
+
+    tokio::time::timeout(Duration::from_secs(20), migration.wait())
+        .await
+        .expect("wait returns")
+        .expect("migrates");
+    assert_eq!(source_rt.migration_phase(origin), None, "confirmed");
+    assert_eq!((source_rt.daemon_count(), target_rt.daemon_count()), (0, 1));
+    let outputs = target_rt
+        .deliver(origin, &make_event(0xA, 1, b"tick"))
+        .expect("deliver on the target");
+    assert_eq!(outputs[0].payload[..], (accepted + 1).to_le_bytes());
+}
+
 /// `MigrationOpts { retry_not_ready: None }` is the one-shot
 /// variant: any failure (retriable or not) surfaces verbatim; the
 /// SDK doesn't reinitiate. This test exercises the terminal branch

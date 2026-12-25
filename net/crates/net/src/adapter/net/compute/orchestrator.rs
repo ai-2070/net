@@ -2324,6 +2324,32 @@ impl MigrationOrchestrator {
         })
     }
 
+    /// [`Self::abort_migration`], unless the source has been told to hand its
+    /// daemon over. Returns `None` then, and the migration goes on: the target
+    /// may hold the only copy, and only goes live if this node tells it to.
+    pub fn abort_before_handover(
+        &self,
+        daemon_origin: u64,
+        reason: String,
+    ) -> Result<Option<MigrationMessage>, MigrationError> {
+        let aborted = self
+            .migrations
+            .remove_if(&daemon_origin, |_, record| !record.lock().handed_over());
+        if aborted.is_none() {
+            return match self.is_migrating(daemon_origin) {
+                true => Ok(None),
+                false => Err(MigrationError::DaemonNotFound(daemon_origin)),
+            };
+        }
+        if let Some(source) = &self.source_handler {
+            let _ = source.abort(daemon_origin);
+        }
+        Ok(Some(MigrationMessage::MigrationFailed {
+            daemon_origin,
+            reason: MigrationFailureReason::StateFailed(reason),
+        }))
+    }
+
     /// Check if a daemon is currently being migrated.
     pub fn is_migrating(&self, daemon_origin: u64) -> bool {
         self.migrations.contains_key(&daemon_origin)
@@ -3938,6 +3964,33 @@ mod tests {
                 assert!(msg.contains("unknown MigrationFailureReason code"));
             }
             other => panic!("expected StateFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_migration_is_not_aborted_after_the_handover() {
+        let (reg, origin) = setup_registry();
+        let orch = MigrationOrchestrator::new(reg, 0x3333);
+        let start = || orch.start_migration(origin, 0x1111, 0x2222).unwrap();
+        let abort = || orch.abort_before_handover(origin, "cancelled".into());
+
+        start();
+        assert!(matches!(
+            abort(),
+            Ok(Some(MigrationMessage::MigrationFailed { .. }))
+        ));
+        assert!(!orch.is_migrating(origin));
+        assert_eq!(abort().unwrap_err(), MigrationError::DaemonNotFound(origin));
+
+        start();
+        let record = |phase| {
+            let entry = orch.migrations.get(&origin).unwrap();
+            entry.lock().state.force_phase(phase);
+        };
+        for phase in [MigrationPhase::Cutover, MigrationPhase::Complete] {
+            record(phase);
+            assert!(matches!(abort(), Ok(None)));
+            assert!(orch.is_migrating(origin), "it goes on");
         }
     }
 

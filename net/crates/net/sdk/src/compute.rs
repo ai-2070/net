@@ -2356,11 +2356,12 @@ impl MigrationHandle {
 
     /// Block until the migration reaches a terminal state.
     ///
-    /// Returns `Ok(())` on normal completion (saw `Complete`, then
-    /// the orchestrator cleaned up). Returns `Err(MigrationError)`
-    /// if the orchestrator's record disappeared without the caller
-    /// ever having seen `Complete` — either an explicit abort or a
-    /// failure at some upstream stage.
+    /// Returns `Ok(())` once the target has confirmed that the daemon is
+    /// live there. Phase `Complete` alone does not say so: the target may
+    /// still be replaying what the daemon processed during the move. Returns
+    /// `Err` if the migration was aborted or failed; with
+    /// [`MigrationFailureReason::OutcomeUnknown`] the source has handed the
+    /// daemon over and the target never confirmed it.
     ///
     /// This method has no deadline of its own, and returns all the same: a
     /// migration whose peer fails, or that makes no progress for
@@ -2378,8 +2379,12 @@ impl MigrationHandle {
 
     /// Like [`Self::wait`] with a caller-controlled timeout. A
     /// timeout aborts the orchestrator-side record and returns
-    /// `Err(MigrationError::StateFailed)`; a graceful `Complete`
-    /// returns `Ok`.
+    /// `Err(MigrationError::StateFailed)`.
+    ///
+    /// Once the source has been told to hand the daemon over the migration
+    /// cannot be undone. A timeout then ends only this wait, with
+    /// [`MigrationFailureReason::OutcomeUnknown`]; the migration goes on, and
+    /// another [`Self::wait`] on a clone reports how it ends.
     pub async fn wait_with_timeout(self, timeout: std::time::Duration) -> Result<(), DaemonError> {
         let deadline = tokio::time::Instant::now() + timeout;
         self.wait_until(Some(deadline)).await
@@ -2492,7 +2497,7 @@ impl MigrationHandle {
     }
 
     /// Poll a single migration attempt's outcome. Returns:
-    /// - `Ok(())` on Complete.
+    /// - `Ok(())` once the target has confirmed that it is live.
     /// - `Err(MigrationFailed(reason))` when the dispatcher
     ///   observed a structured failure.
     /// - `Err(Migration(_))` on overall-timeout or unknown abort.
@@ -2506,14 +2511,10 @@ impl MigrationHandle {
         loop {
             let current_phase = self.runtime.inner.orchestrator.status(self.origin_hash);
             match current_phase {
-                Some(phase) => {
-                    if phase == MigrationPhase::Complete {
-                        // Give the dispatcher a beat to finish
-                        // cleanup, then surface success.
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        return Ok(());
-                    }
-                }
+                // `Complete` included: the source is done then, and the
+                // target has yet to go live. Its confirmation removes the
+                // record.
+                Some(_) => {}
                 None => {
                     // A recorded failure is authoritative — the
                     // dispatcher populates `recent_failures` before
@@ -2571,8 +2572,16 @@ impl MigrationHandle {
                             .runtime
                             .inner
                             .orchestrator
-                            .abort_migration(self.origin_hash, "timeout".into())
-                            .is_ok();
+                            .abort_before_handover(self.origin_hash, "timeout".into());
+                        if matches!(aborted, Ok(None)) {
+                            return Err(DaemonError::MigrationFailed(
+                                MigrationFailureReason::OutcomeUnknown(format!(
+                                    "timed out waiting in phase {current_phase:?}; the source \
+                                     has handed the daemon over, and the migration goes on"
+                                )),
+                            ));
+                        }
+                        let aborted = aborted.is_ok();
                         if aborted {
                             failures.entry(self.origin_hash).or_insert_with(|| {
                                 MigrationFailureReason::StateFailed("migration timed out".into())
@@ -2739,8 +2748,9 @@ impl MigrationHandle {
     /// Request abort. The orchestrator emits a `MigrationFailed`
     /// message to involved nodes and clears its record; the target
     /// rolls back via its own handler. Best-effort — a migration
-    /// past `Cutover` cannot be undone cleanly because routing has
-    /// already flipped.
+    /// past `Cutover` cannot be undone, because the source has handed
+    /// the daemon over. This then returns `Ok` without aborting, and the
+    /// migration goes on; [`Self::wait`] reports how it ends.
     pub async fn cancel(&self) -> Result<(), DaemonError> {
         // Record the abort in the same critical section that drops the
         // orchestrator's record. The wait loop reads "record gone + no
@@ -2764,8 +2774,11 @@ impl MigrationHandle {
                 .runtime
                 .inner
                 .orchestrator
-                .abort_migration(self.origin_hash, "cancel requested".into())
+                .abort_before_handover(self.origin_hash, "cancel requested".into())
                 .map_err(DaemonError::Migration)?;
+            let Some(msg) = msg else {
+                return Ok(());
+            };
             failures
                 .entry(self.origin_hash)
                 .or_insert_with(|| MigrationFailureReason::StateFailed("cancel requested".into()));
