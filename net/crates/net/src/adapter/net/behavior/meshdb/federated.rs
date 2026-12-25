@@ -2434,7 +2434,8 @@ mod tests {
                 let row: AggregateRowPayload = postcard::from_bytes(payload).unwrap();
                 assert_eq!(row.value, expected);
                 let asked: &[bool] = if refuse {
-                    &[true, true, false, false]
+                    // Refused by the first, which is then asked for the rows.
+                    &[true, false, false]
                 } else {
                     &[true, true]
                 };
