@@ -763,6 +763,7 @@ mod tests {
 
         for (seq, len) in [(1u64, 4u32), (0, CHUNK_MAX_HARD_CEILING_BYTES + 1)] {
             let mut pull = RangePull::new(1, 7, 0, None, Instant::now());
+            pull.requests();
             let mut record = Vec::new();
             record.put_u64_le(seq);
             record.put_u32_le(len);

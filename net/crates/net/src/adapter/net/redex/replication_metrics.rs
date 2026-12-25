@@ -830,8 +830,8 @@ mod tests {
         // HELP + TYPE blocks per metric.
         let help_lines = text.matches("# HELP ").count();
         let type_lines = text.matches("# TYPE ").count();
-        assert_eq!(help_lines, 10, "expected 10 HELP lines, got {help_lines}");
-        assert_eq!(type_lines, 10, "expected 10 TYPE lines, got {type_lines}");
+        assert_eq!(help_lines, 11, "expected 11 HELP lines, got {help_lines}");
+        assert_eq!(type_lines, 11, "expected 11 TYPE lines, got {type_lines}");
     }
 
     #[test]
