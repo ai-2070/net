@@ -516,6 +516,13 @@ impl DaemonRegistry {
         Ok(f(&host))
     }
 
+    /// [`MeshDaemon::snapshot_size_hint`](super::MeshDaemon::snapshot_size_hint)
+    /// of a registered daemon.
+    pub(super) fn snapshot_size_hint(&self, origin_hash: u64) -> Option<u64> {
+        let hint = self.with_host(origin_hash, |host| host.snapshot_size_hint());
+        hint.ok().flatten()
+    }
+
     /// Clone the signing keypair of a locally-registered daemon.
     ///
     /// Used by the migration-source path to seal the daemon's

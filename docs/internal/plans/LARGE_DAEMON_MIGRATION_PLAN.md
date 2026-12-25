@@ -7,7 +7,7 @@ to begin. The table is updated with each phase.
 
 | Phase | What | State |
 |---|---|---|
-| 1 | Settings, the target's announcement of its limit, refusals | Open |
+| 1 | Settings, the target's announcement of its limit, refusals | Done 2026-12-25 |
 | 2 | `SnapshotByRef`: encrypted chunks, fetch, verify, restore | Open |
 | 3 | Clean-up and retry | Open |
 | 4 | A larger event log | Open |
@@ -41,9 +41,13 @@ and nodes of older versions keep working.
 Above 64 MiB:
 
 1. **The target says what it takes.** It announces the largest snapshot it
-   accepts. The source reads that before it calls `snapshot()`. No announcement,
-   as from an older version, means 64 MiB, and the source refuses the move with
-   `SnapshotTooLarge` as it does today.
+   accepts, if that is more than 64 MiB. No announcement, as from an older
+   version, means 64 MiB, and the source refuses the move with
+   `SnapshotTooLarge` as it does today. *Corrected in phase 1:* the size of a
+   snapshot is known only once it is taken, so a source can refuse before
+   `snapshot()` only if the daemon says how large it is about. It can, with the
+   new `MeshDaemon::snapshot_size_hint`. Without a hint the source refuses after
+   `snapshot()` and before it encodes anything.
 2. **The source cuts the encoded snapshot into 4 MiB chunks** and encrypts each
    for the target. Blob transfer serves whoever has a session and names a hash,
    and a daemon's state must not be readable on those terms. The key is derived
@@ -84,10 +88,13 @@ short. A retry of the same snapshot to the same target reuses what is there.
 
 ## Limits
 
-- `max_migration_snapshot_bytes`: what a node accepts, 64 MiB by default and at
+Set with `MigrationLimits`, on `DaemonRuntime::set_migration_limits`.
+
+- `max_snapshot_bytes`: what a node accepts, 64 MiB by default and at
   most 4 GiB. Large moves are opt-in for the operator of the target.
-- `max_migration_inflight_bytes`: for all moves into a node together.
-- `max_migration_log_bytes`: the events kept for the target during a move
+- `max_inflight_bytes`: for all moves into a node together. One full snapshot
+  unless set.
+- `max_log_bytes` (phase 4): the events kept for the target during a move
   (`MAX_LOGGED_BYTES`, and `MAX_PENDING_BUFFER_BYTES` at the target), 64 MiB by
   default. Past 64 MiB they go to disk. The count limit of 1,000,000 grows with it.
 - Timeouts count progress, a chunk that arrived or an event that was replayed,
@@ -102,7 +109,7 @@ Each is committed and pushed by itself and leaves the tree working. A large
 snapshot is refused until phase 2 is in.
 
 1. **Settings, announcement, refusals.** Tests: a source refuses before it calls
-   `snapshot()`; a target refuses what is over its limit without reserving
+   `snapshot()` for a daemon that says its size; a target refuses what is over its limit without reserving
    anything; an older target gets today's error; the defaults change nothing.
 2. **`SnapshotByRef`.** Tests: a 200 MiB daemon moves between two nodes; a chunk,
    a list, a length or a key that was changed is refused; a proof does not pass

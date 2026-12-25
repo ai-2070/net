@@ -97,6 +97,15 @@ pub trait MeshDaemon: Send + Sync {
         None
     }
 
+    /// About how many bytes [`Self::snapshot`] would return now, if that is
+    /// known without taking one.
+    ///
+    /// A daemon that says so is not asked for a snapshot which the target of
+    /// its migration would not accept.
+    fn snapshot_size_hint(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether this daemon carries persistent state that
     /// migration / restart paths must preserve.
     ///

@@ -1633,6 +1633,8 @@ pub struct MigrationOrchestrator {
     /// this as `None`; the fallback is direct-snapshot behavior
     /// with a `tracing::warn!` flagging the gap.
     source_handler: Option<Arc<MigrationSourceHandler>>,
+    /// What this node allows for large daemons.
+    large: Arc<super::large_moves::LargeMoves>,
 }
 
 impl MigrationOrchestrator {
@@ -1648,6 +1650,7 @@ impl MigrationOrchestrator {
             daemon_registry,
             local_node_id,
             source_handler: None,
+            large: Arc::default(),
         }
     }
 
@@ -1658,6 +1661,45 @@ impl MigrationOrchestrator {
     pub fn with_source_handler(mut self, source_handler: Arc<MigrationSourceHandler>) -> Self {
         self.source_handler = Some(source_handler);
         self
+    }
+
+    /// What this node allows for daemons with more than 64 MiB of state, to
+    /// be set before the message handler is given to a node.
+    pub fn large_moves(&self) -> &Arc<super::large_moves::LargeMoves> {
+        &self.large
+    }
+
+    /// Whether `target` accepts the daemon, as far as the daemon can say
+    /// without a snapshot.
+    pub(crate) fn check_size_hint(
+        &self,
+        daemon_origin: u64,
+        target: u64,
+    ) -> Result<(), MigrationError> {
+        match self.daemon_registry.snapshot_size_hint(daemon_origin) {
+            Some(size) => self.large.check_size(size, target),
+            None => Ok(()),
+        }
+    }
+
+    /// The messages that bring `snapshot`, of a daemon on this node, to
+    /// `target_node` by way of `orchestrator_node`.
+    pub(crate) fn snapshot_messages(
+        &self,
+        daemon_origin: u64,
+        snapshot: &StateSnapshot,
+        target_node: u64,
+        orchestrator_node: u64,
+    ) -> Result<Vec<MigrationMessage>, MigrationError> {
+        self.large.check_size(snapshot.encoded_len(), target_node)?;
+        let bytes = snapshot.try_to_bytes().map_err(|e| {
+            MigrationError::StateFailed(format!("snapshot serialization failed: {e}"))
+        })?;
+        let mut chunks = chunk_snapshot(daemon_origin, bytes, snapshot.through_seq)?;
+        if let Some(keypair) = self.daemon_registry.daemon_keypair(daemon_origin) {
+            SnapshotProof::sign(&mut chunks, &keypair, target_node, orchestrator_node)?;
+        }
+        Ok(chunks)
     }
 
     /// Shared handle to the daemon registry this orchestrator was
@@ -1718,6 +1760,8 @@ impl MigrationOrchestrator {
             // (`migration_handler.rs:310-312`); we mirror that
             // here.
             //
+            self.check_size_hint(daemon_origin, target_node)?;
+
             // `orchestrator_node` is `local_node_id` here — for a
             // self-initiated local migration the orchestrator IS this
             // node, so the source handler's reply-routing field
@@ -1781,12 +1825,10 @@ impl MigrationOrchestrator {
             // migrate later.
             let (snapshot, messages) = seal(snapshot)
                 .and_then(|snapshot| {
-                    let bytes = snapshot
-                        .try_to_bytes()
-                        .map_err(|e| MigrationError::StateFailed(e.to_string()))?;
-                    let mut chunks = chunk_snapshot(daemon_origin, bytes, snapshot.through_seq)?;
-                    self.sign_snapshot(daemon_origin, target_node, &mut chunks)?;
-                    Ok((snapshot, chunks))
+                    let here = self.local_node_id;
+                    let messages =
+                        self.snapshot_messages(daemon_origin, &snapshot, target_node, here)?;
+                    Ok((snapshot, messages))
                 })
                 .inspect_err(|_| {
                     if let Some(handler) = &self.source_handler {

@@ -18,6 +18,7 @@ use crate::adapter::net::compute::{
     Handover, MigrationCheck, MigrationError, MigrationMessage, MigrationOrchestrator,
     MigrationPhase, MigrationSourceHandler, MigrationTargetHandler, MoveEntry, ProofCheck,
     SnapshotProof, SnapshotReassembler, SubscriptionBinding, SubscriptionChange, MAX_SNAPSHOT_AGE,
+    MAX_SNAPSHOT_CHUNK_SIZE, MAX_SNAPSHOT_SIZE,
 };
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::snapshot::StateSnapshot;
@@ -578,28 +579,26 @@ impl MigrationSubprotocolHandler {
                 // on a reply that never comes. The orchestrator passed the
                 // policy gate above, so naming the cause discloses nothing
                 // to an unauthorized peer.
-                let started =
-                    match self
-                        .source_handler
+                let start = || {
+                    self.orchestrator
+                        .check_size_hint(daemon_origin, target_node)?;
+                    self.source_handler
                         .start_snapshot(daemon_origin, target_node, from_node)
+                };
+                let started = match start() {
+                    // A stale attempt from this same orchestrator: it
+                    // admits one migration per origin, so a new TakeSnapshot
+                    // from it means it has given that attempt up (its abort
+                    // did not reach this node). Supersede it.
+                    Err(MigrationError::AlreadyMigrating(_))
+                        if self.source_handler.orchestrator_node(daemon_origin)
+                            == Some(from_node) =>
                     {
-                        // A stale attempt from this same orchestrator: it
-                        // admits one migration per origin, so a new TakeSnapshot
-                        // from it means it has given that attempt up (its abort
-                        // did not reach this node). Supersede it.
-                        Err(MigrationError::AlreadyMigrating(_))
-                            if self.source_handler.orchestrator_node(daemon_origin)
-                                == Some(from_node) =>
-                        {
-                            let _ = self.source_handler.abort(daemon_origin);
-                            self.source_handler.start_snapshot(
-                                daemon_origin,
-                                target_node,
-                                from_node,
-                            )
-                        }
-                        other => other,
-                    };
+                        let _ = self.source_handler.abort(daemon_origin);
+                        start()
+                    }
+                    other => other,
+                };
                 let mut snapshot = match started {
                     Ok(snapshot) => snapshot,
                     Err(e) => {
@@ -664,36 +663,20 @@ impl MigrationSubprotocolHandler {
                 // consumes the reply and retry semantics kick in,
                 // the same shape as `maybe_seal_envelope` failure
                 // above. So does a snapshot larger than any target accepts.
-                let through_seq = snapshot.through_seq;
-                let chunks = snapshot
-                    .try_to_bytes()
-                    .map_err(|e| format!("snapshot serialization failed: {e}"))
-                    .and_then(|bytes| {
-                        crate::adapter::net::compute::orchestrator::chunk_snapshot(
-                            daemon_origin,
-                            bytes,
-                            through_seq,
-                        )
-                        .map_err(|e| e.to_string())
-                    });
                 let orch = self
                     .source_handler
                     .orchestrator_node(daemon_origin)
                     .unwrap_or(from_node);
-                let chunks = chunks.and_then(|mut chunks| {
-                    if let Some(keypair) = self
-                        .orchestrator
-                        .daemon_registry()
-                        .daemon_keypair(daemon_origin)
-                    {
-                        SnapshotProof::sign(&mut chunks, &keypair, target_node, orch)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    Ok(chunks)
-                });
-                let chunks = match chunks {
-                    Ok(chunks) => chunks,
-                    Err(detail) => {
+                let messages = self.orchestrator.snapshot_messages(
+                    daemon_origin,
+                    &snapshot,
+                    target_node,
+                    orch,
+                );
+                let messages = match messages {
+                    Ok(messages) => messages,
+                    Err(e) => {
+                        let detail = e.to_string();
                         let _ = self.source_handler.abort(daemon_origin);
                         let reason =
                             crate::adapter::net::compute::MigrationFailureReason::StateFailed(
@@ -709,7 +692,7 @@ impl MigrationSubprotocolHandler {
                         return Ok(outbound);
                     }
                 };
-                for chunk in chunks {
+                for chunk in messages {
                     outbound.push(OutboundMigrationMessage {
                         dest_node: orch,
                         payload: wire::encode(&chunk)?,
@@ -1651,6 +1634,11 @@ impl MigrationSubprotocolHandler {
                     );
                 }
             }
+        }
+        // No source cuts one into more parts than this.
+        let parts = MAX_SNAPSHOT_SIZE.div_ceil(MAX_SNAPSHOT_CHUNK_SIZE);
+        if shape.1 as usize > parts {
+            return refused("the snapshot is larger than 64 MiB");
         }
         if self.target_handler.is_migrating(daemon_origin) {
             return Ok(());
@@ -3292,6 +3280,102 @@ mod tests {
         let target = net.nodes[&TARGET].0.target_handler();
         assert_eq!(target.abandon_orphans(Duration::ZERO), [net.origin]);
         assert!(!net.nodes[&TARGET].1.contains(net.origin));
+    }
+
+    /// A daemon that knows how much state it has, and whose state is not
+    /// needed to refuse it.
+    struct KnowsItsSize(u64);
+
+    impl MeshDaemon for KnowsItsSize {
+        fn name(&self) -> &str {
+            "knows its size"
+        }
+        fn requirements(&self) -> CapabilityFilter {
+            CapabilityFilter::default()
+        }
+        fn process(&mut self, _event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+            Ok(vec![])
+        }
+        fn snapshot(&self) -> Option<Bytes> {
+            panic!("not asked for a snapshot that the target would refuse");
+        }
+        fn snapshot_size_hint(&self) -> Option<u64> {
+            Some(self.0)
+        }
+        fn restore(&mut self, _state: Bytes) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    /// The limit is looked at before `snapshot()`, wherever the migration is
+    /// driven from.
+    #[test]
+    fn a_daemon_that_is_too_large_is_not_asked_for_a_snapshot() {
+        let reg = Arc::new(DaemonRegistry::new());
+        let kp = EntityKeypair::generate();
+        let origin = kp.origin_hash();
+        let daemon = Box::new(KnowsItsSize(MAX_SNAPSHOT_SIZE as u64 + 1));
+        reg.register(DaemonHost::new(daemon, kp, DaemonHostConfig::default()))
+            .unwrap();
+        let source = Arc::new(MigrationSourceHandler::new(reg.clone()));
+        let orch = MigrationOrchestrator::new(reg.clone(), 0x1111);
+        let orch = Arc::new(orch.with_source_handler(source.clone()));
+        let refused = orch.start_migration(origin, 0x1111, 0x2222);
+        assert!(
+            matches!(
+                refused,
+                Err(MigrationError::SnapshotTooLarge {
+                    max: MAX_SNAPSHOT_SIZE,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        let target = Arc::new(MigrationTargetHandler::new(reg));
+        let handler = MigrationSubprotocolHandler::new(orch, source.clone(), target, 0x1111);
+        let take = wire::encode(&MigrationMessage::TakeSnapshot {
+            daemon_origin: origin,
+            target_node: 0x2222,
+        });
+        let answer = handler.handle_message(&take.unwrap(), 0x1111).unwrap();
+        let answer = wire::decode(&answer[0].payload).unwrap();
+        assert!(matches!(answer, MigrationMessage::MigrationFailed { .. }));
+        assert!(!source.is_migrating(origin));
+    }
+
+    /// Nothing is kept of a snapshot that says it is larger than any source
+    /// may send in parts. It used to be refused once 64 MiB of it had come.
+    #[test]
+    fn a_target_refuses_too_many_chunks_at_the_first() {
+        let keypair = EntityKeypair::generate();
+        let daemon = DaemonHost::new(
+            Box::new(TestDaemon { value: 1 }),
+            keypair.clone(),
+            DaemonHostConfig::default(),
+        );
+        let net = Net::new(0x3333, |_, _| false);
+        let target = &net.nodes[&TARGET].0;
+        let new = || Box::new(TestDaemon { value: 0 }) as Box<dyn MeshDaemon>;
+        target
+            .target_handler()
+            .factories()
+            .register(keypair.clone(), DaemonHostConfig::default(), new)
+            .unwrap();
+        let most = MAX_SNAPSHOT_SIZE.div_ceil(MAX_SNAPSHOT_CHUNK_SIZE) as u32;
+        for (total, taken) in [(most, true), (most + 1, false)] {
+            let mut chunks = signed_chunks(&daemon.take_snapshot().unwrap(), 1, &keypair, 0x3333);
+            if let MigrationMessage::SnapshotReady { total_chunks, .. } = &mut chunks[0] {
+                *total_chunks = total;
+            }
+            SnapshotProof::sign(&mut chunks, &keypair, TARGET, 0x3333).unwrap();
+            let chunk = wire::encode(&chunks[0]).unwrap();
+            let answers = target.handle_message(&chunk, 0x3333).unwrap();
+            assert_eq!(answers.is_empty(), taken, "{total} chunks");
+            assert_eq!(
+                target.reassemblers.remove(&keypair.origin_hash()).is_some(),
+                taken
+            );
+        }
     }
 
     /// A daemon whose state no target would accept.

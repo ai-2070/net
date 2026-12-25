@@ -26151,7 +26151,8 @@ impl MeshNode {
     /// cleanup path — the mesh must not hold a live handler
     /// pointing at a runtime that is no longer serving daemons.
     pub fn set_migration_handler(&self, handler: Arc<MigrationSubprotocolHandler>) {
-        self.migration_handler.store(Some(handler));
+        self.migration_handler.store(Some(Arc::clone(&handler)));
+        self.attach_migration_handler(&handler);
     }
 
     /// Uninstall the migration subprotocol handler. After this
@@ -54278,6 +54279,10 @@ impl MeshNode {
             .add_tag(migration::MIGRATION_STREAM_TAG.to_string())
             .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string())
             .add_tag(PINGWAVE_BATCH_CAPABILITY_TAG.to_string());
+        let caps = match self.max_snapshot_tag() {
+            Some(tag) => caps.add_tag(tag),
+            None => caps,
+        };
         #[cfg(feature = "meshdb")]
         let caps = caps.add_tag(super::behavior::meshdb::transport::MESHDB_STREAM_TAG.to_string());
 

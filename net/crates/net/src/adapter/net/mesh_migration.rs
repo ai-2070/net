@@ -23,11 +23,13 @@ use tokio::sync::Notify;
 
 use super::MeshNode;
 use crate::adapter::net::behavior::fold::capability::capability_tags_for;
+use crate::adapter::net::behavior::fold::{CapabilityFold, Fold};
+use crate::adapter::net::compute::large_moves::{limit_in_tag, MigrationNode};
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_BYTES};
 use crate::adapter::net::compute::{MigrationError, MigrationMessage, SUBPROTOCOL_MIGRATION};
 use crate::adapter::net::stream::{Reliability, StreamConfig, StreamError};
 use crate::adapter::net::stream_handle::Stream;
-use crate::adapter::net::subprotocol::OutboundMigrationMessage;
+use crate::adapter::net::subprotocol::{MigrationSubprotocolHandler, OutboundMigrationMessage};
 
 /// Announced by a node that acknowledges and orders the packets of the
 /// migration subprotocol. A peer that does not announce it gets datagrams.
@@ -416,6 +418,33 @@ impl MeshNode {
         capability_tags_for(&self.capability_fold, peer)
     }
 
+    /// Tell `handler` about this node, and peers about the handler: called when
+    /// it is installed.
+    pub(super) fn attach_migration_handler(&self, handler: &MigrationSubprotocolHandler) {
+        let large = handler.orchestrator().large_moves();
+        large.attach(Arc::new(NodeLink {
+            capabilities: Arc::clone(&self.capability_fold),
+        }));
+        // Peers learn a larger limit from an announcement. One that was sent
+        // before this does not have it.
+        let node = self.self_weak.get().and_then(Weak::upgrade);
+        let runtime = tokio::runtime::Handle::try_current();
+        if let (Some(_), Some(node), Ok(runtime)) = (large.tag(), node, runtime) {
+            runtime.spawn(async move {
+                if let Err(e) = node.reannounce_current_capabilities().await {
+                    tracing::debug!(error = %e, "migration limit not announced yet");
+                }
+            });
+        }
+    }
+
+    /// The tag with the largest snapshot this node accepts, if it is more than
+    /// others assume.
+    pub(super) fn max_snapshot_tag(&self) -> Option<String> {
+        let handler = self.migration_handler.load();
+        handler.as_ref()?.orchestrator().large_moves().tag()
+    }
+
     fn takes_migration_streams(&self, peer: u64) -> bool {
         let tags = capability_tags_for(&self.capability_fold, peer);
         tags.iter().any(|tag| tag == MIGRATION_STREAM_TAG)
@@ -435,6 +464,18 @@ impl MeshNode {
             .with_scheduled(true);
         config.subprotocol_id = SUBPROTOCOL_MIGRATION;
         self.open_stream(to, u64::from(SUBPROTOCOL_MIGRATION) << 48 | nonce, config)
+    }
+}
+
+/// What the migration handler asks of the node.
+struct NodeLink {
+    capabilities: Arc<Fold<CapabilityFold>>,
+}
+
+impl MigrationNode for NodeLink {
+    fn announced_snapshot_limit(&self, peer: u64) -> Option<u64> {
+        let tags = capability_tags_for(&self.capabilities, peer);
+        tags.iter().find_map(|tag| limit_in_tag(tag))
     }
 }
 
@@ -733,6 +774,29 @@ mod network_tests {
             self.mesh.set_stream_deliver_hook_for_test(Some(hook));
             lost
         }
+    }
+
+    /// A source learns a larger limit from what the target announces, also
+    /// if the handler is installed after the first announcement.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_announces_the_largest_snapshot_it_accepts() {
+        use crate::adapter::net::compute::MigrationLimits;
+        let ([a, b], _) = peers::<2>(1, true).await;
+        let link = NodeLink {
+            capabilities: Arc::clone(&a.mesh.capability_fold),
+        };
+        let announced = || link.announced_snapshot_limit(b.mesh.node_id());
+        assert_eq!(announced(), None, "the default says nothing");
+        assert!(!a.daemons.contains(0));
+
+        let handler = b.mesh.migration_handler.load_full().unwrap();
+        let limits = MigrationLimits::new()
+            .with_max_snapshot_bytes(1 << 30)
+            .with_chunk_dir("unused");
+        b.orchestrator.large_moves().set_limits(limits).unwrap();
+        b.mesh.set_migration_handler(handler);
+        until("the limit to arrive", || announced() == Some(1 << 30)).await;
     }
 
     /// Losing one packet of a snapshot used to end the migration. 10 MiB is

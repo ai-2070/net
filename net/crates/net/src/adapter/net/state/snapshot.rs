@@ -284,6 +284,16 @@ impl StateSnapshot {
             .expect("StateSnapshot::to_bytes — call try_to_bytes for fallible serialization")
     }
 
+    /// How many bytes [`Self::try_to_bytes`] returns.
+    pub fn encoded_len(&self) -> u64 {
+        let envelope = match self.identity_envelope {
+            Some(_) => IDENTITY_ENVELOPE_SIZE,
+            None => 0,
+        };
+        let fixed = V1_MAGIC.len() + 1 + 32 + 8 + CAUSAL_LINK_SIZE + 8 + 4 + 4 + 1;
+        fixed as u64 + envelope as u64 + self.state.len() as u64 + self.bindings_bytes.len() as u64
+    }
+
     /// Fallible serialization to bytes.
     ///
     /// Returns `SnapshotError::ExceedsWireFormat { .. }` when

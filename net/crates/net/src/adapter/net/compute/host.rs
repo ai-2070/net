@@ -407,6 +407,10 @@ impl DaemonHost {
         self.handed_over = false;
     }
 
+    pub(super) fn snapshot_size_hint(&self) -> Option<u64> {
+        self.daemon.snapshot_size_hint()
+    }
+
     /// Whether the daemon has been handed over to another node. A
     /// subscription recorded here now would not reach it.
     pub fn has_moved(&self) -> bool {
