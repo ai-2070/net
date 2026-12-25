@@ -1,0 +1,26 @@
+net/crates/net/docs/SENSING.md
+  s_77756dea984ca7::t_3258ff6ba9aebb 367-370
+net/crates/net/sdk/tests/gpu_federation.rs
+  s_77756dea984ca7::t_0034896b7b5edc 750-753
+  s_77756dea984ca7::t_3258ff6ba9aebb 744-749,754-770
+net/crates/net/sdk/examples/gpu_federation/processes.rs
+  s_77756dea984ca7::t_3258ff6ba9aebb 24-25,55-57,109,118,149-163,300-303,327-329,335-341
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_117c585cb05a41 3380-3381,11277-11282,11631-11672,15815,18486,18494,20989-20995,21039,21055,21157-21158,21188-21194,21209-21212,21233-21234,21617,21671-21672,30786-30787,32832,36365
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "46a065989639df61311cf01b912df68dc0e2f468",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
