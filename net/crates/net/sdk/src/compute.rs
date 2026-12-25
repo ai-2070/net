@@ -44,6 +44,7 @@
 //! # }
 //! ```
 
+use futures::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -221,13 +222,13 @@ struct Inner {
     /// Channels this node has joined for a daemon that is moving here and
     /// does not have them in its ledger yet, by daemon.
     joined_early: Mutex<HashMap<u64, Vec<SubscriptionBinding>>>,
-    /// Serializes node-level channel membership changes against the
-    /// daemon ledgers. A subscribe records its ledger entry only after the
+    /// Serializes, for each channel, node-level membership changes against
+    /// the daemon ledgers. A subscribe records its ledger entry only after the
     /// wire join, so without this an unsubscribe / stop / migration
     /// teardown running in that window saw no other holder and left the
     /// node — cutting off the daemon whose join had just been acked (code
     /// review 2026-10-11, RUST-3). Held across the wire call; async.
-    membership: tokio::sync::Mutex<()>,
+    membership: MembershipLocks,
     /// The tokio runtime [`DaemonRuntime::start`] ran on, captured there
     /// so work started from a synchronous entry point can still spawn.
     /// A group's `scale_to` is sync and the Go (cgo thread) and Python
@@ -361,7 +362,7 @@ impl DaemonRuntime {
                 target_handler,
                 recent_failures: Mutex::new(HashMap::new()),
                 joined_early: Mutex::new(HashMap::new()),
-                membership: tokio::sync::Mutex::new(()),
+                membership: MembershipLocks::default(),
                 runtime: std::sync::OnceLock::new(),
                 simulate_not_ready: AtomicBool::new(false),
                 spawn_stall_ms: std::sync::atomic::AtomicU32::new(0),
@@ -664,7 +665,7 @@ impl DaemonRuntime {
             }
             let inner = inner_for_teardown.clone();
             rt_for_teardown.spawn(async move {
-                teardown_subscriptions(inner, origin_hash, bindings).await;
+                teardown_subscriptions(inner, bindings).await;
             });
         });
         let inner_for_readiness = self.inner.clone();
@@ -694,8 +695,7 @@ impl DaemonRuntime {
                     // For a daemon that does not come after all.
                     let inner = inner_for_failure.clone();
                     rt_for_failure.spawn(async move {
-                        let _membership = inner.membership.lock().await;
-                        leave_unheld_channels(&inner, None, joined).await;
+                        leave_unheld_channels(&inner, joined).await;
                     });
                 }
             });
@@ -1132,25 +1132,24 @@ impl DaemonRuntime {
         if self.state() == State::Registering {
             return Err(DaemonError::NotReady);
         }
-        // Snapshot the ledger before the host goes: a stopped daemon's
-        // subscriptions used to stay on publisher rosters until the session
-        // timed out. Under the membership lock, taken BEFORE the snapshot and
-        // the unregister: otherwise a subscribe for this daemon could join
-        // in between, fail to record (host gone) and leave the node on the
-        // roster (cubic review of PR #1228).
-        let membership = self.inner.membership.lock().await;
-        let bindings = self
-            .inner
-            .registry
-            .with_host(origin_hash, |host| host.bindings_snapshot().subscriptions)
-            .unwrap_or_default();
+        // Read the ledger and unregister in one step under the host's lock: a
+        // stopped daemon's subscriptions used to stay on publisher rosters
+        // until the session timed out. A subscribe that is under way for this
+        // daemon either has recorded its channel by now, or finds the daemon
+        // gone and leaves the channel itself.
+        let registry = &self.inner.registry;
+        let (stopped, bindings) = registry
+            .with_host(origin_hash, |host| {
+                let bindings = host.bindings_snapshot().subscriptions;
+                (registry.unregister(origin_hash), bindings)
+            })
+            .unwrap_or_else(|_| (registry.unregister(origin_hash), Vec::new()));
         // Treat a missing daemon as success during ShuttingDown —
         // the shutdown sweep drained it.
-        match self.inner.registry.unregister(origin_hash) {
+        match stopped {
             Ok(_) => {
                 self.inner.factory_registry.remove(origin_hash);
-                leave_unheld_channels(&self.inner, Some(origin_hash), bindings).await;
-                drop(membership);
+                leave_unheld_channels(&self.inner, bindings).await;
                 Ok(())
             }
             Err(CoreDaemonError::NotFound(_)) if self.state() == State::ShuttingDown => Ok(()),
@@ -1288,10 +1287,8 @@ impl DaemonRuntime {
         token: Option<PermissionToken>,
     ) -> Result<(), DaemonError> {
         self.require_ready()?;
-        // Join + ledger record as one step against concurrent leaves — and
-        // the registration check inside it, so a concurrent `stop()` either
-        // finishes first (NotFound here) or waits for the record.
-        let _membership = self.inner.membership.lock().await;
+        // Join + ledger record as one step against concurrent leaves.
+        let membership = self.inner.membership.lock(publisher, &channel).await;
         if !self.inner.registry.contains(origin_hash) {
             return Err(DaemonError::Core(CoreDaemonError::NotFound(origin_hash)));
         }
@@ -1350,7 +1347,8 @@ impl DaemonRuntime {
             Err(e) => e,
         };
         // This node joined for nobody.
-        leave_unheld_channels(&self.inner, Some(origin_hash), vec![binding]).await;
+        drop(membership);
+        leave_unheld_channels(&self.inner, vec![binding]).await;
         Err(DaemonError::Core(error))
     }
 
@@ -1368,7 +1366,7 @@ impl DaemonRuntime {
         // roster when no other daemon on this runtime still holds the
         // same (publisher, channel) — otherwise one daemon's unsubscribe
         // silently cut off its co-located siblings (SDK audit 2026-10-11).
-        let _membership = self.inner.membership.lock().await;
+        let _membership = self.inner.membership.lock(publisher, &channel).await;
         if !self.inner.registry.contains(origin_hash) {
             return Err(DaemonError::Core(CoreDaemonError::NotFound(origin_hash)));
         }
@@ -1385,7 +1383,7 @@ impl DaemonRuntime {
                 })?;
         }
         // A daemon handed over to another node meanwhile still has the channel
-        // there. `stop` takes the lock too, so it is no other reason.
+        // there, and one that was stopped has no ledger to change.
         let forgotten = self.inner.registry.with_host(origin_hash, |host| {
             let here = !host.has_moved();
             if here {
@@ -1838,7 +1836,7 @@ impl DaemonRuntime {
 
     /// Leave the channels the removed group members held, as `stop`
     /// does for a single daemon: each `(publisher, channel)` no other
-    /// local daemon still holds is unsubscribed, under the runtime's
+    /// local daemon still holds is unsubscribed, under that channel's
     /// membership lock. Members still registered (the shrink did not
     /// remove them) are skipped.
     ///
@@ -1879,8 +1877,8 @@ impl DaemonRuntime {
         };
         let inner = self.inner.clone();
         handle.spawn(async move {
-            for (origin, bindings) in removed {
-                teardown_removed_member(&inner, origin, bindings).await;
+            for (_, bindings) in removed {
+                leave_unheld_channels(&inner, bindings).await;
             }
         });
     }
@@ -1981,12 +1979,12 @@ async fn replay_subscriptions(inner: Arc<Inner>, origin_hash: u64) {
 /// Bring this node's membership of `channels` in line with the daemon's
 /// ledger: join those it has, and leave those that no daemon here has.
 ///
-/// The ledger is read for each channel in turn, under `Inner::membership`,
-/// so that two of these, or one and a call to `unsubscribe_channel`, end with
+/// The ledger is read for each channel in turn, under its
+/// lock in `Inner::membership`, so that two of these, or one and a call to `unsubscribe_channel`, end with
 /// what the ledger says whichever comes last.
 async fn sync_subscriptions(inner: &Inner, origin_hash: u64, channels: Vec<(u64, ChannelName)>) {
     for (publisher, channel) in channels {
-        let _membership = inner.membership.lock().await;
+        let membership = inner.membership.lock(publisher, &channel).await;
         let held = inner
             .registry
             .with_host(origin_hash, |host| host.bindings_snapshot().subscriptions)
@@ -2000,7 +1998,8 @@ async fn sync_subscriptions(inner: &Inner, origin_hash: u64, channels: Vec<(u64,
                 channel,
                 token_bytes: None,
             };
-            leave_unheld_channels(inner, None, vec![left]).await;
+            drop(membership);
+            leave_unheld_channels(inner, vec![left]).await;
             continue;
         };
         if let Err(e) = join_channel_of(mesh, &sub).await {
@@ -2045,7 +2044,7 @@ async fn join_channel_of(
 async fn join_early(inner: &Inner, origin_hash: u64, source_node: u64, sub: SubscriptionBinding) {
     let mesh = inner.mesh.inner();
     {
-        let _membership = inner.membership.lock().await;
+        let _membership = inner.membership.lock(sub.publisher, &sub.channel).await;
         // The migration may have failed while this waited.
         if !inner.target_handler.is_migrating(origin_hash) {
             return;
@@ -2084,46 +2083,80 @@ async fn join_early(inner: &Inner, origin_hash: u64, source_node: u64, sub: Subs
 /// publisher so rosters drop the source without waiting for
 /// session-timeout (~30 s). Fire-and-forget: we don't block the
 /// cutover dispatch on acks.
-async fn teardown_subscriptions(
-    inner: Arc<Inner>,
-    leaving: u64,
-    bindings: Vec<SubscriptionBinding>,
-) {
-    // Against a sibling's in-flight subscribe (see `Inner::membership`).
-    let _membership = inner.membership.lock().await;
-    leave_unheld_channels(&inner, Some(leaving), bindings).await;
-}
-
-/// Leave the channels a group member removed by a shrink held
-/// (CGRP-10), under `Inner::membership`.
 ///
-/// Whether the member is gone is decided again here, under the lock:
-/// replica and fork members derive their origin from their index, so a
-/// shrink quickly followed by a grow re-registers the same origin, and
-/// its new incarnation may have subscribed before this task ran. Its
-/// ledger then counts as a holder like any other daemon's, so a channel
-/// it holds is kept.
-#[cfg(feature = "groups")]
-async fn teardown_removed_member(inner: &Inner, origin: u64, bindings: Vec<SubscriptionBinding>) {
-    let _membership = inner.membership.lock().await;
-    let except = (!inner.registry.contains(origin)).then_some(origin);
-    leave_unheld_channels(inner, except, bindings).await;
+/// The leaving daemon may still be registered, and no longer counts as a
+/// holder: it has been handed over.
+async fn teardown_subscriptions(inner: Arc<Inner>, bindings: Vec<SubscriptionBinding>) {
+    leave_unheld_channels(&inner, bindings).await;
 }
 
-/// [`teardown_subscriptions`]'s body, for a caller already holding
-/// `Inner::membership`. A binding is kept while any daemon other than
-/// `except` still holds it.
-async fn leave_unheld_channels(
-    inner: &Inner,
-    except: Option<u64>,
-    bindings: Vec<SubscriptionBinding>,
-) {
-    for sub in bindings {
-        // Node-level membership: keep it while a co-located daemon still
-        // holds the same subscription.
-        if subscription_held_elsewhere(inner, except, sub.publisher, &sub.channel) {
-            continue;
+/// One lock for each `(publisher, channel)` whose membership is changing. A
+/// publisher that does not answer holds up its own channels only.
+#[derive(Default)]
+struct MembershipLocks {
+    /// Those that are held or waited for.
+    changing: Mutex<HashMap<(u64, ChannelName), Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl MembershipLocks {
+    async fn lock(&self, publisher: u64, channel: &ChannelName) -> MembershipGuard<'_> {
+        let key = (publisher, channel.clone());
+        let lock = self.changing.lock().entry(key.clone()).or_default().clone();
+        // Made before the wait, so that giving up on it cleans up as well.
+        let mut guard = MembershipGuard {
+            locks: self,
+            key,
+            held: None,
+        };
+        guard.held = Some(lock.lock_owned().await);
+        guard
+    }
+}
+
+/// Holds a channel's membership lock, and removes it with its last user.
+struct MembershipGuard<'a> {
+    locks: &'a MembershipLocks,
+    key: (u64, ChannelName),
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for MembershipGuard<'_> {
+    fn drop(&mut self) {
+        self.held = None;
+        let mut changing = self.locks.changing.lock();
+        // A user has a reference of its own from the moment it finds the lock.
+        if changing
+            .get(&self.key)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            changing.remove(&self.key);
         }
+    }
+}
+
+/// How many channels to leave at a time.
+const LEAVE_AT_ONCE: usize = 16;
+
+/// Leave those of `bindings` that no daemon on this runtime holds, for one
+/// that has gone. The caller must not hold their membership locks.
+///
+/// Each is decided under its own lock, against a sibling's subscribe that is
+/// under way, and because the daemon may be back by then: a group's member
+/// derives its origin from its index, so a shrink quickly followed by a grow
+/// registers the same origin again. Its ledger counts like any other's.
+async fn leave_unheld_channels(inner: &Inner, bindings: Vec<SubscriptionBinding>) {
+    let leaving = bindings.into_iter().map(|sub| leave_unheld(inner, sub));
+    futures::stream::iter(leaving)
+        .buffer_unordered(LEAVE_AT_ONCE)
+        .for_each(|()| async {})
+        .await;
+}
+
+async fn leave_unheld(inner: &Inner, sub: SubscriptionBinding) {
+    let _membership = inner.membership.lock(sub.publisher, &sub.channel).await;
+    // Node-level membership: keep it while a co-located daemon still holds
+    // the same subscription.
+    if !subscription_held_elsewhere(inner, None, sub.publisher, &sub.channel) {
         if let Err(e) = inner
             .mesh
             .inner()
@@ -2144,7 +2177,8 @@ async fn leave_unheld_channels(
 /// Whether a daemon OTHER than `except` (any daemon, for `None`) on this
 /// runtime still has `(publisher, channel)` in its subscription ledger.
 /// Channel membership is per node on the wire, so the node must stay on
-/// the publisher's roster while any local daemon still wants it.
+/// the publisher's roster while any local daemon still wants it. One that has
+/// been handed over to another node does not.
 fn subscription_held_elsewhere(
     inner: &Inner,
     except: Option<u64>,
@@ -2160,10 +2194,12 @@ fn subscription_held_elsewhere(
             inner
                 .registry
                 .with_host(origin, |host| {
-                    host.bindings_snapshot()
-                        .subscriptions
-                        .iter()
-                        .any(|b| b.publisher == publisher && b.channel == *channel)
+                    !host.has_moved()
+                        && host
+                            .bindings_snapshot()
+                            .subscriptions
+                            .iter()
+                            .any(|b| b.publisher == publisher && b.channel == *channel)
                 })
                 .unwrap_or(false)
         })
