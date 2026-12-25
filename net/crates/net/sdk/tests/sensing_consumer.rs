@@ -1890,6 +1890,7 @@ async fn a_capacity_refused_provider_reads_unknown_and_later_recovers() {
         "an unretained provider has no evidence: {refused:?}"
     );
     assert_eq!(sensed.viability(), SensedViability::Potential);
+    assert!(!sensed.is_watched(), "and the row says why");
     assert_eq!(
         armed(&consumer.node),
         0,
@@ -1905,7 +1906,7 @@ async fn a_capacity_refused_provider_reads_unknown_and_later_recovers() {
         &mut observation,
         |snap| {
             snap.provider(provider_id)
-                .is_some_and(|p| p.readiness() == ProjectedReadiness::Ready)
+                .is_some_and(|p| p.readiness() == ProjectedReadiness::Ready && p.is_watched())
         },
     )
     .await;

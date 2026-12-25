@@ -532,6 +532,19 @@ impl OrgSensingCapabilityDemand {
         self.retained.iter().map(|r| r.provider).collect()
     }
 
+    /// Whether `provider` is watched: its demand is retained, so its readiness
+    /// can arrive at all.
+    pub fn retains(&self, provider: u64) -> bool {
+        self.retained.iter().any(|r| r.provider == provider)
+    }
+
+    /// The population members that are not watched, because their acquisition
+    /// was refused.
+    fn unwatched(&self) -> Vec<u64> {
+        let population = self.population.iter().copied();
+        population.filter(|p| !self.retains(*p)).collect()
+    }
+
     /// The organization-derived audience the demand was registered under.
     pub fn audience(&self) -> sensing::AudienceScopeCommitment {
         self.audience
@@ -1300,6 +1313,24 @@ impl OrgSensingFamily {
             population: Arc::from(wanted.into_boxed_slice()),
             retained,
         });
+        // Said once per change, not per attempt: a watch converges every
+        // second, and a full lease table stays full.
+        let unwatched = demand.unwatched();
+        let before = previous.as_ref().map(|p| p.unwatched()).unwrap_or_default();
+        if unwatched != before {
+            if unwatched.is_empty() {
+                tracing::info!(capability = tag, "sensing: every provider is watched again");
+            } else {
+                tracing::warn!(
+                    capability = tag,
+                    unwatched = unwatched.len(),
+                    providers = demand.population.len(),
+                    "sensing: some providers are not watched, so their load is unknown \
+                     and calls try them after the ready ones. Most likely this node is \
+                     at its limit of watched providers"
+                );
+            }
+        }
 
         // PHASE 2 — publish the new demand under the map lock, EXTRACTING the
         // superseded entry. The superseded `Arc` must not be dropped here: its
