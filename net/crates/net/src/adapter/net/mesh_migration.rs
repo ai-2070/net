@@ -1308,20 +1308,25 @@ mod network_tests {
                 a.daemons.deliver(origin, &event(seq)).unwrap();
             }
             let daemons = a.daemons.clone();
+            let (count, progress) = tokio::sync::watch::channel(100);
             let busy = tokio::task::spawn_blocking(move || {
                 let mut seq = 100;
                 // Until the daemon is gone.
                 while daemons.deliver(origin, &event(seq)).is_ok() {
                     seq += 1;
+                    count.send_replace(seq);
                     std::thread::sleep(Duration::from_micros(50));
                 }
                 seq
             });
+            // On a loaded machine the move can be over before the thread starts.
+            until("the daemon to be busy", || *progress.borrow() > 100).await;
+            let before = *progress.borrow();
             driver.migrate(origin, a, b).await;
             until("the migration", || !driver.drives(origin)).await;
             assert!(!a.daemons.contains(origin));
             let sent = busy.await.unwrap();
-            assert!(sent > 101, "it was busy during the move");
+            assert!(sent > before, "it was busy during the move");
             let seen = b.state(origin).unwrap();
             let all: Vec<u8> = (0..sent).flat_map(u64::to_le_bytes).collect();
             assert_eq!(seen.len(), all.len());
