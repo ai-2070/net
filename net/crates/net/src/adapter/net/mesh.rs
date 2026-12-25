@@ -25099,7 +25099,8 @@ impl MeshNode {
             (outcome, published)
         })?;
 
-        self.subnet_contexts.install(from_node, ctx.clone());
+        self.subnet_contexts
+            .install_admitted(from_node, ctx.clone(), set);
         // SUBNET-01 publication fence. Verification captured the auth
         // epoch before it read any floor, so a subtree floor raised since
         // then has moved the epoch past `ctx`'s; a subject floor moves no
@@ -25151,8 +25152,11 @@ impl MeshNode {
         (epoch_ok && live).then_some(ctx)
     }
 
-    /// Apply a signed revocation floor and drop every context the
-    /// resulting auth-epoch move invalidates. Off the packet path by
+    /// Apply a signed revocation floor and drop every context whose
+    /// credentials it revokes; the others stay admitted. This node's own
+    /// gateway credentials for the authority are not judged again, and have
+    /// to be installed anew ([`Self::install_subnet_gateway_credentials`]).
+    /// Off the packet path by
     /// construction: forwarding only ever compares the pinned epoch
     /// integer.
     pub fn apply_subnet_floor(
@@ -25172,7 +25176,7 @@ impl MeshNode {
     }
 
     /// The floor transition itself — registry apply plus the
-    /// stale-context invalidation the auth-epoch move demands. One
+    /// judging of live contexts the auth-epoch move demands. One
     /// body for both arrival shapes: the typed local API above and
     /// the channel/bundle byte path below, so distribution cannot
     /// drift from provisioning.
@@ -25189,12 +25193,12 @@ impl MeshNode {
             || floors.apply_tracked(floor, config),
         )?;
         if commit.enforce {
-            let epoch = floors.auth_epoch(&floor.scope.authority);
-            let dropped = contexts.invalidate_stale_epoch(&floor.scope.authority, epoch);
+            let done = contexts.revalidate_after_floor(&floor.scope.authority, floors);
             tracing::info!(
-                subnet_auth_epoch = epoch,
-                dropped,
-                "subnet: revocation floor accepted; invalidated stale session contexts"
+                subnet_auth_epoch = floors.auth_epoch(&floor.scope.authority),
+                dropped = done.dropped,
+                kept = done.kept,
+                "subnet: revocation floor accepted; dropped the session contexts it revokes"
             );
         }
         // Invalidation above ran BEFORE a persistence failure is
