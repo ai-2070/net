@@ -568,7 +568,7 @@ mod tests {
         let mut state = path.state.lock();
         let ms = Duration::from_millis;
         let long_ago = SystemClock::now() - ms(60_000);
-        let mut round = |state: &mut State| {
+        let round = |state: &mut State| {
             state.round_began = None;
             state.round_samples = 0;
             for _ in 0..ROUND_SAMPLES {
