@@ -76,7 +76,9 @@ pub struct NetAdapterConfig {
     pub socket_recv_buffer: Option<usize>,
     /// Socket send buffer size (None = use system default of 64MB)
     pub socket_send_buffer: Option<usize>,
-    /// Number of shards (used to map stream IDs to shard IDs on receive)
+    /// Number of shards (used to map stream IDs to shard IDs on receive).
+    /// An `EventBus` built from this configuration sets it to its own
+    /// `num_shards`.
     pub num_shards: u16,
     /// The most event payload bytes held for `poll_shard`. Past it, or past
     /// [`Self::inbound_queue_events`], a fire-and-forget event is dropped,

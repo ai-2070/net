@@ -278,6 +278,18 @@ pub trait Adapter: Send + Sync {
         false
     }
 
+    /// How many shards this adapter sorts what it receives into, if it does
+    /// so itself.
+    ///
+    /// An adapter fed by a peer numbers its shards `0..n` whatever this
+    /// side's bus does with its own, which come and go as the bus scales.
+    /// A poll that names no shards asks all of these. The default, `None`,
+    /// is right for a backend that keeps the shards [`Self::on_batch`]
+    /// wrote: the bus's own are the ones to ask.
+    fn received_shards(&self) -> Option<u16> {
+        None
+    }
+
     /// The signal this adapter raises when new events become available to
     /// [`poll_shard`](Adapter::poll_shard), if it has one (perf audit 86).
     ///
@@ -333,6 +345,10 @@ impl Adapter for Box<dyn Adapter> {
 
     fn consumes_on_poll(&self) -> bool {
         (**self).consumes_on_poll()
+    }
+
+    fn received_shards(&self) -> Option<u16> {
+        (**self).received_shards()
     }
 }
 

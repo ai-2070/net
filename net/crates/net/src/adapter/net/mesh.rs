@@ -61745,6 +61745,10 @@ impl Adapter for MeshNode {
         true
     }
 
+    fn received_shards(&self) -> Option<u16> {
+        Some(self.config.num_shards)
+    }
+
     fn name(&self) -> &'static str {
         "mesh"
     }

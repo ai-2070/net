@@ -1752,6 +1752,10 @@ impl Adapter for NetAdapter {
         true
     }
 
+    fn received_shards(&self) -> Option<u16> {
+        Some(self.config.num_shards)
+    }
+
     async fn flush(&self) -> Result<(), AdapterError> {
         // Reliable: wait until the peer has everything. Otherwise nothing
         // says whether it does.
