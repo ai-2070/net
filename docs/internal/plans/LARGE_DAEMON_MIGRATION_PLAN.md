@@ -8,9 +8,9 @@ to begin. The table is updated with each phase.
 | Phase | What | State |
 |---|---|---|
 | 1 | Settings, the target's announcement of its limit, refusals | Done 2026-12-25 |
-| 2 | `SnapshotByRef`: encrypted chunks, fetch, verify, restore | Open |
-| 3 | Clean-up and retry | Open |
-| 4 | A larger event log | Open |
+| 2 | `SnapshotByRef`: encrypted chunks, fetch, verify, restore | Done 2026-12-25; the 4 GiB run is still to do |
+| 3 | Clean-up and retry | Done 2026-12-25 |
+| 4 | A larger event log | Done 2026-12-25 |
 | 5 | Streaming `snapshot` and `restore`, the bindings, the docs | Open |
 
 Paths are relative to `net/crates/net/src/adapter/net/`.
@@ -108,6 +108,27 @@ same node, it signs the snapshot it has written already again. A daemon that has
 done something since, or that does not encode the same state to the same bytes,
 is sent anew.
 
+## A larger event log
+
+*Worked out in phase 4.* What a daemon does after its snapshot is sent to the
+target when the source stops. The queues of a peer hold 128 MiB, so more than
+that cannot go in messages. A log that outgrows 64 MiB of memory, or 1,000,000
+entries, is written like a snapshot instead: encrypted chunks, and after the
+cutover a message, `LogByRef`, that names them. The daemon signs it, with another
+domain than a snapshot. The target fetches the log and replays it a piece at a
+time, so neither node holds it in memory, and a count limit is not needed.
+
+By then the daemon has stopped at its source, so the target must not refuse the
+log. It announces how much it takes (`net.compute.max_log@`), and the source only
+writes a log for a target that has. Beyond that limit the move breaks off and the
+daemon stays, as it does today at 64 MiB. A log does not count for
+`max_inflight_bytes`, for the same reason. If it cannot be fetched, the repeated
+cutover names it again, and the source keeps it for ten minutes after it was last
+asked for a part of it.
+
+The daemon stands still from the cutover until the target has replayed the log. A
+very busy daemon with a very large state is away for as long as that takes.
+
 ## Limits
 
 Set with `MigrationLimits`, on `DaemonRuntime::set_migration_limits`.
@@ -116,9 +137,8 @@ Set with `MigrationLimits`, on `DaemonRuntime::set_migration_limits`.
   most 4 GiB. Large moves are opt-in for the operator of the target.
 - `max_inflight_bytes`: for all moves into a node together. One full snapshot
   unless set.
-- `max_log_bytes` (phase 4): the events kept for the target during a move
-  (`MAX_LOGGED_BYTES`, and `MAX_PENDING_BUFFER_BYTES` at the target), 64 MiB by
-  default. Past 64 MiB they go to disk. The count limit of 1,000,000 grows with it.
+- `max_log_bytes`: the events kept for the target during a move, 64 MiB by
+  default. Both nodes have it, and the smaller one counts. See below.
 - Timeouts count progress, a chunk that arrived or an event that was replayed,
   and not the time since the start.
 

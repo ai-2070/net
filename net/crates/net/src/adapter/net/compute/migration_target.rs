@@ -44,6 +44,9 @@ struct TargetMigrationState {
     /// the frontier it named. Activation runs once `replayed_through` (the
     /// contiguous frontier actually applied) reaches it.
     deferred_activation: Option<u64>,
+    /// The source has named a log for this node to fetch, so it has stopped
+    /// its copy.
+    log_named: bool,
     /// Running byte total of `pending_events` payload sizes for
     /// the BufferFull cap below. Tracked alongside the map so the
     /// cap check is O(1) — otherwise a wire-driven OOM would
@@ -99,6 +102,7 @@ impl TargetMigrationState {
     fn may_be_handed_over(&self) -> bool {
         self.phase == MigrationPhase::Cutover
             || self.deferred_activation.is_some()
+            || self.log_named
             || !self.pending_events.is_empty()
     }
 
@@ -322,6 +326,7 @@ impl MigrationTargetHandler {
                 phase: MigrationPhase::Restore,
                 replayed_through,
                 deferred_activation: None,
+                log_named: false,
                 pending_events: BTreeMap::new(),
                 changed_subscriptions: Vec::new(),
                 pending_bytes: 0,
@@ -438,6 +443,26 @@ impl MigrationTargetHandler {
         let entry = self.migrations.get(&daemon_origin)?;
         let source_node = entry.lock().source_node;
         Some(source_node)
+    }
+
+    /// The source has named a log that starts after position `base`, signed at
+    /// `signed_at_us`. Whether it is to be replayed on this node's copy: not if
+    /// that is live already, or if the log is from before the copy's snapshot
+    /// or leaves a gap after it.
+    pub(crate) fn note_log(&self, daemon_origin: u64, base: u64, signed_at_us: u64) -> bool {
+        let Some(entry) = self.migrations.get(&daemon_origin) else {
+            return false;
+        };
+        let mut state = entry.lock();
+        let snapshot_at = state.snapshot.and_then(|it| it.signed_at_us);
+        let fits = state.phase != MigrationPhase::Cutover
+            && base <= state.replayed_through
+            && snapshot_at.is_none_or(|at| at <= signed_at_us);
+        if fits {
+            state.log_named = true;
+            state.touched_at = Instant::now();
+        }
+        fits
     }
 
     /// The orchestrator has named the source.

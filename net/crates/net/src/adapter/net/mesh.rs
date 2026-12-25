@@ -54283,10 +54283,10 @@ impl MeshNode {
             .add_tag(crate::adapter::net::compute::large_moves::SNAPSHOT_REF_TAG.to_string())
             .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string())
             .add_tag(PINGWAVE_BATCH_CAPABILITY_TAG.to_string());
-        let caps = match self.max_snapshot_tag() {
-            Some(tag) => caps.add_tag(tag),
-            None => caps,
-        };
+        let limits = self.migration_limit_tags();
+        let caps = limits
+            .into_iter()
+            .fold(caps, |caps, tag| caps.add_tag(tag));
         #[cfg(feature = "meshdb")]
         let caps = caps.add_tag(super::behavior::meshdb::transport::MESHDB_STREAM_TAG.to_string());
 

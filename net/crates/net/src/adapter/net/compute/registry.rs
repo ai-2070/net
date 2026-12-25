@@ -381,13 +381,14 @@ impl DaemonRegistry {
     pub(super) fn begin_move(
         &self,
         origin_hash: u64,
+        room: Option<super::large_log::LogRoom>,
     ) -> Result<Option<(StateSnapshot, Arc<AtomicUsize>)>, DaemonError> {
         let arc = self
             .get_arc(origin_hash)
             .ok_or(DaemonError::NotFound(origin_hash))?;
         let mut host = arc.lock();
         self.guard_identity(origin_hash, &arc)?;
-        Ok(host.begin_move())
+        Ok(host.begin_move(room))
     }
 
     /// `DaemonHost::hand_over` for a registered daemon.
@@ -395,7 +396,7 @@ impl DaemonRegistry {
         &self,
         origin_hash: u64,
         replays: bool,
-    ) -> Result<(Vec<super::bindings::MoveEntry>, u64), String> {
+    ) -> Result<super::host::FinalEntries, String> {
         let gone = || "the daemon was removed during the move".to_string();
         let arc = self.get_arc(origin_hash).ok_or_else(gone)?;
         let mut host = arc.lock();

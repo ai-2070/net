@@ -16,7 +16,7 @@ use chacha20poly1305::{
 };
 
 use super::migration::MigrationError;
-use super::snapshot_proof::ProofCheck;
+use super::snapshot_proof::{now_us, ProofCheck};
 use crate::adapter::net::identity::{volatile_zero, EntityId, EntityKeypair, SecretSeal};
 
 /// How much of a snapshot is in one chunk; the last has the rest.
@@ -30,6 +30,9 @@ const ENTRY_BYTES: usize = 32 + 4;
 /// Keeps this signature from being taken for any other the key has made, that
 /// of a snapshot in messages included.
 const DOMAIN: &[u8] = b"net-migration-snapshot-ref-v1";
+
+/// The same for a log ([`super::large_log`]).
+const LOG_DOMAIN: &[u8] = b"net-migration-log-ref-v1";
 
 /// What a chunk is encrypted for.
 const CHUNK_DOMAIN: &[u8] = b"net-migration-chunk-v1";
@@ -90,10 +93,20 @@ impl ChunkCipher {
     }
 }
 
-/// What a source has written of a snapshot.
+/// What a [`SnapshotRef`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RefKind {
+    /// A daemon's snapshot.
+    Snapshot,
+    /// What a daemon has done since.
+    Log,
+}
+
+/// What a source has written of a snapshot or a log. The files are deleted when
+/// this is dropped.
 pub(crate) struct WrittenSnapshot {
     /// Where the files are, each named by the hash of what is in it.
-    pub dir: PathBuf,
+    dir: PathBuf,
     /// The hashes, the list's among them.
     pub hashes: Vec<[u8; 32]>,
     /// How long the snapshot is.
@@ -103,6 +116,26 @@ pub(crate) struct WrittenSnapshot {
     /// BLAKE3 of the encrypted list.
     pub list_hash: [u8; 32],
     key: [u8; 32],
+}
+
+impl WrittenSnapshot {
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The file of the chunk that hashes to `hash`.
+    pub(crate) fn chunk(&self, hash: &[u8; 32]) -> PathBuf {
+        chunk_path(&self.dir, hash)
+    }
+}
+
+impl std::fmt::Debug for WrittenSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrittenSnapshot")
+            .field("dir", &self.dir)
+            .field("total_len", &self.total_len)
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +156,20 @@ impl WrittenSnapshot {
 impl Drop for WrittenSnapshot {
     fn drop(&mut self) {
         volatile_zero(&mut self.key);
+        remove_chunks(&self.dir);
+    }
+}
+
+/// Delete a directory of chunks, if there is one.
+pub(crate) fn remove_chunks(dir: &Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            tracing::warn!(dir = %dir.display(), error = %e, "chunks not deleted");
+        }
+        _ => {}
     }
 }
 
@@ -136,12 +183,12 @@ pub(crate) struct ChunkWriter<'a> {
     next: u64,
     /// Called with the length of what has been written so far, after each
     /// chunk.
-    progress: &'a dyn Fn(u64),
+    progress: &'a (dyn Fn(u64) + Sync),
 }
 
 impl<'a> ChunkWriter<'a> {
     /// Write to `dir`, which does not exist yet.
-    pub(crate) fn new(dir: PathBuf, progress: &'a dyn Fn(u64)) -> io::Result<Self> {
+    pub(crate) fn new(dir: PathBuf, progress: &'a (dyn Fn(u64) + Sync)) -> io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let mut key = [0; 32];
         getrandom::fill(&mut key).map_err(|e| io::Error::other(format!("no random key: {e}")))?;
@@ -161,6 +208,11 @@ impl<'a> ChunkWriter<'a> {
             next: 0,
             progress,
         })
+    }
+
+    /// How much has been written to this.
+    pub(crate) fn len(&self) -> u64 {
+        self.written.total_len + self.buffer.len() as u64
     }
 
     fn store(&mut self, sealed: &[u8]) -> io::Result<[u8; 32]> {
@@ -231,7 +283,8 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 pub struct SnapshotRef {
     /// The daemon. Its origin hash is the one in the message.
     pub entity_id: EntityId,
-    /// Sequence number the snapshot covers through.
+    /// Sequence number the snapshot covers through. For a log, the position
+    /// before its first entry.
     pub seq_through: u64,
     /// The node that has the daemon and serves the chunks.
     pub source_node: u64,
@@ -256,8 +309,11 @@ impl SnapshotRef {
     pub const SIZE: usize = 32 + 8 + 8 + 8 + 32 + 32 + 80 + 8 + 64;
 
     /// Every field has a fixed length, so there is one way to read it.
-    fn transcript(&self, target_node: u64, orchestrator_node: u64) -> Vec<u8> {
-        let mut out = DOMAIN.to_vec();
+    fn transcript(&self, kind: RefKind, target_node: u64, orchestrator_node: u64) -> Vec<u8> {
+        let mut out = match kind {
+            RefKind::Snapshot => DOMAIN.to_vec(),
+            RefKind::Log => LOG_DOMAIN.to_vec(),
+        };
         let signed = Self::SIZE - self.signature.len();
         out.extend_from_slice(&self.to_bytes()[..signed]);
         out.extend_from_slice(&target_node.to_le_bytes());
@@ -273,13 +329,36 @@ impl SnapshotRef {
     /// Name `written` for `target_node`, whose key is `target_static_pub`, to
     /// be delivered by `orchestrator_node`.
     pub(crate) fn sign(
+        kind: RefKind,
         written: &WrittenSnapshot,
         keypair: &EntityKeypair,
         seq_through: u64,
         source_node: u64,
         (target_node, target_static_pub): (u64, [u8; 32]),
         orchestrator_node: u64,
-        signed_at_us: u64,
+    ) -> Result<Self, MigrationError> {
+        let by = (keypair, now_us());
+        let to = (target_node, target_static_pub);
+        Self::sign_at(
+            kind,
+            written,
+            by,
+            seq_through,
+            source_node,
+            to,
+            orchestrator_node,
+        )
+    }
+
+    /// [`Self::sign`] with a given date.
+    pub(crate) fn sign_at(
+        kind: RefKind,
+        written: &WrittenSnapshot,
+        (keypair, signed_at_us): (&EntityKeypair, u64),
+        seq_through: u64,
+        source_node: u64,
+        (target_node, target_static_pub): (u64, [u8; 32]),
+        orchestrator_node: u64,
     ) -> Result<Self, MigrationError> {
         let entity_id = keypair.entity_id().clone();
         let aad = Self::key_aad(&entity_id, &written.digest, written.total_len);
@@ -294,7 +373,7 @@ impl SnapshotRef {
             signed_at_us,
             signature: [0; 64],
         };
-        let transcript = signed.transcript(target_node, orchestrator_node);
+        let transcript = signed.transcript(kind, target_node, orchestrator_node);
         let signature = keypair
             .try_sign(&transcript)
             .map_err(|e| MigrationError::StateFailed(format!("snapshot not signed: {e}")))?;
@@ -304,13 +383,14 @@ impl SnapshotRef {
 
     /// Whether the daemon `daemon_origin` signed this for `target_node`, to be
     /// delivered by `orchestrator_node`.
-    pub fn check(
+    pub(crate) fn check(
         &self,
+        kind: RefKind,
         daemon_origin: u64,
         target_node: u64,
         orchestrator_node: u64,
     ) -> ProofCheck {
-        let transcript = self.transcript(target_node, orchestrator_node);
+        let transcript = self.transcript(kind, target_node, orchestrator_node);
         let signed = self.entity_id.origin_hash() == daemon_origin
             && self
                 .entity_id
@@ -492,22 +572,22 @@ mod tests {
     fn send() -> Sent {
         let dir = tempfile::tempdir().unwrap();
         let snapshot: Vec<u8> = (0..2 * CHUNK_BYTES + 10).map(|i| (i / 7) as u8).collect();
-        let progress = std::cell::RefCell::new(Vec::new());
-        let note = |len| progress.borrow_mut().push(len);
+        let progress = parking_lot::Mutex::new(Vec::new());
+        let note = |len| progress.lock().push(len);
         let mut writer = ChunkWriter::new(dir.path().join("out"), &note).unwrap();
         writer.write_all(&snapshot).unwrap();
         let written = writer.finish().unwrap();
         let lens = [CHUNK_BYTES, 2 * CHUNK_BYTES, snapshot.len()].map(|len| len as u64);
-        assert_eq!(*progress.borrow(), lens);
+        assert_eq!(*progress.lock(), lens);
         let (private, public) = secret();
-        let signed = SnapshotRef::sign(
+        let signed = SnapshotRef::sign_at(
+            RefKind::Snapshot,
             &written,
-            &EntityKeypair::generate(),
+            (&EntityKeypair::generate(), 77),
             5,
             1,
             (TARGET, public),
             ORCHESTRATOR,
-            77,
         )
         .unwrap();
         Sent {
@@ -602,15 +682,21 @@ mod tests {
         let signed = &sent.signed;
         let origin = signed.entity_id.origin_hash();
         let at = ProofCheck::SignedAt(77);
-        assert_eq!(signed.check(origin, TARGET, ORCHESTRATOR), at);
+        let check = |signed: &SnapshotRef, origin, target, orchestrator| {
+            signed.check(RefKind::Snapshot, origin, target, orchestrator)
+        };
+        assert_eq!(check(signed, origin, TARGET, ORCHESTRATOR), at);
+        // It does not pass for that of a log.
+        let as_log = signed.check(RefKind::Log, origin, TARGET, ORCHESTRATOR);
+        assert_eq!(as_log, ProofCheck::Invalid);
         for (origin, target, orchestrator) in [
             (origin + 1, TARGET, ORCHESTRATOR),
             (origin, 9, ORCHESTRATOR),
             (origin, TARGET, 9),
             (origin, ORCHESTRATOR, TARGET),
         ] {
-            let check = signed.check(origin, target, orchestrator);
-            assert_eq!(check, ProofCheck::Invalid);
+            let changed = check(signed, origin, target, orchestrator);
+            assert_eq!(changed, ProofCheck::Invalid);
         }
         let bytes = signed.to_bytes();
         assert_eq!(bytes.len(), SnapshotRef::SIZE);
@@ -621,8 +707,8 @@ mod tests {
             let mut changed = bytes.clone();
             changed[i] ^= 1;
             let changed = SnapshotRef::from_bytes(&changed).unwrap();
-            let check = changed.check(origin, TARGET, ORCHESTRATOR);
-            assert_eq!(check, ProofCheck::Invalid, "byte {i}");
+            let checked = check(&changed, origin, TARGET, ORCHESTRATOR);
+            assert_eq!(checked, ProofCheck::Invalid, "byte {i}");
         }
     }
 

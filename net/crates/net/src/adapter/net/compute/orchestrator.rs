@@ -138,9 +138,19 @@ pub enum MigrationMessage {
         snapshot: Box<SnapshotRef>,
     },
 
-    /// Source or target to orchestrator: a large snapshot is being written, or
-    /// fetched. Only sent in a migration that has or will have a
-    /// [`Self::SnapshotByRef`].
+    /// Source to target, after the cutover: what the daemon has done since its
+    /// snapshot, for the target to fetch. Instead of the events themselves, if
+    /// they are too many. Only sent to a node that announces a limit for it.
+    LogByRef {
+        /// Origin hash of daemon being migrated.
+        daemon_origin: u64,
+        /// What to fetch, signed by the daemon.
+        log: Box<SnapshotRef>,
+    },
+
+    /// Source or target to orchestrator: a large snapshot is being written or
+    /// fetched, or a log fetched or replayed. Only sent to a node that has
+    /// announced that it knows this message.
     SnapshotProgress {
         /// Origin hash of daemon being migrated.
         daemon_origin: u64,
@@ -320,6 +330,8 @@ pub mod wire {
     pub const MSG_SNAPSHOT_BY_REF: u8 = 13;
     /// Wire type: a large snapshot has come further.
     pub const MSG_SNAPSHOT_PROGRESS: u8 = 14;
+    /// Wire type: a log for the target to fetch.
+    pub const MSG_LOG_BY_REF: u8 = 15;
 
     /// Bits of the byte that says what the target can do. Older nodes send 1
     /// for `REPLAYS`, and take any value but 0 for it.
@@ -512,6 +524,11 @@ pub mod wire {
                 buf.put_u8(MSG_SNAPSHOT_BY_REF);
                 buf.put_u64_le(*daemon_origin);
                 buf.extend_from_slice(&snapshot.to_bytes());
+            }
+            MigrationMessage::LogByRef { daemon_origin, log } => {
+                buf.put_u8(MSG_LOG_BY_REF);
+                buf.put_u64_le(*daemon_origin);
+                buf.extend_from_slice(&log.to_bytes());
             }
             MigrationMessage::SnapshotProgress {
                 daemon_origin,
@@ -747,17 +764,25 @@ pub mod wire {
                     proof,
                 })
             }
-            MSG_SNAPSHOT_BY_REF => {
-                let truncated = || MigrationError::StateFailed("truncated SnapshotByRef".into());
+            kind @ (MSG_SNAPSHOT_BY_REF | MSG_LOG_BY_REF) => {
+                let truncated =
+                    || MigrationError::StateFailed("truncated SnapshotByRef or LogByRef".into());
                 if cur.remaining() < 8 {
                     return Err(truncated());
                 }
                 let daemon_origin = cur.get_u64_le();
                 let rest = cur.copy_to_bytes(cur.remaining());
-                let snapshot = SnapshotRef::from_bytes(&rest).ok_or_else(truncated)?;
-                Ok(MigrationMessage::SnapshotByRef {
-                    daemon_origin,
-                    snapshot: Box::new(snapshot),
+                let snapshot = Box::new(SnapshotRef::from_bytes(&rest).ok_or_else(truncated)?);
+                Ok(if kind == MSG_LOG_BY_REF {
+                    MigrationMessage::LogByRef {
+                        daemon_origin,
+                        log: snapshot,
+                    }
+                } else {
+                    MigrationMessage::SnapshotByRef {
+                        daemon_origin,
+                        snapshot,
+                    }
                 })
             }
             MSG_SNAPSHOT_PROGRESS => {
@@ -1857,7 +1882,9 @@ impl MigrationOrchestrator {
             // points back to us.
             let snapshot = match &self.source_handler {
                 Some(handler) => {
-                    handler.start_snapshot(daemon_origin, target_node, self.local_node_id)?
+                    let local = self.local_node_id;
+                    let room = self.large.log_room(local, target_node, local);
+                    handler.start_snapshot_with_room(daemon_origin, target_node, local, room)?
                 }
                 None => {
                     // Surface the unwired-source-handler path
@@ -2343,12 +2370,24 @@ impl MigrationOrchestrator {
     }
 
     /// Note that a piece of `daemon_origin`'s snapshot has been sent, or of a
-    /// large one that the target has fetched it. A large one on a slow link takes longer than the progress timeout.
+    /// large one that the target has fetched it. A large one on a slow link
+    /// takes longer than the progress timeout.
     pub fn snapshot_piece_sent(&self, daemon_origin: u64) {
         if let Some(entry) = self.migrations.get(&daemon_origin) {
             let mut record = entry.lock();
             if !record.handed_over() {
                 let _ = record.advance();
+            }
+        }
+    }
+
+    /// Note that the target has come further with the log it fetches. That puts
+    /// off the next repeat too, which would only name the log again.
+    pub(crate) fn log_moved_on(&self, daemon_origin: u64) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            let mut record = entry.lock();
+            if record.handed_over() && record.advance().is_ok() {
+                record.sent_at = Instant::now();
             }
         }
     }
@@ -3307,11 +3346,13 @@ mod tests {
             daemon_origin,
             snapshot,
         };
+        let log = Box::new(SnapshotRef::from_bytes(&bytes).unwrap());
+        let log = MigrationMessage::LogByRef { daemon_origin, log };
         let progress = MigrationMessage::SnapshotProgress {
             daemon_origin,
             done: 9,
         };
-        for (message, starts_over) in [(by_ref, true), (progress, false)] {
+        for (message, starts_over) in [(by_ref, true), (log, false), (progress, false)] {
             let encoded = wire::encode(&message).unwrap();
             assert!(encoded.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES);
             assert_eq!(wire::daemon_origin(&encoded), Some(daemon_origin));

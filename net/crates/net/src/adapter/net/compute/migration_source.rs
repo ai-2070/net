@@ -13,6 +13,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use super::bindings::{MoveEntry, SubscriptionBinding};
+use super::large_log::{FinalLog, LogRoom};
 use super::migration::{MigrationError, MigrationPhase};
 use super::registry::DaemonRegistry;
 use crate::adapter::net::channel::ChannelName;
@@ -33,6 +34,7 @@ struct SourceMigrationState {
     logged: Arc<AtomicUsize>,
     /// Those events, and the position of the last one, from the cutover on.
     final_events: Vec<MoveEntry>,
+    final_log: Option<Arc<FinalLog>>,
     final_through: u64,
     /// Set when the cutover waits for the target to join channels.
     joining: Option<Joining>,
@@ -69,6 +71,7 @@ struct HandedOver {
     target_node: u64,
     orchestrator_node: u64,
     final_events: Vec<MoveEntry>,
+    final_log: Option<Arc<FinalLog>>,
     final_through: u64,
     at: Instant,
 }
@@ -87,6 +90,8 @@ pub struct Handover {
     pub orchestrator_node: u64,
     /// Events the target does not have yet.
     pub final_events: Vec<MoveEntry>,
+    /// These, if there were too many for that.
+    pub(crate) final_log: Option<Arc<FinalLog>>,
     /// The last sequence this source accepted.
     pub final_through: u64,
 }
@@ -138,6 +143,18 @@ impl MigrationSourceHandler {
         daemon_origin: u64,
         target_node: u64,
         orchestrator_node: u64,
+    ) -> Result<StateSnapshot, MigrationError> {
+        self.start_snapshot_with_room(daemon_origin, target_node, orchestrator_node, None)
+    }
+
+    /// [`Self::start_snapshot`], with `room` for more events during the move
+    /// than are kept in memory.
+    pub(crate) fn start_snapshot_with_room(
+        &self,
+        daemon_origin: u64,
+        target_node: u64,
+        orchestrator_node: u64,
+        room: Option<LogRoom>,
     ) -> Result<StateSnapshot, MigrationError> {
         // Pre-fix, the Vacant entry write-guard from
         // `migrations.entry(daemon_origin)` was held across
@@ -224,7 +241,7 @@ impl MigrationSourceHandler {
 
         let (snapshot, logged) = self
             .daemon_registry
-            .begin_move(daemon_origin)
+            .begin_move(daemon_origin, room)
             .map_err(|e| MigrationError::StateFailed(e.to_string()))?
             .ok_or_else(|| {
                 MigrationError::StateFailed("daemon is stateless or snapshot failed".into())
@@ -250,6 +267,7 @@ impl MigrationSourceHandler {
             phase: MigrationPhase::Snapshot,
             logged,
             final_events: Vec::new(),
+            final_log: None,
             final_through: snapshot.through_seq,
             joining: None,
             started_at: Instant::now(),
@@ -355,9 +373,10 @@ impl MigrationSourceHandler {
         let mut state = entry.lock();
         if state.phase != MigrationPhase::Cutover {
             match self.daemon_registry.hand_over(daemon_origin, replays) {
-                Ok((events, through)) => {
-                    state.final_events = events;
-                    state.final_through = through;
+                Ok(done) => {
+                    state.final_events = done.entries;
+                    state.final_log = done.log;
+                    state.final_through = done.through;
                 }
                 Err(why) => {
                     drop(state);
@@ -381,6 +400,7 @@ impl MigrationSourceHandler {
             target_node: done.target_node,
             orchestrator_node: done.orchestrator_node,
             final_events: done.final_events.clone(),
+            final_log: done.final_log.clone(),
             final_through: done.final_through,
         })
     }
@@ -389,6 +409,37 @@ impl MigrationSourceHandler {
     /// To be called now and then: a node may never migrate another daemon.
     pub(crate) fn forget_handovers(&self, age: Duration) {
         self.handed_over.retain(|_, done| done.at.elapsed() < age);
+    }
+
+    /// What `daemon_origin` did during its move, if it has been handed over and
+    /// that is on disk.
+    pub(crate) fn final_log(&self, daemon_origin: u64) -> Option<Arc<FinalLog>> {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            return entry.lock().final_log.clone();
+        }
+        self.handed_over.get(&daemon_origin)?.final_log.clone()
+    }
+
+    /// The file of the chunk with this hash, if it is of a log that a target
+    /// has still to fetch from here. Asking for one keeps the log.
+    #[cfg(feature = "dataforts")]
+    pub(crate) fn final_log_chunk(&self, hash: &[u8; 32]) -> Option<std::path::PathBuf> {
+        let chunk = |log: &Option<Arc<FinalLog>>| {
+            let written = &log.as_ref()?.written;
+            written.hashes.contains(hash).then(|| written.chunk(hash))
+        };
+        for entry in self.migrations.iter() {
+            if let Some(path) = chunk(&entry.lock().final_log) {
+                return Some(path);
+            }
+        }
+        for mut done in self.handed_over.iter_mut() {
+            if let Some(path) = chunk(&done.final_log) {
+                done.at = Instant::now();
+                return Some(path);
+            }
+        }
+        None
     }
 
     /// Whether this source has handed `daemon_origin` over, not long ago.
@@ -467,6 +518,7 @@ impl MigrationSourceHandler {
                 target_node: state.target_node,
                 orchestrator_node: state.orchestrator_node,
                 final_events: std::mem::take(&mut state.final_events),
+                final_log: state.final_log.take(),
                 final_through: state.final_through,
                 at: Instant::now(),
             };

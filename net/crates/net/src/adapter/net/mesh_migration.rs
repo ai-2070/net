@@ -25,7 +25,8 @@ use super::MeshNode;
 use crate::adapter::net::behavior::fold::capability::capability_tags_for;
 use crate::adapter::net::behavior::fold::{CapabilityFold, Fold};
 use crate::adapter::net::compute::large_moves::{
-    limit_in_tag, FetchOrder, MigrationNode, SNAPSHOT_REF_TAG,
+    limit_in_tag, FetchOrder, MigrationNode, MAX_LOG_TAG_PREFIX, MAX_SNAPSHOT_TAG_PREFIX,
+    SNAPSHOT_REF_TAG,
 };
 use crate::adapter::net::compute::large_snapshot::{ChunkCipher, SnapshotRef};
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_BYTES};
@@ -469,7 +470,7 @@ impl MeshNode {
         // before this does not have it.
         let node = self.self_weak.get().and_then(Weak::upgrade);
         let runtime = tokio::runtime::Handle::try_current();
-        if let (Some(_), Some(node), Ok(runtime)) = (large.tag(), node, runtime) {
+        if let (false, Some(node), Ok(runtime)) = (large.tags().is_empty(), node, runtime) {
             runtime.spawn(async move {
                 if let Err(e) = node.reannounce_current_capabilities().await {
                     tracing::debug!(error = %e, "migration limit not announced yet");
@@ -478,11 +479,12 @@ impl MeshNode {
         }
     }
 
-    /// The tag with the largest snapshot this node accepts, if it is more than
-    /// others assume.
-    pub(super) fn max_snapshot_tag(&self) -> Option<String> {
+    /// The tags with the largest snapshot and log this node accepts, if they are
+    /// more than others assume.
+    pub(super) fn migration_limit_tags(&self) -> Vec<String> {
         let handler = self.migration_handler.load();
-        handler.as_ref()?.orchestrator().large_moves().tag()
+        let handler = handler.as_ref();
+        handler.map_or_else(Vec::new, |h| h.orchestrator().large_moves().tags())
     }
 
     fn takes_migration_streams(&self, peer: u64) -> bool {
@@ -524,7 +526,14 @@ impl NodeLink {
 impl MigrationNode for NodeLink {
     fn announced_snapshot_limit(&self, peer: u64) -> Option<u64> {
         let tags = capability_tags_for(&self.capabilities, peer);
-        tags.iter().find_map(|tag| limit_in_tag(tag))
+        tags.iter()
+            .find_map(|tag| limit_in_tag(tag, MAX_SNAPSHOT_TAG_PREFIX))
+    }
+
+    fn announced_log_limit(&self, peer: u64) -> Option<u64> {
+        let tags = capability_tags_for(&self.capabilities, peer);
+        tags.iter()
+            .find_map(|tag| limit_in_tag(tag, MAX_LOG_TAG_PREFIX))
     }
 
     fn knows_snapshot_refs(&self, peer: u64) -> bool {
@@ -607,8 +616,7 @@ mod large {
         /// here.
         pub(crate) fn moving_chunk(&self, hash: &[u8; 32]) -> Option<std::path::PathBuf> {
             let handler = self.migration_handler.load();
-            let large = handler.as_ref()?.orchestrator().large_moves();
-            large.served_chunk(hash)
+            handler.as_ref()?.moving_chunk(hash)
         }
     }
 
@@ -688,13 +696,12 @@ mod large {
     }
 
     fn tell(node: &Weak<MeshNode>, order: &FetchOrder, done: u64) {
-        let message = MigrationMessage::SnapshotProgress {
-            daemon_origin: order.daemon_origin,
-            done,
+        let Some(node) = node.upgrade() else {
+            return;
         };
-        if let (Some(node), Ok(payload)) = (node.upgrade(), wire::encode(&message)) {
-            let dest_node = order.orchestrator_node;
-            node.queue_migration(vec![OutboundMigrationMessage { dest_node, payload }], 0);
+        if let Some(handler) = node.migration_handler.load().as_ref() {
+            let large = handler.orchestrator().large_moves();
+            large.tell(order.orchestrator_node, order.daemon_origin, done);
         }
     }
 
@@ -886,7 +893,11 @@ mod network_tests {
         fn requirements(&self) -> CapabilityFilter {
             CapabilityFilter::default()
         }
-        fn process(&mut self, _event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+        /// Appends the start of the event to its state.
+        fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+            let mut state = self.0.to_vec();
+            state.extend_from_slice(&event.payload[..event.payload.len().min(8)]);
+            self.0 = state.into();
             Ok(vec![])
         }
         fn snapshot(&self) -> Option<Bytes> {
@@ -955,6 +966,7 @@ mod network_tests {
                 let large = orchestrator.large_moves();
                 let limits = crate::adapter::net::compute::MigrationLimits::new()
                     .with_max_snapshot_bytes(crate::adapter::net::compute::MAX_LARGE_SNAPSHOT_SIZE)
+                    .with_max_log_bytes(1 << 30)
                     .with_chunk_dir(dir.path());
                 large.set_limits(limits).unwrap();
                 large.large_from.store(from, Ordering::Relaxed);
@@ -1206,6 +1218,57 @@ mod network_tests {
             assert!(b.state(origin) == Some(state(len)), "the state is whole");
             assert!(!a.daemons.contains(origin));
             until("the chunks to go", || a.chunks() + b.chunks() == 0).await;
+        }
+    }
+
+    /// A daemon that is busy throughout a slow move has every event, once and in
+    /// order, on the target, though they do not fit in memory.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_busy_daemon_takes_all_its_events_with_it() {
+        for driver in 0..3 {
+            // Its state is what it has processed, so its snapshot is small and
+            // its log is not.
+            let (peers, origin) = large_peers::<3>(0, 64 << 10).await;
+            let [a, b, _] = &peers;
+            let driver = &peers[driver];
+            let event = |seq: u64| {
+                let mut payload = vec![0; 1000];
+                payload[..8].copy_from_slice(&seq.to_le_bytes());
+                CausalEvent {
+                    link: crate::adapter::net::state::causal::CausalLink {
+                        origin_hash: 9,
+                        horizon_encoded: 0,
+                        sequence: seq,
+                        parent_hash: 0,
+                    },
+                    payload: Bytes::from(payload),
+                    received_at: 0,
+                }
+            };
+            for seq in 0..100 {
+                a.daemons.deliver(origin, &event(seq)).unwrap();
+            }
+            let daemons = a.daemons.clone();
+            let busy = tokio::task::spawn_blocking(move || {
+                let mut seq = 100;
+                // Until the daemon is gone.
+                while daemons.deliver(origin, &event(seq)).is_ok() {
+                    seq += 1;
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                seq
+            });
+            driver.migrate(origin, a, b).await;
+            until("the migration", || !driver.drives(origin)).await;
+            assert!(!a.daemons.contains(origin));
+            let sent = busy.await.unwrap();
+            assert!(sent > 101, "it was busy during the move");
+            let seen = b.state(origin).unwrap();
+            let all: Vec<u8> = (0..sent).flat_map(u64::to_le_bytes).collect();
+            assert_eq!(seen.len(), all.len());
+            assert!(seen == all, "every event once, in order");
+            until("the target's chunks to go", || b.chunks() == 0).await;
         }
     }
 

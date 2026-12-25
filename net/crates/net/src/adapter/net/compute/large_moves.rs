@@ -11,12 +11,12 @@ use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
 
+use super::large_log::LogRoom;
 use super::large_snapshot::{
-    chunk_path, hex, ChunkCipher, ChunkWriter, SnapshotRef, WrittenSnapshot,
+    chunk_path, hex, remove_chunks, ChunkCipher, ChunkWriter, RefKind, SnapshotRef, WrittenSnapshot,
 };
 use super::migration::MigrationError;
 use super::orchestrator::{wire, MigrationMessage, MAX_SNAPSHOT_SIZE};
-use super::snapshot_proof::now_us;
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::snapshot::StateSnapshot;
 
@@ -27,6 +27,11 @@ pub const MAX_LARGE_SNAPSHOT_SIZE: u64 = 4 << 30;
 /// The start of the tag by which a node announces the largest snapshot it
 /// accepts, in bytes. A node without it accepts [`MAX_SNAPSHOT_SIZE`].
 pub(crate) const MAX_SNAPSHOT_TAG_PREFIX: &str = "net.compute.max_snapshot@";
+
+/// The same for the log of what a daemon does during its move
+/// ([`MigrationMessage::LogByRef`]). A node without it takes no log that has to
+/// be fetched.
+pub(crate) const MAX_LOG_TAG_PREFIX: &str = "net.compute.max_log@";
 
 /// Announced by a node that knows [`MigrationMessage::SnapshotByRef`] and
 /// [`MigrationMessage::SnapshotProgress`], whatever it accepts itself.
@@ -54,6 +59,13 @@ pub struct MigrationLimits {
     /// The most that the large snapshots on their way to this node may add up
     /// to. `None`, the default, is as much as one of them.
     pub max_inflight_bytes: Option<u64>,
+    /// The most that the log of what a daemon does during its move may take, for
+    /// each daemon that moves to or from this node: 64 MiB, the default, to
+    /// 4 GiB. The smaller of the source's and the target's counts. What does
+    /// not fit in 64 MiB of memory goes to [`Self::chunk_dir`], and is not part
+    /// of [`Self::max_inflight_bytes`]. The daemon stands still while the target
+    /// fetches and replays it.
+    pub max_log_bytes: u64,
     /// Where the encrypted chunks of large snapshots are kept while a daemon
     /// moves. A directory for this alone: what is in it is deleted.
     pub chunk_dir: Option<PathBuf>,
@@ -64,6 +76,7 @@ impl Default for MigrationLimits {
         Self {
             max_snapshot_bytes: SMALL,
             max_inflight_bytes: None,
+            max_log_bytes: SMALL,
             chunk_dir: None,
         }
     }
@@ -87,6 +100,12 @@ impl MigrationLimits {
         self
     }
 
+    /// Set [`Self::max_log_bytes`].
+    pub fn with_max_log_bytes(mut self, bytes: u64) -> Self {
+        self.max_log_bytes = bytes;
+        self
+    }
+
     /// Set [`Self::chunk_dir`].
     pub fn with_chunk_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.chunk_dir = Some(dir.into());
@@ -100,17 +119,21 @@ impl MigrationLimits {
     /// Whether these can be used, and if not why.
     pub fn check(&self) -> Result<(), String> {
         let max = self.max_snapshot_bytes;
-        if !(SMALL..=MAX_LARGE_SNAPSHOT_SIZE).contains(&max) {
-            return Err(format!(
-                "max_snapshot_bytes is {max}, and has to be from {SMALL} to \
-                 {MAX_LARGE_SNAPSHOT_SIZE}"
-            ));
-        }
-        if max > SMALL && !cfg!(feature = "dataforts") {
-            return Err("snapshots over 64 MiB need the `dataforts` feature".into());
-        }
-        if max > SMALL && self.chunk_dir.is_none() {
-            return Err("snapshots over 64 MiB need a chunk_dir".into());
+        for (name, max) in [
+            ("max_snapshot_bytes", max),
+            ("max_log_bytes", self.max_log_bytes),
+        ] {
+            if !(SMALL..=MAX_LARGE_SNAPSHOT_SIZE).contains(&max) {
+                return Err(format!(
+                    "{name} is {max}, and has to be from {SMALL} to {MAX_LARGE_SNAPSHOT_SIZE}"
+                ));
+            }
+            if max > SMALL && !cfg!(feature = "dataforts") {
+                return Err(format!("{name} over 64 MiB needs the `dataforts` feature"));
+            }
+            if max > SMALL && self.chunk_dir.is_none() {
+                return Err(format!("{name} over 64 MiB needs a chunk_dir"));
+            }
         }
         if self
             .max_inflight_bytes
@@ -126,6 +149,9 @@ impl MigrationLimits {
 pub(crate) trait MigrationNode: Send + Sync {
     /// The largest snapshot that `peer` has announced to accept.
     fn announced_snapshot_limit(&self, peer: u64) -> Option<u64>;
+
+    /// The largest log that `peer` has announced to fetch.
+    fn announced_log_limit(&self, peer: u64) -> Option<u64>;
 
     /// Whether `peer` has announced [`SNAPSHOT_REF_TAG`].
     fn knows_snapshot_refs(&self, peer: u64) -> bool;
@@ -151,6 +177,7 @@ pub(crate) trait MigrationNode: Send + Sync {
 /// A snapshot for the node to fetch.
 #[derive(Clone)]
 pub(crate) struct FetchOrder {
+    pub kind: RefKind,
     pub daemon_origin: u64,
     /// Whom to tell how far it has come.
     pub orchestrator_node: u64,
@@ -164,6 +191,7 @@ pub(crate) struct FetchOrder {
 
 impl FetchOrder {
     /// Whether the chunk with this hash is here, from an earlier attempt.
+    #[cfg(feature = "dataforts")]
     pub(crate) fn read(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
         let chunk = std::fs::read(chunk_path(&self.dir, hash)).ok()?;
         // Not one whose writing was cut short.
@@ -171,6 +199,7 @@ impl FetchOrder {
     }
 
     /// Keep a chunk that has arrived and hashes to `hash`.
+    #[cfg(feature = "dataforts")]
     pub(crate) fn store(&self, hash: &[u8; 32], chunk: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         std::fs::write(chunk_path(&self.dir, hash), chunk)
@@ -230,8 +259,9 @@ pub struct LargeMoves {
     outgoing: Mutex<HashMap<u64, Outgoing>>,
     /// Where the chunks of all that is outgoing are, by hash.
     served: DashMap<[u8; 32], PathBuf>,
-    /// What is being fetched, by daemon.
-    incoming: Mutex<HashMap<u64, FetchOrder>>,
+    /// What is being fetched, by daemon. A log stays here until its daemon has
+    /// moved, for its source to name it again.
+    incoming: Mutex<HashMap<(u64, RefKind), FetchOrder>>,
     /// Test-only: from how much on a snapshot counts as large, if not 0.
     #[cfg(test)]
     pub(crate) large_from: std::sync::atomic::AtomicU64,
@@ -259,10 +289,17 @@ impl LargeMoves {
         }
     }
 
-    /// The tag to announce, if this node accepts more than others assume.
-    pub(crate) fn tag(&self) -> Option<String> {
-        let max = self.limits.read().max_snapshot_bytes;
-        (max > SMALL).then(|| format!("{MAX_SNAPSHOT_TAG_PREFIX}{max}"))
+    /// The tags to announce, if this node accepts more than others assume.
+    pub(crate) fn tags(&self) -> Vec<String> {
+        let limits = self.limits.read();
+        [
+            (MAX_SNAPSHOT_TAG_PREFIX, limits.max_snapshot_bytes),
+            (MAX_LOG_TAG_PREFIX, limits.max_log_bytes),
+        ]
+        .into_iter()
+        .filter(|(_, max)| *max > SMALL)
+        .map(|(prefix, max)| format!("{prefix}{max}"))
+        .collect()
     }
 
     /// The largest snapshot that this node can send to `target`.
@@ -332,6 +369,45 @@ impl LargeMoves {
         node.ok_or_else(|| MigrationError::StateFailed("no node to move the daemon with".into()))
     }
 
+    /// Source side: room for a log that outgrows memory, if the target can
+    /// fetch one from here.
+    pub(crate) fn log_room(&self, source: u64, target: u64, orchestrator: u64) -> Option<LogRoom> {
+        let max = self.limits.read().max_log_bytes;
+        let node = self.node.read().clone()?;
+        let max_bytes = max.min(node.announced_log_limit(target)?);
+        let dir = self.dir("out")?;
+        // While the target fetches it, the orchestrator hears of that.
+        let knows = orchestrator == source || node.knows_snapshot_refs(orchestrator);
+        if max_bytes <= SMALL || !knows || !node.has_session(target) {
+            return None;
+        }
+        Some(LogRoom {
+            dir: dir.join(random_name().ok()?),
+            memory_bytes: if self.is_large(SMALL) {
+                1
+            } else {
+                SMALL as usize
+            },
+            max_bytes,
+            source_node: source,
+            target_node: target,
+            target_key: node.static_key_of(target)?,
+            orchestrator_node: orchestrator,
+        })
+    }
+
+    /// Tell `orchestrator` that a snapshot or a log has come to `done` bytes.
+    pub(crate) fn tell(&self, orchestrator: u64, daemon_origin: u64, done: u64) {
+        let message = MigrationMessage::SnapshotProgress {
+            daemon_origin,
+            done,
+        };
+        let node = self.node.read().clone();
+        if let (Some(node), Ok(message)) = (node, wire::encode(&message)) {
+            node.send(orchestrator, message);
+        }
+    }
+
     /// Source side: write `snapshot`, which is too large to be sent in
     /// messages, for the target to fetch. Blocks while it does.
     ///
@@ -370,13 +446,13 @@ impl LargeMoves {
         let origin = keypair.origin_hash();
         let sign = |written: &WrittenSnapshot| {
             SnapshotRef::sign(
+                RefKind::Snapshot,
                 written,
                 keypair,
                 snapshot.through_seq,
                 source,
                 (target, target_key),
                 orchestrator,
-                now_us(),
             )
         };
         // If the last attempt failed and nothing has changed since, the target
@@ -396,32 +472,23 @@ impl LargeMoves {
             return sign(&written);
         }
 
-        let last = std::cell::Cell::new(Instant::now());
+        let last = Mutex::new(Instant::now());
         // An orchestrator on this node has no record to keep alive yet.
         let progress = |done| {
-            if orchestrator != source && last.get().elapsed() >= PROGRESS_INTERVAL {
-                last.set(Instant::now());
-                let message = MigrationMessage::SnapshotProgress {
-                    daemon_origin: origin,
-                    done,
-                };
-                if let Ok(message) = wire::encode(&message) {
-                    node.send(orchestrator, message);
-                }
+            let mut last = last.lock();
+            if orchestrator != source && last.elapsed() >= PROGRESS_INTERVAL {
+                *last = Instant::now();
+                self.tell(orchestrator, origin, done);
             }
         };
         let failed = |e: std::io::Error| {
             MigrationError::StateFailed(format!("the snapshot could not be written: {e}"))
         };
-        let mut name = [0; 16];
-        getrandom::fill(&mut name)
-            .map_err(|e| MigrationError::StateFailed(format!("no random name: {e}")))?;
-        // Removed unless it is served in the end.
-        let mut dir = RemoveDir(Some(dir.join(hex(&name))));
+        let dir = dir.join(random_name().map_err(failed)?);
         let parts = snapshot
             .encoded_parts()
             .map_err(|e| MigrationError::StateFailed(e.to_string()))?;
-        let mut writer = ChunkWriter::new(dir.path(), &progress).map_err(failed)?;
+        let mut writer = ChunkWriter::new(dir, &progress).map_err(failed)?;
         for part in &parts {
             writer.write_all(part).map_err(failed)?;
         }
@@ -429,7 +496,7 @@ impl LargeMoves {
         let signed = sign(&written)?;
 
         for hash in &written.hashes {
-            self.served.insert(*hash, chunk_path(&written.dir, hash));
+            self.served.insert(*hash, written.chunk(hash));
         }
         let outgoing = Outgoing {
             written: Arc::new(written),
@@ -437,7 +504,6 @@ impl LargeMoves {
             content,
             failed_at: None,
         };
-        dir.0 = None;
         let last = self.outgoing.lock().insert(origin, outgoing);
         if let Some(last) = last {
             self.discard(last);
@@ -449,7 +515,6 @@ impl LargeMoves {
         for hash in &outgoing.written.hashes {
             self.served.remove(hash);
         }
-        drop(RemoveDir(Some(outgoing.written.dir.clone())));
     }
 
     /// Stop serving the snapshots of the daemons that have moved, and of those
@@ -481,27 +546,35 @@ impl LargeMoves {
 
     /// The file of the chunk with this hash, if it is one this node serves for
     /// a move.
+    #[cfg(feature = "dataforts")]
     pub(crate) fn served_chunk(&self, hash: &[u8; 32]) -> Option<PathBuf> {
         self.served.get(hash).map(|path| path.clone())
     }
 
     /// Target side: make room for `snapshot`, whose signature has been checked,
     /// and have the node fetch it. Nothing is reserved if this fails.
+    ///
+    /// A log is only held to its own limit. Its daemon has stopped at the
+    /// source, so this must not depend on what else comes to this node.
     pub(crate) fn expect(
         &self,
+        kind: RefKind,
         daemon_origin: u64,
         orchestrator_node: u64,
         snapshot: SnapshotRef,
     ) -> Result<Expected, String> {
         let limits = self.limits();
         let total = snapshot.total_len;
-        if !self.is_large(total) {
-            return Err("a snapshot of up to 64 MiB is sent in parts".into());
-        }
-        if total > limits.max_snapshot_bytes {
+        let max = match kind {
+            RefKind::Snapshot if !self.is_large(total) => {
+                return Err("a snapshot of up to 64 MiB is sent in parts".into());
+            }
+            RefKind::Snapshot => limits.max_snapshot_bytes,
+            RefKind::Log => limits.max_log_bytes,
+        };
+        if total > max {
             return Err(format!(
-                "the snapshot has {total} bytes, and this node accepts {}",
-                limits.max_snapshot_bytes
+                "the {kind:?} has {total} bytes, and this node accepts {max}"
             ));
         }
         let node = self.node().map_err(|e| e.to_string())?;
@@ -516,6 +589,7 @@ impl LargeMoves {
             .open_key(&snapshot)
             .ok_or("the key of the snapshot was not sealed to this node")?;
         let order = FetchOrder {
+            kind,
             daemon_origin,
             orchestrator_node,
             cipher: Arc::new(cipher),
@@ -525,7 +599,7 @@ impl LargeMoves {
         };
         {
             let mut incoming = self.incoming.lock();
-            let current = incoming.get(&daemon_origin);
+            let current = incoming.get(&(daemon_origin, kind));
             if current.is_some_and(|current| {
                 (&current.snapshot, current.orchestrator_node)
                     == (&order.snapshot, orchestrator_node)
@@ -535,21 +609,25 @@ impl LargeMoves {
             // Without what the new one replaces.
             let others = incoming
                 .iter()
-                .filter(|(origin, _)| **origin != daemon_origin)
+                .filter(|((origin, kind), _)| {
+                    *origin != daemon_origin && *kind == RefKind::Snapshot
+                })
                 .map(|(_, order)| order.snapshot.total_len)
                 .sum::<u64>();
             let max = limits.max_inflight();
-            if others.saturating_add(total) > max {
+            if kind == RefKind::Snapshot && others.saturating_add(total) > max {
                 return Err(format!(
                     "{others} bytes of other snapshots are on their way to this node, and it \
                      takes {max} at a time"
                 ));
             }
-            if let Some(last) = incoming.insert(daemon_origin, order.clone()) {
+            if let Some(last) = incoming.insert((daemon_origin, kind), order.clone()) {
                 last.stop.notify_one();
             }
         }
-        self.make_room(&order, limits.max_inflight());
+        if kind == RefKind::Snapshot {
+            self.make_room(&order, limits.max_inflight());
+        }
         node.fetch(order);
         Ok(Expected::New)
     }
@@ -561,23 +639,38 @@ impl LargeMoves {
         snapshot: &Arc<SnapshotRef>,
     ) -> Option<FetchOrder> {
         let incoming = self.incoming.lock();
-        let order = incoming.get(&daemon_origin)?;
-        Arc::ptr_eq(&order.snapshot, snapshot).then(|| order.clone())
+        let orders = [RefKind::Snapshot, RefKind::Log].map(|kind| (daemon_origin, kind));
+        let mut orders = orders.iter().filter_map(|key| incoming.get(key));
+        orders
+            .find(|order| Arc::ptr_eq(&order.snapshot, snapshot))
+            .cloned()
     }
 
-    /// End the fetch of `daemon_origin`'s snapshot. What has arrived is kept
-    /// for a while. With `by`, only if that node is its orchestrator.
+    /// End the fetch of `daemon_origin`'s snapshot and log. What has arrived is
+    /// kept for a while. With `by`, only if that node is its orchestrator.
     pub(crate) fn forget_incoming(&self, daemon_origin: u64, by: Option<u64>) {
-        let order = {
-            let mut incoming = self.incoming.lock();
-            let order = incoming.get(&daemon_origin);
-            if by.is_some() && order.map(|order| order.orchestrator_node) != by {
-                return;
+        self.incoming.lock().retain(|(origin, _), order| {
+            let over =
+                *origin == daemon_origin && by.is_none_or(|by| order.orchestrator_node == by);
+            if over {
+                order.stop.notify_one();
             }
-            incoming.remove(&daemon_origin)
-        };
-        if let Some(order) = order {
-            order.stop.notify_one();
+            !over
+        });
+    }
+
+    /// A log has been fetched, and `replayed` or not. If not, the source may
+    /// name it again.
+    pub(crate) fn log_done(&self, order: &FetchOrder, replayed: bool) {
+        if replayed {
+            remove_chunks(&order.dir);
+            return;
+        }
+        let mut incoming = self.incoming.lock();
+        let key = (order.daemon_origin, order.kind);
+        let current = incoming.get(&key);
+        if current.is_some_and(|it| Arc::ptr_eq(&it.snapshot, &order.snapshot)) {
+            incoming.remove(&key);
         }
     }
 
@@ -610,7 +703,7 @@ impl LargeMoves {
                 continue;
             }
             if origin == order.daemon_origin {
-                drop(RemoveDir(Some(dir)));
+                remove_chunks(&dir);
             } else {
                 left.push(dir);
             }
@@ -620,11 +713,12 @@ impl LargeMoves {
             files.filter_map(|f| Some(f.metadata().ok()?.len())).sum()
         };
         let incoming = self.incoming.lock();
-        let reserved: u64 = incoming.values().map(|o| o.snapshot.total_len).sum();
+        let snapshots = incoming.values().filter(|o| o.kind == RefKind::Snapshot);
+        let reserved: u64 = snapshots.map(|o| o.snapshot.total_len).sum();
         drop(incoming);
         if left.iter().map(on_disk).sum::<u64>() + reserved > max {
             for dir in left {
-                drop(RemoveDir(Some(dir)));
+                remove_chunks(&dir);
             }
         }
     }
@@ -633,6 +727,13 @@ impl LargeMoves {
     /// or that has not come further for `keep` and is not `Moving`. To be
     /// called now and then.
     pub(crate) fn sweep_incoming(&self, state: impl Fn(u64) -> Move, keep: Duration) {
+        self.incoming.lock().retain(|(origin, kind), order| {
+            let over = *kind == RefKind::Log && state(*origin) != Move::Moving;
+            if over {
+                order.stop.notify_one();
+            }
+            !over
+        });
         for (origin, dir) in self.arrived() {
             if self.is_fetching_to(&dir) {
                 continue;
@@ -645,7 +746,7 @@ impl LargeMoves {
                 Move::Failed => age.is_none_or(|age| age >= keep),
             };
             if over {
-                drop(RemoveDir(Some(dir)));
+                remove_chunks(&dir);
             }
         }
     }
@@ -653,7 +754,9 @@ impl LargeMoves {
     /// Delete what an earlier run of this node was sending, whose key is gone,
     /// and what it was given too long ago to go on with.
     pub(crate) fn clear_leftovers(&self) {
-        drop(RemoveDir(self.dir("out")));
+        if let Some(out) = self.dir("out") {
+            remove_chunks(&out);
+        }
         self.sweep_incoming(|_| Move::Failed, KEEP_FOR_RETRY);
     }
 }
@@ -663,31 +766,17 @@ fn incoming_name(daemon_origin: u64, list_hash: &[u8; 32]) -> String {
     format!("{daemon_origin:016x}-{}", hex(list_hash))
 }
 
-/// Removes a directory of chunks when it is dropped.
-struct RemoveDir(Option<PathBuf>);
-
-impl RemoveDir {
-    fn path(&self) -> PathBuf {
-        self.0.clone().unwrap_or_default()
-    }
+/// For a directory that nothing else uses.
+fn random_name() -> std::io::Result<String> {
+    let mut name = [0; 16];
+    getrandom::fill(&mut name)
+        .map_err(|e| std::io::Error::other(format!("no random name: {e}")))?;
+    Ok(hex(&name))
 }
 
-impl Drop for RemoveDir {
-    fn drop(&mut self) {
-        if let Some(dir) = &self.0 {
-            match std::fs::remove_dir_all(dir) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    tracing::warn!(dir = %dir.display(), error = %e, "chunks not deleted");
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// The limit in one of a peer's tags, if it is that one.
-pub(crate) fn limit_in_tag(tag: &str) -> Option<u64> {
-    tag.strip_prefix(MAX_SNAPSHOT_TAG_PREFIX)?.parse().ok()
+/// The limit in one of a peer's tags, if it is the one with this prefix.
+pub(crate) fn limit_in_tag(tag: &str, prefix: &str) -> Option<u64> {
+    tag.strip_prefix(prefix)?.parse().ok()
 }
 
 impl std::fmt::Debug for LargeMoves {
@@ -721,13 +810,16 @@ mod tests {
     #[test]
     fn only_a_larger_limit_is_announced() {
         let moves = LargeMoves::default();
-        assert_eq!(moves.tag(), None);
+        assert!(moves.tags().is_empty());
         if cfg!(feature = "dataforts") {
             let limits = MigrationLimits::new()
                 .with_max_snapshot_bytes(1 << 30)
                 .with_chunk_dir("moves");
             moves.set_limits(limits).unwrap();
-            assert_eq!(limit_in_tag(&moves.tag().unwrap()), Some(1 << 30));
+            assert_eq!(
+                limit_in_tag(&moves.tags()[0], MAX_SNAPSHOT_TAG_PREFIX),
+                Some(1 << 30)
+            );
         }
         assert_eq!(limit_in_tag("net.compute.migration_stream@1"), None);
         assert_eq!(limit_in_tag("net.compute.max_snapshot@many"), None);
@@ -745,6 +837,9 @@ mod tests {
                     3 => Some(1),
                     _ => None,
                 }
+            }
+            fn announced_log_limit(&self, _: u64) -> Option<u64> {
+                None
             }
             fn knows_snapshot_refs(&self, _: u64) -> bool {
                 false

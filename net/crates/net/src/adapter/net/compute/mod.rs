@@ -11,6 +11,7 @@ pub mod daemon_factory;
 pub mod fork_group;
 pub mod group_coord;
 mod host;
+pub(crate) mod large_log;
 pub mod large_moves;
 pub(crate) mod large_snapshot;
 mod migration;
