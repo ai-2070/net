@@ -612,8 +612,8 @@ async fn expiry_epoch_moves_and_withdrawal_invalidate_the_context() {
 }
 
 /// An accepted revocation floor advances the authority auth epoch and
-/// drops every context it revokes. One it does not revoke stays admitted,
-/// without a new presentation.
+/// drops every context pinned to the older one — the broad, infrequent
+/// invalidation that keeps revocation off the packet path.
 #[tokio::test]
 async fn accepted_floor_invalidates_stale_contexts() {
     let f = fixture().await;
@@ -640,23 +640,6 @@ async fn accepted_floor_invalidates_stale_contexts() {
         .expect("admit");
     assert_eq!(ctx.subnet_auth_epoch, 0);
     assert!(f.verifier.subnet_context_for(sub_id).is_some());
-
-    // A floor beside the credential's scope.
-    let elsewhere = SubnetRevocationFloor::try_issue(
-        &f.root,
-        SubnetRef {
-            authority: f.root.entity_id().clone(),
-            path: TopologySubnetId::new(&[3, 8]),
-        },
-        0,
-        5,
-        1,
-        unix_now_secs(),
-    )
-    .expect("issue floor");
-    assert!(f.verifier.apply_subnet_floor(&elsewhere).expect("apply"));
-    let kept = f.verifier.subnet_context_for(sub_id).expect("not revoked");
-    assert_eq!(kept.subnet_auth_epoch, 1);
 
     let floor = SubnetRevocationFloor::try_issue(
         &f.root,
