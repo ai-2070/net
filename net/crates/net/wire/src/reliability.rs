@@ -1071,6 +1071,17 @@ impl ReliableStream {
     /// Or once it has been missing for a round trip divided by this.
     const REORDER_ROUND_TRIPS: u32 = 8;
 
+    /// But not sooner than this. Between two nodes on one network an eighth of
+    /// a round trip is less than the time it takes to handle a packet. QUIC
+    /// has the same floor.
+    const LEAST_REORDER_PATIENCE: Duration = Duration::from_millis(1);
+
+    /// How long a packet may be missing before it counts as lost.
+    fn reorder_patience(&self) -> Duration {
+        let round_trip = self.srtt.unwrap_or(self.rto);
+        (round_trip / Self::REORDER_ROUND_TRIPS).max(Self::LEAST_REORDER_PATIENCE)
+    }
+
     /// Cut the congestion window for the suspects that turn out to be lost,
     /// and forget those that `arrived`. Before the acknowledged packets are
     /// accounted for, or the cut would come after the growth.
@@ -1081,7 +1092,7 @@ impl ReliableStream {
         if self.suspects.is_empty() {
             return;
         }
-        let patience = self.srtt.unwrap_or(self.rto) / Self::REORDER_ROUND_TRIPS;
+        let patience = self.reorder_patience();
         let sacked = &self.last_sacked;
         let mut newest_lost = None;
         let mut lost = 0;
@@ -2672,6 +2683,23 @@ mod tests {
         assert!(window(&s) < window1, "a loss after the cut cuts it again");
     }
 
+    #[test]
+    fn a_short_round_trip_leaves_time_to_reorder() {
+        let patience = |srtt| {
+            let mut s = ReliableStream::new();
+            s.srtt = Some(srtt);
+            s.reorder_patience()
+        };
+        assert_eq!(
+            patience(Duration::from_micros(80)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            patience(Duration::from_millis(80)),
+            Duration::from_millis(10)
+        );
+    }
+
     /// Packets that overtake each other are not lost: the NACK gets a resend,
     /// and the window stays. Three later arrivals, or time, say otherwise.
     #[test]
@@ -2679,6 +2707,8 @@ mod tests {
         let stream = || {
             let mut s = ReliableStream::with_settings(Duration::from_secs(2), 1000, 3);
             (0..10).for_each(|seq| s.on_send(descriptor(seq, Bytes::from_static(b"x"))));
+            // Long enough that no step of the test counts as late.
+            s.srtt = Some(Duration::from_secs(8));
             s
         };
         let cut = |s: &ReliableStream| s.share.path().window() < crate::path::INITIAL_WINDOW_BYTES;
@@ -3798,7 +3828,9 @@ mod tests {
             1,
             "only the genuinely missing head stays tracked"
         );
-        std::thread::sleep(rto * 2);
+        // The acknowledgement was a sample of the round trip, so the RTO is
+        // no longer the one above.
+        std::thread::sleep(s.rto * 2);
         let resent = s.get_timed_out();
         assert_eq!(resent.len(), 1, "RTO resends O(lost), not O(window)");
         assert_eq!(resent[0].seq, 0);
