@@ -1708,9 +1708,12 @@ impl ReliabilityMode for ReliableStream {
 
     fn take_backed_off(&mut self) -> Vec<Arc<RetransmitDescriptor>> {
         let now = SystemClock::now();
-        if self.last_backed_off_resend.is_some_and(|at| {
-            now.duration_since(at) < Self::retransmit_timeout(self.rto, self.backoff)
-        }) {
+        let wait =
+            Self::retransmit_timeout(self.rto, self.backoff).max(self.share.path().least_timeout());
+        if self
+            .last_backed_off_resend
+            .is_some_and(|at| now.duration_since(at) < wait)
+        {
             return Vec::new();
         }
         let max_retries = self.max_retries;
@@ -1732,6 +1735,7 @@ impl ReliabilityMode for ReliableStream {
         let now = SystemClock::now();
         self.settle_suspects(now, |_| false);
         let rto = self.rto;
+        let least = self.share.path().least_timeout();
         let max_retries = self.max_retries;
         let mut newest_lost = None;
         let mut lost = 0;
@@ -1755,7 +1759,7 @@ impl ReliabilityMode for ReliableStream {
         self.pending.retain_mut(|unacked| {
             if !unacked.lost
                 && now.duration_since(unacked.sent_at)
-                    > Self::retransmit_timeout(rto, unacked.backoff)
+                    > Self::retransmit_timeout(rto, unacked.backoff).max(least)
             {
                 if unacked.retries < max_retries {
                     unacked.lost = true;
@@ -2568,6 +2572,31 @@ mod tests {
         assert_eq!(resent[0].seq, 4);
         assert_eq!(resent.len(), 2);
         assert!(s.pending.iter().all(|u| u.retries <= 2));
+    }
+
+    /// A carrier that repairs its own losses is only ever late, so its
+    /// packets are not sent again after an ordinary timeout. One that the
+    /// receiver reports missing is.
+    #[test]
+    fn a_reliable_carrier_is_given_time_before_a_resend() {
+        let path = Arc::new(Path::default());
+        path.set_reliable_carrier(true);
+        let mut s = ReliableStream::new();
+        s.join_path(&path);
+        s.set_rto(Duration::from_millis(5));
+        s.on_send(full_packet(0));
+        s.on_send(full_packet(1));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(s.get_timed_out().is_empty());
+        let nack = NackPayload {
+            next_expected: 0,
+            missing_bitmap: 0,
+        };
+        assert_eq!(s.on_nack(&nack).len(), 1, "the receiver knows better");
+
+        path.set_reliable_carrier(false);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(s.get_timed_out().len(), 2);
     }
 
     /// The oldest packet goes out again whatever the window says, or a stream

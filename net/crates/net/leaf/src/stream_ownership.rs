@@ -22,6 +22,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+use crate::leader::ProxySide;
+
 /// The identity a backend resolves from the stream it opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResolvedIdentity {
@@ -183,9 +185,15 @@ impl<T> AdoptRefusal<T> {
 /// answers `SessionLost` when it drops, so a caller that received only
 /// the enum would find its consumer already told the call had failed,
 /// and would have nothing left to answer with.
+///
+/// `from` owns what a [`LeaderRequest::StreamOpen`] opens, until it closes
+/// it or goes away ([`StreamOwnership::release`]).
+///
+/// [`LeaderRequest::StreamOpen`]: crate::leader::LeaderRequest::StreamOpen
 pub fn answer_stream_request<B: StreamBackend>(
     owned: &StreamOwnership<B::Stream>,
     backend: &B,
+    from: ProxySide,
     request: crate::leader::LeaderRequest,
     reply: crate::leader::Replier,
 ) -> Option<(crate::leader::LeaderRequest, crate::leader::Replier)>
@@ -214,6 +222,7 @@ where
                     // shared and both browser witnesses discriminate
                     // it.
                     Ok((handle, id)) => {
+                        owned.owners.borrow_mut().insert(handle, from);
                         reply.stream(handle, id.wire_id, id.peer, id.incarnation);
                     }
                     Err(refusal) => {
@@ -283,6 +292,8 @@ pub struct StreamOwnership<T> {
     /// The identities the opens above resolve to, so one identity is
     /// one open. See [`StreamOwnership::adopt`].
     identities: RefCell<HashMap<ResolvedIdentity, u64>>,
+    /// Who asked for each open that [`answer_stream_request`] adopted.
+    owners: RefCell<HashMap<u64, ProxySide>>,
     next: Cell<u64>,
 }
 
@@ -291,6 +302,7 @@ impl<T> Default for StreamOwnership<T> {
         Self {
             streams: RefCell::new(HashMap::new()),
             identities: RefCell::new(HashMap::new()),
+            owners: RefCell::new(HashMap::new()),
             next: Cell::new(0),
         }
     }
@@ -384,12 +396,30 @@ impl<T> StreamOwnership<T> {
         self.identities
             .borrow_mut()
             .retain(|_, owner| *owner != handle);
+        self.owners.borrow_mut().remove(&handle);
         Some(stream)
+    }
+
+    /// Give up every stream `from` opened and did not close, for the caller
+    /// to close.
+    pub fn release(&self, from: ProxySide) -> Vec<T> {
+        let handles: Vec<u64> = self
+            .owners
+            .borrow()
+            .iter()
+            .filter(|(_, owner)| **owner == from)
+            .map(|(handle, _)| *handle)
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| self.remove(handle))
+            .collect()
     }
 
     /// Take every stream, for a backend that is shutting down.
     pub fn drain(&self) -> Vec<T> {
         self.identities.borrow_mut().clear();
+        self.owners.borrow_mut().clear();
         self.streams.borrow_mut().drain().map(|(_, s)| s).collect()
     }
 
@@ -415,6 +445,8 @@ mod tests {
     /// share an identity on purpose (by rewinding `next_wire`).
     const SPY_PEER: u64 = 0xaa;
     const SPY_INCARNATION: u64 = 1;
+
+    const FOLLOWER: ProxySide = ProxySide::Follower(1);
 
     /// Two opens sharing a wire id are two opens.
     ///
@@ -650,6 +682,7 @@ mod tests {
                 let unhandled = answer_stream_request(
                     &owned,
                     self,
+                    ProxySide::Leader,
                     crate::leader::LeaderRequest::StreamClose { handle },
                     reply,
                 );
@@ -687,7 +720,7 @@ mod tests {
         request: crate::leader::LeaderRequest,
     ) -> crate::leader::ProxyOutcome {
         let (reply, mut rx) = crate::leader::Replier::local_for_test(1);
-        assert!(answer_stream_request(owned, backend, request, reply).is_none());
+        assert!(answer_stream_request(owned, backend, FOLLOWER, request, reply).is_none());
         rx.try_recv()
             .expect("the replier answered")
             .expect("exactly one answer")
@@ -798,6 +831,34 @@ mod tests {
         );
     }
 
+    /// The page of the tab that opened a stream reloads and opens the same
+    /// one again, which was refused as a duplicate while nobody gave the
+    /// first one up.
+    #[test]
+    fn a_departed_followers_stream_can_be_opened_again() {
+        let owned: StreamOwnership<SpyStream> = StreamOwnership::default();
+        let backend = spy(true);
+        let open = || {
+            backend.next_wire.set(1);
+            answer(
+                &owned,
+                &backend,
+                crate::leader::LeaderRequest::StreamOpen {
+                    label: "store".into(),
+                    reliability: crate::stream::Reliability::Reliable,
+                    stream_id: None,
+                    channel_hash: None,
+                    peer: None,
+                },
+            )
+        };
+        open().expect("the first open");
+        assert!(open().is_err(), "one identity is one open");
+        assert!(owned.release(ProxySide::Follower(2)).is_empty());
+        assert_eq!(owned.release(FOLLOWER).len(), 1);
+        open().expect("nobody holds it any more");
+    }
+
     #[test]
     fn an_unhandled_request_is_returned_with_a_live_replier() {
         let owned: StreamOwnership<SpyStream> = StreamOwnership::default();
@@ -807,6 +868,7 @@ mod tests {
         let returned = answer_stream_request(
             &owned,
             &backend,
+            ProxySide::Leader,
             crate::leader::LeaderRequest::Counters,
             reply,
         );

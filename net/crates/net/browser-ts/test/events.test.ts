@@ -221,6 +221,14 @@ describe('EventHub, generic over the event union', () => {
     expect(seen).toEqual(['generation_fenced', 'disconnected']);
   });
 
+  it('says whose session a disconnect ended', () => {
+    expect(parseEvent('{"type":"disconnected","peer_node":"18446744073709551615","reason":"gone"}')).toEqual({
+      type: 'disconnected',
+      reason: 'gone',
+      peerNode: '18446744073709551615',
+    });
+  });
+
   it('parses with parseEvent when no parser is given, so the default surface is unchanged', () => {
     const hub = new EventHub();
     const seen: LeafEvent[] = [];

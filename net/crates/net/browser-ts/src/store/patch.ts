@@ -90,11 +90,17 @@ function reject(reason: PatchRefusal, resync: boolean, code: StoreErrorCode = 'i
  * caller still holds exactly the state it had, which is what makes
  * "a failed patch leaves the previous revision intact" a property of
  * this function rather than a rule its callers have to remember.
+ *
+ * `entities` is the definition's: a patch that touches nothing but
+ * entities of those collections is validated by their parsers, one
+ * changed entity at a time, and `validate` does not run. `current` must
+ * then be a reconciled state, as every committed one is.
  */
 export function applyPatch<S extends object>(
   current: S,
   ops: readonly WireOp[],
   validate: Parse<S>,
+  entities?: { readonly [collection: string]: Parse<unknown> },
 ): PatchOutcome<S> {
   // Bounds first, and over the whole list: nothing is applied until
   // every operation is admissible, so a patch cannot be half-refused.
@@ -149,6 +155,11 @@ export function applyPatch<S extends object>(
     container[leaf] = op.val;
   }
 
+  if (entities !== undefined) {
+    const touched = touchedEntities(current, ops, entities);
+    if (touched !== null) return applyTouched(current, draft as object, touched, entities);
+  }
+
   // The definition validates the **final** state, not each step: an
   // intermediate shape may legitimately be invalid, and a patch is one
   // transition.
@@ -161,6 +172,73 @@ export function applyPatch<S extends object>(
 
   const next = reconcile(current, validated);
   return { ok: true, next, changed: !Object.is(next, current) };
+}
+
+/** The ids a patch touches, by collection. */
+type Touched = Map<string, Set<string>>;
+
+/** What `ops` touch, or `null` if that is not only entities with a parser of their own. */
+function touchedEntities(
+  current: object,
+  ops: readonly WireOp[],
+  entities: { readonly [collection: string]: Parse<unknown> },
+): Touched | null {
+  const touched: Touched = new Map();
+  for (const op of ops) {
+    const [collection, id] = op.p;
+    if (collection === undefined || id === undefined || id.length === 0) return null;
+    let ids = touched.get(collection);
+    if (ids === undefined) {
+      if (!Object.prototype.hasOwnProperty.call(entities, collection)) return null;
+      if (!isTraversable((current as Record<string, unknown>)[collection])) return null;
+      ids = new Set();
+      touched.set(collection, ids);
+    }
+    ids.add(id);
+  }
+  return touched;
+}
+
+/** Validate and reconcile the touched entities of `draft`, and keep all others as they are. */
+function applyTouched<S extends object>(
+  current: S,
+  draft: object,
+  touched: Touched,
+  entities: { readonly [collection: string]: Parse<unknown> },
+): PatchOutcome<S> {
+  const root: Record<string, unknown> = { ...(current as Record<string, unknown>) };
+  let changed = false;
+  for (const [collection, ids] of touched) {
+    const before = root[collection] as Record<string, unknown>;
+    // The draft has this collection's keys in the order of the patch.
+    const after = { ...((draft as Record<string, unknown>)[collection] as Record<string, unknown>) };
+    let moved = false;
+    for (const id of ids) {
+      const was = Object.prototype.hasOwnProperty.call(before, id) ? before[id] : undefined;
+      if (!Object.prototype.hasOwnProperty.call(after, id)) {
+        moved ||= was !== undefined;
+        continue;
+      }
+      let parsed: unknown;
+      try {
+        parsed = entities[collection]!(after[id]);
+      } catch {
+        return reject('invalid-state', true);
+      }
+      const now = reconcile(was, parsed);
+      moved ||= !Object.is(was, now);
+      Object.defineProperty(after, id, { value: now, enumerable: true, writable: true, configurable: true });
+    }
+    if (!moved) continue;
+    changed = true;
+    Object.defineProperty(root, collection, {
+      value: Object.freeze(after),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return { ok: true, next: changed ? (Object.freeze(root) as S) : current, changed };
 }
 
 const MISSING = Symbol('missing-parent');

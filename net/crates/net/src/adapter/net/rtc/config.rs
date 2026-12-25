@@ -18,6 +18,9 @@ use std::time::Duration;
 pub const DEFAULT_SEND_QUEUE_PACKETS: usize = 256;
 
 /// Reserved outbound queue size per peer, in bytes.
+///
+/// Four times this and [`DEFAULT_SEND_QUEUE_PACKETS`] for reliable packets
+/// whose sender can no longer be told to wait: scheduled ones and resends.
 pub const DEFAULT_SEND_QUEUE_BYTES: usize = 256 * 1024;
 
 /// Advisory `buffered_amount` threshold, in bytes.
@@ -95,9 +98,11 @@ pub struct RtcConfig {
     /// Advisory `buffered_amount` threshold; see
     /// [`DEFAULT_BUFFERED_AMOUNT_ADVISORY`].
     pub buffered_amount_advisory: usize,
-    /// Bounded RTC ingress depth. A full input drops with a counter —
-    /// it must never block the driver, because a blocked driver stalls
-    /// every peer's `poll_output`.
+    /// Bounded RTC ingress depth. A full input never blocks the driver,
+    /// because a blocked driver stalls every peer's `poll_output`: the
+    /// driver holds a bounded amount per session and then stops reading
+    /// that session's data, so its peer sends it again. Lossy packets are
+    /// dropped with a counter.
     pub ingress_queue_packets: usize,
     /// Answer RFC 5389 binding requests on the RTC socket.
     pub serve_stun: bool,

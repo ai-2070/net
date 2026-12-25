@@ -1139,10 +1139,13 @@ impl SubnetFloorRegistry {
     /// The epoch advance is the expensive half of acceptance: the
     /// epoch is per AUTHORITY while floors are keyed per
     /// `(authority, topology_epoch, path)`, so one advance
-    /// invalidates every compiled context under the authority, and
-    /// every one of those peers must re-present against a fresh
-    /// challenge. That blast radius is the designed cost of a real
-    /// revocation, so it is charged only for one: a floor with
+    /// invalidates every compiled context under the authority until
+    /// it was judged again
+    /// ([`SubnetContextStore::revalidate_after_floor`]); a peer whose
+    /// credentials the floor revokes must present others, and this
+    /// node's own gateway credentials must be installed again. That is
+    /// the cost of a real revocation, so it is charged only for one: a
+    /// floor with
     /// `minimum_generation` `0` — revoking nothing, by definition —
     /// is stored (its revision still anchors the stream's
     /// monotonicity) but returns `Ok(false)` and leaves the epoch
@@ -1154,6 +1157,9 @@ impl SubnetFloorRegistry {
     /// stale epoch is stored state that enforces nothing until
     /// [`Self::max_floor`] is queried at that epoch, and costs the
     /// invalidation up front only when materially restrictive.
+    ///
+    /// [`SubnetContextStore::revalidate_after_floor`]:
+    ///     super::admission::SubnetContextStore::revalidate_after_floor
     pub fn apply(
         &self,
         floor: &SubnetRevocationFloor,
@@ -3533,6 +3539,137 @@ mod floor_coherence_tests {
             contexts.get_for_session(node, ctx.session_id).is_none(),
             "the fenced install is rolled back"
         );
+    }
+
+    /// Audit issue 189: a floor drops the contexts whose credentials it
+    /// revokes, by the leaf or by the issuer's grant, and no others. What is
+    /// kept is current again. For each, admission itself would decide the
+    /// same.
+    #[test]
+    fn a_floor_drops_exactly_the_contexts_it_revokes() {
+        use super::super::admission::{FloorRevalidation, SubnetContextStore};
+        let config = config();
+        let attach = SubnetRights::ATTACH;
+        let peer = |n: u8| EntityKeypair::from_bytes([n; 32]);
+        // Leaves at [3, 7] and [3, 8] by the root, and one at [3, 9] of
+        // generation 99 by an issuer whose own grant, at [3], is of 1.
+        let sets = [
+            (peer(1), direct(&peer(1), &[3, 7], attach, 1)),
+            (peer(2), direct(&peer(2), &[3, 7], attach, 5)),
+            (peer(3), direct(&peer(3), &[3, 8], attach, 1)),
+            (peer(4), delegated(&peer(4), &[3, 9], attach)),
+        ];
+        for (floor, kept) in [
+            (floor(&[3, 7], 5, 1), [false, true, true, true]),
+            (floor(&[3], 5, 1), [false, true, false, false]),
+            (floor(&[3, 9], 5, 1), [true; 4]),
+            (floor(&[3, 9], 100, 1), [true, true, true, false]),
+            (floor(&[4], 100, 1), [true; 4]),
+        ] {
+            let registry = SubnetFloorRegistry::new();
+            let contexts = SubnetContextStore::new();
+            for (node, (peer, set)) in sets.iter().enumerate() {
+                let leaf = set.leaf();
+                let at = VerifiedSubnetContext {
+                    attachment: leaf.scope,
+                    scope: leaf.scope,
+                    ..admitted(&registry, peer, &[3], attach, leaf.generation)
+                };
+                contexts.install_admitted(node as u64, at, set);
+            }
+            assert!(registry.apply(&floor, &config).unwrap());
+            let done = contexts.revalidate_after_floor(&config.authority, &registry);
+            let count = kept.iter().filter(|kept| **kept).count();
+            assert_eq!(
+                done,
+                FloorRevalidation {
+                    dropped: 4 - count,
+                    kept: count
+                }
+            );
+            for (node, (peer, set)) in sets.iter().enumerate() {
+                let held = contexts.get_for_session(node as u64, 7);
+                assert_eq!(held.is_some(), kept[node], "{:?}: peer {node}", floor.scope);
+                let id = peer.entity_id();
+                let verdict = verify_credential_set(set, id, &config, 0, &registry, now(), 30);
+                assert_eq!(held.is_some(), verdict.is_ok(), "as admission decides");
+                if let Some(held) = held {
+                    assert_eq!(held.subnet_auth_epoch, 1);
+                }
+            }
+        }
+    }
+
+    /// What a floor cannot judge, it drops; and a floor that lands while the
+    /// contexts are judged leaves none of them current.
+    #[test]
+    fn a_context_not_judged_by_every_floor_is_not_current() {
+        use super::super::admission::SubnetContextStore;
+        let config = config();
+        let peer = EntityKeypair::from_bytes([0x59; 32]);
+        let node = peer.entity_id().node_id();
+        let registry = Arc::new(SubnetFloorRegistry::new());
+        let contexts = SubnetContextStore::new();
+        let ctx = admitted(&registry, &peer, &[3, 7], SubnetRights::ATTACH, 1);
+
+        // Installed without its credentials.
+        contexts.install(node, ctx.clone());
+        assert!(registry.apply(&floor(&[4], 1, 1), &config).unwrap());
+        let done = contexts.revalidate_after_floor(&config.authority, &registry);
+        assert_eq!((done.dropped, done.kept), (1, 0));
+
+        // A second floor, which revokes the context, lands right after the
+        // floors were read.
+        let set = direct(&peer, &[3, 7], SubnetRights::ATTACH, 1);
+        contexts.install_admitted(node, ctx, &set);
+        let (hook_registry, hook_config) = (registry.clone(), config.clone());
+        registry.set_after_floor_read(move || {
+            assert!(hook_registry
+                .apply(&floor(&[3], 5, 1), &hook_config)
+                .unwrap());
+        });
+        let done = contexts.revalidate_after_floor(&config.authority, &registry);
+        assert_eq!((done.dropped, done.kept), (0, 1));
+        let held = contexts.get_for_session(node, 7).expect("kept, but stale");
+        assert_ne!(
+            held.subnet_auth_epoch,
+            registry.auth_epoch(&config.authority)
+        );
+        // Its own pass drops it.
+        let done = contexts.revalidate_after_floor(&config.authority, &registry);
+        assert_eq!((done.dropped, done.kept), (1, 0));
+    }
+
+    /// The admission fence after a floor found the context just installed:
+    /// one the floor kept is admitted, and one a subject floor refuses is
+    /// rolled back though it is at another auth epoch by now.
+    #[test]
+    fn the_admission_fence_sees_through_a_floor_that_kept_the_context() {
+        use super::super::admission::SubnetContextStore;
+        let config = config();
+        let peer = EntityKeypair::from_bytes([0x5A; 32]);
+        let node = peer.entity_id().node_id();
+        let registry = SubnetFloorRegistry::new();
+        let contexts = SubnetContextStore::new();
+        let route = SubnetRights::ROUTE;
+        let ctx = admitted(&registry, &peer, &[3, 7], route, 1);
+        contexts.install_admitted(node, ctx.clone(), &direct(&peer, &[3, 7], route, 1));
+        assert!(registry.apply(&floor(&[4], 1, 1), &config).unwrap());
+        let done = contexts.revalidate_after_floor(&config.authority, &registry);
+        assert_eq!(done.kept, 1);
+        assert_eq!(
+            contexts.fence_installed(node, &ctx, 0, &registry, false),
+            Ok(())
+        );
+        assert!(contexts.get_for_session(node, 7).is_some());
+
+        let refusing = subject_floor(&peer, &[3], route, 2, 1);
+        assert!(registry.apply_subject(&refusing, &config).unwrap());
+        assert_eq!(
+            contexts.fence_installed(node, &ctx, 0, &registry, false),
+            Err(SubnetAuthError::Revoked)
+        );
+        assert!(contexts.get_for_session(node, 7).is_none());
     }
 
     /// The fence judges a subject floor exactly, as verification does: a

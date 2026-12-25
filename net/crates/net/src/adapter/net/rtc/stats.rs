@@ -228,7 +228,7 @@ impl RtcStats {
     counter!(
         ingress_dropped,
         note_ingress_dropped,
-        "DataChannel messages dropped because the bounded ingress input was full. Never blocks the driver."
+        "DataChannel messages dropped: a lossy one that found the node's bounded input full, or any still held for it when the session closed."
     );
     counter!(
         validate_rejected,

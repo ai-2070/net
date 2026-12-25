@@ -398,6 +398,24 @@ impl ChannelConfig {
         revocation: &RevocationRegistry,
         skew_secs: u64,
     ) -> bool {
+        self.queue_group_gate(
+            entity_id, channel, group, chain, revocation, skew_secs, false,
+        )
+    }
+
+    /// [`Self::can_join_queue_group`]; `presigned` as in
+    /// [`Self::token_gate`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn queue_group_gate(
+        &self,
+        entity_id: &EntityId,
+        channel: &str,
+        group: &str,
+        chain: Option<&TokenChain>,
+        revocation: &RevocationRegistry,
+        skew_secs: u64,
+        presigned: bool,
+    ) -> bool {
         match self.queue_group_policy {
             QueueGroupPolicy::Unrestricted => true,
             QueueGroupPolicy::Deny => false,
@@ -408,16 +426,21 @@ impl ChannelConfig {
                 let Some(chain) = chain else {
                     return false;
                 };
-                chain
-                    .verify_authorizes(
-                        TokenScope::SUBSCRIBE,
-                        super::name::queue_group_hash(channel, group),
-                        entity_id,
-                        &self.token_roots,
-                        revocation,
-                        skew_secs,
-                    )
-                    .is_ok()
+                let verify = if presigned {
+                    TokenChain::verify_authorizes_presigned
+                } else {
+                    TokenChain::verify_authorizes
+                };
+                verify(
+                    chain,
+                    TokenScope::SUBSCRIBE,
+                    super::name::queue_group_hash(channel, group),
+                    entity_id,
+                    &self.token_roots,
+                    revocation,
+                    skew_secs,
+                )
+                .is_ok()
             }
         }
     }
@@ -532,6 +555,29 @@ impl ChannelConfig {
         revocation: &RevocationRegistry,
         skew_secs: u64,
     ) -> bool {
+        self.subscribe_gate(
+            node_caps,
+            entity_id,
+            channel_hash,
+            chain,
+            revocation,
+            skew_secs,
+            false,
+        )
+    }
+
+    /// [`Self::can_subscribe`]; `presigned` as in [`Self::token_gate`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn subscribe_gate(
+        &self,
+        node_caps: &CapabilitySet,
+        entity_id: &EntityId,
+        channel_hash: ChannelHash,
+        chain: Option<&TokenChain>,
+        revocation: &RevocationRegistry,
+        skew_secs: u64,
+        presigned: bool,
+    ) -> bool {
         if let Some(ref filter) = self.subscribe_caps {
             if !filter.matches(node_caps) {
                 return false;
@@ -544,7 +590,7 @@ impl ChannelConfig {
             chain,
             revocation,
             skew_secs,
-            false,
+            presigned,
         )
     }
 

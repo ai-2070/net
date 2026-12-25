@@ -270,6 +270,7 @@ pub struct MeshBuilder {
     /// `None` keeps the core's default.
     capability_parts: Option<bool>,
     inbound_queue_bytes: Option<usize>,
+    proximity_limits: Option<(usize, usize)>,
     #[cfg(feature = "nat-traversal")]
     auto_direct_upgrade: bool,
     /// `None` keeps the core's default.
@@ -312,6 +313,7 @@ impl MeshBuilder {
             announce_noise_key: false,
             capability_parts: None,
             inbound_queue_bytes: None,
+            proximity_limits: None,
             #[cfg(feature = "nat-traversal")]
             auto_direct_upgrade: true,
             admission_replay: None,
@@ -598,6 +600,14 @@ impl MeshBuilder {
         self
     }
 
+    /// The most other nodes, and edges between them, that the node keeps track
+    /// of to find routes. Raise them on a mesh of more than 10,000 nodes, or
+    /// a densely connected one. See `MeshNodeConfig::proximity_max_nodes`.
+    pub fn proximity_limits(mut self, nodes: usize, edges: usize) -> Self {
+        self.proximity_limits = Some((nodes, edges));
+        self
+    }
+
     /// Enable the background direct-path upgrade: once a session
     /// to a peer is established via a relay, the mesh
     /// opportunistically re-handshakes over a direct path and
@@ -737,6 +747,9 @@ impl MeshBuilder {
         }
         if let Some(bytes) = self.inbound_queue_bytes {
             config = config.with_inbound_queue_bytes(bytes);
+        }
+        if let Some((nodes, edges)) = self.proximity_limits {
+            config = config.with_proximity_limits(nodes, edges);
         }
         #[cfg(feature = "port-mapping")]
         if self.try_port_mapping {

@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
-use super::auth::{ExpectedBinding, SubnetAuthError, SubnetFloorRegistry, VerifiedSubnetContext};
+use super::auth::{
+    ExpectedBinding, SubnetAuthError, SubnetCredentialSet, SubnetFloorRegistry,
+    VerifiedSubnetContext,
+};
 use crate::adapter::net::identity::EntityId;
 
 /// How long an unconsumed challenge stays valid. Short: the subject
@@ -178,7 +181,69 @@ impl SubnetChallengeStore {
 /// depends on the failure callback firing.
 #[derive(Debug, Default)]
 pub struct SubnetContextStore {
-    by_peer: DashMap<u64, VerifiedSubnetContext>,
+    by_peer: DashMap<u64, Admitted>,
+    /// Held by whatever goes over the contexts because of a revocation or a
+    /// topology move. [`Self::revalidate_after_floor`] replaces contexts,
+    /// and one of the others that had already looked at the old value would
+    /// then not find it to drop.
+    revoking: parking_lot::Mutex<()>,
+}
+
+/// One admitted context, with what its issuer's grant has to satisfy.
+#[derive(Debug)]
+struct Admitted {
+    ctx: VerifiedSubnetContext,
+    issuer: Issuer,
+}
+
+/// What signed the leaf credential of a context: a subtree floor revokes a
+/// delegated credential through the issuer's grant as well as its own.
+#[derive(Debug, Clone, Copy)]
+enum Issuer {
+    /// Not recorded, so nothing can be said about it.
+    Unknown,
+    /// A root, which no floor covers.
+    Root,
+    /// The holder of an issuer grant at `scope`, of `generation`.
+    Delegated {
+        scope: super::TopologySubnetId,
+        generation: u32,
+    },
+}
+
+impl Admitted {
+    /// Whether no floor in `floors` revokes the credentials: the two floor
+    /// checks of [`verify_credential_set`], on the same inputs.
+    ///
+    /// [`verify_credential_set`]: super::auth::verify_credential_set
+    fn satisfies(&self, floors: &SubnetFloorRegistry) -> bool {
+        let at_least = |scope, generation| {
+            generation >= floors.max_floor(&self.ctx.authority, self.ctx.topology_epoch, scope)
+        };
+        let issuer = match self.issuer {
+            Issuer::Unknown => false,
+            Issuer::Root => true,
+            Issuer::Delegated { scope, generation } => at_least(scope, generation),
+        };
+        issuer && at_least(self.ctx.scope, self.ctx.generation)
+    }
+}
+
+/// Whether `a` and `b` are the same admission, though perhaps judged at
+/// different auth epochs.
+fn same_admission(a: &VerifiedSubnetContext, b: &VerifiedSubnetContext) -> bool {
+    let mut a = a.clone();
+    a.subnet_auth_epoch = b.subnet_auth_epoch;
+    a == *b
+}
+
+/// What [`SubnetContextStore::revalidate_after_floor`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FloorRevalidation {
+    /// Contexts dropped, as a floor revokes their credentials.
+    pub dropped: usize,
+    /// Contexts whose credentials satisfy every floor, kept.
+    pub kept: usize,
 }
 
 impl SubnetContextStore {
@@ -190,8 +255,31 @@ impl SubnetContextStore {
     /// Install (or atomically replace) the context for `node_id`.
     /// Replacement publishes a whole new value — a live context is
     /// never mutated in place.
+    ///
+    /// The next subtree floor under its authority drops the context whatever
+    /// it covers, as nothing is known of who issued the credentials. See
+    /// [`Self::install_admitted`].
     pub fn install(&self, node_id: u64, ctx: VerifiedSubnetContext) {
-        self.by_peer.insert(node_id, ctx);
+        let issuer = Issuer::Unknown;
+        self.by_peer.insert(node_id, Admitted { ctx, issuer });
+    }
+
+    /// [`Self::install`] a context compiled from `set`, which a subtree floor
+    /// that does not revoke `set` leaves in place.
+    pub fn install_admitted(
+        &self,
+        node_id: u64,
+        ctx: VerifiedSubnetContext,
+        set: &SubnetCredentialSet,
+    ) {
+        let issuer = match set {
+            SubnetCredentialSet::Direct(_) => Issuer::Root,
+            SubnetCredentialSet::OneHop { issuer_grant, .. } => Issuer::Delegated {
+                scope: issuer_grant.scope,
+                generation: issuer_grant.generation,
+            },
+        };
+        self.by_peer.insert(node_id, Admitted { ctx, issuer });
     }
 
     /// Context for `node_id` iff it was compiled on `session_id`.
@@ -199,7 +287,7 @@ impl SubnetContextStore {
     /// had to run first.
     pub fn get_for_session(&self, node_id: u64, session_id: u64) -> Option<VerifiedSubnetContext> {
         let entry = self.by_peer.get(&node_id)?;
-        (entry.session_id == session_id).then(|| entry.clone())
+        (entry.ctx.session_id == session_id).then(|| entry.ctx.clone())
     }
 
     /// Drop the context for a peer (failure, eviction, withdrawal).
@@ -213,14 +301,16 @@ impl SubnetContextStore {
     /// dropped.
     pub fn forget_if_same(&self, node_id: u64, ctx: &VerifiedSubnetContext) -> bool {
         self.by_peer
-            .remove_if(&node_id, |_, held| held == ctx)
+            .remove_if(&node_id, |_, held| held.ctx == *ctx)
             .is_some()
     }
 
     /// The SUBNET-01 publication fence, run on a context the caller has
     /// JUST installed for `node_id`: re-read every revocation input
     /// verification consulted, and roll the install back (only if it is
-    /// still exactly `ctx`) when any of them moved.
+    /// still exactly `ctx`) when any of them moved. A subtree floor that has
+    /// already judged this install and kept it ([`Self::revalidate_after_floor`])
+    /// does not refuse it.
     ///
     /// Each revocation kind raises its registry state BEFORE it scans
     /// this store for contexts to drop. So for any revocation racing an
@@ -244,28 +334,40 @@ impl SubnetContextStore {
     ) -> Result<(), SubnetAuthError> {
         let refusal = if ctx.topology_epoch != current_topology_epoch {
             Some(SubnetAuthError::WrongTopologyEpoch)
-        } else if ctx.subnet_auth_epoch != floors.auth_epoch(&ctx.authority)
-            || floors.subject_refuses(
-                &ctx.authority,
-                ctx.topology_epoch,
-                &ctx.subject,
-                ctx.attachment,
-                ctx.rights,
-                ctx.generation,
-                one_hop,
-            )
-        {
+        } else if floors.subject_refuses(
+            &ctx.authority,
+            ctx.topology_epoch,
+            &ctx.subject,
+            ctx.attachment,
+            ctx.rights,
+            ctx.generation,
+            one_hop,
+        ) {
             Some(SubnetAuthError::Revoked)
         } else {
             None
         };
-        match refusal {
-            Some(e) => {
-                self.forget_if_same(node_id, ctx);
-                Err(e)
-            }
-            None => Ok(()),
+        if let Some(e) = refusal {
+            // At whatever auth epoch: a subtree floor may have had the
+            // context judged again since the install, but not on this.
+            self.by_peer
+                .remove_if(&node_id, |_, held| same_admission(&held.ctx, ctx));
+            return Err(e);
         }
+        let current = floors.auth_epoch(&ctx.authority);
+        if ctx.subnet_auth_epoch == current {
+            return Ok(());
+        }
+        // A floor landed. It may have found the context installed, and that
+        // it does not revoke it.
+        let kept = self.by_peer.get(&node_id).is_some_and(|held| {
+            held.ctx.subnet_auth_epoch == current && same_admission(&held.ctx, ctx)
+        });
+        if kept {
+            return Ok(());
+        }
+        self.forget_if_same(node_id, ctx);
+        Err(SubnetAuthError::Revoked)
     }
 
     /// Drop `node_id`'s context only if it is the admission at exactly
@@ -278,16 +380,64 @@ impl SubnetContextStore {
         attachment: super::TopologySubnetId,
     ) -> bool {
         self.by_peer
-            .remove_if(&node_id, |_, ctx| {
-                &ctx.authority == authority && ctx.attachment == attachment
+            .remove_if(&node_id, |_, held| {
+                &held.ctx.authority == authority && held.ctx.attachment == attachment
             })
             .is_some()
     }
 
-    /// Drop contexts whose authority auth epoch is behind `current` —
-    /// the off-path invalidation an accepted revocation floor
-    /// triggers. Returns how many were dropped.
+    /// Judge `authority`'s contexts by its floors after one was raised: the
+    /// off-path half of an accepted revocation floor. A context whose
+    /// credentials a floor revokes is dropped. One whose credentials satisfy
+    /// them all is replaced by the same context at the current auth epoch;
+    /// until then the raised epoch refuses it.
+    ///
+    /// No revoked context gets the new epoch. As in
+    /// [`verify_credential_set`], the epoch is read before the floors, and a
+    /// floor is raised before its epoch: a floor not seen here has yet to
+    /// raise the epoch, which then refuses what was kept, until this runs
+    /// for that floor.
+    ///
+    /// [`verify_credential_set`]: super::auth::verify_credential_set
+    pub fn revalidate_after_floor(
+        &self,
+        authority: &EntityId,
+        floors: &SubnetFloorRegistry,
+    ) -> FloorRevalidation {
+        let _revoking = self.revoking.lock();
+        let current = floors.auth_epoch(authority);
+        let mut done = FloorRevalidation::default();
+        for (node_id, ctx) in
+            self.sample(|c| &c.authority == authority && c.subnet_auth_epoch < current)
+        {
+            let dashmap::mapref::entry::Entry::Occupied(mut held) = self.by_peer.entry(node_id)
+            else {
+                continue;
+            };
+            // Replaced since: not the context that was found stale.
+            if held.get().ctx != ctx {
+                continue;
+            }
+            if held.get().satisfies(floors) {
+                let issuer = held.get().issuer;
+                let ctx = VerifiedSubnetContext {
+                    subnet_auth_epoch: current,
+                    ..ctx
+                };
+                held.insert(Admitted { ctx, issuer });
+                done.kept += 1;
+            } else {
+                held.remove();
+                done.dropped += 1;
+            }
+        }
+        done
+    }
+
+    /// Drop contexts whose authority auth epoch is behind `current`,
+    /// whatever floor raised it. Returns how many were dropped.
     pub fn invalidate_stale_epoch(&self, authority: &EntityId, current: u64) -> usize {
+        let _revoking = self.revoking.lock();
         let stale = self.sample(|c| &c.authority == authority && c.subnet_auth_epoch < current);
         self.remove_sampled(stale)
     }
@@ -303,6 +453,7 @@ impl SubnetContextStore {
         subject: &EntityId,
         floors: &super::auth::SubnetFloorRegistry,
     ) -> usize {
+        let _revoking = self.revoking.lock();
         let stale = self.sample(|c| {
             &c.authority == authority
                 && &c.subject == subject
@@ -321,6 +472,7 @@ impl SubnetContextStore {
     /// Reparenting changes what a path means, so old ancestry
     /// authority must not survive it.
     pub fn invalidate_stale_topology(&self, current_topology_epoch: u32) -> usize {
+        let _revoking = self.revoking.lock();
         let stale = self.sample(|c| c.topology_epoch != current_topology_epoch);
         self.remove_sampled(stale)
     }
@@ -333,8 +485,8 @@ impl SubnetContextStore {
     ) -> Vec<(u64, VerifiedSubnetContext)> {
         self.by_peer
             .iter()
-            .filter(|e| stale(e.value()))
-            .map(|e| (*e.key(), e.value().clone()))
+            .filter(|e| stale(&e.value().ctx))
+            .map(|e| (*e.key(), e.value().ctx.clone()))
             .collect()
     }
 

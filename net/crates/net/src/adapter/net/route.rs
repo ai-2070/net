@@ -1602,6 +1602,17 @@ impl RoutingTable {
             .collect()
     }
 
+    /// Call `f` with every candidate and its destination, as
+    /// [`Self::all_route_candidates`] lists them, without copying the table.
+    /// `f` runs under a lock of the table and must not use it.
+    pub(crate) fn for_each_candidate(&self, mut f: impl FnMut(u64, &RouteEntry)) {
+        for route in self.routes.iter() {
+            for entry in route.value().candidates() {
+                f(*route.key(), entry);
+            }
+        }
+    }
+
     /// Age a destination's candidates by `by`, so staleness behaviour
     /// can be exercised without sleeping. Test seam — `fixtures`-gated
     /// so it cannot be reached from a production build.

@@ -101,6 +101,9 @@ export interface StoreDefinition<
    * invariant. `setEntities` trusts that, so an invariant that `state`
    * enforces across entities is not enforced on this path. Keep such
    * invariants in actions, or write through `setState`.
+   *
+   * A replica trusts it too: a delta that changes only entities of these
+   * collections is validated by their parsers alone.
    */
   readonly entities?: { readonly [collection: string]: Parse<unknown> };
 }

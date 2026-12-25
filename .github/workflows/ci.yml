@@ -7873,8 +7873,9 @@ jobs:
           # part is ignored before verification). 534 with the review after
           # v0.48 merged in (+2 `node::parts_tests`: a peer announced to, and
           # a `Want` answered, past the part TTL); the measured inventory.
-          if [ "$total" -lt 534 ]; then
-            echo "::error::the leaf's native surface ran $total tests, floor is 534 — \
+          # 539 with departed followers and `activity::tests`.
+          if [ "$total" -lt 539 ]; then
+            echo "::error::the leaf's native surface ran $total tests, floor is 539 — \
           lower the floor deliberately or restore the witness"
             exit 1
           fi
@@ -7955,9 +7956,11 @@ jobs:
           LEADER_WITNESSES="
           a_cancelled_bootstraps_real_rtc_connection_is_closed_before_the_lock_moves
           a_cancelled_duplex_call_yields_the_cancelled_terminal_to_every_consumer
+          a_crashed_followers_holdings_are_released
           a_custodial_identity_is_used_verbatim_and_never_stored
           a_follower_call_expires_on_its_own_deadline_as_an_indeterminate_outcome
           a_follower_call_without_a_timeout_expires_on_the_leafs_default_deadline
+          a_follower_leaves_when_its_page_does_and_returns_with_it
           a_leader_revalidates_its_generation_against_the_store_and_stands_down
           a_leaders_own_announcement_keeps_its_followers_capabilities
           a_permanent_serve_registration_refusal_reaches_the_page_without_a_retry_storm
@@ -8018,7 +8021,7 @@ jobs:
             # this step.
             case "$suite" in
               wasm_leaf)       floor=16 ;;
-              wasm_leader)     floor=41 ;;
+              wasm_leader)     floor=43 ;;
               wasm_anchorless) floor=2  ;;
               # The leaf half. `leaf/src/rtc.rs` is
               # `#![cfg(target_arch = "wasm32")]` in its entirety, so
@@ -8029,7 +8032,7 @@ jobs:
               # This suite is therefore the ONLY witness for that
               # half, and it first executes here: the author could
               # compile it for wasm32 but not run it.
-              wasm_rtc_conservation) floor=2 ;;
+              wasm_rtc_conservation) floor=3 ;;
             esac
             if [ "${ran:-0}" -lt "$floor" ]; then
               echo "::error::$suite ran ${ran:-0} tests, floor is $floor — \
