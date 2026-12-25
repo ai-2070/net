@@ -69,7 +69,8 @@ impl ReadinessEvaluator for Readiness {
         match self.cluster.estimated_wait("llama-70b") {
             Some(wait) if wait <= DEFAULT_PROVIDER_START_WITHIN =>
                 ReadinessEvaluation::Ready { estimated_start: Some(wait) },
-            _ => ReadinessEvaluation::NotReady { reason: 1 },
+            // Not in time, but say when: with no site ready, the soonest is tried first.
+            wait => ReadinessEvaluation::NotReady { reason: 1, estimated_start: wait },
         }
     }
 }
@@ -93,6 +94,18 @@ so a distant site is used only when the wait nearby is longer than the trip. A s
 ready or not ready reaches them at once, and so does an estimate that moved by 50 ms
 or more. Signal every scheduler change with `changed()`; smaller moves are held
 until the next two-second sample.
+
+The wait includes loading the model. If every site has it cold, the one that loads it
+soonest gets the request, and later requests wait for that copy while that is quicker
+than loading another.
+
+### Check the wait on arrival
+
+Two ingresses can pick the same idle site before either sees the other's request. So
+send the wait you expected along with the request. If the site's real wait is longer by
+more than a round trip, have it refuse at once and name the real one, and place the
+request again with that added in [`charging`](#overflow-to-a-partner). Let the last
+attempt take any wait. In our simulation this halved the slowest answers at 80% load.
 
 Say ready for as long as a caller would accept the wait. The example uses the same
 two seconds a call asks for by default. A site that says not ready early gives up
@@ -183,7 +196,8 @@ prompt in half the time. Charge each **idle** site the time it would take to rea
 this one, and every other site the slowest of those times:
 
 ```rust
-// Per site, from the speed it announces (`capabilities_of`).
+// Per site, from the speed it announces (`capabilities_of`). Measure it: time a long
+// prompt with one token of answer when the site starts.
 let reading: HashMap<u64, Duration> = reading_times(&prompt);
 let slowest = reading.values().max().copied().unwrap_or_default();
 let org = org.charging(move |site| {
@@ -324,6 +338,11 @@ A sensing watch covers your own organization only. Calls sense a partner's sites
 from the first one on, but code that reads a watch does not see them.
 
 ## See the fleet
+
+A node watches at most 4,096 pairs of model and site. Past that, it logs a warning
+for each model with sites it cannot watch, and their rows in a snapshot say so with
+`is_watched()`. Such a site still gets requests, after those known to be ready. Split
+the models between ingresses to stay under the limit.
 
 Routing uses only the readiness above. For an operator's view, announce the facts
 that rarely change on the public plane. Any node on the mesh can read them:

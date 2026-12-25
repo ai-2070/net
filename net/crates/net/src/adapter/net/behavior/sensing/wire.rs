@@ -413,7 +413,7 @@ pub struct ReadinessAttestation {
     pub status: AttestedStatus,
     /// Compact reason code beside the status (§4.4 projection).
     pub status_reason: StatusReason,
-    /// Provider-side time-to-start estimate when Ready — each
+    /// Provider-side time-to-start estimate, Ready or not — each
     /// consumer adds its own route estimate against its own budget
     /// (§3.3); never an end-to-end claim.
     pub estimated_start: Option<Duration>,

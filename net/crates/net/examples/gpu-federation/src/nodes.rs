@@ -121,16 +121,53 @@ fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, Error> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-/// Where the node of the file at `path` keeps its state: beside it.
+/// Where the node of the file at `path` keeps its state: beside it. It is this
+/// process's from here on. Two that are the same node would cut each other off.
 fn state(path: &Path) -> Result<PathBuf, Error> {
     let dir = std::path::absolute(path)?.with_extension("state");
     std::fs::create_dir_all(&dir)?;
+    let lock = std::fs::File::create(dir.join("lock"))?;
+    if lock.try_lock().is_err() {
+        return Err(format!(
+            "{} is already in use: stop that program first",
+            path.display()
+        )
+        .into());
+    }
+    // Released when the process ends, however it does.
+    std::mem::forget(lock);
     Ok(dir)
+}
+
+/// When the file of `pass` runs out, or why it is no good now.
+fn good_for(pass: &Pass) -> Result<String, Error> {
+    let valid = pass.valid()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let now = now.as_secs();
+    if now < valid.start {
+        let early = valid.start - now;
+        return Err(
+            format!("this machine's clock is {early} s behind the one that ran init").into(),
+        );
+    }
+    if now >= valid.end {
+        return Err("it has expired: run init again and replace every machine's file".into());
+    }
+    let days = (valid.end - now).div_ceil(86_400);
+    Ok(format!("good for {days} more days"))
 }
 
 impl SiteFile {
     pub fn read(path: &Path) -> Result<Self, Error> {
         read(path)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn good_for(&self) -> Result<String, Error> {
+        good_for(&self.pass)
     }
 
     /// Serve `server`'s model from this machine.
@@ -144,6 +181,16 @@ impl SiteFile {
 impl IngressFile {
     pub fn read(path: &Path) -> Result<Self, Error> {
         read(path)
+    }
+
+    pub fn good_for(&self) -> Result<String, Error> {
+        good_for(&self.pass)
+    }
+
+    /// The name, address and node of each site.
+    pub fn sites(&self) -> impl Iterator<Item = (&str, &str, u64)> {
+        let sites = self.sites.iter();
+        sites.map(|site| (site.name.as_str(), site.address.as_str(), site.node_id))
     }
 
     /// Stand up the ingress. Sites that are not up yet are used once they are.

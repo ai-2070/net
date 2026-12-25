@@ -423,6 +423,7 @@ pub struct SensedProvider {
     viability: SensedViability,
     estimated_start: Option<Duration>,
     route_estimate: Option<Duration>,
+    watched: bool,
 }
 
 impl SensedProvider {
@@ -464,6 +465,16 @@ impl SensedProvider {
     /// would be the worse lie.
     pub fn route_estimate(&self) -> Option<Duration> {
         self.route_estimate
+    }
+
+    /// Whether this node is subscribed to the provider's readiness.
+    ///
+    /// `false`: the subscription was refused, most likely because the node is
+    /// at its limit, so [`Self::readiness`] stays `Unknown` however long you
+    /// wait. A later snapshot subscribes once there is room. `true` beside
+    /// `Unknown` means no current answer, which may still come.
+    pub fn is_watched(&self) -> bool {
+        self.watched
     }
 }
 
@@ -561,6 +572,7 @@ impl SensingSnapshot {
                     viability,
                     estimated_start: None,
                     route_estimate: None,
+                    watched: true,
                 })
                 .collect(),
             ranked: ranked.to_vec(),
@@ -661,8 +673,9 @@ impl SensingClient {
     /// What is NOT a refusal: an authorized provider whose acquisition
     /// the node declined (its interest capacity is full, say). That
     /// provider stays in the population and reads `Unknown` — potential
-    /// capacity, not a verdict — and a later `snapshot` past the
-    /// population floor acquires it once the refusal clears.
+    /// capacity, not a verdict, with [`SensedProvider::is_watched`] false —
+    /// and a later `snapshot` past the population floor acquires it once the
+    /// refusal clears.
     ///
     /// A [`SensingQuery::coalesced`] query additionally refuses with
     /// [`SensingError::NoSensingLeader`] when no member of this node's
@@ -922,7 +935,7 @@ impl SensingWatch {
             return Err(SensingError::WatchClosed);
         }
         let projection = demand.project_sensed_order(Instant::now(), &self.budget);
-        Ok(self.assemble(&projection, &visible, false))
+        Ok(self.assemble(&projection, &visible, Some(&demand)))
     }
 
     /// The coalesced read (SDK plan D-LS17): the rows leader-delivered
@@ -953,7 +966,7 @@ impl SensingWatch {
             return Err(SensingError::WatchClosed);
         }
         let clamped: Vec<u64> = projection.rows().iter().map(|row| row.provider).collect();
-        Ok(self.assemble(&projection, &clamped, true))
+        Ok(self.assemble(&projection, &clamped, None))
     }
 
     /// Park until something that can change the answer moved.
@@ -1251,11 +1264,14 @@ impl SensingWatch {
     /// route estimate — is the value the projection CLASSIFIED with. A
     /// second read of the proximity plane here would pair this row's
     /// viability and rank with an input that never entered them.
+    ///
+    /// `demand`: what an exact watch projected. `None`: a coalesced one, where
+    /// the leader watches the providers it reports.
     fn assemble(
         &self,
         projection: &OrgSensedProjection,
         visible: &[u64],
-        coalesced: bool,
+        demand: Option<&OrgSensingCapabilityDemand>,
     ) -> SensingSnapshot {
         let providers = projection
             .rows()
@@ -1279,6 +1295,7 @@ impl SensingWatch {
                     // charged this row.
                     route_estimate: (row.route_estimate != sensing::UNKNOWN_ROUTE_ESTIMATE)
                         .then_some(row.route_estimate),
+                    watched: demand.is_none_or(|demand| demand.retains(row.provider)),
                 }
             })
             .collect();
@@ -1291,7 +1308,7 @@ impl SensingWatch {
                 .copied()
                 .filter(|provider| visible.contains(provider))
                 .collect(),
-            coalesced,
+            coalesced: demand.is_none(),
         }
     }
 

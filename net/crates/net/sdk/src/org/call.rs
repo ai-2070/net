@@ -1244,12 +1244,21 @@ impl OrgClient {
         };
         let mut viable: Vec<u64> = Vec::new();
         let mut not_ready: Vec<u64> = Vec::new();
+        let mut silent: Vec<u64> = Vec::new();
+        let in_flight = |id: u64| self.node.org_call_in_flight(id);
         for plane in &planes {
             // Among near-ties this node's own open calls decide; the rule is
             // core's, like the bucket permutation below.
-            viable.extend(plane.viable_for_call(|id| self.node.org_call_in_flight(id), charge));
-            not_ready.extend_from_slice(plane.non_viable());
+            viable.extend(plane.viable_for_call(in_flight, charge));
+            // Then those that say when they could start, soonest first.
+            let later = plane.later_for_call(in_flight, charge);
+            silent.extend(plane.non_viable().iter().filter(|id| !later.contains(id)));
+            not_ready.extend(later);
         }
+        // Then those that do not say, as they came.
+        let came = |id: &u64| candidates.iter().position(|c| c.provider.node_id() == *id);
+        silent.sort_by_key(came);
+        not_ready.extend(silent);
         if let Some((preferred, _)) = self.prefer.filter(|_| self.insist) {
             let idle = planes.iter().any(|plane| {
                 plane.rows().iter().any(|row| {

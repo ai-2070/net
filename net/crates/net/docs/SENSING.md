@@ -594,7 +594,7 @@ attestation path, and that is a poor fit for a language binding. So
 `ValueReadiness` whose `set(value)` publishes a value first and then wakes
 the observation paths. The evaluator only reads that value. A `Ready` value
 whose estimate exceeds the request's signed `start_within` bound answers
-`NotReady` (`START_BOUND_EXCEEDED`). `FileIncarnation` is a crash-safe,
+`NotReady` (`START_BOUND_EXCEEDED`), with the estimate. `FileIncarnation` is a crash-safe,
 file-backed `IncarnationPersistence`: temp file, sync, rename.
 
 **Waits.** `SensingWatch::closer()` returns a `SensingWatchCloser` that can

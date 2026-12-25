@@ -98,7 +98,10 @@ impl ReadinessEvaluator for Answer {
                 estimated_start: Some(self.start),
             }
         } else {
-            ReadinessEvaluation::NotReady { reason: 7 }
+            ReadinessEvaluation::NotReady {
+                reason: 7,
+                estimated_start: None,
+            }
         }
     }
 }
@@ -367,8 +370,10 @@ fn by_entity_order<'a>(a: &'a Member, b: &'a Member) -> (&'a Member, &'a Member)
 fn fill_sensing_capacity(node: &Arc<MeshNode>) -> Vec<SensingLeaseTicket> {
     let audience = node.sensing_local_root();
     let mut tickets = Vec::new();
-    for provider in 1..=512u64 {
-        let target = u64::MAX - provider;
+    // To the refusal, whatever the bound is: a count that stops short of it
+    // leaves room, and then nothing here is refused.
+    loop {
+        let target = u64::MAX - 1 - tickets.len() as u64;
         let spec = InterestSpec {
             capability_id: CapabilityId::new("capacity.filler"),
             constraints: CanonicalConstraints::default(),

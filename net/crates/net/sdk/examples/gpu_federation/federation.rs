@@ -39,8 +39,8 @@ use net_sdk::org::types::{
 use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgDuplexCall, OrgSdkError};
 use net_sdk::sensing::{
     next_incarnation, CapabilityId, EvaluationRequest, FileIncarnation, ReadinessEvaluation,
-    ReadinessEvaluator, ReadinessRegistration, SensedViability, SensingQuery, SensingWatch,
-    START_BOUND_EXCEEDED,
+    ReadinessEvaluator, ReadinessRegistration, SensedProvider, SensedViability, SensingQuery,
+    SensingWatch, START_BOUND_EXCEEDED,
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -101,6 +101,10 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 struct Upload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<(InferRequest, usize)>,
+    /// The longest wait the site may accept the request with, in
+    /// milliseconds. Past it, the caller would rather choose again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patience_ms: Option<u32>,
     piece: String,
 }
 
@@ -114,14 +118,17 @@ impl Upload {
             rest = left;
             items.push(Self {
                 request: first.take(),
+                patience_ms: None,
                 piece: piece.into(),
             });
         }
         items
     }
 
-    /// Read a whole request at the site.
-    async fn join(mut items: RequestStreamTyped<Self>) -> Result<InferRequest, String> {
+    /// Read a whole request at the site, and the caller's patience.
+    async fn join(
+        mut items: RequestStreamTyped<Self>,
+    ) -> Result<(InferRequest, Option<Duration>), String> {
         let mut next = async || match items.next().await {
             Some(item) => item.map_err(|e| e.to_string()),
             None => Err("the request ended early".to_string()),
@@ -131,12 +138,13 @@ impl Upload {
         if size > MAX_BODY_BYTES {
             return Err(format!("a body of {size} bytes is too long"));
         }
+        let patience = first.patience_ms.map(|ms| Duration::from_millis(ms.into()));
         let mut body = first.piece;
         while body.len() < size {
             body.push_str(&next().await?.piece);
         }
         request.body = (size > 0).then_some(body);
-        Ok(request)
+        Ok((request, patience))
     }
 }
 
@@ -145,6 +153,9 @@ impl Upload {
 pub enum InferEvent {
     /// The queue is full and no work was done, so the caller may call again.
     Busy { site: String },
+    /// The wait is longer than the caller had reason to expect, and no work
+    /// was done. It may call again, here or elsewhere.
+    Later { site: String, wait_ms: u32 },
     /// The next tokens.
     Tokens { count: u32 },
     /// The next piece of a real server's answer, as the JSON it sent.
@@ -182,6 +193,21 @@ pub struct UsageRecord {
 // A real cluster
 // ---------------------------------------------------------------------------
 
+/// Tokens a second for one request on an idle site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Speeds {
+    /// Prompt tokens.
+    pub reads: u32,
+    /// Tokens of the answer.
+    pub writes: u32,
+}
+
+/// How a site announces the speed at which it reads prompts for `model`. The
+/// capability schema has a field for the answer's speed only.
+fn reads_tag(model: &str) -> String {
+    format!("reads-tokens-per-sec:{model}=")
+}
+
 /// What runs a site's requests in place of the simulated [`Scheduler`].
 pub trait Backend: Send + Sync + 'static {
     /// How long a request sent now would wait. `None`: it would be refused.
@@ -190,6 +216,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Run a request, or `None` when it is refused and no work was done.
     /// Dropping the stream cancels it.
     fn run(&self, model: &str, request: &InferRequest) -> Option<BoxStream<'static, Piece>>;
+
+    /// How fast it reads and writes, when that is known.
+    fn speeds(&self) -> Option<Speeds> {
+        None
+    }
 
     /// Call `changed` whenever estimates move for a reason other than a
     /// request that starts or ends here.
@@ -475,14 +506,17 @@ impl ReadinessEvaluator for Readiness {
         let Some(wait) = wait else {
             return ReadinessEvaluation::NotReady {
                 reason: REASON_FULL,
+                estimated_start: None,
             };
         };
         match request.work_latency.provider_start_within {
             Some(bound) if wait > bound => ReadinessEvaluation::NotReady {
                 reason: START_BOUND_EXCEEDED,
+                estimated_start: Some(wait),
             },
             _ if wait > self.ready_within => ReadinessEvaluation::NotReady {
                 reason: REASON_QUEUEING,
+                estimated_start: Some(wait),
             },
             _ => ReadinessEvaluation::Ready {
                 estimated_start: Some(wait),
@@ -564,6 +598,12 @@ impl Pass {
 
     pub fn node_id(&self) -> Result<u64, Error> {
         Ok(self.identity()?.entity_id().node_id())
+    }
+
+    /// The Unix times, in seconds, that it is good from and until.
+    pub fn valid(&self) -> Result<std::ops::Range<u64>, Error> {
+        let membership = OrgMembershipCert::from_bytes(&self.membership)?;
+        Ok(membership.not_before..membership.not_after)
     }
 
     /// The key others dial it with.
@@ -789,6 +829,9 @@ struct SiteShared {
     backend: Option<Arc<dyn Backend>>,
     /// Per model on offer.
     readiness: Mutex<HashMap<&'static str, ReadinessRegistration>>,
+    /// Held while a request is checked and admitted, or two that arrive
+    /// together both find the last slot free.
+    door: Mutex<()>,
     /// Requests being served, per model.
     active: Mutex<HashMap<&'static str, usize>>,
     usage: Mutex<Vec<UsageRecord>>,
@@ -797,6 +840,38 @@ struct SiteShared {
 }
 
 impl SiteShared {
+    /// How long a request for `model` would wait now.
+    fn wait(&self, model: &str) -> Option<Duration> {
+        match &self.backend {
+            Some(backend) => backend.estimate(model),
+            None => self.pools.get(model)?.estimate(model, Instant::now()),
+        }
+    }
+
+    /// Take a request in with `admit`, or say why not: `Later` when it would
+    /// wait longer than its caller's `patience`, `Busy` when `admit` refuses.
+    fn admit<T>(
+        &self,
+        model: &str,
+        patience: Option<Duration>,
+        admit: impl FnOnce() -> Option<T>,
+    ) -> Result<T, InferEvent> {
+        let site = || self.spec.name.to_string();
+        let _door = self.door.lock();
+        let wait = self.wait(model);
+        if let (Some(wait), Some(patience)) = (wait, patience) {
+            if wait > patience {
+                let wait_ms = wait.as_millis() as u32;
+                let site = site();
+                return Err(InferEvent::Later { site, wait_ms });
+            }
+        }
+        admit().ok_or_else(|| {
+            *self.refused.lock() += 1;
+            InferEvent::Busy { site: site() }
+        })
+    }
+
     /// Tell sensing that the state of every pool moved.
     fn changed(&self) {
         for registration in self.readiness.lock().values() {
@@ -890,6 +965,7 @@ impl Site {
             backend,
             spec,
             readiness: Mutex::new(HashMap::new()),
+            door: Mutex::new(()),
             active: Mutex::new(HashMap::new()),
             usage: Mutex::new(Vec::new()),
             served: Mutex::new(0),
@@ -939,10 +1015,12 @@ impl Site {
             move |caller: OrgCaller, items: RequestStreamTyped<Upload>, sink| {
                 let site = site.clone();
                 async move {
-                    let request = Upload::join(items).await?;
+                    let (request, patience) = Upload::join(items).await?;
                     match site.backend.clone() {
-                        Some(backend) => relay(site, backend, model, caller, request, sink).await,
-                        None => infer(site, model, caller, request, sink).await,
+                        Some(backend) => {
+                            relay(site, backend, model, caller, request, patience, sink).await
+                        }
+                        None => infer(site, model, caller, request, patience, sink).await,
                     }
                 }
             },
@@ -983,15 +1061,28 @@ impl Site {
             HardwareCapabilities::new().with_gpu(GpuInfo::new(GpuVendor::Nvidia, spec.gpu, 80));
         let offered = self.serves.lock();
         let models = spec.models.iter().filter(|m| offered.contains_key(m.name));
+        let speeds = match &self.shared.backend {
+            Some(backend) => backend.speeds(),
+            None => Some(Speeds {
+                reads: spec.prompt_tokens_per_sec(),
+                writes: spec.tokens_per_sec,
+            }),
+        };
         models.fold(
             CapabilitySet::new()
                 .with_hardware(hardware)
                 .with_limits(ResourceLimits::new().with_max_concurrent(spec.slots as u32))
                 .with_region_scope(spec.region),
             |caps, model| {
+                let caps = match speeds {
+                    Some(speeds) => {
+                        caps.add_tag(format!("{}{}", reads_tag(model.name), speeds.reads))
+                    }
+                    None => caps,
+                };
                 caps.add_tag(format!("model:{}", model.name)).add_model(
                     ModelCapability::new(model.name, "demo")
-                        .with_tokens_per_sec(spec.tokens_per_sec)
+                        .with_tokens_per_sec(speeds.map_or(0, |s| s.writes))
                         .with_loaded(model.cold.is_none()),
                 )
             },
@@ -1129,13 +1220,15 @@ async fn infer(
     model: &'static str,
     caller: OrgCaller,
     request: InferRequest,
+    patience: Option<Duration>,
     sink: net_sdk::mesh_rpc::ResponseSinkTyped<InferEvent>,
 ) -> Result<(), String> {
     let name = site.spec.name.to_string();
     let arrived = Instant::now();
-    let Some(ticket) = site.pools[model].admit_request(model, &request, arrived) else {
-        *site.refused.lock() += 1;
-        return sink.send_wait(&InferEvent::Busy { site: name }).await;
+    let admit = || site.pools[model].admit_request(model, &request, arrived);
+    let ticket = match site.admit(model, patience, admit) {
+        Ok(ticket) => ticket,
+        Err(refusal) => return sink.send_wait(&refusal).await,
     };
     site.pool_changed(model);
     // The slot is reserved until `finish` even if the caller hangs up, so the
@@ -1187,15 +1280,16 @@ async fn relay(
     model: &'static str,
     caller: OrgCaller,
     request: InferRequest,
+    patience: Option<Duration>,
     sink: net_sdk::mesh_rpc::ResponseSinkTyped<InferEvent>,
 ) -> Result<(), String> {
     let name = site.spec.name.to_string();
     // Before `pieces`, so it is dropped after: the slot is free by then.
     let _changed = ChangedOnDrop(site.clone());
     let _active = Active::new(site.clone(), model);
-    let Some(mut pieces) = backend.run(model, &request) else {
-        *site.refused.lock() += 1;
-        return sink.send_wait(&InferEvent::Busy { site: name }).await;
+    let mut pieces = match site.admit(model, patience, || backend.run(model, &request)) {
+        Ok(pieces) => pieces,
+        Err(refusal) => return sink.send_wait(&refusal).await,
     };
     site.changed();
     while let Some(piece) = pieces.next().await {
@@ -1256,6 +1350,10 @@ pub struct Outcome {
     pub waited: Duration,
 }
 
+/// What a wait may exceed the expected one by, on top of a round trip, before
+/// a request is placed again.
+const PATIENCE: Duration = Duration::from_millis(50);
+
 const INCOMPLETE: &str = "the stream ended before the answer was complete";
 
 /// A call that has been opened at a site. Dropping it cancels the call there.
@@ -1271,11 +1369,14 @@ impl Placed {
         client: OrgClient,
         service: &str,
         request: &InferRequest,
+        patience: &HashMap<u64, Duration>,
     ) -> Result<Self, OrgSdkError> {
         let mut unsent = Upload::split(request);
         unsent.reverse();
         let mut call = client.call_duplex(service).await?;
-        if let Some(first) = unsent.pop() {
+        if let Some(mut first) = unsent.pop() {
+            let patience = patience.get(&call.provider_node_id());
+            first.patience_ms = patience.map(|patience| patience.as_millis() as u32);
             call.send(&first).await?;
         }
         Ok(Self { call, unsent })
@@ -1408,6 +1509,11 @@ pub struct Ingress {
     /// Whether it stays there when that site is too busy to be ready, unless
     /// another is idle.
     pub insists: AtomicBool,
+    /// Whether a site may turn a request away because its wait is longer than
+    /// this ingress expected.
+    pub checks: AtomicBool,
+    /// Requests turned away so.
+    pub moved_on: AtomicU64,
     /// Whether a new conversation goes to the idle site that would have read
     /// its prompt first, the trip there included.
     pub places_by_reading: AtomicBool,
@@ -1461,6 +1567,8 @@ impl Ingress {
             homes: Mutex::new(HashMap::new()),
             prefers_home: AtomicBool::new(true),
             insists: AtomicBool::new(true),
+            checks: AtomicBool::new(true),
+            moved_on: AtomicU64::new(0),
             places_by_reading: AtomicBool::new(true),
             partner_charge: Mutex::new(None),
         }
@@ -1477,13 +1585,14 @@ impl Ingress {
     /// (`model/model.py`).
     ///
     /// A site that already `failed` this request is asked again only when no
-    /// other is left.
+    /// other is left. One that `told` it of a longer wait is charged for that.
     fn client(
         &self,
         model: &str,
         request: &InferRequest,
         home: Option<Home>,
         failed: &[u64],
+        told: &HashMap<u64, Duration>,
     ) -> OrgClient {
         let price = *self.partner_charge.lock();
         let reads = if home.is_some() {
@@ -1494,9 +1603,9 @@ impl Ingress {
         let mut reading = HashMap::new();
         if request.conversation.is_some() && reads.load(Ordering::Relaxed) {
             for site in self.sites.lock().iter() {
-                if let Some(speed) = self.announced_speed(*site, model) {
-                    let speed = f64::from(speed) * f64::from(READS_FASTER);
-                    let time = Duration::from_secs_f64(f64::from(request.tokens_in) / speed);
+                if let Some(speed) = self.reading_speed(*site, model) {
+                    let time = f64::from(request.tokens_in) / f64::from(speed);
+                    let time = Duration::from_secs_f64(time);
                     reading.insert(*site, time);
                 }
             }
@@ -1518,22 +1627,27 @@ impl Ingress {
                 client = client.insisting();
             }
         }
-        if price.is_none() && reading.is_empty() {
+        if price.is_none() && reading.is_empty() && told.is_empty() {
             return client;
         }
         let ours = client.acting_org();
         let price = price.unwrap_or(LAST_RESORT);
         let slowest = reading.values().max().copied().unwrap_or_default();
+        let told = told.clone();
         client.charging(move |site| {
+            let expected = site.estimated_start.unwrap_or_default();
+            let more = told.get(&site.node_id).copied().unwrap_or_default();
+            let more = more.saturating_sub(expected);
             let price = if site.organization == ours {
                 Duration::ZERO
             } else {
                 price
             };
+            let price = price + more;
             if home.is_some_and(|home| home.site == site.node_id) {
                 return price;
             }
-            let idle = site.estimated_start == Some(Duration::ZERO);
+            let idle = site.estimated_start == Some(Duration::ZERO) && more.is_zero();
             let read = reading.get(&site.node_id).filter(|_| idle);
             price + read.copied().unwrap_or(slowest)
         })
@@ -1549,8 +1663,8 @@ impl Ingress {
         model: &str,
         request: &InferRequest,
     ) -> Result<Vec<InferEvent>, Error> {
-        let client = self.client(model, request, None, &[]);
-        let mut stream = Placed::open(client, &service(model), request).await?;
+        let client = self.client(model, request, None, &[], &HashMap::new());
+        let mut stream = Placed::open(client, &service(model), request, &HashMap::new()).await?;
         let mut events = Vec::new();
         while let Some(event) = stream.next().await {
             events.push(event?);
@@ -1573,14 +1687,22 @@ impl Ingress {
     ) -> Result<Result<Answer, u32>, Error> {
         let mut busy = 0;
         let mut failed = Vec::new();
+        let mut told = HashMap::new();
         let mut home = request
             .conversation
             .filter(|_| self.prefers_home.load(Ordering::Relaxed))
             .and_then(|conversation| self.homes.lock().get(&conversation).copied());
         let service = service(model);
         for attempt in 1..=attempts {
-            let client = self.client(model, request, home, &failed);
-            let opening = Placed::open(client, &service, request);
+            let client = self.client(model, request, home, &failed, &told);
+            // The last attempt takes whatever wait it finds.
+            let checks = attempt < attempts && self.checks.load(Ordering::Relaxed);
+            let patience = if checks {
+                self.patience(model, &told)
+            } else {
+                HashMap::new()
+            };
+            let opening = Placed::open(client, &service, request, &patience);
             // Opening takes one or two round trips. A site that needs longer
             // is silent by now, so the next attempt goes elsewhere.
             let opened = if attempt < attempts {
@@ -1611,6 +1733,10 @@ impl Ingress {
                 }
             };
             match event {
+                Some(Ok(InferEvent::Later { wait_ms, .. })) => {
+                    self.moved_on.fetch_add(1, Ordering::Relaxed);
+                    told.insert(site, Duration::from_millis(wait_ms.into()));
+                }
                 Some(Ok(InferEvent::Busy { .. })) => {
                     busy += 1;
                     tokio::time::sleep(backoff).await;
@@ -1643,14 +1769,72 @@ impl Ingress {
         Ok(Err(busy))
     }
 
+    /// Have `site` answer, however long that takes: no choice, no other site,
+    /// and waiting in line while it is full. For checking a site, and to
+    /// compare routing with.
+    pub async fn open_at(
+        &self,
+        site: u64,
+        model: &str,
+        request: &InferRequest,
+    ) -> Result<Answer, Error> {
+        let others: Vec<u64> = self.sites.lock().clone();
+        let others: Vec<u64> = others.into_iter().filter(|id| *id != site).collect();
+        let client = self.client.avoiding(&others);
+        let (service, patience) = (service(model), HashMap::new());
+        let mut busy = 0;
+        loop {
+            let opening = Placed::open(client.clone(), &service, request, &patience);
+            let mut stream = tokio::time::timeout(OPEN_WITHIN, opening)
+                .await
+                .map_err(|_| "it did not answer the call")??;
+            if stream.call.provider_node_id() != site {
+                return Err("it cannot be called; another site would have answered".into());
+            }
+            match stream.next().await {
+                Some(Ok(InferEvent::Busy { .. })) => {
+                    busy += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Some(first) => {
+                    return Ok(Answer {
+                        first: Some(first?),
+                        stream,
+                        busy,
+                        done: false,
+                    })
+                }
+                None => return Err(INCOMPLETE.into()),
+            }
+        }
+    }
+
+    /// How long a request placed now may wait at each site: what was last
+    /// heard, and the time that asking somewhere else instead would take.
+    /// Taken before the choice, or an update between the two would have the
+    /// request accept a wait it was not placed for.
+    fn patience(&self, model: &str, told: &HashMap<u64, Duration>) -> HashMap<u64, Duration> {
+        let wanted = capability(model);
+        let mut watches = self.watches.lock();
+        let watch = watches.iter_mut().find(|w| w.capability() == wanted);
+        let Some(Ok(snapshot)) = watch.map(|w| w.snapshot()) else {
+            return HashMap::new();
+        };
+        let patience = |site: &SensedProvider| {
+            let expected = site.estimated_start()?;
+            let told = told.get(&site.node_id()).copied().unwrap_or_default();
+            let trip = self.mesh.node().direct_round_trip(site.node_id())?;
+            Some((site.node_id(), expected.max(told) + trip + PATIENCE))
+        };
+        snapshot.providers().iter().filter_map(patience).collect()
+    }
+
     /// Resolves once `site` answers nothing and another site could take its
     /// place. Never otherwise: a queue position is worth keeping through an
     /// outage that everyone shares.
     async fn gone(&self, site: u64, model: &str) {
         let node = self.mesh.node();
-        let other = |id: &u64| {
-            *id != site && !node.peer_is_silent(*id) && self.announced_speed(*id, model).is_some()
-        };
+        let other = |id: &u64| *id != site && !node.peer_is_silent(*id) && self.offers(*id, model);
         while !(node.peer_is_silent(site) && self.sites.lock().iter().any(other)) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1702,16 +1886,29 @@ impl Ingress {
         Ok(outcome)
     }
 
-    /// The tokens a second a site announces for `model`.
-    fn announced_speed(&self, site: u64, model: &str) -> Option<u32> {
+    /// The models `site` announces.
+    pub fn models_of(&self, site: u64) -> Vec<String> {
+        let Some(announced) = self.mesh.capabilities_of(site) else {
+            return Vec::new();
+        };
+        let views = announced.capabilities.views();
+        let models = views.models().iter();
+        models.map(|m| m.model_id.clone()).collect()
+    }
+
+    /// Whether `site` announces `model`.
+    fn offers(&self, site: u64, model: &str) -> bool {
+        self.models_of(site).iter().any(|m| m == model)
+    }
+
+    /// The prompt tokens a second a site announces for `model`.
+    pub fn reading_speed(&self, site: u64, model: &str) -> Option<u32> {
         let announced = self.mesh.capabilities_of(site)?;
-        let speed = announced
-            .capabilities
-            .views()
-            .models()
-            .iter()
-            .find(|m| m.model_id == model)?
-            .tokens_per_sec;
+        let wanted = reads_tag(model);
+        let tags = announced.capabilities.tags.iter();
+        let speed = tags
+            .filter_map(|tag| tag.to_string().strip_prefix(&wanted)?.parse().ok())
+            .next()?;
         (speed > 0).then_some(speed)
     }
 
@@ -1740,6 +1937,15 @@ impl Ingress {
 
     /// How many sites it has a readiness verdict from for `model`.
     pub fn seen(&self, model: &str) -> usize {
+        self.seen_at(model, &self.sites.lock())
+    }
+
+    /// Whether it has a readiness verdict from `site` for `model`.
+    pub fn sees(&self, site: u64, model: &str) -> bool {
+        self.seen_at(model, &[site]) == 1
+    }
+
+    fn seen_at(&self, model: &str, sites: &[u64]) -> usize {
         let wanted = capability(model);
         let mut watches = self.watches.lock();
         let watch = watches.iter_mut().find(|w| w.capability() == wanted);
@@ -1750,7 +1956,20 @@ impl Ingress {
             let row = snapshot.provider(**id);
             row.is_some_and(|row| row.viability() != SensedViability::Potential)
         };
-        self.sites.lock().iter().filter(known).count()
+        sites.iter().filter(known).count()
+    }
+
+    /// How many sites offer `model` without this ingress being able to watch
+    /// their load, because it is at the limit of what a node may watch.
+    pub fn unwatched(&self, model: &str) -> usize {
+        let wanted = capability(model);
+        let mut watches = self.watches.lock();
+        let watch = watches.iter_mut().find(|w| w.capability() == wanted);
+        let Some(Ok(snapshot)) = watch.map(|w| w.snapshot()) else {
+            return 0;
+        };
+        let providers = snapshot.providers().iter();
+        providers.filter(|row| !row.is_watched()).count()
     }
 
     /// Whether this ingress sees and can call every one of `sites` for

@@ -172,14 +172,20 @@ impl ReadinessEvaluator for Answer {
             start_within: request.work_latency.provider_start_within,
         });
         if !self.ready.load(Ordering::Relaxed) {
-            return ReadinessEvaluation::NotReady { reason: 7 };
+            return ReadinessEvaluation::NotReady {
+                reason: 7,
+                estimated_start: None,
+            };
         }
         let start = Duration::from_millis(self.start_ms.load(Ordering::Relaxed));
         match request.work_latency.provider_start_within {
             // The provider cannot start inside the bound it was ASKED about.
             // A larger consumer budget cannot overturn this answer, because it
             // is an answer to a different question.
-            Some(bound) if start > bound => ReadinessEvaluation::NotReady { reason: 9 },
+            Some(bound) if start > bound => ReadinessEvaluation::NotReady {
+                reason: 9,
+                estimated_start: None,
+            },
             _ => ReadinessEvaluation::Ready {
                 estimated_start: Some(start),
             },
@@ -715,12 +721,10 @@ fn try_acquire_local_interest(node: &Arc<MeshNode>, provider: u64) -> Option<Sen
 /// exact-provider acquisition meets the production `NodeAtCapacity` refusal.
 fn fill_sensing_capacity(node: &Arc<MeshNode>) -> Vec<SensingLeaseTicket> {
     let mut tickets = Vec::new();
-    for provider in 1..=512u64 {
-        match try_acquire_local_interest(node, u64::MAX - provider) {
-            Some(ticket) => tickets.push(ticket),
-            // Capacity reached: that is the point.
-            None => break,
-        }
+    // To the refusal, whatever the bound is: a count that stops short of it
+    // leaves room, and then nothing here is refused.
+    while let Some(ticket) = try_acquire_local_interest(node, u64::MAX - 1 - tickets.len() as u64) {
+        tickets.push(ticket);
     }
     assert!(
         !tickets.is_empty(),
@@ -827,6 +831,61 @@ async fn signed_readiness_reaches_the_snapshot_and_an_edge_wakes_the_watcher() {
 
     let _ = std::fs::remove_dir_all(&consumer.dir);
     let _ = std::fs::remove_dir_all(&provider.dir);
+}
+
+/// Separate programs attach with `connect_via`, aimed at the provider itself.
+/// Such a session owns no address, and every registration and answer used to be
+/// dropped for that, while calls worked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_flows_to_a_consumer_that_dialed_a_running_provider() {
+    let owner = org();
+    let consumer = mesh_in_org("c-dial", &owner, true, None).await;
+    let audience = shared_audience(&consumer);
+    let provider = mesh_in_org("p-dial", &owner, true, Some(&audience)).await;
+    let _service = serve(&provider);
+    let ready = Arc::new(AtomicBool::new(true));
+    let registration = provide(&provider, ready.clone(), Duration::from_millis(120));
+    let provider_id = provider.node.node_id();
+
+    for member in [&provider, &consumer] {
+        member.mesh.start().expect("mesh start");
+        let announced = member.node.announce_capabilities(CapabilitySet::new());
+        announced.await.expect("announce");
+    }
+    let mut observation = watch(&consumer, SensingQuery::new(TAG));
+    consumer
+        .mesh
+        .connect_via(
+            &provider.mesh.local_addr().to_string(),
+            provider.mesh.public_key(),
+            provider_id,
+        )
+        .await
+        .expect("connect_via");
+    assert!(
+        !consumer.node.peer_is_direct(provider_id),
+        "this must exercise the session that owns no address"
+    );
+
+    let reads = |wanted| {
+        move |snap: &net_sdk::sensing::SensingSnapshot| {
+            snap.provider(provider_id)
+                .is_some_and(|p| p.readiness() == wanted)
+        }
+    };
+    let what = "a dialed provider never read Ready";
+    until_snapshot(what, &mut observation, reads(ProjectedReadiness::Ready)).await;
+
+    ready.store(false, Ordering::Relaxed);
+    assert!(registration.changed(), "the provider has a live watcher");
+    let end = Instant::now() + SETTLE;
+    while observation
+        .snapshot()
+        .is_ok_and(|s| reads(ProjectedReadiness::Ready)(&s))
+    {
+        assert!(Instant::now() < end, "its change never arrived");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// A change that lands DURING a capture is not lost: the next park returns at
@@ -1886,6 +1945,7 @@ async fn a_capacity_refused_provider_reads_unknown_and_later_recovers() {
         "an unretained provider has no evidence: {refused:?}"
     );
     assert_eq!(sensed.viability(), SensedViability::Potential);
+    assert!(!sensed.is_watched(), "and the row says why");
     assert_eq!(
         armed(&consumer.node),
         0,
@@ -1901,7 +1961,7 @@ async fn a_capacity_refused_provider_reads_unknown_and_later_recovers() {
         &mut observation,
         |snap| {
             snap.provider(provider_id)
-                .is_some_and(|p| p.readiness() == ProjectedReadiness::Ready)
+                .is_some_and(|p| p.readiness() == ProjectedReadiness::Ready && p.is_watched())
         },
     )
     .await;

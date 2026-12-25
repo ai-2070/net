@@ -103,7 +103,10 @@ impl ReadinessEvaluator for FlagEvaluator {
                 estimated_start: Some(Duration::from_millis(3)),
             }
         } else {
-            ReadinessEvaluation::NotReady { reason: 7 }
+            ReadinessEvaluation::NotReady {
+                reason: 7,
+                estimated_start: None,
+            }
         }
     }
 }
@@ -114,7 +117,10 @@ struct AlwaysNotReady;
 
 impl ReadinessEvaluator for AlwaysNotReady {
     fn evaluate(&self, _request: &EvaluationRequest<'_>) -> ReadinessEvaluation {
-        ReadinessEvaluation::NotReady { reason: 99 }
+        ReadinessEvaluation::NotReady {
+            reason: 99,
+            estimated_start: None,
+        }
     }
 }
 

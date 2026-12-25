@@ -2,6 +2,7 @@
 //! `--fleet`: how the cost of knowing every site's load grows with the fleet.
 //! Every site offers every model, and three ingresses watch all of them.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,8 +124,13 @@ pub async fn run(fleet: &Fleet, seed: u64, seconds: u64) -> Result<(), Error> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    let ingresses = federation.ingresses.iter();
+    let unwatched: usize = ingresses
+        .map(|ingress| models.iter().map(|m| ingress.unwatched(m)).sum::<usize>())
+        .sum();
     println!(
-        "  sees          {seen} of {all} after {:.1} s, {refused} watches refused",
+        "  sees          {seen} of {all} after {:.1} s; at the limits, {refused} watches \
+         refused and {unwatched} sites not watched",
         begun.elapsed().as_secs_f64()
     );
 
@@ -183,4 +189,119 @@ pub async fn run(fleet: &Fleet, seed: u64, seconds: u64) -> Result<(), Error> {
         println!("  first failure {error}");
     }
     Ok(())
+}
+
+/// `--busy PERCENT`: how often a request queues at one site while another is
+/// idle, with several ingresses choosing at once. Arrivals are random and the
+/// work is one second on average. Both arms get the same requests.
+pub async fn busy(
+    fleet: &Fleet,
+    percent: u64,
+    apart: Duration,
+    seed: u64,
+    seconds: u64,
+) -> Result<(), Error> {
+    const SLOTS: usize = 4;
+    println!(
+        "{} sites of {SLOTS} slots, {INGRESSES} ingresses, {percent}% busy",
+        fleet.sites
+    );
+    println!("                          p50       p95       p99    queued  unanswered  moved on");
+    let mut arms = Vec::new();
+    for (arm, checks) in [("as expected", false), ("checked on arrival", true)] {
+        let site = |i| SiteSpec {
+            name: Box::leak(format!("site-{i:02}").into_boxed_str()),
+            region: "",
+            partner: false,
+            pool_per_model: false,
+            gpu: "H100",
+            slots: SLOTS,
+            tokens_per_sec: 100,
+            queue: 16,
+            ready_within: DEFAULT_PROVIDER_START_WITHIN,
+            models: vec![ModelSpec {
+                name: "model",
+                cold: None,
+            }],
+        };
+        let sites = (0..fleet.sites).map(|i| (site(i), None)).collect();
+        let regions: Vec<&str> = (0..INGRESSES).map(|i| ["a", "b", "c"][i]).collect();
+        let federation = Federation::stand_up_with(sites, &regions, apart, true).await?;
+        for ingress in &federation.ingresses {
+            ingress.checks.store(checks, Ordering::Relaxed);
+        }
+        arms.push(tokio::spawn(arrivals(
+            arm,
+            Arc::new(federation),
+            (fleet.sites * SLOTS) as f64 * percent as f64 / 100.0,
+            seed,
+            seconds,
+        )));
+    }
+    for arm in arms {
+        println!("{}", arm.await??);
+    }
+    Ok(())
+}
+
+async fn arrivals(
+    arm: &'static str,
+    federation: Arc<Federation>,
+    rate: f64,
+    seed: u64,
+    seconds: u64,
+) -> Result<String, Error> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut random = move |mean: f64| -mean * (1.0 - rng.random::<f64>()).ln();
+    let begun = Instant::now();
+    let (mut at, mut running) = (0.0, Vec::new());
+    while at < seconds as f64 {
+        at += random(1.0 / rate);
+        let tokens_out = random(100.0).clamp(10.0, 500.0) as u32;
+        let due = begun + Duration::from_secs_f64(at);
+        tokio::time::sleep_until(due.into()).await;
+        let (federation, index) = (federation.clone(), running.len());
+        running.push(tokio::spawn(async move {
+            let request = InferRequest {
+                tokens_in: 100,
+                tokens_out,
+                conversation: None,
+                body: None,
+            };
+            let ingress = &federation.ingresses[index % INGRESSES];
+            let answer = ingress.infer("model", &request, 4, Duration::from_millis(50));
+            answer
+                .await
+                .map(|outcome| (outcome.first_token, outcome.waited))
+        }));
+    }
+    let (mut first, mut queued, mut unanswered) = (Vec::new(), 0, 0);
+    let all = running.len();
+    for request in running {
+        match request.await? {
+            Ok((Some(wait), waited)) => {
+                first.push(wait);
+                queued += usize::from(waited > Duration::from_millis(50));
+            }
+            _ => unanswered += 1,
+        }
+    }
+    first.sort();
+    let at = |percent: usize| {
+        first
+            .get(first.len() * percent / 100)
+            .map_or(0, |w| w.as_millis())
+    };
+    let moved: u64 = federation
+        .ingresses
+        .iter()
+        .map(|i| i.moved_on.load(Ordering::Relaxed))
+        .sum();
+    Ok(format!(
+        "  {arm:<20} {:>5} ms {:>5} ms {:>5} ms {:>8.1}% {unanswered:>11} {moved:>9}",
+        at(50),
+        at(95),
+        at(99),
+        100.0 * queued as f64 / all as f64,
+    ))
 }

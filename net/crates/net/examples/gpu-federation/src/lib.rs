@@ -9,10 +9,12 @@
 //! through as they are, or simulates it. Then the text is filler and prompt
 //! tokens are counted as words. Everything between is real either way.
 
+pub mod check;
 // The example's own module. `tests/` of the SDK drives the parts unused here.
 #[allow(dead_code)]
 #[path = "../../../sdk/examples/gpu_federation/federation.rs"]
 pub mod federation;
+pub mod load;
 pub mod nodes;
 pub mod server;
 pub mod wait;
@@ -327,7 +329,7 @@ async fn collect(
             InferEvent::Chunk { site, data, .. } => {
                 whole = Some(relayed(&head, &site, &data).map_err(upstream)?);
             }
-            InferEvent::Busy { .. } | InferEvent::Rejected { .. } => {
+            InferEvent::Busy { .. } | InferEvent::Later { .. } | InferEvent::Rejected { .. } => {
                 return Err(upstream("refused after the answer began".into()));
             }
         }
@@ -406,7 +408,12 @@ fn stream(head: Head, answer: Answer) -> Response {
                 }
                 // The status is already sent. Report the failure in the stream and
                 // leave out `[DONE]`, so it cannot pass for a complete answer.
-                Some(Ok(InferEvent::Busy { .. } | InferEvent::Rejected { .. })) | None => (
+                Some(Ok(
+                    InferEvent::Busy { .. }
+                    | InferEvent::Later { .. }
+                    | InferEvent::Rejected { .. },
+                ))
+                | None => (
                     Event::default().data(
                         upstream("the answer stopped early".into())
                             .body()

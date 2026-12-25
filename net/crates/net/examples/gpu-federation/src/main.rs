@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use net_gpu_federation_ingress::federation::{Backend, Error, Federation, ModelSpec, SiteSpec};
+use net_gpu_federation_ingress::load::Load;
 use net_gpu_federation_ingress::nodes::{init, IngressFile, SiteFile};
 use net_gpu_federation_ingress::server::{Server, ServerConfig};
-use net_gpu_federation_ingress::{router, router_for};
+use net_gpu_federation_ingress::{check, load, router, router_for};
 use net_sdk::sensing::DEFAULT_PROVIDER_START_WITHIN;
 
 fn site(
@@ -40,7 +41,10 @@ const USAGE: &str = "usage:
   net-gpu-ingress [--listen ADDRESS] [--model NAME] [--server SITE URL SERVER_MODEL SLOTS]...
   net-gpu-ingress init DIR SITE=HOST:PORT...
   net-gpu-ingress site FILE --model NAME --server URL SERVER_MODEL SLOTS [--gpu NAME]
-  net-gpu-ingress ingress FILE --model NAME... [--listen ADDRESS]";
+  net-gpu-ingress ingress FILE --model NAME... [--listen ADDRESS]
+  net-gpu-ingress check site FILE --server URL SERVER_MODEL SLOTS
+  net-gpu-ingress check ingress FILE --model NAME...
+  net-gpu-ingress load FILE --model NAME [--users N] [--seconds N] [--rounds N] [--seed N]";
 
 type Args = std::iter::Skip<std::env::Args>;
 
@@ -61,6 +65,19 @@ fn server(args: &mut Args) -> Result<ServerConfig, Error> {
     })
 }
 
+/// Connect to a site's server and find out how fast it is.
+async fn connect(name: &str, config: ServerConfig) -> Result<Server, Error> {
+    let server = Server::connect(config).await?;
+    match server.measure().await {
+        Some(speeds) => println!(
+            "{name} reads {} and writes {} tokens a second",
+            speeds.reads, speeds.writes
+        ),
+        None => println!("{name}: its speed could not be measured, so it counts as the slowest"),
+    }
+    Ok(server)
+}
+
 /// The spec's names live as long as the program.
 fn forever(name: String) -> &'static str {
     Box::leak(name.into_boxed_str())
@@ -72,6 +89,8 @@ async fn main() {
         Some("init") => run_init(std::env::args().skip(2)),
         Some("site") => run_site(std::env::args().skip(2)).await,
         Some("ingress") => run_ingress(std::env::args().skip(2)).await,
+        Some("check") => run_check(std::env::args().skip(2)).await,
+        Some("load") => run_load(std::env::args().skip(2)).await,
         _ => run_all(std::env::args().skip(1)).await,
     };
     if let Err(error) = result {
@@ -108,7 +127,7 @@ async fn run_site(mut args: Args) -> Result<(), Error> {
     let file = SiteFile::read(&path)?;
     let name = forever(file.name.clone());
     let spec = site(name, "local", gpu, config.slots, &[model]);
-    let server = Server::connect(config).await?;
+    let server = connect(name, config).await?;
     let site = file.join(&path, spec, server).await?;
     println!("{name} serves {model} on UDP {}", site.node().local_addr());
     tokio::signal::ctrl_c().await?;
@@ -133,6 +152,47 @@ async fn run_ingress(mut args: Args) -> Result<(), Error> {
     serve(&listen, router_for(ingress, models, api_key)).await
 }
 
+async fn run_check(mut args: Args) -> Result<(), Error> {
+    let kind = value(&mut args)?;
+    let path = PathBuf::from(value(&mut args)?);
+    let (mut models, mut config) = (Vec::new(), None);
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--model" => models.push(value(&mut args)?),
+            "--server" => config = Some(server(&mut args)?),
+            // The site's own arguments work here too.
+            "--gpu" => drop(value(&mut args)?),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let ready = match (kind.as_str(), config) {
+        ("site", Some(config)) => check::site(&path, config).await?,
+        ("ingress", None) if !models.is_empty() => check::ingress(&path, &models).await?,
+        _ => return Err(USAGE.into()),
+    };
+    if !ready {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn run_load(mut args: Args) -> Result<(), Error> {
+    let path = PathBuf::from(value(&mut args)?);
+    let (mut model, mut load) = (None, Load::default());
+    while let Some(flag) = args.next() {
+        let value = value(&mut args)?;
+        match flag.as_str() {
+            "--model" => model = Some(value),
+            "--users" => load.users = value.parse::<usize>()?.max(1),
+            "--seconds" => load.seconds = value.parse::<u64>()?.max(1),
+            "--rounds" => load.rounds = value.parse::<usize>()?.max(1),
+            "--seed" => load.seed = value.parse()?,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    load::run(&path, &model.ok_or(USAGE)?, &load).await
+}
+
 const LISTEN: &str = "127.0.0.1:8080";
 
 /// Every site and the ingress in this process.
@@ -150,7 +210,7 @@ async fn run_all(mut args: Args) -> Result<(), Error> {
     let mut sites: Vec<(SiteSpec, Option<Arc<dyn Backend>>)> = Vec::new();
     for (name, config) in servers {
         let spec = site(name, "local", "unknown", config.slots, &[model]);
-        let server = Server::connect(config).await?;
+        let server = connect(name, config).await?;
         sites.push((spec, Some(Arc::new(server))));
     }
     if sites.is_empty() {
