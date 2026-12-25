@@ -14,6 +14,16 @@ missing method at the call site rather than at install time. Unlike
 `@net-mesh/sdk`, this package never depends on `@net-mesh/core` — see
 the README on why it is a sibling package rather than a sub-path.
 
+## Unreleased
+
+- **`disconnected` is raised when the anchor is lost.** The leaf notices
+  the closed or failed connection, ends the session and fails the calls
+  on it. The event has a new optional `peerNode`: compare it with the
+  `connected` event's to tell the anchor from another peer.
+- **A replica's delta that touches only entities of collections declared
+  in `entities` is validated by those parsers alone**, as `setEntities`
+  is on the host.
+
 ## Unreleased — capability announcements as signed parts (slice 7)
 
 - **The `announcement` event decodes.** The leaf emits it nested,

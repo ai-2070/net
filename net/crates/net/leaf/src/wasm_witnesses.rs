@@ -1528,6 +1528,45 @@ async fn a_channel_close_and_its_later_ice_failure_file_one_trigger() {
     p.leaf.close();
 }
 
+/// The page is told when its anchor is gone: the channel closes, or ICE
+/// gives up on it, and the session ends with a `disconnected`. The page
+/// used to keep a session that nothing answered.
+#[wasm_bindgen_test]
+async fn the_loss_of_the_anchors_channel_ends_its_session() {
+    let p = pair();
+    direct_session(&p).await;
+    // To this leaf the peer is the anchor from here on.
+    with_node(&p.leaf.inner, |guard| {
+        guard.anchor = p.peer_id;
+        guard.channel_installations.clear();
+        guard.note_channel_installation(p.peer_id);
+        guard.harvest_ice_failures();
+        guard.node.drain_events();
+    });
+    assert!(p.leaf.inner.borrow().node.has_session(p.peer_id));
+
+    p.peer_transport.close(p.us);
+    for _ in 0..100 {
+        if !p.transport().is_open(p.peer_id) {
+            break;
+        }
+        gloo_timer_sleep(TICK_MS).await.ok();
+    }
+    let events = with_node(&p.leaf.inner, |guard| {
+        guard.harvest_ice_failures();
+        guard.node.drain_events()
+    });
+    assert!(!p.leaf.inner.borrow().node.has_session(p.peer_id));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            LeafEvent::Disconnected { peer_node, .. } if *peer_node == p.peer_id
+        )),
+        "{events:?}"
+    );
+    p.leaf.close();
+}
+
 /// Close reconciles every pending attempt and detaches what it
 /// registered.
 ///

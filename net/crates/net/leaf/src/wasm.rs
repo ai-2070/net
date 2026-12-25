@@ -1024,6 +1024,23 @@ impl Inner {
         }
     }
 
+    /// Record that `peer`'s open channel carried the handshake of its
+    /// current session ([`Inner::channel_installations`]).
+    fn note_channel_installation(&mut self, peer: NodeId) {
+        if let (Some(channel), Some(incarnation)) = (
+            self.transport.channel_id(peer),
+            self.node.session_incarnation(peer),
+        ) {
+            self.channel_installations.insert(
+                peer,
+                InstalledChannel {
+                    channel,
+                    incarnation,
+                },
+            );
+        }
+    }
+
     /// `attempt`'s direct session is installed: stop relaying for
     /// its peer, and count the attempt.
     ///
@@ -1051,18 +1068,7 @@ impl Inner {
         // successor install names the predecessor's channel and
         // therefore cannot touch the entry below (see
         // [`InstalledChannel`]).
-        if let (Some(channel), Some(incarnation)) = (
-            self.transport.channel_id(peer),
-            self.node.session_incarnation(peer),
-        ) {
-            self.channel_installations.insert(
-                peer,
-                InstalledChannel {
-                    channel,
-                    incarnation,
-                },
-            );
-        }
+        self.note_channel_installation(peer);
         // **The role this leaf installed the pair in, registered in
         // BOTH directions.** The offerer owns the repair (§9 step 4
         // gives it the initiating role); the answerer's install
@@ -1221,12 +1227,22 @@ impl Inner {
                     .push_back((crate::retry::TriggerSource::ChannelClosed, Some(peer)));
             }
         }
+        // **The anchor's channel is closed.** From an anchor a bare close
+        // is a loss: it never re-offers, so nothing replaces the link, and
+        // the session cannot move to a relay. The page gets a
+        // `disconnected` and calls fail, instead of everything after this
+        // waiting out its deadline.
+        if let Some(channel) = self.transport.channel_id(self.anchor) {
+            if !self.transport.is_open(self.anchor) {
+                self.drop_installed_over(self.anchor, channel);
+            }
+        }
     }
 
     /// Drop the session `channel` installed for `peer`, when that is
     /// still the session the channel carries; `true` if it dropped.
     ///
-    /// The fence both loss detectors share: the reporting channel's
+    /// The fence all loss detectors share: the reporting channel's
     /// own identity and the incarnation it installed
     /// ([`Inner::channel_installations`]).
     fn drop_installed_over(&mut self, peer: NodeId, channel: u64) -> bool {
@@ -2305,7 +2321,13 @@ impl LeafNode {
             attempt.disarm();
             return Err(failure);
         }
-        inner.borrow_mut().settle_bootstrap(IceTerm::Direct);
+        {
+            let mut guard = inner.borrow_mut();
+            guard.settle_bootstrap(IceTerm::Direct);
+            // From here on the loss of this channel is the loss of the
+            // anchor's session, and the page is told.
+            guard.note_channel_installation(anchor);
+        }
 
         // Layer 2: enrollment, over the session just installed.
         // §12 admits a browser's session as **provisional** and
