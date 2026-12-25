@@ -20,37 +20,60 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::bandwidth::BandwidthClass;
 use super::replication_budget::BandwidthBudget;
+use super::replication_config::PEER_SYNC_BYTES_PER_S_MIN;
+use super::replication_range::RANGE_WINDOW_BYTES;
 use crate::adapter::net::behavior::placement::NodeId;
-
-/// The link a replication budget is a share of: 1 Gbit/s, in place of a
-/// measurement.
-pub(super) const LINK_BYTES_PER_S: u64 = 125_000_000;
 
 /// Windows of `RANGE_WINDOW_BYTES` (256 KiB) in flight to this node at once:
 /// 2 MiB, half its socket's receive buffer.
 pub(super) const WINDOWS_AT_ONCE: usize = 8;
 
-/// A peer's budget is forgotten after this long unused. It is full again after
+const _: () = assert!(PEER_SYNC_BYTES_PER_S_MIN == RANGE_WINDOW_BYTES as u64);
+
+/// A peer, and how much may go to it a second
+/// ([`ReplicationConfig::peer_sync_bytes_per_s`](super::ReplicationConfig::peer_sync_bytes_per_s)).
+/// Channels that name the same link share one budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Link {
+    pub(super) peer: NodeId,
+    pub(super) bytes_per_s: u64,
+}
+
+impl Link {
+    fn budget(self, now: Instant) -> BandwidthBudget {
+        BandwidthBudget::new(1.0, self.bytes_per_s, now)
+    }
+
+    /// [`BandwidthBudget::max_class_grant`] on this link.
+    pub(super) fn max_class_grant(self, class: BandwidthClass, fraction: f32) -> u64 {
+        self.budget(Instant::now()).max_class_grant(class, fraction)
+    }
+
+    /// [`BandwidthBudget::max_range_grant`] on this link.
+    pub(super) fn max_range_grant(self, class: BandwidthClass, fraction: f32) -> u64 {
+        self.budget(Instant::now()).max_range_grant(class, fraction)
+    }
+}
+
+/// A link's budget is forgotten after this long unused. It is full again after
 /// one second.
-const PEER_IDLE: Duration = Duration::from_secs(60);
+const LINK_IDLE: Duration = Duration::from_secs(60);
 
 /// See the module comment.
 pub(super) struct NodeLimits {
     turns: Arc<Semaphore>,
-    link_bytes_per_s: u64,
-    peers: Mutex<HashMap<NodeId, (Instant, BandwidthBudget)>>,
+    links: Mutex<HashMap<Link, (Instant, BandwidthBudget)>>,
 }
 
 impl NodeLimits {
     pub(super) fn new() -> Self {
-        Self::with(WINDOWS_AT_ONCE, LINK_BYTES_PER_S)
+        Self::with(WINDOWS_AT_ONCE)
     }
 
-    pub(super) fn with(windows: usize, link_bytes_per_s: u64) -> Self {
+    pub(super) fn with(windows: usize) -> Self {
         Self {
             turns: Arc::new(Semaphore::new(windows)),
-            link_bytes_per_s,
-            peers: Mutex::new(HashMap::new()),
+            links: Mutex::new(HashMap::new()),
         }
     }
 
@@ -77,33 +100,30 @@ impl NodeLimits {
         self.turns.clone()
     }
 
-    /// Whether `bytes` may go to `peer` now, for a channel whose own budget
+    /// Whether `bytes` may go over `link` now, for a channel whose own budget
     /// has admitted them. The arguments are
     /// [`BandwidthBudget::try_consume_response`]'s.
     pub(super) fn admit(
         &self,
-        peer: NodeId,
+        link: Link,
         bytes: u64,
         class: BandwidthClass,
         indivisible: bool,
         now: Instant,
         background_fraction: f32,
     ) -> bool {
-        let mut peers = self.peers.lock();
-        if !peers.contains_key(&peer) {
-            peers.retain(|_, (used, _)| now.saturating_duration_since(*used) < PEER_IDLE);
+        let mut links = self.links.lock();
+        if !links.contains_key(&link) {
+            links.retain(|_, (used, _)| now.saturating_duration_since(*used) < LINK_IDLE);
         }
-        let (used, budget) = peers.entry(peer).or_insert_with(|| {
-            let budget = BandwidthBudget::new(1.0, self.link_bytes_per_s, now);
-            (now, budget)
-        });
+        let (used, budget) = links.entry(link).or_insert_with(|| (now, link.budget(now)));
         *used = now;
         budget.try_consume_response(bytes, class, indivisible, now, background_fraction)
     }
 
     /// Give back bytes that were admitted and not sent.
-    pub(super) fn refund(&self, peer: NodeId, bytes: u64) {
-        if let Some((_, budget)) = self.peers.lock().get_mut(&peer) {
+    pub(super) fn refund(&self, link: Link, bytes: u64) {
+        if let Some((_, budget)) = self.links.lock().get_mut(&link) {
             budget.refund(bytes);
         }
     }
@@ -117,18 +137,26 @@ mod tests {
     /// another peer is not held to it.
     #[test]
     fn channels_share_the_budget_of_a_peer() {
-        let limits = NodeLimits::with(1, 1_000);
+        let limits = NodeLimits::with(1);
         let start = Instant::now();
         let class = BandwidthClass::Foreground;
-        let admit = |peer, bytes, at| limits.admit(peer, bytes, class, false, at, 0.3);
-        assert!(admit(1, 600, start));
-        assert!(!admit(1, 600, start), "a second channel, the same link");
-        assert!(admit(2, 600, start), "another peer");
-        limits.refund(1, 600);
-        assert!(admit(1, 600, start), "the first was not sent after all");
-        assert!(admit(1, 600, start + Duration::from_secs(1)));
+        let link = |peer, bytes_per_s| Link { peer, bytes_per_s };
+        let admit = |to, bytes, at| limits.admit(to, bytes, class, false, at, 0.3);
+        assert!(admit(link(1, 1_000), 600, start));
+        assert!(
+            !admit(link(1, 1_000), 600, start),
+            "a second channel, the same link"
+        );
+        assert!(admit(link(2, 1_000), 600, start), "another peer");
+        assert!(admit(link(1, 2_000), 1_500, start), "another rate");
+        limits.refund(link(1, 1_000), 600);
+        assert!(
+            admit(link(1, 1_000), 600, start),
+            "the first was not sent after all"
+        );
+        assert!(admit(link(1, 1_000), 600, start + Duration::from_secs(1)));
 
-        assert!(admit(3, 1, start + PEER_IDLE * 2));
-        assert_eq!(limits.peers.lock().len(), 1, "idle peers are forgotten");
+        assert!(admit(link(3, 1_000), 1, start + LINK_IDLE * 2));
+        assert_eq!(limits.links.lock().len(), 1, "idle links are forgotten");
     }
 }

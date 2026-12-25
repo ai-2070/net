@@ -9,8 +9,15 @@
 //! with the same frames as the mesh does: a cumulative acknowledgement in a
 //! [`StreamWindow`], a [`StreamNack`] and [`StreamAckRanges`] for a gap, and a
 //! [`StreamReset`] once a packet has been resent as often as it may be.
+//!
+//! The byte credit in the [`StreamWindow`] is how a slow reader holds a sender
+//! back. A receiver whose queue fills acknowledges what it takes but does not
+//! report it consumed ([`InboundQueue::consumed_to_report`]), and a sender
+//! admits no more once [`STREAM_CREDIT`] or [`LINK_CREDIT`] is out. It has
+//! then nothing unacknowledged that it could give up on, so it waits as long
+//! as the reader takes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +31,7 @@ use net_wire::stream_window::{
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use super::mesh::{admit_batch, pack_control_events, rebuild_packet};
+use super::mesh::{admit_batch, pack_control_events, rebuild_packet, InboundQueue};
 use super::protocol::{EventFrame, NackPayload, PacketFlags};
 use super::session::{NetSession, CONTROL_STREAM_ID};
 use super::transport::NetSocket;
@@ -38,6 +45,15 @@ const IDLE_TICK: Duration = Duration::from_secs(1);
 /// Packets admitted to the retransmit window at a time. No more than the
 /// smallest window, so that a batch of any size gets through.
 const PACKETS_AT_ONCE: usize = 32;
+/// Bytes a stream may have sent that the peer has not reported consumed: as
+/// much as a full retransmit window of the largest packets.
+const STREAM_CREDIT: u64 = 1 << 20;
+/// The same for all streams together. Half of the default inbound queue has
+/// room for it.
+const LINK_CREDIT: u64 = 16 << 20;
+/// Between two repeats of credit given back that the peer has made no use of,
+/// after the queue has stopped repeating it.
+const REGRANT: Duration = Duration::from_secs(5);
 
 /// What one received packet asks of the task that sends.
 #[derive(Default)]
@@ -53,6 +69,10 @@ pub(super) struct Feedback {
 /// The state the receiver, the senders and [`Self::run`] share.
 pub(super) struct ReliableLink {
     session: Arc<NetSession>,
+    /// Where received events wait for the application.
+    inbound: Arc<InboundQueue>,
+    /// The streams this side has sent reliable packets on.
+    sending: Mutex<BTreeSet<u64>>,
     owed: Mutex<BTreeSet<u64>>,
     resend: Mutex<Vec<Arc<RetransmitDescriptor>>>,
     /// There is something to send.
@@ -66,9 +86,11 @@ pub(super) struct ReliableLink {
 }
 
 impl ReliableLink {
-    pub fn new(session: Arc<NetSession>, reliable: bool) -> Self {
+    pub fn new(session: Arc<NetSession>, inbound: Arc<InboundQueue>, reliable: bool) -> Self {
         Self {
             session,
+            inbound,
+            sending: Mutex::default(),
             owed: Mutex::default(),
             resend: Mutex::default(),
             wake: Notify::new(),
@@ -84,6 +106,14 @@ impl ReliableLink {
 
     pub fn has_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+
+    /// The application has read from the queue: give the sender its credit
+    /// back if that made room.
+    pub fn queue_read(&self) {
+        if self.inbound.may_release_credit() {
+            self.wake.notify_one();
+        }
     }
 
     /// Take what a received packet asked for.
@@ -105,25 +135,49 @@ impl ReliableLink {
     }
 
     /// Admit part of a reliable batch, waiting for the peer to acknowledge
-    /// earlier packets when the retransmit window is full. How long is the
+    /// earlier packets when the retransmit window is full, and for its reader
+    /// when that has fallen behind ([`Self::has_credit`]). How long is the
     /// caller's to bound; it ends by itself when the peer is given up on.
     pub async fn admit(
         &self,
         stream_id: u64,
         packets: &[(Vec<Bytes>, u32)],
     ) -> Result<net_wire::session::TxTicket, AdapterError> {
+        let bytes = packets.iter().map(|(_, bytes)| u64::from(*bytes)).sum();
+        self.sending.lock().insert(stream_id);
         loop {
             let progress = self.progress.notified();
             tokio::pin!(progress);
             // Listening before looking: an acknowledgement in between counts.
             progress.as_mut().enable();
-            match admit_batch(&self.session, stream_id, packets) {
-                Err(AdapterError::Backpressure) => self.check_alive()?,
-                admitted => return admitted,
+            if self.has_credit(stream_id, bytes) {
+                match admit_batch(&self.session, stream_id, packets) {
+                    Err(AdapterError::Backpressure) => {}
+                    admitted => return admitted,
+                }
             }
+            self.check_alive()?;
             // The timeout is for a session that ends without a word.
             let _ = tokio::time::timeout(IDLE_TICK, progress).await;
         }
+    }
+
+    /// Whether `bytes` more may go out on `stream_id`, by what the peer has
+    /// reported consumed. With nothing out, they may, however many they are.
+    /// Streams that ask at the same time can go over by a part each.
+    fn has_credit(&self, stream_id: u64, bytes: u64) -> bool {
+        let out = |id: u64| {
+            self.session.try_stream(id).map_or(0, |stream| {
+                let consumed = stream.max_consumed_seen();
+                stream.tx_bytes_sent().saturating_sub(consumed)
+            })
+        };
+        let fits = |out: u64, credit| out == 0 || out.saturating_add(bytes) <= credit;
+        fits(out(stream_id), STREAM_CREDIT)
+            && fits(
+                self.sending.lock().iter().map(|&id| out(id)).sum(),
+                LINK_CREDIT,
+            )
     }
 
     /// The parts of a batch to [`Self::admit`] one after the other.
@@ -168,6 +222,9 @@ impl ReliableLink {
         shutdown_notify: Arc<Notify>,
     ) {
         let mut ticked = Instant::now();
+        // Credit given back, and the total it was given back at.
+        let mut regrants = BTreeMap::new();
+        let mut regranted = Instant::now();
         while !shutdown.load(Ordering::Acquire) {
             let tick = if self.active.load(Ordering::Acquire) {
                 TICK
@@ -184,6 +241,15 @@ impl ReliableLink {
             let mut control = Control::default();
             for stream_id in owed {
                 self.acknowledge(stream_id, &mut control);
+            }
+            for (_, stream_id, consumed, ack_seq) in self.inbound.credit_to_release(Instant::now())
+            {
+                regrants.insert(stream_id, consumed);
+                control.window(stream_id, consumed, ack_seq);
+            }
+            if regranted.elapsed() >= REGRANT {
+                regranted = Instant::now();
+                self.regrant(&mut regrants, &mut control);
             }
             if ticked.elapsed() >= tick {
                 ticked = Instant::now();
@@ -217,17 +283,36 @@ impl ReliableLink {
             let nack = r.take_gap_opened().then(|| r.build_nack()).flatten();
             (r.rx_ack_seq(), nack, r.build_ack_ranges(MAX_ACK_RANGES))
         });
-        let total_consumed = stream.rx_credit().consumed();
+        let consumed = stream.rx_credit().consumed();
         drop(stream);
-        control.window.push(Bytes::copy_from_slice(
-            &StreamWindow {
-                stream_id,
-                total_consumed,
-                ack_seq,
-            }
-            .encode(),
-        ));
+        let reported =
+            self.inbound
+                .consumed_to_report(&self.session, stream_id, consumed, ack_seq, 0);
+        control.window(stream_id, reported, ack_seq);
         control.gap(stream_id, nack, ack_seq, ranges);
+    }
+
+    /// Repeat the credit of streams that have not gone on since they were
+    /// given it back. A sender with everything acknowledged does not ask, and
+    /// would wait for good if every grant had been lost.
+    fn regrant(&self, regrants: &mut BTreeMap<u64, u64>, control: &mut Control) {
+        if self.inbound.holds_credit() {
+            return;
+        }
+        regrants.retain(|&stream_id, at| {
+            let Some(stream) = self.session.try_stream(stream_id) else {
+                return false;
+            };
+            let (consumed, ack_seq) = (
+                stream.rx_credit().consumed(),
+                stream.with_reliability(|r| r.rx_ack_seq()),
+            );
+            let waiting = consumed == *at;
+            if waiting {
+                control.window(stream_id, consumed, ack_seq);
+            }
+            waiting
+        });
     }
 
     /// Ask again for what is missing: the first request may have been lost,
@@ -269,6 +354,17 @@ struct Control {
 }
 
 impl Control {
+    fn window(&mut self, stream_id: u64, total_consumed: u64, ack_seq: u64) {
+        self.window.push(Bytes::copy_from_slice(
+            &StreamWindow {
+                stream_id,
+                total_consumed,
+                ack_seq,
+            }
+            .encode(),
+        ));
+    }
+
     fn gap(
         &mut self,
         stream_id: u64,

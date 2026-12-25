@@ -1,0 +1,217 @@
+# A durable start for persistent replicas
+
+## Status
+
+**Proposed 2026-12-25. Nothing here is built; the decisions at the end are the
+owner's.** It answers issue 177 of
+[`PERF_AUDIT_2026_12_23_FAILURE_MODES.md`](../misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md)
+and REPL-10 of [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md),
+which asks for "an explicitly durable reset/anchor protocol". The first step has
+landed: such a replica backs off, warns, and counts in
+`behind_retention_total`. Paths are relative to
+`net/crates/net/src/adapter/net/`. What is said about the code comes from
+reading it, not from tests.
+
+## The problem
+
+A leader trims its log by retention. When a replica asks for events that are
+gone, the leader answers `BadRange` with the first sequence it still has, `f`,
+and the replica calls `RedexFile::skip_to(f)`. An in-memory file moves there. A
+persistent one refuses, so:
+
+1. **A new, empty persistent replica cannot join** a channel whose leader has
+   ever trimmed. The channel can never regain a lost persistent copy.
+2. **A persistent replica that was away too long is stuck.** It keeps its old
+   events and gets no new ones.
+
+## What the format already has
+
+Audit 177 calls this a storage format question. It turns out not to be one. A
+generation directory has held two optional sidecars since v0.48:
+
+| File | Holds | Written by |
+|---|---|---|
+| `seq` | the lowest sequence the file may resume at, with a checksum | every compaction (PERSIST-01) |
+| `chain` | the digest of everything below the first retained entry, and that entry's sequence | compactions, and `adopt_chain_anchor` (REPL-07) |
+
+Retention that evicts every entry already leaves an empty log that resumes at
+`N`. That is exactly the state a replica needs, with `N = f`. So **the durable
+start is an empty generation whose `seq` is `f`**, written by the existing
+`DiskSegment::compact_to` with no surviving entries. The new generation has no
+`chain`: the digest below `f` is unknown until the leader's next chunk brings
+it, and the replica already adopts it then, on disk first.
+
+**Older versions.** v0.48 and later read such a directory correctly: to them it
+is a log that retention emptied. Versions before v0.48 ignore `seq` and would
+start again at 0. They already do that to any log that retention emptied, and
+downgrading a data directory that far is not supported by this plan. There is no
+wire change: `BadRange` carries `f`, and the messages stay as they are.
+
+## Proposal
+
+### A. An empty file starts at `f`
+
+`skip_to` on a persistent file that holds no entry writes the empty generation
+and then moves `next_seq` in memory, under the state lock that compaction holds
+today. Nothing is lost, because there was nothing. This alone lets a new replica
+join, and it needs no decision about data.
+
+### B. A file with entries is reset to `f`
+
+The same generation flip, but the file holds events `[a, n)` with `n < f`. What
+to do with them is the question. They are older than anything the leader keeps,
+so the leader can neither confirm nor replace them, and this may be the only
+copy left. The reset therefore **sets the old generation aside**: it renames
+`v<N>` to `behind-<a>-<n>` after the flip, where the compaction deletes it.
+Recovery and the orphan sweep look only at `v<number>` directories, so old and
+new versions leave it alone. One is kept; a second reset replaces the first.
+
+A reset runs only if all of these hold. Otherwise the replica stays as it is
+today: backed off and counted.
+
+- The channel's config allows it (decision 1).
+- The answer is `BadRange` from the leader this replica follows, to a request
+  that is outstanding. Both are checked today.
+- `f` is above the local tail. Equal or below is no gap.
+- The replica is not quarantined.
+- Nothing on this node folds the log (see "Typed stores").
+
+### Crash points
+
+The order is: write and sync the new directory, flip the manifest, move the
+handles, then rename the old directory.
+
+| Crash | What is on disk | What the next open does |
+|---|---|---|
+| Before the flip | the old generation, and an orphan | Resumes as it was, sweeps the orphan, asks again, resets again |
+| After the flip, before the rename (B) | the new generation, and the old one as `v<N>` | Resumes at `f`. **The sweep would delete the old one**, so the open must do the rename first: a `seq` above the old generation's end is the sign of a reset, since a compaction never leaves such a gap |
+| After the rename, before the first chunk | the new generation, empty | Resumes at `f`; the digest is adopted with the first chunk |
+| After the digest is written, before the events | `chain` for `f`, no entry | The next chunk is checked against it |
+| After some events | an ordinary short log | An ordinary replica that lags |
+
+An older version that opens the directory in the second state sweeps the old
+generation instead of setting it aside. That needs a crash and a downgrade at
+once, and is accepted.
+
+On Windows a directory with open handles cannot be renamed. The handles to the
+old generation are dropped at the flip, and a tail reader or scanner may hold
+one still. The rename is then left to the next open, by the rule in the second
+row.
+
+A `seq` file that fails its checksum reads as 0 today, with a warning. For an
+empty log that means starting again at 0 and issuing old sequences if the node
+is then elected. A log that only `seq` positions deserves better: **an empty
+generation whose `seq` exists and does not validate must fail to open.** That
+changes PERSIST-01's leniency for this one case.
+
+## What it touches
+
+**Typed stores and checkpoints (114).** A tasks or memories store on a
+persistent replica folds the replicated log and checkpoints its state. It does
+not trim a replicated log, for exactly the reason this plan removes
+(`checkpoint_own.rs`: "a persistent replica cannot skip what its leader has
+dropped").
+
+- A live store that sees sequence `f` after `n - 1` folds it as if nothing were
+  missing: only the lag path checks for a gap. Its state would be silently wrong
+  from then on, and its next checkpoint would make that permanent.
+- After a restart, a checkpoint at `n - 1` meets a log that begins at `f`: the
+  same hole.
+
+So **a file with a registered reader is not reset**, and an open that finds a
+checkpoint below the start of the log must fail and say so. To recover a typed
+store, a replica needs the leader's state at `f`, not only its log. That is a
+snapshot transfer with a wire change, and a plan of its own. Until then these
+replicas stay stuck and reported. The in-memory `skip_to` has the live half of
+this problem today, which slice 1 fixes first.
+
+Once A and B exist, a replicated typed store could trim below its own checkpoint
+like any other. That is not part of this: it would make replicas depend on the
+snapshot transfer above.
+
+**Quarantine (REPL-07).** A quarantined replica has a log that contradicts the
+leader's, and `quarantine` promises that nothing local is discarded. It is never
+reset automatically. A replica that is merely behind may have diverged too:
+below `f` neither side can tell, because the leader's digests start there. The
+reset therefore drops an unproven claim, and the directory that is set aside
+keeps the evidence. The operator's rebuild (close, delete the directory, reopen,
+`clear_divergence`) stays; after A it works on a trimmed channel, where today it
+leads straight into problem 1.
+
+**Elections.** The higher tail wins. A replica that has just started at `f`
+reports tail `f` and holds nothing. If the leader dies now, it beats a replica
+that still holds events up to `f - 1`, and that one is then behind the new
+leader and is reset in its turn. What is lost is older than the old leader's
+retention, but the copies may have had longer retention on purpose. So a file
+that is empty and does not start at 0 **reports tail 0 until its first chunk is
+durable**. The runtime can already hold the reported tail below the file's
+(`durable_floor`), and requests use the real one.
+
+**A replica slower than retention.** The leader may trim past `f` before the
+first chunk arrives. Then there is another `BadRange` and another reset, of an
+empty or nearly empty file. That is cheap, but it can go on for ever. The
+catch-up backoff must count resets without a durable chunk between them, and
+`behind_retention_total` keeps rising, so it is reported like today.
+
+**Tails and cursors.** A consumer tailing the replica gets a sequence jump, as on
+an in-memory replica. One that resumes from an old cursor gets `Lagged`, as after
+retention.
+
+## Alternatives
+
+- **Pad the gap with empty events.** It keeps sequences dense, but it forges
+  history that the digest chain would then vouch for.
+- **A `start` file of its own.** It says the same as `seq`, and older versions
+  would ignore it and start again at 0.
+- **Copy the leader's directory.** This works today by hand, with the leader's
+  file closed. As a protocol it is the snapshot transfer again, for whole logs.
+- **The leader keeps what its slowest replica needs.** One dead replica would
+  then disable retention.
+
+## Slices
+
+Each is a commit that stands on its own.
+
+1. **Folds notice a hole.** The live path of the fold checks that each event
+   follows the last, and stops with an error as the lag path does. An open
+   refuses a checkpoint that ends before the log begins.
+   *Tests:* `skip_to` under a live store stops it and does not change its state;
+   an open with such a checkpoint fails and names both positions.
+2. **`skip_to` for an empty persistent file (A)**, and the stricter reading of
+   `seq` on an empty log.
+   *Tests:* skip, reopen, append gets `f`; the same at every crash point, by
+   failing each step; a damaged `seq` on an empty log fails the open and on a
+   log with entries does not; a directory written this way opens with the v0.48
+   binary at `f`; the leader's digest is adopted and survives a reopen.
+3. **The runtime uses it.** The empty replica reports tail 0 until its first
+   chunk is durable, and the backoff counts resets.
+   *Tests:* audit 177's own: trim a persistent leader, add an empty persistent
+   replica, and it catches up; the leader dies before the first chunk, and the
+   replica with data wins; a leader that trims faster than it serves makes the
+   replica back off, not spin. A new replica can join from here on.
+4. **The reset of a file with entries (B)**, behind its setting, with the
+   directory set aside.
+   *Tests:* every row of the crash table; a second reset keeps one directory; no
+   reset with a reader registered, while quarantined, or with the setting off;
+   on Windows, a reader that holds the old file open.
+5. **Bindings and docs**: the setting in Node, Python, Go and C, and the failure
+   table of `CONFIG_REPLICATION.md`.
+
+Slices 1 to 3 need only decision 3. Slice 4 waits for 1 and 2.
+
+## Decisions for the owner
+
+1. **Is a replica with data reset by itself?** Recommended: only if the channel
+   says so, with a setting like `on_behind_retention: Hold | Reset`, and `Hold`
+   as the default, which is today's behaviour. The alternative is always, like an
+   in-memory replica, which moves data out of the way without being asked.
+2. **What happens to the old events?** Recommended: set aside, one directory per
+   channel, deleted by the operator or by the next reset. It can cost as much
+   disk again as the channel's cap. The alternative is to delete them, as
+   retention would have done had the replica kept up.
+3. **May an empty log with a damaged `seq` refuse to open?** Recommended: yes.
+   Starting again at 0 reuses sequences. The operator can delete the directory,
+   which holds nothing.
+4. **Typed stores on persistent replicas:** leave them stuck and reported until
+   there is a snapshot transfer? Recommended: yes, and write that plan only when
+   somebody runs such a replica with retention.

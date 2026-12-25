@@ -115,6 +115,11 @@ type RedexReplicationConfig struct {
 	// silence, so it is for channels written once or rarely. Blob chunk
 	// channels always have it on.
 	QuietWhenIdle bool `json:"quiet_when_idle,omitempty"`
+	// PeerSyncBytesPerS is the most catch-up data this node sends one peer,
+	// in bytes per second, for all its channels with the same value
+	// together. At least 262144 (one 256 KiB window); zero keeps the
+	// default of 125000000 (1 Gbit/s).
+	PeerSyncBytesPerS uint64 `json:"peer_sync_bytes_per_s,omitempty"`
 }
 
 // GreedyConfig configures greedy Dataforts. Zero fields keep the substrate

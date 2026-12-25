@@ -17,7 +17,7 @@ use super::config::RedexFileConfig;
 use super::entry::{checksum_from_hash, payload_hash, RedexEntry, INLINE_PAYLOAD_SIZE};
 use super::error::RedexError;
 use super::event::RedexEvent;
-use super::retention::compute_eviction_count;
+use super::retention::{compute_eviction_count, compute_eviction_count_with_slack};
 use super::segment::{HeapSegment, MAX_SEGMENT_BYTES};
 
 #[cfg(feature = "redex-disk")]
@@ -1622,6 +1622,9 @@ impl RedexFile {
     /// Run the retention policy synchronously. Exposed so a background
     /// task (heartbeat loop) can drive it; no hot-path cost.
     ///
+    /// Trims to the configured caps, unless the config asks for
+    /// [`RedexFileConfig::retention_slack`].
+    ///
     /// # Errors
     ///
     /// Only a persistent file can fail: when compacting its on-disk
@@ -1651,6 +1654,19 @@ impl RedexFile {
     /// performance trade-off so future profilers don't
     /// rediscover it as a "bug".
     pub fn try_sweep_retention(&self) -> Result<(), RedexError> {
+        // Only a disk segment is rewritten by a sweep.
+        self.sweep(self.inner.config.retention_slack && self.is_disk_backed())
+    }
+
+    /// [`Self::sweep_retention`] down to the caps whatever
+    /// [`RedexFileConfig::retention_slack`] says, for when the disk is full.
+    pub(super) fn sweep_retention_to_caps(&self) {
+        if let Err(e) = self.sweep(false) {
+            tracing::warn!(error = %e, "redex: sweep under disk pressure failed");
+        }
+    }
+
+    fn sweep(&self, slack: bool) -> Result<(), RedexError> {
         let cfg = &self.inner.config;
         if cfg.retention_max_events.is_none()
             && cfg.retention_max_bytes.is_none()
@@ -1665,7 +1681,12 @@ impl RedexFile {
         if self.inner.closed.load(Ordering::Acquire) {
             return Ok(());
         }
-        let drop = compute_eviction_count(&state.index, &state.timestamps, now, cfg);
+        let count = if slack {
+            compute_eviction_count_with_slack
+        } else {
+            compute_eviction_count
+        };
+        let drop = count(&state.index, &state.timestamps, now, cfg);
         self.evict_front(state, drop)
     }
 
@@ -4641,6 +4662,70 @@ mod tests {
             restored_seqs
         );
         f2.close().unwrap();
+    }
+
+    /// Audit issue 129. With `retention_slack` a sweep leaves a persistent
+    /// file as it is until it is an eighth over a cap, then trims it to the
+    /// cap. Without it, and in memory, every sweep trims to the cap. An event
+    /// that is too old goes either way.
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn retention_slack_leaves_a_nearly_full_file_alone() {
+        const ENTRY: u64 = 20 + 100;
+        let dir = tmp_persistent_dir("retention_slack");
+        let events = RedexFileConfig::default().with_retention_max_events(80);
+        let bytes = RedexFileConfig::default().with_retention_max_bytes(80 * ENTRY);
+        for (kind, cfg) in [("events", events), ("bytes", bytes)] {
+            for (persistent, slack) in [(true, true), (true, false), (false, true)] {
+                let name = format!("slack/{kind}/{persistent}/{slack}");
+                let cfg = cfg.clone().with_persistent(persistent);
+                let cfg = cfg.with_retention_slack(slack);
+                let f = super::super::manager::Redex::new()
+                    .with_persistent_dir(&dir)
+                    .open_file(&ChannelName::new(&name).unwrap(), cfg)
+                    .unwrap();
+                let generation = || f.disk().map(|d| d.live_gen());
+                let fill = |to: usize| {
+                    while f.len() < to {
+                        f.append(&[7; 100]).unwrap();
+                    }
+                };
+                fill(90);
+                let before = generation();
+                f.try_sweep_retention().unwrap();
+                if persistent && slack {
+                    assert_eq!(f.len(), 90, "{name}: an eighth over, and no more");
+                    assert_eq!(generation(), before, "{name}: not rewritten");
+                    fill(91);
+                    f.try_sweep_retention().unwrap();
+                    assert_ne!(generation(), before);
+                }
+                assert_eq!(f.len(), 80, "{name}: trimmed to the cap");
+
+                fill(85);
+                f.sweep_retention_to_caps();
+                assert_eq!(f.len(), 80, "{name}: a full disk allows no slack");
+                f.close().unwrap();
+            }
+        }
+
+        let cfg = RedexFileConfig::default()
+            .with_persistent(true)
+            .with_retention_max_events(80)
+            .with_retention_max_age(std::time::Duration::from_secs(3600))
+            .with_retention_slack(true);
+        let f = super::super::manager::Redex::new()
+            .with_persistent_dir(&dir)
+            .open_file(&ChannelName::new("slack/age").unwrap(), cfg)
+            .unwrap();
+        for _ in 0..10 {
+            f.append(&[7; 100]).unwrap();
+        }
+        f.inner.state.lock().timestamps[..3].fill(0);
+        f.try_sweep_retention().unwrap();
+        assert_eq!(f.len(), 7, "too old, though far below the count cap");
+        f.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Source pin: `sweep_retention` must build the renormalized

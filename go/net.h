@@ -2098,7 +2098,8 @@ int net_mesh_blob_adapter_store(
  * the caller to free via net_blob_free_buffer. This is the producer
  * half: net_mesh_blob_adapter_store needs an already-encoded ref.
  * Over 16 MiB, the most a peer can fetch as one chunk, the ref is a
- * manifest of 4 MiB chunks, for which net_blob_ref_hash fails. */
+ * manifest of 4 MiB chunks, for which net_blob_ref_hash fails; a peer
+ * fetches it with net_fetch_blob_ref. */
 int net_mesh_blob_adapter_publish(
     const net_mesh_blob_adapter_t* handle,
     const uint8_t* uri_ptr,
@@ -2112,9 +2113,10 @@ int net_mesh_blob_adapter_publish(
 /* ---- Blob transfer over the mesh (mirrors net_transport.h) ----
  *
  * The engine must be installed on BOTH nodes: a fetch needs it just as
- * much as a serve does. A fetch addresses the blob by its raw 32-byte
- * BLAKE3 hash, not by the encoded ref — get one from an encoded ref
- * with net_blob_ref_hash above.
+ * much as a serve does. net_fetch_blob and net_fetch_blob_discovered
+ * address one chunk by its raw 32-byte BLAKE3 hash, which
+ * net_blob_ref_hash above gets from an encoded ref; net_fetch_blob_ref
+ * takes the encoded ref itself and also fetches a blob of several chunks.
  */
 int net_serve_blob_transfer(const net_meshnode_t* node,
                             const net_mesh_blob_adapter_t* adapter);
@@ -2126,7 +2128,7 @@ int net_fetch_blob(const net_meshnode_t* node,
                    size_t* out_len);
 
 /* Free a buffer returned by net_fetch_blob / net_fetch_blob_discovered /
- * net_store_dir. */
+ * net_fetch_blob_ref / net_store_dir. */
 void net_transport_free_buffer(uint8_t* ptr, size_t len);
 
 /* Like net_fetch_blob, but discovers the holder among connected peers.
@@ -2136,6 +2138,19 @@ int net_fetch_blob_discovered(const net_meshnode_t* node,
                               const uint8_t* hash,
                               uint8_t** out_bytes,
                               size_t* out_len);
+
+/* Fetch the whole blob named by an encoded BlobRef, as
+ * net_mesh_blob_adapter_publish writes it, from the known holder. Free
+ * *out_bytes with net_transport_free_buffer; (NULL, 0) on entry, so a
+ * failed call reads (NULL, 0). Refused before anything is fetched: a blob
+ * over 256 MiB with NET_ERR_TRANSFER_TOO_LARGE (-214), a malformed or a
+ * tree ref with NET_ERR_TRANSFER_INVALID_ARGUMENT (-209). */
+int net_fetch_blob_ref(const net_meshnode_t* node,
+                       uint64_t holder_id,
+                       const uint8_t* blob_ref,
+                       size_t blob_ref_len,
+                       uint8_t** out_bytes,
+                       size_t* out_len);
 
 /* ---- Directory transfer (mirrors net_transport.h) ----
  *

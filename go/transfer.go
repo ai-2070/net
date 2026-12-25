@@ -1,4 +1,4 @@
-// Package net — directory transfer and discovered blob fetch.
+// Package net — directory transfer, discovered and whole-blob fetch.
 //
 // Wraps the directory half of `net::ffi::transport` (declared in
 // include/net_transport.h, mirrored into net.go.h / go/net.h). The blob half
@@ -253,6 +253,42 @@ func (m *MeshNode) FetchBlobDiscovered(hash []byte) ([]byte, error) {
 		&out, &outLen,
 	)
 	runtime.KeepAlive(hash)
+	if err := transferErrorFromCode(rc); err != nil {
+		return nil, err
+	}
+	defer C.net_transport_free_buffer(out, outLen)
+	body, err := copyCBuf(unsafe.Pointer(out), uint64(outLen))
+	if err != nil {
+		return nil, fmt.Errorf("%w: fetch: %w", ErrTransfer, err)
+	}
+	return body, nil
+}
+
+// FetchBlobRef fetches the whole blob that blobRef, the encoded BlobRef
+// Publish returns, names from the known holder. Unlike FetchBlob, which
+// fetches one chunk by its hash, it also fetches a blob of several chunks,
+// as Publish makes of one over 16 MiB.
+//
+// The blob is returned in one slice, so one over 256 MiB is refused with
+// ErrTransferTooLarge, and a malformed or a tree reference with
+// ErrTransferInvalidArgument, before anything is fetched.
+func (m *MeshNode) FetchBlobRef(holderID uint64, blobRef []byte) ([]byte, error) {
+	if len(blobRef) == 0 {
+		return nil, fmt.Errorf("%w: empty blob ref", ErrTransferInvalidArgument)
+	}
+	var out *C.uint8_t
+	var outLen C.size_t
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.handle == nil {
+		return nil, ErrShuttingDown
+	}
+	rc := C.net_fetch_blob_ref(
+		m.handle, C.uint64_t(holderID),
+		(*C.uint8_t)(unsafe.Pointer(&blobRef[0])), C.size_t(len(blobRef)),
+		&out, &outLen,
+	)
+	runtime.KeepAlive(blobRef)
 	if err := transferErrorFromCode(rc); err != nil {
 		return nil, err
 	}

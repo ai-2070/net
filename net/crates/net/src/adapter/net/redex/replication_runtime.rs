@@ -58,7 +58,7 @@ use super::replication_catchup::{
 };
 use super::replication_coordinator::{ChannelIdentity, CoordinatorError, ReplicationCoordinator};
 use super::replication_heartbeat::HeartbeatTracker;
-use super::replication_limits::NodeLimits;
+use super::replication_limits::{Link, NodeLimits};
 use super::replication_range::{serve_range, RangeOutcome, RangePull, RangeStep, Taken};
 use super::replication_step::{
     election_outcome, heartbeat_targets, tick, OutboundMessage, ReplicaRoleExt, TickInputs,
@@ -2104,9 +2104,11 @@ async fn on_inbound(
             // chunk sized to what the request's class can ever be granted:
             // a larger chunk of several events would be refused by the
             // gate below on every retry.
+            let link = link_to(coordinator, from);
             let class_grant = budget
                 .lock()
-                .max_class_grant(msg.class, inputs.background_fraction);
+                .max_class_grant(msg.class, inputs.background_fraction)
+                .min(link.max_class_grant(msg.class, inputs.background_fraction));
             let served = class_sized_request(&msg, class_grant);
             match handle_sync_request(&inputs.file, &served, inputs.channel_id) {
                 SyncRequestOutcome::Response(resp) => {
@@ -2125,7 +2127,7 @@ async fn on_inbound(
                         let single = resp.events.len() == 1;
                         let bytes = byte_estimate;
                         let within = bb.try_consume_response(bytes, class, single, now, fraction);
-                        let all = within && limits.admit(from, bytes, class, single, now, fraction);
+                        let all = within && limits.admit(link, bytes, class, single, now, fraction);
                         if within && !all {
                             bb.refund(bytes);
                         }
@@ -2195,7 +2197,7 @@ async fn on_inbound(
                             let mut bb = budget.lock();
                             bb.refund(byte_estimate);
                         }
-                        limits.refund(from, byte_estimate);
+                        limits.refund(link, byte_estimate);
                         tracing::trace!(from = from, error = ?e, "replication: SyncResponse send failed");
                     }
                 }
@@ -2972,6 +2974,14 @@ async fn on_range_part(
     }
 }
 
+/// The link to `peer`, at the rate this channel is configured for.
+fn link_to(coordinator: &ReplicationCoordinator, peer: NodeId) -> Link {
+    Link {
+        peer,
+        bytes_per_s: coordinator.config().peer_sync_bytes_per_s,
+    }
+}
+
 /// Leader-side: answer a replica's range request.
 async fn on_range_request(
     inputs: &RuntimeInputs,
@@ -2993,12 +3003,14 @@ async fn on_range_request(
         detail,
     };
     let fraction = inputs.background_fraction;
+    let link = link_to(coordinator, from);
     let outcome = if coordinator.role() != ReplicaRole::Leader {
         Err(refuse(SyncNackError::NotLeader, 0, String::new()))
     } else {
         // No more than the class can ever be granted, so that a retry of a
         // refused request succeeds once the bucket has filled.
         let grant = state.budget.lock().max_range_grant(msg.class, fraction);
+        let grant = grant.min(link.max_range_grant(msg.class, fraction));
         let grant = grant.min(u64::from(u32::MAX)) as u32;
         match serve_range(&inputs.file, &msg, inputs.channel_id, grant) {
             RangeOutcome::Nack {
@@ -3012,7 +3024,7 @@ async fn on_range_request(
                 let mut budget = state.budget.lock();
                 let within = budget.try_consume_with_class(bytes, msg.class, now, fraction);
                 let limits = &state.limits;
-                if within && limits.admit(from, bytes, msg.class, false, now, fraction) {
+                if within && limits.admit(link, bytes, msg.class, false, now, fraction) {
                     Ok((parts, bytes))
                 } else {
                     if within {
@@ -3038,7 +3050,7 @@ async fn on_range_request(
         if let Err(e) = dispatcher.send_range_part(from, part).await {
             // Give back what did not go out; the replica asks again.
             state.budget.lock().refund(unsent);
-            state.limits.refund(from, unsent);
+            state.limits.refund(link, unsent);
             tracing::trace!(from = from, error = ?e, "replication: range part send failed");
             return;
         }
@@ -3164,7 +3176,7 @@ async fn handle_disk_pressure(
                 detail = detail,
                 "replication: disk pressure → sweeping retention"
             );
-            file.sweep_retention();
+            file.sweep_retention_to_caps();
             false
         }
     }
@@ -6176,7 +6188,7 @@ mod tests {
     /// a link that loses packets too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn channels_that_catch_up_together_take_turns() {
-        let limits = Arc::new(NodeLimits::with(1, u64::MAX));
+        let limits = Arc::new(NodeLimits::with(1));
         let taken = limits.try_turns(1).unwrap();
         let pairs: Vec<_> = (0..4)
             .map(|_| {
@@ -6265,6 +6277,74 @@ mod tests {
         let nacks = recorder.sync_nacks.lock();
         assert_eq!(nacks.len(), 1);
         assert_eq!(nacks[0].1.error_code, SyncNackError::Backpressure);
+    }
+
+    /// Audit issue 176. `peer_sync_bytes_per_s` bounds what one peer is sent,
+    /// however much the channel's own budget allows, and a request of any
+    /// class is answered at the least rate there is.
+    #[tokio::test]
+    async fn the_peer_rate_is_the_configured_one() {
+        use super::super::bandwidth::BandwidthClass;
+        use super::super::replication_config::PEER_SYNC_BYTES_PER_S_MIN;
+        for class in [
+            BandwidthClass::Foreground,
+            BandwidthClass::Background,
+            BandwidthClass::Realtime,
+        ] {
+            for (rate, windows) in [(PEER_SYNC_BYTES_PER_S_MIN, 1), (u64::from(u32::MAX), 4)] {
+                let inputs = build_inputs(0x20, vec![0x10, 0x20], 60_000);
+                inputs.file.append(&vec![5; 2_000_000]).unwrap();
+                let coordinator = Arc::new(ReplicationCoordinator::new(
+                    ChannelIdentity {
+                        channel_name: "test/runtime".to_string(),
+                        origin_hash: 1,
+                    },
+                    ReplicationConfig::new().with_peer_sync_bytes_per_s(rate),
+                    Arc::new(NoopTagSink),
+                    &ReplicationMetricsRegistry::new(),
+                ));
+                for (role, why) in [
+                    (ReplicaRole::Replica, TransitionSignal::CapabilitySelected),
+                    (ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats),
+                    (ReplicaRole::Leader, TransitionSignal::ElectionWon),
+                ] {
+                    coordinator.transition_to(role, why).await.unwrap();
+                }
+                let budget = BandwidthBudget::new(1.0, 1 << 40, Instant::now());
+                let state = build_state(
+                    Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+                    Arc::new(Mutex::new(budget)),
+                );
+                let recorder = Arc::new(RecorderDispatcher::default());
+                let dispatcher = recorder.clone() as Arc<dyn ReplicationDispatcher>;
+                let window = super::super::replication_range::RANGE_WINDOW_BYTES;
+                for request in 0..4 {
+                    let msg = SyncRangeRequest {
+                        channel_id: inputs.channel_id,
+                        since_seq: 0,
+                        offset: request * u64::from(window),
+                        len: window,
+                        request_id: 1,
+                        class,
+                        prefix_digest: None,
+                    };
+                    on_range_request(&inputs, &coordinator, &dispatcher, &state, 0x10, msg).await;
+                }
+                let sent: usize = {
+                    let parts = recorder.range_parts.lock();
+                    parts.iter().map(|(_, part)| part.bytes.len()).sum()
+                };
+                assert!(sent > 0, "{class:?} at {rate}");
+                let most = windows * window as usize;
+                // Realtime overdraws, half a second's worth at a time.
+                if class != BandwidthClass::Realtime {
+                    assert!(sent <= most + most / 100, "{class:?} at {rate}: {sent}");
+                }
+                if windows == 4 {
+                    assert_eq!(sent, most, "{class:?} at {rate}");
+                }
+            }
+        }
     }
 
     /// A leader that does not say it serves ranges is never asked for one:

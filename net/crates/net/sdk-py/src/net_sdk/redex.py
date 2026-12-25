@@ -65,7 +65,7 @@ def open_file_cm(redex: Redex, name: str, **config: Any) -> Iterator[RedexFile]:
     ``config`` keyword arguments mirror :class:`RedexFileConfig` —
     ``persistent``, ``fsync_every_n``, ``fsync_interval_ms``,
     ``retention_max_events``, ``retention_max_bytes``,
-    ``retention_max_age_ms``, ``replication`` and the
+    ``retention_max_age_ms``, ``retention_slack``, ``replication`` and the
     ``replication_*`` tuning arguments. See ``redex.md`` in the
     `net-event-bus` skill for the full kwargs surface.
 

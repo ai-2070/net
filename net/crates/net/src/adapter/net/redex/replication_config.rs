@@ -71,6 +71,14 @@ pub const HEARTBEAT_MS_DEFAULT: u64 = 500;
 /// [`ReplicationConfig::with_replication_budget_fraction`].
 pub const REPLICATION_BUDGET_FRACTION_DEFAULT: f32 = 0.5;
 
+/// Default for [`ReplicationConfig::peer_sync_bytes_per_s`]: 1 Gbit/s.
+pub const PEER_SYNC_BYTES_PER_S_DEFAULT: u64 = 125_000_000;
+
+/// Least [`ReplicationConfig::peer_sync_bytes_per_s`]: the 256 KiB window a
+/// replica asks for at a time. The allowance holds one second's worth, so
+/// below this no window could be answered whole.
+pub const PEER_SYNC_BYTES_PER_S_MIN: u64 = 256 * 1024;
+
 /// v0.3 Phase D2 default: fraction of bucket capacity reserved
 /// against `Background` admission. With the default 0.3, a
 /// `Background` request needs `available >= 0.7 * capacity` to
@@ -213,6 +221,18 @@ pub struct ReplicationConfig {
     /// once, such as blob chunks; a channel with live writers wants
     /// its leader's failure noticed promptly. Default `false`.
     pub quiet_when_idle: bool,
+    /// The most catch-up data this node sends one peer, in bytes per
+    /// second, for all the channels of its `Redex` with the same value
+    /// together. What is over is refused, and the replica asks again
+    /// shortly. At least [`PEER_SYNC_BYTES_PER_S_MIN`]. Default
+    /// [`PEER_SYNC_BYTES_PER_S_DEFAULT`], 1 Gbit/s.
+    ///
+    /// Give every channel the same value: channels with different ones have
+    /// separate allowances, which add up. Each channel's own share
+    /// ([`Self::replication_budget_fraction`], of 1 Gbit/s) applies as well,
+    /// so a higher value lets more channels catch up at once and no single
+    /// channel faster.
+    pub peer_sync_bytes_per_s: u64,
 }
 
 impl Default for ReplicationConfig {
@@ -237,7 +257,14 @@ impl ReplicationConfig {
             background_fraction: BACKGROUND_FRACTION_DEFAULT,
             placement_metadata: std::collections::BTreeMap::new(),
             quiet_when_idle: false,
+            peer_sync_bytes_per_s: PEER_SYNC_BYTES_PER_S_DEFAULT,
         }
+    }
+
+    /// Set [`Self::peer_sync_bytes_per_s`].
+    pub fn with_peer_sync_bytes_per_s(mut self, bytes_per_s: u64) -> Self {
+        self.peer_sync_bytes_per_s = bytes_per_s;
+        self
     }
 
     /// Set [`Self::quiet_when_idle`].
@@ -379,6 +406,12 @@ impl ReplicationConfig {
                 got: self.background_fraction,
             });
         }
+        if self.peer_sync_bytes_per_s < PEER_SYNC_BYTES_PER_S_MIN {
+            return Err(ReplicationConfigError::PeerSyncRateTooLow {
+                got: self.peer_sync_bytes_per_s,
+                min: PEER_SYNC_BYTES_PER_S_MIN,
+            });
+        }
         if self.placement == PlacementStrategy::ColocationStrict
             && !self
                 .placement_metadata
@@ -495,6 +528,15 @@ pub enum ReplicationConfigError {
     BackgroundFractionOutOfRange {
         /// Configured background fraction.
         got: f32,
+    },
+    /// `peer_sync_bytes_per_s` is below [`PEER_SYNC_BYTES_PER_S_MIN`], one
+    /// sync window.
+    #[error("peer_sync_bytes_per_s {got} below minimum {min} (one sync window)")]
+    PeerSyncRateTooLow {
+        /// Configured rate.
+        got: u64,
+        /// Minimum permitted rate.
+        min: u64,
     },
     /// [`PlacementStrategy::Pinned`] supplied an empty `Vec<NodeId>`.
     /// Pinned placement needs at least one node; if the operator
@@ -761,6 +803,25 @@ mod tests {
         let cfg = ReplicationConfig::new().with_leader_pinned(Some(0x1234_5678));
         cfg.validate()
             .expect("standard + leader_pinned must validate");
+    }
+
+    #[test]
+    fn a_peer_rate_below_one_window_is_rejected() {
+        let with = |rate| ReplicationConfig::new().with_peer_sync_bytes_per_s(rate);
+        assert_eq!(
+            ReplicationConfig::new().peer_sync_bytes_per_s,
+            PEER_SYNC_BYTES_PER_S_DEFAULT
+        );
+        for got in [0, PEER_SYNC_BYTES_PER_S_MIN - 1] {
+            let min = PEER_SYNC_BYTES_PER_S_MIN;
+            let refused = with(got).validate().unwrap_err();
+            assert_eq!(
+                refused,
+                ReplicationConfigError::PeerSyncRateTooLow { got, min }
+            );
+            assert!(refused.to_string().contains("peer_sync_bytes_per_s"));
+        }
+        assert_eq!(with(PEER_SYNC_BYTES_PER_S_MIN).validate(), Ok(()));
     }
 
     #[test]

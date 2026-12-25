@@ -31,11 +31,15 @@ hash, err := net.BlobRefHash(ref)                          // the 32-byte addres
 // On the other peer:
 got, err := node.FetchBlob(holderID, hash[:])        // from a known holder
 got, err = node.FetchBlobDiscovered(hash[:])         // or let the mesh find one
+got, err = node.FetchBlobRef(holderID, ref)          // by reference, up to 256 MiB
 ```
 
 `Fetch` / `Exists` on the adapter are **local**: they read this node's own
-store and never go looking. `FetchBlob` and `FetchBlobDiscovered` are the
-cross-peer path, and both verify the bytes against the hash.
+store and never go looking. `FetchBlob`, `FetchBlobDiscovered` and
+`FetchBlobRef` are the cross-peer path, and all verify the bytes. `Publish`
+splits a blob over 16 MiB into chunks. Its reference has no single hash, so
+`BlobRefHash` returns an error and `FetchBlobRef` is how a peer fetches it. A blob
+over 256 MiB is refused with `ErrTransferTooLarge`; move it as a directory.
 
 ### Whole directories
 

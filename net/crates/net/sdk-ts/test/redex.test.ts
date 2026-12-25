@@ -3,6 +3,10 @@
 // Exercises the AsyncIterable-wrapped tail iterator, the typed
 // RedexError, and config-translation edge cases.
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { Redex, RedexError, type RedexEvent } from '../src/cortex';
@@ -85,6 +89,26 @@ describe('Redex.openFile', () => {
     // The manager sweeps every open file.
     await redex.sweepRetention();
     expect(retained(b)).toEqual([3n, 4n]);
+  });
+
+  it('retentionSlack reaches the native config', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'redex-slack-'));
+    const redex = new Redex({ persistentDir: dir });
+    for (const [retentionSlack, left] of [
+      [true, 9n],
+      [false, 8n],
+    ] as const) {
+      const file = redex.openFile(`test/slack/${retentionSlack}`, {
+        persistent: true,
+        retentionMaxEvents: 8n,
+        retentionSlack,
+      });
+      for (let i = 0; i < 9; i++) file.append(Buffer.from('event'));
+      await file.sweepRetention();
+      expect(file.len()).toBe(left);
+      await file.close();
+    }
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it('sweepRetention leaves a file with no cap untouched', async () => {

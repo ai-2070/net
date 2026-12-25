@@ -114,6 +114,10 @@ pub const DEFAULT_OVERFLOW_MAX_PUSHES_PER_TICK: usize = 16;
 /// consumers needing TB-scale walks page through smaller slices.
 pub const MAX_FETCH_RANGE_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// The largest chunked blob a whole-blob fetch returns in one buffer: the
+/// adapter's own `fetch`, and `net_fetch_blob_ref` in the C ABI.
+pub(crate) const MAX_BULK_FETCH_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Type alias for the per-adapter Reed-Solomon encoder cache.
 /// Factored out to keep the field declaration readable and to
 /// satisfy clippy's type-complexity threshold.
@@ -3870,7 +3874,6 @@ impl BlobAdapter for MeshBlobAdapter {
         // or `fetch_chunk` directly. Surfaces as a typed
         // BlobError::Backend so callers can fall back to the
         // streaming path on the same error.
-        const MAX_BULK_FETCH_BYTES: u64 = 256 * 1024 * 1024;
         let result = match blob_ref {
             BlobRef::Small { hash, .. } => self.fetch_chunk(hash).await,
             BlobRef::Manifest {

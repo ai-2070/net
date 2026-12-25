@@ -120,7 +120,9 @@ Check `bindings/coverage.md` before promising anything. The three to know:
   the bus filter DSL. Filter in your handler.
 - **Blobs are complete.** `MeshBlobAdapter` does `Store` / `Fetch` / `Exists`,
   trees, range reads, repair and the overflow controls; `MeshNode.FetchBlob`
-  and `FetchBlobDiscovered` (no known holder) retrieve over the mesh; and
+  and `FetchBlobDiscovered` (no known holder) retrieve one chunk by hash over
+  the mesh, and `FetchBlobRef` a whole blob by its encoded ref (`Publish`
+  chunks one over 16 MiB; the fetch returns up to 256 MiB); and
   `RegisterBlobAdapter` puts a Go-implemented adapter in the process-wide
   registry.
 - **Payments: none.** The only payments file in the module is a golden-vector

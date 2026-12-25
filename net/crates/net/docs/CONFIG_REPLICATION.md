@@ -248,11 +248,29 @@ The denominator is currently a 1 Gbps placeholder; the
 proximity-graph throughput probe wires the measured peak in a
 follow-up.
 
-The channels of one manager also share two limits, which are not
-configurable: a leader sends one peer at most that 1 Gbps in total, and a
-replica asks for at most eight 256 KiB windows at once, which its channels
-take in turn. One channel gets up to three of them while no other waits. A thousand channels that fall behind together therefore catch
-up at the pace the socket can take, not all at once.
+The channels of one manager also share two limits. A leader sends one
+peer at most `peer_sync_bytes_per_s` in total (below). A replica asks for
+at most eight 256 KiB windows at once, which its channels take in turn;
+one channel gets up to three of them while no other waits. A thousand
+channels that fall behind together therefore catch up at the pace the
+socket can take, not all at once.
+
+### `peer_sync_bytes_per_s: u64`
+
+The most catch-up data this node sends one peer, in bytes per second, for
+all the channels of its `Redex` with the same value together. Range:
+`262_144` (one 256 KiB window) and up; less, zero included, is rejected.
+Default `125_000_000` (1 Gbit/s). What is over is refused with
+`SyncNackError::Backpressure`, and the replica asks again shortly.
+
+Lower it for a slow link, raise it for one faster than 1 Gbit/s. Give
+every channel the same value: channels with different values have separate
+allowances, which add up. Each channel's own share
+(`replication_budget_fraction`, of 1 Gbit/s) applies as well, so a higher
+value lets more channels catch up at once and no single channel faster.
+
+Bindings: `peerSyncBytesPerS` (Node), `replication_peer_sync_bytes_per_s`
+(Python), `PeerSyncBytesPerS` (Go), `peer_sync_bytes_per_s` (C JSON).
 
 ### `quiet_when_idle: bool`
 

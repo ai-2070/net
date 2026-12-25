@@ -140,6 +140,23 @@ pub struct RedexFileConfig {
     /// the reopen moment. v2 mmap tier will persist timestamps.
     pub retention_max_age_ns: Option<u64>,
 
+    /// Let a persistent file grow an eighth past its count or byte cap
+    /// before a sweep trims it. Default `false`: every sweep trims to the
+    /// caps.
+    ///
+    /// Trimming a persistent file rewrites everything that stays, with
+    /// the file locked. A log that is full and swept often is rewritten
+    /// whole at each sweep to drop a few events. With slack a sweep
+    /// leaves such a file alone until it is more than an eighth over a
+    /// cap, then trims it to the cap.
+    ///
+    /// **A swept file can then hold `cap + cap / 8`.** Age stays exact:
+    /// an event past `retention_max_age_ns` goes at the next sweep, and
+    /// that sweep trims to the other caps too, since it rewrites the file
+    /// anyway. In-memory files, and a sweep that disk pressure forces on
+    /// a replica, always trim to the caps.
+    pub retention_slack: bool,
+
     /// Per-subscription buffer depth for `tail()` streams. Caps the
     /// memory a slow subscriber can pin at `tail_buffer_size *
     /// avg_event_size`. Subscribers that can't drain this many
@@ -201,6 +218,7 @@ impl Default for RedexFileConfig {
             retention_max_events: None,
             retention_max_bytes: None,
             retention_max_age_ns: None,
+            retention_slack: false,
             tail_buffer_size: 1024,
             replication: None,
             blob_adapter_id: None,
@@ -253,6 +271,13 @@ impl RedexFileConfig {
     /// against `SystemTime::now()` at append time.
     pub fn with_retention_max_age(mut self, max_age: Duration) -> Self {
         self.retention_max_age_ns = Some(max_age.as_nanos() as u64);
+        self
+    }
+
+    /// Let sweeps leave a persistent file alone until it is an eighth
+    /// past its count or byte cap. See [`Self::retention_slack`].
+    pub fn with_retention_slack(mut self, slack: bool) -> Self {
+        self.retention_slack = slack;
         self
     }
 
