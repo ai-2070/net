@@ -30,6 +30,9 @@ const CHUNK_FETCH_ATTEMPTS: u32 = 3;
 /// asking again at once would only meet the same full window.
 const CHUNK_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
+/// A chunk's hash, and its length if the reference declares it.
+type ListedChunk = ([u8; 32], Option<u64>);
+
 /// Where the chunks of a blob come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlobSource {
@@ -85,7 +88,7 @@ pub fn fetch_blob_chunks(
 ) -> impl Stream<Item = Result<Bytes, BlobError>> + Send + 'static {
     // A manifest declares each chunk's length. A `Small` reference's size is
     // not checked anywhere else either.
-    let chunks: Result<Vec<([u8; 32], Option<u64>)>, BlobError> = match blob_ref {
+    let chunks: Result<Vec<ListedChunk>, BlobError> = match blob_ref {
         BlobRef::Small { hash, .. } => Ok(vec![(*hash, None)]),
         BlobRef::Manifest { chunks, .. } => Ok(chunks
             .iter()

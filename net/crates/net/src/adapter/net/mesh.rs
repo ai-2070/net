@@ -8273,6 +8273,7 @@ const MAX_WITHDRAWALS_PER_PACKET: usize = MAX_INFLIGHT_ROUTE_WITHDRAW_CASCADES;
 /// work is counted against the cap instead of escaping into an untracked
 /// child (RT-5 review P2). The target snapshot is taken synchronously
 /// (cheap `Arc` clones); only the per-peer build + send await.
+#[allow(clippy::too_many_arguments)]
 async fn run_route_withdrawal_flood(
     seq_counter: Arc<AtomicU64>,
     damper: Arc<DashMap<(u64, Option<u64>), std::time::Instant>>,

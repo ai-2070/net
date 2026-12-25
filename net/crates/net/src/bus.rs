@@ -2954,7 +2954,9 @@ fn take_batch(
     if scratch.len() >= capacity / 2 {
         std::mem::replace(scratch, Vec::with_capacity(capacity))
     } else {
-        scratch.drain(..).collect()
+        let mut batch = Vec::with_capacity(scratch.len());
+        batch.append(scratch);
+        batch
     }
 }
 
