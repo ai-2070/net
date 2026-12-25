@@ -165,7 +165,13 @@ export class RpcServerError extends RpcError {
   // See `declare` rationale on `RpcTimeoutError.elapsedMs`.
   /** Wire-level RpcStatus parsed out of `status=0xNNNN` in the message. */
   declare readonly status?: number
-  constructor(detail?: string) {
+  /**
+   * `true` when the handler already ran and only its reply was lost, so that
+   * calling again runs it again. Absent otherwise. NOT retried by the default
+   * retry policy.
+   */
+  declare readonly handlerRan?: boolean
+  constructor(detail?: string, handlerRan?: boolean) {
     super(detail ?? 'rpc server error')
     this.name = 'RpcServerError'
     Object.setPrototypeOf(this, RpcServerError.prototype)
@@ -174,6 +180,7 @@ export class RpcServerError extends RpcError {
     // application error).
     const m = /status=0x([0-9a-fA-F]+)/.exec(detail ?? '')
     if (m) (this as { status?: number }).status = parseInt(m[1], 16)
+    if (handlerRan) (this as { handlerRan?: boolean }).handlerRan = true
   }
 }
 
@@ -455,7 +462,7 @@ export function classifyError(e: unknown): unknown {
     return new NetDbError(msg)
   }
   if (msg.startsWith(ERR_NRPC_PREFIX)) {
-    return classifyRpcError(msg)
+    return classifyRpcError(msg, handlerRan(e))
   }
   if (msg.startsWith(ERR_GATEWAY_PREFIX)) {
     return new GatewayError(msg)
@@ -496,7 +503,21 @@ export function extractMessage(e: unknown): string {
   return typeof msg === 'string' ? msg : ''
 }
 
-function classifyRpcError(msg: string): RpcError {
+/**
+ * Whether a failed call's handler already ran and only its reply was lost, so
+ * that calling again runs it again. Accepts the error a call threw as it is,
+ * or what `classifyError` made of it.
+ */
+export function handlerRan(e: unknown): boolean {
+  if (e === null || typeof e !== 'object') return false
+  const err = e as { handlerRan?: unknown; cause?: unknown }
+  // The native binding marks the raw error with this `cause`.
+  return (
+    err.handlerRan === true || extractMessage(err.cause) === 'nrpc-handler-ran'
+  )
+}
+
+function classifyRpcError(msg: string, ran: boolean): RpcError {
   // Strip the `nrpc:` prefix; the next segment up to the first
   // `:` is the kind. Examples:
   //   nrpc:no_route: target=0x... reason=...
@@ -510,7 +531,7 @@ function classifyRpcError(msg: string): RpcError {
     case 'timeout':
       return new RpcTimeoutError(msg)
     case 'server_error':
-      return new RpcServerError(msg)
+      return new RpcServerError(msg, ran)
     case 'transport':
       return new RpcTransportError(msg)
     case 'codec_encode':
