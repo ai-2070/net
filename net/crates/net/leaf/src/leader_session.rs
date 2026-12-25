@@ -1430,11 +1430,9 @@ fn install_page_listeners(shared: &Rc<Shared>) -> Result<()> {
         let Some(shared) = weak.upgrade() else {
             return;
         };
-        if let Ok(mut client) = shared.client.try_borrow_mut() {
-            if let Some(client) = client.as_mut() {
-                client.detach();
-                shared.away.set(true);
-            }
+        if let Some(client) = shared.client.borrow_mut().as_mut() {
+            client.detach();
+            shared.away.set(true);
         }
     }) as Box<dyn FnMut(JsValue)>);
     let weak = Rc::downgrade(shared);

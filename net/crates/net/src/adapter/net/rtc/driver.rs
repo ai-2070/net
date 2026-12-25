@@ -1992,10 +1992,10 @@ async fn driver_loop(
                 }
                 // See rule 6: an ICMP port-unreachable about a peer that
                 // went away says nothing about this socket's health.
-                Some(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                Some(Err(ref e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
                     stats.note_udp_conn_reset();
                 }
-                Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Some(Err(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Some(Err(e)) => {
                     tracing::debug!(error = %e, "rtc socket read error");
                     break;

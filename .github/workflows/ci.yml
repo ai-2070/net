@@ -7873,8 +7873,9 @@ jobs:
           # part is ignored before verification). 534 with the review after
           # v0.48 merged in (+2 `node::parts_tests`: a peer announced to, and
           # a `Want` answered, past the part TTL); the measured inventory.
-          if [ "$total" -lt 534 ]; then
-            echo "::error::the leaf's native surface ran $total tests, floor is 534 — \
+          # 539 with departed followers and `activity::tests`.
+          if [ "$total" -lt 539 ]; then
+            echo "::error::the leaf's native surface ran $total tests, floor is 539 — \
           lower the floor deliberately or restore the witness"
             exit 1
           fi
