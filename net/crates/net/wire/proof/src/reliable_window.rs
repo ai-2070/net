@@ -23,7 +23,13 @@ pub(super) open spec fn has_number<P: Numbered>(packets: Seq<P>, n: u64) -> bool
 /// `a` is a number that is not less than `b`, if `b` is one.
 pub(super) open spec fn no_less(a: Option<u64>, b: Option<u64>) -> bool { b matches Some(n) ==> (a matches Some(m) && m >= n) }
 
+/// The packets are in the order of their numbers.
+pub(super) open spec fn in_order<P: Numbered>(packets: Seq<P>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < packets.len() ==> (#[trigger] packets[i]).number() <= (#[trigger] packets[j]).number()
+}
+
 impl<P: Numbered> Window<P> {
+    pub(super) closed spec fn wf(self) -> bool { in_order(self.pending@) }
     pub(super) closed spec fn packets_view(self) -> Seq<P> { self.pending@ }
     pub(super) closed spec fn ranges_view(self) -> Seq<(u64, u64)> { self.sacked@ }
     pub(super) closed spec fn promised(self) -> int { self.reserved as int }
@@ -74,6 +80,40 @@ proof fn taken_out<P>(s: Seq<P>, at: int)
     assert forall|p: P| #[trigger] r.contains(p) implies s.contains(p) by { let i = r.index_of(p); assert(s[if i < at { i } else { i + 1 }] == p); }
     assert forall|p: P| #[trigger] s.contains(p) && p != s[at] implies r.contains(p) by { let i = s.index_of(p); assert(r[if i < at { i } else { i - 1 }] == p); }
 }
+proof fn put_in<P: Numbered>(s: Seq<P>, at: int, x: P)
+    requires in_order(s), 0 <= at <= s.len(), forall|i: int| 0 <= i < at ==> (#[trigger] s[i]).number() < x.number(),
+        forall|i: int| at <= i < s.len() ==> (#[trigger] s[i]).number() >= x.number(),
+    ensures in_order(s.insert(at, x))
+{
+    let r = s.insert(at, x);
+    assert forall|i: int, j: int| 0 <= i < j < r.len() implies (#[trigger] r[i]).number() <= (#[trigger] r[j]).number() by {
+        if i != at { assert(r[i] == s[if i < at { i } else { i - 1 }]); }
+        if j != at { assert(r[j] == s[if j < at { j } else { j - 1 }]); }
+    }
+}
+proof fn put_last<P: Numbered>(s: Seq<P>, x: P)
+    requires in_order(s), s.len() > 0 ==> s.last().number() <= x.number()
+    ensures in_order(s.push(x)), s.push(x) == s.insert(s.len() as int, x)
+{ assert(s.push(x) =~= s.insert(s.len() as int, x)); }
+/// The first `kept` of `now` are in order, and not after the packets of `old` from `at` on.
+spec fn kept_in_order<P: Numbered>(old: Seq<P>, now: Seq<P>, at: int, kept: int) -> bool {
+    &&& forall|i: int, j: int| 0 <= i < j < kept ==> (#[trigger] now[i]).number() <= (#[trigger] now[j]).number()
+    &&& forall|i: int, j: int| 0 <= i < kept && at <= j < old.len() ==> (#[trigger] now[i]).number() <= (#[trigger] old[j]).number()
+}
+/// One step of `acknowledge_sacked` or `retain` leaves it so.
+proof fn still_in_order<P: Numbered>(o: Seq<P>, b: Seq<P>, a: Seq<P>, was: int, at: int, kept: int)
+    requires in_order(o), 0 <= was <= at < o.len() == b.len() == a.len(), kept_in_order(o, b, at, was),
+        forall|i: int| 0 <= i < was ==> #[trigger] a[i] == b[i],
+        kept == was || kept == was + 1 && a[was].number() == o[at].number(),
+    ensures kept_in_order(o, a, at + 1, kept)
+{
+    assert forall|i: int, j: int| 0 <= i < j < kept implies (#[trigger] a[i]).number() <= (#[trigger] a[j]).number() by {
+        assert(a[i] == b[i]); if j < was { assert(a[j] == b[j]); } else { assert(b[i].number() <= o[at].number()); }
+    }
+    assert forall|i: int, j: int| 0 <= i < kept && at + 1 <= j < o.len() implies (#[trigger] a[i]).number() <= (#[trigger] o[j]).number() by {
+        if i < was { assert(a[i] == b[i]); } else { assert(o[at].number() <= o[j].number()); }
+    }
+}
 proof fn contains_push<P>(s: Seq<P>, x: P) ensures forall|p: P| #[trigger] s.push(x).contains(p) <==> s.contains(p) || p == x
 {
     assert forall|p: P| #[trigger] s.push(x).contains(p) <==> s.contains(p) || p == x by {
@@ -98,6 +138,17 @@ proof fn number_push<P: Numbered>(s: Seq<P>, x: P) ensures forall|n: u64| #[trig
         if has_number(s, n) { let i = choose|i: int| 0 <= i < s.len() && (#[trigger] s[i]).number() == n; assert(s.push(x)[i] == s[i]); }
         if n == x.number() { assert(s.push(x)[s.len() as int] == x); }
         if has_number(s.push(x), n) { let i = choose|i: int| 0 <= i < s.len() + 1 && (#[trigger] s.push(x)[i]).number() == n; if i < s.len() { assert(s[i] == s.push(x)[i]); } }
+    }
+}
+proof fn number_insert<P: Numbered>(s: Seq<P>, at: int, x: P)
+    requires 0 <= at <= s.len()
+    ensures forall|n: u64| #[trigger] has_number(s.insert(at, x), n) <==> has_number(s, n) || n == x.number()
+{
+    let r = s.insert(at, x);
+    assert forall|n: u64| #[trigger] has_number(r, n) <==> has_number(s, n) || n == x.number() by {
+        if has_number(s, n) { let i = choose|i: int| 0 <= i < s.len() && (#[trigger] s[i]).number() == n; assert(r[if i < at { i } else { i + 1 }] == s[i]); }
+        if n == x.number() { assert(r[at] == x); }
+        if has_number(r, n) { let i = choose|i: int| 0 <= i < r.len() && (#[trigger] r[i]).number() == n; if i != at { assert(s[if i < at { i } else { i - 1 }] == r[i]); } }
     }
 }
 /// One step of `retain`: packet `at`, maybe with new marks, is moved to the end of the kept ones, or not.
@@ -194,6 +245,7 @@ impl Keep<Sent> for GiveUpOn<'_> {
 /// - A packet that was sent can still be sent again, unless an acknowledgement says that the receiver
 ///   has it, a reset was acknowledged after it, a packet sent without a slot took its place, or the
 ///   stream has given up on it or a later one, which `abandoned_seq` then says.
+/// - The packets are in the order of their numbers, in which a NACK looks for them.
 /// - The window has no packet that was not sent.
 /// - Reserved slots are exactly those reserved and neither used nor given back.
 /// - Packets and reserved slots together are not above the limit, or one above it if a packet was ever
@@ -208,6 +260,7 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
     ensures r.1@.len() == calls@.len(),
         forall|i: int, n: u64| 0 <= i < calls@.len() && #[trigger] sent(calls@, r.1@, i, n) ==> r.0.tracks(n) || no_less(r.0.given_up(), Some(n))
             || exists|j: int| 0 <= j < calls@.len() && #[trigger] ended(calls@, r.1@, i, j, n),
+        r.0.wf(),
         forall|n: u64| #[trigger] r.0.tracks(n) ==> exists|i: int| 0 <= i < calls@.len() && #[trigger] sent(calls@, r.1@, i, n),
         r.0.given_up() is Some ==> exists|i: int| 0 <= i < calls@.len() && #[trigger] calls@[i] is TimedOut,
         r.0.promised() == owed(calls@, r.1@, calls@.len() as int),
@@ -221,7 +274,7 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
     proof { reveal(within); }
     let mut at = 0;
     while at < calls.len()
-        invariant at <= calls@.len(), log@.len() == at,
+        invariant at <= calls@.len(), log@.len() == at, window.wf(),
             forall|i: int| 0 <= i < calls@.len() ==> match #[trigger] calls@[i] {
                 Call::Reserve(n) => n <= usize::MAX - grown(calls@, limit as int, i) - 1,
                 Call::Grow(n) => n < usize::MAX,
@@ -275,15 +328,19 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
             let gone = |n: u64| says_received(c, at as int, n) || displaced(c, now, at as int, n);
             // What this call did to the packets.
             match c[at as int] {
-                Call::Register(n) => { number_push(was.packets_view(), Sent(n)); }
+                Call::Register(n) => {
+                    if now[at as int].done && !was.reported(n) {
+                        let i = choose|i: int| 0 <= i <= was.packets_view().len() && window.packets_view() == #[trigger] was.packets_view().insert(i, Sent(n));
+                        number_insert(was.packets_view(), i, Sent(n));
+                    }
+                }
                 Call::Send(n) => {
-                    let left = window.packets_view().drop_last();
-                    assert(window.packets_view() =~= left.push(Sent(n)));
                     if was.packets_view().len() > 0 { taken_out(was.packets_view(), 0); }
-                    assert(left =~= if outcome.evicted is Some { was.packets_view()[1..] } else { was.packets_view() });
+                    let left = if outcome.evicted is Some { was.packets_view()[1..] } else { was.packets_view() };
+                    let i = choose|i: int| 0 <= i <= left.len() && window.packets_view() == #[trigger] left.insert(i, Sent(n));
                     if outcome.evicted is Some { assert(gone(was.packets_view()[0].0)); }
                     by_number(left, was.packets_view(), gone);
-                    number_push(left, Sent(n));
+                    number_insert(left, i, Sent(n));
                 }
                 Call::Ack(a) => { by_number(window.packets_view(), was.packets_view(), gone); }
                 Call::AckRanges(a, r) => { by_number(window.packets_view(), was.packets_view(), gone); }

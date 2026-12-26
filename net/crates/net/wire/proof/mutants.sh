@@ -114,7 +114,8 @@ missing-the-last-again|nack|s/^        self.next_expected.checked_add(bit as u64
 missing-without-the-first|nack|s|return Some(self.next_expected);|return Some(self.bits);|
 missing-named-twice|nack|s/self.bits &= self.bits - 1;/self.bits \&= self.bits;/
 tx-ack-takes-the-next|window|s/if front.seq() >= ack_seq {/if front.seq() > ack_seq {/
-tx-straggler-not-acknowledged|window|s/if self.pending\[idx\].seq() < ack_seq {/if self.pending[idx].seq() <= ack_seq {/
+tx-registered-out-of-order|window|s/if len > 0 && self.pending.len - 1..seq() > packet.seq() {/if false {/
+tx-found-one-late|window|s/if self.pending.middle..seq() < seq {/if self.pending[middle].seq() <= seq {/
 tx-range-one-too-long|window|s/if seq >= start \&\& seq < end {/if seq >= start \&\& seq <= end {/
 tx-gives-up-silently|window|s/_ => Some(seq),/_ => None,/
 tx-reservation-not-counted|window|s/self.reserved += positions;/{}/

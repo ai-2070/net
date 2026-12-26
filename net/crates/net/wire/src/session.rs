@@ -8270,8 +8270,8 @@ mod tests {
         drop(state);
         assert_eq!(
             pending_descriptors(&session, 12),
-            vec![(1, 0, false), (0, 0, false)],
-            "the filler for sequence 0 is registered behind the later send"
+            vec![(0, 0, false), (1, 0, false)],
+            "the filler for sequence 0 is registered, before the later send"
         );
     }
 

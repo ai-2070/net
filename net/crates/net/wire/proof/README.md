@@ -80,9 +80,11 @@ sequence numbers. None from `SEQUENCE_END` on, 65 below `u64::MAX`, is taken in 
 - **The retransmit window** (`any_calls` in [`src/reliable_window.rs`](src/reliable_window.rs)). Let
   sends, reservations and acknowledgements with any numbers and ranges come in any order. A packet that
   was sent stays, unless the receiver said that it has it, a reset was acknowledged after it, a packet
-  sent without a slot took its place, or the stream gave up on it or a later one and says so. Slots
-  reserved are those that callers still hold, and packets and slots together stay within the limit, or
-  one above it if a packet was ever sent without a slot.
+  sent without a slot took its place, or the stream gave up on it or a later one and says so. An
+  acknowledgement takes every packet it covers at once, and the packets
+  stay in the order of their numbers, which is how a NACK finds them. Slots reserved are those that
+  callers still hold, and packets and slots together stay within the limit, or one above it if a packet
+  was ever sent without a slot.
 
 ### The small wire formats
 
@@ -119,8 +121,7 @@ sequence numbers. None from `SEQUENCE_END` on, 65 below `u64::MAX`, is taken in 
   about `SharedHopReplayWindow`, which uses atomics.
 - Of reliable streams: when a packet is sent again, the congestion window, and the marks on a packet
   that decide both. That what `on_receive` took in is delivered, and that the caller does not take in
-  what it has no room for. That what a peer says it has is true. That an acknowledged packet leaves at once if it is behind 32 others
-  that are not acknowledged.
+  what it has no room for. That what a peer says it has is true.
 - That a relay calls `forward`, or that a caller asks `validate`: `from_bytes` does not look at the
   version, the lengths or the flags.
 - `PacketFlags` but for its byte, and which error is given.
@@ -155,7 +156,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 158 broken versions, each of which has to be refused
+    ./mutants.sh                   # 159 broken versions, each of which has to be refused
 
 ## When you change the code
 

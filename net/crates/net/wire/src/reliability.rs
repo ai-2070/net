@@ -1016,6 +1016,12 @@ impl ReliableStream {
     /// until [`Self::soonest_repair`].
     const REORDER_PACKETS: u64 = 3;
 
+    /// How many packets may be suspects at once, about two NACKs' worth. With
+    /// more missing than that they are taken for lost. The list is gone
+    /// through for every NACK and acknowledgement, so a peer must not be able
+    /// to make it as long as the window.
+    const MAX_SUSPECTS: usize = 128;
+
     /// How soon after a packet was reported missing an acknowledgement of it
     /// can be that of its resend: the shortest round trip of the path. One
     /// that comes sooner is of the packet as first sent, which was therefore
@@ -1101,7 +1107,14 @@ impl ReliableStream {
         if !self.share.has_lost() {
             return out;
         }
-        for (index, unacked) in self.window.packets_mut().0.enumerate() {
+        // Without room only the oldest can go. Do not look for the others: a
+        // peer that never makes room can send NACKs all the same.
+        let most = if self.share.may_resend() {
+            usize::MAX
+        } else {
+            1
+        };
+        for (index, unacked) in self.window.packets_mut().0.enumerate().take(most) {
             if !unacked.lost {
                 continue;
             }
@@ -1110,6 +1123,9 @@ impl ReliableStream {
             }
             unacked.sent_again(now);
             out.push(Arc::clone(&unacked.descriptor));
+            if !self.share.has_lost() {
+                break;
+            }
         }
         out
     }
@@ -1399,20 +1415,11 @@ impl ReliabilityMode for ReliableStream {
         let mut newest_lost = None;
         let mut lost = 0;
 
-        // Where the packets that it can name are, by their distance from the
-        // first: found in one pass, since a search for each of up to 65 made a
-        // NACK cost 65 passes. A peer can put hundreds in a packet, and keep
-        // the window full by not acknowledging.
-        let mut places = [None; 65];
-        for (at, unacked) in self.window.packets().iter().enumerate() {
-            let place = unacked
-                .seq()
-                .checked_sub(nack.next_expected)
-                .and_then(|distance| places.get_mut(usize::try_from(distance).ok()?));
-            if let Some(place) = place {
-                place.get_or_insert(at);
-            }
-        }
+        // The packets that it can name are next to each other, as the window
+        // is in order. So its cost does not depend on how full the window is:
+        // a peer can put hundreds of NACKs in a packet, and keep the window
+        // full by not acknowledging.
+        let mut at = self.window.first_from(nack.next_expected);
 
         // Find packets to retransmit based on NACK. Return the
         // pre-encryption descriptors so the caller can rebuild
@@ -1438,11 +1445,16 @@ impl ReliabilityMode for ReliableStream {
                 self.protocol_anomalies = self.protocol_anomalies.saturating_add(1);
                 continue;
             }
-            let Some(at) = places[(missing_seq - nack.next_expected) as usize] else {
-                continue;
-            };
+            while self
+                .window
+                .packets()
+                .get(at)
+                .is_some_and(|p| p.seq() < missing_seq)
+            {
+                at += 1;
+            }
             let (mut packets, sacked) = self.window.packets_mut();
-            if let Some(unacked) = packets.nth(at) {
+            if let Some(unacked) = packets.nth(at).filter(|p| p.seq() == missing_seq) {
                 let since_sent = now.duration_since(unacked.sent_at);
                 let was_resent = unacked.first_sent_at.is_some();
                 // A packet that never gets through, while the reports of it
@@ -1460,7 +1472,10 @@ impl ReliabilityMode for ReliableStream {
                     self.share.lose(unacked.bytes);
                     let behind = received_above(missing_seq, sacked)
                         .max(shown_received_above(missing_seq, nack));
-                    if was_resent || behind >= Self::REORDER_PACKETS {
+                    if was_resent
+                        || behind >= Self::REORDER_PACKETS
+                        || self.suspects.len() >= Self::MAX_SUSPECTS
+                    {
                         lost += unacked.bytes;
                         newest_lost = newest_lost.max(Some(unacked.sent_at));
                     } else {
@@ -1596,9 +1611,11 @@ impl ReliabilityMode for ReliableStream {
     fn resume_send(&mut self) {
         // What is still pending was sent before the reset, so the receiver
         // drops it: give its bytes back to the path and forget it.
-        let bytes = self.window.packets().iter().map(|p| p.bytes).sum();
+        let packets = self.window.packets().iter();
+        let bytes = packets.clone().map(|p| p.bytes).sum();
+        let lost = packets.filter(|p| p.lost).map(|p| p.bytes).sum();
         self.window.forget_sent();
-        self.share.forget(bytes, 0);
+        self.share.forget(bytes, lost);
         self.failed = false;
         self.send_abandoned = false;
         self.recover = None;
@@ -1626,8 +1643,8 @@ impl ReliabilityMode for ReliableStream {
 
     fn on_ack(&mut self, ack_seq: u64) {
         // Pop-front fast path (PERF_AUDIT §3.4): the retransmit
-        // window is seq-ordered by insertion (`on_send` pushes to
-        // back) so the acked prefix lives at the head. Pre-fix
+        // window is seq-ordered, so the acked prefix lives at the
+        // head. Pre-fix
         // this was a full `pending.retain(|u| u.seq() >= ack_seq)`
         // — O(retransmit_window) per ACK, and on a busy bulk
         // stream the window can grow to MAX_RETRANSMIT_WINDOW
@@ -1653,8 +1670,8 @@ impl ReliabilityMode for ReliableStream {
     }
 
     fn on_ack_ranges(&mut self, ack_seq: u64, ranges: &[(u64, u64)]) {
-        // Cumulative prune first — pop-front fast path + straggler
-        // sweep + RTT sample + window growth + fast-recovery exit.
+        // Cumulative prune first — pop-front fast path + RTT
+        // sample + window growth + fast-recovery exit.
         self.on_ack(ack_seq);
         if ranges.is_empty() {
             return;
@@ -1667,10 +1684,10 @@ impl ReliabilityMode for ReliableStream {
         // applied. After the first SACK prunes the window down to only
         // the genuinely-missing packets, `pending` is O(lost), so a
         // repeated SACK's `retain` is already cheap; and skipping it
-        // would leave a concurrently-registered in-range straggler
-        // (see the `on_ack` straggler sweep) in `pending` for a
-        // spurious later retransmit — trading the feature's core
-        // no-RTO-flood guarantee for a scan that is no longer hot.
+        // would leave a packet in range that was registered after the
+        // last one in `pending` for a spurious later retransmit —
+        // trading the feature's core no-RTO-flood guarantee for a scan
+        // that is no longer hot.
         self.window.set_sacked(ranges);
         // Remove SACKed packets outright — no mark-and-skip. A
         // positive SACK means the receiver HAS them: they leave
@@ -2662,144 +2679,63 @@ mod tests {
         assert_eq!(remaining_seqs, vec![6, 7, 8, 9]);
     }
 
-    /// PERF_AUDIT §3.4 — the straggler tail sweep must handle an
-    /// out-of-order packet whose seq is below `ack_seq` but ended
-    /// up behind a newer packet in the deque (the realistic
-    /// concurrent-`send_on_stream` race the audit calls out). The
-    /// sweep is bounded; this test fits comfortably inside the
-    /// 32-element look-ahead.
+    /// Two senders on one stream can register their packets in another order
+    /// than that of the numbers they were given. The window is in order all
+    /// the same, so an acknowledgement takes exactly what it covers.
     #[test]
-    fn on_ack_picks_up_straggler_behind_newer_packet() {
+    fn on_ack_picks_up_a_packet_registered_behind_newer_ones() {
         let mut mode = ReliableStream::new();
-        // Insert in deliberately-out-of-order shape: seqs 0..=4 in
-        // order, then seq 7, then seq 5 (the straggler), then seq 6
-        // (newer-ordered).
-        for i in 0..=4u64 {
+        for i in [0, 1, 2, 3, 4, 7, 5, 6u64] {
             mode.on_send(descriptor(i, Bytes::from(format!("p{i}"))));
         }
-        mode.on_send(descriptor(7, Bytes::from_static(b"p7")));
-        mode.on_send(descriptor(5, Bytes::from_static(b"p5"))); // straggler
-        mode.on_send(descriptor(6, Bytes::from_static(b"p6")));
         assert_eq!(mode.window.packets().len(), 8);
-        // Ack through seq 6 (exclusive). Front drains 0..=4
-        // (5 entries). Then the deque holds [7, 5, 6]; the straggler
-        // sweep should pick up seq 5 (and seq 6 if its seq < ack_seq;
-        // here 6 < 6 is false, so it stays).
         mode.on_ack(6);
         let remaining_seqs: Vec<u64> = mode.window.packets().iter().map(|u| u.seq()).collect();
-        assert_eq!(remaining_seqs, vec![7, 6]);
+        assert_eq!(remaining_seqs, vec![6, 7]);
     }
 
-    /// PERF_AUDIT §3.4 — a straggler displaced beyond the
-    /// 32-element look-ahead is MISSED by the ACK that covers it
-    /// (the bounded sweep is the whole point), but must self-heal:
-    /// once the newer packets ahead of it are acked and drained by
-    /// the pop-front fast path, the straggler migrates into the
-    /// look-ahead window and the next ACK sweeps it. The transient
-    /// cost is at most one spurious RTO retransmit; what this test
-    /// guards against is the *permanent* leak (straggler pinned in
-    /// `pending` forever → repeated spurious retransmits and an
-    /// eventual false `failed` via max_retries exhaustion).
+    /// However many packets were registered before it. Behind more than 32
+    /// such a packet used to outlive its acknowledgement, and was sent again.
     #[test]
-    fn on_ack_straggler_beyond_lookahead_self_heals_on_later_ack() {
-        // Window sized above the 41 tracked packets so the on_send
-        // eviction path (max_pending) stays out of the picture.
-        let mut mode = ReliableStream::with_settings(Duration::from_millis(50), 100, 3);
-        // 40 newer packets first (seqs 1..=40), then the straggler
-        // (seq 0) at index 40 — past the 32-element look-ahead.
-        for i in 1..=40u64 {
-            mode.on_send(descriptor(i, Bytes::from(format!("p{i}"))));
-        }
-        mode.on_send(descriptor(0, Bytes::from_static(b"straggler")));
-        assert_eq!(mode.window.packets().len(), 41);
-
-        // ACK covering only the straggler (ack_seq = 1 → seq 0 is
-        // acked). Front is seq 1 (>= 1, no pop); the sweep stops at
-        // index 31; seq 0 sits at index 40 — missed, still pending.
-        mode.on_ack(1);
-        assert_eq!(
-            mode.window.packets().len(),
-            41,
-            "straggler beyond the look-ahead is expected to survive this ACK"
-        );
-
-        // ACK covering everything: pop-front drains seqs 1..=40,
-        // which moves the straggler to index 0 — well inside the
-        // look-ahead — and the sweep collects it.
-        mode.on_ack(41);
-        assert!(
-            mode.window.packets().is_empty(),
-            "straggler must be swept once the packets ahead of it drain: {:?}",
-            mode.window
-                .packets()
-                .iter()
-                .map(|u| u.seq())
-                .collect::<Vec<_>>()
-        );
-    }
-
-    /// The worst-case cost of the bounded look-ahead, pinned: a
-    /// cumulatively-acked straggler stranded beyond the 32-element
-    /// sweep CAN be spuriously retransmitted by the RTO while it
-    /// waits for the packets ahead of it to drain — but the
-    /// spuriousness is bounded (the retransmit is a duplicate the
-    /// receiver's replay window absorbs), the stream must never
-    /// reach the failed state because of it, and any later
-    /// cumulative ack covering it reclaims it through the pop-front
-    /// prefix walk (an acked packet cannot outlive a covering
-    /// cumulative ack). Regression guard for the "stranded acked
-    /// packet → spurious retransmit / failed-state" hazard of the
-    /// §3.4 bounded sweep.
-    #[test]
-    fn straggler_spurious_retransmit_is_bounded_and_never_fails_stream() {
+    fn an_acknowledged_packet_is_not_resent_however_late_it_was_registered() {
         let rto = Duration::from_millis(5);
         let mut s = ReliableStream::with_settings(rto, 100, 3);
-        // 40 newer packets, then the straggler (seq 0) at index 40
-        // — past the 32-element look-ahead.
-        for i in 1..=40u64 {
+        for i in (1..=40u64).chain([0]) {
             s.on_send(descriptor(i, Bytes::from(format!("p{i}"))));
         }
-        s.on_send(descriptor(0, Bytes::from_static(b"straggler")));
-
-        // Cumulative ack covering ONLY the straggler: front is seq 1
-        // (>= 1, no pop), the sweep stops at index 31 — seq 0 stays
-        // pending even though the peer has it.
         s.on_ack(1);
-        assert_eq!(
-            s.window.packets().len(),
-            41,
-            "straggler stranded past the sweep"
-        );
-
-        // RTO elapses: the stranded-but-acked straggler is among the
-        // retransmits (the bounded cost the look-ahead trades for
-        // O(window) ack scans). Retries remain (< max), so the
-        // stream must NOT flag failed.
+        assert_eq!(s.window.packets().len(), 40);
         std::thread::sleep(rto * 2);
-        let resent = s.get_timed_out();
-        assert!(
-            resent.iter().any(|d| d.seq == 0),
-            "stranded acked straggler is spuriously retransmitted once"
-        );
-        assert!(
-            !s.take_failed(),
-            "a spurious straggler retransmit must not fail the stream"
-        );
+        assert!(s.get_timed_out().iter().all(|d| d.seq != 0));
 
-        // Later cumulative ack covering everything: the pop-front
-        // prefix walk drains seqs 1..=40 AND then seq 0 (0 < 41) —
-        // the acked straggler cannot survive a covering ack.
-        s.on_ack(41);
-        assert!(
-            s.window.packets().is_empty(),
-            "covering cumulative ack reclaims the straggler: {:?}",
-            s.window
-                .packets()
-                .iter()
-                .map(|u| u.seq())
-                .collect::<Vec<_>>()
-        );
-        assert!(!s.take_failed(), "stream healthy after recovery");
+        // And a NACK finds one that was registered late.
+        let mut s = ReliableStream::with_settings(rto, 100, 3);
+        for i in (1..=40u64).chain([0]) {
+            s.on_send(descriptor(i, Bytes::from(format!("p{i}"))));
+        }
+        let resent = s.on_nack(&NackPayload {
+            next_expected: 0,
+            missing_bitmap: 0b10,
+        });
+        assert_eq!(resent.iter().map(|d| d.seq).collect::<Vec<_>>(), [0, 2]);
+    }
+
+    /// Acknowledgements that arrive between the admission of packets and their
+    /// registration, which is in another order: none of them is lost.
+    #[test]
+    fn an_acknowledgement_that_beats_the_registration_counts() {
+        let mut s = ReliableStream::new();
+        assert_eq!(s.try_reserve(6), ReserveOutcome::Reserved);
+        // 0 to 5 are handed out. 0, 1 and 4 have arrived.
+        s.register_reserved(descriptor(1, Bytes::new()), 0);
+        s.on_ack_ranges(2, &[(4, 5)]);
+        for seq in [5, 4, 0, 3, 2] {
+            s.register_reserved(descriptor(seq, Bytes::new()), 0);
+        }
+        let left: Vec<u64> = s.window.packets().iter().map(|u| u.seq()).collect();
+        assert_eq!(left, [2, 3, 5]);
+        s.on_ack(6);
+        assert!(!s.has_outstanding());
     }
 
     /// The end of the sequence numbers, on the receiving side (finding 15): the
@@ -2845,6 +2781,50 @@ mod tests {
             assert_eq!(named, (next_expected..=last).collect::<Vec<_>>());
             assert!(ReliableStream::new().on_nack(&nack).is_empty());
         }
+    }
+
+    /// What a peer can make one NACK cost does not grow with the window
+    /// (finding 13). Counted in suspects, the one list a NACK goes through.
+    #[test]
+    fn a_peer_cannot_make_the_list_of_suspects_long() {
+        let mut s = ReliableStream::with_settings(Duration::from_secs(9), 2048, 7);
+        for seq in 0..2048 {
+            s.on_send(descriptor(seq, Bytes::new()));
+        }
+        // From the back, so that no NACK shows an earlier suspect to have arrived.
+        for next_expected in (0..32).rev().map(|i| i * 64) {
+            s.on_nack(&NackPayload {
+                next_expected,
+                missing_bitmap: u64::MAX,
+            });
+        }
+        assert_eq!(s.suspects.len(), ReliableStream::MAX_SUSPECTS);
+        assert!(s
+            .window
+            .packets()
+            .iter()
+            .all(|p| p.lost || p.first_sent_at.is_some()));
+    }
+
+    /// A stream that goes on after a reset has nothing lost: with bytes that
+    /// still counted, every NACK would look through the window for them, and the
+    /// session would resend without regard to its congestion window.
+    #[test]
+    fn a_resumed_stream_has_nothing_lost() {
+        let mut s = ReliableStream::with_settings(Duration::from_secs(9), 400, 7);
+        for seq in 0..400 {
+            s.on_send(descriptor(seq, Bytes::from(vec![0u8; 1000])));
+        }
+        for next_expected in (0..6).map(|i| i * 65) {
+            s.on_nack(&NackPayload {
+                next_expected,
+                missing_bitmap: u64::MAX,
+            });
+        }
+        assert!(s.share.has_lost(), "most wait for room");
+        s.abandon_send();
+        s.resume_send();
+        assert!(!s.has_pending() && !s.share.has_lost());
     }
 
     #[test]
