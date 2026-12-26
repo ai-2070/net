@@ -10,13 +10,14 @@ JOBS=${JOBS:-3}
 # name | file | sed expression
 mutations() {
   cat <<'LIST'
-stale-fact-applies|floor_rules|/fn advance(&mut self, minimum_generation/,/^    }$/s/if revision > self.revision {/if true {/
+older-subtree-fact-lowers-watermark|floor_rules|/fn advance(&mut self, minimum_generation/,/^    }$/s/if revision > self.revision {/if true {/
 equal-revision-applies|floor_rules|s/if revision > self.revision {/if revision >= self.revision {/
 watermark-stays|floor_rules|s/self.revision = revision;/{}/
-floor-goes-down|floor_rules|s/if minimum_generation > self.minimum_generation {/if minimum_generation != self.minimum_generation {/
+floor-goes-down|floor_rules|s/let changed = minimum_generation > self/let changed = minimum_generation != self/
 first-floor-unreported|floor_rules|s/changed: minimum_generation > 0,/changed: false,/
 unnamed-right-raised|floor_rules|s/if named\[i\] && minimum_generation > generations\[i\] {/if minimum_generation > generations[i] {/
 right-goes-down|floor_rules|s/if named\[i\] && minimum_generation > generations\[i\] {/if named[i] {/
+overtaken-floor-dropped|floor_rules|s/let changed = minimum_generation > self/let changed = revision > self.revision \&\& minimum_generation > self/
 overtaken-removal-dropped|floor_rules|s/let changed = raise(&mut self.generations/let changed = revision > self.revision \&\& raise(\&mut self.generations/
 overtaken-removal-not-logged|floor_rules|s/let mut accepted = changed;/let mut accepted = false;/
 older-fact-lowers-watermark|floor_rules|/let mut accepted = changed;/,/^    }$/s/if revision > self.revision {/if changed || revision > self.revision {/
@@ -44,10 +45,10 @@ durable-though-pending|floor_queue|s/self.pending.is_empty() && !self.lost/!self
 all-pending-cleared|floor_queue|s/self.pending = self.pending.split_off(written);/self.pending = Vec::new();/
 landed-not-counted|floor_queue|s/self.logged = logged;/{}/
 log-over-its-cap|floor_queue|s/self.logged + self.pending.len() < MAX_LOGGED_FLOORS/self.logged + self.pending.len() <= MAX_LOGGED_FLOORS/
-theorem-any-order|floors|s/, cumulative(a), cumulative(b), / , /
-theorem-any-order-of-a-subtree|floors|/fn any_order_removes_the_same_rights/,/ensures/s/ n is Subject,//
-theorem-floor-met-refuses|floors|/fn a_floor_that_arrived_refuses/,/ensures/s/ q.one_hop || q.leaf.generation < facts\[x\].generation,//
-theorem-other-names|floors|s/requires forall|n: Name| #.trigger. of(a, n) == of(b, n)$/requires a.len() == b.len()/
+theorem-any-order|floors|/fn any_order_revokes_the_same/,/ensures/s/ <==> b.contains(f)/ ==> b.contains(f)/
+theorem-same-epochs|floors|/fn any_order_revokes_the_same/,/refused_by/s/run(a).floors == Registry::empty().run(b).floors/run(a) == Registry::empty().run(b)/
+theorem-subtree-floor-met-refuses|floors|/fn a_subtree_floor_that_arrived_refuses/,/ensures/s/ c.generation < facts\[x\].generation,//
+theorem-floor-met-refuses|floors|/fn a_subject_floor_that_arrived_refuses/,/ensures/s/ q.one_hop || q.leaf.generation < facts\[x\].generation,//
 theorem-log-without-order|floors|s/{ log.push(f) } else { log }/{ seq![f] + log } else { log }/
 theorem-one-reading|grants|s/0 <= a < b < calls.len() && i < b ==> ((/0 <= a < b < calls.len() \&\& i < a ==> ((/
 theorem-any-clock|grants|s/ ==> y <= t + GRACE_SECS),/ ==> y <= t + GRACE_SECS + 3),/

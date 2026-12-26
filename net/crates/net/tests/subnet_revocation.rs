@@ -2,7 +2,7 @@
 //! revocation floors.
 //!
 //! Floors are root-signed, scoped to an authority-qualified subtree,
-//! and monotonic per `(scope, topology_epoch)` by revision. A child
+//! and monotonic per `(scope, topology_epoch)`, in any order. A child
 //! floor invalidates child-scoped credentials without touching the
 //! structurally dominant parent-scoped grant; a parent floor covers
 //! the subtree. Accepting a state-changing floor advances the
@@ -332,8 +332,7 @@ fn unauthorized_or_forged_floors_change_no_state() {
 /// invalidates every compiled context under the authority. A floor
 /// with `minimum_generation` 0 revokes nothing by definition, so
 /// accepting one — including the first for a never-seen key — must
-/// not charge that authority-wide cost. It is still stored: its
-/// revision anchors the stream's monotonicity.
+/// not charge that authority-wide cost. It is still stored.
 #[test]
 fn a_floor_that_revokes_nothing_is_stored_without_costing_the_epoch() {
     let root = kp(1);
@@ -358,15 +357,14 @@ fn a_floor_that_revokes_nothing_is_stored_without_costing_the_epoch() {
     }
     assert_eq!(reg.auth_epoch(root.entity_id()), 0);
 
-    // The stored revision still anchors monotonicity: a materially
-    // restrictive floor must arrive with a newer revision, and only
-    // that one advances the epoch.
+    // Nor does a placeholder at a newer revision stand in the way of a
+    // materially restrictive floor, which advances the epoch once.
     assert!(!reg
-        .apply(&floor(&root, &[3, 7], 5, 1), &cfg)
-        .expect("stale revision refused"));
+        .apply(&floor(&root, &[3, 7], 0, 2), &cfg)
+        .expect("a zero floor is accepted"));
     assert_eq!(reg.auth_epoch(root.entity_id()), 0);
     assert!(reg
-        .apply(&floor(&root, &[3, 7], 5, 2), &cfg)
+        .apply(&floor(&root, &[3, 7], 5, 1), &cfg)
         .expect("apply"));
     assert_eq!(reg.max_floor(root.entity_id(), 0, scope), 5);
     assert_eq!(reg.auth_epoch(root.entity_id()), 1);

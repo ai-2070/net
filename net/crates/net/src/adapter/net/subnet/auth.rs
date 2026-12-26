@@ -737,6 +737,10 @@ impl SubnetIssuerGrant {
 /// credential whose scope lies under `scope` and whose `generation`
 /// is below `minimum_generation` is dead. A child floor does not
 /// revoke a structurally dominant parent-scoped grant.
+///
+/// Of the floors of one `(scope, topology_epoch)` the highest
+/// `minimum_generation` holds, whatever their revisions and whichever
+/// arrived first. No later floor lowers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubnetRevocationFloor {
     /// Wire version; only `1` decodes.
@@ -750,7 +754,9 @@ pub struct SubnetRevocationFloor {
     pub issuer: EntityId,
     /// Grants below this generation (within scope) are revoked.
     pub minimum_generation: u32,
-    /// Per-`(scope, epoch)` ordering revision; replay/reorder safe.
+    /// The issuer's count of its floors for `(scope, topology_epoch)`. A
+    /// verifier keeps the highest it has seen; it decides nothing that is
+    /// enforced.
     pub revision: u64,
     /// Advisory issue timestamp (unix seconds).
     pub issued_at: u64,
@@ -1070,10 +1076,10 @@ fn named_rights(rights: SubnetRights) -> [bool; 3] {
 
 /// Per-authority floor state + the `subnet_auth_epoch` counter.
 ///
-/// Subtree floors are keyed `(authority, topology_epoch, scope path)` and
-/// applied monotonically by `revision`; subject floors are keyed by the
-/// subject too and add up in any order (a replayed or reordered floor can
-/// never roll either backward). Accepting a subtree floor that changes
+/// Subtree floors are keyed `(authority, topology_epoch, scope path)`,
+/// subject floors by the subject too. Both add up in any order: what is
+/// held is the highest generation asked for, so a replayed or reordered
+/// floor can never roll it backward. Accepting a subtree floor that changes
 /// ENFORCEABLE state increments the authority's auth epoch; compiled
 /// session contexts pin the epoch they verified against and fail one
 /// integer comparison when it moves (S3), keeping revocation out of
@@ -1114,9 +1120,10 @@ impl SubnetFloorRegistry {
     /// authority must equal the config's, and its issuer must be a
     /// configured root. Returns `Ok(true)` iff the floor changed
     /// *enforceable* state — and the auth epoch advanced with it.
-    /// Stale revisions are `Ok(false)` no-ops — replay/reorder can never
-    /// roll backward. A newer non-raising floor is also `Ok(false)`, but
-    /// it still advances the revision watermark; see
+    /// That is whether it raised the generation held, which a floor older
+    /// than one already held can do too. A floor that raises nothing is
+    /// `Ok(false)` — replay/reorder can never roll backward — but a newer
+    /// one still advances the revision watermark; see
     /// [`Self::apply_tracked`].
     ///
     /// The epoch advance is the expensive half of acceptance: the
@@ -1127,8 +1134,7 @@ impl SubnetFloorRegistry {
     /// challenge. That blast radius is the designed cost of a real
     /// revocation, so it is charged only for one: a floor with
     /// `minimum_generation` `0` — revoking nothing, by definition —
-    /// is stored (its revision still anchors the stream's
-    /// monotonicity) but returns `Ok(false)` and leaves the epoch
+    /// is stored but returns `Ok(false)` and leaves the epoch
     /// alone. A provisioning run that lays down one placeholder
     /// floor per scope therefore churns nobody.
     ///
@@ -1147,9 +1153,7 @@ impl SubnetFloorRegistry {
 
     /// [`Self::apply`], reporting acceptance and enforceable change
     /// separately ([`FloorAcceptance`]). A newer revision that raises
-    /// nothing still advances the key's revision watermark (SUBNET-07):
-    /// the stream is ordered by revision, so once revision `r` is held an
-    /// older signed fact is stale whatever generation it carries.
+    /// nothing still advances the key's revision watermark (SUBNET-07).
     ///
     /// The floor is raised BEFORE the auth epoch advances. Verification
     /// captures the epoch before reading floors, and that pairing is what
@@ -3245,8 +3249,9 @@ mod floor_coherence_tests {
     }
 
     /// SUBNET-07: a newer subtree revision that raises nothing still
-    /// advances the watermark, so an older signed fact is stale after it
-    /// — in memory, and (through `FloorAcceptance::accepted`) durably.
+    /// advances the watermark — in memory, and (through
+    /// `FloorAcceptance::accepted`) durably. An older signed fact after it
+    /// counts only if it raises the generation.
     #[test]
     fn a_non_raising_subtree_revision_is_a_retained_watermark() {
         let registry = SubnetFloorRegistry::new();
@@ -3276,16 +3281,26 @@ mod floor_coherence_tests {
             "and costs no epoch advance"
         );
 
-        let a = registry.apply_tracked(&floor(&[3], 9, 6), &config).unwrap();
+        let a = registry.apply_tracked(&floor(&[3], 2, 6), &config).unwrap();
         assert_eq!(
             a,
             FloorAcceptance::default(),
-            "revision 6 is older than the held watermark 7: stale"
+            "revision 6 is older than the held watermark 7 and raises nothing"
+        );
+        let a = registry.apply_tracked(&floor(&[3], 9, 6), &config).unwrap();
+        assert_eq!(
+            a,
+            FloorAcceptance {
+                accepted: true,
+                changed: true
+            },
+            "revision 6 is older than the held watermark 7 and still revokes"
         );
         assert_eq!(
             registry.max_floor(&config.authority, 0, TopologySubnetId::new(&[3])),
-            2
+            9
         );
+        assert_eq!(registry.auth_epoch(&config.authority), epoch + 1);
 
         // A placeholder (generation 0) floor on a new key is accepted
         // state even though it changes nothing enforceable.

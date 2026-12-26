@@ -15,15 +15,15 @@ use vstd::prelude::*;
 ///
 /// Two different facts, deliberately not one boolean: a fact can
 /// advance its key's revision WATERMARK without raising any
-/// enforceable generation. That watermark is still state — it is what
-/// makes an older signed fact stale — so it must be durably retained
-/// even though it revokes nothing and costs no invalidation.
+/// enforceable generation. That watermark is still state — a readback
+/// attests it — so it must be durably retained even though it revokes
+/// nothing and costs no invalidation.
 #[cfg_attr(verus_only, verus_verify(external_derive))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FloorAcceptance {
     /// The fact changed what the registry holds: it created its key,
     /// advanced the key's revision watermark, or raised a generation (an
-    /// older subject floor can do that alone). Everything accepted must be
+    /// older floor can do that alone). Everything accepted must be
     /// durably logged for a restart to reproduce the registry.
     pub accepted: bool,
     /// Enforceable state changed (some generation rose), so live
@@ -63,25 +63,27 @@ impl FloorEntry {
         )
     }
 
-    /// The watermark advances on every newer revision; the generation
-    /// only ever rises. A stale or equal revision changes nothing.
+    /// Raise the generation, whatever the revision: a floor revokes what
+    /// it says from its arrival on, also if a newer one that asks for less
+    /// overtook it. The entry is the highest generation asked for and the
+    /// highest revision seen, in any order. A fact that raises neither is
+    /// a repeat, or has nothing to add.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
-            r.accepted == (revision > old(self).revision),
-            r.changed == (r.accepted && minimum_generation > old(self).minimum_generation),
-            final(self).revision == if r.accepted { revision } else { old(self).revision },
+            r.accepted == (r.changed || revision > old(self).revision),
+            r.changed == (minimum_generation > old(self).minimum_generation),
+            final(self).revision == if revision > old(self).revision { revision } else { old(self).revision },
             final(self).minimum_generation == if r.changed { minimum_generation } else { old(self).minimum_generation },
     ))]
     pub(super) fn advance(&mut self, minimum_generation: u32, revision: u64) -> FloorAcceptance {
-        let mut accepted = false;
-        let mut changed = false;
+        let changed = minimum_generation > self.minimum_generation;
+        if changed {
+            self.minimum_generation = minimum_generation;
+        }
+        let mut accepted = changed;
         if revision > self.revision {
             self.revision = revision;
             accepted = true;
-            if minimum_generation > self.minimum_generation {
-                self.minimum_generation = minimum_generation;
-                changed = true;
-            }
         }
         FloorAcceptance { accepted, changed }
     }
@@ -154,12 +156,9 @@ impl SubjectFloorEntry {
         )
     }
 
-    /// Raise each right `named`, whatever the revision. A fact names only
-    /// the rights it removes and says nothing of the others, so a newer
-    /// one never stands for an older one that it overtook: that one still
-    /// applies when it arrives. The entry is the highest generation asked
-    /// for each right and the highest revision seen, in any order. A fact
-    /// that raises neither is a repeat, or has nothing to add.
+    /// [`FloorEntry::advance`] for each right `named`. A fact says nothing
+    /// of the rights it does not name, so a newer one never stands for an
+    /// older one that it overtook.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
             r.accepted == (r.changed || revision > old(self).revision),

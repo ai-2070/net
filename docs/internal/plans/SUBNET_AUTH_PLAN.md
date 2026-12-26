@@ -719,7 +719,11 @@ affecting chassis or a structurally dominant vehicle-root grant. A floor at
 `Vehicle B/vehicle` covers every grant scoped to that vehicle's internal
 subtree. It has no effect on Vehicle B's `OrgMembershipCert`.
 
-Floor application is monotonic by `(scope, topology_epoch)`. Credential
+Floor application is monotonic by `(scope, topology_epoch)`: the highest
+`minimum_generation` holds, whatever the revisions and the order of arrival.
+(Changed 2026-12-26. Until then a floor applied only with a strictly higher
+revision, so one overtaken by a newer floor that asked for less was dropped.)
+Credential
 revocation and control-fact ordering are not the same counter. A verifier may
 accept an older grant until it receives a newer floor or the grant expires;
 this bounded-stale contract is explicit.

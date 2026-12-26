@@ -8,13 +8,16 @@ full per-release story for the whole system lives in the release notes; this
 is the subset that reaches this binary's command surface — flags, exit codes,
 and output shape.
 
-## Unreleased — subject floors add up
+## Unreleased — floors add up in any order
 
 - `subnet remove` and `issue-control-fact subject-floor`: removals of
   different rights of one subject take effect in whatever order they reach a
   verifier. One with a lower `--revision` than a verifier already holds used
   to be ignored there, and its rights stayed usable; `subnet remove` reported
   that as `not_applied`.
+- `issue-control-fact revocation-floor`: the same for a subtree. The highest
+  `--minimum-generation` that reached a verifier holds there, also when it
+  has a lower `--revision` than one that asked for less.
 
 ## Unreleased — capability announcements as signed parts
 

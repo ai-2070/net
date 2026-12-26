@@ -1375,8 +1375,9 @@ pub struct FactCommonArgs {
     #[arg(long = "topology-epoch")]
     pub topology_epoch: u32,
 
-    /// Monotonic revision within `(scope, fact kind)`. For a subject
-    /// floor, a count per subject: such floors add up in any order.
+    /// Monotonic revision within `(scope, fact kind)`, per subject for a
+    /// subject floor. For floors of either kind only a count: they add up
+    /// in any order, and no later one lowers an earlier one.
     #[arg(long)]
     pub revision: u64,
 
@@ -1447,7 +1448,8 @@ pub struct FactFloorArgs {
     pub common: FactCommonArgs,
 
     /// Grants scoped to this subtree with generation BELOW this value
-    /// are revoked, monotonically.
+    /// are revoked. The highest value ever signed for the scope holds,
+    /// whatever the revisions.
     #[arg(long = "minimum-generation")]
     pub minimum_generation: u32,
 }

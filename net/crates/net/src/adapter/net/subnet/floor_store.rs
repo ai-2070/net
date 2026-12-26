@@ -7,17 +7,17 @@
 //! or not that raised a generation (SUBNET-07) — in acceptance order, as
 //! the exact signed wire bytes. Replaying the log in that order through
 //! the same root-anchored verifiers reproduces the registry exactly —
-//! per-right subject generations set by different facts, and the revision
-//! watermarks that make older subtree floors stale.
+//! per-right subject generations set by different facts, the revision
+//! watermarks, and how often each auth epoch advanced.
 //!
 //! # One owner for acceptance order and durable order (SUBNET-03)
 //!
 //! [`SubnetFloorStore::commit`] runs the registry acceptance and queues
 //! the fact for the log under ONE lock, and the queue is only ever written
-//! front to back. Were they independent, two concurrent facts could be
-//! accepted in one order and logged in the other, and a replay would then
-//! reject the earlier-accepted subtree floor as stale — losing an
-//! acknowledged revocation on restart.
+//! front to back. So no fact is accepted without being queued, and a
+//! commit knows which write covers its own fact and all before it. The
+//! floors themselves add up in any order; only the count of auth-epoch
+//! advances depends on the order replayed.
 //!
 //! # The disk is never waited for while accepting
 //!

@@ -39,8 +39,8 @@ impl Fact {
             Some(h) => h,
         }
     }
-    /// A subtree floor needs a higher revision. A subject floor is taken in also if it raises something.
-    pub(crate) open spec fn accepted(self, held: Option<Floor>) -> bool { held matches Some(h) ==> self.revision > h.revision || self.name is Subject && self.raises(h.generations) }
+    /// It has a higher revision, or raises something.
+    pub(crate) open spec fn accepted(self, held: Option<Floor>) -> bool { held matches Some(h) ==> self.revision > h.revision || self.raises(h.generations) }
     pub(crate) open spec fn changes(self, held: Option<Floor>) -> bool {
         self.accepted(held) && self.raises(match held { Some(h) => h.generations, None => Seq::new(self.named.len(), |i: int| 0u32) })
     }
@@ -71,14 +71,6 @@ impl Registry {
     }
 }
 pub(crate) open spec fn all_wf(facts: Seq<Fact>) -> bool { forall|i: int| 0 <= i < facts.len() ==> (#[trigger] facts[i]).wf() }
-/// The facts of one name, in their order.
-pub(crate) open spec fn of(facts: Seq<Fact>, n: Name) -> Seq<Fact> decreases facts.len() {
-    if facts.len() == 0 { facts } else if facts.last().name == n { of(facts.drop_last(), n).push(facts.last()) } else { of(facts.drop_last(), n) }
-}
-/// One name's floor after `facts`, all taken to be about it.
-pub(crate) open spec fn run_one(held: Option<Floor>, facts: Seq<Fact>) -> Option<Floor> decreases facts.len() {
-    if facts.len() == 0 { held } else { Some(facts.last().on(run_one(held, facts.drop_last()))) }
-}
 
 // The rules that ship do what `Fact::on` says.
 
@@ -92,18 +84,17 @@ pub(crate) open spec fn subject_facts(n: Name, facts: Seq<([bool; 3], u32, u64)>
 }
 
 /// THEOREM. `FloorEntry::first` for the first fact `(generation, revision)` of a subtree and
-/// `FloorEntry::advance` for each later one leave the floor that `run_one` says, and report of each
+/// `FloorEntry::advance` for each later one leave the floor that `Registry` says, and report of each
 /// fact whether it was accepted and whether it changed a generation as `Fact` says.
 pub(crate) fn subtree_floor(facts: Vec<(u32, u64)>, n: Ghost<Name>) -> (r: Option<FloorEntry>)
-    requires n@ is Subtree
-    ensures (match r { Some(e) => Some(e.floor()), None => None::<Floor> }) == run_one(None, subtree_facts(n@, facts@))
+    ensures (match r { Some(e) => Some(e.floor()), None => None::<Floor> }) == Registry::empty().run(subtree_facts(n@, facts@)).held(n@)
 {
     let mut held: Option<FloorEntry> = None;
     let mut i = 0;
     let ghost all = subtree_facts(n@, facts@);
     while i < facts.len()
-        invariant i <= facts@.len(), all == subtree_facts(n@, facts@), n@ is Subtree,
-            (match held { Some(e) => Some(e.floor()), None => None::<Floor> }) == run_one(None, all.take(i as int)),
+        invariant i <= facts@.len(), all == subtree_facts(n@, facts@),
+            (match held { Some(e) => Some(e.floor()), None => None::<Floor> }) == Registry::empty().run(all.take(i as int)).held(n@),
         decreases facts@.len() - i
     {
         let (generation, revision) = facts[i];
@@ -116,6 +107,7 @@ pub(crate) fn subtree_floor(facts: Vec<(u32, u64)>, n: Ghost<Name>) -> (r: Optio
         proof {
             assert(all.take(i + 1).drop_last() =~= all.take(i as int)); assert(all.take(i + 1).last() == f);
             assert(f.named[0]);
+            if before is Some { assert(f.raises(before->0.generations) == (generation > before->0.generations[0])); }
             assert(e.floor().generations =~= f.on(before).generations);
             assert(said.accepted == f.accepted(before)); assert(said.changed == f.changes(before));
         }
@@ -128,15 +120,14 @@ pub(crate) fn subtree_floor(facts: Vec<(u32, u64)>, n: Ghost<Name>) -> (r: Optio
 
 /// THEOREM. The same for the floors of a subject, `SubjectFloorEntry::first` and `advance`.
 pub(crate) fn subject_floor(facts: Vec<([bool; 3], u32, u64)>, n: Ghost<Name>) -> (r: Option<SubjectFloorEntry>)
-    requires n@ is Subject
-    ensures (match r { Some(e) => Some(e.floor()), None => None::<Floor> }) == run_one(None, subject_facts(n@, facts@))
+    ensures (match r { Some(e) => Some(e.floor()), None => None::<Floor> }) == Registry::empty().run(subject_facts(n@, facts@)).held(n@)
 {
     let mut held: Option<SubjectFloorEntry> = None;
     let mut i = 0;
     let ghost all = subject_facts(n@, facts@);
     while i < facts.len()
-        invariant i <= facts@.len(), all == subject_facts(n@, facts@), n@ is Subject,
-            (match held { Some(e) => Some(e.floor()), None => None::<Floor> }) == run_one(None, all.take(i as int)),
+        invariant i <= facts@.len(), all == subject_facts(n@, facts@),
+            (match held { Some(e) => Some(e.floor()), None => None::<Floor> }) == Registry::empty().run(all.take(i as int)).held(n@),
         decreases facts@.len() - i
     {
         let (named, generation, revision) = facts[i];
@@ -259,15 +250,6 @@ pub(crate) proof fn replay_gives_the_same(r: Registry, facts: Seq<Fact>)
     }
 }
 
-proof fn only_its_own(r: Registry, facts: Seq<Fact>, n: Name)
-    ensures r.run(facts).held(n) == run_one(r.held(n), of(facts, n)) decreases facts.len()
-{
-    if facts.len() > 0 {
-        let (rest, f) = (facts.drop_last(), facts.last());
-        only_its_own(r, rest, n);
-        if f.name == n { assert(of(rest, n).push(f).drop_last() =~= of(rest, n)); assert(of(rest, n).push(f).last() == f); }
-    }
-}
 proof fn same_floors(x: Registry, y: Registry)
     requires forall|n: Name| #[trigger] x.held(n) == y.held(n) ensures x.floors == y.floors
 {
@@ -275,37 +257,6 @@ proof fn same_floors(x: Registry, y: Registry)
     assert forall|n: Name| #[trigger] x.floors.contains_key(n) implies x.floors[n] == y.floors[n] by { assert(x.held(n) == y.held(n)); }
     assert(x.floors =~= y.floors);
 }
-/// THEOREM. Which floors and watermarks a registry ends with depends only on the order of the facts
-/// that share a name, not on how the names are interleaved.
-pub(crate) proof fn only_the_order_within_a_name_matters(r: Registry, a: Seq<Fact>, b: Seq<Fact>)
-    requires forall|n: Name| #[trigger] of(a, n) == of(b, n)
-    ensures r.run(a).floors == r.run(b).floors
-{
-    assert forall|n: Name| #[trigger] r.run(a).held(n) == r.run(b).held(n) by { only_its_own(r, a, n); only_its_own(r, b, n); assert(of(a, n) == of(b, n)); }
-    same_floors(r.run(a), r.run(b));
-}
-/// THEOREM. For one subtree the order does matter: generation 5 at revision 1 and then 3 at revision
-/// 2 leave 5, the other way round they leave 3. So a log has to keep the order of acceptance.
-pub(crate) proof fn order_within_a_name_matters(n: Name)
-    requires n is Subtree
-    ensures ({
-        let five = Fact { name: n, named: seq![true], generation: 5, revision: 1 };
-        let three = Fact { name: n, named: seq![true], generation: 3, revision: 2 };
-        &&& Registry::empty().run(seq![five, three]).floors[n] == (Floor { revision: 2, generations: seq![5u32] })
-        &&& Registry::empty().run(seq![three, five]).floors[n] == (Floor { revision: 2, generations: seq![3u32] })
-    })
-{
-    let five = Fact { name: n, named: seq![true], generation: 5, revision: 1 };
-    let three = Fact { name: n, named: seq![true], generation: 3, revision: 2 };
-    let e = Registry::empty();
-    reveal_with_fuel(Registry::run, 3);
-    assert(seq![five, three].drop_last() =~= seq![five]); assert(seq![three, five].drop_last() =~= seq![three]);
-    assert(seq![five].drop_last() =~= Seq::<Fact>::empty()); assert(seq![three].drop_last() =~= Seq::<Fact>::empty());
-    assert(five.named[0] && three.named[0]);
-    assert(five.alone().generations =~= seq![5u32]); assert(three.alone().generations =~= seq![3u32]);
-    assert(three.on(Some(five.alone())).generations =~= seq![5u32]);
-}
-
 /// `h` is the sum of the facts about `n`: at least the generation and the revision that each of them
 /// asks for, and of each no more than some fact asks for. Without a fact about `n` there is no floor.
 pub(crate) open spec fn sum(facts: Seq<Fact>, n: Name, h: Option<Floor>) -> bool {
@@ -323,10 +274,11 @@ pub(crate) open spec fn sum(facts: Seq<Fact>, n: Name, h: Option<Floor>) -> bool
 pub(crate) open spec fn asked_by_some(facts: Seq<Fact>, n: Name, i: int, generation: u32) -> bool {
     exists|x: int| 0 <= x < facts.len() && (#[trigger] facts[x]).name == n && facts[x].asks(i) == generation
 }
-/// THEOREM. The floor held for a subject after any facts, from an empty registry, is their sum: for each
-/// right the highest generation that any of them asks for, and the highest revision of any of them.
-pub(crate) proof fn subject_floors_add_up(facts: Seq<Fact>, n: Name)
-    requires all_wf(facts), n is Subject
+/// THEOREM. The floor held for a name, a subtree or a subject in one, after any facts, from an empty
+/// registry, is their sum: for each right the highest generation that any of them asks for, and the
+/// highest revision of any of them.
+pub(crate) proof fn floors_add_up(facts: Seq<Fact>, n: Name)
+    requires all_wf(facts)
     ensures sum(facts, n, Registry::empty().run(facts).held(n))
     decreases facts.len()
 {
@@ -334,7 +286,7 @@ pub(crate) proof fn subject_floors_add_up(facts: Seq<Fact>, n: Name)
         let (rest, last) = (facts.drop_last(), facts.len() - 1);
         let l = facts[last];
         assert(forall|x: int| 0 <= x < last ==> #[trigger] rest[x] == facts[x]);
-        subject_floors_add_up(rest, n);
+        floors_add_up(rest, n);
         let before = Registry::empty().run(rest).held(n);
         let after = Registry::empty().run(facts).held(n);
         assert(after == if l.name == n { Some(l.on(before)) } else { before });
@@ -387,39 +339,66 @@ proof fn one_sum(a: Seq<Fact>, b: Seq<Fact>, n: Name, x: Option<Floor>, y: Optio
         }
     }
 }
-/// THEOREM. The order in which facts arrive does not matter for a subject, nor how often each arrives, nor
-/// which revisions they have: after the same facts a new registry holds the same floor for it, and so
-/// refuses it the same requests.
-pub(crate) proof fn any_order_removes_the_same_rights(a: Seq<Fact>, b: Seq<Fact>, n: Name, q: Request)
-    requires all_wf(a), all_wf(b), n is Subject, forall|f: Fact| #[trigger] a.contains(f) <==> b.contains(f)
-    ensures Registry::empty().run(a).held(n) == Registry::empty().run(b).held(n),
+/// THEOREM. The order in which facts arrive does not matter, nor how often each arrives, nor which
+/// revisions they have: after the same facts a new registry holds the same floors, for subtrees and for
+/// subjects, and so refuses the same credentials and the same requests.
+pub(crate) proof fn any_order_revokes_the_same(a: Seq<Fact>, b: Seq<Fact>, c: Credential, q: Request)
+    requires all_wf(a), all_wf(b), forall|f: Fact| #[trigger] a.contains(f) <==> b.contains(f)
+    ensures Registry::empty().run(a).floors == Registry::empty().run(b).floors,
+        c.refused_by(Registry::empty().run(a)) == c.refused_by(Registry::empty().run(b)),
         q.refused_by(Registry::empty().run(a)) == q.refused_by(Registry::empty().run(b)),
 {
     let (x, y) = (Registry::empty().run(a), Registry::empty().run(b));
-    assert forall|n: Name| n is Subject implies #[trigger] x.held(n) == y.held(n) by {
-        subject_floors_add_up(a, n); subject_floors_add_up(b, n);
+    assert forall|n: Name| #[trigger] x.held(n) == y.held(n) by {
+        floors_add_up(a, n); floors_add_up(b, n);
         one_sum(a, b, n, x.held(n), y.held(n)); one_sum(b, a, n, y.held(n), x.held(n));
         if x.held(n) is Some { assert(x.held(n)->0.generations =~= y.held(n)->0.generations); }
     }
-    assert forall|p: u32| #[trigger] q.leaf.scopes.contains(p) implies ({
-        let n = Name::Subject(q.leaf.authority, q.leaf.topology_epoch, p, q.subject);
-        x.floors.contains_key(n) == y.floors.contains_key(n) && (x.floors.contains_key(n) ==> x.floors[n] == y.floors[n])
-    }) by {
-        let n = Name::Subject(q.leaf.authority, q.leaf.topology_epoch, p, q.subject);
-        assert(x.held(n) == y.held(n));
-    }
+    same_floors(x, y);
+}
+/// THEOREM. What a subtree floor revokes is refused from its arrival on, whatever arrived before it and
+/// whatever after: a credential below its generation, for a scope in its subtree.
+pub(crate) proof fn a_subtree_floor_that_arrived_refuses(facts: Seq<Fact>, x: int, p: u32, c: Credential)
+    requires all_wf(facts), 0 <= x < facts.len(), facts[x].name == Name::Subtree(c.authority, c.topology_epoch, p), c.scopes.contains(p),
+        facts[x].named[0], c.generation < facts[x].generation,
+    ensures c.refused_by(Registry::empty().run(facts))
+{
+    floors_add_up(facts, facts[x].name);
+    let h = Registry::empty().run(facts).held(facts[x].name)->0;
+    assert(facts[x].asks(0) <= h.generations[0]);
+}
+/// THEOREM. How often an auth epoch advanced does depend on the order: generation 5 at revision 1 and then
+/// 3 at revision 2 advance it once, the other way round twice. So a log that keeps the order of acceptance
+/// gives the same epochs, and one that does not gives only the same floors.
+pub(crate) proof fn epochs_count_the_rises(n: Name)
+    requires n is Subtree
+    ensures ({
+        let five = Fact { name: n, named: seq![true], generation: 5, revision: 1 };
+        let three = Fact { name: n, named: seq![true], generation: 3, revision: 2 };
+        &&& Registry::empty().run(seq![five, three]).epoch(n.authority()) == 1
+        &&& Registry::empty().run(seq![three, five]).epoch(n.authority()) == 2
+    })
+{
+    let five = Fact { name: n, named: seq![true], generation: 5, revision: 1 };
+    let three = Fact { name: n, named: seq![true], generation: 3, revision: 2 };
+    reveal_with_fuel(Registry::run, 3);
+    assert(seq![five, three].drop_last() =~= seq![five]); assert(seq![three, five].drop_last() =~= seq![three]);
+    assert(seq![five].drop_last() =~= Seq::<Fact>::empty()); assert(seq![three].drop_last() =~= Seq::<Fact>::empty());
+    assert(five.named[0] && three.named[0]);
+    assert(five.alone().generations =~= seq![5u32]); assert(three.alone().generations =~= seq![3u32]);
+    assert(five.raises(three.alone().generations));
 }
 /// THEOREM. What a subject floor removes is removed from its arrival on, whatever arrived before it and
 /// whatever after: a request for a right that it names, at a target in its scope, is refused unless a
 /// root-direct leaf at its generation or above asks.
-pub(crate) proof fn a_floor_that_arrived_refuses(facts: Seq<Fact>, x: int, p: u32, i: int, q: Request)
+pub(crate) proof fn a_subject_floor_that_arrived_refuses(facts: Seq<Fact>, x: int, p: u32, i: int, q: Request)
     requires all_wf(facts), 0 <= x < facts.len(), 0 <= i < 3,
         facts[x].name == Name::Subject(q.leaf.authority, q.leaf.topology_epoch, p, q.subject), q.leaf.scopes.contains(p),
         facts[x].named[i], q.requested[i], facts[x].generation > 0, q.one_hop || q.leaf.generation < facts[x].generation,
     ensures q.refused_by(Registry::empty().run(facts))
 {
     let n = facts[x].name;
-    subject_floors_add_up(facts, n);
+    floors_add_up(facts, n);
     let h = Registry::empty().run(facts).held(n)->0;
     assert(facts[x].asks(i) <= h.generations[i]);
     assert(floor_refuses(h, q.requested, q.leaf.generation, q.one_hop));
@@ -446,13 +425,11 @@ pub(crate) proof fn a_repeat_changes_nothing(r: Registry, facts: Seq<Fact>, x: i
     let (m, h) = (met.floors[f.name], r.run(facts).floors[f.name]);
     assert(f.wf());
     assert(m.revision >= f.revision);
-    if f.name is Subject {
-        assert forall|i: int| 0 <= i < f.named.len() && #[trigger] f.named[i] implies f.generation <= h.generations[i] by {
-            assert(f.asks(i) == f.generation);
-            if before is Some && !f.accepted(before) { assert(!f.raises(before->0.generations)); }
-            assert(m.generations[i] >= f.generation);
-            assert(h.generations[i] >= m.generations[i]);
-        }
+    assert forall|i: int| 0 <= i < f.named.len() && #[trigger] f.named[i] implies f.generation <= h.generations[i] by {
+        assert(f.asks(i) == f.generation);
+        if before is Some && !f.accepted(before) { assert(!f.raises(before->0.generations)); }
+        assert(m.generations[i] >= f.generation);
+        assert(h.generations[i] >= m.generations[i]);
     }
 }
 proof fn run_on(r: Registry, a: Seq<Fact>, b: Seq<Fact>)
@@ -462,96 +439,6 @@ proof fn run_on(r: Registry, a: Seq<Fact>, b: Seq<Fact>)
         assert((a + b).drop_last() =~= a + b.drop_last()); assert((a + b).last() == b.last());
         run_on(r, a, b.drop_last());
     }
-}
-
-/// If `g` is about the same name and its revision is not lower, it asks for at least as much of every right.
-pub(crate) open spec fn grows(f: Fact, g: Fact) -> bool {
-    f.name == g.name && f.revision <= g.revision ==> forall|k: int| 0 <= k < f.named.len() ==> #[trigger] f.asks(k) <= g.asks(k)
-}
-/// Of the facts of a name, one with a higher revision asks for at least as much of every right, and
-/// two with the same revision ask for the same.
-pub(crate) open spec fn cumulative(facts: Seq<Fact>) -> bool {
-    forall|i: int, j: int| 0 <= i < facts.len() && 0 <= j < facts.len() ==> grows(#[trigger] facts[i], #[trigger] facts[j])
-}
-/// Fact `x` of `facts` is about `n` and has the highest revision of those that are.
-pub(crate) open spec fn newest(facts: Seq<Fact>, n: Name, x: int) -> bool {
-    0 <= x < facts.len() && facts[x].name == n && forall|i: int| 0 <= i < facts.len() && (#[trigger] facts[i]).name == n ==> facts[i].revision <= facts[x].revision
-}
-/// `h` is what the newest fact about `n` leaves by itself, or there is none.
-pub(crate) open spec fn left_by_newest(facts: Seq<Fact>, n: Name, h: Option<Floor>) -> bool {
-    match h {
-        Some(h) => exists|x: int| #[trigger] newest(facts, n, x) && h == facts[x].alone(),
-        None => forall|i: int| 0 <= i < facts.len() ==> (#[trigger] facts[i]).name != n,
-    }
-}
-proof fn newest_on(f: Fact, l: Fact)
-    requires f.wf(), l.wf(), f.name == l.name, grows(f, l), grows(l, f)
-    ensures l.on(Some(f.alone())) == if l.revision > f.revision { l.alone() } else { f.alone() }
-{
-    if l.revision > f.revision {
-        assert forall|k: int| 0 <= k < f.named.len() implies f.asks(k) <= l.asks(k) by {}
-        assert(l.on(Some(f.alone())).generations =~= l.alone().generations);
-    } else {
-        assert forall|k: int| 0 <= k < f.named.len() && #[trigger] l.named[k] implies l.generation <= f.alone().generations[k] by { assert(l.asks(k) <= f.asks(k)); }
-        assert(!l.raises(f.alone().generations));
-    }
-}
-proof fn newest_stands(facts: Seq<Fact>, n: Name)
-    requires all_wf(facts), cumulative(facts)
-    ensures left_by_newest(facts, n, Registry::empty().run(facts).held(n))
-    decreases facts.len()
-{
-    if facts.len() > 0 {
-        let (rest, last) = (facts.drop_last(), facts.len() - 1);
-        let l = facts[last];
-        assert(forall|i: int| 0 <= i < last ==> #[trigger] rest[i] == facts[i]);
-        newest_stands(rest, n);
-        let before = Registry::empty().run(rest).held(n);
-        assert(Registry::empty().run(facts).held(n) == if l.name == n { Some(l.on(before)) } else { before });
-        if before is Some {
-            let x = choose|x: int| #[trigger] newest(rest, n, x) && before->0 == rest[x].alone();
-            assert forall|i: int| 0 <= i < last && (#[trigger] facts[i]).name == n implies facts[i].revision <= facts[x].revision by { assert(rest[i] == facts[i]); }
-            if l.name == n {
-                assert(grows(facts[x], l)); assert(grows(l, facts[x]));
-                newest_on(facts[x], l);
-                assert(newest(facts, n, if l.revision > facts[x].revision { last } else { x }));
-            } else { assert(newest(facts, n, x)); }
-        } else {
-            assert forall|i: int| 0 <= i < last implies (#[trigger] facts[i]).name != n by { assert(rest[i] == facts[i]); }
-            if l.name == n { assert(newest(facts, n, last)); }
-        }
-    }
-}
-/// THEOREM. If an issuer lets every higher revision ask for at least as much of every right, then any
-/// order of the same facts, with any repeats, gives a new registry the same floors and watermarks. This
-/// is of use for subtree floors: subject floors need no such care (`any_order_removes_the_same_rights`).
-pub(crate) proof fn any_order_if_revisions_are_cumulative(a: Seq<Fact>, b: Seq<Fact>)
-    requires all_wf(a), all_wf(b), cumulative(a), cumulative(b), forall|f: Fact| #[trigger] a.contains(f) <==> b.contains(f)
-    ensures Registry::empty().run(a).floors == Registry::empty().run(b).floors
-{
-    let (x, y) = (Registry::empty().run(a), Registry::empty().run(b));
-    assert forall|n: Name| #[trigger] x.held(n) == y.held(n) by {
-        newest_stands(a, n); newest_stands(b, n);
-        if x.held(n) is Some {
-            let i = choose|i: int| #[trigger] newest(a, n, i) && x.held(n)->0 == a[i].alone();
-            assert(a.contains(a[i])); assert(b.contains(a[i]));
-            let j0 = choose|j: int| 0 <= j < b.len() && b[j] == a[i];
-            assert(b[j0].name == n);
-            let j = choose|j: int| #[trigger] newest(b, n, j) && y.held(n)->0 == b[j].alone();
-            assert(b.contains(b[j])); assert(a.contains(b[j]));
-            let i0 = choose|i: int| 0 <= i < a.len() && a[i] == b[j];
-            assert(a[i0].name == n);
-            assert(grows(a[i], a[i0]) && grows(a[i0], a[i]));
-            assert forall|k: int| 0 <= k < a[i].named.len() implies #[trigger] a[i].asks(k) == b[j].asks(k) by { assert(a[i0].asks(k) <= a[i].asks(k)); }
-            assert(a[i].alone().generations =~= b[j].alone().generations);
-        } else if y.held(n) is Some {
-            let j = choose|j: int| #[trigger] newest(b, n, j) && y.held(n)->0 == b[j].alone();
-            assert(b.contains(b[j])); assert(a.contains(b[j]));
-            let i = choose|i: int| 0 <= i < a.len() && a[i] == b[j];
-            assert(a[i].name == n);
-        }
-    }
-    same_floors(x, y);
 }
 
 // Membership floors of an org.

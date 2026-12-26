@@ -36,8 +36,9 @@
 //!
 //! Floors are deliberately NOT stored here: they flow into the S2
 //! [`SubnetFloorRegistry`](super::auth::SubnetFloorRegistry), whose
-//! `(scope, topology_epoch)`-monotonic application (subject floors add up
-//! in any order) and `subnet_auth_epoch` bump are already the revocation contract
+//! `(scope, topology_epoch)`-monotonic application (the highest generation
+//! holds, in any order of arrival, whatever the revisions) and
+//! `subnet_auth_epoch` bump are already the revocation contract
 //! (bounded-stale: a verifier may honor an older grant until the
 //! newer floor ARRIVES — this module is the arrival machinery).
 
