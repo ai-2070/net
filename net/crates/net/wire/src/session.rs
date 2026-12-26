@@ -721,16 +721,13 @@ impl NetSession {
     }
 
     /// The first sequence `stream_id` may still send: where a receiver that
-    /// lost what came before continues.
-    fn next_tx_seq(&self, stream_id: u64) -> u64 {
-        if let Some(state) = self.streams.get(&stream_id) {
-            return state.tail().next_seq;
-        }
-        self.closed_tx
-            .lock()
-            .tails
-            .get(&stream_id)
-            .map_or(0, |tail| tail.next_seq)
+    /// lost what came before continues. The peer will be told so, and from
+    /// now on no send that is cancelled hands a lower one back.
+    fn reset_tx_seq(&self, stream_id: u64) -> u64 {
+        let of_open = || Some(self.streams.get(&stream_id)?.note_tx_reset());
+        let of_closed = || Some(self.closed_tx.lock().tails.get(&stream_id)?.next_seq);
+        // Once more, as opening it again in between takes the closed one away.
+        of_open().or_else(of_closed).or_else(of_open).unwrap_or(0)
     }
 
     /// The reset that says this side gave up on what it sent on `stream_id`
@@ -739,14 +736,14 @@ impl NetSession {
     pub fn stream_reset(&self, stream_id: u64) -> StreamReset {
         StreamReset {
             stream_id,
-            resume_at: self.next_tx_seq(stream_id),
+            resume_at: self.reset_tx_seq(stream_id),
         }
     }
 
     /// Send the peer [`Self::stream_reset`] until it acknowledges: from now
     /// on [`Self::take_due_resets`] hands it out.
     pub fn begin_stream_reset(&self, stream_id: u64) {
-        let resume_at = self.next_tx_seq(stream_id);
+        let resume_at = self.reset_tx_seq(stream_id);
         self.unacked_resets.lock().insert(
             stream_id,
             UnackedReset {
@@ -1388,8 +1385,9 @@ impl NetSession {
     /// [`TxSlotGuard::drop`] uses for the byte-credit refund.
     ///
     /// Returns `true` if the sequence was reclaimed (it was the most-
-    /// recently-issued seq and no concurrent send raced ahead), leaving
-    /// no receiver-visible gap; `false` otherwise.
+    /// recently-issued seq, no concurrent send raced ahead, and the peer
+    /// was told nothing of it), leaving no receiver-visible gap; `false`
+    /// otherwise.
     pub fn try_rollback_tx_seq(self: &Arc<Self>, stream_id: u64, epoch: u64, seq: u64) -> bool {
         if let Some(state) = self.try_stream(stream_id) {
             if state.epoch() == epoch {
@@ -1922,6 +1920,22 @@ impl Drop for TxTicket {
         let reliable = self.reliable();
         let first_unsettled = self.first_seq + u64::from(self.settled);
         let end = self.first_seq + u64::from(self.positions);
+        // A reset named a later sequence: the receiver goes on there, and these
+        // are owed nothing, not even a filler. Their bytes come back, unless
+        // the stream has gone on since, with a new window.
+        if first_unsettled < state.tx_reset_at.load(Ordering::Acquire) {
+            if first_unsettled >= state.tx_resumed_at.load(Ordering::Acquire) {
+                if self.unconditional {
+                    state.refund_control_debit(self.bytes_left);
+                } else {
+                    state.refund_tx_credit(self.bytes_left);
+                }
+            }
+            if self.tracked {
+                mode.release_reserved((end - first_unsettled) as usize);
+            }
+            return;
+        }
         let keep = |mode: &mut Box<dyn ReliabilityMode>, descriptor| {
             if self.tracked {
                 mode.register_reserved(descriptor, 0);
@@ -1960,7 +1974,7 @@ impl Drop for TxTicket {
             state.refund_tx_credit(self.bytes_left);
         }
         let mut top = end;
-        while top > first_unsettled && state.try_rollback_tx_seq(top - 1) {
+        while top > first_unsettled && state.hand_back_tx_seq(&**mode, top - 1) {
             top -= 1;
         }
         if self.tracked {
@@ -2236,10 +2250,15 @@ impl Drop for ControlDebitGuard {
         }
         if let Some(state) = self.session.try_stream(self.stream_id) {
             if state.epoch() == self.epoch {
+                let mode = state.reliability.lock();
+                if self.seq < state.tx_resumed_at.load(Ordering::Acquire) {
+                    // Written off when the stream went on after a reset.
+                    return;
+                }
                 state.refund_control_debit(self.bytes);
                 // Same order as the admitted path: refund the bytes,
                 // then reclaim the sequence if nothing raced ahead.
-                state.try_rollback_tx_seq(self.seq);
+                state.hand_back_tx_seq(&**mode, self.seq);
             }
         }
     }
@@ -3183,6 +3202,12 @@ pub struct StreamState {
     /// still-open fire-and-forget handle's flag is a *request* and
     /// this is the contract (see `LeafSession::build_packets`).
     tx_mode_boundary: AtomicU64,
+    /// The `resume_at` of the last reset this side told the peer of, and of
+    /// the last one after which the stream went on. 0 before any. No lower
+    /// sequence is handed back ([`Self::hand_back_tx_seq`]). Both change only
+    /// under the lock of `reliability`.
+    tx_reset_at: AtomicU64,
+    tx_resumed_at: AtomicU64,
     /// Fair-scheduler quantum multiplier (1 = equal share).
     fairness_weight: u8,
     /// Configured initial credit window in **bytes** for this stream's
@@ -3660,6 +3685,8 @@ impl StreamState {
             rx_mode_boundary: AtomicU64::new(if reliable { 0 } else { u64::MAX }),
             rx_boundary_signalled: AtomicBool::new(false),
             tx_mode_boundary: AtomicU64::new(u64::MAX),
+            tx_reset_at: AtomicU64::new(0),
+            tx_resumed_at: AtomicU64::new(0),
             fairness_weight: fairness_weight.max(1),
             tx_window: AtomicU32::new(tx_window),
             opened_window: tx_window,
@@ -4367,7 +4394,21 @@ impl StreamState {
     /// if another allocation raced ahead — in which case the gap is
     /// genuinely unavoidable and the reliable-stream retransmit/NACK
     /// machinery must recover it instead.
+    ///
+    /// Also `false` if something was settled for `seq` in the meantime: a
+    /// reset told the peer to go on after it, or the peer acknowledged it.
+    /// The next packet with that sequence would be taken for a repeat, or
+    /// for delivered.
     pub fn try_rollback_tx_seq(&self, seq: u64) -> bool {
+        self.hand_back_tx_seq(&**self.reliability.lock(), seq)
+    }
+
+    /// [`Self::try_rollback_tx_seq`] for a caller that has the lock, which
+    /// keeps a reset from being decided in between.
+    fn hand_back_tx_seq(&self, mode: &dyn ReliabilityMode, seq: u64) -> bool {
+        if seq < self.tx_reset_at.load(Ordering::Acquire) || mode.is_acknowledged(seq) {
+            return false;
+        }
         self.tx_seq
             .compare_exchange(
                 seq.wrapping_add(1),
@@ -4715,6 +4756,14 @@ impl StreamState {
         self.rx_boundary_signalled.store(true, Ordering::Release);
     }
 
+    /// The next sequence, which a reset is to name as the one to go on at.
+    fn note_tx_reset(&self) -> u64 {
+        let _no_hand_back = self.reliability.lock();
+        let next = self.tx_seq.load(Ordering::Acquire);
+        self.tx_reset_at.store(next, Ordering::Release);
+        next
+    }
+
     /// The send half goes on after an acknowledged reset. What was sent and
     /// not reported consumed is written off, so the receiver's later totals,
     /// which never count it, still open the window fully.
@@ -4722,6 +4771,8 @@ impl StreamState {
         // Admissions spend credit under this lock.
         let mut reliability = self.reliability.lock();
         reliability.resume_send();
+        self.tx_resumed_at
+            .store(self.tx_reset_at.load(Ordering::Acquire), Ordering::Release);
         let sent = self.tx_bytes_sent.load(Ordering::Acquire);
         let seen = self.max_consumed_seen.swap(sent, Ordering::AcqRel);
         self.tx_written_off
@@ -7818,7 +7869,7 @@ mod tests {
             for _ in 0..3 {
                 drop(admit(&session, request(31, 1, 300, true)));
             }
-            let next = session.next_tx_seq(31);
+            let next = session.try_stream(31).unwrap().current_tx_seq();
             session.latch_send_failed(31);
             session.begin_stream_reset(31);
             let refused = || {
@@ -7873,6 +7924,103 @@ mod tests {
             session.close_stream(34);
             let owed: &[u64] = if told { &[] } else { &[34] };
             assert_eq!(session.take_receive_terminals(), owed, "told: {told}");
+        }
+    }
+
+    /// A send that is cancelled after a reset named the sequences behind it:
+    /// none is handed out a second time, as the receiver would take its packet
+    /// for a repeat. That holds before and after the stream goes on, for a
+    /// group, a fire-and-forget and a control send, and when the reset is for
+    /// the receive half and the stream never stopped sending.
+    #[test]
+    fn a_send_cancelled_after_a_reset_hands_no_sequence_back() {
+        for (reliable, control, fails, late) in [
+            (true, false, true, false),
+            (true, false, true, true),
+            (true, true, true, false),
+            (true, true, true, true),
+            (true, false, false, false),
+            (false, false, false, false),
+            (false, true, false, false),
+        ] {
+            let case = format!("{reliable} {control} {fails} {late}");
+            let (session, _) = admission_session(35, reliable, 1000);
+            session.resume_after_reset(35);
+            // The group's head was sent. Of a group, that commits the rest.
+            let mut group = admit(&session, request(35, 3, 300, reliable));
+            group.set_fragment_group(Bytes::from(vec![0; 20_000]), 1);
+            let d = tx_descriptor(&group);
+            group.commit(100, || d);
+            let single = admit(&session, request(35, 1, 100, reliable));
+            let debit = control.then(|| session.next_tx_seq_charged(35, 50));
+            if fails {
+                assert!(session.abandon_stream_send(35));
+                assert_eq!(session.take_failed_stream_ids(), [35]);
+                session.latch_send_failed(35);
+            }
+            session.begin_stream_reset(35);
+            let resume_at = session.take_due_resets()[0].resume_at;
+            assert_eq!(resume_at, 4 + u64::from(control));
+
+            let cancel = || {
+                drop(debit);
+                drop(single);
+                drop(group);
+            };
+            let acknowledge = || {
+                session.on_stream_reset_ack(StreamResetAck {
+                    stream_id: 35,
+                    resume_at,
+                });
+            };
+            if late {
+                acknowledge();
+                cancel();
+            } else {
+                cancel();
+                acknowledge();
+            }
+            {
+                let state = session.try_stream(35).unwrap();
+                assert_eq!(state.current_tx_seq(), resume_at, "{case}");
+                assert!(!state.try_rollback_tx_seq(resume_at - 1), "{case}");
+                assert_eq!(state.tx_credit_remaining(), 1000, "{case}");
+                assert_eq!(
+                    state.with_reliability(|r| (r.has_outstanding(), r.retransmit_headroom())),
+                    (false, reliable.then_some(32)),
+                    "{case}: nothing is sent for them, and no slot stays taken"
+                );
+            }
+            // Past the reset it is as ever.
+            let next = admit(&session, request(35, 1, 100, reliable));
+            assert_eq!(next.seq(), resume_at, "{case}");
+            drop(next);
+            assert_eq!(session.stream_reset(35).resume_at, resume_at, "{case}");
+        }
+    }
+
+    /// Nor is a sequence that the peer says it has, sent or not: the packet
+    /// that got it next would count as delivered.
+    #[test]
+    fn an_acknowledged_sequence_is_not_handed_back() {
+        for ranges in [false, true] {
+            let (session, _) = admission_session(36, true, 1000);
+            let cancelled = admit(&session, request(36, 2, 200, true));
+            {
+                let state = session.try_stream(36).unwrap();
+                let next = state.current_tx_seq();
+                assert!(state.with_reliability(|r| match ranges {
+                    true => r.on_ack_ranges(0, &[(1, 2)], next),
+                    false => r.on_ack(2, next),
+                }));
+            }
+            drop(cancelled);
+            let mut next = admit(&session, request(36, 1, 100, true));
+            assert_eq!(next.seq(), 2);
+            let d = tx_descriptor(&next);
+            next.commit(100, || d);
+            let state = session.try_stream(36).unwrap();
+            assert!(state.with_reliability(|r| r.has_pending()));
         }
     }
 

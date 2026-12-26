@@ -310,6 +310,13 @@ pub trait ReliabilityMode: Send + Sync {
         None
     }
 
+    /// Sender-side: whether an acknowledgement that was applied says that
+    /// the peer has `seq`. Its packet would not be sent again, and so the
+    /// sequence must not go to another one. Default `false`.
+    fn is_acknowledged(&self, _seq: u64) -> bool {
+        false
+    }
+
     /// Sender-side: the highest sequence this layer gave up on —
     /// deleted from the window with its retransmits exhausted.
     /// `None` when it has never given up on anything.
@@ -1650,6 +1657,10 @@ impl ReliabilityMode for ReliableStream {
 
     fn ack_frontier(&self) -> Option<u64> {
         self.window.ack_frontier()
+    }
+
+    fn is_acknowledged(&self, seq: u64) -> bool {
+        self.window.already_acknowledged(seq)
     }
 
     fn abandoned_seq(&self) -> Option<u64> {
