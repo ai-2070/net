@@ -2468,7 +2468,10 @@ async fn on_inbound(
                     // Skipped to where the leader began, and no event has
                     // landed since: the leader has trimmed that too.
                     let again = inputs.file.awaits_first_event();
-                    match skip_ahead(inputs, coordinator, target).await {
+                    // A leader that does not say where its log begins is no
+                    // reason to give events up.
+                    let known = msg.leader_first_retained_seq > 0;
+                    match skip_ahead(inputs, coordinator, state, from, target, known).await {
                         Ok(()) if again => lost_the_race(coordinator, state, from, target),
                         Ok(()) => tracing::warn!(
                             from = from,
@@ -2689,9 +2692,13 @@ async fn apply_chunk(
             // sequence forward to first_seq and retry the
             // apply (the chunk's events line up with the
             // new tail). A persistent file that holds events
-            // refuses the skip, and the replica stays where it is.
+            // is reset if the channel says so, and otherwise
+            // refuses, and the replica stays where it is.
             coordinator.metrics().incr_skip_ahead();
-            match skip_ahead(inputs, coordinator, first_seq).await {
+            // The leader's log begins with this chunk, and ends above ours.
+            // Anything else is not a log that was merely trimmed.
+            let trimmed = !divergence_suspected && msg.leader_first_retained_seq == first_seq;
+            match skip_ahead(inputs, coordinator, state, from, first_seq, trimmed).await {
                 Ok(()) => {
                     // R-13: `first_seq > local_next` is the
                     // `GapBeforeChunk` invariant; use
@@ -2791,12 +2798,41 @@ async fn on_file<T: Send + 'static>(
         .unwrap_or_else(|e| Err(super::RedexError::Io(format!("file task: {e}"))))
 }
 
-/// Move the local file to `target`, the first event the leader still has.
+/// Move the local file to `target`, the first event `leader` still has. A
+/// persistent file that holds events moves only if the channel is configured to
+/// reset it, and `known`: the leader said that its log begins at `target`.
+#[cfg_attr(not(feature = "redex-disk"), allow(unused_variables))]
 async fn skip_ahead(
     inputs: &RuntimeInputs,
     coordinator: &ReplicationCoordinator,
+    state: &RuntimeState,
+    leader: NodeId,
     target: u64,
+    known: bool,
 ) -> Result<(), super::RedexError> {
+    #[cfg(feature = "redex-disk")]
+    {
+        use super::replication_config::BehindRetention;
+        let reset = known
+            && coordinator.config().on_behind_retention == BehindRetention::Reset
+            && coordinator.divergence().is_none()
+            && follows(coordinator, state, leader);
+        if reset && inputs.file.is_disk_backed() {
+            let set_aside = on_file(&inputs.file, move |file| file.reset_to(target)).await?;
+            if let Some(events) = set_aside {
+                tracing::warn!(
+                    channel = %inputs.channel.channel_name,
+                    leader = format!("{leader:#x}"),
+                    ?events,
+                    target,
+                    "replication: this replica was reset to where its leader's log begins; its \
+                     events are set aside"
+                );
+            }
+            coordinator.restart_tail_seq();
+            return Ok(());
+        }
+    }
     on_file(&inputs.file, move |file| file.skip_to(target)).await?;
     if inputs.file.awaits_first_event() {
         coordinator.restart_tail_seq();
@@ -2876,7 +2912,8 @@ fn stuck_behind_retention(
         first_kept,
         %error,
         "replication: this replica is stuck: the leader has trimmed events it still needs, and \
-         its file cannot skip them; copy the leader's log here, or replicate to an in-memory file"
+         its file does not skip them; set on_behind_retention to Reset, or delete the channel's \
+         directory here while it is closed"
     );
 }
 
@@ -7177,6 +7214,186 @@ mod tests {
             replica.chain_digest_before(10),
             leader.chain_digest_before(10)
         );
+    }
+
+    #[cfg(feature = "redex-disk")]
+    async fn resetting_coordinator() -> Arc<ReplicationCoordinator> {
+        use super::super::replication_config::BehindRetention;
+        let registry = ReplicationMetricsRegistry::new();
+        let channel = ChannelIdentity {
+            channel_name: "test/runtime".to_string(),
+            origin_hash: 0xCAFE_BABE,
+        };
+        let config = ReplicationConfig::new().with_on_behind_retention(BehindRetention::Reset);
+        let coord = ReplicationCoordinator::new(channel, config, Arc::new(NoopTagSink), &registry);
+        coord
+            .transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .unwrap();
+        Arc::new(coord)
+    }
+
+    /// A leader that has trimmed all but the last `keep` of 20 events.
+    #[cfg(feature = "redex-disk")]
+    fn trimmed_leader(keep: u64) -> RedexFile {
+        let config = super::super::RedexFileConfig::default().with_retention_max_events(keep);
+        let leader = super::super::Redex::new()
+            .open_file(&ChannelName::new("reset/leader").unwrap(), config)
+            .unwrap();
+        for i in 0..20 {
+            leader.append(format!("event-{i}").as_bytes()).unwrap();
+        }
+        leader.sweep_retention();
+        leader
+    }
+
+    /// What is set aside in the channel's directory under `dir`.
+    #[cfg(feature = "redex-disk")]
+    fn set_aside_in(dir: &tempfile::TempDir) -> Vec<String> {
+        std::fs::read_dir(dir.path().join("test").join("runtime"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("behind@"))
+            .collect()
+    }
+
+    /// A persistent replica that was away for too long: reset if its channel
+    /// says so, whichever way the leader answers, and left alone if not.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_replica_behind_retention_is_reset_if_the_channel_says_so() {
+        // Some of the log is left, so a chunk comes; or nothing, so BadRange.
+        for keep in [5, 0] {
+            for reset in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let replica = disk_file(&dir, Default::default());
+                for i in 0..3 {
+                    replica.append(format!("event-{i}").as_bytes()).unwrap();
+                }
+                let leader = trimmed_leader(keep);
+                let state = fresh_state();
+                let coord = if reset {
+                    resetting_coordinator().await
+                } else {
+                    replica_coordinator().await
+                };
+                replica_round(&replica, &leader, &coord, &state)
+                    .await
+                    .unwrap();
+                let stuck = &coord.metrics().behind_retention_total;
+                assert_eq!(stuck.load(AtomicOrdering::Relaxed), u64::from(!reset));
+                if !reset {
+                    assert_eq!(replica.len_and_next_seq(), (3, 3));
+                    assert!(set_aside_in(&dir).is_empty());
+                    continue;
+                }
+                assert_eq!(replica.len_and_next_seq(), (keep as usize, 20));
+                assert_eq!(set_aside_in(&dir), ["behind@0-3"]);
+                leader.append(b"after").unwrap();
+                replica_round(&replica, &leader, &coord, &state)
+                    .await
+                    .unwrap();
+                assert_eq!(replica.len_and_next_seq(), (keep as usize + 1, 21));
+                assert_eq!(
+                    replica.chain_digest_before(21),
+                    leader.chain_digest_before(21),
+                    "the digest was adopted, and checks out"
+                );
+            }
+        }
+    }
+
+    /// The answers that are no proof of a log that was merely trimmed, and
+    /// the states in which none is enough.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_reset_is_refused_on_any_doubt() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Doubt {
+            LeaderDoesNotSay,
+            ChunkIsNotTheStart,
+            Quarantined,
+            Folded,
+            NotTheLeader,
+        }
+        struct Reader;
+        impl super::super::LogReader for Reader {
+            fn reads_from(&self) -> Option<u64> {
+                Some(3)
+            }
+        }
+        for doubt in [
+            Doubt::LeaderDoesNotSay,
+            Doubt::ChunkIsNotTheStart,
+            Doubt::Quarantined,
+            Doubt::Folded,
+            Doubt::NotTheLeader,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let replica = disk_file(&dir, Default::default());
+            for _ in 0..3 {
+                replica.append(b"event").unwrap();
+            }
+            let reader: Arc<dyn super::super::LogReader> = Arc::new(Reader);
+            if doubt == Doubt::Folded {
+                replica.register_reader(Arc::downgrade(&reader));
+            }
+            let (state, coord) = (fresh_state(), resetting_coordinator().await);
+            let now = tokio::time::Instant::now().into_std();
+            state
+                .tracker
+                .lock()
+                .record_heartbeat(0x20, ReplicaRole::Leader, 20, now);
+            state.outstanding.lock().record(0x20, 7, now);
+            if doubt == Doubt::Quarantined {
+                let divergence = Divergence {
+                    leader: 0x20,
+                    below_seq: 3,
+                };
+                coord.quarantine(divergence).await.unwrap();
+            }
+            let from = if doubt == Doubt::NotTheLeader {
+                0x30
+            } else {
+                0x20
+            };
+            let inputs = inputs_over(0x10, vec![0x10, 0x20, 0x30], replica.clone());
+            let event = if doubt == Doubt::ChunkIsNotTheStart {
+                // The leader still has events 10 to 14, and sends from 15 on.
+                let msg = SyncResponse {
+                    channel_id: inputs.channel_id,
+                    first_seq: 15,
+                    leader_first_retained_seq: 10,
+                    request_id: 7,
+                    events: vec![super::super::replication::SyncEvent {
+                        event_seq: 15,
+                        payload: bytes::Bytes::from_static(b"event"),
+                    }],
+                    prev_digest: None,
+                };
+                Inbound::SyncResponse { from, msg }
+            } else {
+                let first = if doubt == Doubt::LeaderDoesNotSay {
+                    0
+                } else {
+                    15
+                };
+                let msg = SyncNack {
+                    channel_id: inputs.channel_id,
+                    since_seq: 3,
+                    error_code: SyncNackError::BadRange,
+                    leader_first_retained_seq: first,
+                    request_id: 7,
+                    detail: String::new(),
+                };
+                Inbound::SyncNack { from, msg }
+            };
+            let out = Arc::new(RecorderDispatcher::default());
+            let dispatcher = out as Arc<dyn ReplicationDispatcher>;
+            on_inbound(&inputs, &coord, &dispatcher, &state, event).await;
+            assert_eq!(replica.len_and_next_seq(), (3, 3), "{doubt:?}");
+            assert!(set_aside_in(&dir).is_empty(), "{doubt:?}");
+        }
     }
 
     // ── REPL-07 (R7c): quarantine ──────────────────────────────────

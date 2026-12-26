@@ -10,7 +10,7 @@ answering the four decisions at the end, so each was **taken as recommended**.
 | 1. Folds notice a hole | Built |
 | 2. `skip_to` for an empty persistent file | Built |
 | 3. The runtime uses it | Built |
-| 4. The reset of a file with entries | Open |
+| 4. The reset of a file with entries | Built, Rust only |
 | 5. Bindings and docs | Open |
 
 It answers issue 177 of
@@ -81,29 +81,43 @@ The same generation flip, but the file holds events `[a, n)` with `n < f`. What
 to do with them is the question. They are older than anything the leader keeps,
 so the leader can neither confirm nor replace them, and this may be the only
 copy left. The reset therefore **sets the old generation aside**: it renames
-`v<N>` to `behind-<a>-<n>` after the flip, where the compaction deletes it.
+`v<N>` to `behind@<a>-<n>` after the flip, where the compaction deletes it.
 Recovery and the orphan sweep look only at `v<number>` directories, so old and
-new versions leave it alone. One is kept; a second reset replaces the first.
+new versions leave it alone. One is kept; a second reset replaces the first, once
+its own is in place. (The plan had `behind-`, but the directories of channels are
+nested, and `behind-0-3` is a valid name for a child of this one. `@` is not
+allowed in a channel name.)
+
+Before the flip, the old generation is synced and gets a `set-aside` sidecar with
+`a` and `n`. That is what tells the next open to rename it and not to sweep it.
+The plan had the open infer this from a `seq` above the old generation's end. But
+events that were never synced can be lost in a power failure, and then an ordinary
+compaction leaves such a gap too. In the live generation the sidecar means nothing
+and is removed.
 
 A reset runs only if all of these hold. Otherwise the replica stays as it is
 today: backed off and counted.
 
 - The channel's config allows it (decision 1).
-- The answer is `BadRange` from the leader this replica follows, to a request
-  that is outstanding. Both are checked today.
+- The answer comes from the leader this replica follows, to a request that is
+  outstanding. Both are checked today. It says where the leader's log begins, and
+  that is `f`: a `BadRange` that names `f`, or a chunk whose first event is the
+  leader's first. A chunk that starts later, or after events the replica claims to
+  have in the leader's range, is not a log that was merely trimmed.
 - `f` is above the local tail. Equal or below is no gap.
 - The replica is not quarantined.
 - Nothing on this node folds the log (see "Typed stores").
+- The old generation could be synced.
 
 ### Crash points
 
-The order is: write and sync the new directory, flip the manifest, move the
-handles, then rename the old directory.
+The order is: sync the old directory and mark it (B), write and sync the new one,
+flip the manifest, move the handles, then rename the old directory.
 
 | Crash | What is on disk | What the next open does |
 |---|---|---|
 | Before the flip | the old generation, and an orphan | Resumes as it was, sweeps the orphan, asks again, resets again. A retry in the same process writes to the same directory, so the optional sidecars are removed first |
-| After the flip, before the rename (B) | the new generation, and the old one as `v<N>` | Resumes at `f`. **The sweep would delete the old one**, so the open must do the rename first: a `seq` above the old generation's end is the sign of a reset, since a compaction never leaves such a gap |
+| After the flip, before the rename (B) | the new generation, and the old one as `v<N>`, marked `set-aside` | Resumes at `f`, and renames the marked directory instead of sweeping it |
 | After the rename, before the first chunk | the new generation, empty | Resumes at `f`; the digest is adopted with the first chunk |
 | After the digest is written, before the events | `chain` for `f`, no entry | The next chunk is checked against it |
 | After some events | an ordinary short log | An ordinary replica that lags |
@@ -113,9 +127,11 @@ generation instead of setting it aside. That needs a crash and a downgrade at
 once, and is accepted.
 
 On Windows a directory with open handles cannot be renamed. The handles to the
-old generation are dropped at the flip, and a tail reader or scanner may hold
-one still. The rename is then left to the next open, by the rule in the second
-row.
+old generation are dropped at the flip, but a scanner or a backup may hold one
+still. So may a handle to the channel that was closed and not dropped. (Tail
+readers do not: they read from memory.) The rename is then left to
+the next reset or open. The mark stays with the directory, so any number of
+compactions in between leave it alone.
 
 A `seq` file that fails its checksum reads as 0 today, with a warning. For an
 empty log that means starting again at 0 and issuing old sequences if the node
@@ -129,8 +145,7 @@ changes PERSIST-01's leniency for this one case. So must one with a `start` and 
 **Typed stores and checkpoints (114).** A tasks or memories store on a
 persistent replica folds the replicated log and checkpoints its state. It does
 not trim a replicated log, for exactly the reason this plan removes
-(`checkpoint_own.rs`: "a persistent replica cannot skip what its leader has
-dropped").
+(`checkpoint_own.rs`: such a replica does not skip what its leader has dropped).
 
 - A live store that sees sequence `f` after `n - 1` folds it as if nothing were
   missing: only the lag path checks for a gap. Its state would be silently wrong
@@ -236,6 +251,7 @@ Each is a commit that stands on its own.
    *Tests:* every row of the crash table; a second reset keeps one directory; no
    reset with a reader registered, while quarantined, or with the setting off;
    on Windows, a reader that holds the old file open.
+   The setting is `ReplicationConfig::on_behind_retention`.
 5. **Bindings and docs**: the setting in Node, Python, Go and C, and the failure
    table of `CONFIG_REPLICATION.md`.
 

@@ -1924,7 +1924,8 @@ impl RedexFile {
     ///
     /// A persistent file skips only while it holds no event, and records
     /// where it goes on before this returns. With events it refuses, as they
-    /// may be the only copy left. It refuses as well while a typed store
+    /// may be the only copy left; a replica may be configured to set them
+    /// aside instead (`ReplicationConfig::on_behind_retention`). It refuses as well while a typed store
     /// folds it: the store would miss what is skipped. A refusal, or a
     /// failure to write, changes nothing.
     pub fn skip_to(&self, target_seq: u64) -> Result<(), RedexError> {
@@ -1953,6 +1954,35 @@ impl RedexFile {
         }
         self.restart_in_memory(&mut state, target_seq);
         Ok(())
+    }
+
+    /// [`Self::skip_to`] for a persistent file whatever it holds. Its events
+    /// are not deleted: they are set aside, in a directory next to the log
+    /// (`DiskSegment::set_aside_and_restart_at`), where the next reset
+    /// replaces them. Returns the range of sequences set aside, if any.
+    ///
+    /// Whether that is right is the caller's to know. Refused, like
+    /// `skip_to`, while a typed store is open on the file.
+    #[cfg(feature = "redex-disk")]
+    pub(crate) fn reset_to(
+        &self,
+        target_seq: u64,
+    ) -> Result<Option<std::ops::Range<u64>>, RedexError> {
+        let mut state = self.inner.state.lock();
+        self.check_not_closed()?;
+        let next_seq = self.inner.next_seq.load(Ordering::Acquire);
+        let (Some(disk), Some(first)) = (self.disk(), state.index.first()) else {
+            drop(state);
+            return self.skip_to(target_seq).map(|()| None);
+        };
+        if target_seq <= next_seq {
+            return Ok(None);
+        }
+        let held = first.seq..next_seq;
+        self.refuse_if_folded()?;
+        disk.set_aside_and_restart_at(held.clone(), target_seq)?;
+        self.restart_in_memory(&mut state, target_seq);
+        Ok(Some(held))
     }
 
     /// Go back to sequence 0, as a new file, if this one
@@ -5098,6 +5128,225 @@ mod tests {
         for file in ["idx", "dat", "ts"] {
             assert!(skipped[file].is_empty(), "{file}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The directories in `dir`'s channel, without the manifest.
+    #[cfg(feature = "redex-disk")]
+    fn channel_dirs(channel: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(channel)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != "manifest")
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Open what was set aside in `dir` as an operator would, as a channel of
+    /// its own, and return its events.
+    #[cfg(feature = "redex-disk")]
+    fn events_in(dir: &std::path::Path) -> Vec<(u64, Vec<u8>)> {
+        let base = crash_image(dir.parent().unwrap());
+        let rescued = base.join("rescued");
+        std::fs::create_dir(&rescued).unwrap();
+        std::fs::rename(
+            base.join(dir.file_name().unwrap()),
+            rescued.join("v0000000001"),
+        )
+        .unwrap();
+        let events = reopen("rescued", &base).unwrap().read_range(0, u64::MAX);
+        let _ = std::fs::remove_dir_all(&base);
+        events
+            .into_iter()
+            .map(|e| (e.entry.seq, e.payload.to_vec()))
+            .collect()
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_reset_keeps_the_events_it_gives_up() {
+        let dir = tmp_persistent_dir("reset_keeps");
+        let channel = dir.join("reset").join("keeps");
+        let f = open_persistent_with_retention("reset/keeps", &dir, 3);
+        for i in 0..5 {
+            f.append(format!("payload-{i}").as_bytes()).unwrap();
+        }
+        f.sweep_retention();
+        assert_eq!(f.reset_to(5).unwrap(), None, "no gap");
+        assert_eq!(f.len_and_next_seq(), (3, 5));
+
+        assert_eq!(f.reset_to(100).unwrap(), Some(2..5));
+        assert_eq!(f.len_and_next_seq(), (0, 100));
+        assert!(f.awaits_first_event());
+        assert_eq!(f.retained_bytes(), 0);
+        assert_eq!(channel_dirs(&channel), ["behind@2-5", "v0000000003"]);
+        let kept: Vec<_> = (2..5u64)
+            .map(|i| (i, format!("payload-{i}").into_bytes()))
+            .collect();
+        assert_eq!(events_in(&channel.join("behind@2-5")), kept);
+
+        // An empty log has nothing to set aside, and leaves what is.
+        assert_eq!(f.reset_to(200).unwrap(), None);
+        assert_eq!(channel_dirs(&channel), ["behind@2-5", "v0000000004"]);
+
+        // An ordinary log from here on, through retention and a reopen.
+        for i in 200..205 {
+            f.append(format!("payload-{i}").as_bytes()).unwrap();
+        }
+        f.sweep_retention();
+        f.close().unwrap();
+        drop(f); // It has the log's files open, which Windows does not rename.
+        let f = open_persistent_with_retention("reset/keeps", &dir, 3);
+        assert_eq!(f.len_and_next_seq(), (3, 205));
+        assert_eq!(f.read_one(204).unwrap().payload.as_ref(), b"payload-204");
+        assert_eq!(channel_dirs(&channel)[0], "behind@2-5");
+
+        // One is kept.
+        assert_eq!(f.reset_to(300).unwrap(), Some(202..205));
+        let dirs = channel_dirs(&channel);
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        assert_eq!(dirs[0], "behind@202-205");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever step a crash comes at, the log is the old one or the new one,
+    /// and no event is lost.
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_reset_that_stops_half_way_loses_nothing() {
+        use super::super::disk::PublishStep;
+        for step in [
+            PublishStep::Written,
+            PublishStep::Opened,
+            PublishStep::Flipped,
+        ] {
+            let done = step == PublishStep::Flipped;
+            let dir = tmp_persistent_dir("reset_crash");
+            let f = make_persistent("reset/crash", &dir);
+            for payload in [&b"kept 0"[..], b"kept 1"] {
+                f.append(payload).unwrap();
+            }
+            f.disk().unwrap().arm_publish_failure(step);
+            assert_eq!(f.reset_to(100).is_ok(), done, "{step:?}");
+            let expected = if done { (0, 100) } else { (2, 2) };
+            assert_eq!(f.len_and_next_seq(), expected, "{step:?}");
+
+            let image = crash_image(&dir);
+            let g = reopen("reset/crash", &image).unwrap();
+            assert_eq!(g.len_and_next_seq(), expected, "{step:?}");
+            let channel = image.join("reset").join("crash");
+            if done {
+                assert_eq!(channel_dirs(&channel), ["behind@0-2", "v0000000002"]);
+                assert_eq!(events_in(&channel.join("behind@0-2")).len(), 2);
+            } else {
+                assert_eq!(channel_dirs(&channel), ["v0000000001"], "{step:?}");
+                let mark = channel.join("v0000000001").join("set-aside");
+                assert!(!mark.exists(), "{step:?}");
+                assert_eq!(g.reset_to(100).unwrap(), Some(0..2));
+                assert_eq!(channel_dirs(&channel), ["behind@0-2", "v0000000002"]);
+            }
+            // The process that did not crash goes on as well.
+            if !done {
+                assert_eq!(f.append(b"kept 2").unwrap(), 2);
+                assert_eq!(f.reset_to(100).unwrap(), Some(0..3));
+            }
+            assert_eq!(f.append(b"first").unwrap(), 100);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&image);
+        }
+    }
+
+    /// A crash with the mark written and nothing else: it is in the live
+    /// generation, where it means nothing.
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_mark_in_the_live_generation_is_dropped() {
+        let dir = tmp_persistent_dir("reset_mark");
+        let f = open_persistent_with_retention("reset/mark", &dir, 1);
+        f.append(b"one").unwrap();
+        f.append(b"two").unwrap();
+        let mark = f.disk().unwrap().live_dir().join("set-aside");
+        f.close().unwrap();
+        std::fs::write(&mark, b"torn").unwrap();
+        let f = open_persistent_with_retention("reset/mark", &dir, 1);
+        assert_eq!(f.len(), 2);
+        assert!(!mark.exists());
+        f.sweep_retention();
+        assert_eq!(
+            channel_dirs(&dir.join("reset").join("mark")),
+            ["v0000000002"],
+            "retention deletes, as before"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The events are made durable before the log is given up. If they cannot
+    /// be, it is not.
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_reset_needs_the_old_events_on_disk() {
+        let dir = tmp_persistent_dir("reset_sync");
+        let f = make_persistent("reset/sync", &dir);
+        f.append(b"event").unwrap();
+        f.disk().unwrap().arm_next_sync_failure();
+        assert!(f.reset_to(100).is_err());
+        assert_eq!(f.len_and_next_seq(), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn no_reset_under_a_typed_store() {
+        struct Reader;
+        impl LogReader for Reader {
+            fn reads_from(&self) -> Option<u64> {
+                Some(0)
+            }
+        }
+        let dir = tmp_persistent_dir("reset_folded");
+        let f = make_persistent("reset/folded", &dir);
+        f.append(b"event").unwrap();
+        let reader: Arc<dyn LogReader> = Arc::new(Reader);
+        f.register_reader(Arc::downgrade(&reader));
+        assert!(f.reset_to(100).is_err());
+        assert_eq!(f.len_and_next_seq(), (1, 1));
+        drop(reader);
+        assert_eq!(f.reset_to(100).unwrap(), Some(0..1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows does not rename a directory while a file in it is open. The
+    /// old generation then waits for an open that can, through any number of
+    /// compactions.
+    #[cfg(all(feature = "redex-disk", windows))]
+    #[test]
+    fn events_somebody_reads_are_set_aside_by_a_later_open() {
+        let dir = tmp_persistent_dir("reset_open_handle");
+        let channel = dir.join("reset").join("open-handle");
+        let f = open_persistent_with_retention("reset/open-handle", &dir, 1);
+        f.append(b"given up").unwrap();
+        let scanner = std::fs::File::open(channel.join("v0000000001").join("dat")).unwrap();
+        assert_eq!(f.reset_to(100).unwrap(), Some(0..1));
+        assert_eq!(channel_dirs(&channel), ["v0000000001", "v0000000002"]);
+        for _ in 0..3 {
+            f.append(b"an event").unwrap();
+            f.append(b"another").unwrap();
+            f.sweep_retention();
+        }
+        f.close().unwrap();
+        let f = open_persistent_with_retention("reset/open-handle", &dir, 1);
+        assert_eq!(f.len_and_next_seq(), (1, 106));
+        assert_eq!(channel_dirs(&channel), ["v0000000001", "v0000000005"]);
+        f.close().unwrap();
+        drop(scanner);
+        let f = open_persistent_with_retention("reset/open-handle", &dir, 1);
+        assert_eq!(f.len_and_next_seq(), (1, 106));
+        assert_eq!(channel_dirs(&channel), ["behind@0-1", "v0000000005"]);
+        assert_eq!(
+            events_in(&channel.join("behind@0-1")),
+            [(0, b"given up".to_vec())]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

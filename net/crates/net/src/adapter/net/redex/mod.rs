@@ -80,7 +80,7 @@ pub use replication_catchup::{
     CHUNK_MAX_HARD_CEILING_BYTES,
 };
 pub use replication_config::{
-    PlacementStrategy, ReplicationConfig, ReplicationConfigError, UnderCapacity,
+    BehindRetention, PlacementStrategy, ReplicationConfig, ReplicationConfigError, UnderCapacity,
     BACKGROUND_FRACTION_DEFAULT, COLOCATE_WITH_METADATA_KEY, COLOCATE_WITH_STRICT_METADATA_KEY,
     HEARTBEAT_MS_DEFAULT, HEARTBEAT_MS_MAX, HEARTBEAT_MS_MIN, PEER_SYNC_BYTES_PER_S_DEFAULT,
     PEER_SYNC_BYTES_PER_S_MIN, REPLICATION_BUDGET_FRACTION_DEFAULT, REPLICATION_FACTOR_DEFAULT,
