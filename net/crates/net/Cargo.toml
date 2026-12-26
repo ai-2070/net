@@ -53,7 +53,7 @@ categories = ["asynchronous", "concurrency", "data-structures"]
 # for `tests/loom_models.rs` (FAILURE_PATH_HARDENING_PLAN
 # Stage 2). Declaring it here suppresses the stable-compiler
 # `unexpected_cfgs` warning without affecting default builds.
-# `verus_only`: contracts that only Verus sees (`proofs/token/README.md`).
+# `verus_only`: contracts that only Verus sees (the READMEs in `proofs`).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(verus_only)'] }
 
 [lints.clippy]

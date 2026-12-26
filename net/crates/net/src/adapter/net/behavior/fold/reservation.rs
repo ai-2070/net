@@ -78,11 +78,24 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 use crate::adapter::net::current_timestamp_micros;
 
 use super::state::{FoldEntry, FoldState, MergeAction, NoIndex, NodeId};
 use super::{FoldKind, SignedAnnouncement};
+
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. What they say and how to check them is in
+// `proofs/reservation/README.md` of this crate.
+#[cfg(verus_only)]
+use crate::{models::secs_of, rules::*};
+#[cfg(verus_only)]
+#[path = "../../../../../proofs/reservation/src/node.rs"]
+mod node;
+#[cfg(verus_only)]
+use node::existing_of;
 
 /// Resource identifier — opaque `u64`. Callers map their
 /// per-resource naming (host:GPU, pool/slot, ...) into this
@@ -142,9 +155,11 @@ pub enum ReservationState {
     },
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl ReservationState {
     /// Publisher currently holding the resource, if any.
     /// `Free` returns `None`.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == held_by(*self)))]
     pub fn holder(&self) -> Option<NodeId> {
         match self {
             ReservationState::Free | ReservationState::Released { .. } => None,
@@ -156,6 +171,7 @@ impl ReservationState {
 
     /// Whether nobody holds the resource: `Free`, or a `Released`
     /// acquisition.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == (held_by(*self) is None)))]
     pub fn is_free(&self) -> bool {
         matches!(
             self,
@@ -255,21 +271,32 @@ pub fn live_holder_of(
 /// covers it. The default is 30 s, independent of `until_unix_us`, so a
 /// 60 s reservation used to vanish at 30 s and a second claimant could
 /// take a resource still reserved.
+#[cfg_attr(verus_only, verus_spec())]
 pub(crate) fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
+    ttl_secs_at(until_unix_us, current_timestamp_micros())
+}
+
+/// [`reservation_ttl_secs`] when the clock shows `now_unix_us`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures outlives(r, until_unix_us, now_unix_us, secs_of(<ReservationFold as FoldKind>::DEFAULT_TTL)),
+))]
+fn ttl_secs_at(until_unix_us: u64, now_unix_us: u64) -> Option<u32> {
     let remaining_secs = until_unix_us
-        .saturating_sub(current_timestamp_micros())
+        .saturating_sub(now_unix_us)
         .div_ceil(1_000_000)
         + 1;
     (remaining_secs > ReservationFold::DEFAULT_TTL.as_secs())
-        .then(|| u32::try_from(remaining_secs).unwrap_or(u32::MAX))
+        .then_some(u32::try_from(remaining_secs).unwrap_or(u32::MAX))
 }
 
 /// Marker type for the [`FoldKind`] impl. `ReservationFold`
 /// itself carries no state — that lives in the
 /// [`super::Fold`] instance parameterized by this type.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug)]
 pub struct ReservationFold;
 
+#[cfg_attr(verus_only, verus_verify)]
 impl FoldKind for ReservationFold {
     /// Reserved built-in fold id `3` per the plan's
     /// "Reserved range" note in [`FoldKind::KIND_ID`].
@@ -280,6 +307,7 @@ impl FoldKind for ReservationFold {
     /// sweeper. Distinct from the `until_unix_us` deadline on
     /// `Reserved`, which controls when a foreign publisher may
     /// take the reservation over.
+    #[cfg_attr(verus_only, verifier::external_body)]
     const DEFAULT_TTL: Duration = Duration::from_secs(30);
 
     type Key = ResourceId;
@@ -289,104 +317,26 @@ impl FoldKind for ReservationFold {
     type Index = NoIndex;
     type KeyHasher = std::collections::hash_map::RandomState;
 
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == payload.resource_id))]
     fn key_for(_publisher: NodeId, payload: &Self::Payload) -> Self::Key {
         payload.resource_id
     }
 
+    #[cfg_attr(verus_only, verifier::external_body)]
     fn build_index() -> NoIndex {
         NoIndex
     }
 
     /// State-machine merge — see module doc for the full table.
+    #[cfg_attr(verus_only, verus_spec())]
     fn merge(
         existing: Option<&FoldEntry<Self>>,
         incoming: &SignedAnnouncement<Self::Payload>,
     ) -> MergeAction {
-        let publisher = incoming.node_id;
-        let Some(entry) = existing else {
-            // No prior entry → the first announcement installs, as
-            // over `Free`: the state machine starts from whatever the
-            // publisher claims, and later transitions are gated
-            // against this baseline. Like a claim of a free resource,
-            // it may name only the publisher as holder.
-            return if incoming
-                .payload
-                .state
-                .holder()
-                .is_none_or(|holder| holder == publisher)
-            {
-                MergeAction::Insert
-            } else {
-                MergeAction::Reject
-            };
-        };
-
-        let same_publisher = entry.node_id == publisher;
-
-        // Same-publisher updates: gate on generation strictly
-        // monotonic (the standard anti-reorder mechanism) AND
-        // legal state transition.
-        if same_publisher {
-            if incoming.generation <= entry.generation {
-                return MergeAction::Reject;
-            }
-            return if legal_same_publisher(&entry.payload.state, &incoming.payload.state, publisher)
-            {
-                MergeAction::Replace
-            } else {
-                MergeAction::Reject
-            };
-        }
-
-        // Cross-publisher transitions: no generation check (the
-        // new publisher's counter is independent of the prior
-        // holder's). The Ed25519 verify at dispatch time
-        // already authenticated the publisher claim; here we
-        // only check the state-machine legality.
-        match (&entry.payload.state, &incoming.payload.state) {
-            // Free (or a released acquisition) → anyone can claim it for
-            // themselves. A state naming a holder must name the
-            // publisher: nobody installs a claim on another node's
-            // behalf (an `Activated { holder: other }` would pin the
-            // island to a node that never claimed it).
-            // A holderless state over a free one claims nothing and is the
-            // free-to-free no-op, refused as it is for the same publisher;
-            // replacing would only hand the entry to another publisher.
-            (ReservationState::Free | ReservationState::Released { .. }, to) => {
-                if to.holder() == Some(publisher) {
-                    MergeAction::Replace
-                } else {
-                    MergeAction::Reject
-                }
-            }
-            // Reserved{H} → only legal foreign update is a
-            // takeover of an expired reservation by a fresh
-            // `Reserved` from the new holder.
-            (
-                ReservationState::Reserved {
-                    until_unix_us: deadline,
-                    ..
-                },
-                ReservationState::Reserved {
-                    holder: new_holder, ..
-                },
-            ) => {
-                if *new_holder == publisher && reservation_expired(*deadline) {
-                    MergeAction::Replace
-                } else {
-                    MergeAction::Reject
-                }
-            }
-            // Active{H} cannot be changed by anyone but H.
-            (ReservationState::Active { .. } | ReservationState::Activated { .. }, _) => {
-                MergeAction::Reject
-            }
-            // Reserved{H} → anything-non-Reserved by ≠H is
-            // rejected; only the holder can complete or release.
-            (ReservationState::Reserved { .. }, _) => MergeAction::Reject,
-        }
+        merge_at(existing, incoming, current_timestamp_micros)
     }
 
+    #[cfg_attr(verus_only, verifier::external_body)]
     fn query(
         state: &FoldState<Self>,
         _index: &NoIndex,
@@ -420,6 +370,110 @@ impl FoldKind for ReservationFold {
     }
 }
 
+/// [`ReservationFold::merge`] with the clock injected. `now` is read only
+/// when a foreign `Reserved` meets a `Reserved` entry: once its
+/// `until_unix_us` has passed, a foreign publisher may take it over.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires now.requires(()),
+    ensures (forall|at: u64| r == #[trigger] verdict(existing_of(existing), heard_of(*incoming), at))
+        || exists|at: u64| #[trigger] now.ensures((), at) && r == verdict(existing_of(existing), heard_of(*incoming), at),
+))]
+fn merge_at(
+    existing: Option<&FoldEntry<ReservationFold>>,
+    incoming: &SignedAnnouncement<ReservationAnnouncement>,
+    now: impl FnOnce() -> u64,
+) -> MergeAction {
+    let publisher = incoming.node_id;
+    let Some(entry) = existing else {
+        // No prior entry → the first announcement installs, as
+        // over `Free`: the state machine starts from whatever the
+        // publisher claims, and later transitions are gated
+        // against this baseline. Like a claim of a free resource,
+        // it may name only the publisher as holder.
+        return if names_only(&incoming.payload.state, publisher) {
+            MergeAction::Insert
+        } else {
+            MergeAction::Reject
+        };
+    };
+
+    let same_publisher = entry.node_id == publisher;
+
+    // Same-publisher updates: gate on generation strictly
+    // monotonic (the standard anti-reorder mechanism) AND
+    // legal state transition.
+    if same_publisher {
+        if incoming.generation <= entry.generation {
+            return MergeAction::Reject;
+        }
+        return if legal_same_publisher(&entry.payload.state, &incoming.payload.state, publisher) {
+            MergeAction::Replace
+        } else {
+            MergeAction::Reject
+        };
+    }
+
+    // Cross-publisher transitions: no generation check (the
+    // new publisher's counter is independent of the prior
+    // holder's). The Ed25519 verify at dispatch time
+    // already authenticated the publisher claim; here we
+    // only check the state-machine legality.
+    match (&entry.payload.state, &incoming.payload.state) {
+        // Free (or a released acquisition) → anyone can claim it for
+        // themselves. A state naming a holder must name the
+        // publisher: nobody installs a claim on another node's
+        // behalf (an `Activated { holder: other }` would pin the
+        // island to a node that never claimed it).
+        // A holderless state over a free one claims nothing and is the
+        // free-to-free no-op, refused as it is for the same publisher;
+        // replacing would only hand the entry to another publisher.
+        (ReservationState::Free | ReservationState::Released { .. }, to) => {
+            if to.holder() == Some(publisher) {
+                MergeAction::Replace
+            } else {
+                MergeAction::Reject
+            }
+        }
+        // Reserved{H} → only legal foreign update is a
+        // takeover of an expired reservation by a fresh
+        // `Reserved` from the new holder.
+        (
+            ReservationState::Reserved {
+                until_unix_us: deadline,
+                ..
+            },
+            ReservationState::Reserved {
+                holder: new_holder, ..
+            },
+        ) => {
+            if *new_holder == publisher && now() >= *deadline {
+                MergeAction::Replace
+            } else {
+                MergeAction::Reject
+            }
+        }
+        // Active{H} cannot be changed by anyone but H.
+        (ReservationState::Active { .. } | ReservationState::Activated { .. }, _) => {
+            MergeAction::Reject
+        }
+        // Reserved{H} → anything-non-Reserved by ≠H is
+        // rejected; only the holder can complete or release.
+        (ReservationState::Reserved { .. }, _) => MergeAction::Reject,
+    }
+}
+
+/// Does this state name `publisher` as holder (if it has one)? `Free`
+/// has no holder and trivially passes.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == (held_by(*state) matches Some(h) ==> h == publisher),
+))]
+fn names_only(state: &ReservationState, publisher: NodeId) -> bool {
+    match state.holder() {
+        None => true,
+        Some(h) => h == publisher,
+    }
+}
+
 /// Same-publisher legal transitions. `publisher` is the actor
 /// who emitted the incoming announcement; for same-publisher
 /// updates the caller has already established that
@@ -427,14 +481,11 @@ impl FoldKind for ReservationFold {
 /// referring to a holder MUST name `publisher` (else the
 /// publisher is trying to claim someone else's slot via their
 /// own announcement, which is illegal).
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r == (publisher_may(*from, *to) && (held_by(*to) matches Some(h) ==> h == publisher)),
+))]
 fn legal_same_publisher(from: &ReservationState, to: &ReservationState, publisher: NodeId) -> bool {
-    // Helper: does this state name `publisher` as holder (if it
-    // has one)? `Free` has no holder and trivially passes.
-    let same_holder = |s: &ReservationState| match s.holder() {
-        None => true,
-        Some(h) => h == publisher,
-    };
-    if !same_holder(to) {
+    if !names_only(to, publisher) {
         // Publisher trying to install a state with a foreign
         // holder via their own announcement. Reject — holder
         // claims must match the publisher identity.
@@ -484,13 +535,6 @@ fn legal_same_publisher(from: &ReservationState, to: &ReservationState, publishe
         // reserving.
         (Active { .. }, Reserved { .. }) => false,
     }
-}
-
-/// Has the publisher-declared `until_unix_us` deadline passed?
-/// Returns `true` if a foreign publisher is now allowed to take
-/// over the reservation.
-fn reservation_expired(until_unix_us: u64) -> bool {
-    current_timestamp_micros() >= until_unix_us
 }
 
 #[cfg(test)]
@@ -1471,5 +1515,75 @@ mod tests {
         let bytes = ann.encode().expect("encode");
         let outcome = registry.dispatch(&bytes, kp.entity_id()).expect("dispatch");
         assert_eq!(outcome, ApplyOutcome::Inserted);
+    }
+
+    /// `apply` keeps an announcement if and only if `merge` takes it, and is
+    /// otherwise without effect: what `proofs/reservation` takes for granted
+    /// of it. Over random announcements for a few resources.
+    #[test]
+    fn apply_does_what_merge_says() {
+        use rand::{RngExt, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EED);
+        let fold = new_fold();
+        let mut taken = 0;
+        for _ in 0..20_000 {
+            let node = rng.random_range(1..4u64);
+            let holder = if rng.random_ratio(9, 10) { node } else { 1 };
+            let state = match rng.random_range(0..5) {
+                0 => ReservationState::Free,
+                1 => ReservationState::Reserved {
+                    holder,
+                    until_unix_us: [fresh_deadline_us(), expired_deadline_us()]
+                        [rng.random_range(0..2usize)],
+                },
+                2 => ReservationState::Active { holder, job_id: 7 },
+                3 => activated(holder, rng.random_range(1..3)),
+                _ => ReservationState::Released {
+                    acquisition: rng.random_range(1..3),
+                },
+            };
+            let resource_id = rng.random_range(0..3);
+            let ann = SignedAnnouncement::placeholder(
+                ReservationFold::KIND_ID,
+                0,
+                node,
+                rng.random_range(0..40),
+                EnvelopeMeta::default(),
+                ReservationAnnouncement { resource_id, state },
+            );
+            let entry = |id| {
+                fold.with_state(|s| {
+                    s.entries
+                        .get(&id)
+                        .map(|e| (e.node_id, e.generation, e.payload.clone()))
+                })
+            };
+            let before = [entry(0), entry(1), entry(2)];
+            let verdict = fold.with_state(|s| {
+                ReservationFold::merge(s.entries.get(&ann.payload.resource_id), &ann)
+            });
+            let outcome = fold.apply(ann.clone());
+            let mut after = before;
+            if ann.generation == 0 {
+                assert!(outcome.is_err());
+            } else {
+                let expected = match verdict {
+                    MergeAction::Insert => ApplyOutcome::Inserted,
+                    MergeAction::Replace => ApplyOutcome::Replaced,
+                    MergeAction::Reject => ApplyOutcome::Rejected,
+                };
+                assert_eq!(outcome.expect("apply"), expected);
+                if verdict != MergeAction::Reject {
+                    taken += 1;
+                    after[resource_id as usize] = Some((ann.node_id, ann.generation, ann.payload));
+                }
+            }
+            assert_eq!([entry(0), entry(1), entry(2)], after);
+            // Start again now and then: generations only rise.
+            if rng.random_ratio(1, 50) {
+                fold.evict_node(node, "test");
+            }
+        }
+        assert!(taken > 1_000, "{taken} were taken");
     }
 }

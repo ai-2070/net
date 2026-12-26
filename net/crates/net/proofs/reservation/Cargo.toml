@@ -1,0 +1,26 @@
+# Proofs about the reservation fold and the task lease, checked by Verus. See README.md.
+#
+# A package and a workspace of its own: nothing in Net depends on it, it is never published, and
+# `net-mesh` gains no dependency from it. It compiles the same source files.
+[package]
+name = "net-mesh-reservation-proof"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+ed25519-dalek = "3"
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive", "rc"] }
+smallvec = "1.16"
+thiserror = "2"
+# The library of the Verus release that CI pins: the two move together.
+vstd = "=0.0.0-2026-12-20-0236"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(verus_only)", "cfg(nocap_canary)", "cfg(nocap_run, values(any()))"] }
