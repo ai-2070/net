@@ -1078,6 +1078,11 @@ impl OrgParts {
         };
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
+        // As the receiver does: a second swept before the clock stepped back
+        // is swept again.
+        inner
+            .swept_secs
+            .take_if(|swept| *swept > now.unix_ms / 1_000);
         let verdict = inner.receiver.receive(from, origin, part, now);
         let expiry = inner.receiver.profile().clamp_expiry(header.expiry, now);
         let events = inner.receiver.take_events();

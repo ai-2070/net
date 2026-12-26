@@ -1396,7 +1396,7 @@ fn an_expiry_past_the_maximum_ttl_is_clamped() {
 }
 
 /// Entries and tombstones count together against the entry cap: a
-/// tombstone for an entry never held, at the cap, is not remembered.
+/// tombstone for an entry never held, at the cap, takes no place in it.
 #[test]
 fn tombstones_count_against_the_entry_cap() {
     let profile = ReceiverProfile {
@@ -1781,4 +1781,121 @@ fn an_entry_leaves_on_the_first_tick_of_its_expiry_second() {
     }
     rx.tick(later(t, deadline));
     assert!(held_ids(&rx).is_empty());
+}
+
+/// A stream full at `cap` refuses `c` (or has not heard of it), then hears
+/// that `c` was removed, and only then the older revision that has it, by
+/// which time there is room.
+fn removed_while_full(cap: usize, refused_first: bool) -> CapPartReceiver {
+    let profile = ReceiverProfile {
+        max_entries_per_stream: cap,
+        ..ReceiverProfile::NATIVE
+    };
+    let mut rx = CapPartReceiver::new(profile);
+    let t = now();
+    let soon = (t.unix_ms / 1_000) as u32 + 10;
+    let (a, c) = (body("a", 30), body("c", 30));
+    let has_c = [EntryRecord::upsert(EntryKind::TOOL, "c", &c)];
+    let send = |rx: &mut CapPartReceiver, revision, records: &[EntryRecord<'_>], expiry, at| {
+        for part in emit(ERA, revision, records, expiry) {
+            assert_eq!(deliver(rx, &part, at), PartVerdict::Accepted);
+        }
+    };
+    let holds_a = [EntryRecord::upsert(EntryKind::TOOL, "a", &a)];
+    send(&mut rx, 0, &holds_a, soon, t);
+    let first = if refused_first { &has_c } else { &holds_a };
+    send(&mut rx, 1, first, soon, t);
+    let gone = [EntryRecord::tombstone(EntryKind::TOOL, "c")];
+    send(&mut rx, 3, &gone, EXPIRY, t);
+    assert!(!rx.is_complete(stream()), "revision 2 is missing");
+
+    let t = later(t, 11_000);
+    rx.tick(t);
+    assert!(held_ids(&rx).is_empty(), "a expired, which makes room");
+    send(&mut rx, 2, &has_c, EXPIRY, t);
+    rx
+}
+
+/// A removal is remembered though the stream was full when it came: an older
+/// record that arrives late does not bring the entry back. Nothing is missing
+/// then, so the stream is complete.
+#[test]
+fn an_entry_removed_while_the_stream_was_full_does_not_come_back() {
+    for cap in [1, 8] {
+        for refused_first in [true, false] {
+            let rx = removed_while_full(cap, refused_first);
+            assert!(held_ids(&rx).is_empty(), "cap {cap}, {refused_first}");
+            assert!(rx.is_complete(stream()), "cap {cap}, {refused_first}");
+            assert_incomplete_tracked(&rx);
+        }
+    }
+}
+
+/// A removal remembered so makes way for a newer version of the entry, and
+/// goes with its expiry like any tombstone.
+#[test]
+fn a_removal_remembered_past_the_cap_yields_to_a_newer_record_and_expires() {
+    let mut rx = removed_while_full(1, true);
+    let c = body("c", 30);
+    let again = [EntryRecord::upsert(EntryKind::TOOL, "c", &c)];
+    for part in emit(ERA, 4, &again, EXPIRY) {
+        deliver(&mut rx, &part, later(now(), 12_000));
+    }
+    assert_eq!(held_ids(&rx), ["c"]);
+
+    let mut rx = removed_while_full(1, true);
+    let deadline = u64::from(EXPIRY) * 1_000 - now().unix_ms;
+    rx.tick(later(now(), deadline));
+    assert_eq!(rx.streams().count(), 0, "nothing is left of the stream");
+}
+
+/// What is remembered is bounded: past the cap a removal is not, and the
+/// stream says that it may be wrong instead.
+#[test]
+fn removals_past_what_is_remembered_leave_the_stream_incomplete() {
+    let profile = ReceiverProfile {
+        max_entries_per_stream: 2,
+        ..ReceiverProfile::NATIVE
+    };
+    let mut rx = CapPartReceiver::new(profile);
+    let gone = |ids: &[&'static str]| {
+        ids.iter()
+            .map(|id| EntryRecord::tombstone(EntryKind::TOOL, id))
+            .collect::<Vec<_>>()
+    };
+    // Two that fill the stream, then two past it.
+    for (revision, ids, complete) in [
+        (0, &["w", "x"][..], true),
+        (1, &["y", "z"], true),
+        (2, &["v"], false),
+    ] {
+        for part in emit(ERA, revision, &gone(ids), EXPIRY) {
+            deliver(&mut rx, &part, now());
+        }
+        assert_eq!(rx.is_complete(stream()), complete, "revision {revision}");
+    }
+    // The next era starts afresh.
+    for part in emit(ERA + 1, 0, &gone(&["w"]), EXPIRY) {
+        deliver(&mut rx, &part, now());
+    }
+    assert!(rx.is_complete(stream()));
+}
+
+/// The clock steps back to before a second that was swept, a part arrives
+/// that expires by that second, and no tick runs until the clock is there
+/// again. That tick sweeps.
+#[test]
+fn a_second_swept_before_the_clock_stepped_back_is_swept_again() {
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    let ahead = later(now(), 60_000);
+    rx.tick(ahead);
+    let node = body("node", 100);
+    let expiry = (ahead.unix_ms / 1_000) as u32;
+    let records = [EntryRecord::upsert(EntryKind::NODE, "", &node)];
+    for part in emit(ERA, 0, &records, expiry) {
+        assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+    }
+    assert_eq!(held_ids(&rx), [""]);
+    rx.tick(ahead);
+    assert!(held_ids(&rx).is_empty(), "expired by the second it is");
 }
