@@ -92,7 +92,7 @@ The daemon goes on working at its source until the cutover, and callers get its 
 
 Channels that the daemon subscribes to or leaves through `DaemonRuntime` during the move are logged with the events, and the target brings the publishers in line when it goes live. Before the source stops the daemon, it has the target join the channels that were added, and waits up to ten seconds for that, so that nothing published meanwhile is missed. A target or orchestrator that runs version 0.50 or older does not do this: it joins when the daemon is live there.
 
-If the target could not reach the daemon's state that way, the source refuses the cutover: the migration fails and the daemon stays where it was. That happens when an event over 7,000 bytes or more than 64 MiB of events (`max_log_bytes`, see [Large daemons](#large-daemons)) arrived during the move, when a standby group replaced the daemon's state meanwhile, or when events arrived and the target runs a version that cannot replay them.
+If the target could not reach the daemon's state that way, the source refuses the cutover: the migration fails and the daemon stays where it was. That happens when more than 64 MiB of events (`max_log_bytes`, see [Large daemons](#large-daemons)) or a single event of more than that arrived during the move, when an event over 7,000 bytes arrived and the target or the orchestrator runs version 0.50 or older, when a standby group replaced the daemon's state meanwhile, or when events arrived and the target runs a version that cannot replay them.
 
 ### Migration Orchestrator
 

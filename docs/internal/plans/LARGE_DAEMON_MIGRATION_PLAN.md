@@ -191,8 +191,14 @@ Set with `MigrationLimits`, on `DaemonRuntime::set_migration_limits`.
 - Timeouts count progress, a chunk that arrived or an event that was replayed,
   and not the time since the start.
 
-One event of more than about 7 KB still breaks a move off. That is a limit of
-the message format, not of the state, and is not part of this.
+One event of more than 7,000 bytes used to break a move off, as it does not fit
+in a `BufferedEvents` message. *Fixed 2026-12-26:* it is cut into parts of that
+size (`EventPart`), and the target puts it together in its place among the
+others. In a log on disk it is an entry like any other. The limit for one event
+is 64 MiB, what a target holds of events that wait. A target says with a bit of
+its `ReplayComplete` that it takes these, and the orchestrator passes the bit on
+to the source in the cutover. If either runs an older version the bit is
+missing, and the source refuses the cutover as before: the daemon stays.
 
 ## Phases
 

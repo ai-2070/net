@@ -8,6 +8,7 @@ use bytes::Bytes;
 
 use super::bindings::{MoveEntry, SubscriptionChange};
 use super::large_snapshot::{ChunkWriter, RefKind, SnapshotRef, WrittenSnapshot};
+use super::orchestrator::MAX_LOGGED_EVENT_PAYLOAD;
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::causal::{CausalEvent, CausalLink, CAUSAL_LINK_SIZE};
 
@@ -45,6 +46,9 @@ pub(crate) struct LogWriter {
 
 const EVENT: u8 = 0;
 const SUBSCRIPTION: u8 = 1;
+
+/// What an event has besides its payload: its kind, link and `received_at`.
+const EVENT_OVERHEAD_BYTES: usize = 1 + CAUSAL_LINK_SIZE + 8;
 
 impl LogWriter {
     pub(crate) fn new(room: LogRoom) -> io::Result<Self> {
@@ -105,12 +109,15 @@ pub(crate) fn read_entry(log: &mut impl Read) -> io::Result<Option<MoveEntry>> {
     }
     log.read_exact(&mut len[1..])?;
     let len = u32::from_le_bytes(len) as usize;
-    // An entry fits a migration message, or it is not logged.
-    if len > super::orchestrator::wire::MAX_MIGRATION_MESSAGE_BYTES {
+    // No larger entry is logged.
+    if len > MAX_LOGGED_EVENT_PAYLOAD + EVENT_OVERHEAD_BYTES {
         return Err(broken());
     }
-    let mut record = vec![0; len];
-    log.read_exact(&mut record)?;
+    // Not reserved in advance, as the log may be cut short.
+    let mut record = Vec::new();
+    if log.take(len as u64).read_to_end(&mut record)? != len {
+        return Err(broken());
+    }
     let (kind, record) = record.split_first().ok_or_else(broken)?;
     let entry = match *kind {
         EVENT => {
@@ -179,6 +186,7 @@ mod tests {
         let mut entries: Vec<_> = (0..700).map(|i| event(i, 7000)).collect();
         entries.push(change);
         entries.push(event(700, 0));
+        entries.push(event(701, 300_000));
         let mut writer = LogWriter::new(room).unwrap();
         for entry in &entries {
             writer.write(entry).unwrap();

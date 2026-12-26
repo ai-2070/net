@@ -156,7 +156,7 @@ What survives a migration:
 
 - **The daemon's identity.** The origin hash and entity id don't change, and by default the ed25519 keypair travels with the snapshot, sealed to the target node. Clients addressing the daemon by origin don't notice the move.
 - **The causal chain.** The target resumes at `snapshot.through_seq + 1`. Events from before cutover and after cutover form one contiguous chain.
-- **In-flight events.** Events that the source processed during the transfer are logged there, shipped to the target, and replayed in the same order. Nothing is dropped, provided that `process` leads to the same state when it gets the same events again. If the events cannot be handed over, for instance because one was over 7,000 bytes, the migration fails and the daemon stays on the source.
+- **In-flight events.** Events that the source processed during the transfer are logged there, shipped to the target, and replayed in the same order. Nothing is dropped, provided that `process` leads to the same state when it gets the same events again. If the events cannot be handed over, for instance because they are more than 64 MiB and `max_log_bytes` allows no more, or because one is over 7,000 bytes and the target or the orchestrator runs version 0.50 or older, the migration fails and the daemon stays on the source.
 - **Routing.** Peers reach the daemon by `origin_hash`, which doesn't change. The routing plane updates as part of cutover.
 
 What doesn't survive a migration:

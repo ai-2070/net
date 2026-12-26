@@ -21,6 +21,25 @@ use super::registry::DaemonRegistry;
 use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::state::snapshot::StateSnapshot;
 
+/// What a target can replay, as the cutover says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Replays {
+    /// Events and changes of subscriptions.
+    pub events: bool,
+    /// Also events that are too large for one message.
+    pub event_parts: bool,
+}
+
+/// Whether it replays events, as targets did before they took large ones.
+impl From<bool> for Replays {
+    fn from(events: bool) -> Self {
+        Self {
+            events,
+            event_parts: false,
+        }
+    }
+}
+
 /// Per-daemon source-side migration state.
 #[allow(dead_code)]
 struct SourceMigrationState {
@@ -48,7 +67,7 @@ struct SourceMigrationState {
 struct Joining {
     since: Instant,
     /// The `replays` of the cutover.
-    replays: bool,
+    replays: Replays,
     /// The channels it was asked to join, by publisher, and whether it is
     /// done with each.
     asked: HashMap<(u64, ChannelName), bool>,
@@ -310,7 +329,7 @@ impl MigrationSourceHandler {
     pub fn channels_to_join(
         &self,
         daemon_origin: u64,
-        replays: bool,
+        replays: Replays,
         again: bool,
     ) -> Option<Vec<SubscriptionBinding>> {
         let entry = self.migrations.get(&daemon_origin)?;
@@ -350,7 +369,7 @@ impl MigrationSourceHandler {
         daemon_origin: u64,
         publisher: u64,
         channel: ChannelName,
-    ) -> Option<bool> {
+    ) -> Option<Replays> {
         let entry = self.migrations.get(&daemon_origin)?;
         let mut state = entry.lock();
         let joining = state.joining.as_mut()?;
@@ -369,13 +388,13 @@ impl MigrationSourceHandler {
     /// processed since the snapshot and the changes to its subscriptions, for
     /// the target to replay.
     ///
-    /// `replays` says whether the target can. Fails if it cannot reach the
+    /// `replays` says what the target can. Fails if it cannot reach the
     /// daemon's state from here; the migration is then over at this source and
     /// the daemon goes on.
     pub fn on_cutover(
         &self,
         daemon_origin: u64,
-        replays: bool,
+        replays: impl Into<Replays>,
     ) -> Result<Vec<MoveEntry>, MigrationError> {
         let entry = self
             .migrations
@@ -384,7 +403,10 @@ impl MigrationSourceHandler {
 
         let mut state = entry.lock();
         if state.phase != MigrationPhase::Cutover {
-            match self.daemon_registry.hand_over(daemon_origin, replays) {
+            match self
+                .daemon_registry
+                .hand_over(daemon_origin, replays.into())
+            {
                 Ok(done) => {
                     state.final_events = done.entries;
                     state.final_log = done.log;
@@ -748,6 +770,34 @@ mod tests {
             reg.deliver(origin, &make_event(0xA, 2)).unwrap();
             handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
             assert!(handler.on_cutover(origin, false).unwrap().is_empty());
+        }
+    }
+
+    /// A target that takes events in parts gets one of up to 64 MiB.
+    #[test]
+    fn a_large_event_goes_with_the_daemon_if_the_target_takes_it() {
+        use super::super::orchestrator::MAX_LOGGED_EVENT_PAYLOAD;
+        let replays = Replays {
+            events: true,
+            event_parts: true,
+        };
+        for len in [7001, MAX_LOGGED_EVENT_PAYLOAD, MAX_LOGGED_EVENT_PAYLOAD + 1] {
+            let (reg, origin) = setup();
+            let handler = MigrationSourceHandler::new(reg.clone());
+            handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+            let event = CausalEvent {
+                payload: Bytes::from(vec![0; len]),
+                ..make_event(0xA, 1)
+            };
+            reg.deliver(origin, &event).unwrap();
+            let handed_over = handler.on_cutover(origin, replays);
+            if len <= MAX_LOGGED_EVENT_PAYLOAD {
+                assert_eq!(handed_over.unwrap().len(), 1);
+            } else {
+                let refused = handed_over.unwrap_err().to_string();
+                assert!(refused.contains("at most 67108864"), "{refused}");
+                assert!(handler.runs_here(origin));
+            }
         }
     }
 

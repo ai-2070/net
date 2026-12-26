@@ -4,10 +4,11 @@
 //! replaying what the source's copy did since, and activating the daemon
 //! as the authoritative copy after cutover.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map, BTreeMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
@@ -15,7 +16,9 @@ use super::bindings::{MoveEntry, SubscriptionBinding};
 use super::daemon::{DaemonError, DaemonHostConfig, MeshDaemon};
 use super::daemon_factory::DaemonFactoryRegistry;
 use super::host::DaemonHost;
+use super::large_moves::PROGRESS_INTERVAL;
 use super::migration::{MigrationError, MigrationPhase};
+use super::orchestrator::EventPart;
 use super::registry::DaemonRegistry;
 use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::identity::EntityKeypair;
@@ -37,6 +40,10 @@ struct TargetMigrationState {
     replayed_through: u64,
     /// Events pending replay, keyed by sequence for ordered replay.
     pending_events: BTreeMap<u64, MoveEntry>,
+    /// Large events of which not all parts have arrived, by position.
+    partial_events: BTreeMap<u64, PartialEvent>,
+    /// When the orchestrator was last told that parts arrive.
+    parts_told_at: Option<Instant>,
     /// Subscriptions that replayed entries changed, until
     /// [`MigrationTargetHandler::take_changed_subscriptions`].
     changed_subscriptions: Vec<(u64, ChannelName)>,
@@ -48,9 +55,10 @@ struct TargetMigrationState {
     /// its copy.
     log_named: bool,
     /// Running byte total of `pending_events` payload sizes for
-    /// the BufferFull cap below. Tracked alongside the map so the
-    /// cap check is O(1) — otherwise a wire-driven OOM would
-    /// pre-empt by walking the map on every insert.
+    /// the BufferFull cap below, and of what `partial_events` will
+    /// have. Tracked alongside the map so the cap check is O(1) —
+    /// otherwise a wire-driven OOM would pre-empt by walking the
+    /// map on every insert.
     pending_bytes: usize,
     started_at: Instant,
     /// The snapshot it was restored from, once noted.
@@ -59,6 +67,29 @@ struct TargetMigrationState {
     any_snapshot: bool,
     /// When a message last moved it on.
     touched_at: Instant,
+}
+
+/// A large event that arrives in parts.
+struct PartialEvent {
+    link: CausalLink,
+    received_at: u64,
+    payload_len: u32,
+    parts: BTreeMap<u32, Bytes>,
+    /// How many bytes they have together.
+    arrived: usize,
+}
+
+/// What has become of a part of a large event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartOutcome {
+    /// It is not needed: it is a repeat, or the daemon is live.
+    Ignored,
+    /// It is kept until the others arrive. Now and then `tell` has how many
+    /// bytes of the event are here, for the orchestrator to hear that the
+    /// migration goes on.
+    Kept { tell: Option<u64> },
+    /// It was the last one, and the daemon has replayed through this position.
+    Replayed(u64),
 }
 
 /// Maximum bytes worth of out-of-order events the target will
@@ -104,6 +135,65 @@ impl TargetMigrationState {
             || self.deferred_activation.is_some()
             || self.log_named
             || !self.pending_events.is_empty()
+            || !self.partial_events.is_empty()
+    }
+
+    /// Keep a part of a large event. Returns the event once it is whole.
+    ///
+    /// The whole event is counted from its first part on, so that no more are
+    /// begun than there is room for. The memory is only used as they arrive.
+    fn insert_part(&mut self, part: EventPart) -> Result<Option<CausalEvent>, MigrationError> {
+        let len = part.payload_len as usize;
+        let events = self.pending_events.len() + self.partial_events.len();
+        let bytes = self.pending_bytes;
+        let partial = match self.partial_events.entry(part.position) {
+            btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            btree_map::Entry::Vacant(entry) => {
+                if events >= MAX_PENDING_EVENTS
+                    || bytes.saturating_add(len) > MAX_PENDING_BUFFER_BYTES
+                {
+                    return Err(MigrationError::BufferFull { events, bytes });
+                }
+                self.pending_bytes += len;
+                entry.insert(PartialEvent {
+                    link: part.link,
+                    received_at: part.received_at,
+                    payload_len: part.payload_len,
+                    parts: BTreeMap::new(),
+                    arrived: 0,
+                })
+            }
+        };
+        if (partial.link, partial.received_at, partial.payload_len)
+            != (part.link, part.received_at, part.payload_len)
+        {
+            return Err(MigrationError::StateFailed(format!(
+                "the parts of the event at {} are not of the same event",
+                part.position
+            )));
+        }
+        // Each has the length that its index calls for, so they are complete
+        // when their lengths add up.
+        if let btree_map::Entry::Vacant(entry) = partial.parts.entry(part.index) {
+            partial.arrived += part.bytes.len();
+            entry.insert(part.bytes);
+        }
+        if partial.arrived < len {
+            return Ok(None);
+        }
+        let Some(whole) = self.partial_events.remove(&part.position) else {
+            return Ok(None);
+        };
+        self.pending_bytes = self.pending_bytes.saturating_sub(len);
+        let mut payload = Vec::with_capacity(len);
+        for part in whole.parts.into_values() {
+            payload.extend_from_slice(&part);
+        }
+        Ok(Some(CausalEvent {
+            link: whole.link,
+            payload: payload.into(),
+            received_at: whole.received_at,
+        }))
     }
 
     /// Insert a pending event after checking the per-daemon byte
@@ -346,6 +436,8 @@ impl MigrationTargetHandler {
                 deferred_activation: None,
                 log_named: false,
                 pending_events: BTreeMap::new(),
+                partial_events: BTreeMap::new(),
+                parts_told_at: None,
                 changed_subscriptions: Vec::new(),
                 pending_bytes: 0,
                 started_at: Instant::now(),
@@ -557,6 +649,48 @@ impl MigrationTargetHandler {
         self.drain_pending(&mut state)?;
 
         Ok(state.replayed_through)
+    }
+
+    /// [`Self::replay_from`] for part of an event that is too large for one
+    /// message. The event is replayed in its place once all of it is here.
+    pub(crate) fn replay_part(
+        &self,
+        daemon_origin: u64,
+        part: EventPart,
+    ) -> Result<PartOutcome, MigrationError> {
+        if !part.is_valid() {
+            return Err(MigrationError::StateFailed("malformed EventPart".into()));
+        }
+        let Some(entry) = self.migrations.get(&daemon_origin) else {
+            return Ok(PartOutcome::Ignored);
+        };
+        let mut state = entry.lock();
+        let position = part.position;
+        if state.phase == MigrationPhase::Cutover
+            || position <= state.replayed_through
+            || state.pending_events.contains_key(&position)
+        {
+            return Ok(PartOutcome::Ignored);
+        }
+        state.phase = MigrationPhase::Replay;
+        state.touched_at = Instant::now();
+        let before = state.partial_events.get(&position).map(|it| it.arrived);
+        let Some(event) = state.insert_part(part)? else {
+            let after = state.partial_events.get(&position).map(|it| it.arrived);
+            if before == after {
+                return Ok(PartOutcome::Ignored);
+            }
+            let last = state.parts_told_at;
+            let now = last.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL);
+            if now {
+                state.parts_told_at = Some(Instant::now());
+            }
+            let tell = after.filter(|_| now).map(|bytes| bytes as u64);
+            return Ok(PartOutcome::Kept { tell });
+        };
+        state.try_insert_pending(position, MoveEntry::Event(event))?;
+        self.drain_pending(&mut state)?;
+        Ok(PartOutcome::Replayed(state.replayed_through))
     }
 
     /// Buffer an event arriving during migration (before cutover).
@@ -944,7 +1078,6 @@ mod tests {
     use crate::adapter::net::identity::EntityKeypair;
     use crate::adapter::net::state::causal::{CausalChainBuilder, CausalLink};
     use crate::adapter::net::state::horizon::ObservedHorizon;
-    use bytes::Bytes;
 
     struct AccumDaemon {
         total: u64,
@@ -1059,6 +1192,76 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("does not match"));
+    }
+
+    /// Parts are put together whatever order they come in, a peer cannot
+    /// reserve more than the target holds, and parts of different events are
+    /// not mixed.
+    #[test]
+    fn a_large_event_is_put_together_from_its_parts() {
+        const PART: usize = super::super::orchestrator::MAX_SNAPSHOT_CHUNK_SIZE;
+        let reg = Arc::new(DaemonRegistry::new());
+        let handler = MigrationTargetHandler::new(reg.clone());
+        let kp = EntityKeypair::generate();
+        let origin = kp.origin_hash();
+        let context = RestoreContext {
+            daemon_origin: origin,
+            snapshot: &make_snapshot(&kp, 0, 0),
+            source_node: 0x1111,
+            orchestrator_node: 0x2222,
+        };
+        let new = || Box::new(AccumDaemon { total: 0 }) as Box<dyn MeshDaemon>;
+        let config = DaemonHostConfig::default();
+        handler
+            .restore_snapshot(context, kp.clone(), new, config)
+            .unwrap();
+        let part = |position: u64, payload_len: usize, index: u32| EventPart {
+            position,
+            payload_len: payload_len as u32,
+            index,
+            link: make_event(0xA, position).link,
+            received_at: 0,
+            bytes: Bytes::from(vec![
+                index as u8;
+                PART.min(payload_len - index as usize * PART)
+            ]),
+        };
+        let len = 2 * PART + 1;
+        let send = |part| handler.replay_part(origin, part);
+        assert!(matches!(
+            send(part(2, len, 2)),
+            Ok(PartOutcome::Kept { .. })
+        ));
+        assert_eq!(send(part(2, len, 2)), Ok(PartOutcome::Ignored), "a repeat");
+        assert!(send(part(2, len + 1, 1)).is_err(), "of another event");
+        let mut long = part(2, len, 1);
+        long.bytes = Bytes::from(vec![0; PART + 1]);
+        assert!(send(long).is_err(), "too long");
+        send(part(2, len, 0)).unwrap();
+        // The one before it is still missing.
+        assert_eq!(send(part(2, len, 1)), Ok(PartOutcome::Replayed(0)));
+        assert_eq!(send(part(2, len, 1)), Ok(PartOutcome::Ignored));
+        let first = MoveEntry::Event(make_event(0xA, 1));
+        assert_eq!(handler.replay_from(origin, 1, vec![first]), Ok(2));
+        assert_eq!(send(part(2, len, 1)), Ok(PartOutcome::Ignored));
+        {
+            let state = handler.migrations.get(&origin).unwrap();
+            assert_eq!(state.lock().pending_bytes, 0, "nothing is held any more");
+        }
+
+        // Events that are begun count in full.
+        let most = MAX_PENDING_BUFFER_BYTES;
+        assert!(send(part(4, most, 0)).is_ok());
+        let full = send(part(5, len, 0)).unwrap_err();
+        assert!(matches!(full, MigrationError::BufferFull { .. }), "{full}");
+        // The source has stopped its copy, so this one is not an orphan.
+        assert!(handler.abandon_orphans(Duration::ZERO).is_empty());
+        handler.activate(origin).unwrap();
+        assert_eq!(
+            send(part(4, most, 1)),
+            Ok(PartOutcome::Ignored),
+            "it is live"
+        );
     }
 
     /// The migration subprotocol is wire-driven: any peer that can

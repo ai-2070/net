@@ -46,7 +46,7 @@ pub enum MoveEntry {
 
 impl MoveEntry {
     /// The bytes that have no fixed size.
-    pub(super) fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         match self {
             Self::Event(event) => event.payload.len(),
             Self::Subscription(SubscriptionChange { binding, .. }) => {
