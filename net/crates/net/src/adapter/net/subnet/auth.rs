@@ -39,6 +39,8 @@ use blake2::{
 use dashmap::DashMap;
 use ed25519_dalek::Signature;
 
+pub use super::floor_rules::FloorAcceptance;
+use super::floor_rules::{FloorEntry, SubjectFloorEntry};
 use super::id::{TopologySubnetId, MAX_DEPTH};
 use crate::adapter::net::identity::{EntityId, EntityKeypair};
 
@@ -1055,6 +1057,11 @@ const RIGHT_BITS: [SubnetRights; 3] = [
     SubnetRights::EXPORT,
 ];
 
+/// Which of [`RIGHT_BITS`] are in `rights`.
+fn named_rights(rights: SubnetRights) -> [bool; 3] {
+    RIGHT_BITS.map(|bit| rights.contains(bit))
+}
+
 /// Per-authority floor state + the `subnet_auth_epoch` counter.
 ///
 /// Floors are keyed `(authority, topology_epoch, scope path)` and
@@ -1078,24 +1085,6 @@ pub struct SubnetFloorRegistry {
     after_floor_read: TestHook,
 }
 
-/// What accepting one floor fact did to the registry (SUBNET-07).
-///
-/// Two different facts, deliberately not one boolean: a fact can
-/// advance its key's revision WATERMARK without raising any
-/// enforceable generation. That watermark is still state — it is what
-/// makes an older signed fact stale — so it must be durably retained
-/// even though it revokes nothing and costs no invalidation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FloorAcceptance {
-    /// The fact was accepted into the registry: it created its key or
-    /// advanced the key's revision watermark. Everything accepted must
-    /// be durably logged for a restart to reproduce the registry.
-    pub accepted: bool,
-    /// Enforceable state changed (some generation rose), so live
-    /// authority it covers must be invalidated. Implies `accepted`.
-    pub changed: bool,
-}
-
 /// One-shot test hook (see `SubnetFloorRegistry::after_floor_read`).
 #[cfg(test)]
 #[derive(Default)]
@@ -1106,19 +1095,6 @@ impl std::fmt::Debug for TestHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TestHook")
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct FloorEntry {
-    minimum_generation: u32,
-    revision: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SubjectFloorEntry {
-    revision: u64,
-    /// Per-right minimum generation, indexed like [`RIGHT_BITS`].
-    generations: [u32; 3],
 }
 
 impl SubnetFloorRegistry {
@@ -1193,42 +1169,22 @@ impl SubnetFloorRegistry {
             floor.topology_epoch,
             floor.scope.path.raw(),
         );
-        let mut accepted = false;
-        let mut changed = false;
+        let mut acceptance = FloorAcceptance::default();
         self.floors
             .entry(key)
-            .and_modify(|e| {
-                if floor.revision > e.revision {
-                    // The watermark advances on every newer revision;
-                    // the generation only ever rises.
-                    e.revision = floor.revision;
-                    accepted = true;
-                    if floor.minimum_generation > e.minimum_generation {
-                        e.minimum_generation = floor.minimum_generation;
-                        changed = true;
-                    }
-                }
-            })
+            .and_modify(|e| acceptance = e.advance(floor.minimum_generation, floor.revision))
             .or_insert_with(|| {
-                // A first floor for a never-seen key is a revocation
-                // only if it kills some credential; at generation 0
-                // it kills none, so it must not cost the
-                // authority-wide invalidation an epoch advance
-                // triggers. The entry is stored either way.
-                accepted = true;
-                changed = floor.minimum_generation > 0;
-                FloorEntry {
-                    minimum_generation: floor.minimum_generation,
-                    revision: floor.revision,
-                }
+                let (entry, first) = FloorEntry::first(floor.minimum_generation, floor.revision);
+                acceptance = first;
+                entry
             });
-        if changed {
+        if acceptance.changed {
             self.auth_epochs
                 .entry(*floor.scope.authority.as_bytes())
                 .and_modify(|e| *e += 1)
                 .or_insert(1);
         }
-        Ok(FloorAcceptance { accepted, changed })
+        Ok(acceptance)
     }
 
     /// Maximum applicable floor for a credential scoped at
@@ -1314,35 +1270,20 @@ impl SubnetFloorRegistry {
             floor.scope.path.raw(),
             *floor.subject.as_bytes(),
         );
-        let mut accepted = false;
-        let mut changed = false;
-        let raise = |generations: &mut [u32; 3], changed: &mut bool| {
-            for (i, bit) in RIGHT_BITS.iter().enumerate() {
-                if floor.rights.contains(*bit) && floor.minimum_generation > generations[i] {
-                    generations[i] = floor.minimum_generation;
-                    *changed = true;
-                }
-            }
-        };
+        let named = named_rights(floor.rights);
+        let mut acceptance = FloorAcceptance::default();
         self.subject_floors
             .entry(key)
             .and_modify(|e| {
-                if floor.revision > e.revision {
-                    e.revision = floor.revision;
-                    accepted = true;
-                    raise(&mut e.generations, &mut changed);
-                }
+                acceptance = e.advance(named, floor.minimum_generation, floor.revision);
             })
             .or_insert_with(|| {
-                accepted = true;
-                let mut generations = [0u32; 3];
-                raise(&mut generations, &mut changed);
-                SubjectFloorEntry {
-                    revision: floor.revision,
-                    generations,
-                }
+                let (entry, first) =
+                    SubjectFloorEntry::first(named, floor.minimum_generation, floor.revision);
+                acceptance = first;
+                entry
             });
-        Ok(FloorAcceptance { accepted, changed })
+        Ok(acceptance)
     }
 
     /// Whether a subject floor refuses `subject` the `requested` rights
@@ -1369,18 +1310,15 @@ impl SubnetFloorRegistry {
             return false;
         }
         let (auth, subj) = (*authority.as_bytes(), *subject.as_bytes());
+        let requested = named_rights(requested);
         let mut cursor = target;
         loop {
             if let Some(e) = self
                 .subject_floors
                 .get(&(auth, topology_epoch, cursor.raw(), subj))
             {
-                for (i, bit) in RIGHT_BITS.iter().enumerate() {
-                    let floor = e.generations[i];
-                    if requested.contains(*bit) && floor > 0 && (one_hop || leaf_generation < floor)
-                    {
-                        return true;
-                    }
+                if e.refuses(requested, leaf_generation, one_hop) {
+                    return true;
                 }
             }
             if cursor.is_global() {
@@ -1454,6 +1392,7 @@ impl SubnetFloorRegistry {
             return false;
         }
         let (auth, subj) = (*authority.as_bytes(), *subject.as_bytes());
+        let rights = named_rights(rights);
         self.subject_floors.iter().any(|e| {
             let (k_auth, k_epoch, k_path, k_subj) = *e.key();
             let path = TopologySubnetId::from_raw(k_path);
@@ -1462,10 +1401,7 @@ impl SubnetFloorRegistry {
                 && k_subj == subj
                 && path != scope
                 && scope.is_ancestor_or_self_of(path)
-                && RIGHT_BITS.iter().enumerate().any(|(i, bit)| {
-                    let floor = e.value().generations[i];
-                    rights.contains(*bit) && floor > 0 && (one_hop || leaf_generation < floor)
-                })
+                && e.value().refuses(rights, leaf_generation, one_hop)
         })
     }
 

@@ -17,6 +17,9 @@ on:
       - "net/crates/net/leaf/src/org/window.rs"
       - "net/crates/net/src/adapter/net/behavior/org.rs"
       - "net/crates/net/src/adapter/net/behavior/org_admission_replay.rs"
+      - "net/crates/net/src/adapter/net/behavior/org_revocation_rules.rs"
+      - "net/crates/net/src/adapter/net/subnet/floor_queue.rs"
+      - "net/crates/net/src/adapter/net/subnet/floor_rules.rs"
       - "net/crates/net/src/adapter/net/behavior/fold/reservation.rs"
       - "net/crates/net/src/adapter/net/behavior/fold/state.rs"
       - "net/crates/net/src/adapter/net/behavior/fold/wheel.rs"
@@ -51,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [token, reservation, replay-guard]
+        package: [token, reservation, replay-guard, revocation]
         # `mutants` breaks the code in known ways: a proof that still passes
         # then would prove nothing.
         what: [check, mutants]

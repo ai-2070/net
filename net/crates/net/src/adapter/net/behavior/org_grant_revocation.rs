@@ -33,6 +33,7 @@ use ed25519_dalek::Signature;
 
 use super::org::{current_timestamp, OrgError, OrgId, OrgKeypair};
 use super::org_grant::{OrgCapabilityGrant, OrgDispatcherGrant, MAX_ORG_GRANT_TTL_SECS};
+pub(crate) use super::org_revocation_rules::revocation_entry_expired;
 
 /// Signature domain for [`OrgGrantRevocationBundle`].
 pub const ORG_GRANT_REVOCATION_SIG_DOMAIN: &[u8] = b"net-org-grant-revocation-v1";
@@ -344,13 +345,6 @@ impl<'de> serde::Deserialize<'de> for OrgGrantRevocationBundle {
 
 fn entries_strictly_ascending(entries: &[RevokedGrant]) -> bool {
     entries.windows(2).all(|w| w[0].key() < w[1].key())
-}
-
-/// `true` once an entry with this `not_after` can no longer matter:
-/// the grant it names fails its own validity check at every skew a
-/// verifier may apply.
-pub(crate) fn revocation_entry_expired(not_after: u64, now_secs: u64) -> bool {
-    now_secs > not_after.saturating_add(crate::adapter::net::identity::MAX_TOKEN_CLOCK_SKEW_SECS)
 }
 
 /// Upper bound on how far ahead of `issued_at` an entry's `not_after`
