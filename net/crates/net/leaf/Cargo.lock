@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "net-mesh-leaf"
-version = "0.50.0"
+version = "0.51.0"
 dependencies = [
  "base64",
  "blake2",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "net-mesh-wire"
-version = "0.50.0"
+version = "0.51.0"
 dependencies = [
  "blake2",
  "bytes",
