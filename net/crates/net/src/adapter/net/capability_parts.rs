@@ -1525,6 +1525,11 @@ impl CapabilityParts {
         let inner = &mut *guard;
         inner.dedup.insert(PartKey::of(origin, &header, refresh));
         let era_before = inner.receiver.era(stream).map(|(era, _)| era);
+        // As the receiver does: a second swept before the clock stepped back
+        // is swept again.
+        inner
+            .swept_secs
+            .take_if(|swept| *swept > now.unix_ms / 1_000);
         let verdict = inner.receiver.receive(from, origin, part, now);
         let era_after = inner.receiver.era(stream).map(|(era, _)| era);
         let era_advanced =
