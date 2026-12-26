@@ -1377,7 +1377,8 @@ async fn prepare_refuses_a_different_brief_under_the_same_id() {
 async fn prepare_reports_busy_at_max_in_flight_and_frees_on_expiry() {
     let mut narrow = offer(true);
     narrow.bounds.max_in_flight = 1;
-    narrow.reservation_ttl_secs = 1;
+    // The clock counts whole seconds, so one second may be over at once.
+    narrow.reservation_ttl_secs = 2;
     let fx = pending(true)
         .await
         .serve(vec![A2aServicePolicy::Paid(narrow)], false)
