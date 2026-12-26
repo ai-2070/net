@@ -32,6 +32,16 @@ part-number-unchecked|header|s/ || header.part_number >= header.part_count//
 slice-index-unchecked|header|s/if self.slice_index >= self.slice_count/if false/
 theorem-without-lapse|fencing|s/==> !(#.trigger. calls.i.).reopens(states.i., s)$/==> (#[trigger] calls[i]) == calls[i]/
 theorem-too-strong|fencing|s/version_of(k).0 >= b.streams/version_of(k).0 > b.streams/
+header-field-misplaced|header|s/part_count: u16_at(bytes, 51)/part_count: u16_at(bytes, 49)/
+framing-written-out-of-order|header|s/&self.slice_index.to_le_bytes/\&self.slice_count.to_le_bytes/
+refresh-of-any-part|header|s/if header.part_number != 0 {/if false {/
+record-length-unchecked|record|s/let Some(len_bytes) = rest.get(id_len..id_len + 4) else/let Some(len_bytes) = Some(\&rest[id_len..id_len + 4]) else/
+record-length-wrong|record|s/3 + body_start + body_len/body_start + body_len/
+tombstone-body-dropped|record|s/(true, false) => return Err(PartError::TombstoneWithBody)/(true, false) => None/
+trailing-bytes-accepted|record|s/if used != bytes.len() {/if false {/
+records-never-end|record|s/payload = &payload\[used..\];/payload = \&payload[0..];/
+empty-body-encoded|record|s/if self.body.is_some() && body.is_empty() {/if false {/
+theorem-longer-parts|codec|s/PART_SIGNATURE_SIZE <= MAX_PART_BYTES/PART_SIGNATURE_SIZE <= MAX_PART_BYTES + 1/
 LIST
 }
 
@@ -44,7 +54,7 @@ run() {
     n=$((n + 1)); [ $((n % JOBS)) -eq "$job" ] || continue
     rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/src" "$dir/proof"
     cp -r "$wire/src/cap_part" "$dir/src/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
-    case $file in fencing) file=$dir/proof/src/fencing.rs ;; *) file=$dir/src/cap_part/$file.rs ;; esac
+    case $file in fencing | codec) file=$dir/proof/src/$file.rs ;; *) file=$dir/src/cap_part/$file.rs ;; esac
     cp "$file" "$dir/before"
     case $edit in '|'*) edit="s$edit" ;; esac
     sed -i "$edit" "$file"

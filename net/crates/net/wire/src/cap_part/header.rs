@@ -26,6 +26,13 @@
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
+// What the bytes of a part are, and the round trips.
+#[cfg(verus_only)]
+#[path = "../../proof/src/codec.rs"]
+pub(super) mod codec;
+#[cfg(verus_only)]
+use codec::*;
+
 use super::record::{decode_records, EntryKey, EntryRecord, PackedPart};
 use super::{
     PartError, FLAG_REFRESH, FLAG_SLICE, MAX_PART_BYTES, MAX_PART_PAYLOAD, MAX_SLICE_DATA,
@@ -88,7 +95,11 @@ impl SliceFraming {
     /// The number of slices a record of `entry_len` bytes takes, or
     /// `None` when it is not sliced (it fits one part) or needs more
     /// than `u16::MAX` slices.
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Some <==> entry_len > MAX_PART_PAYLOAD && (entry_len + MAX_SLICE_DATA - 1) / MAX_SLICE_DATA as int <= u16::MAX,
+            r matches Some(n) ==> n == (entry_len + MAX_SLICE_DATA - 1) / MAX_SLICE_DATA as int,
+    ))]
     pub fn slice_count_for(entry_len: usize) -> Option<u16> {
         if entry_len <= MAX_PART_PAYLOAD {
             return None;
@@ -97,7 +108,7 @@ impl SliceFraming {
     }
 
     /// The byte offset of this slice in the record.
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.slice_index * MAX_SLICE_DATA))]
     pub fn offset(&self) -> usize {
         #[cfg(verus_only)]
         proof! { assert(MAX_SLICE_DATA == 1_007) by (compute); }
@@ -105,7 +116,7 @@ impl SliceFraming {
     }
 
     /// The bytes this slice must carry.
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.carries()))]
     pub fn data_len(&self) -> usize {
         let entry_len = self.entry_len as usize;
         entry_len.saturating_sub(self.offset()).min(MAX_SLICE_DATA)
@@ -113,7 +124,7 @@ impl SliceFraming {
 
     /// Check the framing on its own: the index is in range, the count is
     /// the canonical one for `entry_len`.
-    #[cfg_attr(verus_only, verus_spec(r => ensures r is Ok ==> self.slice_index < self.slice_count))]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r is Ok <==> self.canonical()))]
     pub fn validate(&self) -> Result<(), PartError> {
         if self.slice_index >= self.slice_count {
             return Err(PartError::SliceIndexOutOfRange);
@@ -124,24 +135,29 @@ impl SliceFraming {
         }
     }
 
-    #[cfg_attr(verus_only, verifier::external)]
+    #[cfg_attr(verus_only, verus_spec(ensures final(out)@ == old(out)@ + framing_bytes(*self)))]
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.entry_key.0);
         out.extend_from_slice(&self.slice_index.to_le_bytes());
         out.extend_from_slice(&self.slice_count.to_le_bytes());
         out.extend_from_slice(&self.entry_len.to_le_bytes());
+        #[cfg(verus_only)]
+        proof! { assert(out@ =~= old(out)@ + framing_bytes(*self)); }
     }
 
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(r => ensures framing_bytes(r) == bytes@))]
     fn read(bytes: &[u8; SLICE_FRAMING_SIZE]) -> Self {
         let mut key = [0u8; 8];
         key.copy_from_slice(&bytes[0..8]);
-        Self {
+        let framing = Self {
             entry_key: EntryKey(key),
             slice_index: u16::from_le_bytes([bytes[8], bytes[9]]),
             slice_count: u16::from_le_bytes([bytes[10], bytes[11]]),
             entry_len: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-        }
+        };
+        #[cfg(verus_only)]
+        proof! { framing_read(bytes@, framing); }
+        framing
     }
 }
 
@@ -209,8 +225,25 @@ impl<'a> Part<'a> {
     ///
     /// THEOREM. A part this accepts has its part number and its slice index in
     /// range, which `CapPartReceiver::receive` requires. This does not panic.
-    #[cfg_attr(verus_only, verus_spec(r => ensures r is Ok ==> r->Ok_0.in_range()))]
+    /// It accepts bytes exactly if they are the encoding of a header and a payload
+    /// that keep the rules above, and any 64 bytes of signature; and then gives
+    /// that header and payload.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> r->Ok_0.in_range(),
+            r matches Ok(p) ==> p.bytes@ == bytes@ && part_ok(p.header, p.payload.carried())
+                && is_part(bytes@, p.header, p.payload.carried()),
+            r is Err ==> forall|h: PartHeader, c: Carried| part_ok(h, c) ==> !#[trigger] is_part(bytes@, h, c),
+    ))]
     pub fn decode(bytes: &'a [u8]) -> Result<Self, PartError> {
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost (h, c) = choose|h: PartHeader, c: Carried| part_ok(h, c) && #[trigger] is_part(bytes@, h, c);
+            let ghost some = part_ok(h, c) && is_part(bytes@, h, c);
+            if some {
+                part_fields(bytes@, h, c);
+            }
+        }
         if bytes.len() > MAX_PART_BYTES {
             return Err(PartError::PartTooLarge(bytes.len()));
         }
@@ -222,6 +255,8 @@ impl<'a> Part<'a> {
             return Err(PartError::UnknownFormat(format));
         }
         let flags = bytes[2];
+        #[cfg(verus_only)]
+        proof! { flag_bits(flags); }
         if flags & !(FLAG_SLICE | FLAG_REFRESH) != 0 {
             return Err(PartError::UnknownFlags(flags));
         }
@@ -229,6 +264,12 @@ impl<'a> Part<'a> {
             return Err(PartError::SliceAndRefresh);
         }
         let header = read_header(bytes);
+        #[cfg(verus_only)]
+        proof! {
+            if some {
+                header_unique(header, flags, h, c.flags(), bytes@);
+            }
+        }
         if header.part_count == 0 || header.part_number >= header.part_count {
             return Err(PartError::PartNumberOutOfRange);
         }
@@ -242,10 +283,32 @@ impl<'a> Part<'a> {
             }
             PartPayload::Refresh
         } else if flags & FLAG_SLICE != 0 {
+            #[cfg(verus_only)]
+            proof! {
+                if some {
+                    framing_len(c->Slice_0);
+                }
+            }
             let Some((framing, data)) = body.split_first_chunk::<SLICE_FRAMING_SIZE>() else {
                 return Err(PartError::Truncated);
             };
+            #[cfg(verus_only)]
+            proof_decl! {
+                let ghost read = framing@;
+                assert(read + data@ =~= body@);
+                assert(body@.take(16) =~= read);
+            }
             let framing = SliceFraming::read(framing);
+            #[cfg(verus_only)]
+            proof! {
+                if some {
+                    let f = c->Slice_0;
+                    assert(body@.take(16) =~= framing_bytes(f));
+                    framing_unique(framing, f, body@);
+                    assert(body@.skip(16) =~= c->Slice_1);
+                    assert(body@.skip(16) =~= data@);
+                }
+            }
             framing.validate()?;
             if data.len() != framing.data_len() {
                 return Err(PartError::SliceFramingInconsistent);
@@ -254,6 +317,11 @@ impl<'a> Part<'a> {
         } else {
             PartPayload::Records(decode_records(body)?)
         };
+        #[cfg(verus_only)]
+        proof! {
+            assert(payload.carried().bytes() =~= body@);
+            part_from_fields(bytes@, header, payload.carried());
+        }
         Ok(Self {
             header,
             payload,
@@ -268,8 +336,7 @@ impl<'a> Part<'a> {
     }
 
     /// Whether this is a refresh part.
-    #[cfg_attr(verus_only, verifier::external_body)]
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == (self.payload is Refresh)))]
     pub fn is_refresh(&self) -> bool {
         matches!(self.payload, PartPayload::Refresh)
     }
@@ -309,28 +376,51 @@ fn signing_message_for(region: &[u8]) -> Vec<u8> {
     message
 }
 
-#[cfg_attr(verus_only, verifier::external_body)]
-#[cfg_attr(verus_only, verus_spec())]
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires at + 2 <= bytes@.len(),
+    ensures r == le16(bytes@, at as int),
+))]
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires at + 4 <= bytes@.len(),
+    ensures r == le32(bytes@, at as int),
+))]
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+#[cfg_attr(verus_only, verus_spec(h =>
+    requires bytes@.len() >= PART_HEADER_SIZE,
+    ensures bytes@[1] == PART_FORMAT_V1 ==> starts(bytes@, header_bytes(h, bytes@[2])),
+))]
 fn read_header(bytes: &[u8]) -> PartHeader {
-    let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
-    let u32_at =
-        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     let mut entity_id = [0u8; 32];
     entity_id.copy_from_slice(&bytes[3..35]);
     let mut era = [0u8; 8];
     era.copy_from_slice(&bytes[37..45]);
-    PartHeader {
+    let header = PartHeader {
         hop_count: bytes[0],
         entity_id,
-        scope: u16_at(35),
+        scope: u16_at(bytes, 35),
         era: u64::from_le_bytes(era),
-        revision: u32_at(45),
-        part_number: u16_at(49),
-        part_count: u16_at(51),
-        expiry: u32_at(EXPIRY_OFFSET),
+        revision: u32_at(bytes, 45),
+        part_number: u16_at(bytes, 49),
+        part_count: u16_at(bytes, 51),
+        expiry: u32_at(bytes, EXPIRY_OFFSET),
+    };
+    #[cfg(verus_only)]
+    proof! {
+        if bytes@[1] == PART_FORMAT_V1 {
+            header_read(bytes@, header);
+        }
     }
+    header
 }
 
+#[cfg_attr(verus_only, verus_spec(ensures final(out)@ == old(out)@ + header_bytes(*header, flags)))]
 fn write_header(header: &PartHeader, flags: u8, out: &mut Vec<u8>) {
     out.push(header.hop_count);
     out.push(PART_FORMAT_V1);
@@ -342,6 +432,8 @@ fn write_header(header: &PartHeader, flags: u8, out: &mut Vec<u8>) {
     out.extend_from_slice(&header.part_number.to_le_bytes());
     out.extend_from_slice(&header.part_count.to_le_bytes());
     out.extend_from_slice(&header.expiry.to_le_bytes());
+    #[cfg(verus_only)]
+    proof! { assert(out@ =~= old(out)@ + header_bytes(*header, flags)); }
 }
 
 /// The `hop_count` of a part datagram, if it is long enough to have one.
@@ -367,64 +459,136 @@ pub fn set_part_hop_count(part: &mut [u8], hop_count: u8) -> bool {
 ///
 /// Built only by this module's encoders, which run the decoder over the
 /// result, so an `UnsignedPart` always decodes.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsignedPart(Vec<u8>);
 
+#[cfg_attr(verus_only, verus_verify)]
 impl UnsignedPart {
     /// The message to sign: `"net.cap.part.v1" ‖ part[1 .. end−64]`.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn signing_message(&self) -> Vec<u8> {
         signing_message_for(&self.0[1..self.0.len() - PART_SIGNATURE_SIZE])
     }
 
     /// The finished datagram, with `signature` in its last 64 bytes.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.bytes().len() >= PART_SIGNATURE_SIZE,
+        ensures r@ == self.bytes().take(self.bytes().len() - PART_SIGNATURE_SIZE) + signature@,
+    ))]
     pub fn with_signature(mut self, signature: [u8; PART_SIGNATURE_SIZE]) -> Vec<u8> {
         let at = self.0.len() - PART_SIGNATURE_SIZE;
-        self.0[at..].copy_from_slice(&signature);
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost before = self.0@;
+            assert(at == self.0@.len() - 64);
+            assert(self.0@.subrange(at as int, self.0@.len() as int).len() == 64);
+        }
+        self.0.as_mut_slice()[at..].copy_from_slice(&signature);
+        #[cfg(verus_only)]
+        proof! { assert(self.0@ =~= before.take(at as int) + signature@); }
         self.0
     }
 
     /// Sign with `sign` (given [`Self::signing_message`]) and finish.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn sign_with(self, sign: impl FnOnce(&[u8]) -> [u8; PART_SIGNATURE_SIZE]) -> Vec<u8> {
         let signature = sign(&self.signing_message());
         self.with_signature(signature)
     }
 
     /// The encoded length.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
     /// Always `false`: a part has at least a header and a signature.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
 
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r matches Ok(u) ==> exists|c: Carried| #[trigger] part_ok(*header, c) && c.flags() == flags && c.bytes() =~= body@
+            && is_part(u.bytes(), *header, c),
+        r is Err ==> forall|c: Carried| #[trigger] part_ok(*header, c) ==> !(c.flags() == flags && c.bytes() =~= body@),
+))]
 fn finish(header: &PartHeader, flags: u8, body: &[u8]) -> Result<UnsignedPart, PartError> {
+    #[cfg(verus_only)]
+    slice_fits(body);
+    #[cfg(verus_only)]
+    proof! { header_len(*header, flags); }
     let mut out = Vec::with_capacity(PART_HEADER_SIZE + body.len() + PART_SIGNATURE_SIZE);
     write_header(header, flags, &mut out);
     out.extend_from_slice(body);
     out.resize(out.len() + PART_SIGNATURE_SIZE, 0);
+    #[cfg(verus_only)]
+    proof! {
+        assert(out@.take(out@.len() - PART_SIGNATURE_SIZE) =~= header_bytes(*header, flags) + body@);
+        assert forall|c: Carried| #[trigger] part_ok(*header, c) && c.flags() == flags && c.bytes() =~= body@
+            implies is_part(out@, *header, c) by {}
+    }
     // The decoder is the one definition of a well-formed part: an
     // encoder that could produce bytes it refuses would be a second.
     Part::decode(&out)?;
+    #[cfg(verus_only)]
+    proof! {
+        let (h, c) = choose|h: PartHeader, c: Carried| part_ok(h, c) && #[trigger] is_part(out@, h, c);
+        finished(out@, *header, flags, body@, h, c);
+        assert(is_part(UnsignedPart(out).bytes(), *header, c));
+    }
     Ok(UnsignedPart(out))
 }
 
 /// Encode an unsliced part carrying `records` (at least one), unsigned.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Ok <==> part_ok(*header, Carried::Records(recs(records@))),
+        r matches Ok(u) ==> is_part(u.bytes(), *header, Carried::Records(recs(records@))),
+))]
 pub fn encode_records_part(
     header: &PartHeader,
     records: &[EntryRecord<'_>],
 ) -> Result<UnsignedPart, PartError> {
     let mut body = Vec::new();
+    #[cfg(verus_only)]
+    proof! { assert(recs(records@.take(0)) =~= Seq::<Rec>::empty()); }
+    #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                it.seq().len() == records@.len(),
+                forall|i: int| 0 <= i < records@.len() ==> *#[trigger] it.seq()[i] == records@[i],
+                all_ok(recs(records@.take(it.index() as int))),
+                body@ == recs_bytes(recs(records@.take(it.index() as int))),
+    ))]
     for record in records {
+        #[cfg(verus_only)]
+        proof! {
+            let n = it.index() as int;
+            assert(recs(records@)[n] == record.rec());
+            recs_push(recs(records@.take(n)), record.rec());
+            assert(recs(records@.take(n + 1)) =~= recs(records@.take(n)).push(record.rec()));
+        }
         record.encode_into(&mut body)?;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(records@.take(records@.len() as int) =~= records@);
+        encoded(*header, Carried::Records(recs(records@)));
     }
     encode_records_payload(header, &body)
 }
 
 /// Encode an unsliced part whose payload is `records`, already encoded
 /// back to back (a [`PackedPart::Records`]), unsigned.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r matches Ok(u) ==> exists|c: Carried| #[trigger] part_ok(*header, c) && c.flags() == 0 && c.bytes() == records@
+            && is_part(u.bytes(), *header, c),
+        r is Err ==> forall|c: Carried| #[trigger] part_ok(*header, c) ==> !(c.flags() == 0 && c.bytes() == records@),
+))]
 pub fn encode_records_payload(
     header: &PartHeader,
     records: &[u8],
@@ -433,25 +597,49 @@ pub fn encode_records_payload(
 }
 
 /// Encode one slice part, unsigned.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Ok <==> part_ok(*header, Carried::Slice(*framing, data@)),
+        r matches Ok(u) ==> is_part(u.bytes(), *header, Carried::Slice(*framing, data@)),
+))]
 pub fn encode_slice_part(
     header: &PartHeader,
     framing: &SliceFraming,
     data: &[u8],
 ) -> Result<UnsignedPart, PartError> {
+    #[cfg(verus_only)]
+    slice_fits(data);
+    #[cfg(verus_only)]
+    proof! { encoded(*header, Carried::Slice(*framing, data@)); }
     let mut body = Vec::with_capacity(SLICE_FRAMING_SIZE + data.len());
     framing.write(&mut body);
     body.extend_from_slice(data);
+    #[cfg(verus_only)]
+    proof! { assert(body@ =~= framing_bytes(*framing) + data@); }
     finish(header, FLAG_SLICE, &body)
 }
 
 /// Encode a refresh part, unsigned: no entries, the origin's current
 /// `(era, revision)` and that revision's `part_count`, a new `expiry`.
 /// `header.part_number` must be 0.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Ok <==> part_ok(*header, Carried::Refresh),
+        r matches Ok(u) ==> is_part(u.bytes(), *header, Carried::Refresh),
+))]
 pub fn encode_refresh_part(header: &PartHeader) -> Result<UnsignedPart, PartError> {
+    #[cfg(verus_only)]
+    proof! {
+        encoded(*header, Carried::Refresh);
+        assert forall|s: Seq<u8>| #[trigger] s.len() == 0 implies s == Seq::<u8>::empty() by {
+            assert(s =~= Seq::<u8>::empty());
+        }
+    }
     finish(header, FLAG_REFRESH, &[])
 }
 
 /// Where `expiry` sits in a part (see the layout in the module docs).
+#[cfg_attr(verus_only, verus_verify)]
 const EXPIRY_OFFSET: usize = 53;
 
 /// The part `part` with its expiry set to `expiry`, unsigned: every other

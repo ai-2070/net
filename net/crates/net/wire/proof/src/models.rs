@@ -138,3 +138,15 @@ pub proof fn total_same(a: Map<EntryKey, Entry>, b: Map<EntryKey, Entry>)
 pub proof fn total_nonneg(m: Map<EntryKey, Entry>) ensures total(m) >= 0 decreases m.dom().len()
 { if m.dom().len() > 0 { total_nonneg(m.remove(m.dom().choose())) } }
 }
+// For the codec (`codec.rs`).
+verus! {
+pub assume_specification [<u16>::to_le_bytes] (x: u16) -> (r: [u8; 2]) ensures r@ == vstd::bytes::spec_u16_to_le_bytes(x);
+pub assume_specification [<u32>::to_le_bytes] (x: u32) -> (r: [u8; 4]) ensures r@ == vstd::bytes::spec_u32_to_le_bytes(x);
+pub assume_specification [<u64>::to_le_bytes] (x: u64) -> (r: [u8; 8]) ensures r@ == vstd::bytes::spec_u64_to_le_bytes(x);
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExUtf8Error(core::str::Utf8Error);
+// Accepts exactly UTF-8, and gives a string of the same bytes.
+pub assume_specification [core::str::from_utf8] (v: &[u8]) -> (r: Result<&str, core::str::Utf8Error>)
+    ensures r is Ok <==> vstd::utf8::valid_utf8(v@), r matches Ok(s) ==> vstd::utf8::encode_utf8(s@) == v@;
+}

@@ -134,12 +134,15 @@ pub const MAX_SLICE_DATA: usize = MAX_PART_BYTES - SLICE_PART_OVERHEAD;
 pub const PART_SIGNING_DOMAIN: &[u8] = b"net.cap.part.v1";
 
 /// Record flag: a tombstone (no body).
+#[cfg_attr(verus_only, verus_verify)]
 pub const RECORD_FLAG_TOMBSTONE: u8 = 0x01;
 
 /// A record's fixed bytes: kind, flags, id length and body length.
+#[cfg_attr(verus_only, verus_verify)]
 pub const RECORD_FIXED_SIZE: usize = 7;
 
 /// The longest entry id, in bytes.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_ENTRY_ID_LEN: usize = u8::MAX as usize;
 
 /// The most ranges one `Want` names.
