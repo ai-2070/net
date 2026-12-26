@@ -35,7 +35,7 @@ version = "0.50.0"
 # compiler CI builds with: a lower number here would be a claim nothing
 # tests. Moving the pin to a new minor moves this with it;
 # .github/scripts/check-rust-version.py fails CI when the two disagree.
-rust-version = "1.100"
+rust-version = "1.101"
 
 [package]
 name = "net-mesh"

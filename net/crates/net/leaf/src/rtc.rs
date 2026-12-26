@@ -5,7 +5,7 @@
 //! `RTCPeerConnection` is `ReferenceError: not defined` in both a
 //! dedicated `Worker` and a `SharedWorker` on Chromium 149. That is
 //! why this module is not `Send`, why the
-//! [`ControlPlane`] trait is not
+//! [`ControlPlane`](crate::control_plane::ControlPlane) trait is not
 //! `Send`, and why §8 elects a leader tab instead of moving the node
 //! off the UI thread.
 //!

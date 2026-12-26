@@ -4,7 +4,7 @@
 THE SOURCE OF TRUTH is `[workspace.package] rust-version` in
 `net/crates/net/Cargo.toml`. Every workspace crate inherits it
 (`rust-version.workspace = true`), so someone on an older compiler is told
-"requires rustc 1.100" by cargo instead of meeting a compile error deep in
+"requires rustc 1.101" by cargo instead of meeting a compile error deep in
 the build.
 
 A declared minimum is a promise, and this check is what keeps it true. The
@@ -27,8 +27,8 @@ What it checks (M = the declared version, P = the pinned toolchain):
     cannot inherit: exactly M;
   * any other tracked `Cargo.toml` that declares a `rust-version`: exactly M
     (an unpublished probe crate need not declare one);
-  * every toolchain a workflow installs by number (`toolchain: "1.100.1"`,
-    `dtolnay/rust-toolchain@1.100.1`): exactly P. A workflow on an older
+  * every toolchain a workflow installs by number (`toolchain: "1.101.0"`,
+    `dtolnay/rust-toolchain@1.101.0`): exactly P. A workflow on an older
     compiler than M could not build; one on a different patch of the same
     minor is a second pin that a toolchain bump would miss.
 

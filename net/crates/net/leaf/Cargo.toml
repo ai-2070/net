@@ -5,7 +5,7 @@ edition = "2021"
 # The workspace's MSRV, written out because this crate is not a member and
 # cannot inherit it. .github/scripts/check-rust-version.py holds it to the
 # workspace value.
-rust-version = "1.100"
+rust-version = "1.101"
 description = "Net mesh leaf profile: the browser-side node over net-mesh-wire — sessions, streams, dispatcher, channels, nRPC client, and the control-plane boundary. wasm32 first."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ai-2070/net"

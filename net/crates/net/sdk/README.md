@@ -48,7 +48,7 @@ is in [When to Use Net](https://ai2070.net/docs/worldview/right-and-wrong-use-ca
 cargo add net-mesh-sdk
 ```
 
-Publishes as `net-mesh-sdk`, imports as `net_sdk`. Needs Rust 1.100 or newer.
+Publishes as `net-mesh-sdk`, imports as `net_sdk`. Needs Rust 1.101 or newer.
 
 Defaults are broad on purpose — mesh transport, NAT traversal, typed nRPC,
 capability discovery, daemon supervision, blob storage and federated queries

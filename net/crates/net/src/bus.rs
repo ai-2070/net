@@ -4458,7 +4458,7 @@ mod tests {
             match cancel_after {
                 // Poll once, then drop: cancelled at its first await.
                 None => {
-                    let mut first = Box::pin(bus.shutdown_via_ref());
+                    let mut first = std::pin::pin!(bus.shutdown_via_ref());
                     assert!(futures::poll!(first.as_mut()).is_pending());
                 }
                 Some(ms) => {
@@ -5449,7 +5449,7 @@ mod tests {
         // A producer that never finishes holds the gate shut.
         bus.stage_stranded_ingest(1);
         {
-            let mut shutdown = Box::pin(bus.shutdown());
+            let mut shutdown = std::pin::pin!(bus.shutdown());
             assert!(futures::poll!(shutdown.as_mut()).is_pending());
             // Dropped here, still in the gate: this drops the bus.
         }

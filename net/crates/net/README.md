@@ -76,7 +76,7 @@ cargo build --release --features redis                       # defaults + Redis 
 cargo build --release --all-features                         # everything
 ```
 
-Needs Rust 1.100 or newer (`rust-version` in `Cargo.toml`). A source checkout
+Needs Rust 1.101 or newer (`rust-version` in `Cargo.toml`). A source checkout
 builds with the exact toolchain `rust-toolchain.toml` pins.
 
 ## Tests
