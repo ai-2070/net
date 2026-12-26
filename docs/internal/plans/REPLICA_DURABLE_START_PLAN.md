@@ -8,7 +8,7 @@ answering the four decisions at the end, so each was **taken as recommended**.
 | Slice | State |
 |---|---|
 | 1. Folds notice a hole | Built |
-| 2. `skip_to` for an empty persistent file | Open |
+| 2. `skip_to` for an empty persistent file | Built |
 | 3. The runtime uses it | Open |
 | 4. The reset of a file with entries | Open |
 | 5. Bindings and docs | Open |
@@ -64,7 +64,14 @@ wire change: `BadRange` carries `f`, and the messages stay as they are.
 `skip_to` on a persistent file that holds no entry writes the empty generation
 and then moves `next_seq` in memory, under the state lock that compaction holds
 today. Nothing is lost, because there was nothing. This alone lets a new replica
-join, and it needs no decision about data.
+join, and it needs no decision about data. It is refused while a typed store is
+open on the file, or being opened (decision 4).
+
+The new generation gets one sidecar more, `start`, which says that the log was
+moved to where it begins. Without it, a file that skipped could not be told from
+one that retention emptied, which did hold everything below `N` and may say so in
+an election (see "Elections"). It counts only while the log is empty, the next
+compaction leaves it out, and versions that do not know it ignore it.
 
 ### B. A file with entries is reset to `f`
 
@@ -93,7 +100,7 @@ handles, then rename the old directory.
 
 | Crash | What is on disk | What the next open does |
 |---|---|---|
-| Before the flip | the old generation, and an orphan | Resumes as it was, sweeps the orphan, asks again, resets again |
+| Before the flip | the old generation, and an orphan | Resumes as it was, sweeps the orphan, asks again, resets again. A retry in the same process writes to the same directory, so the optional sidecars are removed first |
 | After the flip, before the rename (B) | the new generation, and the old one as `v<N>` | Resumes at `f`. **The sweep would delete the old one**, so the open must do the rename first: a `seq` above the old generation's end is the sign of a reset, since a compaction never leaves such a gap |
 | After the rename, before the first chunk | the new generation, empty | Resumes at `f`; the digest is adopted with the first chunk |
 | After the digest is written, before the events | `chain` for `f`, no entry | The next chunk is checked against it |
@@ -112,7 +119,8 @@ A `seq` file that fails its checksum reads as 0 today, with a warning. For an
 empty log that means starting again at 0 and issuing old sequences if the node
 is then elected. A log that only `seq` positions deserves better: **an empty
 generation whose `seq` exists and does not validate must fail to open.** That
-changes PERSIST-01's leniency for this one case.
+changes PERSIST-01's leniency for this one case. So must one with a `start` and no
+`seq`.
 
 ## What it touches
 
@@ -196,6 +204,9 @@ Each is a commit that stands on its own.
    failing each step; a damaged `seq` on an empty log fails the open and on a
    log with entries does not; a directory written this way opens with the v0.48
    binary at `f`; the leader's digest is adopted and survives a reopen.
+   In place of the v0.48 binary, a test compares the directory with the one that
+   retention leaves when it evicts everything: apart from `start` and `chain` they
+   are the same, byte for byte.
 3. **The runtime uses it.** The empty replica reports tail 0 until its first
    chunk is durable, and the backoff counts resets.
    *Tests:* audit 177's own: trim a persistent leader, add an empty persistent

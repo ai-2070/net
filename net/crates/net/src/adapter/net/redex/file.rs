@@ -12,7 +12,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::super::channel::ChannelName;
 use super::chain::chain_step;
 #[cfg(feature = "redex-disk")]
-use super::chain::{ChainAnchor, CHAIN_GENESIS};
+use super::chain::ChainAnchor;
+use super::chain::CHAIN_GENESIS;
 use super::config::RedexFileConfig;
 use super::entry::{checksum_from_hash, payload_hash, RedexEntry, INLINE_PAYLOAD_SIZE};
 use super::error::RedexError;
@@ -64,6 +65,8 @@ struct FileState {
     /// a persistent file whose evicted prefix predates the anchor
     /// sidecar.
     chain_anchor: Option<u64>,
+    /// See [`RedexFile::awaits_first_event`].
+    awaits_first_event: bool,
     segment: HeapSegment,
     watchers: Vec<TailWatcher>,
 }
@@ -79,6 +82,30 @@ impl FileState {
             None => 0,
         };
         self.chain.push(digest);
+        self.awaits_first_event = false;
+    }
+
+    /// Drop the entries before `drop_count`, whose payload ends at `dat_base`,
+    /// from memory.
+    fn drop_front(&mut self, drop_count: usize, dat_base: u64) {
+        // R-32: the new index and timestamps are built before anything
+        // changes, and the segment is evicted before they are swapped in. A
+        // panic on the way leaves an index that still fits its segment.
+        let new_index: Vec<RedexEntry> = self.index[drop_count..]
+            .iter()
+            .map(|entry| {
+                let mut e = *entry;
+                if !e.is_inline() {
+                    e.payload_offset = (e.payload_offset as u64).saturating_sub(dat_base) as u32;
+                }
+                e
+            })
+            .collect();
+        let new_timestamps: Vec<u64> = self.timestamps[drop_count..].to_vec();
+        self.segment.evict_prefix_to(dat_base);
+        self.segment.rebase_to_zero();
+        self.index = new_index;
+        self.timestamps = new_timestamps;
     }
 
     /// The chain digest of every entry below `seq`, or `None` when this
@@ -177,7 +204,8 @@ impl RedexFile {
                     index: Vec::new(),
                     timestamps: Vec::new(),
                     chain: Vec::new(),
-                    chain_anchor: Some(super::chain::CHAIN_GENESIS),
+                    chain_anchor: Some(CHAIN_GENESIS),
+                    awaits_first_event: false,
                     segment: HeapSegment::with_capacity(capacity),
                     watchers: Vec::new(),
                 }),
@@ -299,6 +327,7 @@ impl RedexFile {
             timestamps,
             chain,
             chain_anchor,
+            awaits_first_event: recovered.awaits_first_event,
             segment,
             watchers: Vec::new(),
         };
@@ -1884,35 +1913,22 @@ impl RedexFile {
     /// gap in `[old_next_seq, target_seq)` (those seqs were never
     /// assigned on this file).
     ///
-    /// Used by the replication runtime's `apply_sync_response`
-    /// failure path (`ApplyError::GapBeforeChunk`): when the
-    /// leader's response carries a `first_seq` strictly above the
-    /// replica's local tail (the leader trimmed past the replica's
-    /// retained range), the replica skips ahead instead of
-    /// replaying the missing gap. Plan §8.
+    /// Used by the replication runtime when the leader has trimmed what a
+    /// replica still needs: the replica goes on at the first event the
+    /// leader still has. Plan §8.
     ///
     /// Idempotent on `target_seq <= current_next_seq` — returns
     /// `Ok(())` without mutation.
     ///
-    /// **Persistent files**: returns
-    /// `RedexError::Channel("skip_to not supported on persistent
-    /// files in v1")`. The persistent-tier skip-ahead path needs a
-    /// disk-segment truncate plus idx/ts rebuild that doesn't ship
-    /// in v1; replicas on persistent files fall back to NACK
-    /// BadRange and heartbeat-cycle recovery (the leader's next
-    /// heartbeat reports the new tail, the replica re-issues a
-    /// request from its old tail, and accepts the gap-before-chunk
-    /// error as a recoverable retry-with-backoff signal).
+    /// # Errors
+    ///
+    /// A persistent file skips only while it holds no event, and records
+    /// where it goes on before this returns. With events it refuses, as they
+    /// may be the only copy left. It refuses as well while a typed store
+    /// folds it: the store would miss what is skipped. A refusal, or a
+    /// failure to write, changes nothing.
     pub fn skip_to(&self, target_seq: u64) -> Result<(), RedexError> {
         self.check_not_closed()?;
-
-        #[cfg(feature = "redex-disk")]
-        if self.inner.disk.is_some() {
-            return Err(RedexError::Channel(
-                "skip_to not supported on persistent files in v1".into(),
-            ));
-        }
-
         let mut state = self.inner.state.lock();
         // PERSIST-06: re-check under the lock. `close` sets `closed` before
         // it takes this lock, so a mutator that passed the early check but
@@ -1924,74 +1940,56 @@ impl RedexFile {
             // Already at or past target. No-op.
             return Ok(());
         }
-
-        // Drop every retained entry whose seq < target_seq.
-        // Common path: retained index is contiguous below
-        // current_next < target_seq, so this drops everything. We
-        // still iterate defensively in case of stale state.
-        let drop_count = state
-            .index
-            .iter()
-            .take_while(|e| e.seq < target_seq)
-            .count();
-
-        if drop_count > 0 {
-            // Compute the new dat-segment base — the first surviving
-            // heap entry's offset, or "everything is inline / nothing
-            // survives" → segment end. Mirrors sweep_retention's
-            // dat_base computation; same panic-safe build-then-swap.
-            let new_base: Option<u64> = state
-                .index
-                .iter()
-                .skip(drop_count)
-                .find(|e| !e.is_inline())
-                .map(|e| e.payload_offset as u64);
-            let dat_base = match new_base {
-                Some(base) => base,
-                None => state.segment.base_offset() + state.segment.live_bytes() as u64,
-            };
-
-            // R-32: build the new index + timestamps into temp
-            // vectors BEFORE mutating either the segment or the
-            // live state. Then call evict_prefix_to first — if it
-            // panics (it shouldn't; evict_prefix_to is pure
-            // arithmetic), state.index still references the pre-
-            // eviction payload offsets, which match the
-            // un-mutated segment. Only after the segment eviction
-            // succeeds do we swap in the trimmed index. This
-            // ordering reverses the previous (and sweep_retention's)
-            // index-first-segment-second sequence, which left the
-            // index referencing payload offsets the segment no
-            // longer carried on a hypothetical evict panic.
-            let new_index: Vec<RedexEntry> = state.index[drop_count..]
-                .iter()
-                .map(|entry| {
-                    let mut e = *entry;
-                    if !e.is_inline() {
-                        e.payload_offset =
-                            (e.payload_offset as u64).saturating_sub(dat_base) as u32;
-                    }
-                    e
-                })
-                .collect();
-            let new_timestamps: Vec<u64> = state.timestamps[drop_count..].to_vec();
-            state.segment.evict_prefix_to(dat_base);
-            state.segment.rebase_to_zero();
-            state.index = new_index;
-            state.timestamps = new_timestamps;
+        #[cfg(feature = "redex-disk")]
+        if let Some(disk) = self.disk() {
+            if !state.index.is_empty() {
+                return Err(RedexError::Channel(format!(
+                    "a persistent file that holds events cannot skip from {current_next} to \
+                     {target_seq}"
+                )));
+            }
+            self.refuse_if_folded()?;
+            disk.restart_empty_at(target_seq)?;
         }
-        // REPL-07: the skipped sequences were never held here, so no
-        // digest of the log below `target_seq` can be known locally. A
-        // replica re-anchors from its leader on the next chunk
-        // (`adopt_chain_anchor`).
-        state.chain_anchor = None;
-        state.chain = vec![0; state.index.len()];
-
-        // Advance next_seq. Subsequent appends assign target_seq +
-        // 0, target_seq + 1, etc. The local sequence space has a
-        // permanent gap in [old_current_next, target_seq).
-        self.inner.next_seq.store(target_seq, Ordering::Release);
+        self.restart_in_memory(&mut state, target_seq);
         Ok(())
+    }
+
+    /// Hold nothing, and go on at `start`.
+    fn restart_in_memory(&self, state: &mut FileState, start: u64) {
+        let end = state.segment.base_offset() + state.segment.live_bytes() as u64;
+        state.drop_front(state.index.len(), end);
+        // REPL-07: what lies below `start` was never here, so its digest
+        // cannot be known. A replica adopts its leader's with the next chunk
+        // (`adopt_chain_anchor`).
+        state.chain_anchor = (start == 0).then_some(CHAIN_GENESIS);
+        state.chain = Vec::new();
+        state.awaits_first_event = start > 0;
+        self.inner.next_seq.store(start, Ordering::Release);
+    }
+
+    /// Fail while a typed store is open on this file.
+    #[cfg(feature = "redex-disk")]
+    fn refuse_if_folded(&self) -> Result<(), RedexError> {
+        let folded = {
+            let readers = self.inner.readers.lock();
+            readers.iter().any(|reader| reader.strong_count() > 0)
+        };
+        // One that is being opened holds the lock until it is registered.
+        if folded || self.inner.checkpoint_lock.try_lock().is_err() {
+            return Err(RedexError::Channel(
+                "a typed store is open on this file, and would miss what is skipped".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this file was moved to where it starts, by [`Self::skip_to`],
+    /// and no event has landed since. It vouches for nothing below its next
+    /// sequence then, unlike a file that retention emptied.
+    #[cfg(test)]
+    pub(crate) fn awaits_first_event(&self) -> bool {
+        self.inner.state.lock().awaits_first_event
     }
 
     /// Close the file. Outstanding tail streams receive `RedexError::Closed`.
@@ -4905,31 +4903,227 @@ mod tests {
     }
 
     #[cfg(feature = "redex-disk")]
-    #[test]
-    fn skip_to_on_persistent_file_rejects() {
-        // The v1 persistent-tier skip-ahead path isn't wired —
-        // skip_to returns a Channel error so the replica's runtime
-        // can fall back to heartbeat-cycle recovery.
-        use crate::adapter::net::redex::manager::Redex;
-        let tmp = std::env::temp_dir().join(format!(
-            "redex-skip-to-persistent-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let r = Redex::new().with_persistent_dir(&tmp);
-        let cn = ChannelName::new("skip/persistent").unwrap();
-        let cfg = RedexFileConfig::default().with_persistent(true);
-        let f = r.open_file(&cn, cfg).unwrap();
-        let err = f.skip_to(100).unwrap_err();
-        match err {
-            RedexError::Channel(msg) => assert!(msg.contains("not supported on persistent")),
-            other => panic!("expected Channel error, got {other:?}"),
+    fn reopen(name: &str, dir: &std::path::Path) -> Result<RedexFile, RedexError> {
+        super::super::manager::Redex::new()
+            .with_persistent_dir(dir)
+            .open_file(
+                &ChannelName::new(name).unwrap(),
+                RedexFileConfig::default().with_persistent(true),
+            )
+    }
+
+    /// The state a crash would leave now: the directory as it is on disk.
+    #[cfg(feature = "redex-disk")]
+    fn crash_image(dir: &std::path::Path) -> std::path::PathBuf {
+        fn copy(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let to = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &to);
+                } else {
+                    std::fs::copy(entry.path(), to).unwrap();
+                }
+            }
         }
-        let _ = std::fs::remove_dir_all(&tmp);
+        let image = tmp_persistent_dir("crash_image");
+        copy(dir, &image);
+        image
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn skip_to_refuses_a_persistent_file_that_holds_events() {
+        let dir = tmp_persistent_dir("skip_with_events");
+        let f = make_persistent("skip/events", &dir);
+        f.append(b"the only copy").unwrap();
+        let err = f.skip_to(100).unwrap_err();
+        assert!(matches!(err, RedexError::Channel(_)), "{err}");
+        assert_eq!(f.len_and_next_seq(), (1, 1), "nothing changed");
+        f.close().unwrap();
+        assert_eq!(
+            reopen("skip/events", &dir).unwrap().len_and_next_seq(),
+            (1, 1)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn an_empty_persistent_file_goes_on_where_it_skipped_to() {
+        let dir = tmp_persistent_dir("skip_empty");
+        let f = make_persistent("skip/empty", &dir);
+        f.skip_to(100).unwrap();
+        assert!(f.awaits_first_event());
+        assert_eq!(f.chain_digest_before(100), None, "unknown until adopted");
+        // Not closed: what `skip_to` returned on is already on disk.
+        let image = crash_image(&dir);
+        let g = reopen("skip/empty", &image).unwrap();
+        assert_eq!(g.len_and_next_seq(), (0, 100));
+        assert!(g.awaits_first_event());
+        assert!(g.adopt_chain_anchor_ok(100, 0xfeed));
+        // After the digest, before the first event.
+        let adopted = crash_image(&image);
+        let h = reopen("skip/empty", &adopted).unwrap();
+        assert!(h.awaits_first_event());
+        assert_eq!(h.chain_digest_before(100), Some(0xfeed));
+        assert_eq!(h.append(b"first event").unwrap(), 100);
+        assert!(!h.awaits_first_event());
+        h.close().unwrap();
+        let h = reopen("skip/empty", &adopted).unwrap();
+        assert!(!h.awaits_first_event());
+        assert_eq!(h.append(b"second").unwrap(), 101);
+        for dir in [dir, image, adopted] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Before the manifest is flipped nothing has happened, and after it all
+    /// has, whatever directories are still there.
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_skip_that_stops_half_way_is_done_or_not_done() {
+        use super::super::disk::PublishStep;
+        for (step, next) in [
+            (PublishStep::Written, 0),
+            (PublishStep::Opened, 0),
+            (PublishStep::Flipped, 100),
+        ] {
+            let dir = tmp_persistent_dir("skip_crash");
+            let f = make_persistent("skip/crash", &dir);
+            f.disk().unwrap().arm_publish_failure(step);
+            assert_eq!(f.skip_to(100).is_ok(), next == 100, "{step:?}");
+            assert_eq!(f.next_seq(), next, "{step:?}");
+            let image = crash_image(&dir);
+            let g = reopen("skip/crash", &image).unwrap();
+            assert_eq!(g.next_seq(), next, "{step:?}");
+            assert_eq!(g.awaits_first_event(), next == 100, "{step:?}");
+            let channel = image.join("skip").join("crash");
+            let left = std::fs::read_dir(channel).unwrap().count();
+            assert_eq!(left, 2, "the manifest and one generation, after {step:?}");
+            // Either way it can go on.
+            for file in [f, g] {
+                file.skip_to(100).unwrap();
+                assert_eq!(file.append(b"event").unwrap(), 100);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&image);
+        }
+    }
+
+    /// An attempt that failed leaves nothing in the directory that the next
+    /// generation is written to.
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_failed_skip_leaves_no_mark_on_the_next_generation() {
+        use super::super::disk::PublishStep;
+        let dir = tmp_persistent_dir("skip_leftover");
+        let f = open_persistent_with_retention("skip/leftover", &dir, 0);
+        f.disk().unwrap().arm_publish_failure(PublishStep::Written);
+        assert!(f.skip_to(100).is_err());
+        f.append(b"an event").unwrap();
+        f.sweep_retention();
+        f.close().unwrap();
+        let f = open_persistent_with_retention("skip/leftover", &dir, 0);
+        assert_eq!(f.len_and_next_seq(), (0, 1));
+        assert!(!f.awaits_first_event(), "retention emptied it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What `skip_to` leaves on disk is what a compaction that evicts
+    /// everything leaves, which v0.48 and later resume from, and one file
+    /// more, which they do not look at.
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_skipped_log_looks_like_one_that_retention_emptied() {
+        let dir = tmp_persistent_dir("skip_format");
+        let emptied = open_persistent_with_retention("skip/emptied", &dir, 0);
+        for _ in 0..7 {
+            emptied.append(b"a payload").unwrap();
+        }
+        emptied.sweep_retention();
+        let skipped = make_persistent("skip/skipped", &dir);
+        skipped.skip_to(7).unwrap();
+        let files = |file: &RedexFile| {
+            let entries = std::fs::read_dir(file.disk().unwrap().live_dir()).unwrap();
+            entries
+                .map(|e| e.unwrap())
+                .map(|e| {
+                    let name = e.file_name().into_string().unwrap();
+                    (name, std::fs::read(e.path()).unwrap())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let (mut emptied, mut skipped) = (files(&emptied), files(&skipped));
+        assert!(
+            emptied.remove("chain").is_some(),
+            "it knows what it evicted"
+        );
+        assert!(skipped.remove("start").is_some());
+        assert_eq!(emptied, skipped);
+        assert_eq!(skipped["seq"][..8], 7u64.to_le_bytes());
+        for file in ["idx", "dat", "ts"] {
+            assert!(skipped[file].is_empty(), "{file}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_damaged_seq_fails_the_open_of_an_empty_log_only() {
+        let dir = tmp_persistent_dir("seq_damaged");
+        for holds_event in [false, true] {
+            let name = format!("seq/damaged-{holds_event}");
+            let f = make_persistent(&name, &dir);
+            f.skip_to(100).unwrap();
+            if holds_event {
+                f.append(b"event").unwrap();
+            }
+            let seq = f.disk().unwrap().live_dir().join("seq");
+            f.close().unwrap();
+            let good = std::fs::read(&seq).unwrap();
+            let mut bad = good.clone();
+            bad[0] ^= 1;
+            std::fs::write(&seq, &bad).unwrap();
+            let opened = reopen(&name, &dir);
+            if holds_event {
+                assert_eq!(opened.unwrap().len_and_next_seq(), (1, 101));
+                continue;
+            }
+            assert!(matches!(opened.unwrap_err(), RedexError::Io(_)));
+            // Gone altogether is no better: the file is known to start late.
+            std::fs::remove_file(&seq).unwrap();
+            assert!(reopen(&name, &dir).is_err());
+            // Refusing has changed nothing.
+            std::fs::write(&seq, &good).unwrap();
+            assert_eq!(reopen(&name, &dir).unwrap().next_seq(), 100);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_persistent_file_does_not_skip_under_a_typed_store() {
+        struct Reader;
+        impl LogReader for Reader {
+            fn reads_from(&self) -> Option<u64> {
+                None
+            }
+        }
+        let dir = tmp_persistent_dir("skip_folded");
+        let f = make_persistent("skip/folded", &dir);
+        let reader: Arc<dyn LogReader> = Arc::new(Reader);
+        f.register_reader(Arc::downgrade(&reader));
+        assert!(f.skip_to(100).is_err());
+        assert_eq!(f.next_seq(), 0);
+        drop(reader);
+        let lock = f.checkpoint_lock();
+        let opening = lock.try_lock().unwrap();
+        assert!(f.skip_to(100).is_err(), "a store is being opened");
+        drop(opening);
+        f.skip_to(100).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── REPL-07: the rolling chain digest ──────────────────────────

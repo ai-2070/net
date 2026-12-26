@@ -3891,8 +3891,8 @@ mod tests {
         assert!(tick().await.is_empty());
     }
 
-    /// Audit issue 177. A persistent replica whose leader has trimmed what it
-    /// needs cannot skip there. It counts that, and asks less and less often.
+    /// Audit issue 177. A persistent replica that holds events its leader has
+    /// trimmed does not skip. It counts that, and asks less and less often.
     #[cfg(feature = "redex-disk")]
     #[tokio::test]
     async fn a_persistent_replica_behind_retention_backs_off() {
@@ -3908,7 +3908,8 @@ mod tests {
             .with_persistent_dir(&dir)
             .open_file(&name, config)
             .unwrap();
-        inputs.tail_provider = Arc::new(|| 0);
+        inputs.file.append(b"the only copy left").unwrap();
+        inputs.tail_provider = Arc::new(|| 1);
         let coordinator = replica_coordinator().await;
         let recorder = Arc::new(RecorderDispatcher::default());
         let dispatcher = recorder.clone() as Arc<dyn ReplicationDispatcher>;
@@ -3925,7 +3926,7 @@ mod tests {
             };
             let nack = SyncNack {
                 channel_id: inputs.channel_id,
-                since_seq: 0,
+                since_seq: 1,
                 error_code: SyncNackError::BadRange,
                 leader_first_retained_seq: 50,
                 detail: String::new(),
@@ -3944,6 +3945,7 @@ mod tests {
             "ten ticks, and the replica stopped asking after the threshold"
         );
         assert_eq!(coordinator.role(), ReplicaRole::Replica);
+        assert_eq!(inputs.file.len_and_next_seq(), (1, 1), "nothing is lost");
         drop(inputs);
         let _ = std::fs::remove_dir_all(&dir);
     }
