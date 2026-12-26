@@ -696,3 +696,46 @@ async fn a_non_holder_release_touches_neither_the_fold_nor_the_wire() {
     assert_eq!(holder_of_island(&observer, ISLAND), Some(h_id));
     assert_eq!(holder_of_island(&claimant, ISLAND), Some(h_id));
 }
+
+/// A reservation is kept until its own deadline, at the node that made it and
+/// at a peer. It was kept for the fold's default of 30 s whatever was asked
+/// for, and then the island went to the next claimant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_island_reservation_is_kept_until_its_deadline() {
+    const ISLAND: u64 = 0xE0;
+    let a = build_node().await;
+    let b = build_node().await;
+    connect_pair(&a, &b).await;
+    a.start();
+    b.start();
+
+    // The peer takes a reservation once it knows who `a` is, so `a` announces
+    // itself, and renews until the peer has it.
+    a.announce_capabilities(CapabilitySet::new())
+        .await
+        .expect("announce");
+    for _ in 0..50 {
+        let outcome = a
+            .reserve_island(ISLAND, now_us() + 3_600_000_000)
+            .await
+            .expect("reserve");
+        assert_eq!(outcome, ClaimOutcome::Won);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if holder_of_island(&b, ISLAND).is_some() {
+            break;
+        }
+    }
+
+    for (node, name) in [(&a, "holder"), (&b, "peer")] {
+        let kept = node.reservation_fold().with_state(|s| {
+            let entry = s.entries.get(&ISLAND).expect("a reservation");
+            entry
+                .expires_at
+                .saturating_duration_since(std::time::Instant::now())
+        });
+        assert!(
+            kept > Duration::from_secs(3_500),
+            "{name} keeps it for {kept:?}"
+        );
+    }
+}
