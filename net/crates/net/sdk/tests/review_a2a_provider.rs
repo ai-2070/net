@@ -437,17 +437,6 @@ impl Refusal {
     }
 }
 
-/// The A2A wire envelope: the payload rides as a JSON array of bytes
-/// (`call_typed` with `Req = Resp = Vec<u8>`), which the raw path has to
-/// apply by hand to read reply headers.
-fn envelope(body: &[u8]) -> Vec<u8> {
-    serde_json::to_vec(&body.to_vec()).expect("envelope")
-}
-
-fn unwrap_envelope(raw: &[u8]) -> Vec<u8> {
-    serde_json::from_slice(raw).expect("reply envelope")
-}
-
 /// A bounded call with request headers. A transport failure is retried
 /// (the first cross-node call can lose its reply before the per-caller
 /// reply subscription propagates); a **server refusal is terminal** and
@@ -471,7 +460,7 @@ async fn call_raw(
         )
         .await
         {
-            Ok(Ok(reply)) => return Ok(unwrap_envelope(&reply.body)),
+            Ok(Ok(reply)) => return Ok(reply.body.to_vec()),
             Ok(Err(RpcError::ServerError {
                 status,
                 message,
@@ -732,7 +721,7 @@ impl Fixture {
         brief: &TaskBrief,
         headers: Vec<(String, Vec<u8>)>,
     ) -> Result<TaskAck, Refusal> {
-        let body = envelope(&brief.encode());
+        let body = brief.encode();
         let raw = call_raw(
             &self.callers[i],
             self.target,
@@ -846,15 +835,9 @@ async fn a_free_configured_service_runs_without_a_gate_or_journal() {
     let b = brief("t-free");
 
     let ack = TaskAck::decode(
-        &call_raw(
-            &caller,
-            target,
-            A2A_TASK_SERVICE,
-            envelope(&b.encode()),
-            no_headers(),
-        )
-        .await
-        .expect("submit"),
+        &call_raw(&caller, target, A2A_TASK_SERVICE, b.encode(), no_headers())
+            .await
+            .expect("submit"),
     )
     .expect("ack");
     assert!(ack.accepted, "free submit refused: {:?}", ack.reason);

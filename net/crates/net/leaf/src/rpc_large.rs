@@ -8,8 +8,8 @@
 use crate::collections::{Map, PeerMap};
 use crate::control_plane::NodeId;
 use crate::rpc_wire::{
-    EventMeta, DISPATCH_RPC_CANCEL, DISPATCH_RPC_REQUEST, DISPATCH_RPC_REQUEST_CHUNK,
-    DISPATCH_RPC_RESPONSE,
+    EventMeta, RpcRequestPayload, DISPATCH_RPC_CANCEL, DISPATCH_RPC_REQUEST,
+    DISPATCH_RPC_REQUEST_CHUNK, DISPATCH_RPC_RESPONSE,
 };
 use bytes::Bytes;
 use core::time::Duration;
@@ -108,6 +108,8 @@ struct Partial {
     assembly: Assembly,
     total: usize,
     last: Instant,
+    /// A request whose headers have not been looked at yet.
+    wants_head: bool,
 }
 
 /// What came of a fragment.
@@ -115,6 +117,9 @@ struct Partial {
 pub(crate) enum Arrival {
     /// More is to come, or it belongs to a frame that was given up.
     Wait,
+    /// The headers of a request whose body is still arriving, with an empty
+    /// body: time to refuse the caller, and then [`Arriving::drop_call`].
+    Head(RpcRequestPayload),
     /// The whole frame.
     Whole(Bytes),
     /// The frame is dropped, and its call cannot go on.
@@ -167,7 +172,13 @@ impl Arriving {
         if is_next {
             self.frames.remove(&key);
         }
-        let Some(partial) = self.frames.get_mut(&key) else {
+        if let Some(partial) = self.frames.get_mut(&key) {
+            partial.last = now;
+            if partial.assembly.push(&header, &slice).is_err() {
+                self.frames.remove(&key);
+                return Arrival::Refused { busy: false };
+            }
+        } else {
             if header.offset != 0 {
                 return Arrival::Wait;
             }
@@ -176,32 +187,40 @@ impl Arriving {
             if self.held(Some(peer)) + total > per_peer || self.held(None) + total > all {
                 return Arrival::Refused { busy: true };
             }
-            // Never complete: a frame that fits one packet is not cut.
-            return match Assembly::open(frame, &header, &slice) {
-                Ok(assembly) => {
-                    let partial = Partial {
-                        peer,
-                        assembly,
-                        total,
-                        last: now,
-                    };
-                    self.frames.insert(key, partial);
-                    Arrival::Wait
-                }
-                Err(_) => Arrival::Refused { busy: false },
+            let Ok(assembly) = Assembly::open(frame, &header, &slice) else {
+                return Arrival::Refused { busy: false };
             };
-        };
-        partial.last = now;
-        if partial.assembly.push(&header, &slice).is_err() {
-            self.frames.remove(&key);
-            return Arrival::Refused { busy: false };
+            let partial = Partial {
+                peer,
+                assembly,
+                total,
+                last: now,
+                wants_head: header.dispatch == DISPATCH_RPC_REQUEST,
+            };
+            self.frames.insert(key, partial);
         }
-        if !partial.assembly.is_complete() {
+        let Some(partial) = self.frames.get_mut(&key) else {
+            return Arrival::Wait;
+        };
+        if partial.assembly.is_complete() {
+            return match self.frames.remove(&key) {
+                Some(partial) => Arrival::Whole(partial.assembly.into_frame()),
+                None => Arrival::Wait,
+            };
+        }
+        if !partial.wants_head {
             return Arrival::Wait;
         }
-        match self.frames.remove(&key) {
-            Some(partial) => Arrival::Whole(partial.assembly.into_frame()),
-            None => Arrival::Wait,
+        match RpcRequestPayload::decode_head(partial.assembly.received()) {
+            Ok(None) => Arrival::Wait,
+            Ok(Some(head)) => {
+                partial.wants_head = false;
+                Arrival::Head(head)
+            }
+            Err(_) => {
+                self.frames.remove(&key);
+                Arrival::Refused { busy: false }
+            }
         }
     }
 
@@ -267,7 +286,7 @@ mod tests {
 
     #[test]
     fn a_gap_ends_the_frame_and_an_idle_one_is_dropped() {
-        let pieces = split(frame(DISPATCH_RPC_REQUEST, 20_000), 1).expect("splits");
+        let pieces = split(frame(DISPATCH_RPC_REQUEST_CHUNK, 20_000), 1).expect("splits");
         let mut arriving = Arriving::default();
         let now = clock::now();
         arriving.accept(7, KEY, false, &pieces[0], now);
@@ -289,7 +308,7 @@ mod tests {
 
     #[test]
     fn a_peer_cannot_hold_more_than_its_share() {
-        let first = split(frame(DISPATCH_RPC_REQUEST, 20_000), 1)
+        let first = split(frame(DISPATCH_RPC_REQUEST_CHUNK, 20_000), 1)
             .expect("splits")
             .remove(0);
         let mut arriving = Arriving::default();

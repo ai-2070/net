@@ -151,7 +151,7 @@ pub const A2A_STATUS_SERVICE: &str = "net.a2a.status";
 pub const A2A_CANCEL_SERVICE: &str = "net.a2a.cancel";
 
 /// The application status an A2A handler answers when its reply cannot
-/// cross one packet.
+/// be carried ([`A2A_MAX_REPLY_BYTES`]).
 ///
 /// In the application-defined band, beside
 /// [`ERR_PAYMENT`] `0x8006` and the
@@ -172,67 +172,32 @@ pub const ERR_A2A_REPLY_TOO_LARGE: u16 = 0x8008;
 ///
 /// What actually parks a caller, measured rather than assumed: a request
 /// that is **delivered to a live service whose handler never answers**
-/// (a wedged executor, a handler blocked on a dead dependency), or one
-/// never delivered at all because it exceeded a packet — the defect
-/// [`A2A_MAX_BRIEF_BYTES`] now prevents. A peer that serves no A2A
+/// (a wedged executor, a handler blocked on a dead dependency). A peer that serves no A2A
 /// service at all is *not* this case: it fails fast with a no-route
 /// error, because the reply channel is unknown.
 ///
 /// The *task* is still unbounded — that is the point of A2A. Only the
 /// control round trip is bounded, and an expired one is
 /// [`A2aFlowError::Timeout`], which a caller can retry: every verb here
-/// is idempotent per `(owner, task id)`.
+/// is idempotent per `(owner, task id)`. The largest brief needs about
+/// 1.2 Mbit/s to cross in this time.
 pub const A2A_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The refusal reason a configured submission gets when its reservation is
 /// cancelled before the launch (A2A-02).
 const CANCELLED_BEFORE_LAUNCH: &str = "cancelled by the requester before the task launched";
 
-/// The largest reply body — or request body — that can actually cross
-/// the A2A wire, in bytes.
-///
-/// A2A keeps each of its bodies to one mesh packet, although nRPC itself
-/// carries up to 4 MiB: the per-packet payload budget is
-/// [`MAX_PAYLOAD_SIZE`] (itself `MAX_PACKET_SIZE - HEADER_SIZE -
-/// TAG_SIZE`). Less
-/// `A2A_FRAMING_RESERVE` for everything that shares the packet with
-/// the body, this is what is left.
-///
-/// Derived from the transport rather than copied from it, so a change to
-/// the packet budget moves every A2A bound at compile time instead of
-/// leaving a stale number behind.
-///
-/// [`MAX_PACKET_SIZE`]: net::adapter::net::MAX_PACKET_SIZE
-/// [`MAX_PAYLOAD_SIZE`]: net::adapter::net::MAX_PAYLOAD_SIZE
-pub const A2A_MAX_REPLY_BYTES: usize = net::adapter::net::MAX_PAYLOAD_SIZE - A2A_FRAMING_RESERVE;
-
-/// The largest payload the **array-of-bytes envelope** can carry.
-///
-/// The three legacy A2A verbs (submit, status, cancel) carry their
-/// payload inside a JSON array-of-bytes envelope — the `call_typed`
-/// shape with `Req = Resp = Vec<u8>`, spoken by the Node and Python
-/// bindings and by every peer on an older build. That encoding costs up
-/// to **four bytes per payload byte** (`255,`), so a payload is
-/// quadrupled before it is framed and the deliverable ceiling is a
-/// quarter of [`A2A_MAX_REPLY_BYTES`].
-///
-/// `net.a2a.describe` deliberately does **not** pay it: it is introduced
-/// by the paid-admission slice, it has no older speakers, and it carries
-/// the largest reply in the protocol — paying 4× there is what made an
-/// ordinary offer description undeliverable.
-const A2A_MAX_ENVELOPED_BYTES: usize = A2A_MAX_REPLY_BYTES / JSON_BYTE_ARRAY_COST;
+/// The largest A2A request or reply body, in bytes: nRPC's own limit, 4 MiB.
+pub const A2A_MAX_REPLY_BYTES: usize = net::adapter::net::cortex::MAX_RPC_BODY_LEN;
 
 /// The largest [`TaskBrief::encode`] output that can cross the wire, in
-/// bytes.
+/// bytes: just under 4 MiB.
 ///
-/// Two envelopes bound a brief, and the tighter one wins. It travels
-/// *up* inside the array-of-bytes envelope (so
-/// `A2A_MAX_ENVELOPED_BYTES`), and it travels *back down* inside a
-/// [`TaskRecord`] whenever the caller reads status — so the record's own
+/// A brief travels *up* as the request body, and *back down* inside a
+/// [`TaskRecord`] whenever the caller reads status, so the record's own
 /// scaffolding and its terminal outcome come out of the same budget
-/// (`A2A_RECORD_RESERVE`). Subtracting it here is what makes **a brief
-/// that crossed the wire readable back**: before, a brief at the ceiling
-/// submitted fine and then every `task_status` call for it timed out.
+/// (`A2A_RECORD_RESERVE`). **A brief that crossed the wire can be read
+/// back.**
 ///
 /// **What shares this one budget.** The *encoded* brief, not the prompt:
 /// the task id, the service and revision names, every context ref, every
@@ -249,12 +214,12 @@ const A2A_MAX_ENVELOPED_BYTES: usize = A2A_MAX_REPLY_BYTES / JSON_BYTE_ARRAY_COS
 /// exactly that many bytes must still encode within this limit — because
 /// an unreachable advertised ceiling is a promise a caller sizes real
 /// work against. `a_brief_at_the_wire_limit_round_trips` sends a brief of
-/// exactly this size over a real two-node wire, so the arithmetic is
-/// checked against the transport as well as against itself.
+/// exactly this size over a real two-node wire.
 ///
-/// Work that needs more room belongs in a context artifact ref, which is
-/// what briefs carry refs for.
-pub const A2A_MAX_BRIEF_BYTES: usize = A2A_MAX_ENVELOPED_BYTES - A2A_RECORD_RESERVE;
+/// Every status reply carries the brief back, so a large one is paid for on
+/// each poll. Bulk that the executor can fetch belongs in a context artifact
+/// ref, which is what briefs carry refs for.
+pub const A2A_MAX_BRIEF_BYTES: usize = A2A_MAX_REPLY_BYTES - A2A_RECORD_RESERVE;
 
 /// Budget held back from a brief for the [`TaskRecord`] that carries it
 /// back on a status reply: the record's own JSON scaffolding plus
@@ -263,7 +228,7 @@ pub const A2A_MAX_BRIEF_BYTES: usize = A2A_MAX_ENVELOPED_BYTES - A2A_RECORD_RESE
 /// `a_brief_at_the_ceiling_reads_back_within_the_reply_bound` encodes the
 /// maximal record and asserts it fits, so this reserve is verified rather
 /// than assumed.
-const A2A_RECORD_RESERVE: usize = 384;
+const A2A_RECORD_RESERVE: usize = A2A_MAX_RESULT_BYTES + 128;
 
 /// The terminal outcome a status reply is **guaranteed** to carry: the
 /// largest `Completed { result_ref }` or `Failed { error }` payload
@@ -271,11 +236,12 @@ const A2A_RECORD_RESERVE: usize = 384;
 ///
 /// A result is an artifact ref by design — the executor promotes the
 /// payload home and returns a handle — so this is generous for its
-/// purpose. An executor that returns more is not silently truncated and
+/// purpose. After a smaller brief there is room for more. An executor that
+/// returns more than fits is not silently truncated and
 /// its record is not silently dropped: the status reply becomes
 /// [`A2aFlowError::ReplyTooLarge`], naming the sizes, and the provider's
 /// own record keeps the full value.
-pub const A2A_MAX_RESULT_BYTES: usize = 256;
+pub const A2A_MAX_RESULT_BYTES: usize = 64 * 1024;
 
 /// The largest provider-authored diagnostic text on any A2A reply: a
 /// prepare or submit refusal reason, a preflight message, a gate's
@@ -287,18 +253,6 @@ pub const A2A_MAX_RESULT_BYTES: usize = 256;
 /// records, results — are never truncated; they get
 /// [`A2aFlowError::ReplyTooLarge`] instead.
 pub const A2A_MAX_REASON_BYTES: usize = 256;
-
-/// Worst-case bytes the array-of-bytes envelope spends per payload byte:
-/// three digits and a separator (`255,`).
-const JSON_BYTE_ARRAY_COST: usize = 4;
-
-/// Packet budget held back for everything that rides beside the body in
-/// one request or reply: the nRPC frame's own fields, the longest A2A
-/// service name, and a paid submit's two payment headers (a quote id and
-/// a 64-byte signature). Generous on purpose — the cost of reserving too
-/// much is a slightly shorter prompt, and the cost of reserving too
-/// little is a frame that disappears.
-const A2A_FRAMING_RESERVE: usize = 1024;
 
 /// Bytes the deliverability check assumes a caller spends on its own
 /// task id.
@@ -358,11 +312,8 @@ pub enum A2aFlowError {
     /// The encoded brief is too large to cross the wire, refused
     /// **locally** before any packet was sent.
     ///
-    /// Failing here rather than on the wire is the whole point: an
-    /// over-large request is not delivered and not refused, it simply
-    /// disappears, which is indistinguishable from a peer that never
-    /// answers. See [`A2A_MAX_BRIEF_BYTES`] for why the ceiling is what
-    /// it is, and for the complete list of what shares this one budget.
+    /// See [`A2A_MAX_BRIEF_BYTES`] for why the ceiling is what it is, and
+    /// for the complete list of what shares this one budget.
     #[error(
         "a2a brief is {encoded} bytes encoded, over the {limit}-byte wire limit — the task \
          id, the prompt, every context ref, every tag and JSON escaping share that one \
@@ -374,19 +325,17 @@ pub enum A2aFlowError {
         /// [`A2A_MAX_BRIEF_BYTES`].
         limit: usize,
     },
-    /// The provider had an answer and it does not fit one packet, so it
-    /// said so instead of handing the transport a frame that would be
-    /// dropped.
+    /// The provider had an answer and it is over [`A2A_MAX_REPLY_BYTES`],
+    /// so it said so instead.
     ///
     /// Always provider-authored, and always a *bounded* reply: the
     /// message names what overflowed and by how much. This is the
     /// response-side twin of
-    /// [`BriefTooLarge`](Self::BriefTooLarge) — the outcome a caller used
-    /// to get here was [`Timeout`](Self::Timeout) after
-    /// [`A2A_CALL_TIMEOUT`], indistinguishable from a wedged executor.
+    /// [`BriefTooLarge`](Self::BriefTooLarge).
     ///
     /// Reachable for exactly one thing the protocol cannot bound in
-    /// advance: a terminal outcome over [`A2A_MAX_RESULT_BYTES`]. The
+    /// advance: a terminal outcome that does not fit beside its brief, which
+    /// one of [`A2A_MAX_RESULT_BYTES`] always does. The
     /// provider's own record still holds the full value, and the
     /// configuration that could make a *catalog* unreadable is refused at
     /// serve time instead.
@@ -410,11 +359,9 @@ pub enum A2aFlowError {
     /// and still presentable once the request fits.
     ///
     /// Either the payment proof measured by `check_proof`, or the
-    /// finalized envelope once the transport has appended a protected
-    /// call's signed organization-admission header: a request the
-    /// payment bound accepted can still be pushed past one packet by
-    /// that addition, and a frame that does not fit is neither
-    /// delivered nor refused by the wire.
+    /// finalized request once the transport has appended a protected
+    /// call's signed organization-admission header, which has to keep
+    /// within the frame's own limits.
     #[error("a2a payment proof is not presentable: {0}")]
     ProofUndeliverable(String),
 }
@@ -465,8 +412,8 @@ fn bounded_raw(
 /// An **encode-direction** codec failure is neither: it is raised while
 /// the request is being finalized, before the call is registered and
 /// before a packet is sent — which is where the organization admission
-/// proof is appended and the finalized frame is measured against one
-/// packet. Nothing left this process, so it is reported as the local
+/// proof is appended and the finalized frame is checked against the
+/// protocol's limits. Nothing left this process, so it is reported as the local
 /// refusal it is rather than as a transport failure whose outcome a
 /// caller has to treat as unknown.
 fn map_call_err(e: RpcError) -> A2aFlowError {
@@ -507,12 +454,9 @@ fn bounded_reason(reason: impl std::fmt::Display) -> String {
 
 /// The last gate every A2A reply passes.
 ///
-/// A response body over [`A2A_MAX_REPLY_BYTES`] is not delivered and not
-/// refused by the transport — it disappears, and the caller waits out
-/// [`A2A_CALL_TIMEOUT`] for an answer that was already computed. So a
-/// handler that cannot fit its answer says so instead, in a reply that
-/// does fit: [`ERR_A2A_REPLY_TOO_LARGE`] naming what overflowed and by
-/// how much.
+/// A response body over [`A2A_MAX_REPLY_BYTES`] cannot be sent, so a
+/// handler that cannot fit its answer says so in a reply that does fit:
+/// [`ERR_A2A_REPLY_TOO_LARGE`] naming what overflowed and by how much.
 fn deliverable(
     what: &str,
     reply: RpcResponsePayload,
@@ -521,9 +465,7 @@ fn deliverable(
         return Err(RpcHandlerError::Application {
             code: ERR_A2A_REPLY_TOO_LARGE,
             message: format!(
-                "{what} is {} bytes on the wire, over the {A2A_MAX_REPLY_BYTES}-byte \
-                 per-packet limit; a reply that large is never delivered, so it is \
-                 refused instead",
+                "{what} is {} bytes, over the {A2A_MAX_REPLY_BYTES}-byte limit of a reply",
                 reply.body.len()
             ),
         });
@@ -551,12 +493,6 @@ fn check_brief(brief: &TaskBrief) -> Result<Vec<u8>, A2aFlowError> {
     Ok(encoded)
 }
 
-/// Fixed bytes the nRPC request frame spends beyond the body, the
-/// service name and the header values: the deadline, the flags, the
-/// counts, each header's own length prefix, and the event length prefix
-/// the frame rides in.
-const A2A_FRAME_FIXED: usize = 128;
-
 /// Refuse a payment proof that cannot ride the request, **before the
 /// call is registered**.
 ///
@@ -567,19 +503,12 @@ const A2A_FRAME_FIXED: usize = 128;
 ///   `debug_assert` in the header encoder and, in a **shipped profile**,
 ///   narrows the length into a `u16` — a corrupted frame rather than a
 ///   refusal. So the bound is enforced here, on both profiles.
-/// * Then the framed request this function can see — envelope, both
-///   payment headers, the service name and the frame's own fields — is
-///   measured against one packet, because a request that does not fit is
-///   never delivered and never refused.
 ///
-/// It is **not** the last word on size, and must not be read as one: a
-/// protected call's signed organization-admission header is composed at
-/// the transport, after this runs, out of credentials this function
-/// never sees. The finalized frame — that header included — is measured
-/// where it exists, still before the pending call is registered, and a
-/// refusal from there arrives here as
+/// A protected call's signed organization-admission header is composed at the
+/// transport, after this runs, and checked there, still before the pending
+/// call is registered. A refusal from there arrives here as
 /// [`A2aFlowError::ProofUndeliverable`] through [`map_call_err`].
-fn check_proof(proof: &TaskPaymentProof, body: usize) -> Result<(), A2aFlowError> {
+fn check_proof(proof: &TaskPaymentProof) -> Result<(), A2aFlowError> {
     let limit = net::adapter::net::cortex::MAX_RPC_HEADER_VALUE_LEN;
     let undeliverable = |detail: String| Err(A2aFlowError::ProofUndeliverable(detail));
     if proof.quote_id.len() > limit {
@@ -592,20 +521,6 @@ fn check_proof(proof: &TaskPaymentProof, body: usize) -> Result<(), A2aFlowError
         return undeliverable(format!(
             "the binding signature is {} bytes, over the {limit}-byte request-header limit",
             proof.binding_sig.len()
-        ));
-    }
-    let framed = body
-        + proof.quote_id.len()
-        + proof.binding_sig.len()
-        + HDR_PAYMENT_QUOTE.len()
-        + HDR_PAYMENT_BINDING.len()
-        + A2A_TASK_SERVICE.len()
-        + A2A_FRAME_FIXED;
-    let packet = net::adapter::net::MAX_PAYLOAD_SIZE;
-    if framed > packet {
-        return undeliverable(format!(
-            "the framed request is {framed} bytes with this proof on it, over the \
-             {packet}-byte per-packet limit — a request that large is never delivered"
         ));
     }
     Ok(())
@@ -665,9 +580,7 @@ fn prompt_probe(service_id: &str, revision: &str, prompt: usize) -> TaskBrief {
 ///
 /// 1. **It must be discoverable.** An offer alone on a catalog page must
 ///    fit one reply. A description, a `net.pricing.terms@1` document and
-///    a bounds table all ride it, and an over-large page is not refused
-///    by the transport — it vanishes, and `describe_a2a` waits out its
-///    own deadline on a catalog the provider computed successfully.
+///    a bounds table all ride it.
 /// 2. **The advertised `max_prompt_bytes` must be reachable** —
 ///    [`a2a_announceable_prompt_bytes`].
 ///
@@ -685,9 +598,8 @@ fn check_offer_deliverable(offer: &A2aOffer, services: usize) -> Result<(), Stri
     if page_bytes > A2A_MAX_REPLY_BYTES {
         return Err(format!(
             "its offer is {page_bytes} bytes on a discovery page, over the \
-             {A2A_MAX_REPLY_BYTES}-byte per-packet limit — a catalog that large is never \
-             delivered, so `describe_a2a` would time out instead of answering; shorten \
-             `description` or `pricing_terms`"
+             {A2A_MAX_REPLY_BYTES}-byte limit of a reply, so `describe_a2a` could never \
+             answer; shorten `description` or `pricing_terms`"
         ));
     }
 
@@ -697,9 +609,8 @@ fn check_offer_deliverable(offer: &A2aOffer, services: usize) -> Result<(), Stri
             "it announces max_prompt_bytes {} but a brief carrying a prompt that long \
              encodes to {} bytes, over the {A2A_MAX_BRIEF_BYTES}-byte wire limit — the \
              task id, the service and revision names and the JSON structure come out of \
-             the same budget, so the advertised ceiling could never be used and a caller \
-             sizing real work against it would send a request that is never delivered \
-             rather than one that is refused; announce at most {announceable}",
+             the same budget, so the advertised ceiling could never be used; announce at \
+             most {announceable}",
             offer.bounds.max_prompt_bytes,
             prompt_probe(
                 &offer.service_id,
@@ -722,42 +633,10 @@ fn owner_of(ctx: &RpcContext) -> TaskOwner {
     TaskOwner::Peer(ctx.session_peer)
 }
 
-/// The requester side calls these services through `call_typed` with
-/// `Req = Resp = Vec<u8>`, so the transport JSON-encodes the payload
-/// bytes as an array of numbers. Moving the handlers onto the
-/// context-bearing `serve_rpc` path means unwrapping and re-wrapping
-/// that envelope here, where `serve_rpc_typed` used to do it.
-///
-/// Kept exactly as it was rather than switching to a raw body: the
-/// wire is spoken by the Node and Python bindings and by any peer on
-/// an older build, and ownership is a server-side property. A
-/// cross-version A2A break would be an odd thing to buy with an
-/// authorization fix.
-fn typed_body(raw: &[u8]) -> Vec<u8> {
-    serde_json::from_slice(raw).unwrap_or_default()
-}
-
-/// Wrap `body` in the same envelope, in an `Ok` response. A2A answers
-/// application outcomes in the body (`TaskAck { accepted: false }`,
-/// `null`, `false`) rather than through transport status, so the
-/// requester reads one shape.
+/// An `Ok` response carrying `body`. A2A answers application outcomes in the
+/// body (`TaskAck { accepted: false }`, `null`, `false`) rather than through
+/// transport status, so the requester reads one shape.
 fn json_ok(body: Vec<u8>) -> RpcResponsePayload {
-    RpcResponsePayload {
-        status: RpcStatus::Ok,
-        headers: Vec::new(),
-        body: bytes::Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
-    }
-}
-
-/// An `Ok` response carrying `body` **raw** — no array-of-bytes
-/// envelope.
-///
-/// Only `net.a2a.describe` answers this way. It is introduced by the
-/// paid-admission slice, so it has no older speakers to keep compatible,
-/// and it carries the largest reply in the protocol: paying the
-/// envelope's 4× there cut the deliverable catalog to a quarter of a
-/// packet and made an ordinary offer description undeliverable.
-fn raw_ok(body: Vec<u8>) -> RpcResponsePayload {
     RpcResponsePayload {
         status: RpcStatus::Ok,
         headers: Vec::new(),
@@ -798,7 +677,7 @@ impl RpcHandler for SubmitHandler {
     async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
         // Never fails out of band: a malformed or refused brief answers a
         // `TaskAck { accepted: false }` the requester reads.
-        let ack = match TaskBrief::decode(&typed_body(&ctx.payload.body)) {
+        let ack = match TaskBrief::decode(&ctx.payload.body) {
             Ok(brief) => {
                 match self
                     .registry
@@ -834,17 +713,12 @@ struct StatusHandler {
 #[async_trait::async_trait]
 impl RpcHandler for StatusHandler {
     async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
-        let task_id: String =
-            serde_json::from_slice(&typed_body(&ctx.payload.body)).unwrap_or_default();
+        let task_id: String = serde_json::from_slice(&ctx.payload.body).unwrap_or_default();
         // Another submitter's task reads as unknown rather than
         // forbidden — see `TaskRegistry::status`. `TaskRecord` carries
         // the full prompt and context refs, so "not yours" and "no such
         // task" must be indistinguishable.
         let record: Option<TaskRecord> = self.registry.record(owner_of(&ctx), &task_id);
-        // The free path shares the response-side defect the configured
-        // one had: a record whose terminal outcome outgrows the envelope
-        // was handed to the transport and dropped, so `task_status`
-        // timed out on a record the provider had already produced.
         deliverable(
             "status record",
             json_ok(serde_json::to_vec(&record).unwrap_or_default()),
@@ -860,8 +734,7 @@ struct CancelHandler {
 #[async_trait::async_trait]
 impl RpcHandler for CancelHandler {
     async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
-        let task_id: String =
-            serde_json::from_slice(&typed_body(&ctx.payload.body)).unwrap_or_default();
+        let task_id: String = serde_json::from_slice(&ctx.payload.body).unwrap_or_default();
         let cancelled = self.registry.cancel(owner_of(&ctx), &task_id);
         deliverable(
             "cancel reply",
@@ -1665,7 +1538,7 @@ impl ConfiguredA2a {
     /// bounded capacity reservation.
     async fn prepare(&self, owner: TaskOwner, body: &[u8]) -> PrepareReply {
         // P2 — decode, then service / revision / bounds.
-        let brief = match TaskBrief::decode(&typed_body(body)) {
+        let brief = match TaskBrief::decode(body) {
             Ok(brief) => brief,
             Err(e) => return rejected(e),
         };
@@ -1838,7 +1711,7 @@ impl ConfiguredA2a {
         headers: &[(String, Vec<u8>)],
     ) -> RpcResponsePayload {
         // S2 — decode; service / revision / bounds (cheap re-check).
-        let brief = match TaskBrief::decode(&typed_body(body)) {
+        let brief = match TaskBrief::decode(body) {
             Ok(brief) => brief,
             Err(e) => return ack_refused(e),
         };
@@ -2421,8 +2294,7 @@ struct ConfiguredStatusHandler {
 impl RpcHandler for ConfiguredStatusHandler {
     async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
         let owner = self.cfg.owner_of(&ctx)?;
-        let task_id: String =
-            serde_json::from_slice(&typed_body(&ctx.payload.body)).unwrap_or_default();
+        let task_id: String = serde_json::from_slice(&ctx.payload.body).unwrap_or_default();
         // Another submitter's task reads as unknown rather than
         // forbidden, on both paths — `TaskRecord` carries the full
         // prompt and context refs, so "not yours" and "no such task"
@@ -2470,8 +2342,7 @@ struct ConfiguredCancelHandler {
 impl RpcHandler for ConfiguredCancelHandler {
     async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
         let owner = self.cfg.owner_of(&ctx)?;
-        let task_id: String =
-            serde_json::from_slice(&typed_body(&ctx.payload.body)).unwrap_or_default();
+        let task_id: String = serde_json::from_slice(&ctx.payload.body).unwrap_or_default();
         let cancelled = self.cfg.registry.cancel(owner, &task_id);
         // A bool cannot overflow; the guard is here so every configured
         // handler passes the same gate and a future reply shape cannot
@@ -2497,9 +2368,6 @@ impl RpcHandler for DescribeHandler {
         // `OrgAdmitted`), even though the answer is the same for every
         // caller: a catalog is not public data on a PROTECTED service.
         let _owner = self.cfg.owner_of(&ctx)?;
-        // The raw body, not `typed_body`: describe is the one A2A verb
-        // that does not pay the array-of-bytes envelope, because it
-        // carries the largest reply in the protocol.
         let request = A2aCatalogRequest::decode(&ctx.payload.body).map_err(|e| {
             RpcHandlerError::Application {
                 code: NRPC_TYPED_BAD_REQUEST,
@@ -2507,7 +2375,7 @@ impl RpcHandler for DescribeHandler {
             }
         })?;
         let page = self.cfg.catalog.page(request.after.as_deref());
-        deliverable("catalog page", raw_ok(page.encode()))
+        deliverable("catalog page", json_ok(page.encode()))
     }
 }
 
@@ -2872,6 +2740,20 @@ impl Mesh {
         }
     }
 
+    /// One bounded A2A round trip: `body` as it is, and the reply's body.
+    async fn a2a_call(
+        &self,
+        target_node_id: u64,
+        service: &str,
+        body: Vec<u8>,
+    ) -> Result<bytes::Bytes, A2aFlowError> {
+        let opts = bounded_raw(self, target_node_id, service)?;
+        self.call(target_node_id, service, bytes::Bytes::from(body), opts)
+            .await
+            .map(|reply| reply.body)
+            .map_err(map_call_err)
+    }
+
     /// **Requester side.** Hand `brief` to the executor at `target_node_id` and
     /// return its [`TaskAck`]. Non-blocking on the executor: the task runs
     /// async on the far side while this agent keeps working. The caller must
@@ -2882,15 +2764,9 @@ impl Mesh {
         target_node_id: u64,
         brief: &TaskBrief,
     ) -> Result<TaskAck, A2aFlowError> {
-        let response: Vec<u8> = self
-            .call_typed(
-                target_node_id,
-                A2A_TASK_SERVICE,
-                &check_brief(brief)?,
-                bounded_typed(self, target_node_id, A2A_TASK_SERVICE)?,
-            )
-            .await
-            .map_err(map_call_err)?;
+        let response = self
+            .a2a_call(target_node_id, A2A_TASK_SERVICE, check_brief(brief)?)
+            .await?;
         TaskAck::decode(&response).map_err(|e| A2aFlowError::Decode(e.to_string()))
     }
 
@@ -2902,15 +2778,9 @@ impl Mesh {
         target_node_id: u64,
         task_id: &str,
     ) -> Result<Option<TaskRecord>, A2aFlowError> {
-        let response: Vec<u8> = self
-            .call_typed(
-                target_node_id,
-                A2A_STATUS_SERVICE,
-                &task_ref_bytes(task_id),
-                bounded_typed(self, target_node_id, A2A_STATUS_SERVICE)?,
-            )
-            .await
-            .map_err(map_call_err)?;
+        let response = self
+            .a2a_call(target_node_id, A2A_STATUS_SERVICE, task_ref_bytes(task_id))
+            .await?;
         serde_json::from_slice(&response).map_err(|e| A2aFlowError::Decode(e.to_string()))
     }
 
@@ -2923,15 +2793,9 @@ impl Mesh {
         target_node_id: u64,
         task_id: &str,
     ) -> Result<bool, A2aFlowError> {
-        let response: Vec<u8> = self
-            .call_typed(
-                target_node_id,
-                A2A_CANCEL_SERVICE,
-                &task_ref_bytes(task_id),
-                bounded_typed(self, target_node_id, A2A_CANCEL_SERVICE)?,
-            )
-            .await
-            .map_err(map_call_err)?;
+        let response = self
+            .a2a_call(target_node_id, A2A_CANCEL_SERVICE, task_ref_bytes(task_id))
+            .await?;
         serde_json::from_slice(&response).map_err(|e| A2aFlowError::Decode(e.to_string()))
     }
 
@@ -2947,8 +2811,8 @@ impl Mesh {
     /// (`serve_a2a`) has no describe service and answers a transport
     /// error — free-by-omission is not an offer.
     ///
-    /// **Paged.** A catalog is the largest reply in the protocol and one
-    /// reply must fit one packet, so this walks
+    /// **Paged.** A catalog may be larger than one reply can be, so this
+    /// walks
     /// [`A2aCatalogPage`]s until the provider stops offering a cursor and
     /// returns the union. Three things make the walk safe against a
     /// provider that answers nonsense: the cursor must strictly advance,
@@ -3021,15 +2885,9 @@ impl Mesh {
         target_node_id: u64,
         brief: &TaskBrief,
     ) -> Result<PrepareReply, A2aFlowError> {
-        let response: Vec<u8> = self
-            .call_typed(
-                target_node_id,
-                A2A_PREPARE_SERVICE,
-                &check_brief(brief)?,
-                bounded_typed(self, target_node_id, A2A_PREPARE_SERVICE)?,
-            )
-            .await
-            .map_err(map_call_err)?;
+        let response = self
+            .a2a_call(target_node_id, A2A_PREPARE_SERVICE, check_brief(brief)?)
+            .await?;
         PrepareReply::decode(&response).map_err(|e| A2aFlowError::Decode(e.to_string()))
     }
 
@@ -3048,29 +2906,18 @@ impl Mesh {
     /// provider's schematic; every other rejection stays in the body as
     /// `TaskAck { accepted: false, reason }`.
     ///
-    /// Uses the raw call path rather than `call_typed` because the
-    /// schematic rides a **reply header**, which the typed helper drops.
-    ///
-    /// The proof's shape and the **complete** framed request are checked
-    /// here, before the call is registered: the header encoding asserts
+    /// The proof's shape is checked here, before the call is registered: the header encoding asserts
     /// its 4096-byte bound only in debug and narrows an over-long value
     /// in release, so an unvalidated proof from a binding is a debug
-    /// panic and a shipped-profile corrupted frame. Both are refused
-    /// locally instead, on either profile.
+    /// panic and a shipped-profile corrupted frame. It is refused locally
+    /// instead, on either profile.
     pub async fn submit_task_paid(
         &self,
         prepared: &PreparedTask,
         proof: &TaskPaymentProof,
     ) -> Result<TaskAck, A2aFlowError> {
-        // The A2A wire has always carried its payload inside a JSON
-        // array-of-bytes envelope (`call_typed` with `Req = Resp =
-        // Vec<u8>`), and it is spoken by the Node and Python bindings and
-        // by peers on older builds. Dropping to the raw path to read a
-        // reply header must not change the bytes on the wire, so the
-        // envelope is applied here by hand.
-        let body = serde_json::to_vec(&check_brief(&prepared.brief)?)
-            .map_err(|e| A2aFlowError::Decode(format!("encode brief: {e}")))?;
-        check_proof(proof, body.len())?;
+        let body = check_brief(&prepared.brief)?;
+        check_proof(proof)?;
         let opts = bounded_raw(self, prepared.provider_node, A2A_TASK_SERVICE)?
             .with_request_header(HDR_PAYMENT_QUOTE, proof.quote_id.clone().into_bytes())
             .with_request_header(HDR_PAYMENT_BINDING, proof.binding_sig.clone());
@@ -3096,9 +2943,7 @@ impl Mesh {
             }
             Err(e) => return Err(map_call_err(e)),
         };
-        let envelope: Vec<u8> = serde_json::from_slice(&reply.body)
-            .map_err(|e| A2aFlowError::Decode(format!("reply envelope: {e}")))?;
-        TaskAck::decode(&envelope).map_err(|e| A2aFlowError::Decode(e.to_string()))
+        TaskAck::decode(&reply.body).map_err(|e| A2aFlowError::Decode(e.to_string()))
     }
 }
 

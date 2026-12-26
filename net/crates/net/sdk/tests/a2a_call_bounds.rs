@@ -4,14 +4,10 @@
 //! Both properties exist because of the same observed defect, and
 //! neither is hypothetical.
 //!
-//! The A2A wire carries its payload inside a JSON array-of-bytes
-//! envelope, which costs up to four bytes per payload byte, and one mesh
-//! packet carries ~8 KiB. A brief whose *encoded* form passed ~2 KB
-//! therefore quadrupled past the packet budget and was **never
-//! delivered** — and because `CallOptions::deadline` defaults to `None`,
-//! the caller waited for a reply that could not arrive. Measured on the
-//! real wire before the fix: a 1800-byte prompt acked, a 2000-byte
-//! prompt hung forever.
+//! A brief used to have to fit one packet of ~8 KB, four times over because of
+//! its encoding. One past ~2 KB was **never delivered** — and because
+//! `CallOptions::deadline` defaults to `None`, the caller waited for a reply
+//! that could not arrive. Now a brief may have nearly nRPC's 4 MiB.
 //!
 //! Two distinct defects hid behind that one symptom, so each has its own
 //! witnesses here:
@@ -25,11 +21,8 @@
 //!    Now [`A2aFlowError::Timeout`], which says *unknown* rather than
 //!    *failed*, and every A2A verb is idempotent so it is safe to retry.
 //!
-//! The size limit is a constant mirrored from core's private protocol
-//! numbers, so `a_brief_at_the_wire_limit_round_trips` deliberately
-//! sends a brief of *exactly* the limit over a real two-node wire: if the
-//! packet budget ever shrinks, that witness fails instead of vanished
-//! requests coming back.
+//! `a_brief_at_the_wire_limit_round_trips` sends a brief of *exactly* the
+//! limit over a real two-node wire.
 
 #![cfg(all(feature = "net", feature = "cortex"))]
 
@@ -40,11 +33,12 @@ use std::time::{Duration, Instant};
 
 use net_sdk::a2a::{
     A2aBounds, A2aOffer, CancelToken, TaskBrief, TaskExecutor, TaskRegistry, TaskState,
+    MAX_BESIDE_PROMPT_BYTES,
 };
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_a2a::{
     a2a_announceable_prompt_bytes, A2aFlowError, A2aServiceConfig, A2aServicePolicy,
-    A2A_CALL_TIMEOUT, A2A_MAX_BRIEF_BYTES, A2A_STATUS_SERVICE,
+    A2A_CALL_TIMEOUT, A2A_MAX_BRIEF_BYTES, A2A_MAX_REPLY_BYTES, A2A_STATUS_SERVICE,
 };
 use net_sdk::mesh_rpc::{RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload, ServeError};
 
@@ -140,8 +134,7 @@ fn offer_with(max_prompt_bytes: u64) -> A2aOffer {
 /// The positive control for the size limit: a brief of **exactly**
 /// `A2A_MAX_BRIEF_BYTES` crosses the real wire and runs.
 ///
-/// This is the witness that keeps the mirrored packet-budget constant
-/// honest. A limit set above what the transport can carry passes every
+/// This is the witness that keeps the constant honest. A limit set above what the transport can carry passes every
 /// "too large is refused" test and still loses requests in production;
 /// only sending the largest allowed brief for real can catch that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -221,14 +214,6 @@ async fn a_brief_over_the_wire_limit_is_refused_locally_and_never_sent() {
     }
     // Refused before the wire: far faster than any round trip, and
     // nothing ran on the far side.
-    //
-    // Note what this row does and does not prove. At `limit + 1` the
-    // brief is still *physically* deliverable — the limit keeps a
-    // framing reserve, so the true packet cliff sits above it. So this
-    // is a witness that the **contract** is enforced, not that this
-    // particular brief would have vanished.
-    // `a_brief_past_the_packet_cliff_is_refused_instead_of_vanishing`
-    // is the row that covers the original defect.
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "the refusal waited on the network instead of refusing locally"
@@ -245,62 +230,6 @@ async fn a_brief_over_the_wire_limit_is_refused_locally_and_never_sent() {
         .submit_task(target, &brief_encoding_to(A2A_MAX_BRIEF_BYTES))
         .await
         .expect("an in-limit brief still works");
-    assert!(ok.accepted);
-}
-
-/// The original defect, directly: a brief big enough to overflow a
-/// packet is **refused**, where it used to vanish.
-///
-/// Measured on this wire before the fix: a brief encoding to ~1870 bytes
-/// was acked, one encoding to ~2070 was never delivered and the caller —
-/// with no deadline — waited for a reply that could not come. This row
-/// sends a brief comfortably past that cliff and requires a *local*
-/// refusal, so the pass cannot be produced by the request arriving.
-///
-/// Remove the size check and this row does not merely change its error
-/// type: the submission disappears and the call burns the full deadline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_brief_past_the_packet_cliff_is_refused_instead_of_vanishing() {
-    let host = mesh().await;
-    let caller = mesh().await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let _h = host
-        .serve_a2a(
-            TaskRegistry::new(),
-            Arc::new(Counting {
-                runs: Arc::clone(&runs),
-            }),
-        )
-        .expect("serve");
-    connect_all(&host, &[&caller]).await;
-    let target = host.inner().node_id();
-
-    // Well past the measured cliff: the array-of-bytes envelope
-    // quadruples this to ~12 KB against an ~8 KB packet.
-    let brief = brief_encoding_to(3000);
-    let started = Instant::now();
-    let err = caller
-        .submit_task(target, &brief)
-        .await
-        .expect_err("an undeliverable brief must be refused");
-    assert!(
-        matches!(err, A2aFlowError::BriefTooLarge { .. }),
-        "expected a local BriefTooLarge; a Timeout here means the request was sent and \
-         vanished, which is the defect: {err:?}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "the caller spent {:?} on an undeliverable request instead of refusing it",
-        started.elapsed()
-    );
-    assert_eq!(runs.load(Ordering::SeqCst), 0, "it reached the executor");
-
-    // Control: the link is live and does deliver — so the refusal above
-    // is about the size, not a dead peer.
-    let ok = caller
-        .submit_task(target, &TaskBrief::new("small"))
-        .await
-        .expect("the link delivers a small brief");
     assert!(ok.accepted);
 }
 
@@ -492,13 +421,57 @@ async fn a_brief_inside_every_field_bound_can_still_exceed_the_joint_budget() {
     );
 }
 
+/// The published bounds count context refs but do not size them, so what comes
+/// beside the prompt has a limit of its own at the provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_refuses_bulk_beside_the_prompt() {
+    let host = mesh().await;
+    let caller = mesh().await;
+    let _serving = host
+        .serve_a2a_configured(
+            TaskRegistry::new(),
+            Arc::new(Counting {
+                runs: Arc::default(),
+            }),
+            A2aServiceConfig::new(BTreeMap::from([(
+                "summarize".to_string(),
+                A2aServicePolicy::Free(offer_with(512)),
+            )])),
+        )
+        .expect("serve");
+    connect_all(&host, &[&caller]).await;
+    let target = host.inner().node_id();
+
+    let with_ref = |id: &str, bytes: usize| {
+        TaskBrief::new("work")
+            .with_task_id(id)
+            .with_service("summarize", "r1")
+            .with_context_refs(vec!["r".repeat(bytes)])
+    };
+    let refused = caller
+        .prepare_a2a(target, &with_ref("large", MAX_BESIDE_PROMPT_BYTES))
+        .await
+        .expect("answered");
+    assert!(
+        matches!(&refused, net_sdk::a2a::PrepareReply::Rejected { reason }
+            if reason.contains("beside_prompt_bytes")),
+        "{refused:?}"
+    );
+    let taken = caller
+        .prepare_a2a(target, &with_ref("small", 1024))
+        .await
+        .expect("answered");
+    assert!(
+        matches!(taken, net_sdk::a2a::PrepareReply::Reservation(_)),
+        "{taken:?}"
+    );
+}
+
 /// An offer whose own data cannot be **discovered** refuses to serve.
 ///
-/// The reviewer's R8: a free service with a 4 KiB description started
+/// The reviewer's R8: a free service with too long a description started
 /// successfully and then `describe_a2a` timed out, because only the
-/// request brief was bounded. Descriptions now fit (the describe wire
-/// stopped paying the array-of-bytes envelope), so the refusal boundary
-/// sits at a genuinely undeliverable page.
+/// request brief was bounded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_offer_too_large_to_discover_refuses_to_serve() {
     let host = mesh().await;
@@ -518,7 +491,7 @@ async fn an_offer_too_large_to_discover_refuses_to_serve() {
         Arc::new(Counting {
             runs: Arc::clone(&runs),
         }),
-        described(16 * 1024),
+        described(A2A_MAX_REPLY_BYTES),
     );
     match refused {
         Ok(_) => panic!("an undiscoverable offer must refuse to serve"),
@@ -529,9 +502,7 @@ async fn an_offer_too_large_to_discover_refuses_to_serve() {
         Err(other) => panic!("expected A2aUndeliverableBounds, got {other:?}"),
     }
 
-    // Control: the reviewer's own 4 KiB description now serves AND is
-    // discoverable — the repair moved the ceiling rather than widening a
-    // timeout.
+    // Control: the reviewer's own 4 KiB description serves.
     let _serving = host
         .serve_a2a_configured(
             TaskRegistry::new(),
@@ -541,7 +512,7 @@ async fn an_offer_too_large_to_discover_refuses_to_serve() {
         .expect("a 4 KiB description serves");
 }
 
-/// A catalog larger than one packet is discovered **completely**, across
+/// A catalog larger than one reply is discovered **completely**, across
 /// pages.
 ///
 /// Every offer here fits a page on its own; together they do not. Before
@@ -549,13 +520,12 @@ async fn an_offer_too_large_to_discover_refuses_to_serve() {
 /// caller burned its deadline — so this row fails as a `Timeout` (or as a
 /// short catalog) if paging regresses, not merely with a different error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_catalog_larger_than_one_packet_is_discovered_across_pages() {
+async fn a_catalog_larger_than_one_reply_is_discovered_across_pages() {
     let host = mesh().await;
     let caller = mesh().await;
     let runs = Arc::new(AtomicUsize::new(0));
 
-    // 12 offers × ~1.2 KiB of description ≈ 15 KiB, against a ~7 KiB
-    // page.
+    // 12 offers × 1 MB of description, against a 4 MiB page.
     let mut services = BTreeMap::new();
     for i in 0..12u32 {
         let id = format!("svc-{i:02}");
@@ -563,7 +533,7 @@ async fn a_catalog_larger_than_one_packet_is_discovered_across_pages() {
             id.clone(),
             A2aServicePolicy::Free(A2aOffer {
                 service_id: id,
-                description: Some(format!("{i:02}").repeat(600)),
+                description: Some(format!("{i:02}").repeat(500_000)),
                 ..offer_with(512)
             }),
         );
@@ -592,7 +562,7 @@ async fn a_catalog_larger_than_one_packet_is_discovered_across_pages() {
     for offer in &offers {
         assert_eq!(
             offer.description.as_ref().expect("description").len(),
-            1200,
+            1_000_000,
             "each page's offers must arrive intact"
         );
     }
@@ -615,7 +585,7 @@ async fn an_undeliverable_status_record_is_refused_with_its_sizes() {
             if brief.prompt == "small" {
                 return Ok("artifact:ok".to_string());
             }
-            Ok(format!("blob://{}", "r".repeat(4000)))
+            Ok(format!("blob://{}", "r".repeat(A2A_MAX_REPLY_BYTES)))
         }
     }
 
@@ -647,7 +617,7 @@ async fn an_undeliverable_status_record_is_refused_with_its_sizes() {
     match refusal.expect("the over-large record must be refused, not dropped") {
         A2aFlowError::ReplyTooLarge(message) => {
             assert!(
-                message.contains("status record") && message.contains("per-packet"),
+                message.contains("status record") && message.contains("limit of a reply"),
                 "the refusal must name what overflowed and the limit: {message}"
             );
         }

@@ -121,14 +121,14 @@ describe('live nRPC registration through the Node binding', () => {
     expect(handle.isClosed()).toBe(true)
   }, 30_000)
 
-  // A reply over the 1 MiB limit is replaced by an error after its handler
+  // A reply over the 4 MiB limit is replaced by an error after its handler
   // ran. A handler that fails has the same status and no such mark.
   it('does not run a handler again when only its reply was lost', async () => {
     const { server, serverRpc, clientRpc } = await pair()
     const runs = { lost: 0, failing: 0 }
     const lost = serverRpc.serve('live.lost', async () => {
       runs.lost += 1
-      return Buffer.alloc(2 * 1024 * 1024)
+      return Buffer.alloc(5 * 1024 * 1024)
     })
     const failing = serverRpc.serve('live.failing', async () => {
       runs.failing += 1

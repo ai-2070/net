@@ -3185,14 +3185,12 @@ jobs:
             || { echo "::error::expected at least 12 admission journal witnesses executed, saw $listed"; exit 1; }
           echo "A2A admission journal: $listed executed, $pinned pinned by name, all green"
 
-      # Two defects hid behind one symptom: the A2A wire's array-of-bytes
-      # envelope quadruples a brief, so one past ~2 KB overflowed a packet and
-      # was never delivered — and because `CallOptions::deadline` defaults to
-      # `None`, the caller then waited for a reply that could not come. These
-      # witnesses pin both halves, and `a_brief_at_the_wire_limit_round_trips`
-      # additionally guards the mirrored packet-budget constant: it sends a
-      # brief of exactly the limit over a real wire, so a shrinking budget
-      # fails here instead of silently losing requests again.
+      # Two defects hid behind one symptom: a brief past ~2 KB overflowed a
+      # packet and was never delivered — and because `CallOptions::deadline`
+      # defaults to `None`, the caller then waited for a reply that could not
+      # come. These witnesses pin both halves, and
+      # `a_brief_at_the_wire_limit_round_trips` sends a brief of exactly the
+      # limit (nearly 4 MiB) over a real wire.
       - name: A2A — call size and deadline bounds
         if: ${{ !cancelled() }}
         run: |
@@ -3201,7 +3199,7 @@ jobs:
           REQUIRED="
             a_brief_at_the_wire_limit_round_trips
             a_brief_over_the_wire_limit_is_refused_locally_and_never_sent
-            a_brief_past_the_packet_cliff_is_refused_instead_of_vanishing
+            a_provider_refuses_bulk_beside_the_prompt
             prepare_refuses_an_over_limit_brief_before_reserving
             a_service_announcing_an_undeliverable_prompt_bound_refuses_to_serve
             a_delivered_request_that_is_never_answered_times_out

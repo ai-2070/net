@@ -31,12 +31,10 @@ has its own memory, and inlining would imply a shared context that doesn't
 exist. Put the context in [Dataforts](/docs/guides/dataforts) and hand over the
 refs.
 
-And it is enforced, not merely advised: a brief is refused locally if its
-encoded form exceeds `A2A_MAX_BRIEF_BYTES`. That ceiling is far below the nRPC
-body cap because the A2A wire carries a request inside a JSON array-of-bytes
-envelope, which costs up to four bytes per payload byte, and one mesh packet is
-8 KiB. It also reserves room for the `TaskRecord` a status reply carries the
-brief back inside, so a brief that crossed the wire can always be read back.
+There is a limit, too: a brief is refused locally if its encoded form exceeds
+`A2A_MAX_BRIEF_BYTES`, just under nRPC's 4 MiB. The rest of the 4 MiB is kept for
+the `TaskRecord` a status reply carries the brief back inside, so a brief that
+crossed the wire can always be read back.
 
 The encoded brief is **one joint budget**: the task id, the service and revision
 names, every context ref, every tag, the JSON structure and JSON escaping all
@@ -48,20 +46,28 @@ rather than hardcoding a figure; the constants are derived from the transport
 and move with it. TypeScript and Python do not expose that function; there, an
 unreachable `max_prompt_bytes` is refused when you serve the catalog.
 
-An over-large request is not refused by the far side — it overflows the packet
-and is never delivered at all — so the check happens before anything is sent,
-and a configured service may not announce a `max_prompt_bytes` above the
-reachable ceiling (`ServeError::A2aUndeliverableBounds`).
+The check happens before anything is sent, and a configured service may not
+announce a `max_prompt_bytes` above the reachable ceiling
+(`ServeError::A2aUndeliverableBounds`).
 
-**Replies are bounded too.** A catalog, a status record or a result that would
-overflow a packet answers `ERR_A2A_REPLY_TOO_LARGE` naming what overflowed,
-rather than returning a frame the transport drops and leaving the caller to time
-out on an answer the provider already computed. Discovery is paginated, so a
+The executor has limits of its own, because it keeps the briefs it accepts:
+
+- A configured service takes at most 64 KiB beside the prompt: ids, refs and
+  tags together. Its journal keeps every reserved brief and is rewritten whole on
+  each change, so announce a large `max_prompt_bytes` only where you need it.
+- A free executor (`serve_a2a`) publishes no bounds. It keeps up to 64 MiB of
+  large briefs for one submitter and 256 MiB in all, and refuses more until older
+  tasks are retired.
+
+**Replies are bounded too.** A status record or a result over 4 MiB answers
+`ERR_A2A_REPLY_TOO_LARGE` naming what overflowed. A result of up to 64 KiB
+(`A2A_MAX_RESULT_BYTES`) always fits. Discovery is paginated, so a
 large catalog is walked rather than truncated; provider-authored diagnostic
 prose is truncated with the cut marked, because a verdict is worth delivering
 even abbreviated, while an offer or a result never is.
 
-A long prompt is therefore a design signal: put the bulk in an artifact ref,
+A long prompt is still a design signal. Every status reply carries the whole
+brief back, so you pay for it on each poll: put the bulk in an artifact ref,
 which is what briefs carry refs for.
 
 ## Control calls are bounded in time

@@ -68,8 +68,8 @@ no replay slot, checks no call signature and starts nothing; the full admission
 still runs, against the authority and the revocations of that moment.
 
 A proof is valid for at most 30 seconds, so a large request has to arrive within
-that time. For 4 MiB this takes about 1.2 Mbit/s. A browser leaf that serves has
-no early check; its smaller limits bound what a caller can make it hold.
+that time. For 4 MiB this takes about 1.2 Mbit/s. A browser leaf that
+serves makes the same early check.
 
 ## Sending
 

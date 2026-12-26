@@ -2828,6 +2828,13 @@ impl LeafNode {
             .accept(peer, key, replies, &payload, clock::now())
         {
             Arrival::Wait => return None,
+            Arrival::Head(head) => {
+                if !self.may_send_body(peer, incarnation, stream_id, meta.seq_or_ts, &head) {
+                    self.rpc_arriving.drop_call(key);
+                    self.pump_org_frames();
+                }
+                return None;
+            }
             Arrival::Whole(frame) => return Some(frame),
             Arrival::Refused { busy } => busy,
         };
@@ -2868,6 +2875,45 @@ impl LeafNode {
         self.send_rpc_frame_later(peer, reply_route, &frame);
         // A handler that is running would wait for the item.
         Some(rpc_large::cancel_like(&payload))
+    }
+
+    /// Whether a request whose headers are here may go on to send its body. A
+    /// caller refused by its headers has been answered.
+    fn may_send_body(
+        &mut self,
+        peer: NodeId,
+        incarnation: u64,
+        stream_id: u64,
+        call_id: u64,
+        head: &rpc_wire::RpcRequestPayload,
+    ) -> bool {
+        let from = self.serve_peer(peer, incarnation);
+        let service = self.served_carriers.get(&(peer, stream_id)).cloned();
+        let (Some(from), Some(service)) = (from, service) else {
+            self.drop_counted(DropReason::UnknownCall);
+            return false;
+        };
+        let admission = ServeAdmission {
+            provider: &self.org_entity,
+            facts: &self.org_revocation,
+            replay: &self.org_replay,
+        };
+        let now = clock::now_unix_nanos();
+        self.org_serves
+            .on_request_head(&from, &service, call_id, head, now, &admission)
+            .is_none()
+    }
+
+    /// Who is calling a service of this leaf. `None` without a pinned entity:
+    /// then there is no authenticated caller, and nothing org-protected can be
+    /// admitted.
+    fn serve_peer(&self, peer: NodeId, incarnation: u64) -> Option<ServePeer> {
+        Some(ServePeer {
+            peer,
+            incarnation,
+            caller: self.peer_entity_id(peer)?,
+            session_binding: self.peer_session_binding(peer),
+        })
     }
 
     /// Flush both org registries' outbound queues onto the event plane.
@@ -3395,18 +3441,9 @@ impl LeafNode {
             self.drop_counted(DropReason::UnknownCall);
             return;
         };
-        let Some(caller) = self.peer_entity_id(peer) else {
-            // No pinned entity ⇒ no authenticated caller ⇒ nothing
-            // org-protected can be admitted here.
+        let Some(from) = self.serve_peer(peer, incarnation) else {
             self.drop_counted(DropReason::UnknownCall);
             return;
-        };
-        let session_binding = self.sessions.get(peer).map(|s| *s.handshake_hash());
-        let from = ServePeer {
-            peer,
-            incarnation,
-            caller,
-            session_binding,
         };
         let Some(service) = self.served_carriers.get(&(peer, record.stream_id)).cloned() else {
             self.drop_counted(DropReason::UnknownCall);

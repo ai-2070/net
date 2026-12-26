@@ -21,6 +21,7 @@ use crate::org::grant::CapabilityAuthorityId;
 use crate::org::proof::{OrgCallProof, OrgStreamCallProof, RpcCallShape, MAX_ORG_CALL_PROOF_BYTES};
 use crate::org::replay::{AdmissionReplayGuard, ReplayOutcome, ReplayPrincipal};
 use crate::org::revocation::RevocationFacts;
+use crate::org::{OrgCapabilityGrant, OrgDispatcherGrant, OrgMembershipCert};
 
 /// The admission mode a provider registered for one capability
 /// (Locked #6). Bound at registration (§2.4a); resolved BEFORE gate
@@ -390,43 +391,65 @@ impl<'a> AdmissionContext<'a> {
     }
 }
 
-/// Verify one admission proof against `ctx` in the §2.4 order.
+/// A proof as the registered shape decodes it.
+enum DecodedProof {
+    Unary(OrgCallProof),
+    Stream(OrgStreamCallProof),
+}
+
+type ProofParts<'a> = (
+    &'a OrgMembershipCert,
+    &'a OrgDispatcherGrant,
+    &'a Option<OrgCapabilityGrant>,
+    u64,
+    &'a [u8; 64],
+);
+
+impl DecodedProof {
+    /// What both kinds have: membership, grants, expiry, binding signature.
+    fn parts(&self) -> ProofParts<'_> {
+        match self {
+            Self::Unary(p) => (
+                &p.caller_membership,
+                &p.dispatcher_grant,
+                &p.capability_grant,
+                p.proof_expires_at_unix_ns,
+                &p.call_binding_sig,
+            ),
+            Self::Stream(p) => (
+                &p.caller_membership,
+                &p.dispatcher_grant,
+                &p.capability_grant,
+                p.proof_expires_at_unix_ns,
+                &p.call_binding_sig,
+            ),
+        }
+    }
+}
+
+/// Refuse early a call that [`verify_org_admission`] would refuse whatever its
+/// body turns out to be: steps 1 to 8, which `ctx.request_digest` has no part
+/// in. For a request larger than one packet, whose headers are here and whose
+/// body is not (core's `precheck_org_admission`).
 ///
-/// `admission_headers` is every value carried under
-/// [`ORG_ADMISSION_HEADER`](crate::org::proof::ORG_ADMISSION_HEADER)
-/// (exactly one is required). `replay` is the provider's replay
-/// guard. `now_unix_ns` + `now_mono_ms` are ONE paired wall +
-/// monotonic sample for the whole admission (core's `ClockSample`):
-/// every credential/proof freshness check reads `now_unix_ns` and
-/// the replay retention derives from the SAME sample's monotonic
-/// projection, so no clock is read inside a single admission and a
-/// wall-clock jump cannot make checks disagree.
-///
-/// `stability_recheck` is the §9.5 linearization hook (E1.4): it
-/// runs AFTER all credential/binding verification but BEFORE the
-/// replay insert, and returns `true` iff the provider's security
-/// view (the floor snapshot + installed authority + store health
-/// captured by the gate before verification) is STILL current. A
-/// `false` return denies [`AdmissionDenied::AuthorityChanged`]
-/// WITHOUT consuming a `(caller, call_id)` replay slot, so a stale
-/// decision can neither run the handler nor burn the correlation id.
-///
-/// `provider_policy` is the application veto, run LAST — it sees the
-/// verified proof (for a stream: its [`OrgStreamCallProof::unary_prefix`])
-/// and returns `true` to admit.
-///
-/// Returns the four-party [`Admitted`] attribution on success, or a
-/// distinguishable [`AdmissionDenied`] reason.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_org_admission(
+/// Passing admits nothing. The caller's signature over the call is not checked
+/// and no replay slot is taken; the whole verification still has to run over
+/// the whole request.
+pub fn precheck_org_admission(
     ctx: &AdmissionContext,
     admission_headers: &[&[u8]],
-    replay: &AdmissionReplayGuard,
     now_unix_ns: u64,
-    now_mono_ms: u64,
-    stability_recheck: impl FnOnce() -> bool,
-    provider_policy: impl FnOnce(&OrgCallProof) -> bool,
-) -> Result<Admitted, AdmissionDenied> {
+) -> Result<(), AdmissionDenied> {
+    verify_credentials(ctx, admission_headers, now_unix_ns).map(|_| ())
+}
+
+/// Steps 1 to 8 of [`verify_org_admission`]: everything but the call binding,
+/// the replay guard and the provider's policy.
+fn verify_credentials(
+    ctx: &AdmissionContext,
+    admission_headers: &[&[u8]],
+    now_unix_ns: u64,
+) -> Result<DecodedProof, AdmissionDenied> {
     // 1. Only org-protected modes reach the engine.
     match ctx.mode {
         OrgAdmission::OwnerDelegated | OrgAdmission::CrossOrgGranted => {}
@@ -445,10 +468,6 @@ pub fn verify_org_admission(
 
     // 3. Decode the proof — under the REGISTERED shape's decoder
     //    (§1.4: unary prefix-tolerant, streaming strict).
-    enum DecodedProof {
-        Unary(OrgCallProof),
-        Stream(OrgStreamCallProof),
-    }
     let proof = match ctx.registered_shape {
         RpcCallShape::Unary => DecodedProof::Unary(
             OrgCallProof::decode(header).map_err(|_| AdmissionDenied::MalformedProof)?,
@@ -459,22 +478,7 @@ pub fn verify_org_admission(
             )
         }
     };
-    let (membership, dispatcher, cap_grant, expires_ns, call_binding_sig) = match &proof {
-        DecodedProof::Unary(p) => (
-            &p.caller_membership,
-            &p.dispatcher_grant,
-            &p.capability_grant,
-            p.proof_expires_at_unix_ns,
-            &p.call_binding_sig,
-        ),
-        DecodedProof::Stream(p) => (
-            &p.caller_membership,
-            &p.dispatcher_grant,
-            &p.capability_grant,
-            p.proof_expires_at_unix_ns,
-            &p.call_binding_sig,
-        ),
-    };
+    let (membership, dispatcher, cap_grant, _, _) = proof.parts();
 
     // 4. Shape coherence (§1.5).
     //    (a) unary registration + streaming flags ⇒ StreamingUnsupported
@@ -579,7 +583,7 @@ pub fn verify_org_admission(
     dispatcher
         .is_valid_at_with_skew(now_secs, ctx.skew_secs)
         .map_err(|_| AdmissionDenied::DispatcherGrantInvalid)?;
-    if let Some(grant) = &cap_grant {
+    if let Some(grant) = cap_grant {
         grant
             .is_valid_at_with_skew(now_secs, ctx.skew_secs)
             .map_err(|_| AdmissionDenied::CapabilityGrantInvalid)?;
@@ -593,7 +597,7 @@ pub fn verify_org_admission(
     ) {
         return Err(AdmissionDenied::DispatcherGrantRevoked);
     }
-    if let Some(grant) = &cap_grant {
+    if let Some(grant) = cap_grant {
         if ctx.floors.is_grant_revoked(
             &grant.issuer_org,
             crate::org::grant_revocation::RevokedGrantKind::Capability,
@@ -607,6 +611,50 @@ pub fn verify_org_admission(
         DecodedProof::Stream(p) => p.check_expiry_at(now_unix_ns, ctx.skew_secs),
     }
     .map_err(|_| AdmissionDenied::ProofExpired)?;
+    Ok(proof)
+}
+
+/// Verify one admission proof against `ctx` in the §2.4 order.
+///
+/// `admission_headers` is every value carried under
+/// [`ORG_ADMISSION_HEADER`](crate::org::proof::ORG_ADMISSION_HEADER)
+/// (exactly one is required). `replay` is the provider's replay
+/// guard. `now_unix_ns` + `now_mono_ms` are ONE paired wall +
+/// monotonic sample for the whole admission (core's `ClockSample`):
+/// every credential/proof freshness check reads `now_unix_ns` and
+/// the replay retention derives from the SAME sample's monotonic
+/// projection, so no clock is read inside a single admission and a
+/// wall-clock jump cannot make checks disagree.
+///
+/// `stability_recheck` is the §9.5 linearization hook (E1.4): it
+/// runs AFTER all credential/binding verification but BEFORE the
+/// replay insert, and returns `true` iff the provider's security
+/// view (the floor snapshot + installed authority + store health
+/// captured by the gate before verification) is STILL current. A
+/// `false` return denies [`AdmissionDenied::AuthorityChanged`]
+/// WITHOUT consuming a `(caller, call_id)` replay slot, so a stale
+/// decision can neither run the handler nor burn the correlation id.
+///
+/// `provider_policy` is the application veto, run LAST — it sees the
+/// verified proof (for a stream: its [`OrgStreamCallProof::unary_prefix`])
+/// and returns `true` to admit.
+///
+/// Returns the four-party [`Admitted`] attribution on success, or a
+/// distinguishable [`AdmissionDenied`] reason.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_org_admission(
+    ctx: &AdmissionContext,
+    admission_headers: &[&[u8]],
+    replay: &AdmissionReplayGuard,
+    now_unix_ns: u64,
+    now_mono_ms: u64,
+    stability_recheck: impl FnOnce() -> bool,
+    provider_policy: impl FnOnce(&OrgCallProof) -> bool,
+) -> Result<Admitted, AdmissionDenied> {
+    // 1-8. Mode, header, shape, caller and credentials.
+    let proof = verify_credentials(ctx, admission_headers, now_unix_ns)?;
+    let (membership, _, _, expires_ns, call_binding_sig) = proof.parts();
+    let acting_org = membership.org_id;
 
     // 9. Call binding: the caller ENTITY signed THIS exact call.
     match &proof {
