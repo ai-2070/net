@@ -7696,7 +7696,7 @@ jobs:
       - name: Install wasm-bindgen-cli 0.2.130
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@0.2.130
+          tool: wasm-bindgen-cli@0.2.131
 
       # `wasm-bindgen-test-runner` drives a real browser over
       # WebDriver, and chromedriver refuses a Chrome whose major
@@ -8153,7 +8153,7 @@ jobs:
       - name: Install wasm-bindgen-cli 0.2.130
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@0.2.130
+          tool: wasm-bindgen-cli@0.2.131
 
       # The size assertion is about the bundle a page downloads, so
       # the wasm has to be the real one, built here.
@@ -8398,7 +8398,7 @@ jobs:
       - name: Install wasm-bindgen-cli 0.2.130
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@0.2.130
+          tool: wasm-bindgen-cli@0.2.131
 
       - name: Build the leaf bundle and @net-mesh/browser
         run: |
@@ -8854,7 +8854,7 @@ jobs:
       - name: Install wasm-bindgen-cli 0.2.130
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@0.2.130
+          tool: wasm-bindgen-cli@0.2.131
 
       # Exactly what the browser matrix builds, plus the demo's own
       # deps: the page loads the real bundle, so a stale artefact
@@ -8996,7 +8996,7 @@ jobs:
       - name: Install wasm-bindgen-cli 0.2.130
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@0.2.130
+          tool: wasm-bindgen-cli@0.2.131
 
       # The anchor is the CLI a deployment runs, built with the feature
       # that carries `anchor serve`; the page loads the real bundle.
