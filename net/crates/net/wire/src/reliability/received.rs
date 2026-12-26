@@ -15,6 +15,10 @@ include!("../../proof/src/reliable_received.rs");
 #[cfg_attr(verus_only, verus_verify)]
 pub(super) const MAX_RANGES: usize = 32;
 
+/// See [`ReliableStream::SEQUENCE_END`](super::ReliableStream::SEQUENCE_END).
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) const SEQUENCE_END: u64 = u64::MAX - 65;
+
 /// The sequences received on one stream.
 #[cfg_attr(verus_only, verus_verify)]
 pub(super) struct Received {
@@ -113,13 +117,14 @@ impl Received {
 
     /// Take in an arrival. `false` if it is a repeat, or if it is more than
     /// `horizon` ahead or would need one range too many: the last two are for
-    /// the sender to send again.
+    /// the sender to send again. No number from [`SEQUENCE_END`] on is taken
+    /// in, however often it is sent.
     #[inline]
     #[cfg_attr(verus_only, verus_spec(yes =>
-        requires old(self).wf(), seq < top(), old(self).counted() < u64::MAX,
+        requires old(self).wf(), old(self).counted() < u64::MAX,
         ensures final(self).wf(), final(self).counted() <= old(self).counted() + 1,
             forall|n: u64| #[trigger] final(self).has(n) <==> old(self).has(n) || (yes && n == seq),
-            yes <==> !old(self).has(seq) && old(self).has_room(seq, horizon),
+            yes <==> seq < top() && !old(self).has(seq) && old(self).has_room(seq, horizon),
             !yes ==> final(self).head() == old(self).head() && final(self).runs() == old(self).runs(),
     ))]
     pub(super) fn on_receive(&mut self, seq: u64, horizon: u64) -> bool {
@@ -127,6 +132,10 @@ impl Received {
         // contiguously, or was conceded below the boundary; reject
         // as a duplicate either way.
         if seq < self.next_expected {
+            return false;
+        }
+        if seq >= SEQUENCE_END {
+            self.dropped_horizon += 1;
             return false;
         }
         if seq == self.next_expected {
@@ -393,13 +402,16 @@ impl Received {
     }
 
     /// Start over: everything below `next_expected` counts as received, and
-    /// nothing else does.
+    /// nothing else does. Changes nothing if that is above [`SEQUENCE_END`].
     #[cfg_attr(verus_only, verus_spec(
-        requires next_expected <= top()
+        requires old(self).wf()
         ensures final(self).wf(), final(self).counted() == old(self).counted(),
-            forall|n: u64| #[trigger] final(self).has(n) <==> n < next_expected,
+            forall|n: u64| #[trigger] final(self).has(n) <==> if next_expected <= top() { n < next_expected } else { old(self).has(n) },
     ))]
     pub(super) fn resume_at(&mut self, next_expected: u64) {
+        if next_expected > SEQUENCE_END {
+            return;
+        }
         self.next_expected = next_expected;
         self.ranges.clear();
         #[cfg(verus_only)]
@@ -408,13 +420,13 @@ impl Received {
 
     /// See [`ReliabilityMode::concede_rx_below`](super::ReliabilityMode::concede_rx_below).
     #[cfg_attr(verus_only, verus_spec(moved =>
-        requires old(self).wf(), boundary <= top()
+        requires old(self).wf()
         ensures final(self).wf(), final(self).counted() == old(self).counted(),
-            forall|n: u64| #[trigger] final(self).has(n) <==> old(self).has(n) || n < boundary,
-            moved <==> boundary > old(self).head(),
+            forall|n: u64| #[trigger] final(self).has(n) <==> old(self).has(n) || n < boundary <= top(),
+            moved <==> old(self).head() < boundary <= top(),
     ))]
     pub(super) fn concede_below(&mut self, boundary: u64) -> bool {
-        if boundary <= self.next_expected {
+        if boundary <= self.next_expected || boundary > SEQUENCE_END {
             return false;
         }
         self.next_expected = boundary;

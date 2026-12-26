@@ -106,7 +106,11 @@ rx-next-one-refused|received|s/if seq == self.next_expected {/if false {/
 nack-names-received|received|s/^        (!sack) & mask$/        mask/
 nack-names-what-is-to-come|received|s/let mask = if beyond {/let mask = if true {/
 nack-gap-not-named|received|s/^                beyond = true;$/                beyond = false;/
-missing-off-by-one|nack|s/^                .saturating_add(1)$/                .saturating_add(0)/
+rx-past-the-last-number|received|s/if seq >= SEQUENCE_END {/if false {/
+rx-boundary-past-the-end|received|s/ || boundary > SEQUENCE_END {/ {/
+rx-start-past-the-end|received|s/if next_expected > SEQUENCE_END {/if false {/
+missing-off-by-one|nack|s/checked_add(bit as u64 + 1)/checked_add(bit as u64)/
+missing-the-last-again|nack|s/^        self.next_expected.checked_add(bit as u64 + 1)$/        Some(self.next_expected.saturating_add(bit as u64 + 1))/
 missing-without-the-first|nack|s|return Some(self.next_expected);|return Some(self.bits);|
 missing-named-twice|nack|s/self.bits &= self.bits - 1;/self.bits \&= self.bits;/
 tx-ack-takes-the-next|window|s/if front.seq() >= ack_seq {/if front.seq() > ack_seq {/
@@ -117,7 +121,7 @@ tx-reservation-not-counted|window|s/self.reserved += positions;/{}/
 tx-reserved-over-the-limit|window|s/if self.in_flight() + positions > self.max_pending {/if self.pending.len() + positions > self.max_pending {/
 tx-releases-all|window|s/self.reserved.saturating_sub(positions)/0/
 tx-evicts-with-room|window|s/if self.in_flight() >= self.max_pending {/if true {/
-theorem-nothing-waived|reliable_received|s/Event::Waived(b) => n < b || known/Event::Waived(b) => known/
+theorem-nothing-waived|reliable_received|s/Event::Waived(b) => n < b <= top() || known/Event::Waived(b) => known/
 theorem-fewer-ranges|reliable_received|s/<= r.held <= 32$/<= r.held <= 31/
 theorem-names-more|reliable_nack|s/next < n <= next + 64 \&\&/next < n <= next + 63 \&\&/
 theorem-never-evicts|reliable_window|s/calls\[j\] is Resume || log\[j\].evicted == Some(n)/calls[j] is Resume/

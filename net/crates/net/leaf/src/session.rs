@@ -32,7 +32,7 @@ use net_wire::parsed_packet::ParsedPacket;
 use net_wire::peer_addr::{PeerAddr, RtcPeerId};
 use net_wire::pool::PacketBuilder;
 use net_wire::protocol::{EventFrame, PacketFlags, HEADER_SIZE, TAG_SIZE};
-use net_wire::reliability::RetransmitDescriptor;
+use net_wire::reliability::{ReliableStream, RetransmitDescriptor};
 use net_wire::session::NetSession;
 use net_wire::stream_window::{
     StreamAckRanges, StreamNack, StreamWindow, SUBPROTOCOL_STREAM_ACK, SUBPROTOCOL_STREAM_NACK,
@@ -1042,7 +1042,9 @@ impl LeafSession {
                 .header
                 .flags
                 .is_mode_boundary()
-                .then_some(parsed.header.sequence),
+                .then_some(parsed.header.sequence)
+                // The wire ignores such a boundary, so the consumer has to.
+                .filter(|seq| *seq < ReliableStream::SEQUENCE_END),
             fragment_id: parsed.header.fragment_id,
             fragment_offset: parsed.header.fragment_offset,
             frag_flags: parsed.header.frag_flags,
@@ -1208,6 +1210,25 @@ mod tests {
         let events = EventFrame::read_events(plain, parsed.header.event_count);
         assert_eq!(events.len(), 1);
         assert_eq!(&events[0][..], &payload[..], "payload rides verbatim");
+    }
+
+    /// A boundary where the sequence numbers end is none, for the wire and for
+    /// the consumer that reads it here (finding 15).
+    #[test]
+    fn a_boundary_past_the_last_sequence_is_not_reported() {
+        let (leaf, peer) = established();
+        let end = ReliableStream::SEQUENCE_END;
+        for (seq, stated) in [(end - 1, Some(end - 1)), (end, None), (u64::MAX, None)] {
+            let packet = peer.thread_local_pool().get().build_subprotocol(
+                9,
+                seq,
+                &[Bytes::from_static(b"x")],
+                PacketFlags::RELIABLE.with(PacketFlags::MODE_BOUNDARY),
+                0,
+            );
+            let opened = leaf.open_packet(&packet).expect("opens");
+            assert_eq!((opened.sequence, opened.mode_boundary), (seq, stated));
+        }
     }
 
     /// Fragmentation stamps the header fields and consumes one

@@ -472,7 +472,8 @@ pub trait ReliabilityMode: Send + Sync {
     /// The other half of the upgrade handoff: everything below
     /// `next_expected` arrived under a mode that retained no
     /// descriptor for it, so it is as acknowledged as it will ever
-    /// be and must not be NACKed. Default no-op.
+    /// be and must not be NACKed. Above
+    /// [`ReliableStream::SEQUENCE_END`] it changes nothing. Default no-op.
     fn resume_rx_at(&mut self, _next_expected: u64) {}
 
     /// Receiver-side: RAISE the promotion boundary to `boundary`,
@@ -488,7 +489,8 @@ pub trait ReliabilityMode: Send + Sync {
     /// hole. When the signal then names a higher boundary, the
     /// sequences below it were fire-and-forget after all, and this
     /// is what releases the stream from a hole no retransmit could
-    /// ever fill. Default no-op returning `false`.
+    /// ever fill. A boundary above [`ReliableStream::SEQUENCE_END`]
+    /// changes nothing. Default no-op returning `false`.
     fn concede_rx_below(&mut self, _boundary: u64) -> bool {
         false
     }
@@ -927,6 +929,17 @@ impl ReliableStream {
     /// to the retransmit-window cap — accepting further ahead than
     /// the sender can even track for retransmit is pointless.
     pub const MAX_REORDER_PACKETS: u64 = Self::MAX_RETRANSMIT_WINDOW as u64;
+
+    /// The end of the sequence numbers: a stream uses those below it. It is
+    /// what a receiver can still count to without overflow, as a NACK reaches
+    /// 64 past the next expected one.
+    ///
+    /// Nothing is sent or taken in from here on: admission refuses the stream
+    /// ([`TxAdmission::SendFailed`](crate::session::TxAdmission::SendFailed)),
+    /// and a receiver drops the packet, and ignores a boundary or reset that
+    /// names a later one, and stands where it stood. No stream gets here by
+    /// counting, only a peer that claims to.
+    pub const SEQUENCE_END: u64 = received::SEQUENCE_END;
 
     /// Size the retransmit window to a stream's tx-credit window so the
     /// sender can never have more packets in flight than it can
@@ -2787,6 +2800,51 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!s.take_failed(), "stream healthy after recovery");
+    }
+
+    /// The end of the sequence numbers, on the receiving side (finding 15): the
+    /// last one is taken in, and none after it. Nothing panics or wraps, and
+    /// neither the acknowledgement nor the NACK names what is not so.
+    #[test]
+    fn a_receiver_stops_at_the_last_sequence() {
+        const END: u64 = ReliableStream::SEQUENCE_END;
+        let mut s = ReliableStream::new();
+        s.resume_rx_at(END - 10);
+        assert!(s.on_receive(END - 5));
+        let named: Vec<u64> = s.build_nack().unwrap().missing_sequences().collect();
+        assert_eq!(named, (END - 10..END - 5).collect::<Vec<_>>());
+        for seq in [END, END + 1, u64::MAX - 1, u64::MAX] {
+            assert!(!s.on_receive(seq), "{seq}");
+        }
+        assert!((END - 10..END).all(|seq| s.on_receive(seq) == (seq != END - 5)));
+        assert_eq!((s.rx_ack_seq(), s.build_nack().is_none()), (END, true));
+        assert!(!s.on_receive(END), "not even as the next one");
+        assert_eq!(s.rx_ack_seq(), END);
+
+        // A boundary there leaves the stream as it is.
+        let mut s = ReliableStream::new();
+        assert!(s.on_receive(0));
+        for beyond in [END + 1, u64::MAX] {
+            assert!(!s.concede_rx_below(beyond));
+            s.resume_rx_at(beyond);
+            assert_eq!(s.rx_ack_seq(), 1);
+        }
+        assert!(s.on_receive(1));
+    }
+
+    /// A NACK that reaches past the last number names each once and no other.
+    #[test]
+    fn a_nack_names_no_sequence_twice() {
+        for next_expected in [u64::MAX, u64::MAX - 3, u64::MAX - 64, u64::MAX - 65] {
+            let nack = NackPayload {
+                next_expected,
+                missing_bitmap: u64::MAX,
+            };
+            let named: Vec<u64> = nack.missing_sequences().collect();
+            let last = next_expected.saturating_add(64);
+            assert_eq!(named, (next_expected..=last).collect::<Vec<_>>());
+            assert!(ReliableStream::new().on_nack(&nack).is_empty());
+        }
     }
 
     #[test]

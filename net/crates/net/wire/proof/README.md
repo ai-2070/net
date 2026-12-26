@@ -63,8 +63,8 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 
 ### Reliable streams
 
-About [`../src/reliability`](../src/reliability), which `ReliableStream` calls. Sequence numbers are
-those up to 66 below `u64::MAX`.
+About [`../src/reliability`](../src/reliability), which `ReliableStream` calls. This holds for any
+sequence numbers. None from `SEQUENCE_END` on, 65 below `u64::MAX`, is taken in or continued at.
 
 - **What is acknowledged has arrived** (`any_arrivals` and `acknowledged_has_arrived` in
   [`src/reliable_received.rs`](src/reliable_received.rs)). Packets arrive in any order, with any losses
@@ -72,8 +72,8 @@ those up to 66 below `u64::MAX`.
   range was taken in, or the sender waived it: it is below a `MODE_BOUNDARY` or the `resume_at` of a
   `StreamReset`, or below where the stream started over. Nothing else is ever passed over.
 - **Repeats and room.** A number is not taken in twice. One that is new is refused only if it is not
-  the lowest missing one, and is beyond the horizon or 32 ranges are held already. The ranges are in
-  order, disjoint, not adjacent and never more than 32.
+  the lowest missing one, and is beyond the horizon or 32 ranges are held already, or if it is
+  `SEQUENCE_END` or above. The ranges are in order, disjoint, not adjacent and never more than 32.
 - **NACKs.** There is one if and only if a number below something that arrived is missing. It names
   exactly the missing ones up to 64 above the lowest, and `missing_sequences`
   ([`src/reliable_nack.rs`](src/reliable_nack.rs)) gives exactly those, each once.
@@ -155,7 +155,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 154 broken versions, each of which has to be refused
+    ./mutants.sh                   # 158 broken versions, each of which has to be refused
 
 ## When you change the code
 

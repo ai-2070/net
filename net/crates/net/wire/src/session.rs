@@ -819,7 +819,14 @@ impl NetSession {
     /// there, without touching what this side sends. Every copy is owed an
     /// acknowledgement ([`Self::take_reset_acks`]). Returns whether this
     /// reset is new, which a repeat of the last one is not.
+    ///
+    /// One that names a sequence no stream can have
+    /// ([`ReliableStream::SEQUENCE_END`]) is ignored, and not acknowledged:
+    /// the stream could not go on from there.
     pub fn apply_stream_reset(&self, reset: StreamReset) -> bool {
+        if reset.resume_at > ReliableStream::SEQUENCE_END {
+            return false;
+        }
         // Created if unknown: every packet of a new stream may be what was
         // lost, and a receiver starting at zero would ask for them forever.
         let state = self.get_or_create_stream_for_packet(reset.stream_id, true, None);
@@ -1448,6 +1455,12 @@ impl NetSession {
             if mode.send_failed() || self.is_send_failed(req.stream_id) {
                 return TxAdmission::SendFailed;
             }
+            // Nor does one that has no sequences left. It keeps what it has
+            // sent; only another stream or session can take more.
+            let last = state.current_tx_seq().saturating_add(positions.into());
+            if last > ReliableStream::SEQUENCE_END {
+                return TxAdmission::SendFailed;
+            }
             let reliable = req.requested_reliable || state.tx_promoted();
             let from_call = reliable
                 && req
@@ -1644,7 +1657,8 @@ pub enum TxAdmission {
     StreamClosed,
     /// The caller addressed a session incarnation this is not.
     SessionSuperseded,
-    /// This stream id's send half is latched failed (WIRE-12).
+    /// This stream id's send half is latched failed (WIRE-12), or has not
+    /// enough sequences left ([`ReliableStream::SEQUENCE_END`]).
     SendFailed,
 }
 
@@ -3870,6 +3884,10 @@ impl StreamState {
     /// mode promotion happens once, so a second signal naming a
     /// higher boundary could only be a peer asking this receiver to
     /// concede reliable sequences it is already holding.
+    ///
+    /// One past [`ReliableStream::SEQUENCE_END`] states nothing: the packet
+    /// that carries it is refused, and the stream becomes reliable where
+    /// [`Self::ensure_reliable`] puts it.
     pub fn ensure_reliable_at(&self, boundary: u64) -> bool {
         self.promote_rx(Some(boundary))
     }
@@ -3881,6 +3899,7 @@ impl StreamState {
     /// accounting and the consumer's cursor disagree about where the
     /// boundary was.
     fn promote_rx(&self, signalled: Option<u64>) -> bool {
+        let signalled = signalled.filter(|boundary| *boundary < ReliableStream::SEQUENCE_END);
         // Lock-free fast path: every reliable arrival asks for this
         // (`get_or_create_stream_for_packet`), and for a stream
         // already promoted at a stated boundary — or asked without
@@ -7899,6 +7918,52 @@ mod tests {
             stream_id: 33,
             resume_at: 9
         }));
+    }
+
+    /// Finding 15: a boundary or a reset near `u64::MAX` neither moves a stream
+    /// nor stops it, and a sender without sequences left is refused.
+    #[test]
+    fn a_stream_does_not_go_past_the_last_sequence() {
+        const END: u64 = ReliableStream::SEQUENCE_END;
+        let (session, _) = admission_session(34, true, 1000);
+        let receive = |id, seq, boundary| {
+            let stream = session.get_or_create_stream_for_packet(id, true, boundary);
+            stream.with_reliability(|r| (r.on_receive(seq), r.rx_ack_seq()))
+        };
+        for (id, beyond) in [(40, END), (41, END + 9), (42, u64::MAX)] {
+            assert_eq!(receive(id, beyond, Some(beyond)), (false, 0));
+            assert!(session.try_stream(id).unwrap().reliable_mode());
+            assert_eq!(receive(id, 0, None), (true, 1));
+            // The boundary its sender really has still counts.
+            assert_eq!(receive(id, 7, Some(7)), (true, 8));
+        }
+        for beyond in [END + 1, u64::MAX] {
+            assert!(!session.apply_stream_reset(StreamReset {
+                stream_id: 40,
+                resume_at: beyond,
+            }));
+        }
+        assert!(session.take_reset_acks().is_empty());
+        assert_eq!(receive(40, 8, None), (true, 9), "it goes on");
+        assert_eq!(receive(43, END - 1, Some(END - 1)), (true, END));
+        assert_eq!(receive(43, END, None), (false, END));
+
+        let sender = |next| {
+            let state = session.try_stream(34).unwrap();
+            state.tx_seq.store(next, Ordering::Release);
+        };
+        sender(END - 2);
+        assert!(matches!(
+            session.admit_tx(request(34, 3, 1, true)),
+            TxAdmission::SendFailed
+        ));
+        let last = admit(&session, request(34, 2, 1, true));
+        assert_eq!(last.first_seq(), END - 2);
+        assert!(matches!(
+            session.admit_tx(request(34, 1, 1, false)),
+            TxAdmission::SendFailed
+        ));
+        assert_eq!(session.stream_reset(34).resume_at, END);
     }
 
     /// R5-N1 / R4-1 (send side): one send owns a CONTIGUOUS sequence range,
