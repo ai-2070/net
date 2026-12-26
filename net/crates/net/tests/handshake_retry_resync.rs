@@ -884,7 +884,13 @@ async fn what_arrives_during_the_next_accept_or_connect_is_received_in_order() {
         (0x54, true, false),
         (0x5A, false, true),
     ] {
-        let config = one_long_attempt().with_batched_ingress(batched);
+        let config = one_long_attempt();
+        #[cfg(feature = "batched-ingress")]
+        let config = config.with_batched_ingress(batched);
+        #[cfg(not(feature = "batched-ingress"))]
+        if batched {
+            continue;
+        }
         let a = build_node_with_config([seed; 32], config).await;
         let b = build_node_with_config([seed + 1; 32], one_long_attempt()).await;
         let c = build_node_with_config([seed + 2; 32], one_long_attempt()).await;
