@@ -138,8 +138,10 @@ pub proof fn total_same(a: Map<EntryKey, Entry>, b: Map<EntryKey, Entry>)
 pub proof fn total_nonneg(m: Map<EntryKey, Entry>) ensures total(m) >= 0 decreases m.dom().len()
 { if m.dom().len() > 0 { total_nonneg(m.remove(m.dom().choose())) } }
 }
-// For the codec (`codec.rs`).
+// For the codecs (`codec.rs`, `repair.rs`).
 verus! {
+// The inverse of `from_le_bytes`, whose contract vstd has. vstd states the same for functions of its
+// own that return a `Vec`.
 pub assume_specification [<u16>::to_le_bytes] (x: u16) -> (r: [u8; 2]) ensures r@ == vstd::bytes::spec_u16_to_le_bytes(x);
 pub assume_specification [<u32>::to_le_bytes] (x: u32) -> (r: [u8; 4]) ensures r@ == vstd::bytes::spec_u32_to_le_bytes(x);
 pub assume_specification [<u64>::to_le_bytes] (x: u64) -> (r: [u8; 8]) ensures r@ == vstd::bytes::spec_u64_to_le_bytes(x);

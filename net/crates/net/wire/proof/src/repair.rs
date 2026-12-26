@@ -5,11 +5,6 @@ use vstd::bytes::*;
 use crate::cap_part::{MissingRevision, NotHeld, PartRange, RepairError, RepairMessage, RevisionId, Want, MAX_WANT_PARTS, MAX_WANT_RANGES};
 use crate::lemmas::*;
 verus! {
-// ASSUMPTION: `to_le_bytes` is the inverse of `from_le_bytes`, whose contract vstd has. vstd states
-// the same three facts, for functions of its own that return a `Vec` (`u16_to_le_bytes`, ..).
-pub assume_specification [<u16>::to_le_bytes] (x: u16) -> (r: [u8; 2]) ensures r@ == spec_u16_to_le_bytes(x);
-pub assume_specification [<u32>::to_le_bytes] (x: u32) -> (r: [u8; 4]) ensures r@ == spec_u32_to_le_bytes(x);
-pub assume_specification [<u64>::to_le_bytes] (x: u64) -> (r: [u8; 8]) ensures r@ == spec_u64_to_le_bytes(x);
 // ASSUMPTION: what the standard library documents of `as_chunks`, which vstd does not cover.
 pub assume_specification<T, const N: usize> [<[T]>::as_chunks::<N>] (s: &[T]) -> (r: (&[[T; N]], &[T]))
     requires N != 0
