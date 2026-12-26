@@ -60,6 +60,20 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
 4,000 entries 2.5 and 2.5 ms; 100 refreshes of 4,000 entries 0.69 and 0.68 ms; first part of each of
 20,000 origins 31 and 32 ms; a sweeping tick over 20,000 origins 1.8 to 2.3 ms in both.
 
+5. **More of the wire crate**, a second pull request, 2026-12-26. The codecs of parts, records and
+   repair messages, what a receiver asks for in repair, and the two replay windows: 25 theorems in
+   all. Proved by: `cargo nocap check`, and 55 broken versions. The old and new receiver gave the same
+   results on 60,000 random traces, the `Want`s included; the codecs and the packet window were
+   compared on random inputs too.
+
+   Found on the way, not fixed here. None of it admits a packet twice, and each needs a packet that
+   the session's peer has authenticated:
+   - `ReplayWindow`: after counter `u64::MAX - 1` every later packet of the session is refused. The
+     comments say that this is closed; only `u64::MAX` is.
+   - `MAX_FORWARD` is checked by `is_valid_rx_counter`, which no receive path calls any more: the core
+     (`mesh.rs`, `mod.rs`), the leaf and the heartbeat call `try_admit_rx_counter` alone. A jump of any
+     size is admitted. A test comment in `crypto.rs` still names it as the gate.
+
 ## Risks
 
 - **A change to `cap_part` breaks the proof and its author does not know Verus.** `wire/proof/README.md`

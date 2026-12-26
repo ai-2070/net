@@ -1,10 +1,14 @@
-# Proofs about `cap_part`
+# Proofs about `net-mesh-wire`
 
-[Verus](https://github.com/verus-lang/verus) proves four statements about the capability-part
-receiver and decoder in [`../src/cap_part`](../src/cap_part), for every input and not only for
-those a test tries. `cargo nocap check` runs it and lists what the proofs take for granted.
+[Verus](https://github.com/verus-lang/verus) proves the statements below about the
+capability parts in [`../src/cap_part`](../src/cap_part) and about the two replay windows, for
+every input and not only for those a test tries. `cargo nocap check` runs it and lists what the proofs take for granted.
 
 ## What is proved
+
+The comment that starts with `THEOREM` on each function says exactly what. In short:
+
+### The receiver
 
 - **Any sequence of calls** (`any_calls` in [`src/fencing.rs`](src/fencing.rs)). Take parts, ticks
   and forgets in any order, with any losses and repeats. As long as a stream stays held, and no
@@ -16,8 +20,26 @@ those a test tries. `cargo nocap check` runs it and lists what the proofs take f
 - **The invariant** (`from_new`). For a new receiver and after any calls: the byte count is right,
   bytes, entries and what is remembered of others are within their budgets, bitmaps count right,
   and every unfinished entry belongs to a tracked revision of the standing era.
-- **`Part::decode`** accepts only parts whose part number and slice index are in range, which
-  `receive` relies on. It does not panic.
+- **Repair** (`missing`, `wants`, `revision_wants`). A receiver asks for exactly the parts it does not
+  hold of the revisions it tracks, and for the first 64 of each it does not track yet. No part is
+  asked for twice, and every `Want` is within its bounds.
+
+### The codecs
+
+- **Any bytes** can be given to `Part::decode`, `decode_records`, `EntryRecord::decode_prefix`,
+  `RepairMessage::decode` and `route_hop::parse_prefix`: they do not panic, do not read out of
+  bounds, and accept exactly the bytes that have the documented layout.
+- **Round trips.** Headers, slice framings, records, whole parts and repair messages decode to what
+  was encoded.
+
+### The replay windows
+
+- **Never twice.** Whatever numbers arrive in whatever order, `HopReplayWindow` and the packet
+  `ReplayWindow` admit none a second time.
+- **Exact.** The hop window refuses a number only if it was admitted before or one more than 128
+  above it was. The packet window refuses one only if it was admitted before, one 1024 or more above
+  it was, it is `u64::MAX`, or `u64::MAX - 1` was admitted.
+- **`route_hop::open`** succeeds only if the tag it computes equals the one in the packet.
 
 ## What is not
 
@@ -25,7 +47,10 @@ those a test tries. `cargo nocap check` runs it and lists what the proofs take f
 - Anything about a stream after it was evicted, forgotten, or idle until it lapsed.
 - That a part is what its origin signed: the caller checks signatures.
 - That the loops in `receive_inner` and `apply_slice` end.
-- Completeness, the `Want`s, the limits per peer, and the emitter.
+- Completeness, the limits per peer, and the emitter.
+- That a tag or a signature is hard to forge, that comparing it takes constant time, and anything
+  about `SharedHopReplayWindow`, which uses atomics.
+- That a jump forward of the packet window is bounded: `is_valid` bounds it, `commit` does not.
 
 ## What it takes for granted
 
@@ -33,10 +58,12 @@ those a test tries. `cargo nocap check` runs it and lists what the proofs take f
 
 - Verus, its solver, and contracts for library types: Verus's own and those in
   [`src/models.rs`](src/models.rs).
-- Ten functions whose bodies are not checked, only their contracts used. Four do something the
-  proofs rest on: `extend`, which a refresh runs; `bump`, which counts and is taken not to
-  overflow a `u64`; and `sort_keys` and `sort_by_key`, which are taken to keep the elements and
-  not to panic. For the others only that they do not panic. The unit tests cover `extend`.
+- A few functions whose bodies are not checked, only their contracts used: `extend`, which a refresh
+  runs and the unit tests cover; `bump`, which counts and is taken not to overflow a `u64`;
+  `sort_keys` and `sort_by_key`, which are taken to keep the elements; `compute_tag`, of which only
+  that its result depends on nothing but its arguments; and three that are taken not to panic.
+- Contracts for `subtle`, `RoutingHeader::from_bytes` and byte conversions, in `src/replay.rs` and
+  `src/repair.rs`.
 - That the profile leaves room in a `usize`, which `NATIVE`, `BROWSER` and `EMBEDDED` do.
 
 ## Run it
@@ -46,9 +73,9 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 22 broken versions, each of which has to be refused
+    ./mutants.sh                   # 55 broken versions, each of which has to be refused
 
-## When you change `cap_part`
+## When you change the code
 
 The contracts are `#[cfg_attr(verus_only, ..)]` in the source. No other build sees them, and
 `net-mesh-wire` does not depend on Verus. This directory is a package of its own that compiles the
@@ -64,5 +91,8 @@ same files.
 - A new method that changes the receiver belongs in `Call` in `src/fencing.rs`. Nothing checks
   that it is there.
 
-`src/invariant.rs` has the invariant and the lemmas; it is included into `receiver.rs`, because it
-is about private fields.
+`invariant.rs`, `wants.rs`, `replay.rs` and `replay_packet.rs` in `src` are included into the modules
+they are about, because they are about private fields.
+
+Before you add an assumption, try to prove `false` from it, with every opaque definition behind it
+revealed.
