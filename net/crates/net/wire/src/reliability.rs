@@ -1386,6 +1386,21 @@ impl ReliabilityMode for ReliableStream {
         let mut newest_lost = None;
         let mut lost = 0;
 
+        // Where the packets that it can name are, by their distance from the
+        // first: found in one pass, since a search for each of up to 65 made a
+        // NACK cost 65 passes. A peer can put hundreds in a packet, and keep
+        // the window full by not acknowledging.
+        let mut places = [None; 65];
+        for (at, unacked) in self.window.packets().iter().enumerate() {
+            let place = unacked
+                .seq()
+                .checked_sub(nack.next_expected)
+                .and_then(|distance| places.get_mut(usize::try_from(distance).ok()?));
+            if let Some(place) = place {
+                place.get_or_insert(at);
+            }
+        }
+
         // Find packets to retransmit based on NACK. Return the
         // pre-encryption descriptors so the caller can rebuild
         // each packet with a fresh cipher counter — replaying the
@@ -1410,11 +1425,11 @@ impl ReliabilityMode for ReliableStream {
                 self.protocol_anomalies = self.protocol_anomalies.saturating_add(1);
                 continue;
             }
-            let (packets, sacked) = self.window.packets_mut();
-            for unacked in packets {
-                if unacked.seq() != missing_seq {
-                    continue;
-                }
+            let Some(at) = places[(missing_seq - nack.next_expected) as usize] else {
+                continue;
+            };
+            let (mut packets, sacked) = self.window.packets_mut();
+            if let Some(unacked) = packets.nth(at) {
                 let since_sent = now.duration_since(unacked.sent_at);
                 let was_resent = unacked.first_sent_at.is_some();
                 // A packet that never gets through, while the reports of it
@@ -1445,7 +1460,6 @@ impl ReliabilityMode for ReliableStream {
                     }
                     unacked.backoff = unacked.backoff.max(backoff);
                 }
-                break;
             }
         }
         if let Some(sent_at) = newest_lost {
@@ -2292,6 +2306,26 @@ mod tests {
         full.on_ack(32);
         let resent: Vec<u64> = s.get_timed_out().iter().map(|d| d.seq).collect();
         assert_eq!(resent, [1], "the other one once there is room");
+    }
+
+    /// A NACK finds the packets it names wherever they are in the window:
+    /// parallel senders register out of order.
+    #[test]
+    fn a_nack_finds_packets_that_were_registered_out_of_order() {
+        let mut s = ReliableStream::with_settings(ReliableStream::DEFAULT_RTO, 256, 3);
+        for seq in [90, 12, 11, 75, 10, 74, 200, 13] {
+            s.on_send(descriptor(seq, Bytes::from_static(b"x")));
+        }
+        // 10 is the first gap; 11, 13, 40 and 74 are behind it. 40 was never
+        // sent, and 75 is out of the NACK's reach.
+        let nack = NackPayload {
+            next_expected: 10,
+            missing_bitmap: 1 | 1 << 2 | 1 << 29 | 1 << 63,
+        };
+        let mut resent: Vec<u64> = s.on_nack(&nack).iter().map(|d| d.seq).collect();
+        resent.sort_unstable();
+        assert_eq!(resent, [10, 11, 13, 74]);
+        assert!(s.on_nack(&nack).is_empty(), "a repeat asks for nothing");
     }
 
     #[test]
