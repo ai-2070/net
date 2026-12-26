@@ -25,7 +25,7 @@
 //!
 //! - **A lost datagram costs a moment, not the connection.** `msg1` is
 //!   sent again within an attempt, and a lost `msg2` is said again: by the
-//!   started node, or by its next `accept()`.
+//!   started node, by its next `accept()`, or by the idle node itself.
 //! - **A missed first window is survivable.** A responder scheduled
 //!   after attempt 1's window closed still connects, and the resulting
 //!   session is real — signed announcements decrypt in both
@@ -60,6 +60,8 @@ use std::time::{Duration, Instant};
 
 use net::adapter::net::behavior::capability::CapabilitySet;
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, NetHeader, SocketBufferConfig};
+use net::adapter::Adapter;
+use net::event::{Batch, InternalEvent};
 
 const PSK: [u8; 32] = [0x42u8; 32];
 const TEST_BUFFER_SIZE: usize = 256 * 1024;
@@ -644,4 +646,122 @@ async fn an_accept_for_the_next_peer_says_a_lost_msg2_again() {
     b.start();
     c.start();
     assert_session_is_real(&a, &b).await;
+}
+
+/// The same when the responder does nothing at all after its `accept()`: it
+/// has not started, and accepts nobody else. An `accept()` that is given up
+/// in between changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_responder_that_has_not_started_says_a_lost_msg2_again() {
+    for (seed, give_up_an_accept) in [(0xA3, false), (0xA4, true)] {
+        let a = build_node_with_config([seed; 32], one_long_attempt()).await;
+        let b = build_node_with_config([seed + 0x10; 32], one_long_attempt()).await;
+        let a_seen = link_that_loses_each_first_handshake(b.local_addr(), a.local_addr()).await;
+        let accepting = {
+            let (a, b_id) = (a.clone(), b.node_id());
+            tokio::spawn(async move {
+                a.accept(b_id).await.expect("accept");
+                if give_up_an_accept {
+                    let nobody = a.accept(0x0000_dead_beef);
+                    tokio::time::timeout(Duration::from_millis(20), nobody)
+                        .await
+                        .expect_err("nobody else connects");
+                }
+            })
+        };
+        let started = Instant::now();
+        b.connect(a_seen, a.public_key(), a.node_id())
+            .await
+            .expect("the idle responder repeats its msg2");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        accepting.await.unwrap();
+        assert_session_is_real(&a, &b).await;
+    }
+}
+
+/// The same while the responder waits for an answer to its own `connect()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connect_to_the_next_peer_says_a_lost_msg2_again() {
+    let a = build_node_with_config([0xA5; 32], one_long_attempt()).await;
+    let b = build_node_with_config([0xB5; 32], one_long_attempt()).await;
+    let silent = build_node_with_config([0xC5; 32], one_long_attempt()).await;
+    let a_seen = link_that_loses_each_first_handshake(b.local_addr(), a.local_addr()).await;
+    let busy = {
+        let (a, b_id, silent) = (a.clone(), b.node_id(), silent.clone());
+        tokio::spawn(async move {
+            a.accept(b_id).await.expect("accept b");
+            a.connect(silent.local_addr(), silent.public_key(), silent.node_id())
+                .await
+        })
+    };
+    let started = Instant::now();
+    b.connect(a_seen, a.public_key(), a.node_id())
+        .await
+        .expect("answered by the connect to the silent peer");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    busy.abort();
+    let _ = busy.await;
+    assert_session_is_real(&a, &b).await;
+}
+
+/// What peers send between `accept()` and `start()` reaches the node once it
+/// starts, in order. The sender never starts, so nothing here is sent twice:
+/// a datagram lost in between would be missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_arrives_between_accept_and_start_is_received_in_order() {
+    let a = build_node([0xA6; 32]).await;
+    let b = build_node([0xB6; 32]).await;
+    connect_with_late_accept(&b, &a, Duration::ZERO)
+        .await
+        .expect("connect");
+    const SENT: u64 = 20;
+    for n in 0..SENT {
+        let event = InternalEvent::from_value(serde_json::json!({ "n": n }), n, 0);
+        let batch = Batch::new(0, vec![event], n);
+        b.send_to_peer(a.local_addr(), &batch).await.expect("send");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.start();
+
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while got.len() < SENT as usize && Instant::now() < deadline {
+        for shard in 0..a.received_shards().expect("a mesh reports its shards") {
+            let polled = a.poll_shard(shard, None, 64).await.expect("poll");
+            got.extend(polled.events.into_iter().map(|e| e.raw));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sent: Vec<_> = (0..SENT).map(|n| format!("{{\"n\":{n}}}")).collect();
+    assert_eq!(got, sent);
+}
+
+/// A `msg1` that arrives while nobody accepts is answered by the `accept()`
+/// for it, however late, also after an earlier peer's `accept()` returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_msg1_that_arrives_between_two_accepts_is_kept_for_the_second() {
+    let a = build_node_with_config([0xA7; 32], one_long_attempt()).await;
+    let b = build_node_with_config([0xB7; 32], one_long_attempt()).await;
+    let c = build_node_with_config([0xC7; 32], one_long_attempt()).await;
+    connect_with_late_accept(&b, &a, Duration::ZERO)
+        .await
+        .expect("b connects");
+    let connecting = {
+        let (a, c) = (a.clone(), c.clone());
+        tokio::spawn(async move {
+            c.connect(a.local_addr(), a.public_key(), a.node_id())
+                .await
+                .map(|_| Instant::now())
+        })
+    };
+    // After the resends at 250 ms and 750 ms. The next is at 1,750 ms.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let accepting = Instant::now();
+    a.accept(c.node_id()).await.expect("accept c");
+    let connected = connecting.await.unwrap().expect("c connects");
+    assert!(
+        connected.duration_since(accepting) < Duration::from_millis(500),
+        "answered from what had arrived, not from the next resend",
+    );
+    assert_session_is_real(&a, &c).await;
 }

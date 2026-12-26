@@ -1313,6 +1313,8 @@ fn stream_stats_of(state: &StreamState) -> StreamStats {
 }
 #[path = "capability_parts.rs"]
 mod capability_parts;
+#[path = "early_ingress.rs"]
+mod early_ingress;
 #[path = "mesh_migration.rs"]
 mod migration;
 #[path = "msg2_copies.rs"]
@@ -16472,6 +16474,8 @@ pub struct MeshNode {
     first_inbound_push: Arc<redial::FirstInboundPush>,
     /// Routed msg2 sent lately, said again to a resent msg1 (slice 8).
     msg2_copies: Arc<msg2_copies::Msg2Copies>,
+    /// Reads the socket before `start()` while no `accept` or `connect` does.
+    early_ingress: Arc<early_ingress::EarlyIngress>,
     /// This node's boot incarnation, signed into every routed msg1 it sends
     /// as a restart proof (slice 3). `None`: no proof, and peers holding an
     /// older session of ours probe it as before.
@@ -18713,6 +18717,7 @@ impl MeshNode {
             restart_gate: Arc::new(redial::RestartGate::new()),
             first_inbound_push: Arc::new(redial::FirstInboundPush::new()),
             msg2_copies: Default::default(),
+            early_ingress: Default::default(),
             boot_incarnation,
             announce_mu: parking_lot::Mutex::new(()),
             baseline_rmw: tokio::sync::Mutex::new(()),
@@ -30821,6 +30826,11 @@ impl MeshNode {
     /// a hang. To prevent that hang silently turning into a debugging
     /// nightmare, calling `accept()` after `start()` now returns an
     /// explicit error rather than spinning forever.
+    ///
+    /// The peer may not have heard the reply when this returns. Until
+    /// `start()`, or the next `accept()`, a short-lived task repeats the
+    /// reply when the peer asks again, and sets every other datagram
+    /// aside for them (see `early_ingress`).
     pub async fn accept(&self, peer_node_id: u64) -> Result<(SocketAddr, u64), AdapterError> {
         use std::sync::atomic::Ordering as AtOrd;
 
@@ -30893,6 +30903,7 @@ impl MeshNode {
         if self.shutdown.load(AtOrd::Acquire) {
             return Err(shut_down());
         }
+        let reading = early_ingress::EarlyIngress::read_by_caller(self);
         let (keys, handshake_hash, peer_endpoint, peer_flags) = tokio::select! {
             biased;
             _ = &mut shutdown_signal => return Err(shut_down()),
@@ -30932,6 +30943,9 @@ impl MeshNode {
             // Unconditional, so only shutdown refuses it (NHS-05).
             return Err(self.install_refused());
         }
+        // The session is installed, so a lost msg2 can be said again from
+        // here on, also when nothing on this node reads the socket next.
+        drop(reading);
         let session_id = outcome.session_id.unwrap_or_default();
         self.note_peer_flags(peer_node_id, session_id, peer_flags);
 
@@ -34436,6 +34450,9 @@ impl MeshNode {
         let batched_ingress = self.config.batched_ingress;
 
         let ctx = self.dispatch_ctx();
+        // What arrived since the last `accept` or `connect`, older than
+        // anything still in the socket.
+        let mut early = self.early_ingress.close();
         // The RTC input, when this node is configured for it. A second
         // input, not a replacement: a node can carry UDP and RTC peers
         // at once, and `dispatch_packet` stays the single owner of
@@ -34603,7 +34620,15 @@ impl MeshNode {
                             }
                         }
                     }
-                    result = receiver.recv() => {
+                    result = async {
+                        if !early.is_empty() {
+                            tokio::task::consume_budget().await;
+                        }
+                        match early.pop_front() {
+                            Some((data, source)) => Ok((data, PeerAddr::Udp(source))),
+                            None => receiver.recv().await,
+                        }
+                    } => {
                         match result {
                             Ok((data, source)) => {
                                 // The UDP receive loop is a boundary: the
@@ -60873,6 +60898,7 @@ impl MeshNode {
         let mut builder = PacketBuilder::new(&[0u8; 32], 0);
         let packet = builder.build_handshake(&msg1);
 
+        let _reading = early_ingress::EarlyIngress::read_by_caller(self);
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -61049,19 +61075,28 @@ impl MeshNode {
                                 ))
                             }
                         },
-                        read = socket_arc.recv_from(&mut recv_buf) => {
-                            let (n, source) = read.map_err(|e| {
+                        read = self.early_ingress.recv_from(&socket_arc, &mut recv_buf) => {
+                            let (data, source) = read.map_err(|e| {
                                 AdapterError::Connection(format!("recv failed: {}", e))
                             })?;
                             // Receive boundary: the socket tuple becomes
                             // the peer endpoint here.
                             let source = PeerAddr::Udp(source);
-                            let data = Bytes::copy_from_slice(&recv_buf[..n]);
 
                             let Some(p) = ParsedPacket::parse(data, source) else {
                                 continue;
                             };
                             if !p.header.flags.is_handshake() {
+                                continue;
+                            }
+                            // A peer accepted earlier that did not hear
+                            // the answer.
+                            if Self::repeat_msg2(
+                                &p.payload,
+                                &self.msg2_copies,
+                                &self.peers,
+                                &self.sink,
+                            ) {
                                 continue;
                             }
                             if source != peer_addr {
@@ -61292,15 +61327,15 @@ impl MeshNode {
         // attempt.
         let waited = tokio::time::timeout(timeout, async {
             loop {
-                let (n, source) = socket_arc
-                    .recv_from(&mut recv_buf)
+                let (data, source) = self
+                    .early_ingress
+                    .recv_from(&socket_arc, &mut recv_buf)
                     .await
                     .map_err(|e| AdapterError::Connection(format!("recv failed: {}", e)))?;
 
                 // Receive boundary: the socket tuple becomes the peer
                 // endpoint here.
                 let source = PeerAddr::Udp(source);
-                let data = Bytes::copy_from_slice(&recv_buf[..n]);
 
                 let Some(p) = ParsedPacket::parse(data, source) else {
                     continue;
@@ -61415,8 +61450,8 @@ impl MeshNode {
             .map_err(|e| AdapterError::Fatal(format!("key extraction failed: {}", e)))?;
 
         // This `accept` is over once it returns, so a lost msg2 is said again
-        // by whoever reads the socket next: another `accept`, or the dispatch
-        // loop.
+        // by whoever reads the socket next: another `accept` or `connect`, the
+        // dispatch loop, or until then `early_ingress`.
         if let Some(ephemeral) = ephemeral {
             self.msg2_copies.keep(
                 ephemeral,
@@ -62258,6 +62293,8 @@ impl Adapter for MeshNode {
             let _lifecycle = self.lifecycle_mu.lock();
             self.shutdown.store(true, Ordering::Release);
         }
+        // A node that never started: end the task that reads for it.
+        self.early_ingress.close();
         // Q3/C9 (org-streaming slice 1.4): node shutdown retires every
         // live protected call of this node — typed
         // `ServeHandleDropped` — before the task drain.
@@ -62468,6 +62505,7 @@ impl Adapter for MeshNode {
 impl Drop for MeshNode {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.early_ingress.close();
         // Q3/C9 (org-streaming slice 1.4): the destructor's best-effort
         // half retires this node's protected calls and DISENGAGES its
         // registry (dropping the raise subscription) so no later node
@@ -77795,6 +77833,9 @@ mod stream_handle_contract_tests {
             .await
             .expect("connect must establish a session");
         accept.await.expect("accept task").expect("accept");
+        // These tests read the sockets themselves.
+        a.early_ingress.close();
+        b.early_ingress.close();
         (a, b, a_id, b_id)
     }
 
