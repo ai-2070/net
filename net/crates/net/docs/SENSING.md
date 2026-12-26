@@ -254,6 +254,10 @@ interval: a different status, and a start estimate that moved by 50 ms or more
 (`ESTIMATE_EDGE`) from what that consumer was last told. The cadence floor still
 bounds the rate.
 
+A new announcement or a restart travels at once too. Its first update voids what
+a consumer holds from that provider, so the consumer takes it without waiting for
+its interval, and the provider sends every live stream's update together.
+
 The state edge is a **wake, never a value**. A woken beat carries
 whatever the evaluator reads at beat time, so publish the new state
 *before* announcing the edge — an edge announced first simply re-signs

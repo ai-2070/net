@@ -69,17 +69,23 @@ pub struct DeliveredReadiness {
     pub status: AttestedStatus,
     /// Signed time-to-start estimate.
     pub estimated_start: Option<Duration>,
+    /// Signed `(incarnation, capability generation)`.
+    pub epoch: (Incarnation, u64),
 }
 
 impl DeliveredReadiness {
     /// Whether a downstream last told `last` must hear this now rather
     /// than at its own schedule: the status differs, an estimate
-    /// appeared or vanished, or it moved by [`ESTIMATE_EDGE`] or more.
+    /// appeared or vanished, it moved by [`ESTIMATE_EDGE`] or more, or
+    /// the provider restarted or announced anew. A new epoch disrupts
+    /// everything held under the old one, so holding back the beat that
+    /// carries it would leave the downstream with nothing.
     pub fn is_edge_after(self, last: Option<Self>) -> bool {
         let Some(last) = last else {
             return true;
         };
         self.status != last.status
+            || self.epoch != last.epoch
             || match (self.estimated_start, last.estimated_start) {
                 (Some(now), Some(before)) => now.abs_diff(before) >= ESTIMATE_EDGE,
                 (None, None) => false,
@@ -165,6 +171,7 @@ impl Attestation {
         DeliveredReadiness {
             status: self.status,
             estimated_start: self.estimated_start,
+            epoch: (self.origin_incarnation, self.key.capability_generation),
         }
     }
 

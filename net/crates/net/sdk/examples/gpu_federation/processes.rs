@@ -25,6 +25,10 @@ pub const NODE: &str = "--fleet-node";
 /// How long to look for the effect of a restart and of lost messages: longer
 /// than a site keeps a subscription that is not renewed.
 const WATCH: Duration = Duration::from_secs(40);
+/// How often a site announces anew while the ingresses watch it, and how far
+/// apart: not a whole number of samples.
+const ANNOUNCEMENTS: u32 = 4;
+const BETWEEN: Duration = Duration::from_millis(2_300);
 /// How long the credentials are good for.
 const TTL_SECS: u64 = 3600;
 
@@ -55,7 +59,9 @@ enum Command {
     /// seconds since the node was told to begin.
     SeeAll,
     /// Answer with what [`watch`] finds.
-    Watch { site: u64 },
+    Watch { site: u64, span: Duration },
+    /// Announce a site anew, [`ANNOUNCEMENTS`] times.
+    Announce,
     /// What it has spent so far.
     Cost,
     /// Send requests, and answer with how they went.
@@ -116,7 +122,17 @@ pub async fn node() -> Result<(), Error> {
                 let seen = until(ingress()?, &models, |seen| seen == all).await;
                 say(&(seen, begun.elapsed().as_secs_f64()))?;
             }
-            Command::Watch { site } => say(&watch(ingress()?, &models, all, site).await)?,
+            Command::Watch { site, span } => {
+                say(&watch(ingress()?, &models, all, site, span).await)?
+            }
+            Command::Announce => {
+                let site = site.as_ref().ok_or("only a site does that")?;
+                for _ in 0..ANNOUNCEMENTS {
+                    site.announce().await?;
+                    tokio::time::sleep(BETWEEN).await;
+                }
+                say(&())?;
+            }
             Command::Cost => {
                 let site = site.as_ref();
                 say(&Spent {
@@ -147,9 +163,15 @@ async fn until(ingress: &Ingress, models: &[&str], enough: impl Fn(usize) -> boo
     }
 }
 
-/// How many pairs are in sight after [`WATCH`], and for how many seconds some
+/// How many pairs are in sight after `span`, and for how many seconds some
 /// were not: of `site`, and of the others.
-async fn watch(ingress: &Ingress, models: &[&str], all: usize, site: u64) -> (usize, f64, f64) {
+async fn watch(
+    ingress: &Ingress,
+    models: &[&str],
+    all: usize,
+    site: u64,
+    span: Duration,
+) -> (usize, f64, f64) {
     let (begun, mut last) = (Instant::now(), Instant::now());
     let (mut there, mut elsewhere) = (Duration::ZERO, Duration::ZERO);
     loop {
@@ -163,7 +185,7 @@ async fn watch(ingress: &Ingress, models: &[&str], all: usize, site: u64) -> (us
             elsewhere += last.elapsed();
         }
         last = Instant::now();
-        if begun.elapsed() > WATCH {
+        if begun.elapsed() > span {
             return (seen, there.as_secs_f64(), elsewhere.as_secs_f64());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -354,11 +376,24 @@ pub async fn run(
     println!("  loaded        {line}");
     Answers::print(answers);
 
-    for node in &mut ingresses {
-        node.write(&Command::Watch {
-            site: addresses[0].0,
-        })?;
-    }
+    let watching = |ingresses: &mut Vec<Node>, span| -> Result<(), Error> {
+        let site = addresses[0].0;
+        ingresses
+            .iter_mut()
+            .try_for_each(|node| node.write(&Command::Watch { site, span }))
+    };
+    let span = BETWEEN * ANNOUNCEMENTS;
+    watching(&mut ingresses, span)?;
+    sites[0].write(&Command::Announce)?;
+    let answers: Vec<(usize, f64, f64)> = ingresses
+        .iter_mut()
+        .map(Node::read)
+        .collect::<Result<_, _>>()?;
+    let () = sites[0].read()?;
+    let there = answers.iter().map(|a| a.1).fold(0.0, f64::max);
+    println!("  announcing    some model out of sight for {there:.1} s of {span:?}");
+
+    watching(&mut ingresses, WATCH)?;
     // Killed, not shut down: nobody is told.
     drop(sites.remove(0));
     let mut site = site(0, &passes[0], addresses[0].2.to_string())?;

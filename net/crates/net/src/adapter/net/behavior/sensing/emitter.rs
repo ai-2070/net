@@ -318,6 +318,8 @@ pub struct OriginEmitter {
     /// minted afterwards starts here, so a resurrected digest cannot
     /// reuse a seq it already signed (SENSE-02).
     evicted_seq_floor: u64,
+    /// The generation of the last collected beats.
+    generation: Option<u64>,
 }
 
 impl OriginEmitter {
@@ -340,6 +342,7 @@ impl OriginEmitter {
             live_count: 0,
             touch_counter: 0,
             evicted_seq_floor: 0,
+            generation: None,
         }
     }
 
@@ -515,12 +518,35 @@ impl OriginEmitter {
     /// come along, no sooner than the floor after their last beat.
     /// Streams of one cadence so end up due together, and what is due
     /// together shares a signature.
+    ///
+    /// The first collection under a new `generation` takes EVERY live
+    /// stream. One beat of a new generation makes a consumer drop what it
+    /// holds from this provider under the old one, so a stream left for
+    /// later would be out of its sight until then. All of them wait until
+    /// the one that spoke last has kept the floor.
     pub fn collect_due(&mut self, now: Instant, generation: u64) -> Vec<DueBeat> {
         let mut due = Vec::new();
         if self.next_due().is_none_or(|next| next > now) {
             return due;
         }
         let floor = self.cadence_floor;
+        let turnover = self.generation.is_some_and(|last| last != generation);
+        if turnover {
+            let live = || self.slots.values().filter_map(|slot| slot.live.as_ref());
+            let rested = live()
+                .filter_map(|stream| stream.last_emitted_at)
+                .max()
+                .map_or(now, |last| schedule_after(last, floor));
+            if rested > now {
+                for slot in self.slots.values_mut() {
+                    if let Some(stream) = &mut slot.live {
+                        stream.due_at = rested;
+                    }
+                }
+                return due;
+            }
+        }
+        self.generation = Some(generation);
         let stamp = self.touch();
         for slot in self.slots.values_mut() {
             let Some(stream) = &mut slot.live else {
@@ -530,7 +556,7 @@ impl OriginEmitter {
             let rested = stream
                 .last_emitted_at
                 .is_some_and(|last| schedule_after(last, floor) <= now);
-            if stream.due_at > now && !(rested && stream.due_at <= soon) {
+            if !turnover && stream.due_at > now && !(rested && stream.due_at <= soon) {
                 continue;
             }
             let seq = slot.next_seq;
@@ -769,6 +795,32 @@ mod tests {
         assert_eq!(emitter.collect_due(at(2960), 1).len(), 3);
         emitter.poke(&CapabilityId::new("b"), at(2980));
         assert!(emitter.collect_due(at(2980), 1).is_empty());
+    }
+
+    /// RED against collecting only the streams that are due.
+    #[test]
+    fn a_new_generation_takes_every_stream_at_once() {
+        let mut emitter = OriginEmitter::new(1, Incarnation::new(1), Duration::from_millis(50));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Half a second apart, each sampled every second.
+        for (name, ms) in [("a", 0), ("b", 500)] {
+            emitter
+                .register(&spec(name, "x"), Duration::from_secs(2), at(ms))
+                .unwrap();
+            assert_eq!(emitter.collect_due(at(ms), 1).len(), 1);
+        }
+        let turned = emitter.collect_due(at(1000), 2);
+        assert_eq!(turned.len(), 2, "one is due, both go");
+        assert!(emitter.collect_due(at(1999), 2).is_empty());
+
+        // One that just spoke holds all of them back for the floor.
+        emitter.poke(&CapabilityId::new("a"), at(1500));
+        assert_eq!(emitter.collect_due(at(1500), 2).len(), 1);
+        emitter.poke(&CapabilityId::new("b"), at(1510));
+        assert!(emitter.collect_due(at(1510), 3).is_empty());
+        assert_eq!(emitter.next_due(), Some(at(1550)));
+        assert_eq!(emitter.collect_due(at(1550), 3).len(), 2);
     }
 
     #[test]

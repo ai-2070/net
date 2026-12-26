@@ -440,6 +440,7 @@ impl ReadinessAttestation {
         DeliveredReadiness {
             status: self.status,
             estimated_start: self.estimated_start,
+            epoch: (self.origin_incarnation, self.capability_generation),
         }
     }
 
