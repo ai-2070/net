@@ -1,0 +1,23 @@
+net/crates/net/sdk/tests/org_streaming.rs
+  s_77756dea984ca7::t_6936e4a8729ee0 2383-2400
+  s_77756dea984ca7::t_aff9c08e7f2ece 2572,2588-2589
+  s_77756dea984ca7::t_53399ca3cc2cde 38,45,2358-2382,2401-2571,2573-2587,2590-2638
+.github/workflows/ci.yml
+  s_77756dea984ca7::t_d44b48302402bb 2832-2833,2836,2843,2857-2859
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fde171f05192d917c360c0eea45e967486c2d29e",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
