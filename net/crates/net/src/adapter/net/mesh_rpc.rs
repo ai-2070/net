@@ -721,8 +721,7 @@ fn reassemble(
             .accept(call, ev.session_id, &ev.payload, Instant::now())
         {
             Step::Wait => return None,
-            Step::Head(payload) => return Some(RpcInboundEvent { payload, ..ev }),
-            Step::Whole(payload, held) => {
+            Step::Head(payload, held) | Step::Whole(payload, held) => {
                 return Some(RpcInboundEvent {
                     payload,
                     held: Some(held),
@@ -978,14 +977,10 @@ enum BridgePreflight {
     /// authenticated reply identity — drop silently.
     Drop,
     /// The capability gate denied this caller. Emit the terminal
-    /// denial ONLY to the AEAD-authenticated session peer `from_node`
+    /// denial ONLY to the AEAD-authenticated session peer the frame came from
     /// (never fanned out to the claimed origin's roster — NC2), on the
     /// reply channel for `claimed_origin`, tagged with `call_id`.
-    Deny {
-        claimed_origin: u64,
-        call_id: u64,
-        from_node: u64,
-    },
+    Deny { claimed_origin: u64, call_id: u64 },
 }
 
 /// The ONE callee-side preflight shared by all four serve bridges
@@ -1009,7 +1004,8 @@ enum BridgePreflight {
 /// the victim's reply channel has no subscriber, and is dropped.
 /// The origin-and-service portion of the callee preflight, shared by the public
 /// [`bridge_preflight`] and the protected admission bridge (E1.2): captured-
-/// service equality (E0.2), EventMeta decode, and the Gate-3 packet↔payload
+/// service equality (E0.2), a request already refused on its headers, EventMeta
+/// decode, and the Gate-3 packet↔payload
 /// origin binding. Returns the decoded `EventMeta` to proceed, or `None` to DROP
 /// (a cross-service confused deputy, a too-short frame, or an origin mismatch —
 /// the last bumps `packet_origin_mismatch_dropped_total`). The CAPABILITY gate
@@ -1024,6 +1020,11 @@ fn bridge_origin_check(
     metrics: &ServiceMetricsAtomic,
 ) -> Option<EventMeta> {
     if is_cross_service_request(&inbound.payload, expected_service) {
+        return None;
+    }
+    // Its headers were refused while the rest was already queued. The caller
+    // has its answer and may have gone elsewhere.
+    if inbound.held.as_ref().is_some_and(|held| held.is_refused()) {
         return None;
     }
     let meta = (if inbound.payload.len() >= EVENT_META_SIZE {
@@ -1085,7 +1086,6 @@ fn bridge_preflight(
         return BridgePreflight::Deny {
             claimed_origin: inbound.origin_hash,
             call_id: meta.seq_or_ts,
-            from_node,
         };
     }
     cache_authenticated_response_destination(mesh, cache, inbound);
@@ -1102,6 +1102,23 @@ fn bridge_preflight(
     // frames pay the decode/re-encode.
     let frame = strip_public_admission_header(inbound).unwrap_or_else(|| inbound.clone());
     BridgePreflight::Proceed(frame)
+}
+
+/// Drop what is still to come of a large request that is being refused, which
+/// may be on its headers: the pieces that have not arrived, and the whole of it
+/// if that is already queued. A refusal can be for a passing reason, and the
+/// request would otherwise run after its caller was told that it did not.
+fn refuse_large_request(
+    mesh: &MeshNode,
+    inbound: &RpcInboundEvent,
+    claimed_origin: u64,
+    call_id: u64,
+) {
+    if let Some(held) = &inbound.held {
+        held.refuse();
+    }
+    mesh.rpc_fragments()
+        .forget((inbound.from_node, claimed_origin, call_id));
 }
 
 /// Emit a terminal `CapabilityDenied` for a gate-denied call, routed
@@ -1121,10 +1138,10 @@ async fn emit_capability_denial(
     service: &str,
     claimed_origin: u64,
     call_id: u64,
-    from_node: u64,
+    inbound: &RpcInboundEvent,
 ) {
-    mesh.rpc_fragments()
-        .forget((from_node, claimed_origin, call_id));
+    let from_node = inbound.from_node;
+    refuse_large_request(mesh, inbound, claimed_origin, call_id);
     emit_terminal_refusal(
         mesh,
         service,
@@ -1251,12 +1268,11 @@ fn emit_admission_denial(
     service: &str,
     claimed_origin: u64,
     call_id: u64,
-    from_node: u64,
+    inbound: &RpcInboundEvent,
     coarse: crate::adapter::net::behavior::org_admission::CoarseAdmissionReason,
 ) {
-    // The rest of a large request that was refused on its headers.
-    mesh.rpc_fragments()
-        .forget((from_node, claimed_origin, call_id));
+    let from_node = inbound.from_node;
+    refuse_large_request(mesh, inbound, claimed_origin, call_id);
     let resp = crate::adapter::net::cortex::RpcResponsePayload {
         status: RpcStatus::AdmissionDenied,
         headers: vec![],
@@ -1900,7 +1916,7 @@ async fn admit_and_dispatch_protected(
                 service,
                 claimed_origin,
                 call_id,
-                from_node,
+                inbound,
                 CoarseAdmissionReason::Denied,
             );
             return;
@@ -1924,7 +1940,7 @@ async fn admit_and_dispatch_protected(
             service,
             claimed_origin,
             call_id,
-            from_node,
+            inbound,
             CoarseAdmissionReason::Unavailable,
         );
         return;
@@ -2028,7 +2044,7 @@ async fn admit_and_dispatch_protected(
                     service,
                     claimed_origin,
                     call_id,
-                    from_node,
+                    inbound,
                     denied.coarse(),
                 );
             }
@@ -2055,7 +2071,7 @@ async fn admit_and_dispatch_protected(
                 service,
                 claimed_origin,
                 call_id,
-                from_node,
+                inbound,
                 CoarseAdmissionReason::Unavailable,
             );
         }
@@ -2076,7 +2092,7 @@ async fn admit_and_dispatch_protected(
                 service,
                 claimed_origin,
                 call_id,
-                from_node,
+                inbound,
                 denied.coarse(),
             );
         }
@@ -2185,7 +2201,7 @@ fn precheck_protected_opening(
         service,
         head.origin_hash,
         call_id,
-        head.from_node,
+        head,
         reason,
     );
 }
@@ -2349,7 +2365,7 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
                 service,
                 claimed_origin,
                 call_id,
-                from_node,
+                inbound,
                 CoarseAdmissionReason::Denied,
             );
             return;
@@ -2370,7 +2386,7 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
             service,
             claimed_origin,
             call_id,
-            from_node,
+            inbound,
             CoarseAdmissionReason::Unavailable,
         );
         return;
@@ -2488,7 +2504,7 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
                     service,
                     claimed_origin,
                     call_id,
-                    from_node,
+                    inbound,
                     denied.coarse(),
                 );
             }
@@ -2523,7 +2539,7 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
                 service,
                 claimed_origin,
                 call_id,
-                from_node,
+                inbound,
                 CoarseAdmissionReason::Unavailable,
             );
         }
@@ -2540,7 +2556,7 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
                 service,
                 claimed_origin,
                 call_id,
-                from_node,
+                inbound,
                 denied.coarse(),
             );
         }
@@ -6654,6 +6670,8 @@ impl MeshNode {
         // server; see `inbound_dispatcher` for what over-cap
         // pushes do.
         let (tx, mut rx) = mpsc::channel::<RpcInboundEvent>(1024);
+        #[cfg(any(test, feature = "fixtures"))]
+        let test_inbound_tx = tx.clone();
 
         // T1.2 cache: maps each caller's wire `origin_hash` to the
         // AEAD-verified `from_node` of the session that delivered
@@ -6946,7 +6964,6 @@ impl MeshNode {
                             BridgePreflight::Deny {
                                 claimed_origin,
                                 call_id,
-                                from_node,
                             } => {
                                 metrics_for_bridge
                                     .capability_denied_total
@@ -6956,7 +6973,7 @@ impl MeshNode {
                                     &service_for_bridge,
                                     claimed_origin,
                                     call_id,
-                                    from_node,
+                                    &inbound,
                                 )
                                 .await;
                                 continue;
@@ -7045,7 +7062,7 @@ impl MeshNode {
             #[cfg(any(test, feature = "fixtures"))]
             test_duplex_fold: None,
             #[cfg(any(test, feature = "fixtures"))]
-            test_inbound: None,
+            test_inbound: Some(test_inbound_tx),
             #[cfg(test)]
             origin_node_cache: origin_node_cache.clone(),
         })
@@ -7532,7 +7549,6 @@ impl MeshNode {
                             BridgePreflight::Deny {
                                 claimed_origin,
                                 call_id,
-                                from_node,
                             } => {
                                 metrics_for_bridge
                                     .capability_denied_total
@@ -7545,7 +7561,7 @@ impl MeshNode {
                                     &service_for_bridge,
                                     claimed_origin,
                                     call_id,
-                                    from_node,
+                                    &inbound,
                                 )
                                 .await;
                                 continue;
@@ -8059,7 +8075,6 @@ impl MeshNode {
                             BridgePreflight::Deny {
                                 claimed_origin,
                                 call_id,
-                                from_node,
                             } => {
                                 metrics_for_bridge
                                     .capability_denied_total
@@ -8069,7 +8084,7 @@ impl MeshNode {
                                     &service_for_bridge,
                                     claimed_origin,
                                     call_id,
-                                    from_node,
+                                    &inbound,
                                 )
                                 .await;
                                 continue;
@@ -8712,7 +8727,6 @@ impl MeshNode {
                             BridgePreflight::Deny {
                                 claimed_origin,
                                 call_id,
-                                from_node,
                             } => {
                                 metrics_for_bridge
                                     .capability_denied_total
@@ -8722,7 +8736,7 @@ impl MeshNode {
                                     &service_for_bridge,
                                     claimed_origin,
                                     call_id,
-                                    from_node,
+                                    &inbound,
                                 )
                                 .await;
                                 continue;
