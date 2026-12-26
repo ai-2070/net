@@ -5,15 +5,28 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. See `../proof/README.md`.
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+#[path = "../proof/src/formats_protocol.rs"]
+pub(crate) mod formats;
+#[cfg(verus_only)]
+use formats::*;
+
 /// Magic bytes: "NE" (0x4E45)
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAGIC: u16 = 0x4E45;
 
 /// Current protocol version
+#[cfg_attr(verus_only, verus_verify)]
 pub const VERSION: u8 = 1;
 
 /// Header size in bytes. The struct is `align(8)` for natural
 /// u64 reads; `size_of::<NetHeader>()` rounds up to 72 to honour
 /// that alignment, but only `HEADER_SIZE` bytes hit the wire.
+#[cfg_attr(verus_only, verus_verify)]
 pub const HEADER_SIZE: usize = 68;
 
 /// Wire offset of the `payload_len` field. Exposed so the packet
@@ -21,18 +34,23 @@ pub const HEADER_SIZE: usize = 68;
 /// (which mutates `payload.len()`) without re-serialising the
 /// whole header. Keep in lockstep with the field's position in
 /// `NetHeader::to_bytes` / `from_bytes`.
+#[cfg_attr(verus_only, verus_verify)]
 pub const PAYLOAD_LEN_OFFSET: usize = 64;
 
 /// Poly1305 authentication tag size
+#[cfg_attr(verus_only, verus_verify)]
 pub const TAG_SIZE: usize = 16;
 
 /// ChaCha20-Poly1305 nonce size (counter-based)
+#[cfg_attr(verus_only, verus_verify)]
 pub const NONCE_SIZE: usize = 12;
 
 /// Maximum packet size (fits in jumbo frame with headroom)
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PACKET_SIZE: usize = 8192;
 
 /// Maximum payload size (packet - header - tag)
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PAYLOAD_SIZE: usize = MAX_PACKET_SIZE - HEADER_SIZE - TAG_SIZE;
 
 /// The largest single event any one packet can carry: the payload
@@ -52,6 +70,7 @@ pub const MAX_PAYLOAD_SIZE: usize = MAX_PACKET_SIZE - HEADER_SIZE - TAG_SIZE;
 /// `MeshNode::send_on_stream` refuses it at the sender for such a
 /// peer instead of returning `Ok` for bytes that will never be
 /// delivered.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_EVENT_SIZE: usize = MAX_PAYLOAD_SIZE - EventFrame::LEN_SIZE;
 
 /// Pieces one fragment group may carry.
@@ -61,6 +80,7 @@ pub const MAX_EVENT_SIZE: usize = MAX_PAYLOAD_SIZE - EventFrame::LEN_SIZE;
 /// [`MAX_EVENT_SIZE`] is the most whose start offsets are all
 /// representable, and the compile-time assertion below pins that
 /// rather than leaving it as an implicit truncation.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_FRAGMENTS_PER_GROUP: usize = 8;
 
 /// The largest event a fragmenting producer may emit and a
@@ -72,6 +92,7 @@ pub const MAX_FRAGMENTS_PER_GROUP: usize = 8;
 /// the same, and the native RTC ingress refuses a group that claims
 /// more. Two derivations of this number could drift apart and turn
 /// a refusal on one side into a truncation on the other.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_FRAGMENTED_EVENT_SIZE: usize = MAX_EVENT_SIZE * MAX_FRAGMENTS_PER_GROUP;
 
 // The offsets a conformant producer emits must fit the wire field.
@@ -95,24 +116,33 @@ pub const FRAG_FRAGMENTED: u8 = 0b0000_0001;
 pub const FRAG_LAST: u8 = 0b0000_0010;
 
 /// Packet flags for protocol control.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(transparent)]
 pub struct PacketFlags(u8);
 
+#[cfg_attr(verus_only, verus_verify)]
 impl PacketFlags {
     /// No flags set
+    #[cfg_attr(verus_only, verus_spec(ensures Self::NONE.byte() == 0))]
     pub const NONE: Self = Self(0);
     /// Packet requires acknowledgment
+    #[cfg_attr(verus_only, verus_spec(ensures Self::RELIABLE.byte() == 0b0000_0001))]
     pub const RELIABLE: Self = Self(0b0000_0001);
     /// This is a NACK/retransmit request
+    #[cfg_attr(verus_only, verus_spec(ensures Self::NACK.byte() == 0b0000_0010))]
     pub const NACK: Self = Self(0b0000_0010);
     /// High priority (bypass normal queuing)
+    #[cfg_attr(verus_only, verus_spec(ensures Self::PRIORITY.byte() == 0b0000_0100))]
     pub const PRIORITY: Self = Self(0b0000_0100);
     /// Final packet in batch
+    #[cfg_attr(verus_only, verus_spec(ensures Self::FIN.byte() == 0b0000_1000))]
     pub const FIN: Self = Self(0b0000_1000);
     /// Handshake packet
+    #[cfg_attr(verus_only, verus_spec(ensures Self::HANDSHAKE.byte() == 0b0001_0000))]
     pub const HANDSHAKE: Self = Self(0b0001_0000);
     /// Heartbeat/keepalive
+    #[cfg_attr(verus_only, verus_spec(ensures Self::HEARTBEAT.byte() == 0b0010_0000))]
     pub const HEARTBEAT: Self = Self(0b0010_0000);
     /// **The reliable/fire-and-forget mode boundary.** This
     /// packet's `sequence` is the FIRST reliable sequence its
@@ -138,6 +168,7 @@ impl PacketFlags {
     /// boundary — its own cursor, so nothing is skipped — and NACKs
     /// the hole; the signal then raises the boundary and concedes
     /// what was actually fire-and-forget.
+    #[cfg_attr(verus_only, verus_spec(ensures Self::MODE_BOUNDARY.byte() == 0b0100_0000))]
     pub const MODE_BOUNDARY: Self = Self(0b0100_0000);
     /// **May ride a lossy, unordered carrier.** Set by the sender only
     /// on the fire-and-forget data of a stream opened for it: a browser
@@ -146,16 +177,19 @@ impl PacketFlags {
     /// anything else. Ignored by receivers — it changes how a packet
     /// travels, not what it means — and never combined with a flag that
     /// needs delivery.
+    #[cfg_attr(verus_only, verus_spec(ensures Self::LOSSY.byte() == 0b1000_0000))]
     pub const LOSSY: Self = Self(0b1000_0000);
 
     /// Create flags from raw bits
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r.byte() == bits))]
     pub const fn from_bits(bits: u8) -> Self {
         Self(bits)
     }
 
     /// Get raw bits
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.byte()))]
     pub const fn bits(self) -> u8 {
         self.0
     }
@@ -248,6 +282,7 @@ impl PacketFlags {
 /// `ORIGIN_HASH` precedes `SUBNET_ID` so the u64 sits at offset
 /// 48 (naturally 8-aligned) — putting `SUBNET_ID` first would
 /// force a 4-byte padding gap and grow the struct to 72 bytes.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy)]
 #[repr(C, align(8))]
 pub struct NetHeader {
@@ -314,6 +349,7 @@ pub struct NetHeader {
 // `HEADER_SIZE`.
 const _: () = assert!(std::mem::size_of::<NetHeader>() == 72);
 
+#[cfg_attr(verus_only, verus_verify)]
 impl NetHeader {
     /// Create a new header with default values.
     ///
@@ -443,7 +479,10 @@ impl NetHeader {
     /// This binds the encrypted payload to the immutable header fields, preventing
     /// an attacker from modifying any field without breaking AEAD verification.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == aad_bytes(*self)))]
     pub fn aad(&self) -> [u8; 56] {
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         let mut aad = [0u8; 56];
         // routing fast-path (hop_count excluded: mutable in transit)
         aad[0..2].copy_from_slice(&self.magic.to_le_bytes());
@@ -469,13 +508,18 @@ impl NetHeader {
         // payload metadata
         aad[52..54].copy_from_slice(&self.payload_len.to_le_bytes());
         aad[54..56].copy_from_slice(&self.event_count.to_le_bytes());
+        #[cfg(verus_only)]
+        proof! { assert(aad@ =~= aad_bytes(*self)); }
         aad
     }
 
     /// Serialize header to bytes
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == header_bytes(*self)))]
     pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
         let mut buf = [0u8; HEADER_SIZE];
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         let mut cursor = &mut buf[..];
 
         // routing fast-path
@@ -504,19 +548,37 @@ impl NetHeader {
         cursor.put_u16_le(self.payload_len);
         cursor.put_u16_le(self.event_count);
 
+        #[cfg(verus_only)]
+        proof! { assert(buf@ =~= header_bytes(*self)); }
         buf
     }
 
     /// Parse header from bytes
+    ///
+    /// THEOREM. This reads a header from any bytes that are at least 68 and begin
+    /// with the magic, and from no others. The header it gives is the one whose
+    /// layout above those 68 bytes are. It does not panic. It does not look at the
+    /// version, the lengths or the flags: that is for `validate`.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r is Some <==> data@.len() >= HEADER_SIZE && data@.take(2) == vstd::bytes::spec_u16_to_le_bytes(MAGIC),
+        r matches Some(header) ==> header.magic == MAGIC && header_bytes(header) == data@.take(HEADER_SIZE as int),
+    ))]
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < HEADER_SIZE {
             return None;
         }
 
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         let mut cursor = &data[..HEADER_SIZE];
 
         let magic = cursor.get_u16_le();
+        #[cfg(verus_only)]
+        proof! {
+            vstd::bytes::lemma_auto_spec_u16_to_from_le_bytes();
+            assert(data@.take(2) =~= vstd::bytes::spec_u16_to_le_bytes(magic));
+        }
         if magic != MAGIC {
             return None;
         }
@@ -545,7 +607,7 @@ impl NetHeader {
         let payload_len = cursor.get_u16_le();
         let event_count = cursor.get_u16_le();
 
-        Some(Self {
+        let header = Self {
             magic,
             version,
             flags,
@@ -565,7 +627,10 @@ impl NetHeader {
             fragment_offset,
             payload_len,
             event_count,
-        })
+        };
+        #[cfg(verus_only)]
+        proof! { assert(header_bytes(header) =~= data@.take(68)); }
+        Some(header)
     }
 
     /// Maximum events per packet. Each event needs at least a 4-byte length
@@ -573,7 +638,16 @@ impl NetHeader {
     pub const MAX_EVENTS_PER_PACKET: u16 = (MAX_PAYLOAD_SIZE / EventFrame::LEN_SIZE) as u16;
 
     /// Validate the header
+    ///
+    /// THEOREM. This accepts a header if and only if it has the magic and version 1,
+    /// its payload with the tag and the header fits a packet, and it has no more
+    /// events than such a payload has room for length prefixes.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r <==> self.magic == MAGIC && self.version == VERSION
+            && HEADER_SIZE + self.payload_len + TAG_SIZE <= MAX_PACKET_SIZE
+            && self.event_count <= (MAX_PACKET_SIZE - HEADER_SIZE - TAG_SIZE) / 4,
+    ))]
     pub fn validate(&self) -> bool {
         self.magic == MAGIC
             && self.version == VERSION
@@ -587,8 +661,10 @@ impl NetHeader {
 /// Format: `[len: u32][data: [u8; len]]...`
 ///
 /// Events are concatenated with 4-byte length prefixes. No additional framing.
+#[cfg_attr(verus_only, verus_verify)]
 pub struct EventFrame;
 
+#[cfg_attr(verus_only, verus_verify)]
 impl EventFrame {
     /// Size of the length prefix
     pub const LEN_SIZE: usize = 4;
@@ -606,35 +682,108 @@ impl EventFrame {
         clippy::expect_used,
         reason = "events larger than u32::MAX (~4 GiB) are an invariant violation upstream — a panic on encode is better than a silent length-prefix truncation that would corrupt the framed stream"
     )]
+    #[cfg_attr(verus_only, verus_spec(n =>
+        requires all_fit(views(events@)),
+        ensures
+            crate::formats::bytes_mut_view(final(buf)) == crate::formats::bytes_mut_view(old(buf)) + frames(views(events@)),
+            n == frames(views(events@)).len(),
+    ))]
     pub fn write_events(events: &[Bytes], buf: &mut BytesMut) -> usize {
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         let start = buf.len();
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                all_fit(views(events@)), start == crate::formats::bytes_mut_view(old(buf)).len(),
+                it.seq().len() == events@.len(), forall|i: int| 0 <= i < it.seq().len() ==> *#[trigger] it.seq()[i] == events@[i],
+                crate::formats::bytes_mut_view(buf) == crate::formats::bytes_mut_view(old(buf)) + frames(views(events@.take(it.index()))),
+        ))]
         for event in events {
+            #[cfg(verus_only)]
+            proof! { assert(views(events@)[it.index()].len() <= u32::MAX); }
             let len = u32::try_from(event.len())
                 .expect("event length exceeds u32::MAX — cannot encode in 4-byte length prefix");
             buf.put_u32_le(len);
             buf.put_slice(event);
+            #[cfg(verus_only)]
+            proof! {
+                let done = events@.take(it.index());
+                assert(events@.take(it.index() + 1) =~= done.push(*event));
+                views_push(done, *event);
+                frames_push(views(done), crate::models::bytes_view(event));
+                assert(crate::formats::bytes_mut_view(buf) =~= crate::formats::bytes_mut_view(old(buf)) + frames(views(events@.take(it.index() + 1))));
+            }
         }
+        #[cfg(verus_only)]
+        proof! { assert(events@.take(events@.len() as int) =~= events@); }
         buf.len() - start
     }
 
     /// Read events from a buffer
+    ///
+    /// THEOREM. This gives the events whose frames `data` begins with, in order: `count`
+    /// of them, or fewer if what follows them does not begin with a whole frame. It does
+    /// not panic, for any bytes and any count.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r@.len() <= count, all_fit(views(r@)),
+        crate::formats::starts(crate::models::bytes_view(&data), frames(views(r@))),
+        r@.len() < count ==> !has_frame(crate::models::bytes_view(&data).skip(frames(views(r@)).len() as int)),
+    ))]
     pub fn read_events(mut data: Bytes, count: u16) -> Vec<Bytes> {
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         // Cap pre-allocation to what the data can actually hold
         let max_events = data.remaining() / Self::LEN_SIZE;
         let mut events = Vec::with_capacity((count as usize).min(max_events));
 
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost whole = crate::models::bytes_view(&data);
+            assert(whole.take(0) =~= Seq::<u8>::empty());
+            assert(whole =~= Seq::<u8>::empty() + whole);
+        }
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                all_fit(views(events@)), crate::formats::starts(whole, frames(views(events@))),
+            invariant_except_break
+                events@.len() == it.index(), it.index() <= count,
+                whole == frames(views(events@)) + crate::models::bytes_view(&data),
+            ensures
+                events@.len() <= count,
+                events@.len() < count ==> !has_frame(whole.skip(frames(views(events@)).len() as int)),
+        ))]
         for _ in 0..count {
+            #[cfg(verus_only)]
+            proof_decl! {
+                let ghost left = crate::models::bytes_view(&data);
+                let ghost done = events@;
+                assert(whole.skip(frames(views(done)).len() as int) =~= left);
+            }
             if data.remaining() < Self::LEN_SIZE {
                 break;
             }
 
             let len = data.get_u32_le() as usize;
+            #[cfg(verus_only)]
+            proof! {
+                vstd::bytes::lemma_auto_spec_u32_to_from_le_bytes();
+                assert(left.take(4) =~= vstd::bytes::spec_u32_to_le_bytes(len as u32));
+            }
             if data.remaining() < len {
                 break;
             }
 
             events.push(data.split_to(len));
+            #[cfg(verus_only)]
+            proof! {
+                let e = events@.last();
+                assert(events@ =~= done.push(e));
+                views_push(done, e);
+                frames_push(views(done), crate::models::bytes_view(&e));
+                assert(whole =~= frames(views(events@)) + crate::models::bytes_view(&data));
+                assert(whole.take(frames(views(events@)).len() as int) =~= frames(views(events@)));
+            }
         }
 
         events
@@ -642,8 +791,33 @@ impl EventFrame {
 
     /// Calculate total size for events
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(n =>
+        requires frames(views(events@)).len() <= usize::MAX,
+        ensures n == frames(views(events@)).len(),
+    ))]
     pub fn calculate_size(events: &[Bytes]) -> usize {
-        events.iter().map(|e| Self::LEN_SIZE + e.len()).sum()
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|i: int| #![trigger events@[i]] 0 <= i < events@.len() implies 4 + crate::models::bytes_view(&events@[i]).len() <= usize::MAX by {
+                frame_sizes(views(events@), i);
+            }
+        }
+        let sizes = events.iter().map(
+            #[cfg_attr(verus_only, verus_spec(n: usize =>
+                requires 4 + crate::models::bytes_view(e).len() <= usize::MAX,
+                ensures n == 4 + crate::models::bytes_view(e).len(),
+            ))]
+            |e: &Bytes| Self::LEN_SIZE + e.len(),
+        );
+        #[cfg(verus_only)]
+        proof! {
+            sizes_add_up(
+                vstd::std_specs::iter::IteratorSpec::remaining(&sizes),
+                vstd::std_specs::iter::IteratorSpec::produces(&sizes),
+                views(events@),
+            );
+        }
+        sizes.sum()
     }
 }
 
@@ -657,6 +831,7 @@ impl EventFrame {
 ///   would have advanced past it).
 /// - `missing_bitmap`: bit `i` set iff sequence `next_expected + 1 + i`
 ///   is missing (up to 64 future sequences).
+#[cfg_attr(verus_only, verus_verify)]
 pub struct NackPayload {
     /// Next sequence the receiver expects. All seqs `< next_expected`
     /// have been received contiguously.
@@ -685,30 +860,50 @@ impl Clone for NackPayload {
 
 impl Copy for NackPayload {}
 
+#[cfg_attr(verus_only, verus_verify)]
 impl NackPayload {
     /// Size of NACK payload
     pub const SIZE: usize = 16;
 
     /// Serialize to bytes
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == self.wire()))]
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         let mut buf = [0u8; Self::SIZE];
         buf[0..8].copy_from_slice(&self.next_expected.to_le_bytes());
         buf[8..16].copy_from_slice(&self.missing_bitmap.to_le_bytes());
+        #[cfg(verus_only)]
+        proof! { assert(buf@ =~= self.wire()); }
         buf
     }
 
     /// Parse from bytes. Rejects buffers whose length is anything other
     /// than exactly [`Self::SIZE`] so trailing garbage isn't silently
     /// accepted.
+    ///
+    /// THEOREM. This accepts any 16 bytes and no others, and gives the payload whose
+    /// two little-endian integers they are. It does not panic.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r is Some <==> data@.len() == 16,
+        r matches Some(nack) ==> nack.wire() == data@,
+    ))]
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
         if data.len() != Self::SIZE {
             return None;
         }
 
+        #[cfg(verus_only)]
+        proof! { crate::formats::slice_to_array::<8>(); }
         let next_expected = u64::from_le_bytes(data[0..8].try_into().ok()?);
         let missing_bitmap = u64::from_le_bytes(data[8..16].try_into().ok()?);
+        #[cfg(verus_only)]
+        proof! {
+            vstd::bytes::lemma_auto_spec_u64_to_from_le_bytes();
+            assert((NackPayload { next_expected, missing_bitmap }).wire() =~= data@);
+        }
 
         Some(Self {
             next_expected,
@@ -722,6 +917,7 @@ impl NackPayload {
     /// is sent), followed by every future seq whose bit is set in the
     /// missing bitmap.
     #[inline]
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn missing_sequences(&self) -> impl Iterator<Item = u64> + '_ {
         crate::reliability::nack::Missing::new(self.next_expected, self.missing_bitmap)
     }

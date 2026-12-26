@@ -13,6 +13,8 @@ on:
       - "net/crates/net/wire/src/protocol.rs"
       - "net/crates/net/wire/src/reliability.rs"
       - "net/crates/net/wire/src/reliability/**"
+      - "net/crates/net/wire/src/rpc_fragment.rs"
+      - "net/crates/net/wire/src/stream_window.rs"
       - "net/crates/net/wire/src/aead.rs"
       - "net/crates/net/wire/src/atomic64.rs"
       - "net/crates/net/wire/src/noise_resolver.rs"

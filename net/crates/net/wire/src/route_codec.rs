@@ -15,6 +15,16 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. See `../proof/README.md`.
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+#[path = "../proof/src/formats_route.rs"]
+pub(crate) mod formats;
+#[cfg(verus_only)]
+use formats::*;
+
 /// Routing header size in bytes.
 ///
 /// Layout: `magic(2) | ttl(1) | hop_count(1) | flags(1) | _reserved(1) | src_id(4) | dest_id(8)`
@@ -22,6 +32,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 /// distinguishes routing headers from direct Net packets (whose
 /// own magic is `0x4E45`), so the receive-loop discriminator
 /// doesn't depend on `dest_id` happening to not collide with it.
+#[cfg_attr(verus_only, verus_verify)]
 pub const ROUTING_HEADER_SIZE: usize = 18;
 
 /// Magic bytes identifying a routing header: `[0x52, 0x54]` on the
@@ -29,26 +40,34 @@ pub const ROUTING_HEADER_SIZE: usize = 18;
 /// little-endian value, that's `0x5452`. Chosen disjoint from the
 /// Net packet magic (`0x4E45`) so the receive-loop can discriminate
 /// on the first two bytes alone.
+#[cfg_attr(verus_only, verus_verify)]
 pub const ROUTING_MAGIC: u16 = 0x5452;
 
 /// Maximum TTL for multi-hop routing
 pub const _MAX_TTL: u8 = 16;
 
 /// Route flags (bitflags — multiple flags can be set simultaneously)
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(transparent)]
 pub struct RouteFlags(u8);
 
+#[cfg_attr(verus_only, verus_verify)]
 impl RouteFlags {
     /// No special flags
+    #[cfg_attr(verus_only, verus_spec(ensures Self::NONE.byte() == 0x00))]
     pub const NONE: Self = Self(0x00);
     /// Control packet (pingwave, capability update)
+    #[cfg_attr(verus_only, verus_spec(ensures Self::CONTROL.byte() == 0x01))]
     pub const CONTROL: Self = Self(0x01);
     /// Requires acknowledgment
+    #[cfg_attr(verus_only, verus_spec(ensures Self::REQUIRES_ACK.byte() == 0x02))]
     pub const REQUIRES_ACK: Self = Self(0x02);
     /// Priority packet (skip fairness queue)
+    #[cfg_attr(verus_only, verus_spec(ensures Self::PRIORITY.byte() == 0x04))]
     pub const PRIORITY: Self = Self(0x04);
     /// Last packet in stream
+    #[cfg_attr(verus_only, verus_spec(ensures Self::END_OF_STREAM.byte() == 0x08))]
     pub const END_OF_STREAM: Self = Self(0x08);
 
     /// Parse flags from u8.
@@ -68,6 +87,10 @@ impl RouteFlags {
     ///    headers (Rust + cross-language bindings). A skew where
     ///    one peer reads the bit and another masks it off silently
     ///    diverges on routing semantics.
+    ///
+    /// THEOREM. For every byte this gives the flags of its low nibble, and nothing of
+    /// its high nibble: 16 bytes for each value.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r.byte() == v & 0x0f, r.byte() == v % 16))]
     pub fn from_u8(v: u8) -> Self {
         // Emit a warn when the high nibble is set so a future
         // flag's silent strip doesn't go invisible. The doc-
@@ -75,24 +98,34 @@ impl RouteFlags {
         // the skew observable in production rather than only
         // visible via post-mortem code review.
         if v & 0xF0 != 0 {
-            tracing::warn!(
-                wire_byte = format_args!("0x{:02x}", v),
-                high_nibble = format_args!("0x{:02x}", v & 0xF0),
-                "route flags: high-nibble bits set on inbound wire byte and \
-                 silently stripped — peer may be running a newer schema. \
-                 Widen RouteFlags::from_u8's mask in lock-step before any \
-                 production peer relies on a high-nibble bit."
-            );
+            Self::warn_high_nibble(v);
         }
+        #[cfg(verus_only)]
+        proof! { low_bits(v); assert(v & 0x0f == v % 16) by (bit_vector); }
         Self(v & 0x0F)
     }
 
+    #[cfg_attr(verus_only, verifier::external_body)]
+    #[cfg_attr(verus_only, verus_spec())]
+    fn warn_high_nibble(v: u8) {
+        tracing::warn!(
+            wire_byte = format_args!("0x{:02x}", v),
+            high_nibble = format_args!("0x{:02x}", v & 0xF0),
+            "route flags: high-nibble bits set on inbound wire byte and \
+             silently stripped — peer may be running a newer schema. \
+             Widen RouteFlags::from_u8's mask in lock-step before any \
+             production peer relies on a high-nibble bit."
+        );
+    }
+
     /// Convert to u8
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.byte()))]
     pub fn as_u8(self) -> u8 {
         self.0
     }
 
     /// Check if a flag is set
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == (self.byte() & other.byte() == other.byte())))]
     pub fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
@@ -125,6 +158,7 @@ impl RouteFlags {
 /// `node_id` had low-16-bits equal to the direct-packet magic
 /// (~1 in 65 536) silently mis-classified its own incoming routed
 /// packets as Net packets.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct RoutingHeader {
@@ -142,6 +176,7 @@ pub struct RoutingHeader {
     pub _reserved: u8,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl RoutingHeader {
     /// Create a new routing header
     pub fn new(dest_id: u64, src_id: u32, ttl: u8) -> Self {
@@ -183,7 +218,10 @@ impl RoutingHeader {
     ///
     /// The magic tag rides at bytes 0-1 so the receive-loop
     /// discriminator reads it directly — see `ROUTING_MAGIC`.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == header_bytes(*self)))]
     pub fn to_bytes(&self) -> [u8; ROUTING_HEADER_SIZE] {
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         let mut buf = [0u8; ROUTING_HEADER_SIZE];
         buf[0..2].copy_from_slice(&ROUTING_MAGIC.to_le_bytes());
         buf[2] = self.ttl;
@@ -192,31 +230,56 @@ impl RoutingHeader {
         buf[5] = self._reserved;
         buf[6..10].copy_from_slice(&self.src_id.to_le_bytes());
         buf[10..18].copy_from_slice(&self.dest_id.to_le_bytes());
+        #[cfg(verus_only)]
+        proof! { assert(buf@ =~= header_bytes(*self)); }
         buf
     }
 
     /// Deserialize from bytes. Returns `None` on short input, wrong
     /// magic, or malformed numeric fields.
+    ///
+    /// THEOREM. This reads a header from any bytes that are at least 18 and begin with
+    /// the magic, and from no others; and gives the fields that are at the places of the
+    /// layout above, with the high nibble of the flags cleared. It does not panic.
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r == routing_header(buf@),
+        r is Some <==> buf@.len() >= 18 && buf@.take(2) == vstd::bytes::spec_u16_to_le_bytes(ROUTING_MAGIC),
+    ))]
     pub fn from_bytes(buf: &[u8]) -> Option<Self> {
         if buf.len() < ROUTING_HEADER_SIZE {
             return None;
         }
         let magic = u16::from_le_bytes([buf[0], buf[1]]);
+        #[cfg(verus_only)]
+        proof! {
+            vstd::bytes::lemma_auto_spec_u16_to_from_le_bytes();
+            assert(buf@.take(2) =~= [buf[0], buf[1]]@);
+            crate::formats::slice_to_array::<4>();
+            crate::formats::slice_to_array::<8>();
+        }
         if magic != ROUTING_MAGIC {
             return None;
         }
-        Some(Self {
+        let header = Self {
             ttl: buf[2],
             hop_count: buf[3],
             flags: RouteFlags::from_u8(buf[4]),
             _reserved: buf[5],
             src_id: u32::from_le_bytes(buf[6..10].try_into().ok()?),
             dest_id: u64::from_le_bytes(buf[10..18].try_into().ok()?),
-        })
+        };
+        #[cfg(verus_only)]
+        proof! { flags_eq(header.flags, RouteFlags::of(buf@[4] & 0x0f)); }
+        Some(header)
     }
 
     /// Write to a buffer
+    #[cfg_attr(verus_only, verus_spec(ensures
+        crate::formats::bytes_mut_view(final(buf)) == crate::formats::bytes_mut_view(old(buf)) + header_bytes(*self),
+    ))]
     pub fn write_to(&self, buf: &mut BytesMut) {
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         buf.put_u16_le(ROUTING_MAGIC);
         buf.put_u8(self.ttl);
         buf.put_u8(self.hop_count);
@@ -224,6 +287,10 @@ impl RoutingHeader {
         buf.put_u8(self._reserved);
         buf.put_u32_le(self.src_id);
         buf.put_u64_le(self.dest_id);
+        #[cfg(verus_only)]
+        proof! {
+            assert(crate::formats::bytes_mut_view(buf) =~= crate::formats::bytes_mut_view(old(buf)) + header_bytes(*self));
+        }
     }
 
     /// Overwrite an existing 18-byte slice with this header, in place.
@@ -240,7 +307,13 @@ impl RoutingHeader {
     /// Panics if `dst.len() < ROUTING_HEADER_SIZE`. The caller is
     /// expected to have already validated the slice length via the
     /// same check that decoded the header.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(dst)@.len() >= ROUTING_HEADER_SIZE,
+        ensures final(dst)@ == header_bytes(*self) + old(dst)@.skip(18),
+    ))]
     pub fn write_at(&self, dst: &mut [u8]) {
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         assert!(
             dst.len() >= ROUTING_HEADER_SIZE,
             "write_at: dst is {} bytes, need {}",
@@ -254,11 +327,23 @@ impl RoutingHeader {
         dst[5] = self._reserved;
         dst[6..10].copy_from_slice(&self.src_id.to_le_bytes());
         dst[10..18].copy_from_slice(&self.dest_id.to_le_bytes());
+        #[cfg(verus_only)]
+        proof! { assert(dst@ =~= header_bytes(*self) + old(dst)@.skip(18)); }
     }
 
     /// Read from a buffer. Returns `None` on short input or wrong
     /// magic; fields are consumed only on successful parse.
+    ///
+    /// THEOREM. This gives what `from_bytes` gives of the same bytes. If that is a
+    /// header it consumes exactly its 18 bytes, and otherwise none. It does not panic.
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r == routing_header(crate::models::bytes_view(old(buf))),
+        crate::models::bytes_view(final(buf)) == (if r is Some { crate::models::bytes_view(old(buf)).skip(18) }
+            else { crate::models::bytes_view(old(buf)) }),
+    ))]
     pub fn read_from(buf: &mut Bytes) -> Option<Self> {
+        #[cfg(verus_only)]
+        proof! { broadcast use crate::formats::le_lens; }
         if buf.remaining() < ROUTING_HEADER_SIZE {
             return None;
         }
@@ -266,6 +351,12 @@ impl RoutingHeader {
         // the cursor intact for callers that want to try another
         // decoder.
         let magic = u16::from_le_bytes([buf[0], buf[1]]);
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost whole = crate::models::bytes_view(buf);
+            vstd::bytes::lemma_auto_spec_u16_to_from_le_bytes();
+            assert(whole.take(2) =~= [whole[0], whole[1]]@);
+        }
         if magic != ROUTING_MAGIC {
             return None;
         }
@@ -273,9 +364,19 @@ impl RoutingHeader {
         let ttl = buf.get_u8();
         let hop_count = buf.get_u8();
         let flags = RouteFlags::from_u8(buf.get_u8());
+        #[cfg(verus_only)]
+        proof! { flags_eq(flags, RouteFlags::of(whole[4] & 0x0f)); }
         let _reserved = buf.get_u8();
         let src_id = buf.get_u32_le();
         let dest_id = buf.get_u64_le();
+        #[cfg(verus_only)]
+        proof! {
+            vstd::bytes::lemma_auto_spec_u32_to_from_le_bytes();
+            vstd::bytes::lemma_auto_spec_u64_to_from_le_bytes();
+            assert(whole.subrange(6, 10) =~= vstd::bytes::spec_u32_to_le_bytes(src_id));
+            assert(whole.subrange(10, 18) =~= vstd::bytes::spec_u64_to_le_bytes(dest_id));
+            assert(crate::models::bytes_view(buf) =~= whole.skip(18));
+        }
         Some(Self {
             dest_id,
             src_id,
@@ -288,6 +389,7 @@ impl RoutingHeader {
 
     /// Check if TTL is expired
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == (self.ttl == 0)))]
     pub fn is_expired(&self) -> bool {
         self.ttl == 0
     }
@@ -303,22 +405,41 @@ impl RoutingHeader {
     /// notice and reconfigure path lengths or upgrade `hop_count` to
     /// `u16`. (Changing the wire format is a breaking change held
     /// off until consumers migrate.)
+    ///
+    /// THEOREM. This refuses a header exactly if its TTL is 0, and then changes nothing.
+    /// Otherwise it lowers the TTL by one, raises the hop count by one unless it is 255
+    /// already, and changes no other field. It does not overflow.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(sent => ensures
+        sent == (old(self).ttl > 0),
+        !sent ==> *final(self) == *old(self),
+        sent ==> *final(self) == (RoutingHeader {
+            ttl: (old(self).ttl - 1) as u8,
+            hop_count: if old(self).hop_count == 255 { 255 } else { (old(self).hop_count + 1) as u8 },
+            ..*old(self)
+        }),
+    ))]
     pub fn forward(&mut self) -> bool {
         if self.ttl == 0 {
             return false;
         }
         self.ttl -= 1;
         if self.hop_count == u8::MAX {
-            tracing::warn!(
-                "RoutingHeader::forward: hop_count saturated at {}; \
-                 indirect-route metrics on this packet are inaccurate",
-                u8::MAX
-            );
+            Self::warn_hop_count_saturated();
         } else {
             self.hop_count = self.hop_count.saturating_add(1);
         }
         true
+    }
+
+    #[cfg_attr(verus_only, verifier::external_body)]
+    #[cfg_attr(verus_only, verus_spec())]
+    fn warn_hop_count_saturated() {
+        tracing::warn!(
+            "RoutingHeader::forward: hop_count saturated at {}; \
+             indirect-route metrics on this packet are inaccurate",
+            u8::MAX
+        );
     }
 }
 

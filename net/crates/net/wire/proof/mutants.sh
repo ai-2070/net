@@ -118,6 +118,50 @@ theorem-names-more|reliable_nack|s/next < n <= next + 64 \&\&/next < n <= next +
 theorem-never-evicts|reliable_window|s/calls\[j\] is Resume || log\[j\].evicted == Some(n)/calls[j] is Resume/
 theorem-never-gives-up|reliable_window|s/==> r.0.tracks(n) || no_less(r.0.given_up(), Some(n))$/==> r.0.tracks(n)/
 theorem-limit-never-passed|reliable_window|s/r.0.taken() <= r.0.limit() + 1,/r.0.taken() <= r.0.limit(),/
+net-header-short|protocol|s/if data.len() < HEADER_SIZE {/if data.len() < HEADER_SIZE - 1 {/
+net-header-bit-lost|protocol|s/let hop_ttl = cursor.get_u8();/let hop_ttl = cursor.get_u8() \& 0x7f;/
+net-header-magic-unchecked|protocol|s/^        if magic != MAGIC {/        if false {/
+net-header-written-out-of-order|protocol|/pub fn to_bytes(&self) -> .u8; HEADER_SIZE./,/^        buf$/s/cursor.put_u16_le(self.fragment_id);/cursor.put_u16_le(self.fragment_offset);/
+net-validate-tag-forgotten|protocol|s/(self.payload_len as usize) <= MAX_PAYLOAD_SIZE$/(self.payload_len as usize) <= MAX_PAYLOAD_SIZE + TAG_SIZE/
+net-validate-any-version|protocol|s/^            && self.version == VERSION$//
+net-aad-covers-hop-count|protocol|s|// aad.6. = 0: hop_count excluded from AAD|aad[6] = self.hop_count;|
+net-aad-misses-subnet|protocol|s/aad\[44..48\].copy_from_slice(&self.subnet_id.to_le_bytes());/{}/
+events-length-unchecked|protocol|s/if data.remaining() < len {/if false {/
+events-one-too-many|protocol|s/^        for _ in 0..count {/        for _ in 0..=count {/
+events-length-of-frame|protocol|s/|e: &Bytes| Self::LEN_SIZE + e.len(),/|e: \&Bytes| e.len(),/
+nack-longer-accepted|protocol|s/if data.len() != Self::SIZE {/if data.len() < Self::SIZE {/
+theorem-aad-covers-all|formats_protocol|s/<==> same_but_nonce_and_hops(\*x, \*y)$/<==> *x == *y/
+route-short-header|route_codec|s/if buf.len() < ROUTING_HEADER_SIZE {/if buf.len() < 16 {/
+route-short-buffer|route_codec|s/if buf.remaining() < ROUTING_HEADER_SIZE {/if buf.remaining() < 16 {/
+route-magic-unchecked|route_codec|s/if magic != ROUTING_MAGIC {/if false {/
+route-high-nibble-kept|route_codec|s/^        Self(v & 0x0F)/        Self(v)/
+route-expired-forwarded|route_codec|s/^        if self.ttl == 0 {/        if false {/
+route-ttl-kept|route_codec|s/^        self.ttl -= 1;/        {}/
+route-hops-wrap|route_codec|s/^        if self.hop_count == u8::MAX {/        if false {/;s/self.hop_count = self.hop_count.saturating_add(1);/self.hop_count += 1;/
+route-written-out-of-order|route_codec|s/dst\[6..10\].copy_from_slice(&self.src_id.to_le_bytes())/dst[6..10].copy_from_slice(\&(self.dest_id as u32).to_le_bytes())/
+theorem-one-relay-more|formats_route|s/if relays <= h.ttl { relays as int } else { h.ttl as int }/if relays <= h.ttl + 1 { relays as int } else { h.ttl + 1 }/
+grant-any-length|stream_window|s/n if n > need => Err(StreamWindowCodecError::Oversize/n if false \&\& n > need => Err(StreamWindowCodecError::Oversize/
+reset-pair-swapped|stream_window|s/encode_pair(self.stream_id, self.resume_at)/encode_pair(self.resume_at, self.stream_id)/
+grant-overlapping-fields|stream_window|s/(&mut buf\[8..16\]).put_u64_le(self.total_consumed)/(\&mut buf[4..16]).put_u64_le(self.total_consumed)/
+ranges-too-many|stream_window|s/if n > MAX_ACK_RANGES {/if n > MAX_ACK_RANGES + 1 {/
+ranges-adjacent|stream_window|s/if end >= ps {/if end > ps {/
+ranges-empty|stream_window|s/if start >= end {/if start > end {/
+ranges-name-the-head|stream_window|s/if start <= ack_seq {/if start < ack_seq {/
+ranges-odd-length|stream_window|s/if !body.is_multiple_of(STREAM_ACK_RANGE_SIZE) {/if false {/
+fragment-offset-past-end|rpc_fragment|s/|| offset >= total$//
+fragment-offset-between-slices|rpc_fragment|s/|| offset % MAX_FRAGMENT_SLICE != 0$//
+fragment-any-slice-length|rpc_fragment|s/|| frame.len() - START != (total - offset).min(MAX_FRAGMENT_SLICE)$//
+fragment-any-total|rpc_fragment|s/if total > MAX_RPC_FRAME_PAYLOAD {/if false {/
+fragment-nested|rpc_fragment|s/if header.dispatch == DISPATCH_RPC_FRAGMENT$/if false/
+split-over-packet|rpc_fragment|s/in payload.chunks(MAX_FRAGMENT_SLICE) {/in payload.chunks(MAX_FRAGMENT_SLICE + 1) {/
+split-wrong-offset|rpc_fragment|s/offset: (frames.len() \* MAX_FRAGMENT_SLICE) as u32,/offset: frames.len() as u32,/
+split-original-code-lost|rpc_fragment|s/^            dispatch: prefix\[0\],/            dispatch: prefix[1],/
+assembly-gap|rpc_fragment|s/|| header.offset as usize != self.received().len()$//
+assembly-other-item|rpc_fragment|s/|| header.item != self.item$//
+assembly-past-total|rpc_fragment|s/|| slice.len() > self.total - self.received().len()$//
+assembly-complete-early|rpc_fragment|s/self.received().len() == self.total$/self.received().len() + 1 >= self.total/
+assembly-asks-for-too-much|rpc_fragment|s/self.frame.len().max(slice.len()).min(left);/self.frame.len().max(slice.len());/
+theorem-one-byte-less|formats_fragment|s/n <= RPC_FRAME_PREFIX + header_of(frames\[j\]).total/n < RPC_FRAME_PREFIX + header_of(frames[j]).total/
 LIST
 }
 
@@ -131,9 +175,9 @@ run() {
     rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/proof"
     cp -r "$wire/src" "$dir/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
     case $file in
-      fencing | removal | codec | replay | replay_packet | reliable_*) file=$dir/proof/src/$file.rs ;;
+      fencing | removal | codec | replay | replay_packet | reliable_* | formats_*) file=$dir/proof/src/$file.rs ;;
       received | nack | window) file=$dir/src/reliability/$file.rs ;;
-      route_hop | crypto) file=$dir/src/$file.rs ;;
+      route_hop | crypto | protocol | route_codec | stream_window | rpc_fragment) file=$dir/src/$file.rs ;;
       emission) file=$dir/proof/src/emit.rs ;;
       *) file=$dir/src/cap_part/$file.rs ;;
     esac
