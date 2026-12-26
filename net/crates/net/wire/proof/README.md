@@ -22,7 +22,8 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - **A removed entry stays removed** (`stays_removed` in [`src/removal.rs`](src/removal.rs)). After a
   receiver took in a removal, and whatever arrives then, the stream does not hold that entry at that
   version or an older one, if it is complete or does not say that it had to forget something. This
-  holds while the stream stands and what it knows of the entry has not expired.
+  holds while the stream stands and until the removal itself expires, also when a record with an
+  earlier expiry took its place, or was there first.
 - **The invariant** (`from_new`). For a new receiver and after any calls: the byte count is right,
   bytes, entries and what is remembered of others are within their budgets, bitmaps count right,
   and every unfinished entry belongs to a tracked revision of the standing era.
@@ -109,9 +110,8 @@ sequence numbers. None from `SEQUENCE_END` on, 65 below `u64::MAX`, is taken in 
 
 ## What is not
 
-- That a removed entry stays removed once the record that replaced the removal has expired. If
-  revision 2 brings the entry back with a shorter expiry than the removal in revision 1 had, a late
-  revision 0 is taken in after that, and the stream says that it is complete.
+- That a removed entry stays removed once the removal has expired, unless a refresh extended it. If a
+  part of an older revision is still missing then, it is taken in when it arrives.
 - That a removal which itself arrives in slices is remembered.
 - Anything about a stream after it was evicted, forgotten, or idle until it lapsed.
 - That a part is what its origin signed: the caller checks signatures.
@@ -158,7 +158,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 162 broken versions, each of which has to be refused
+    ./mutants.sh                   # 168 broken versions, each of which has to be refused
 
 ## When you change the code
 

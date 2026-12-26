@@ -1936,3 +1936,112 @@ fn a_second_swept_before_the_clock_stepped_back_is_swept_again() {
     rx.tick(ahead);
     assert!(held_ids(&rx).is_empty(), "expired by the second it is");
 }
+
+// ──────────────── expiries that go back between revisions ────────────────
+
+/// An expiry that has passed a minute after `now()`.
+const SOON: u32 = EXPIRY - 250;
+
+fn tool<'a>(id: &'a str, body: &'a [u8]) -> EntryRecord<'a> {
+    EntryRecord::upsert(EntryKind::TOOL, id, body)
+}
+
+fn gone(id: &str) -> EntryRecord<'_> {
+    EntryRecord::tombstone(EntryKind::TOOL, id)
+}
+
+/// Deliver revision `revision` of `ERA`, one part.
+fn give(
+    rx: &mut CapPartReceiver,
+    revision: u32,
+    records: &[EntryRecord<'_>],
+    expiry: u32,
+    at: Now,
+) {
+    for part in emit(ERA, revision, records, expiry) {
+        assert_eq!(deliver(rx, &part, at), PartVerdict::Accepted);
+    }
+}
+
+/// An origin should not sign a record with an earlier expiry than one it
+/// replaces. If it does, a removal still keeps an older record out for as
+/// long as it would have stood itself: when the record that brought the
+/// entry back has expired, when the removal arrived after that record, and
+/// when a shorter removal took its place. The stream says that it is
+/// complete, and it is.
+///
+/// Inverse: forget the removal with the record that replaced it. The late
+/// revision 0 brings `k` back, and the stream says that it is complete.
+#[test]
+fn a_removal_outlasts_a_shorter_lived_record_that_replaced_it() {
+    let b = body("b", 50);
+    let expired = later(now(), 60_000);
+    for order in [[1, 2], [2, 1]] {
+        for second in [tool("k", &b), gone("k")] {
+            let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+            for revision in order {
+                match revision {
+                    1 => give(&mut rx, 1, &[gone("k")], EXPIRY, now()),
+                    _ => give(&mut rx, 2, &[second], SOON, now()),
+                }
+            }
+            assert_eq!(held_ids(&rx).len(), usize::from(!second.is_tombstone()));
+            rx.tick(expired);
+            assert!(held_ids(&rx).is_empty(), "revision 2 has expired");
+            give(&mut rx, 0, &[tool("k", &b)], EXPIRY, expired);
+            assert!(held_ids(&rx).is_empty(), "revision 1 had removed it");
+            assert!(rx.is_complete(stream()));
+            // A newer record is news all the same.
+            give(&mut rx, 3, &[tool("k", &b)], EXPIRY, expired);
+            assert_eq!(held_ids(&rx), ["k"]);
+            assert!(rx.is_complete(stream()));
+        }
+    }
+}
+
+/// A removal signed for less long than the entry it removes keeps that
+/// entry's older versions out for as long as the entry would have stood.
+#[test]
+fn a_short_removal_lasts_as_long_as_what_it_removed() {
+    let (a, b) = (body("a", 50), body("b", 50));
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    give(&mut rx, 1, &[tool("k", &b)], EXPIRY, now());
+    give(&mut rx, 2, &[gone("k")], SOON, now());
+    let expired = later(now(), 60_000);
+    rx.tick(expired);
+    give(&mut rx, 0, &[tool("k", &a)], EXPIRY, expired);
+    assert!(held_ids(&rx).is_empty());
+    assert!(rx.is_complete(stream()));
+}
+
+/// What is remembered that way is bounded with the rest. Past the bound the
+/// stream is not complete until its era ends. For an origin whose expiries do
+/// not go back nothing is remembered that way, however often entries come and
+/// go.
+#[test]
+fn removals_that_outlast_their_records_are_bounded() {
+    let profile = ReceiverProfile {
+        max_entries_per_stream: 2,
+        ..ReceiverProfile::NATIVE
+    };
+    let b = body("b", 50);
+    for (expiry, complete) in [(EXPIRY, true), (SOON, false)] {
+        let mut rx = CapPartReceiver::new(profile);
+        give(&mut rx, 0, &[tool("a", &b)], EXPIRY, now());
+        for round in 0..5 {
+            let r = 2 * round;
+            give(&mut rx, r + 1, &[gone("a"), gone("b")], EXPIRY, now());
+            let both = [tool("a", &b), tool("b", &b)];
+            give(&mut rx, r + 2, &both, expiry, now());
+        }
+        assert!(rx.is_complete(stream()), "two keys can be remembered");
+        // Two more removals fit only where none is.
+        give(&mut rx, 11, &[gone("c"), gone("d")], EXPIRY, now());
+        assert_eq!(held_ids(&rx), ["a", "b"]);
+        assert_eq!(rx.is_complete(stream()), complete);
+        for part in emit(ERA + 1, 0, &[tool("a", &b)], EXPIRY) {
+            deliver(&mut rx, &part, now());
+        }
+        assert!(rx.is_complete(stream()), "until the era ends");
+    }
+}

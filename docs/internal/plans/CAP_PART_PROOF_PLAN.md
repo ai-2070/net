@@ -84,7 +84,8 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
    The condition on expiry is needed. Revision 1 removes an entry, revision 2 brings it back with an
    earlier expiry, that expires, and then revision 0 arrives late: the old entry is taken in and the
    stream says that it is complete. It needs an origin that shortens its expiry between revisions.
-   Not fixed here.
+   *Fixed since:* a receiver remembers the removal until it expires itself. The theorem lost that
+   condition.
 
 7. **The emitter**, a fourth pull request, 2026-12-26: its versions go forward, one version stands for one
    set of entries, and it answers what is asked. `pack_records`, `renew_part` and `PackedPart::encode` are

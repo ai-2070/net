@@ -35,6 +35,11 @@ use ids::*;
 
 impl ReceiverProfile {
     /// The budgets leave room to add to them in a `usize`.
+    /// An expiry, held to the longest the receiver keeps a part from `now`.
+    pub closed spec fn clamped(self, expiry: u32, now: Now) -> u32 {
+        let latest = now.secs() + self.max_ttl_secs;
+        if expiry <= latest { expiry } else { latest as u32 }
+    }
     pub open spec fn fits_usize(self) -> bool {
         &&& 2 * self.max_stream_bytes <= usize::MAX
         &&& self.max_parts_per_stream + u16::MAX <= usize::MAX
@@ -102,14 +107,15 @@ impl StreamState {
         &&& forall|r: u32| #[trigger] self.revisions@.contains_key(r) ==> self.revisions@[r].wf()
         &&& self.tracked_parts <= p.max_parts_per_stream
     }
-    /// Nothing is known of an era after the stream's own, and an entry held is not also known to be gone.
+    /// Nothing is known of an era after the stream's own, and an entry held is not also known to be gone at a newer version.
     spec fn eras_ok(self) -> bool {
         &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> self.entries@[k].era <= self.era
         &&& forall|k: EntryKey| #[trigger] self.tombstones@.contains_key(k) ==> self.tombstones@[k].era <= self.era
         &&& forall|k: EntryKey| #[trigger] self.refused@.contains_key(k) ==> self.refused@[k].era <= self.era
         &&& forall|k: EntryKey| #[trigger] self.removed_unheld@.contains_key(k) ==> self.removed_unheld@[k].era <= self.era
         &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k)
-                ==> !self.tombstones@.contains_key(k) && !self.refused@.contains_key(k) && !self.removed_unheld@.contains_key(k)
+                ==> !self.tombstones@.contains_key(k) && !self.refused@.contains_key(k)
+                    && (self.removed_unheld@.contains_key(k) ==> !newer((self.removed_unheld@[k].era, self.removed_unheld@[k].revision), self.version_of(k)))
     }
     /// The era sweep has run if it was due.
     /// And a stream that says it is complete has forgotten no refusal or removal.
@@ -330,7 +336,7 @@ impl CapPartReceiver {
             assert(x.same_known(y));
             assert(x.has_lapsed(secs) == y.has_lapsed(secs));
             assert forall|k: EntryKey| #[trigger] y.stale(k, v) == x.stale(k, v) by {}
-            assert forall|k: EntryKey, w: (u64, u32)| #[trigger] y.recalls(k, w) == x.recalls(k, w) by {}
+            assert forall|k: EntryKey, w: (u64, u32), t: int| #[trigger] y.recalls(k, w, t) == x.recalls(k, w, t) by {}
             assert(self.streams@[s].after_part(x, v, secs, accepted));
         }
     }
@@ -360,11 +366,11 @@ impl CapPartReceiver {
     {
         assert forall|x: StreamId| #[trigger] self.streams@.contains_key(x) implies b.streams@.contains_key(x) && self.streams@[x].aged(b.streams@[x], secs) by { assert(m.streams@.contains_key(x)); }
     }
-    /// Stream `s` recalls each removal in `part`, but for a key it held at the version of the part.
-    pub closed spec fn buried(self, b: Self, s: StreamId, part: Part<'_>) -> bool {
+    /// Stream `s` recalls each removal in `part` until the part expires, but for a key it held at the version of the part.
+    pub closed spec fn buried(self, b: Self, s: StreamId, part: Part<'_>, now: Now) -> bool {
         forall|k: EntryKey| #[trigger] part.removes(k, b.interest)
             && !(b.streams@.contains_key(s) && b.streams@[s].holds_at(k, (part.header.era, part.header.revision)))
-            ==> self.streams@.contains_key(s) && self.streams@[s].recalls(k, (part.header.era, part.header.revision))
+            ==> self.streams@.contains_key(s) && self.streams@[s].recalls(k, (part.header.era, part.header.revision), b.profile.clamped(part.header.expiry, now) as int)
     }
     /// Only ranks have changed.
     spec fn reranked(self, b: Self) -> bool {

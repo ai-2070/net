@@ -14,8 +14,8 @@ SHARDS=${SHARDS:-1} SHARD=${SHARD:-0}
 mutations() {
   cat <<'LIST'
 stale-records-apply|receiver|s/if state.is_stale(&key, version) {/if false {/
-stale-off-by-one|receiver||(e.era, e.revision) >= version,|(e.era, e.revision) > version,|
-removal-not-remembered|receiver|/|| knows(&self.removed_unheld, key, version)/d
+stale-off-by-one|receiver|s/(e.era, e.revision) >= version \&\&/(e.era, e.revision) > version \&\&/
+removal-not-remembered|receiver|/|| knows(&self.removed_unheld, key, version, until)/d
 remembered-without-bound|receiver|s/if state.refused.contains_key(&key) || state.may_remember(&self.profile) {/if true {/
 bytes-not-counted|receiver|s/self.held_bytes -= old.body.len();/{}/
 no-byte-cap|receiver|s/if over_count || over_bytes {/if over_count {/
@@ -88,13 +88,19 @@ packet-last-but-one-ends-it|crypto|s/if received >= COUNTER_LIMIT {/if received 
 packet-limit-admitted|crypto|s/if received >= COUNTER_LIMIT {/if received > COUNTER_LIMIT {/
 theorem-hop-width|replay|s/calls@.i., 128)/calls@[i], 127)/
 theorem-ignores-limit|replay_packet|/^    &&& counters\[i\] < COUNTER_LIMIT$/d
-removal-dropped-at-cap|receiver|s/state.removed_unheld.insert(key, removal);/{}/
+removal-dropped-at-cap|receiver|s/self.removed_unheld.insert(key, known);/{}/
 forgotten-without-saying|receiver|s/state.refused_overflow = Some(era);/{}/
+memory-full-without-saying|receiver|s/self.refused_overflow = Some(version.0);/{}/
+memory-without-bound|receiver|s/if !self.may_remember(profile) {/if false {/
+memory-shortened|receiver|s/known.expiry = expiry.max(held.expiry);/{}/
+replaced-removal-forgotten|receiver|s/if known_until > expiry {/if false {/
+late-removal-forgotten|receiver|s/if record.body.is_none() \&\& !state.is_known(&key, version, expiry) {/if false {/
+removal-shorter-than-what-it-removes|receiver|s/let lasting = expiry.max(known_until);/let lasting = expiry;/
 sweep-clears-its-own-note|receiver|s/| at < era,$/| at <= era,/
 complete-though-forgotten|receiver|/&& self.refused_overflow.is_none()/d
 removals-expire-at-once|receiver|/state.removed_unheld.retain(/,/);/s/u64::from(t.expiry) > secs/false/
 queue-keeps-partial|receiver|s/^            forget_partial(queue, id);/            {}/
-stays-removed-after-expiry|removal|s/ &&& outlasts(states, calls@, s, k, v)$//
+stays-removed-after-expiry|removal|s/ &&& outlasts(states, calls@, s, k, v, old(rx).*$//
 stays-removed-when-forgotten|removal|s/&&& final(rx).streams@.s..complete || .*is None$/\&\&\& true/
 rx-gap-acknowledged|received|s/if start == self.next_expected {/if true {/
 rx-gap-waived|received|s/if start <= self.next_expected {/if start <= self.next_expected + 1 {/

@@ -420,7 +420,7 @@ A **revision** r ≥ 1 of era g is a diff. Its parts carry upserted entries (who
 **Merge rule: last writer wins, per entry, by `(era, revision)`.**
 
 - An incoming record replaces the held entry only if its `(era, revision)` is higher.
-- A tombstone at `(g, r)` removes the entry and is remembered until the era ends or expires, so a late record of `(g, r′ < r)` cannot bring the entry back.
+- A tombstone at `(g, r)` removes the entry and is remembered until the era ends or expires, so a late record of `(g, r′ < r)` cannot bring the entry back. It is remembered for as long as it was signed for, also if a record with an earlier expiry replaces it.
 - Records within one revision never conflict: the origin emits each entry at most once per revision.
 
 This makes parts **order-independent within an era**. A diff part may arrive before parts of revision 0, and a revision-0 part may arrive (or be re-requested) after a diff, and the result is the same set. Diffs do not need the receiver to be complete at their base. Every record is a whole fact, so applying an upsert or a tombstone to an incomplete view is valid. The view is still incomplete afterwards, and the bitmap says so.

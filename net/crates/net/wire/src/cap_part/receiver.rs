@@ -22,7 +22,11 @@
 //!   part or refresh named. [`CapPartReceiver::missing`] and
 //!   [`CapPartReceiver::wants`] name what is not.
 //! - **Last writer wins, per entry, by `(era, revision)`** (§6), with
-//!   tombstones, so parts are order-independent within an era.
+//!   tombstones, so parts are order-independent within an era. What is
+//!   known of an entry is known until the latest expiry of the records
+//!   that said it: an origin should not sign a record with an earlier
+//!   expiry than one it replaces, and if it does, the removal or the entry
+//!   replaced is remembered for as long as it would have stood itself.
 //! - **The era sweep** (§5): entries of older eras that the current era
 //!   does not re-assert leave when the current era's revision 0 is
 //!   complete, and not before (decision 3).
@@ -197,7 +201,7 @@ impl ReceiverProfile {
 
     /// `expiry` (unix seconds) held to at most
     /// [`Self::max_ttl_secs`] from `now`.
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.clamped(expiry, now)))]
     pub fn clamp_expiry(&self, expiry: u32, now: Now) -> u32 {
         let latest = now
             .unix_secs()
@@ -681,18 +685,37 @@ struct Tombstone {
     expiry: u32,
 }
 
-/// Whether `known` has `key` at `version` or later.
+/// Whether `known` has `key` at `version` or later, until `until` or later.
 #[cfg_attr(verus_only, verus_spec(r =>
     requires hash_map_inv(known),
-    ensures r == (known@.contains_key(*key) && !newer(version, (known@[*key].era, known@[*key].revision))),
+    ensures r == has(known@, *key, version, until as int),
 ))]
-fn knows(known: &HashMap<EntryKey, Tombstone>, key: &EntryKey, version: (u64, u32)) -> bool {
+fn knows(
+    known: &HashMap<EntryKey, Tombstone>,
+    key: &EntryKey,
+    version: (u64, u32),
+    until: u32,
+) -> bool {
     #[cfg(verus_only)]
     proof! { broadcast use all_keys; }
     known.get(key).is_some_and(
-        #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == !newer(version, (t.era, t.revision))))]
-        |t: &Tombstone| (t.era, t.revision) >= version,
+        #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (!newer(version, (t.era, t.revision)) && t.expiry >= until)))]
+        |t: &Tombstone| (t.era, t.revision) >= version && t.expiry >= until,
     )
+}
+
+/// The expiry `known` has for `key`, if it is of `era`; else 0.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires hash_map_inv(known),
+    ensures r == until_in(known@, *key, era),
+))]
+fn expiry_in(known: &HashMap<EntryKey, Tombstone>, key: &EntryKey, era: u64) -> u32 {
+    #[cfg(verus_only)]
+    proof! { broadcast use all_keys; }
+    match known.get(key) {
+        Some(t) if t.era == era => t.expiry,
+        _ => 0,
+    }
 }
 
 #[cfg_attr(verus_only, verus_verify)]
@@ -722,10 +745,13 @@ struct StreamState {
     /// not held (decision 2). Kept like an entry: superseded by a newer
     /// record of its key, swept with its era, expired with its part.
     refused: HashMap<EntryKey, Tombstone>,
-    /// Removals that arrived with the stream at its entry cap, of keys it
-    /// did not hold. Remembered so that a late, older record of the key
-    /// cannot bring it back once there is room. Unlike a refusal, one does
-    /// not keep the stream incomplete: the origin asserts nothing for it.
+    /// What is remembered of keys apart from that, so that a late, older
+    /// record cannot bring an entry back: removals that arrived with the
+    /// stream at its entry cap, of keys it did not hold; and versions known
+    /// of a key until later than the record that replaced them, or that
+    /// they arrived after, expires. An entry of the key may be held, at that
+    /// version or a newer one. Unlike a refusal, none of these keeps the
+    /// stream incomplete: the origin asserts nothing by it.
     /// Bounded together with `refused`; ends with its era or its expiry.
     removed_unheld: HashMap<EntryKey, Tombstone>,
     /// Set to its era when a refusal or a removal could not be remembered
@@ -890,18 +916,91 @@ impl StreamState {
         ensures r == self.stale(*key, version),
     ))]
     fn is_stale(&self, key: &EntryKey, version: (u64, u32)) -> bool {
+        self.is_known(key, version, 0)
+    }
+
+    /// Whether `key` is known at `version` or later, and that until `until`
+    /// or later.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.maps_ok(),
+        ensures r == self.knows_at(*key, version, until as int),
+    ))]
+    fn is_known(&self, key: &EntryKey, version: (u64, u32), until: u32) -> bool {
         #[cfg(verus_only)]
         proof! { broadcast use all_keys; }
-        knows(&self.tombstones, key, version)
-            || knows(&self.refused, key, version)
-            || knows(&self.removed_unheld, key, version)
+        knows(&self.tombstones, key, version, until)
+            || knows(&self.refused, key, version, until)
+            || knows(&self.removed_unheld, key, version, until)
             || self
                 .entries
                 .get(key)
                 .is_some_and(
-                    #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == !newer(version, (e.era, e.revision))))]
-                    |e: &Entry| (e.era, e.revision) >= version,
+                    #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (!newer(version, (e.era, e.revision)) && e.expiry >= until)))]
+                    |e: &Entry| (e.era, e.revision) >= version && e.expiry >= until,
                 )
+    }
+
+    /// Until when something is known of `key` in the current era: 0 if
+    /// nothing is. (Of an older era nothing need be known: none of its
+    /// records is taken in any more.)
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.maps_ok(),
+        ensures r == self.until(*key),
+    ))]
+    fn known_until(&self, key: &EntryKey) -> u32 {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
+        let era = self.era;
+        let entry = match self.entries.get(key) {
+            Some(e) if e.era == era => e.expiry,
+            _ => 0,
+        };
+        entry
+            .max(expiry_in(&self.tombstones, key, era))
+            .max(expiry_in(&self.refused, key, era))
+            .max(expiry_in(&self.removed_unheld, key, era))
+    }
+
+    /// Remember that `key` is known at `version` until `expiry`, or at a later
+    /// one and until later if that is remembered already. Past the bound on
+    /// what is remembered the stream is not complete until the era ends.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).maps_ok(), old(self).refused@.len() + old(self).removed_unheld@.len() <= profile.max_entries_per_stream,
+        ensures
+            *final(self) == (StreamState { removed_unheld: final(self).removed_unheld, refused_overflow: final(self).refused_overflow, ..*old(self) }),
+            final(self).maps_ok(), final(self).refused@.len() + final(self).removed_unheld@.len() <= profile.max_entries_per_stream,
+            final(self).remembered(*old(self), key, version, expiry),
+    ))]
+    fn remember(
+        &mut self,
+        key: EntryKey,
+        version: (u64, u32),
+        expiry: u32,
+        profile: &ReceiverProfile,
+    ) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
+        let mut known = Tombstone {
+            era: version.0,
+            revision: version.1,
+            expiry,
+        };
+        match self.removed_unheld.get(&key) {
+            Some(held) => {
+                known.expiry = expiry.max(held.expiry);
+                if (held.era, held.revision) > version {
+                    known.era = held.era;
+                    known.revision = held.revision;
+                }
+            }
+            None => {
+                if !self.may_remember(profile) {
+                    self.refused_overflow = Some(version.0);
+                    return;
+                }
+            }
+        }
+        self.removed_unheld.insert(key, known);
     }
 
     /// Whether one more refusal or removal of a key can be remembered.
@@ -1139,19 +1238,21 @@ impl CapPartReceiver {
     /// that is newer than what was known of the entry. This does not panic, and
     /// it keeps the invariant.
     ///
-    /// A stream remembers a removal when it holds no entry for the key of that
-    /// version or older, and takes none in. A part that is not of an older era
-    /// leaves every removal remembered that was, or the stream says that it
-    /// could not remember one. So is a removal that an accepted part brings, of
-    /// a kind this receiver keeps, unless the part also has an upsert of the
-    /// entry or the stream held the entry at the part's version already.
+    /// A stream remembers a removal until some time when it holds no entry for
+    /// the key of that version or older, and takes none in before then. A part
+    /// that is not of an older era leaves every removal remembered that was,
+    /// until the same time or later, or the stream says that it could not
+    /// remember one. A removal that an accepted part brings, of a kind this
+    /// receiver keeps, is remembered until the part expires, unless the part
+    /// also has an upsert of the entry or the stream held the entry at the
+    /// part's version already.
     #[cfg_attr(verus_only, verus_spec(verdict =>
         requires old(self).wf(), part.in_range(),
         ensures
             final(self).wf(),
             final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
                 (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
-            verdict == PartVerdict::Accepted ==> final(self).buried(*old(self), StreamId { origin, scope: part.header.scope }, *part),
+            verdict == PartVerdict::Accepted ==> final(self).buried(*old(self), StreamId { origin, scope: part.header.scope }, *part, now),
     ))]
     pub fn receive(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
         self.expire_partials(now);
@@ -1181,7 +1282,7 @@ impl CapPartReceiver {
         proof! {
             let s = StreamId { origin, scope: part.header.scope };
             assert(calm.streams@.contains_key(s) ==> calm.streams@[s].same_known(old(self).streams@[s]));
-            assert(verdict == PartVerdict::Accepted ==> self.buried(calm, s, *part));
+            assert(verdict == PartVerdict::Accepted ==> self.buried(calm, s, *part, now));
             assert(calm.interest == old(self).interest);
             assert forall|k: EntryKey, w: (u64, u32)| calm.streams@.contains_key(s) && #[trigger] calm.streams@[s].holds_at(k, w)
                 implies old(self).streams@.contains_key(s) && old(self).streams@[s].holds_at(k, w) by {}
@@ -1198,7 +1299,7 @@ impl CapPartReceiver {
             final(self).wf(),
             final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
                 (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
-            verdict == PartVerdict::Accepted ==> final(self).buried(*old(self), StreamId { origin, scope: part.header.scope }, *part),
+            verdict == PartVerdict::Accepted ==> final(self).buried(*old(self), StreamId { origin, scope: part.header.scope }, *part, now),
     ))]
     fn receive_inner(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
         #[cfg(verus_only)]
@@ -1355,12 +1456,12 @@ impl CapPartReceiver {
                 #[cfg(verus_only)]
                 proof! {
                     assert(start.grown(begun, stream, version));
-                    applied_none(start.streams@[stream], records@, stream.scope, version, start.interest);
+                    applied_none(start.streams@[stream], records@, stream.scope, version, expiry, start.interest);
                 }
                 #[cfg_attr(verus_only, verus_spec(it =>
                         invariant
                             it.seq().unref() =~= records@, self.interest == start.interest, stream.scope == header.scope,
-                            applied_all(self.streams@[stream], start.streams@[stream], records@, it.index() as int, stream.scope, version, start.interest),
+                            applied_all(self.streams@[stream], start.streams@[stream], records@, it.index() as int, stream.scope, version, expiry, start.interest),
                             self.sound(), self.moved(start, stream, version), version == (header.era, header.revision),
                             start.streams@.contains_key(stream), start.streams@[stream].era == header.era,
                 ))]
@@ -1374,7 +1475,7 @@ impl CapPartReceiver {
                         let n = it.index() as int;
                         assert(*record == records@[n]) by { assert(it.seq().unref()[n] == *it.seq()[n]); }
                         assert(before.streams@.contains_key(stream));
-                        applied_next(self.streams@[stream], before.streams@[stream], start.streams@[stream], records@, n, stream.scope, version, start.interest);
+                        applied_next(self.streams@[stream], before.streams@[stream], start.streams@[stream], records@, n, stream.scope, version, expiry, start.interest);
                     }
                 }
                 #[cfg(verus_only)]
@@ -1384,14 +1485,14 @@ impl CapPartReceiver {
                     assert(start.interest == old(self).interest);
                     assert forall|k: EntryKey| #[trigger] part.removes(k, old(self).interest)
                         && !(old(self).streams@.contains_key(stream) && old(self).streams@[stream].holds_at(k, version))
-                        implies self.streams@[stream].recalls(k, version) by {
+                        implies self.streams@[stream].recalls(k, version, expiry as int) by {
                         assert(!begun.streams@[stream].holds_at(k, version));
                         assert(start.streams@[stream].entries@ == begun.streams@[stream].entries@);
                         assert(!start.streams@[stream].holds_at(k, version));
                         let i = choose|i: int| 0 <= i < records@.len() && #[trigger] is_removal(records@[i], header.scope, k, old(self).interest);
                         assert(records@[i].body is None && key_in(records@[i], stream.scope) == k);
                     }
-                    assert(self.buried(*old(self), stream, *part));
+                    assert(self.buried(*old(self), stream, *part, now));
                 }
             }
             PartPayload::Slice { framing, data } => {
@@ -1418,7 +1519,7 @@ impl CapPartReceiver {
         proof! {
             assert(applied.sound());
             assert(applied.grown(begun, stream, version));
-            assert(applied.buried(*old(self), stream, *part));
+            assert(applied.buried(*old(self), stream, *part, now));
         }
         self.update_completeness(stream);
         #[cfg(verus_only)]
@@ -1643,7 +1744,7 @@ impl CapPartReceiver {
         requires old(self).sound(), old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era,
         ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials_from(*old(self)),
             old(self).streams@.contains_key(stream)
-                ==> applied(final(self).streams@[stream], old(self).streams@[stream], *record, stream.scope, (era, revision), old(self).interest),
+                ==> applied(final(self).streams@[stream], old(self).streams@[stream], *record, stream.scope, (era, revision), expiry, old(self).interest),
     ))]
     fn apply_record(
         &mut self,
@@ -1668,11 +1769,20 @@ impl CapPartReceiver {
         #[cfg(verus_only)]
         proof_decl! { let ghost was = *state; }
         if state.is_stale(&key, version) {
+            // Old news. But a removal still has to keep older records out
+            // until it expires, and what made it old news may expire before.
+            if record.body.is_none() && !state.is_known(&key, version, expiry) {
+                state.remember(key, version, expiry, &self.profile);
+            }
             #[cfg(verus_only)]
-            proof! { if !was.holds_at(key, version) { was.old_news(key, version); } }
+            proof! { state.old_news(was, key, version, expiry, record.body is None, self.profile); }
             bump(&mut self.counters.records_stale);
             return;
         }
+        // What is known of the key until later than this record expires stays
+        // known until then.
+        let known_until = state.known_until(&key);
+        let lasting = expiry.max(known_until);
         // A newer record of a key this receiver refused, or knows to be
         // removed, supersedes that (it is remembered again below if it does
         // not fit either).
@@ -1689,18 +1799,9 @@ impl CapPartReceiver {
             // on its way.
             None if at_cap => {
                 bump(&mut self.counters.records_over_stream_budget);
-                if state.may_remember(&self.profile) {
-                    let removal = Tombstone {
-                        era,
-                        revision,
-                        expiry,
-                    };
-                    state.removed_unheld.insert(key, removal);
-                } else {
-                    state.refused_overflow = Some(era);
-                }
+                state.remember(key, version, lasting, &self.profile);
                 #[cfg(verus_only)]
-                proof! { state.record_keeps(was, key, version); }
+                proof! { state.record_keeps(was, key, version, lasting); }
             }
             None => {
                 state.tombstones.insert(
@@ -1708,7 +1809,7 @@ impl CapPartReceiver {
                     Tombstone {
                         era,
                         revision,
-                        expiry,
+                        expiry: lasting,
                     },
                 );
                 if let Some(entry) = state.remove_entry(&key) {
@@ -1723,7 +1824,7 @@ impl CapPartReceiver {
                 proof! {
                     assert(state.maps_ok()); assert(state.held_bytes == total(state.entries@)); assert(state.held_bytes <= self.profile.max_stream_bytes);
                     assert(state.entries@.len() + state.tombstones@.len() <= self.profile.max_entries_per_stream);
-                    state.record_keeps(was, key, version);
+                    state.record_keeps(was, key, version, lasting);
                 }
             }
             Some(body) => {
@@ -1750,9 +1851,9 @@ impl CapPartReceiver {
                     proof_decl! { let ghost mid = *self; }
                     #[cfg(verus_only)]
                     proof! { assert(mid.took(*old(self), stream, version)); }
-                    self.refuse_record(stream, key, (era, revision, expiry));
+                    self.refuse_record(stream, key, (era, revision, lasting));
                     #[cfg(verus_only)]
-                    proof! { self.took_took(mid, *old(self), stream, version); self.streams@[stream].record_keeps(was, key, version); }
+                    proof! { self.took_took(mid, *old(self), stream, version); self.streams@[stream].record_keeps(was, key, version, lasting); }
                     return;
                 }
                 let entry = Entry {
@@ -1764,11 +1865,14 @@ impl CapPartReceiver {
                     expiry,
                 };
                 let replaced = state.insert_entry(key, entry.clone());
+                if known_until > expiry {
+                    state.remember(key, version, known_until, &self.profile);
+                }
                 #[cfg(verus_only)]
                 proof! {
                     assert(state.maps_ok()); assert(state.held_bytes == total(state.entries@)); assert(state.held_bytes <= self.profile.max_stream_bytes);
                     assert(state.entries@.len() + state.tombstones@.len() <= self.profile.max_entries_per_stream);
-                    state.record_keeps(was, key, version);
+                    state.record_keeps(was, key, version, lasting);
                 }
                 self.events.push(ReceiverEvent::EntryUpserted {
                     stream,
@@ -1815,17 +1919,14 @@ impl CapPartReceiver {
                 && data
                     .first()
                     .is_some_and(|kind: &u8| self.interest.contains(EntryKind(*kind)));
-            let fresh = self.streams.get(&stream).is_some_and(
-                #[cfg_attr(verus_only, verus_spec(r: bool =>
-                        requires state.maps_ok(),
-                        ensures r == !state.stale(key, version),
-                    ))]
-                |state: &StreamState| !state.is_stale(&key, version),
-            );
-            if wanted && fresh {
-                self.refuse_record(stream, key, (era, revision, expiry));
+            let Some(state) = self.streams.get(&stream) else {
+                return;
+            };
+            if wanted && !state.is_stale(&key, version) {
+                let lasting = expiry.max(state.known_until(&key));
+                self.refuse_record(stream, key, (era, revision, lasting));
                 #[cfg(verus_only)]
-                proof! { self.streams@[stream].record_keeps(old(self).streams@[stream], key, version); }
+                proof! { self.streams@[stream].record_keeps(old(self).streams@[stream], key, version, lasting); }
             }
             return;
         }
@@ -1974,7 +2075,7 @@ impl CapPartReceiver {
         ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials == old(self).partials,
             old(self).streams@.contains_key(stream) ==> {
                 &&& final(self).streams@[stream].but_for(old(self).streams@[stream], key)
-                &&& final(self).streams@[stream].noted(key, (era, revision)) &&& !final(self).streams@[stream].holds(key)
+                &&& final(self).streams@[stream].noted(key, (era, revision), expiry) &&& !final(self).streams@[stream].holds(key)
             },
     ))]
     fn refuse_record(
