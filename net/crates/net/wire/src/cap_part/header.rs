@@ -23,6 +23,9 @@
 //! and checks the layout; it never signs or verifies (it has no Ed25519
 //! dependency) — the caller does both.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use super::record::{decode_records, EntryKey, EntryRecord, PackedPart};
 use super::{
     PartError, FLAG_REFRESH, FLAG_SLICE, MAX_PART_BYTES, MAX_PART_PAYLOAD, MAX_SLICE_DATA,
@@ -34,6 +37,7 @@ use super::{
 /// The flags are not a field here: they follow from what the part
 /// carries ([`PartPayload`]), so a header cannot disagree with its
 /// payload.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PartHeader {
     /// Hops this part has travelled. Bumped by forwarders; outside the
@@ -65,6 +69,7 @@ pub struct PartHeader {
 /// is sliced only when it does not fit one part's payload. So every
 /// slice can be checked on its own against its framing, and its offset
 /// in the record is `slice_index × MAX_SLICE_DATA`.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SliceFraming {
     /// The key of the entry this slice belongs to.
@@ -78,10 +83,12 @@ pub struct SliceFraming {
     pub entry_len: u32,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl SliceFraming {
     /// The number of slices a record of `entry_len` bytes takes, or
     /// `None` when it is not sliced (it fits one part) or needs more
     /// than `u16::MAX` slices.
+    #[cfg_attr(verus_only, verus_spec())]
     pub fn slice_count_for(entry_len: usize) -> Option<u16> {
         if entry_len <= MAX_PART_PAYLOAD {
             return None;
@@ -90,11 +97,15 @@ impl SliceFraming {
     }
 
     /// The byte offset of this slice in the record.
+    #[cfg_attr(verus_only, verus_spec())]
     pub fn offset(&self) -> usize {
+        #[cfg(verus_only)]
+        proof! { assert(MAX_SLICE_DATA == 1_007) by (compute); }
         usize::from(self.slice_index) * MAX_SLICE_DATA
     }
 
     /// The bytes this slice must carry.
+    #[cfg_attr(verus_only, verus_spec())]
     pub fn data_len(&self) -> usize {
         let entry_len = self.entry_len as usize;
         entry_len.saturating_sub(self.offset()).min(MAX_SLICE_DATA)
@@ -102,6 +113,7 @@ impl SliceFraming {
 
     /// Check the framing on its own: the index is in range, the count is
     /// the canonical one for `entry_len`.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r is Ok ==> self.slice_index < self.slice_count))]
     pub fn validate(&self) -> Result<(), PartError> {
         if self.slice_index >= self.slice_count {
             return Err(PartError::SliceIndexOutOfRange);
@@ -112,6 +124,7 @@ impl SliceFraming {
         }
     }
 
+    #[cfg_attr(verus_only, verifier::external)]
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.entry_key.0);
         out.extend_from_slice(&self.slice_index.to_le_bytes());
@@ -119,6 +132,7 @@ impl SliceFraming {
         out.extend_from_slice(&self.entry_len.to_le_bytes());
     }
 
+    #[cfg_attr(verus_only, verus_spec())]
     fn read(bytes: &[u8; SLICE_FRAMING_SIZE]) -> Self {
         let mut key = [0u8; 8];
         key.copy_from_slice(&bytes[0..8]);
@@ -132,6 +146,7 @@ impl SliceFraming {
 }
 
 /// What a part carries.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartPayload<'a> {
     /// Whole entry records (an unsliced part): at least one.
@@ -164,15 +179,23 @@ impl PartPayload<'_> {
 /// Decoding checks the layout only. The caller verifies
 /// [`Self::signature`] over [`Self::signing_message`] with the key in
 /// `header.entity_id` before trusting anything in it.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part<'a> {
     /// The header.
     pub header: PartHeader,
     /// What the part carries.
     pub payload: PartPayload<'a>,
+    #[cfg(not(verus_only))]
     bytes: &'a [u8],
+    // Verus lets a public contract name the fields of a type only if all of
+    // them are public.
+    #[cfg(verus_only)]
+    #[allow(missing_docs)]
+    pub bytes: &'a [u8],
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl<'a> Part<'a> {
     /// Decode one part.
     ///
@@ -183,6 +206,10 @@ impl<'a> Part<'a> {
     /// framing is inconsistent or whose data length disagrees with it,
     /// an unsliced part with no records, a record that straddles the
     /// end of the payload.
+    ///
+    /// THEOREM. A part this accepts has its part number and its slice index in
+    /// range, which `CapPartReceiver::receive` requires. This does not panic.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r is Ok ==> r->Ok_0.in_range()))]
     pub fn decode(bytes: &'a [u8]) -> Result<Self, PartError> {
         if bytes.len() > MAX_PART_BYTES {
             return Err(PartError::PartTooLarge(bytes.len()));
@@ -235,32 +262,39 @@ impl<'a> Part<'a> {
     }
 
     /// The flags byte.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn flags(&self) -> u8 {
         self.payload.flags()
     }
 
     /// Whether this is a refresh part.
+    #[cfg_attr(verus_only, verifier::external_body)]
+    #[cfg_attr(verus_only, verus_spec())]
     pub fn is_refresh(&self) -> bool {
         matches!(self.payload, PartPayload::Refresh)
     }
 
     /// The datagram bytes this part was decoded from.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn bytes(&self) -> &'a [u8] {
         self.bytes
     }
 
     /// The signed bytes: `part[1 .. end−64]`.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn signed_region(&self) -> &'a [u8] {
         &self.bytes[1..self.bytes.len() - PART_SIGNATURE_SIZE]
     }
 
     /// The message the signature is over:
     /// `"net.cap.part.v1" ‖ part[1 .. end−64]`.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn signing_message(&self) -> Vec<u8> {
         signing_message_for(self.signed_region())
     }
 
     /// The 64-byte Ed25519 signature.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn signature(&self) -> [u8; PART_SIGNATURE_SIZE] {
         let mut signature = [0u8; PART_SIGNATURE_SIZE];
         signature.copy_from_slice(&self.bytes[self.bytes.len() - PART_SIGNATURE_SIZE..]);
@@ -275,6 +309,8 @@ fn signing_message_for(region: &[u8]) -> Vec<u8> {
     message
 }
 
+#[cfg_attr(verus_only, verifier::external_body)]
+#[cfg_attr(verus_only, verus_spec())]
 fn read_header(bytes: &[u8]) -> PartHeader {
     let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
     let u32_at =

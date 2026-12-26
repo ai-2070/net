@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Break the code or a theorem in one known way at a time: `cargo nocap check` has to refuse each.
+#   proof/mutants.sh [NAME...]
+# Run from anywhere, with cargo-nocap installed and NOCAP_VERUS_DIR set. Works on copies.
+set -euo pipefail
+wire=$(cd "$(dirname "$0")/.." && pwd)
+WORK=${WORK:-$(mktemp -d)}
+JOBS=${JOBS:-3}
+
+# name | file | sed expression
+mutations() {
+  cat <<'LIST'
+stale-records-apply|receiver|s/if state.is_stale(&key, version) {/if false {/
+stale-off-by-one|receiver||(e.era, e.revision) >= version,|(e.era, e.revision) > version,|
+removal-not-remembered|receiver|/|| knows(&self.removed_unheld, key, version)/d
+remembered-without-bound|receiver|s/if state.refused.contains_key(&key) || state.may_remember(&self.profile) {/if true {/
+bytes-not-counted|receiver|s/self.held_bytes -= old.body.len();/{}/
+no-byte-cap|receiver|s/if over_count || over_bytes {/if over_count {/
+wrong-version|receiver|s/^                    revision,$/                    revision: 0,/
+no-fence|receiver|s/if !lapsed {/if false {/
+lapse-ignores-entries|receiver|s/&& entries.all(/\&\& true || entries.all(/
+older-era-ignored|receiver|s/if header.era < era => {/if header.era + 1 < era => {/
+older-era-keeps-entries|receiver|s/^        if lower {/        if false {/
+sweep-takes-current-era|receiver|s/| x.1.era < era,$/| x.1.era <= era,/
+sweep-not-recorded|receiver|s/state.swept = true;/state.swept = false;/
+part-counted-twice|receiver|s/(1 << (i % 64)) == 0 {/(1 << (i % 64)) != 1 {/
+evicted-partials-stay|receiver|/fn evict_stream/,/fn start_era/s/^            self.remove_partial(id);/            {}/
+slices-of-any-count|receiver|s/if p.slice_count != framing.slice_count/if false/
+tick-drops-stream-in-use|receiver|s/&& !self.partials.keys().any(/\&\& self.partials.keys().any(/
+forgotten-partials-stay|receiver|/fn forget_origin/,$s/^            self.remove_partial(id);/            {}/
+part-number-unchecked|header|s/ || header.part_number >= header.part_count//
+slice-index-unchecked|header|s/if self.slice_index >= self.slice_count/if false/
+theorem-without-lapse|fencing|s/==> !(#.trigger. calls.i.).reopens(states.i., s)$/==> (#[trigger] calls[i]) == calls[i]/
+theorem-too-strong|fencing|s/version_of(k).0 >= b.streams/version_of(k).0 > b.streams/
+LIST
+}
+
+# run JOB: every JOBS-th mutant, one after another, sharing one build of Verus's library
+run() {
+  local job=$1 dir=$WORK/$1 n=0 bad=0 name file edit code; shift
+  while IFS= read -r line; do
+    name=${line%%|*}; line=${line#*|}; file=${line%%|*}; edit=${line#*|}
+    [ $# -eq 0 ] || [[ " $* " == *" $name "* ]] || continue
+    n=$((n + 1)); [ $((n % JOBS)) -eq "$job" ] || continue
+    rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/src" "$dir/proof"
+    cp -r "$wire/src/cap_part" "$dir/src/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
+    case $file in fencing) file=$dir/proof/src/fencing.rs ;; *) file=$dir/src/cap_part/$file.rs ;; esac
+    cp "$file" "$dir/before"
+    case $edit in '|'*) edit="s$edit" ;; esac
+    sed -i "$edit" "$file"
+    if cmp -s "$file" "$dir/before"; then echo "NOT APPLIED  $name"; bad=1; continue; fi
+    code=0
+    (cd "$dir/proof" && CARGO_TARGET_DIR=$dir/target cargo nocap check --locked) > "$dir/$name.log" 2>&1 || code=$?
+    # It has to be read, and refused.
+    if [ $code -eq 1 ] && grep -q '^not proved' "$dir/$name.log" && ! grep -qE '^(proved|not read)' "$dir/$name.log"; then
+      echo "caught       $name"
+    else
+      echo "MISSED       $name (exit $code)"; grep -A6 '^error' "$dir/$name.log" | head -20; bad=1
+    fi
+  done < <(mutations)
+  return $bad
+}
+
+pids=() bad=0
+for ((job = 0; job < JOBS; job++)); do run "$job" "$@" & pids+=($!); done
+for pid in "${pids[@]}"; do wait "$pid" || bad=1; done
+exit $bad

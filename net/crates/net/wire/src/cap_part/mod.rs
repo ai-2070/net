@@ -54,6 +54,9 @@ pub use repair::{
     NotHeld, PartRange, RepairMessage, RevisionId, Want, REPAIR_TAG_NOT_HELD, REPAIR_TAG_WANT,
 };
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use crate::protocol::{EventFrame, HEADER_SIZE, TAG_SIZE};
 
 /// The public announce stream's scope (§2): every bare `0x0C05` part.
@@ -77,41 +80,53 @@ pub const SUBPROTOCOL_CAPABILITY_REPAIR: u16 = 0x0C06;
 /// The largest datagram that carries one part (decision 8): the IPv6
 /// minimum MTU of 1,280 less 48 bytes of IP and UDP headers, so no
 /// part ever depends on IP fragmentation.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PART_DATAGRAM: usize = 1_232;
 
 /// The largest part: [`MAX_PART_DATAGRAM`] less the Net header, the
 /// AEAD tag and the event-length prefix the part rides in.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PART_BYTES: usize = MAX_PART_DATAGRAM - HEADER_SIZE - TAG_SIZE - EventFrame::LEN_SIZE;
 
 /// The part format this module reads and writes.
+#[cfg_attr(verus_only, verus_verify)]
 pub const PART_FORMAT_V1: u8 = 0x01;
 
 /// Flag: the part carries one slice of a multi-part entry.
+#[cfg_attr(verus_only, verus_verify)]
 pub const FLAG_SLICE: u8 = 0x01;
 
 /// Flag: the part is a refresh — no entries, a keep-alive (§5).
+#[cfg_attr(verus_only, verus_verify)]
 pub const FLAG_REFRESH: u8 = 0x02;
 
 /// The fixed header, `hop_count` included.
+#[cfg_attr(verus_only, verus_verify)]
 pub const PART_HEADER_SIZE: usize = 57;
 
 /// The slice framing a SLICE part adds after the header.
+#[cfg_attr(verus_only, verus_verify)]
 pub const SLICE_FRAMING_SIZE: usize = 16;
 
 /// The Ed25519 signature that ends every part.
+#[cfg_attr(verus_only, verus_verify)]
 pub const PART_SIGNATURE_SIZE: usize = 64;
 
 /// Fixed cost of a part: header and signature (121 bytes; also the
 /// whole size of a refresh part).
+#[cfg_attr(verus_only, verus_verify)]
 pub const PART_OVERHEAD: usize = PART_HEADER_SIZE + PART_SIGNATURE_SIZE;
 
 /// Fixed cost of a slice part (137 bytes).
+#[cfg_attr(verus_only, verus_verify)]
 pub const SLICE_PART_OVERHEAD: usize = PART_OVERHEAD + SLICE_FRAMING_SIZE;
 
 /// The most record bytes an unsliced part carries.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PART_PAYLOAD: usize = MAX_PART_BYTES - PART_OVERHEAD;
 
 /// The bytes of a record every slice but the last carries.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_SLICE_DATA: usize = MAX_PART_BYTES - SLICE_PART_OVERHEAD;
 
 /// The domain string the part signature is computed under:
@@ -138,6 +153,7 @@ const _: () = assert!(PART_OVERHEAD == 121);
 const _: () = assert!(SLICE_PART_OVERHEAD == 137);
 
 /// Why a part or a record was refused.
+#[cfg_attr(verus_only, verus_verify(external_derive))]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PartError {
     /// Shorter than its header, framing and signature.

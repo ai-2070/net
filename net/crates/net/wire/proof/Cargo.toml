@@ -1,0 +1,24 @@
+# Proofs about `src/cap_part`, checked by Verus. See README.md.
+#
+# A package and a workspace of its own: nothing in Net depends on it, it is never published, and
+# `net-mesh-wire` gains no dependency from it. It compiles the same source files.
+[package]
+name = "net-mesh-wire-proof"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+blake2 = "0.11"
+bytes = "1"
+thiserror = "2"
+# The library of the Verus release that CI pins: the two move together.
+vstd = "=0.0.0-2026-12-20-0236"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(nocap_canary)", "cfg(nocap_run, values(any()))"] }

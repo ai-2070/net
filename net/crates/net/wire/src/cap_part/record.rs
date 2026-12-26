@@ -13,6 +13,8 @@
 //! kinds they use.
 
 use blake2::{Blake2s256, Digest};
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 use super::{
     PartError, MAX_PART_PAYLOAD, MAX_SLICE_DATA, RECORD_FIXED_SIZE, RECORD_FLAG_TOMBSTONE,
@@ -24,6 +26,7 @@ use super::{
 /// this build does not know still decodes, still forms an entry key,
 /// and is skipped by a receiver that has no interest in it (rule 7).
 /// Refusing it would make every new kind a hard break.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EntryKind(pub u8);
 
@@ -84,6 +87,7 @@ pub const ENTRY_KEY_DOMAIN: &[u8] = b"net.cap.entry.v1";
 /// multi-part entry can say which entry it belongs to, and a receiver
 /// can key its store on it. After reassembly a receiver recomputes it
 /// from the record and drops the entry on a mismatch.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EntryKey(pub [u8; 8]);
 
@@ -112,6 +116,7 @@ impl EntryKey {
 ///
 /// `body` is `None` for a tombstone, which removes the entry as of
 /// the revision that carries it.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryRecord<'a> {
     /// The entry's kind.
@@ -123,8 +128,10 @@ pub struct EntryRecord<'a> {
     pub body: Option<&'a [u8]>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl<'a> EntryRecord<'a> {
     /// An upsert: entry `(kind, id)` now has `body`.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn upsert(kind: EntryKind, id: &'a str, body: &'a [u8]) -> Self {
         Self {
             kind,
@@ -134,6 +141,7 @@ impl<'a> EntryRecord<'a> {
     }
 
     /// A tombstone: entry `(kind, id)` is gone as of this revision.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn tombstone(kind: EntryKind, id: &'a str) -> Self {
         Self {
             kind,
@@ -143,16 +151,20 @@ impl<'a> EntryRecord<'a> {
     }
 
     /// Whether this record removes its entry.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn is_tombstone(&self) -> bool {
         self.body.is_none()
     }
 
     /// The entry key of this record under `scope`.
+    #[cfg_attr(verus_only, verifier::external_body)]
+    #[cfg_attr(verus_only, verus_spec())]
     pub fn entry_key(&self, scope: u16) -> EntryKey {
         EntryKey::derive(scope, self.kind, self.id)
     }
 
     /// The encoded size of this record.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn encoded_len(&self) -> usize {
         RECORD_FIXED_SIZE + self.id.len() + self.body.map_or(0, <[u8]>::len)
     }
@@ -162,6 +174,7 @@ impl<'a> EntryRecord<'a> {
     /// Refused when the id is over [`MAX_ENTRY_ID_LEN`](super::MAX_ENTRY_ID_LEN) bytes, the body
     /// is empty (an upsert always carries a JSON object), or the body
     /// does not fit a `u32` length. `out` is unchanged on refusal.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), PartError> {
         let id_len = u8::try_from(self.id.len()).map_err(|_| PartError::IdTooLong)?;
         let body = self.body.unwrap_or_default();
@@ -185,6 +198,7 @@ impl<'a> EntryRecord<'a> {
     }
 
     /// The encoded record.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn to_bytes(&self) -> Result<Vec<u8>, PartError> {
         let mut out = Vec::with_capacity(self.encoded_len());
         self.encode_into(&mut out)?;
@@ -197,6 +211,7 @@ impl<'a> EntryRecord<'a> {
     /// A record whose declared length runs past the end of `bytes` is
     /// refused as [`PartError::RecordStraddles`]: a part never carries
     /// part of a record (rule 1).
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn decode_prefix(bytes: &'a [u8]) -> Result<(Self, usize), PartError> {
         let [kind, rflags, id_len, rest @ ..] = bytes else {
             return Err(PartError::RecordStraddles);
@@ -239,6 +254,8 @@ impl<'a> EntryRecord<'a> {
 
     /// Decode `bytes` as exactly one record: the reassembled bytes of a
     /// multi-part entry. Trailing bytes are refused.
+    #[cfg_attr(verus_only, verifier::external_body)]
+    #[cfg_attr(verus_only, verus_spec())]
     pub fn decode_exact(bytes: &'a [u8]) -> Result<Self, PartError> {
         let (record, used) = Self::decode_prefix(bytes)?;
         if used != bytes.len() {
@@ -250,6 +267,8 @@ impl<'a> EntryRecord<'a> {
 
 /// Decode an unsliced part's payload: one or more whole records,
 /// back to back, filling it exactly.
+#[cfg_attr(verus_only, verifier::external_body)]
+#[cfg_attr(verus_only, verus_spec())]
 pub fn decode_records(mut payload: &[u8]) -> Result<Vec<EntryRecord<'_>>, PartError> {
     if payload.is_empty() {
         return Err(PartError::EmptyPayload);
