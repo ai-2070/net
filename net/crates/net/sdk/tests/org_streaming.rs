@@ -35,12 +35,14 @@ use bytes::Bytes;
 use futures::StreamExt;
 use net::adapter::net::behavior::org::OrgRevocationBundle;
 use net::adapter::net::behavior::org_admission::Admitted;
+use net::adapter::net::behavior::org_grant_revocation::{OrgGrantRevocationBundle, RevokedGrant};
 use net::adapter::net::behavior::CapabilitySet;
 use net::adapter::net::cortex::{
     RequestStream, RpcClientStreamingHandler, RpcContext, RpcDuplexHandler, RpcHandlerError,
     RpcResponsePayload, RpcResponseSink, RpcStatus, RpcStreamingContext, RpcStreamingHandler,
 };
 use net::adapter::net::identity::EntityId;
+use net::adapter::net::mesh_rpc::{CallOptions, OrgProofIntent, RpcError};
 use net::adapter::net::org_admission_gate::OrgProviderPolicy;
 use net::adapter::net::{ChannelConfigRegistry, MeshNode, MeshNodeConfig};
 use net_sdk::identity::Identity;
@@ -2352,4 +2354,285 @@ async fn call_client_stream_bytes_deadline_reaches_a_typed_terminal() {
 
     let _ = std::fs::remove_dir_all(&p_dir);
     let _ = std::fs::remove_dir_all(&c_dir);
+}
+
+// ---------------------------------------------------------------------------
+// A service for both our own members and partners (`SameOrgOrGranted`): whom it
+// refuses, and that ending one kind of caller's access leaves the other's.
+// ---------------------------------------------------------------------------
+
+/// A provider and a member of organization B, and a partner in A that holds a
+/// grant for `service`.
+struct Mixed {
+    provider: Mesh,
+    member: (Mesh, Identity),
+    partner: (Mesh, Identity),
+    grant: OrgCapabilityGrant,
+    secret: OrgAudienceSecret,
+    dirs: Vec<std::path::PathBuf>,
+}
+
+impl Mixed {
+    async fn new(tag: &str, service: &str) -> Self {
+        let (a, b) = (org_a(), org_b());
+        let (provider, _, p_dir) = fast_mesh(&format!("{tag}-provider"), &b, None).await;
+        let authority = provider.node().node_authority().expect("authority");
+        let (member, m_identity, m_dir) =
+            fast_mesh(&format!("{tag}-member"), &b, Some(&authority.audience)).await;
+        let (partner, a_identity, a_dir) = fast_mesh(&format!("{tag}-partner"), &a, None).await;
+        // Both before the provider starts, which is when it can `accept`.
+        for caller in [&member, &partner] {
+            let (node, id) = (provider.node().clone(), caller.node_id());
+            let accept = tokio::spawn(async move { node.accept(id).await });
+            let address = provider.local_addr().to_string();
+            caller
+                .connect(&address, provider.public_key(), provider.node_id())
+                .await
+                .expect("connect");
+            accept.await.expect("accept task").expect("accept");
+        }
+        for mesh in [&provider, &member, &partner] {
+            mesh.start().expect("mesh start");
+            let announced = mesh.node().announce_capabilities(CapabilitySet::new());
+            announced.await.expect("announce");
+        }
+        wait_for_pins(&member, &provider).await;
+        wait_for_pins(&partner, &provider).await;
+
+        let capability = cap(&format!("nrpc:{service}"));
+        let (grant, secret) = discover_grant(&b, a.org_id(), capability, 3600);
+        let copy = OrgAudienceSecret::decode_config(&secret.encode_config()).expect("copy secret");
+        provider
+            .node()
+            .install_provider_grant_audience(grant.clone(), copy)
+            .expect("provider audience");
+        Self {
+            provider,
+            member: (member, m_identity),
+            partner: (partner, a_identity),
+            grant,
+            secret,
+            dirs: vec![p_dir, m_dir, a_dir],
+        }
+    }
+
+    /// End the member's membership.
+    fn revoke_member(&self) {
+        let member = self.member.1.entity_id().clone();
+        let floors = std::collections::BTreeMap::from([(member, 2u32)]);
+        let bundle = OrgRevocationBundle::try_issue(&org_b(), &floors).expect("bundle");
+        let store = self.provider.node().org_revocation_store().expect("store");
+        store.apply_bundle(&bundle).expect("apply");
+    }
+
+    /// Withdraw the partner's grant.
+    fn revoke_grant(&self) {
+        let revoked = [RevokedGrant::capability(&self.grant)];
+        let bundle = OrgGrantRevocationBundle::try_issue(&org_b(), revoked).expect("bundle");
+        let store = self.provider.node().org_revocation_store().expect("store");
+        store.apply_grant_revocations(&bundle).expect("apply");
+    }
+
+    /// What `caller`, acting for `org`, signs to call `service` with `grant`.
+    fn intent(
+        &self,
+        caller: &Identity,
+        org: &OrgKeypair,
+        grant: Option<&OrgCapabilityGrant>,
+        service: &str,
+    ) -> OrgProofIntent {
+        let (membership, dispatcher) = belonging(org, caller.entity_id());
+        OrgProofIntent {
+            caller: caller.keypair().clone(),
+            membership,
+            dispatcher,
+            capability_grant: grant.cloned(),
+            acting_org: org.org_id(),
+            provider_owner_org: org_b().org_id(),
+            provider: self.provider.node().entity_id().clone(),
+            capability: cap(&format!("nrpc:{service}")),
+            proof_ttl_secs: 30,
+        }
+    }
+
+    fn clean_up(self) {
+        for dir in self.dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Call without the facade, which would not send what it knows to be refused.
+/// `padding` decides whether the request is refused on its headers alone.
+async fn call_with(
+    from: &Mesh,
+    to: &Mesh,
+    service: &str,
+    intent: OrgProofIntent,
+    padding: usize,
+) -> Result<(), RpcError> {
+    let options = CallOptions {
+        org_proof_intent: Some(intent),
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(10)),
+        ..CallOptions::default()
+    };
+    let mut body = br#"{"n":1}"#.to_vec();
+    body.resize(body.len() + padding, b' ');
+    let call = from
+        .node()
+        .call(to.node_id(), service, body.into(), options);
+    call.await.map(|_| ())
+}
+
+fn is_denied(outcome: &Result<(), RpcError>) -> bool {
+    matches!(outcome, Err(RpcError::ServerError { status, .. })
+        if *status == RpcStatus::AdmissionDenied.to_wire())
+}
+
+/// Neither a stranger, nor a partner whose grant is for something else, nor
+/// one of ours who borrows a partner's grant is served, whether the request is
+/// refused on its headers or as a whole. Once a member's or a partner's access
+/// is revoked it is refused too, and the other kind is still served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mixed_service_refuses_whoever_is_neither_member_nor_partner() {
+    let service = "mixed.read";
+    let fx = Mixed::new("mixed-refuse", service).await;
+    let (member, m_identity) = &fx.member;
+    let (partner, a_identity) = &fx.partner;
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_h = ran.clone();
+    let _serve = fx
+        .provider
+        .serve_org(
+            service,
+            OrgAccess::SameOrgOrGranted,
+            move |_: OrgCaller, ping: Ping| {
+                ran_h.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(ping) }
+            },
+        )
+        .expect("serve");
+    let (a, b) = (org_a(), org_b());
+    let elsewhere = discover_grant(&b, a.org_id(), cap("nrpc:mixed.write"), 3600).0;
+    let own = || fx.intent(m_identity, &b, None, service);
+    let granted = || fx.intent(a_identity, &a, Some(&fx.grant), service);
+
+    for padding in [0, 40_000] {
+        let before = ran.load(Ordering::SeqCst);
+        for (what, from, intent) in [
+            (
+                "no grant",
+                partner,
+                fx.intent(a_identity, &a, None, service),
+            ),
+            (
+                "a grant for another service",
+                partner,
+                fx.intent(a_identity, &a, Some(&elsewhere), service),
+            ),
+            (
+                "a member with a partner's grant",
+                member,
+                fx.intent(m_identity, &b, Some(&fx.grant), service),
+            ),
+        ] {
+            let outcome = call_with(from, &fx.provider, service, intent, padding).await;
+            assert!(is_denied(&outcome), "{what}, {padding}: {outcome:?}");
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), before, "none of them ran");
+        for (from, intent) in [(member, own()), (partner, granted())] {
+            let outcome = call_with(from, &fx.provider, service, intent, padding).await;
+            outcome.expect("both kinds are served");
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), before + 2);
+    }
+
+    fx.revoke_member();
+    for padding in [0, 40_000] {
+        let outcome = call_with(member, &fx.provider, service, own(), padding).await;
+        assert!(is_denied(&outcome), "a former member: {outcome:?}");
+        let outcome = call_with(partner, &fx.provider, service, granted(), padding).await;
+        outcome.expect("the partner is still served");
+    }
+    fx.revoke_grant();
+    for padding in [0, 40_000] {
+        let outcome = call_with(partner, &fx.provider, service, granted(), padding).await;
+        assert!(is_denied(&outcome), "a former partner: {outcome:?}");
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 6);
+    fx.clean_up();
+}
+
+/// Revoking one kind of caller ends its streams on a mixed service at once,
+/// and leaves the other kind's running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_one_kind_of_caller_leaves_the_others_stream() {
+    for member_first in [true, false] {
+        let service = "mixed.watch";
+        let fx = Mixed::new(&format!("mixed-revoke-{member_first}"), service).await;
+        let served_by = fx.provider.node_id();
+        let _serve = fx
+            .provider
+            .serve_org_streaming(
+                service,
+                OrgAccess::SameOrgOrGranted,
+                move |_: OrgCaller, _: Ping, sink: ResponseSinkTyped<Item>| async move {
+                    for n in 0.. {
+                        sink.send(&Item { n, served_by })?;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("serve");
+        let secret =
+            OrgAudienceSecret::decode_config(&fx.secret.encode_config()).expect("copy secret");
+        let grant = (fx.grant.clone(), secret);
+        let ours = caller_credentials(&org_b(), &fx.member.1, None);
+        let theirs = caller_credentials(&org_a(), &fx.partner.1, Some(grant));
+        let ours = fx.member.0.org(ours).expect("bind");
+        let theirs = fx.partner.0.org(theirs).expect("bind");
+        let capability = cap(&format!("nrpc:{service}"));
+        let id = [fx.grant.grant_id];
+        assert!(converge(&fx.provider, &fx.member.0, &capability, &[], 1).await);
+        assert!(converge(&fx.provider, &fx.partner.0, &capability, &id, 1).await);
+
+        let mut streams = Vec::new();
+        for org in [&ours, &theirs] {
+            let stream = org.call_streaming::<Ping, Item>(service, &Ping { n: 1 });
+            let mut stream = stream.await.expect("admitted");
+            stream.next().await.expect("item").expect("live");
+            streams.push(stream);
+        }
+        if member_first {
+            fx.revoke_member();
+        } else {
+            fx.revoke_grant();
+            streams.reverse();
+        }
+        let [revoked, kept] = &mut streams[..] else {
+            panic!("two streams");
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Err(end) = revoked.next().await.expect("a reason before the end") {
+                    return end;
+                }
+            }
+        });
+        let ended = ended.await.expect("the revoked caller's stream ends");
+        assert!(
+            matches!(
+                ended,
+                OrgSdkError::AdmissionDenied(CoarseAdmissionReason::Denied)
+            ),
+            "{ended:?}"
+        );
+        // More than could have been on its way.
+        for _ in 0..50 {
+            kept.next().await.expect("goes on").expect("live");
+        }
+        drop(streams);
+        fx.clean_up();
+    }
 }
