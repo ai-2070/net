@@ -849,7 +849,7 @@ async fn lossy_path(to: SocketAddr, lose: u64) -> (SocketAddr, Arc<std::sync::at
             };
             seen += 1;
             if is_cut.load(Ordering::Relaxed)
-                || (lose > 0 && seen > 6 && scattered(seen) % lose == 0)
+                || (lose > 0 && seen > 6 && scattered(seen).is_multiple_of(lose))
             {
                 continue;
             }
