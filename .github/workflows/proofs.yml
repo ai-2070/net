@@ -41,15 +41,21 @@ env:
 
 jobs:
   cap-part:
-    name: Wire proofs (${{ matrix.what }})
+    name: Wire proofs (${{ matrix.what }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         # `mutants` breaks the code in known ways: a proof that still passes
-        # then would prove nothing.
-        what: [check, mutants]
+        # then would prove nothing. Each takes about a minute, so four
+        # machines share them.
+        include:
+          - { what: check }
+          - { what: mutants, shard: "1" }
+          - { what: mutants, shard: "2" }
+          - { what: mutants, shard: "3" }
+          - { what: mutants, shard: "4" }
     steps:
       - uses: actions/checkout@v7
 
@@ -75,4 +81,4 @@ jobs:
         if: matrix.what == 'mutants'
         env:
           RUSTUP_TOOLCHAIN: ${{ env.VERUS_RUST }}
-        run: net/crates/net/wire/proof/mutants.sh
+        run: SHARDS=4 SHARD=$((${{ matrix.shard }} - 1)) net/crates/net/wire/proof/mutants.sh

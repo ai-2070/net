@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Break the code or a theorem in one known way at a time: `cargo nocap check` has to refuse each.
 #   proof/mutants.sh [NAME...]
+# With SHARDS=4 SHARD=0 (to 3) it does a quarter of them, for four machines.
 # Run from anywhere, with cargo-nocap installed and NOCAP_VERUS_DIR set. Works on copies.
 set -euo pipefail
 wire=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${WORK:-$(mktemp -d)}
 JOBS=${JOBS:-3}
+SHARDS=${SHARDS:-1} SHARD=${SHARD:-0}
+[ "$SHARD" -ge 0 ] && [ "$SHARD" -lt "$SHARDS" ] || { echo "SHARD is $SHARD of $SHARDS" >&2; exit 2; }
 
 # name | file | sed expression
 mutations() {
@@ -171,7 +174,7 @@ run() {
   while IFS= read -r line; do
     name=${line%%|*}; line=${line#*|}; file=${line%%|*}; edit=${line#*|}
     [ $# -eq 0 ] || [[ " $* " == *" $name "* ]] || continue
-    n=$((n + 1)); [ $((n % JOBS)) -eq "$job" ] || continue
+    n=$((n + 1)); [ $((n % (JOBS * SHARDS))) -eq $((SHARD * JOBS + job)) ] || continue
     rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/proof"
     cp -r "$wire/src" "$dir/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
     case $file in
