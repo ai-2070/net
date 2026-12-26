@@ -109,6 +109,7 @@ New on the Rust `OrgClient`:
 - **A lost handshake reply is repeated before `start()` too**, for as long as the peer keeps asking. Packets read before `start()` are kept in order instead of dropped.
 - **Keep-attached in Go and C**, with a `peer_store` that redials after a restart.
 - **The point-to-point adapter** acknowledges, resends and orders reliable streams, and bounds what it holds. A slow reader holds the sender back instead of losing the connection.
+- **Removed capabilities stay removed.** When a node held as many entries of one origin as it may, a removal could be forgotten, and an older announcement arriving late brought the entry back. An expired entry could also stay for a moment after the clock stepped back.
 
 ---
 
@@ -227,7 +228,6 @@ Bump to 0.51.0 and rebuild, with Rust 1.101 or later if you build from source. N
 - **Rust only so far:** `preferring`, `insisting`, `avoiding`, `charging`, `SameOrgOrGranted`, `is_watched` and the proximity graph's limits.
 - **Sensing:** a lost first subscription still takes about 1 s over a path nobody has measured, as does a lost first update from a restarted provider. Interests registered without a lease are not repeated.
 - **Large protected requests on slow links:** a call's proof lasts at most 30 s, so 4 MiB needs about 1.2 Mbit/s.
-- **A large protected request that is refused early can still run.** If the refusal was temporary, such as a rate limit, and the rest of the request had already arrived, it is judged again and may be admitted after the caller was told no.
 - **Replication:** stores built on your own `CortexAdapter` fold do not take over a leader's state.
 - **Migration:** a daemon can still be lost if its source and target both crash in the handover.
 - **Performance figures** for the failure-mode fixes. What each one leaves open is in `docs/internal/misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md`.
