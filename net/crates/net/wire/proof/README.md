@@ -33,9 +33,10 @@ those a test tries. `cargo nocap check` runs it and lists what the proofs take f
 
 - Verus, its solver, and contracts for library types: Verus's own and those in
   [`src/models.rs`](src/models.rs).
-- Eight functions whose bodies are not checked, only their contracts used. Two do something the
-  proofs rest on: `extend`, which a refresh runs, and `bump`, which counts and is taken not to
-  overflow a `u64`. For the others only that they do not panic. The unit tests cover `extend`.
+- Ten functions whose bodies are not checked, only their contracts used. Four do something the
+  proofs rest on: `extend`, which a refresh runs; `bump`, which counts and is taken not to
+  overflow a `u64`; and `sort_keys` and `sort_by_key`, which are taken to keep the elements and
+  not to panic. For the others only that they do not panic. The unit tests cover `extend`.
 - That the profile leaves room in a `usize`, which `NATIVE`, `BROWSER` and `EMBEDDED` do.
 
 ## Run it

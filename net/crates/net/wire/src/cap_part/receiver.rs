@@ -715,6 +715,21 @@ fn bump(counter: &mut u64) {
     *counter += 1;
 }
 
+/// Sort keys, so that events come in the same order on every run. The proof
+/// takes it that sorting keeps the elements, and claims nothing of the order.
+#[cfg_attr(verus_only, verus_spec(ensures final(keys)@.to_multiset() == old(keys)@.to_multiset()))]
+#[cfg_attr(verus_only, verifier::external_body)]
+fn sort_keys<K: Ord>(keys: &mut [K]) {
+    keys.sort();
+}
+
+/// Sort entries by their keys, as [`sort_keys`] does.
+#[cfg_attr(verus_only, verus_spec(ensures final(entries)@.to_multiset() == old(entries)@.to_multiset()))]
+#[cfg_attr(verus_only, verifier::external_body)]
+fn sort_by_key(entries: &mut [(EntryKey, Entry)]) {
+    entries.sort_by_key(|(key, _)| *key);
+}
+
 #[cfg_attr(verus_only, verus_verify)]
 impl StreamState {
     #[cfg_attr(verus_only, verus_spec(s =>
@@ -1405,10 +1420,7 @@ impl CapPartReceiver {
         self.incomplete.remove(&stream);
         bump(&mut self.counters.streams_evicted);
         let mut gone: Vec<(EntryKey, Entry)> = state.entries.into_iter().collect();
-        gone.sort_by_key(
-            #[cfg_attr(verus_only, verus_spec(key: EntryKey => ensures key == x.0))]
-            |x: &(EntryKey, Entry)| x.0,
-        );
+        sort_by_key(&mut gone);
         #[cfg(verus_only)]
         proof_decl! { let ghost left = *self; }
         #[cfg_attr(verus_only, verus_spec(invariant *self == (CapPartReceiver { events: self.events, ..left }),
@@ -1505,10 +1517,7 @@ impl CapPartReceiver {
             state.refused_overflow = None;
             let entries = core::mem::take(&mut state.entries);
             let mut gone: Vec<(EntryKey, Entry)> = entries.into_iter().collect();
-            gone.sort_by_key(
-                #[cfg_attr(verus_only, verus_spec(key: EntryKey => ensures key == x.0))]
-                |x: &(EntryKey, Entry)| x.0,
-            );
+            sort_by_key(&mut gone);
             for (key, entry) in gone {
                 self.events.push(ReceiverEvent::EntryRemoved {
                     stream,
@@ -2050,7 +2059,7 @@ impl CapPartReceiver {
             proof_decl! { let ghost found = gone@; }
             #[cfg(verus_only)]
             proof! { assert forall|i: int| 0 <= i < found.len() implies was.entries@.contains_key(#[trigger] found[i]) && was.entries@[found[i]].era < era by {} }
-            gone.sort();
+            sort_keys(&mut gone);
             #[cfg(verus_only)]
             proof! {
                 same_elements(gone@, found);
@@ -2125,7 +2134,7 @@ impl CapPartReceiver {
         }
         self.swept_secs = Some(secs);
         let mut ids: Vec<StreamId> = self.streams.keys().map(|x: &StreamId| *x).collect();
-        ids.sort();
+        sort_keys(&mut ids);
         #[cfg_attr(verus_only, verus_spec(invariant self.wf(), self.thinner(*old(self)),
         ))]
         for stream in ids {
@@ -2144,7 +2153,7 @@ impl CapPartReceiver {
                 .filter(|x: &(&EntryKey, &Entry)| u64::from(x.1.expiry) <= secs)
                 .map(|x: (&EntryKey, &Entry)| *x.0)
                 .collect();
-            gone.sort();
+            sort_keys(&mut gone);
             #[cfg_attr(verus_only, verus_spec(
                     invariant
                         state.wf(profile), state.settled(), state.thinned(was),

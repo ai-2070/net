@@ -376,7 +376,10 @@ impl CapPartReceiver {
 #[cfg(nocap_canary)]
 proof fn canary() ensures false {
     broadcast use all_keys;
+    // What the assumptions are about, unfolded: a contradiction behind an opaque definition would
+    // not show otherwise.
+    reveal(vstd::laws_eq::obeys_eq_spec_properties); reveal(vstd::laws_cmp::obeys_partial_cmp_spec_properties);
+    reveal(vstd::laws_cmp::obeys_cmp_partial_ord); reveal(vstd::laws_cmp::obeys_cmp_ord);
     assert(obeys_key_model::<EntryKey>()); assert(obeys_key_model::<StreamId>()); assert(obeys_key_model::<PartialId>());
-    assert(vstd::laws_cmp::obeys_cmp::<EntryKey>()); assert(vstd::laws_cmp::obeys_cmp::<StreamId>());
 }
 }

@@ -70,7 +70,10 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
   request like any other. Verus is one minor behind Net's Rust, so `cap_part` cannot use what is new
   in the latest.
 - **A wrong assumption proves something false.** They are listed on every run. The canary catches
-  contradictions among them, not every wrong one.
+  contradictions among them, not every wrong one. It happened once, before this was merged: two
+  axioms said that the derived order of the key types is total, which contradicts what Verus's
+  library says of a derived order, behind a definition the canary did not unfold. Both are gone,
+  the theorems hold without them, and the canary now unfolds those definitions.
 
 ## Not in scope
 

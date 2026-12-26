@@ -91,9 +91,6 @@ impl PartialEqSpecImpl for StreamId {
 // ASSUMPTION: the derived Hash of the key types is deterministic and agrees with ==.
 pub broadcast axiom fn entry_keys_hash() ensures #[trigger] obeys_key_model::<EntryKey>();
 pub broadcast axiom fn stream_ids_hash() ensures #[trigger] obeys_key_model::<StreamId>();
-// ASSUMPTION: the derived Ord of the two key types that are sorted is a total order that agrees with ==.
-pub broadcast axiom fn entry_keys_order() ensures #[trigger] vstd::laws_cmp::obeys_cmp::<EntryKey>();
-pub broadcast axiom fn stream_ids_order() ensures #[trigger] vstd::laws_cmp::obeys_cmp::<StreamId>();
 pub broadcast proof fn entry_key_eq(a: &EntryKey, b: &EntryKey)
     ensures #[trigger] PartialEqSpec::eq_spec(a, b) <==> *a == *b
 { broadcast use vstd::array::axiom_array_ext_equal; if a.0@ =~= b.0@ { assert forall|i: int| 0 <= i < 8 implies a.0[i] == b.0[i] by { assert(a.0@[i] == b.0@[i]); } assert(a.0 =~= b.0); } }
@@ -102,7 +99,7 @@ pub broadcast proof fn stream_id_eq(a: &StreamId, b: &StreamId)
 {}
 /// Used in whole modules, so that Verus knows what `==` means where it checks a derived one.
 pub broadcast group key_eqs { entry_key_eq, stream_id_eq }
-pub broadcast group keys { entry_key_eq, stream_id_eq, entry_keys_hash, stream_ids_hash, entry_keys_order, stream_ids_order, axiom_key_model_implies_obeys_eq }
+pub broadcast group keys { entry_key_eq, stream_id_eq, entry_keys_hash, stream_ids_hash, axiom_key_model_implies_obeys_eq }
 // ASSUMPTION: cloning Bytes gives the same bytes.
 pub assume_specification [<bytes::Bytes as Clone>::clone] (b: &bytes::Bytes) -> (r: bytes::Bytes) ensures bytes_view(&r) == bytes_view(b);
 
