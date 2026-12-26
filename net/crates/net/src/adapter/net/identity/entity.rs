@@ -9,6 +9,8 @@ use blake2::{
     Blake2sMac,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 /// Entity identity — a 32-byte ed25519 public key.
 ///
@@ -19,6 +21,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 /// the canonical ordering wherever entities key sorted structures
 /// (org revocation floors, canonical wire encodings of member
 /// lists).
+#[cfg_attr(verus_only, verus_verify(external_derive))]
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EntityId(pub [u8; 32]);
 
@@ -30,6 +33,7 @@ impl EntityId {
 
     /// Get the raw public key bytes.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == &self.0))]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
