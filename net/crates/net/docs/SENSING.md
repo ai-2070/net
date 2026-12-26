@@ -281,20 +281,40 @@ a measured round trip the wait is half the requested interval.
 The provider answers such a registration with an extra update, at the cadence
 floor at most and only to the peers that asked. It does so for three updates
 after the peer first registered, after the stream began and after a new
-announcement. A peer that joins a stream which already runs for others gets such
-an update too, instead of waiting for the next scheduled one. An older provider
-takes the repeat as an ordinary refresh, and the stream is back with its next
-scheduled update.
+announcement, and only when the registration comes sooner than a renewal would.
+A peer that joins a stream which already runs for others gets such an update too,
+instead of waiting for the next scheduled one. An older provider takes the repeat
+as an ordinary refresh, and the stream is back with its next scheduled update.
 
-This covers retained demand and every lease of
-`MeshNode::acquire_sensing_interest_lease`. The caller of the latter renews it,
-and no ordinary resend takes over. So its first registration is repeated until
-half its lifetime has passed, less and less often. A lease that was released or
+This covers retained demand, coalesced watches and every lease of
+`MeshNode::acquire_sensing_interest_lease`. The latter two have no ordinary
+resend: their first registration is repeated until half its lifetime has passed,
+less and less often. A lease is renewed by its caller. One that was released or
 has lapsed is not repeated. `register_sensing_interest` holds no lease: what it
 registers is only sent again when the caller does so.
 
-A stream watched through an organization leader or a relay waits for the next
-scheduled update.
+**Through a relay or an organization leader** it is still the consumer that
+notices a loss, wherever it happened, and asks the next hop:
+
+- A hop that hears the provider answers from what it has. It sends its latest
+  update once more, as it had sent it: a live one stays live, a cached one stays
+  cached. The provider is not asked.
+- A hop that does not hear it passes the request on. The next one goes on no
+  sooner than the provider can have answered the last, so many consumers that
+  miss one update cost one request.
+- An update that others were sent with is missed one round trip to the next hop
+  after the last of them arrived.
+- The first answer comes from the provider, so its wait covers the whole path:
+  the round trip of the consumer's own session with the provider, or the time an
+  earlier first answer took over the same path. For a leader it is at most twice
+  the round trip to the leader plus the one to the farthest provider the consumer
+  sees. When none of these is known the wait is half the requested interval, and
+  the first subscription over such a path is only repaired after that.
+- A leader that opens a branch by itself, because a provider left or a better one
+  came, sees to the first answer itself. No consumer knows of that branch.
+
+An interest that wants several providers (`Coalesced::Top(k)`) counts as answered
+with the first of them. An older relay or leader takes a repeat as a refresh.
 
 The state edge is a **wake, never a value**. A woken beat carries
 whatever the evaluator reads at beat time, so publish the new state

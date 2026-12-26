@@ -346,9 +346,19 @@ pub struct LeaderRegistration {
     /// Whether this registration triggered candidate resolution
     /// (first consumer) or joined an existing row (coalesced).
     pub newly_resolved: bool,
-    /// Cached-proof warm-starts for the registering downstream
-    /// (always provisional).
+    /// What the leader has for the registering downstream: provisional
+    /// warm-starts for one that is new, and the update it lost for one
+    /// that asks again.
     pub warm_starts: Vec<Delivery>,
+}
+
+impl LeaderRegistration {
+    /// Whether the downstream gets an update of `provider` in return.
+    pub(crate) fn answered(&self, provider: u64) -> bool {
+        self.warm_starts
+            .iter()
+            .any(|sent| sent.attestation.key.provider == provider)
+    }
 }
 
 /// SI-7 leader-load snapshot ([`SensingLeader::load`]). All three

@@ -421,6 +421,12 @@ impl ObservationCell {
             .flatten()
     }
 
+    /// Whether the last update would still count, had nothing voided it.
+    #[cfg(feature = "redex")]
+    pub(crate) fn within_window(&self, now: Instant) -> bool {
+        self.observation.is_some() && now < self.deadline
+    }
+
     /// Since when live updates have been arriving. `None` if they are not, or
     /// are overdue ([`Self::quiet_at`]).
     pub(crate) fn live_since(&self, now: Instant) -> Option<Instant> {

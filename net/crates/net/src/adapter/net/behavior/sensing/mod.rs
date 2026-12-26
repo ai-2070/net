@@ -127,6 +127,7 @@ pub use controller::{
     ResolvedCandidates, TagAssertion,
 };
 
+pub(crate) use delivery::LastSent;
 pub use delivery::{
     Attestation, DeliveredReadiness, Delivery, SensingConsumer, SensingRelay, ESTIMATE_EDGE,
 };

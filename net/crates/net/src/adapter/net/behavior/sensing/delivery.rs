@@ -94,6 +94,14 @@ impl DeliveredReadiness {
     }
 }
 
+impl DeliveredReadiness {
+    /// Whether this comes under another epoch than what a downstream was last
+    /// told, or is the first it is told.
+    pub(crate) fn is_anew_after(self, last: Option<Self>) -> bool {
+        last.is_none_or(|last| last.epoch != self.epoch)
+    }
+}
+
 /// One origin-signed readiness attestation (plan §4.2, semantic
 /// form). Relays forward these bytes identically — suppress or
 /// delay, never alter.
@@ -202,6 +210,50 @@ pub struct Delivery {
     pub continuity_bearing: bool,
 }
 
+/// For how many updates a downstream that registers again is answered. See the
+/// provider's own `ANSWERED_UPDATES`.
+const ANSWERED_UPDATES: u32 = 3;
+
+/// What a downstream was last sent on one branch, for when it registers again
+/// because that was lost.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LastSent {
+    /// When the first update went out: the first at all, the first live one, or
+    /// the first of the provider's current epoch.
+    began: Option<Instant>,
+    at: Option<Instant>,
+    bearing: bool,
+}
+
+impl LastSent {
+    /// An update went out. `anew`: under a new epoch.
+    pub(crate) fn note(&mut self, now: Instant, bearing: bool, anew: bool) {
+        if anew || self.began.is_none() || (bearing && !self.bearing) {
+            self.began = Some(now);
+        }
+        self.at = Some(now);
+        self.bearing = bearing;
+    }
+
+    /// The downstream registered again. Whether to send it the latest update
+    /// once more, and whether as a live one.
+    ///
+    /// Only shortly after a first update: later a registration is a renewal. And
+    /// a live one only while the relay itself hears the provider (`live`). What
+    /// the downstream was only ever sent as a cached one stays that: a repeat
+    /// earns it no continuity.
+    pub(crate) fn again(&mut self, now: Instant, interval: Duration, live: bool) -> Option<bool> {
+        let answered = interval.saturating_mul(ANSWERED_UPDATES);
+        let lately = now.duration_since(self.began?) < answered;
+        let rested = now.duration_since(self.at?) >= super::DEFAULT_ATTESTATION_CADENCE_FLOOR;
+        if !lately || !rested || (self.bearing && !live) {
+            return None;
+        }
+        self.at = Some(now);
+        Some(self.bearing)
+    }
+}
+
 struct RelayKeyState {
     /// The relay's OWN continuity toward the provider — the hop
     /// rule's input.
@@ -217,6 +269,7 @@ struct DeliverySlot {
     next_due: Instant,
     /// A newer-than-delivered beat is waiting for the schedule.
     pending: bool,
+    last_sent: LastSent,
 }
 
 /// An in-process sensing relay: seq gate + own upstream continuity +
@@ -256,6 +309,10 @@ impl SensingRelay {
     /// (`continuity_bearing = false`), regardless of the relay's own
     /// continuity: the downstream's optimism must be earned by a
     /// subsequent live beat, never seeded by a cache (§4.4).
+    ///
+    /// A refresh that comes too soon for a renewal, and shortly after the
+    /// row's first update, is answered with the latest one: the
+    /// downstream lost it (`LastSent::again`). The delivery clock is not touched.
     pub fn register_downstream(
         &mut self,
         key: &ProviderInterestKey,
@@ -265,6 +322,8 @@ impl SensingRelay {
         owner_root: AudienceScopeCommitment,
         now: Instant,
     ) -> (RegisterOutcome, Option<Delivery>) {
+        let before = self.table.downstream_entry(key, downstream);
+        let asked_again = before.is_some_and(|row| row.is_asked_again(now));
         let outcome = self.table.register(
             key,
             downstream,
@@ -300,6 +359,7 @@ impl SensingRelay {
                 last_delivered: None,
                 next_due: now,
                 pending: false,
+                last_sent: LastSent::default(),
             });
         let warm_start = if is_new_row {
             state.cached.as_ref().map(|cached| {
@@ -307,14 +367,33 @@ impl SensingRelay {
                 slot.last_delivered = Some((cached.origin_incarnation, cached.seq));
                 slot.next_due = now + requested_sample_interval;
                 slot.pending = false;
+                slot.last_sent.note(now, false, true);
                 Delivery {
                     to: downstream,
                     attestation: cached.clone(),
                     continuity_bearing: false,
                 }
             })
-        } else {
+        } else if !asked_again {
             None
+        } else {
+            let live = state.upstream.live_since(now).is_some();
+            let last_sent = &mut slot.last_sent;
+            let again = |cached: &Attestation| {
+                let continuity_bearing = last_sent.again(now, requested_sample_interval, live)?;
+                Some(Delivery {
+                    to: downstream,
+                    attestation: cached.clone(),
+                    continuity_bearing,
+                })
+            };
+            let again = state.cached.as_ref().and_then(again);
+            if let Some(sent) = again.as_ref().filter(|sent| sent.continuity_bearing) {
+                let sent = &sent.attestation;
+                slot.last_readiness = Some(sent.readiness());
+                slot.last_delivered = Some((sent.origin_incarnation, sent.seq));
+            }
+            again
         };
         (outcome, warm_start)
     }
@@ -371,6 +450,8 @@ impl SensingRelay {
             let edge = attestation.readiness().is_edge_after(slot.last_readiness);
             let due = now >= slot.next_due;
             if edge || due {
+                let anew = attestation.readiness().is_anew_after(slot.last_readiness);
+                slot.last_sent.note(now, bearing, anew);
                 slot.last_readiness = Some(attestation.readiness());
                 slot.last_delivered = Some((attestation.origin_incarnation, attestation.seq));
                 slot.next_due = now + interval;
@@ -411,6 +492,7 @@ impl SensingRelay {
                     .last_delivered
                     .is_none_or(|prev| (cached.origin_incarnation, cached.seq) > prev);
                 if slot.pending && newer && now >= slot.next_due {
+                    slot.last_sent.note(now, bearing, false);
                     slot.last_readiness = Some(cached.readiness());
                     slot.last_delivered = Some((cached.origin_incarnation, cached.seq));
                     slot.next_due = now + interval;
@@ -965,6 +1047,43 @@ mod tests {
         assert_eq!(joiner2.projected(&key), ProjectedReadiness::Ready);
     }
 
+    /// A downstream that registers again shortly after its first update gets the
+    /// latest one again, as it was sent: live only if it was sent live, and only
+    /// while the relay hears the provider.
+    #[test]
+    fn a_repeated_registration_is_answered_as_the_update_was_sent() {
+        let t0 = Instant::now();
+        let at = |v| t0 + ms(v);
+        let key = key_for("30");
+        let (a, b) = (DownstreamId::Peer(1), DownstreamId::Peer(2));
+        let mut origin = TestOrigin::new(1);
+        let mut relay = SensingRelay::new(K, 512);
+        let ask = |relay: &mut SensingRelay, who, v| {
+            let (_, sent) = relay.register_downstream(&key, who, ms(500), TTL, root(), at(v));
+            sent.map(|sent| (sent.attestation.seq, sent.continuity_bearing))
+        };
+        assert_eq!(ask(&mut relay, a, 0), None, "nothing is known yet");
+        assert_eq!(ask(&mut relay, a, 100), None, "nor now");
+        relay.on_attestation(at(200), &origin.emit(&key, AttestedStatus::Ready), true);
+        assert_eq!(ask(&mut relay, a, 210), None, "no sooner than the floor");
+        assert_eq!(ask(&mut relay, a, 300), Some((1, true)), "it was lost");
+
+        // One that joins is only sent what is cached, however often it asks.
+        assert_eq!(ask(&mut relay, b, 300), Some((1, false)));
+        assert_eq!(ask(&mut relay, b, 400), Some((1, false)));
+        // Its first live update is one it may lose.
+        relay.on_attestation(at(700), &origin.emit(&key, AttestedStatus::Ready), true);
+        assert!(!relay.poll(at(900)).is_empty());
+        assert_eq!(ask(&mut relay, b, 1_000), Some((2, true)));
+
+        // The relay lost the provider: it vouches for nothing.
+        relay.disrupt_provider(key.provider, DisruptReason::IncarnationSuperseded);
+        assert_eq!(ask(&mut relay, a, 1_100), None);
+        // Much later a registration is a renewal.
+        relay.on_attestation(at(1_200), &origin.emit(&key, AttestedStatus::Ready), true);
+        assert_eq!(ask(&mut relay, a, 3_000), None);
+    }
+
     #[test]
     fn refresh_never_resets_a_live_delivery_schedule() {
         // SI-4 re-review P1 (the mesh relay's warm-start discipline,
@@ -977,7 +1096,7 @@ mod tests {
         let a = DownstreamId::Peer(1);
         let mut origin = TestOrigin::new(1);
         let mut relay = SensingRelay::new(K, 512);
-        relay.register_downstream(&key, a, ms(500), TTL, root(), t0);
+        relay.register_downstream(&key, a, ms(500), ms(600), root(), t0);
 
         // First live beat: an edge — delivered immediately, schedule
         // re-arms to t1 + 500.
@@ -993,7 +1112,7 @@ mod tests {
         // The ttl/2-style refresh: no warm-start (the row exists),
         // and the parked work + schedule survive untouched.
         let t3 = t2 + ms(100);
-        let (outcome, warm) = relay.register_downstream(&key, a, ms(500), TTL, root(), t3);
+        let (outcome, warm) = relay.register_downstream(&key, a, ms(500), ms(600), root(), t3);
         assert!(matches!(outcome, RegisterOutcome::Registered(_)));
         assert!(warm.is_none(), "a refresh must not re-send the cache");
 

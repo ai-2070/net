@@ -253,6 +253,11 @@ impl OrgCoalescedRegistry {
             .is_some_and(|entry| entry.holders.contains(&ticket.token))
     }
 
+    /// The interest `key` names, if it is held.
+    pub(crate) fn get(&self, key: &CapabilityInterestKey) -> Option<&OrgCoalescedEntry> {
+        self.entries.get(key)
+    }
+
     /// Whether ANY holder keeps `key`.
     pub(crate) fn contains(&self, key: &CapabilityInterestKey) -> bool {
         self.entries.contains_key(key)

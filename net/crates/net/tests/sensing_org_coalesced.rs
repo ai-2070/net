@@ -16,6 +16,9 @@
 //!   provider whose announcement expired leaves the rows at once (D-LS17);
 //! - the last release drops the consumer's expectation and its cells.
 //!
+//! The last tests lose single frames on either side of the leader, and measure
+//! how long the consumer goes without and what the provider is asked for.
+//!
 //! Run: `cargo test --features "cortex fixtures" --test sensing_org_coalesced`
 
 #![cfg(all(feature = "net", feature = "redex", feature = "fixtures"))]
@@ -25,8 +28,9 @@ use common::*;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use net::adapter::net::behavior::capability::CapabilitySet;
 use net::adapter::net::behavior::org::{OrgKeypair, OrgMembershipCert};
@@ -36,9 +40,11 @@ use net::adapter::net::behavior::sensing::org_coalesced::{
     OrgCoalescedRefused, OrgCoalescedTicket,
 };
 use net::adapter::net::behavior::sensing::{
-    AudienceScopeCommitment, CanonicalConstraints, CapabilityId, DisclosureClass,
-    EvaluationRequest, Incarnation, InterestSpec, ProjectedReadiness, ProviderSelector,
-    ReadinessEvaluation, ReadinessEvaluator, ResultMode, WorkLatencyEnvelope,
+    decode_attestations, decode_interest_frame, AudienceScopeCommitment, CanonicalConstraints,
+    CapabilityId, Digest256, DisclosureClass, EvaluationRequest, Incarnation, InterestSpec,
+    ProjectedReadiness, ProviderInterestKey, ProviderSelector, ReadinessEvaluation,
+    ReadinessEvaluator, ResultMode, SensingInterestFrame, WorkLatencyEnvelope,
+    SUBPROTOCOL_READINESS_ATTESTATION, SUBPROTOCOL_SENSING_INTEREST,
 };
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, SocketBufferConfig};
 use net::adapter::Adapter;
@@ -96,7 +102,10 @@ fn base_config(session_timeout: Duration) -> MeshNodeConfig {
 }
 
 async fn org_node(provider: bool, session_timeout: Duration) -> Arc<MeshNode> {
-    let mut cfg = base_config(session_timeout);
+    org_node_with(provider, base_config(session_timeout)).await
+}
+
+async fn org_node_with(provider: bool, mut cfg: MeshNodeConfig) -> Arc<MeshNode> {
     if provider {
         cfg = cfg.with_sensing_incarnation(Incarnation::new(1));
     }
@@ -122,6 +131,17 @@ fn adopt_and_install(node: &Arc<MeshNode>, tag: &str) -> ScratchDir {
 /// owner audience, valid until `expires_at`, and ingest it through the ordinary
 /// verified path.
 fn announce(to: &Arc<MeshNode>, member: &Arc<MeshNode>, tags: &[&str], expires_at: u64) {
+    announce_version(to, member, tags, expires_at, 1);
+}
+
+/// [`announce`], replacing any earlier `version`.
+fn announce_version(
+    to: &Arc<MeshNode>,
+    member: &Arc<MeshNode>,
+    tags: &[&str],
+    expires_at: u64,
+    version: u64,
+) {
     let authority = to
         .node_authority()
         .expect("the receiver must be organization-authoritative");
@@ -137,7 +157,7 @@ fn announce(to: &Arc<MeshNode>, member: &Arc<MeshNode>, tags: &[&str], expires_a
         cert,
         authority.audience.audience_handle,
         authority.audience.discovery_key(),
-        1,
+        version,
         expires_at,
         &descriptor.to_bytes_compact(),
     )
@@ -558,4 +578,352 @@ async fn legacy_intake_stays_dark_until_the_legacy_role_is_assumed() {
     for node in [&a, &r, &p] {
         let _ = node.shutdown().await;
     }
+}
+
+/// Few, because an unoptimized build takes 35 ms to author one registration.
+const INTERESTS: usize = 4;
+/// A repaired loss. On loopback this is the least gap between two registrations
+/// plus the certificates, which are slow to check in an unoptimized build. The
+/// next scheduled update comes after a second.
+const REPAIRED: Duration = Duration::from_millis(800);
+
+/// So slow that a new announcement's updates do not wait for each other and take
+/// several frames.
+struct SlowlyReady;
+
+impl ReadinessEvaluator for SlowlyReady {
+    fn evaluate(&self, request: &EvaluationRequest<'_>) -> ReadinessEvaluation {
+        std::thread::sleep(Duration::from_millis(6));
+        AlwaysReady.evaluate(request)
+    }
+}
+
+/// Consumers and providers around one leader. No consumer has a session with a
+/// provider.
+struct Star {
+    consumers: Vec<Arc<MeshNode>>,
+    leader: Arc<MeshNode>,
+    providers: Vec<Arc<MeshNode>>,
+    _dirs: Vec<ScratchDir>,
+}
+
+impl Star {
+    async fn build(tag: &str, consumers: usize, providers: usize) -> Self {
+        // Long enough that no renewal is due while a test counts requests.
+        let config = || {
+            base_config(Duration::from_secs(10)).with_sensing_interest_ttl(Duration::from_secs(120))
+        };
+        let leader = org_node_with(false, config()).await;
+        let mut dirs = vec![adopt_and_install(&leader, &format!("{tag}-r"))];
+        let (mut watching, mut providing) = (Vec::new(), Vec::new());
+        for index in 0..consumers + providers {
+            let provides = index >= consumers;
+            let node = org_node_with(provides, config()).await;
+            dirs.push(adopt_and_install(&node, &format!("{tag}-{index}")));
+            connect_pair(&node, &leader).await;
+            if provides {
+                node.register_readiness_evaluator(CapabilityId::new(CAP), Arc::new(SlowlyReady))
+                    .expect("evaluator registers");
+                providing.push(node);
+            } else {
+                watching.push(node);
+            }
+        }
+        let around = || watching.iter().chain(&providing);
+        for node in around().chain([&leader]) {
+            node.start();
+        }
+        for node in around().chain([&leader]) {
+            let announced = node.announce_capabilities(CapabilitySet::new());
+            announced.await.expect("announce");
+        }
+        await_condition(Duration::from_secs(5), "pins and round trips", || {
+            let sees = |a: &Arc<MeshNode>, b: &Arc<MeshNode>| {
+                a.peer_entity_id(b.node_id()).is_some()
+                    && a.direct_round_trip(b.node_id()).is_some()
+            };
+            around().all(|node| sees(node, &leader) && sees(&leader, node))
+        })
+        .await;
+        let far = now_secs() + 3600;
+        for provider in &providing {
+            announce(&leader, provider, &[CAP], far);
+        }
+        for consumer in &watching {
+            announce(consumer, &leader, &[RELAY_SVC], far);
+            for provider in &providing {
+                consumer.test_pin_peer_entity(provider.node_id(), provider.entity_id().clone());
+                announce(consumer, provider, &[CAP], far);
+            }
+        }
+        Self {
+            consumers: watching,
+            leader,
+            providers: providing,
+            _dirs: dirs,
+        }
+    }
+
+    /// Hold interest number `index` at `consumer`.
+    fn hold(&self, consumer: usize, index: usize) -> OrgCoalescedTicket {
+        // Another bound makes it another interest in the same capability.
+        let within = Duration::from_secs(2) + Duration::from_millis(index as u64);
+        let within = WorkLatencyEnvelope::start_within(within);
+        self.consumers[consumer]
+            .acquire_org_coalesced_interest(CAP, within, ResultMode::Any)
+            .expect("held")
+    }
+
+    fn sees(&self, consumer: usize, ticket: &OrgCoalescedTicket) -> bool {
+        // Not `org_coalesced_rows`: its clamp is slow to derive for many
+        // interests in a loop.
+        self.providers.iter().any(|provider| {
+            let interest = ticket.interest().clone();
+            let branch = ProviderInterestKey::new(interest, provider.node_id());
+            self.consumers[consumer].sensing_projected(&branch) == ProjectedReadiness::Ready
+        })
+    }
+
+    /// How long until `consumer` sees `ticket`'s provider, at most three
+    /// seconds.
+    async fn comes_into_sight(&self, consumer: usize, ticket: &OrgCoalescedTicket) -> Duration {
+        let started = Instant::now();
+        while !self.sees(consumer, ticket) && started.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        started.elapsed()
+    }
+
+    /// The first provider announces anew: how long anything was out of a
+    /// consumer's sight.
+    async fn announce_anew(&self, held: &[(usize, OrgCoalescedTicket)]) -> Duration {
+        let announced = self.providers[0].announce_capabilities(CapabilitySet::new());
+        announced.await.expect("announce");
+        let (mut out, started) = (Duration::ZERO, Instant::now());
+        let mut last = started;
+        while started.elapsed() < Duration::from_millis(2_500) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            if !held
+                .iter()
+                .all(|(consumer, ticket)| self.sees(*consumer, ticket))
+            {
+                out += last.elapsed();
+            }
+            last = Instant::now();
+        }
+        out
+    }
+
+    async fn tear_down(self) {
+        let around = self.consumers.iter().chain(&self.providers);
+        for node in around.chain([&self.leader]) {
+            let _ = node.shutdown().await;
+        }
+    }
+}
+
+/// The interests a sensing frame is about.
+fn interests_in(subprotocol: u16, payload: &[u8]) -> Vec<Digest256> {
+    if subprotocol == SUBPROTOCOL_READINESS_ATTESTATION {
+        let updates = decode_attestations(payload).expect("updates");
+        return updates
+            .iter()
+            .map(|update| update.interest_digest)
+            .collect();
+    }
+    match decode_interest_frame(payload).expect("a registration") {
+        SensingInterestFrame::OrgCapabilityRegistration {
+            interest_digest, ..
+        }
+        | SensingInterestFrame::OrgProviderRegistration {
+            interest_digest, ..
+        } => vec![interest_digest],
+        _ => Vec::new(),
+    }
+}
+
+/// Lose the first frame of `subprotocol` that arrives at `node` for an interest
+/// not in `known`. Returns how many arrived.
+fn lose_first(node: &Arc<MeshNode>, wanted: u16, known: &[OrgCoalescedTicket]) -> Arc<AtomicUsize> {
+    let known: Vec<_> = known
+        .iter()
+        .map(|ticket| ticket.interest().interest_digest)
+        .collect();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    node.set_sensing_frame_loss_for_test(Some(Arc::new(move |_, subprotocol, payload| {
+        subprotocol == wanted
+            && interests_in(subprotocol, payload)
+                .iter()
+                .any(|interest| !known.contains(interest))
+            && counter.fetch_add(1, Ordering::SeqCst) == 0
+    })));
+    seen
+}
+
+/// Lose the second frame of a new announcement's updates at `node`: the first
+/// has voided what it held. Returns how many updates were in it.
+fn lose_second_frame(node: &Arc<MeshNode>, current: u64) -> Arc<AtomicUsize> {
+    let (frames, lost) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let losing = Arc::clone(&lost);
+    node.set_sensing_frame_loss_for_test(Some(Arc::new(move |_, subprotocol, payload| {
+        if subprotocol != SUBPROTOCOL_READINESS_ATTESTATION {
+            return false;
+        }
+        let updates = decode_attestations(payload).expect("updates");
+        let lose = updates[0].capability_generation > current
+            && frames.fetch_add(1, Ordering::SeqCst) == 1;
+        if lose {
+            losing.store(updates.len(), Ordering::SeqCst);
+        }
+        lose
+    })));
+    lost
+}
+
+/// Count the registrations that arrive at `node`.
+fn count_registrations(node: &Arc<MeshNode>) -> Arc<AtomicUsize> {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    node.set_sensing_frame_loss_for_test(Some(Arc::new(move |_, subprotocol, _| {
+        if subprotocol == SUBPROTOCOL_SENSING_INTEREST {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        false
+    })));
+    seen
+}
+
+/// Consumer, leader, provider: the first registration or the first update is
+/// lost on either link. The consumer asks the leader again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_answer_lost_on_either_side_of_the_leader_is_asked_for_again() {
+    let star = Star::build("first", 1, 1).await;
+    // One interest that goes well, which measures the path.
+    let mut held = vec![star.hold(0, 0)];
+    let clean = star.comes_into_sight(0, &held[0]).await;
+    println!("through a leader, nothing lost: in sight after {clean:?}");
+    let (consumer, provider) = (&star.consumers[0], &star.providers[0]);
+    let ends = [
+        (
+            "registration to the leader",
+            &star.leader,
+            SUBPROTOCOL_SENSING_INTEREST,
+        ),
+        (
+            "registration to the provider",
+            provider,
+            SUBPROTOCOL_SENSING_INTEREST,
+        ),
+        (
+            "update to the leader",
+            &star.leader,
+            SUBPROTOCOL_READINESS_ATTESTATION,
+        ),
+        (
+            "update to the consumer",
+            consumer,
+            SUBPROTOCOL_READINESS_ATTESTATION,
+        ),
+    ];
+    let mut slow = Vec::new();
+    for (index, (what, end, subprotocol)) in ends.into_iter().enumerate() {
+        let lost = lose_first(end, subprotocol, &held);
+        let ticket = star.hold(0, index + 1);
+        let took = star.comes_into_sight(0, &ticket).await;
+        println!("through a leader, {what} lost: in sight after {took:?}");
+        assert!(lost.load(Ordering::SeqCst) >= 1, "nothing was lost");
+        end.set_sensing_frame_loss_for_test(None);
+        held.push(ticket);
+        if took >= REPAIRED {
+            slow.push((what, took));
+        }
+    }
+    assert!(slow.is_empty(), "{slow:?}");
+    star.tear_down().await;
+}
+
+/// Several consumers hold the same interests with one leader. A frame lost before
+/// the leader hides its interests from all of them, and the provider is asked for
+/// each about as often as for one consumer. An update lost after the leader is
+/// answered by the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consumers_of_one_leader_ask_the_provider_once_for_a_lost_update() {
+    let star = Star::build("fan", 4, 1).await;
+    let mut held = Vec::new();
+    for index in 0..INTERESTS {
+        for consumer in 0..star.consumers.len() {
+            held.push((consumer, star.hold(consumer, index)));
+        }
+    }
+    // A consumer that joins hears live updates at its own interval only.
+    await_condition(Duration::from_secs(20), "everything in sight", || {
+        held.iter()
+            .all(|(consumer, ticket)| star.sees(*consumer, ticket))
+    })
+    .await;
+    let provider = &star.providers[0];
+    let asked = count_registrations(provider);
+    let clean = star.announce_anew(&held).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing was lost");
+
+    let current = provider.capability_announce_version();
+    let lost = lose_second_frame(&star.leader, current);
+    let out = star.announce_anew(&held).await;
+    let lost = lost.load(Ordering::SeqCst);
+    let requests = asked.swap(0, Ordering::SeqCst);
+    println!(
+        "before the leader: {lost} updates lost, out of sight for {out:?} ({clean:?} when none \
+         is), the provider was asked {requests} times"
+    );
+    star.leader.set_sensing_frame_loss_for_test(None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    asked.store(0, Ordering::SeqCst);
+
+    // The leader forwards every update on its own, so this loses one.
+    let current = provider.capability_announce_version();
+    let one = lose_second_frame(&star.consumers[0], current);
+    let out_after = star.announce_anew(&held).await;
+    let requests_after = asked.load(Ordering::SeqCst);
+    println!(
+        "after the leader: {one:?} update lost, out of sight for {out_after:?}, the provider was \
+         asked {requests_after} times"
+    );
+    assert!(lost > 0 && one.load(Ordering::SeqCst) == 1, "nothing lost");
+    assert!(out < REPAIRED, "{out:?}");
+    assert!(out_after < REPAIRED, "{out_after:?}");
+    assert!((lost..=2 * lost).contains(&requests), "{requests}/{lost}");
+    assert_eq!(requests_after, 0, "the leader had the update");
+    star.tear_down().await;
+}
+
+/// The leader changes to another provider by itself, and that registration is
+/// lost. No consumer knows of it, so the leader has to repeat it. It used to wait
+/// for a consumer's next renewal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_repeats_a_lost_registration_with_a_provider_it_changed_to() {
+    let star = Star::build("change", 1, 2).await;
+    let ticket = star.hold(0, 0);
+    star.comes_into_sight(0, &ticket).await;
+    let first = star.leader.sensing_leader_branches(ticket.interest());
+    let first = first.expect("branches")[0];
+    let (gone, next) = match star.providers[0].node_id() == first {
+        true => (&star.providers[0], &star.providers[1]),
+        false => (&star.providers[1], &star.providers[0]),
+    };
+    let lost = lose_first(next, SUBPROTOCOL_SENSING_INTEREST, &[]);
+    let started = Instant::now();
+    announce_version(&star.leader, gone, &[RELAY_SVC], now_secs() + 3600, 2);
+    let interest = ticket.interest();
+    let branch = ProviderInterestKey::new(interest.clone(), next.node_id());
+    let consumer = &star.consumers[0];
+    while consumer.sensing_projected(&branch) != ProjectedReadiness::Ready {
+        assert!(started.elapsed() < Duration::from_secs(5), "never in sight");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let took = started.elapsed();
+    println!("the leader's own registration lost: in sight after {took:?}");
+    assert!(lost.load(Ordering::SeqCst) >= 2, "it was not lost");
+    assert!(took < REPAIRED, "{took:?}");
+    star.tear_down().await;
 }

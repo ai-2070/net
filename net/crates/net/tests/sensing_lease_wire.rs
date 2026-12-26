@@ -25,6 +25,7 @@
 mod common;
 use common::*;
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,6 +40,7 @@ use net::adapter::net::behavior::sensing::{
 };
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, PeerAddr, SocketBufferConfig};
 use net::adapter::Adapter;
+use tokio::net::UdpSocket;
 
 const D: Duration = Duration::from_millis(200);
 const STRICT: Duration = Duration::from_millis(50);
@@ -196,6 +198,39 @@ async fn last_release_deregisters_the_provider_row() {
 
     a.shutdown().await.expect("shutdown A");
     b.shutdown().await.expect("shutdown B");
+}
+
+/// Forward datagrams both ways between whoever sends here and `to`, each after
+/// `delay`. Returns where to send.
+async fn slow_link(to: SocketAddr, delay: Duration) -> SocketAddr {
+    let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind"));
+    let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind"));
+    let address = near.local_addr().expect("address");
+    let sender = Arc::new(parking_lot::Mutex::new(None));
+    for (from, out, back) in [(near.clone(), far.clone(), false), (far, near, true)] {
+        let sender = Arc::clone(&sender);
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 65_536];
+            loop {
+                // An unreachable port reads as an error on Windows.
+                let Ok((size, source)) = from.recv_from(&mut buffer).await else {
+                    continue;
+                };
+                if !back {
+                    *sender.lock() = Some(source);
+                }
+                let (packet, out) = (buffer[..size].to_vec(), Arc::clone(&out));
+                let target = if back { *sender.lock() } else { Some(to) };
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if let Some(target) = target {
+                        let _ = out.send_to(&packet, target).await;
+                    }
+                });
+            }
+        });
+    }
+    address
 }
 
 /// What the loss tests ask for: an update every second.
@@ -503,5 +538,142 @@ async fn a_lease_nobody_answers_is_asked_for_a_few_times() {
         1,
         "a released lease was renewed"
     );
+    cell.tear_down().await;
+}
+
+/// The waits follow the path. Over a round trip of a fifth of a second an answer
+/// is not asked for before it can have come, and a lost one is there after two
+/// round trips and the provider's floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_first_answer_costs_a_round_trip_on_a_slow_path() {
+    const ONE_WAY: Duration = Duration::from_millis(100);
+    let fleet = AudienceScopeCommitment::owner_root(EntityKeypair::generate().entity_id());
+    let config = || {
+        base_config()
+            .with_sensing_coalescing(true)
+            .with_sensing_owner_root(fleet)
+    };
+    let consumer = build_with_keypair(EntityKeypair::generate(), config()).await;
+    let answering = config().with_sensing_incarnation(Incarnation::new(1));
+    let provider = build_with_keypair(EntityKeypair::generate(), answering).await;
+    let link = slow_link(provider.local_addr(), ONE_WAY).await;
+    let (key, id) = (*provider.public_key(), provider.node_id());
+    let accepting = {
+        let (provider, consumer) = (provider.clone(), consumer.node_id());
+        tokio::spawn(async move { provider.accept(consumer).await })
+    };
+    consumer.connect(link, &key, id).await.expect("connect");
+    accepting.await.expect("join").expect("accept");
+    let nodes = [&consumer, &provider];
+    for node in nodes {
+        node.start();
+        let announced = node.announce_capabilities(CapabilitySet::new());
+        announced.await.expect("announce");
+    }
+    await_condition(Duration::from_secs(5), "a round trip", || {
+        consumer.direct_round_trip(id).is_some() && consumer.peer_entity_id(id).is_some()
+    })
+    .await;
+    let mut cell = Cell {
+        fleet,
+        consumers: vec![consumer.clone()],
+        relay: None,
+        provider,
+        tickets: Vec::new(),
+    };
+    let asked = count_registrations(&cell.provider);
+    let clean = cell.lease("clean").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "nothing was lost");
+    let lost = lose_updates(&consumer, "lost", 1);
+    let took = cell.lease("lost").await;
+    let round_trip = consumer.direct_round_trip(id).expect("measured");
+    println!("round trip {round_trip:?}: in sight after {clean:?}, with a loss after {took:?}");
+    assert!(lost.load(Ordering::SeqCst) >= 1, "nothing was lost");
+    assert!(took < 2 * round_trip + REPAIRED / 2, "{took:?}");
+    cell.tear_down().await;
+}
+
+/// Consumer, relay, provider: the first registration or the first update is
+/// lost on either link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_answer_lost_on_either_side_of_a_relay_is_asked_for_again() {
+    let mut cell = Cell::stand_up(1, true).await;
+    // One subscription that goes well, which measures the path.
+    let clean = cell.lease("clean").await;
+    println!("through a relay, nothing lost: in sight after {clean:?}");
+    let relay = cell.relay.clone().expect("a relay");
+    let consumer = cell.consumers[0].clone();
+    let ends = [
+        ("registration to the relay", relay.clone(), true),
+        ("registration to the provider", cell.provider.clone(), true),
+        ("update to the relay", relay, false),
+        ("update to the consumer", consumer, false),
+    ];
+    let mut slow = Vec::new();
+    for (index, (what, end, registration)) in ends.into_iter().enumerate() {
+        let name = format!("lost.{index}");
+        let lost = if registration {
+            lose_registrations(&end, &name, 1)
+        } else {
+            lose_updates(&end, &name, 1)
+        };
+        let took = cell.lease(&name).await;
+        println!("through a relay, {what} lost: in sight after {took:?}");
+        assert!(lost.load(Ordering::SeqCst) >= 1, "nothing was lost");
+        end.set_sensing_frame_loss_for_test(None);
+        if took >= REPAIRED {
+            slow.push((what, took));
+        }
+    }
+    assert!(slow.is_empty(), "{slow:?}");
+    cell.tear_down().await;
+}
+
+/// Several consumers behind one relay watch the same services. A frame lost
+/// before the relay hides its services from all of them, and the provider is
+/// asked for each about as often as for one consumer. An update lost after the
+/// relay is answered by the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consumers_behind_a_relay_ask_the_provider_once_for_a_lost_update() {
+    // Long enough that no renewal is due: a relay would pass that on.
+    let mut cell = Cell::stand_up_with(4, true, Duration::from_secs(120)).await;
+    let names: Vec<String> = (0..STREAMS).map(|i| format!("many.{i}")).collect();
+    for name in &names {
+        cell.lease(name).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let relay = cell.relay.clone().expect("a relay");
+    let asked = count_registrations(&cell.provider);
+    let clean = cell.announce(&names).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing was lost");
+
+    let current = cell.provider.capability_announce_version();
+    let lost = lose_second_frame(&relay, current);
+    let out = cell.announce(&names).await;
+    let lost = lost.load(Ordering::SeqCst);
+    let requests = asked.swap(0, Ordering::SeqCst);
+    println!(
+        "before the relay: {lost} updates lost, out of sight for {out:?} ({clean:?} when none \
+         is), the provider was asked {requests} times"
+    );
+    relay.set_sensing_frame_loss_for_test(None);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    asked.store(0, Ordering::SeqCst);
+
+    // The relay forwards every update on its own, so this loses one.
+    let current = cell.provider.capability_announce_version();
+    let one = lose_second_frame(&cell.consumers[0], current);
+    let out_after = cell.announce(&names).await;
+    let requests_after = asked.load(Ordering::SeqCst);
+    println!(
+        "after the relay: {one:?} update lost, out of sight for {out_after:?}, the provider was \
+         asked {requests_after} times"
+    );
+    assert!(lost > 0 && one.load(Ordering::SeqCst) == 1, "nothing lost");
+    assert!(out < REPAIRED, "{out:?}");
+    assert!(out_after < REPAIRED, "{out_after:?}");
+    assert!((lost..=2 * lost).contains(&requests), "{requests}/{lost}");
+    assert_eq!(requests_after, 0, "the relay had the update");
     cell.tear_down().await;
 }

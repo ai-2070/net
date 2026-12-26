@@ -89,6 +89,16 @@ pub struct DownstreamEntry {
     pub owner_root: AudienceScopeCommitment,
 }
 
+impl DownstreamEntry {
+    /// Whether the downstream registers again at `now` because it misses an
+    /// update. A renewal comes half a lifetime after the last registration, and
+    /// an ask sooner. An ask that comes just before the renewal is taken for one.
+    pub(crate) fn is_asked_again(&self, now: Instant) -> bool {
+        let left = self.expires_at.saturating_duration_since(now);
+        left > self.soft_state_ttl / 2 + self.soft_state_ttl / 16
+    }
+}
+
 /// Upstream consequence of a table mutation. The caller owns
 /// propagation (trailing-edge coalesced, RT-1 shape).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
