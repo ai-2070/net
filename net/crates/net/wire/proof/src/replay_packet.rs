@@ -10,10 +10,8 @@ impl ReplayWindow {
     spec fn is_past(self, n: u64) -> bool { self.top() matches Some(top) && top - n >= 1024 }
     /// The window has `n` marked as admitted.
     spec fn has(self, n: u64) -> bool { self.top() matches Some(top) && 0 <= top - n < 1024 && bit(self.bitmap@, top - n) }
-    /// `u64::MAX - 1` was admitted. The window admits nothing after that.
-    spec fn is_spent(self) -> bool { self.rx_counter == u64::MAX }
     /// `commit` admits `n`.
-    spec fn admits(self, n: u64) -> bool { n != u64::MAX && !self.is_spent() && !self.is_past(n) && !self.has(n) }
+    spec fn admits(self, n: u64) -> bool { n < COUNTER_LIMIT && !self.is_past(n) && !self.has(n) }
     /// The window is what admitting exactly the counters in `admitted` leaves.
     spec fn records(self, admitted: Set<u64>) -> bool {
         &&& self.top() matches Some(top) ==> admitted.contains(top)
@@ -77,10 +75,9 @@ spec fn was_overtaken(counters: Seq<u64>, said: Seq<bool>, i: int, n: u64) -> bo
 }
 /// What the window says to commit `i`.
 spec fn commit_answer(counters: Seq<u64>, said: Seq<bool>, i: int) -> bool {
-    &&& counters[i] != u64::MAX
+    &&& counters[i] < COUNTER_LIMIT
     &&& !was_admitted(counters, said, i, counters[i])
     &&& !was_overtaken(counters, said, i, counters[i])
-    &&& !was_admitted(counters, said, i, (u64::MAX - 1) as u64)
 }
 /// Later answers do not change what the first ones were.
 proof fn answers_stand(counters: Seq<u64>, a: Seq<bool>, b: Seq<bool>, n: int)
@@ -101,8 +98,8 @@ proof fn answers_stand(counters: Seq<u64>, a: Seq<bool>, b: Seq<bool>, n: int)
 
 /// THEOREM. Commit any counters to a new `ReplayWindow`, in any order, with any gaps. It refuses one
 /// if and only if the same one was admitted before, or one 1024 or more above it was, or it is
-/// `u64::MAX`, or `u64::MAX - 1` was admitted: after that it admits nothing. How far it is ahead does
-/// not matter. No counter makes it panic or overflow.
+/// `COUNTER_LIMIT` or above. So admitting one makes it refuse only that one and those 1024 or more
+/// below it, and how far a counter is ahead does not matter. None makes it panic or overflow.
 fn packet_window_is_exact(counters: &[u64]) -> (said: Vec<bool>)
     ensures said@.len() == counters@.len(),
         forall|i: int| 0 <= i < counters@.len() ==> #[trigger] said@[i] == commit_answer(counters@, said@, i),
@@ -136,7 +133,7 @@ fn packet_window_is_exact(counters: &[u64]) -> (said: Vec<bool>)
                 }
                 if admitted.contains(m) && !had.contains(m) { assert(now[at as int] && counters@[at as int] == m); }
             }
-            // The highest admitted decides whether one is overtaken, or the last.
+            // The highest admitted decides whether one is overtaken.
             if let Some(top) = before.top() { assert(had.contains(top)); assert(was_admitted(counters@, earlier, at as int, top)); }
             assert(before.is_past(n) <==> was_overtaken(counters@, earlier, at as int, n)) by {
                 if was_overtaken(counters@, earlier, at as int, n) {
@@ -144,7 +141,6 @@ fn packet_window_is_exact(counters: &[u64]) -> (said: Vec<bool>)
                     assert(had.contains(m));
                 }
             }
-            assert(before.is_spent() <==> had.contains((u64::MAX - 1) as u64));
             assert(yes == commit_answer(counters@, earlier, at as int));
             assert(window.records(admitted)) by {
                 assert forall|m: u64| !window.is_past(m) implies (#[trigger] window.has(m) <==> admitted.contains(m)) by {
@@ -172,6 +168,24 @@ fn packet_never_twice(counters: &[u64]) -> (said: Vec<bool>)
             assert(commit_answer(counters@, said@, j));
             if counters@[i] == counters@[j] { assert(was_admitted(counters@, said@, j, counters@[j])); }
         }
+    }
+    said
+}
+
+/// THEOREM. What a sender gives is not refused. A counter below `COUNTER_LIMIT` that arrives for the
+/// first time, and before any that is 1024 or more above it, is admitted, whatever was lost, repeated
+/// or out of order until then.
+fn packet_first_arrival_is_admitted(counters: &[u64]) -> (said: Vec<bool>)
+    ensures said@.len() == counters@.len(),
+        forall|i: int| 0 <= i < counters@.len() && #[trigger] counters@[i] < COUNTER_LIMIT
+            && (forall|j: int| 0 <= j < i ==> #[trigger] counters@[j] != counters@[i] && counters@[j] - counters@[i] < 1024)
+            ==> said@[i],
+{
+    let said = packet_window_is_exact(counters);
+    proof {
+        assert forall|i: int| 0 <= i < counters@.len() && #[trigger] counters@[i] < COUNTER_LIMIT
+            && (forall|j: int| 0 <= j < i ==> #[trigger] counters@[j] != counters@[i] && counters@[j] - counters@[i] < 1024)
+            implies said@[i] by { assert(said@[i] == commit_answer(counters@, said@, i)); }
     }
     said
 }

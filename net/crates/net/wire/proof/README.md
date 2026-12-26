@@ -57,7 +57,8 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
   `ReplayWindow` admit none a second time.
 - **Exact.** The hop window refuses a number only if it was admitted before or one more than 128
   above it was. The packet window refuses one only if it was admitted before, one 1024 or more above
-  it was, it is `u64::MAX`, or `u64::MAX - 1` was admitted.
+  it was, or it is not below `COUNTER_LIMIT`, where senders stop. So admitting one makes
+  it refuse only that one and those 1024 or more below it.
 - **`route_hop::open`** succeeds only if the tag it computes equals the one in the packet.
 
 ### Reliable streams
@@ -125,7 +126,9 @@ those up to 66 below `u64::MAX`.
 - `PacketFlags` but for its byte, and which error is given.
 - `Assembly::open` with a header that `decode` did not give. How much memory the allocator gives for an
   `Assembly`: what is asked for is at most the prefix and the total.
-- A bound on how far the packet window may jump ahead: there is none.
+- A bound on how far the packet window may jump ahead: there is none. A peer that jumps to just below
+  `COUNTER_LIMIT` has no newer counter left to send with.
+- That a sender stops at `COUNTER_LIMIT`: `next_tx_counter` uses an atomic, and a unit test covers it.
 
 ## What it takes for granted
 
@@ -152,7 +155,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 152 broken versions, each of which has to be refused
+    ./mutants.sh                   # 154 broken versions, each of which has to be refused
 
 ## When you change the code
 

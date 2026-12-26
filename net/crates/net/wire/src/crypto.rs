@@ -598,7 +598,9 @@ fn packet_key(key: &[u8; 32]) -> Box<AeadKey> {
 /// - Counter never repeats within a session (AtomicU64)
 /// - Each session has a unique per-direction key, so (key, nonce) pairs
 ///   never collide across sessions regardless of prefix entropy
-/// - 2^64 packets before rollover (unreachable in practice)
+/// - A sender that has used all counters up (nearly 2^64 packets, not
+///   reached in practice) gets an error for every packet: the counter does
+///   not start again at 0
 ///
 /// When used inside a `PacketPool`, the TX counter should be shared across
 /// all ciphers in the pool via `with_shared_tx_counter()` to prevent nonce
@@ -637,6 +639,16 @@ pub struct PacketCipher {
     rx_window: Mutex<ReplayWindow>,
 }
 
+/// The packet counters of a session are those below this one. A sender refuses
+/// to seal a packet with any other, and a receiver admits no other.
+///
+/// The counters left over keep the arithmetic on both sides away from the end
+/// of `u64`. A sender takes its counter with one `fetch_add`, which goes past
+/// the limit by one for each thread that asks at the same moment: it would
+/// take 2^32 of them to come round to 0 and use a nonce twice.
+#[cfg_attr(verus_only, verus_verify)]
+const COUNTER_LIMIT: u64 = u64::MAX - 0x1_0000_0000;
+
 /// Sliding-window replay protection.
 ///
 /// Bit `i` of `bitmap` is set iff counter `rx_counter - 1 - i` has been
@@ -648,6 +660,13 @@ pub struct PacketCipher {
 /// number of packets in a row goes on without a new handshake. A jump admits
 /// no replay. What it moves out of the window is refused for its age, seen or
 /// not, so a peer that skips ahead only gives up the packets that it skipped.
+///
+/// Counters from [`COUNTER_LIMIT`] up are refused and change nothing. A peer
+/// can still jump to just below it. Nothing newer than that can follow, so it
+/// has then ended what it can send in this session, but for the late ones the
+/// window still reaches: it needs a new handshake. Only the peer can do that,
+/// as the packet has to be sealed with its key, and no other session is
+/// affected.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug)]
 struct ReplayWindow {
@@ -673,13 +692,7 @@ impl ReplayWindow {
     /// committed by a concurrent caller (replay detected at commit time) or
     /// is outside the retained window.
     ///
-    /// Once `rx_counter` has saturated at `u64::MAX` the session has
-    /// exhausted its 64-bit nonce space; further commits are refused
-    /// so a crafted `received == u64::MAX` cannot be "re-committed"
-    /// repeatedly and bypass replay detection. In practice this
-    /// boundary is unreachable (2^64 packets per session), but we
-    /// prefer an explicit refusal to a subtle ambiguity at the
-    /// ceiling.
+    /// Counters from [`COUNTER_LIMIT`] up are refused.
     #[cfg_attr(verus_only, verus_spec(yes =>
         ensures
             yes <==> old(self).admits(received),
@@ -689,22 +702,13 @@ impl ReplayWindow {
                 (#[trigger] final(self).has(n) <==> n == received || old(self).has(n)),
     ))]
     fn commit(&mut self, received: u64) -> bool {
-        // `rx_counter` could not go past it: the guard below would then
-        // refuse every later packet.
-        if received == u64::MAX {
-            return false;
-        }
-        if self.rx_counter == u64::MAX {
+        if received >= COUNTER_LIMIT {
             return false;
         }
         if received >= self.rx_counter {
-            // saturating_add guards `received == u64::MAX` (with
-            // rx_counter == 0 the `+ 1` would panic in debug and wrap
-            // in release). shift_bitmap_up already clamps at
-            // BITMAP_WORDS * 64, so a saturated value is still safe.
-            let shift = (received - self.rx_counter).saturating_add(1);
+            let shift = received - self.rx_counter + 1;
             self.shift_bitmap_up(shift);
-            self.rx_counter = received.saturating_add(1);
+            self.rx_counter = received + 1;
             #[cfg(verus_only)]
             proof_decl! { let ghost shifted = self.bitmap@; }
             self.bitmap[0] |= 1u64;
@@ -866,18 +870,20 @@ impl PacketCipher {
         }
     }
 
-    /// Generate the next nonce for sending. Per crypto-session
-    /// perf #138, starts from the pre-built `nonce_template` (which
-    /// already has the session prefix in bytes 0..4) and only
-    /// overwrites the counter bytes 4..12 — eliminates the
-    /// per-call zero-init + prefix memcpy of the legacy form.
+    /// Take the counter for the next packet. No two calls get the same one,
+    /// on however many threads and through however many ciphers that share it.
     #[inline]
-    #[allow(dead_code)]
-    fn next_tx_nonce(&self) -> [u8; NONCE_SIZE] {
+    fn next_tx_counter(&self) -> Result<u64, CryptoError> {
         let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
-        let mut nonce = self.nonce_template;
-        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
-        nonce
+        if counter < COUNTER_LIMIT {
+            return Ok(counter);
+        }
+        // Back to the limit, so that asking again and again does not take it
+        // round to 0 either.
+        self.tx_counter.store(COUNTER_LIMIT, Ordering::Relaxed);
+        Err(CryptoError::Encryption(
+            "the session has used up its packet counters".to_string(),
+        ))
     }
 
     /// Construct a nonce from received counter value. Mirrors the
@@ -902,7 +908,7 @@ impl PacketCipher {
     /// Appends authentication tag to the buffer.
     #[inline]
     pub fn encrypt_in_place(&self, aad: &[u8], buffer: &mut BytesMut) -> Result<u64, CryptoError> {
-        let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
+        let counter = self.next_tx_counter()?;
         let nonce = self.nonce_from_counter(counter);
 
         let tag = self
@@ -930,7 +936,7 @@ impl PacketCipher {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<(u64, [u8; 16]), CryptoError> {
-        let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
+        let counter = self.next_tx_counter()?;
         let nonce = self.nonce_from_counter(counter);
 
         let tag = self
@@ -945,7 +951,7 @@ impl PacketCipher {
     /// Returns (ciphertext, nonce_counter).
     #[inline]
     pub fn encrypt(&self, aad: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, u64), CryptoError> {
-        let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
+        let counter = self.next_tx_counter()?;
         let nonce = self.nonce_from_counter(counter);
 
         let mut ciphertext = Vec::with_capacity(plaintext.len() + TAG_SIZE);
@@ -1785,7 +1791,8 @@ mod tests {
         // wrapped to 0 when received == u64::MAX. Saturating_add
         // closed that wrap, but saturating still let rx_counter
         // reach u64::MAX — and once there, the receive path was
-        // permanently dead. `commit` now refuses the counter.
+        // permanently dead. `commit` refuses it, as it does every
+        // counter from COUNTER_LIMIT up.
         let key = [0x42u8; 32];
         let cipher = PacketCipher::new(&key, 0x1234);
 
@@ -1840,6 +1847,44 @@ mod tests {
             !cipher.update_rx_counter(100),
             "counter that has slid out of the window is no longer valid"
         );
+    }
+
+    /// A sender that has used every counter up stops. Going round to 0 would
+    /// use nonces a second time under the same key.
+    #[test]
+    fn a_sender_stops_at_the_end_of_its_counter() {
+        for start in [COUNTER_LIMIT - 1, u64::MAX - 1, u64::MAX] {
+            let counter = Arc::new(AtomicU64::new(start));
+            let tx = PacketCipher::with_shared_tx_counter(&[7; 32], 1, counter);
+            if start < COUNTER_LIMIT {
+                let (sealed, last) = tx.encrypt(b"", b"last").unwrap();
+                let rx = PacketCipher::new(&[7; 32], 1);
+                assert_eq!(rx.decrypt(last, b"", &sealed).unwrap(), b"last");
+                assert!(rx.try_admit_rx_counter(last), "the window takes it");
+            }
+            for _ in 0..3 {
+                assert!(tx.encrypt(b"", b"x").is_err());
+                assert!(tx.encrypt_in_place(b"", &mut BytesMut::new()).is_err());
+                assert!(tx.encrypt_in_place_detached(b"", &mut []).is_err());
+                assert_eq!(tx.current_tx_counter(), COUNTER_LIMIT);
+            }
+        }
+    }
+
+    /// The highest counter that is admitted leaves the window in order: what
+    /// is above it was never usable, and the late ones below still count.
+    #[test]
+    fn the_last_counter_leaves_the_late_ones_welcome() {
+        let cipher = PacketCipher::new(&[7; 32], 1);
+        let last = COUNTER_LIMIT - 1;
+        assert!(cipher.try_admit_rx_counter(last));
+        for n in [last, COUNTER_LIMIT, u64::MAX - 1, u64::MAX, last - 1024] {
+            assert!(!cipher.try_admit_rx_counter(n), "{n}");
+        }
+        for late in last - 1023..last {
+            assert!(cipher.try_admit_rx_counter(late));
+            assert!(!cipher.try_admit_rx_counter(late), "a replay");
+        }
     }
 
     /// Refused for its age, and not for having been seen.
@@ -1909,8 +1954,8 @@ mod tests {
         //
         // The earlier fix added a `rx_counter == u64::MAX` early
         // return so subsequent commits were refused. The newer
-        // fix goes further: `received == u64::MAX` is refused at
-        // the gate, so `rx_counter` never reaches the ceiling.
+        // fix goes further: every counter from COUNTER_LIMIT up is
+        // refused, so `rx_counter` never reaches the ceiling.
         // Both the original "no replay accepted" property and the
         // stronger "ceiling never reachable" property hold.
         let key = [0x42u8; 32];

@@ -74,6 +74,9 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
      (`mesh.rs`, `mod.rs`), the leaf and the heartbeat call `try_admit_rx_counter` alone. A jump of any
      size is admitted. A test comment in `crypto.rs` still names it as the gate.
 
+   Both are fixed since. Counters from `COUNTER_LIMIT` up are neither sent nor admitted, and
+   `MAX_FORWARD` is gone: a jump stays unlimited, so that no loss forces a new handshake.
+
 6. **A removed entry stays removed**, a third pull request, 2026-12-26: `stays_removed`, and that the
    loop in `apply_slice` ends. Proved by: `cargo nocap check`, 26 theorems, and 8 more broken
    versions. Old and new receiver again gave the same results on 60,000 random traces.

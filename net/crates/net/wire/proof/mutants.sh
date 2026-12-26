@@ -80,12 +80,14 @@ hop-mark-not-kept|route_hop|s/self.seen |= bit;/{}/
 hop-tag-unchecked|route_hop|s/if !bool::from(subtle/if false \&\& !bool::from(subtle/
 hop-length-unchecked|route_hop|s/if buf.len() < ROUTE_HOP_OVERHEAD + ROUTING_HEADER_SIZE {/if buf.len() < ROUTING_HEADER_SIZE {/
 packet-mark-not-kept|crypto|s/self.bitmap.word. |= mask;/{}/
-packet-shift-off-by-one|crypto|s/(received - self.rx_counter).saturating_add(1);/received - self.rx_counter;/
+packet-shift-off-by-one|crypto|s/let shift = received - self.rx_counter + 1;/let shift = received - self.rx_counter;/
 packet-carry-lost|crypto|s/if i > word_shift {/if i > word_shift + 1 {/
 packet-window-too-wide|crypto|s/if age >= Self::WINDOW_SIZE {/if age > Self::WINDOW_SIZE {/
-packet-ceiling-admitted|crypto|/fn commit/,/fn warn_bitmap_reset/s/if received == u64::MAX {/if false {/
+packet-any-counter-admitted|crypto|s/if received >= COUNTER_LIMIT {/if false {/
+packet-last-but-one-ends-it|crypto|s/if received >= COUNTER_LIMIT {/if received == u64::MAX || self.rx_counter == u64::MAX {/
+packet-limit-admitted|crypto|s/if received >= COUNTER_LIMIT {/if received > COUNTER_LIMIT {/
 theorem-hop-width|replay|s/calls@.i., 128)/calls@[i], 127)/
-theorem-ignores-spent|replay_packet|/^    &&& !was_admitted(counters, said, i, (u64::MAX - 1) as u64)$/d
+theorem-ignores-limit|replay_packet|/^    &&& counters\[i\] < COUNTER_LIMIT$/d
 removal-dropped-at-cap|receiver|s/state.removed_unheld.insert(key, removal);/{}/
 forgotten-without-saying|receiver|s/state.refused_overflow = Some(era);/{}/
 sweep-clears-its-own-note|receiver|s/| at < era,$/| at <= era,/

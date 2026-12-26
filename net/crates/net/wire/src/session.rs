@@ -7130,6 +7130,38 @@ mod tests {
         }
     }
 
+    /// A peer can put any counter in a packet that it seals. One at the end
+    /// of `u64` is refused and changes nothing, and the session goes on.
+    #[test]
+    fn a_heartbeat_at_the_end_of_the_counter_does_not_end_the_session() {
+        use crate::protocol::{NetHeader, PacketFlags};
+
+        let keys = test_keys();
+        let peer_addr = PeerAddr::Udp("127.0.0.1:9999".parse().unwrap());
+        let session = NetSession::new(keys.clone(), peer_addr, 4, false);
+        let far_key = crate::aead::AeadKey::new(&keys.rx_key);
+        let arrive = |counter: u64| {
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&crate::crypto::session_prefix_from_id(keys.session_id));
+            nonce[4..].copy_from_slice(&counter.to_le_bytes());
+            let flags = PacketFlags::HEARTBEAT;
+            let header = NetHeader::new(keys.session_id, 0, 0, nonce, 0, 0, flags);
+            let tag = far_key.seal_detached(nonce, &header.aad(), &mut []);
+            session.verify_and_touch_heartbeat(&ParsedPacket {
+                header,
+                payload: Bytes::copy_from_slice(&tag.unwrap()),
+                source: peer_addr,
+            })
+        };
+        assert!(arrive(0));
+        for back in 0..2_000 {
+            assert!(!arrive(u64::MAX - back), "u64::MAX - {back}");
+        }
+        assert!(arrive(2), "the next one");
+        assert!(arrive(1), "a late one");
+        assert!(!arrive(2), "a replay");
+    }
+
     /// N2: the four outcomes of a lifetime-conditional close, and the
     /// one that matters — a stale epoch must leave the live state
     /// alone rather than remove "whatever is current".
