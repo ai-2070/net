@@ -1,0 +1,21 @@
+net/crates/net/docs/releases/RELEASE_v0.51_DOOM_DANCE.md
+  s_77756dea984ca7::t_6d14b2c45a7d7d 108
+web/src/content/docs/releases/RELEASE_v0.51_DOOM_DANCE.md
+  s_77756dea984ca7::t_6d14b2c45a7d7d 112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d8656fb16626aff5181c5905df5f4b7ce21e7465",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
