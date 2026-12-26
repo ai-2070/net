@@ -134,18 +134,23 @@ pub const MAX_SLICE_DATA: usize = MAX_PART_BYTES - SLICE_PART_OVERHEAD;
 pub const PART_SIGNING_DOMAIN: &[u8] = b"net.cap.part.v1";
 
 /// Record flag: a tombstone (no body).
+#[cfg_attr(verus_only, verus_verify)]
 pub const RECORD_FLAG_TOMBSTONE: u8 = 0x01;
 
 /// A record's fixed bytes: kind, flags, id length and body length.
+#[cfg_attr(verus_only, verus_verify)]
 pub const RECORD_FIXED_SIZE: usize = 7;
 
 /// The longest entry id, in bytes.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_ENTRY_ID_LEN: usize = u8::MAX as usize;
 
 /// The most ranges one `Want` names.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_WANT_RANGES: usize = 16;
 
 /// The most parts one `Want` names, over all its ranges.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_WANT_PARTS: usize = 64;
 
 const _: () = assert!(MAX_PART_BYTES == 1_144);
@@ -220,6 +225,7 @@ pub enum PartError {
 }
 
 /// Why a repair message was refused.
+#[cfg_attr(verus_only, verus_verify(external_derive))]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RepairError {
     /// Shorter than its fields.

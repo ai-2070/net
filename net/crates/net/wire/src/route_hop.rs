@@ -37,7 +37,15 @@ use blake2::{
     Blake2sMac,
 };
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use crate::route_codec::{RoutingHeader, ROUTING_HEADER_SIZE};
+
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. See `../proof/README.md`.
+#[cfg(verus_only)]
+include!("../proof/src/replay.rs");
 
 /// Domain separator for the route-hop MAC transcript.
 pub const ROUTE_HOP_MAC_DOMAIN: &[u8] = b"net.subnet.route-hop.v1";
@@ -50,17 +58,21 @@ pub const ROUTE_HOP_MAC_DOMAIN: &[u8] = b"net.subnet.route-hop.v1";
 /// alias a legacy routing packet roughly once in 65 536. An explicit
 /// magic keeps classification exact instead of probabilistic, and
 /// rides in the MAC transcript like every other byte.
+#[cfg_attr(verus_only, verus_verify)]
 pub const ROUTE_HOP_MAGIC: u16 = 0x5248;
 
 /// Envelope prefix: magic (2) + `hop_session_id` (8) + `hop_sequence` (8).
+#[cfg_attr(verus_only, verus_verify)]
 pub const ROUTE_HOP_PREFIX_SIZE: usize = 18;
 
 /// Truncated MAC length. 16 bytes of a 256-bit keyed BLAKE2s: forgery
 /// costs 2^128 online attempts against a key that dies with the
 /// session, while the tag stays cheap on every hop.
+#[cfg_attr(verus_only, verus_verify)]
 pub const ROUTE_HOP_TAG_SIZE: usize = 16;
 
 /// Bytes the envelope adds around an inner packet.
+#[cfg_attr(verus_only, verus_verify)]
 pub const ROUTE_HOP_OVERHEAD: usize = ROUTE_HOP_PREFIX_SIZE + ROUTE_HOP_TAG_SIZE;
 
 /// How far behind the highest accepted sequence a hop packet may
@@ -72,6 +84,7 @@ pub const ROUTE_HOP_OVERHEAD: usize = ROUTE_HOP_PREFIX_SIZE + ROUTE_HOP_TAG_SIZE
 /// bits, so sequences 129..=1024 behind passed the staleness bound
 /// and then indexed a bit that did not exist. Anything wider needs
 /// wider storage, not a larger constant.
+#[cfg_attr(verus_only, verus_verify)]
 pub const ROUTE_HOP_REPLAY_WINDOW: u64 = 128;
 
 /// An identity-qualified next hop (SUBNET_AUTH_PLAN.md D6).
@@ -95,6 +108,7 @@ pub struct AuthenticatedNextHop {
 }
 
 /// Why a route-hop operation failed, in either direction.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteHopError {
     /// Too short to hold prefix + routing header + tag.
@@ -147,6 +161,10 @@ impl std::error::Error for RouteHopError {}
     clippy::expect_used,
     reason = "Blake2sMac::new_from_slice rejects only keys longer than 32 bytes; the key parameter is [u8; 32]"
 )]
+#[cfg_attr(verus_only, verifier::external_body)]
+#[cfg_attr(verus_only, verus_spec(tag =>
+    ensures tag@ == hop_tag(key@, hop_session_id, hop_sequence, routing_header_bytes@, inner@),
+))]
 pub fn compute_tag(
     key: &[u8; 32],
     hop_session_id: u64,
@@ -263,6 +281,7 @@ pub fn seal(
 /// Reachable only through [`open`], so holding one means the tag
 /// verified. Replay admission is a separate step the session performs
 /// (`NetSession::open_route_hop`); this type does not assert it.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy)]
 pub struct OpenedHop<'a> {
     /// Adjacent session the tag verified under.
@@ -284,6 +303,7 @@ pub struct OpenedHop<'a> {
 /// type system, so a caller could reach `header`/`inner` off a buffer
 /// whose MAC had never been checked and nothing would complain. This
 /// carries the session id and nothing else.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnauthenticatedHopPrefix {
     /// Claimed adjacent session. A claim, not a fact, until
@@ -295,6 +315,15 @@ pub struct UnauthenticatedHopPrefix {
 ///
 /// The only legitimate use is selecting a key to hand to [`open`],
 /// which is the authenticating entry point.
+///
+/// THEOREM. For any bytes, this does not panic or read out of bounds. It
+/// succeeds if and only if there are at least 52 of them, they start with the
+/// envelope's magic and the routing header decodes; the id is then bytes 2 to 9.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Ok <==> is_envelope(buf@),
+        r matches Ok(prefix) ==> prefix.hop_session_id == spec_u64_from_le_bytes(buf@.subrange(2, 10)),
+))]
 pub fn parse_prefix(buf: &[u8]) -> Result<UnauthenticatedHopPrefix, RouteHopError> {
     let opened = parse_unverified(buf)?;
     Ok(UnauthenticatedHopPrefix {
@@ -304,10 +333,19 @@ pub fn parse_prefix(buf: &[u8]) -> Result<UnauthenticatedHopPrefix, RouteHopErro
 
 /// Structural decode without MAC verification. Private: everything it
 /// returns is attacker-controlled until [`open`] says otherwise.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Ok <==> is_envelope(buf@),
+        r matches Ok(opened) ==> opened.reads(buf@),
+))]
 fn parse_unverified(buf: &[u8]) -> Result<OpenedHop<'_>, RouteHopError> {
+    #[cfg(verus_only)]
+    proof! { slice_to_eight(); }
     if buf.len() < ROUTE_HOP_OVERHEAD + ROUTING_HEADER_SIZE {
         return Err(RouteHopError::Malformed);
     }
+    #[cfg(verus_only)]
+    proof! { assert([buf[0], buf[1]]@ =~= seq![buf@[0], buf@[1]]); }
     if u16::from_le_bytes([buf[0], buf[1]]) != ROUTE_HOP_MAGIC {
         return Err(RouteHopError::Malformed);
     }
@@ -338,6 +376,17 @@ fn parse_unverified(buf: &[u8]) -> Result<OpenedHop<'_>, RouteHopError> {
 ///
 /// Tag comparison is constant time: a timing oracle on the tag would
 /// let an attacker forge one byte at a time.
+///
+/// THEOREM. For any key and bytes, this does not panic or read out of bounds.
+/// It succeeds if and only if the bytes are an envelope and the last 16 are
+/// what `compute_tag` gives for that key and the rest after the magic; what it
+/// returns are the fields of those bytes. What `compute_tag` gives is taken as
+/// it is: nothing here says that a tag cannot be forged.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r is Ok <==> is_envelope(buf@) && has_tag(key@, buf@),
+        r matches Ok(opened) ==> opened.reads(buf@),
+))]
 pub fn open<'a>(key: &[u8; 32], buf: &'a [u8]) -> Result<OpenedHop<'a>, RouteHopError> {
     let opened = parse_unverified(buf)?;
     let header_start = ROUTE_HOP_PREFIX_SIZE;
@@ -350,6 +399,8 @@ pub fn open<'a>(key: &[u8; 32], buf: &'a [u8]) -> Result<OpenedHop<'a>, RouteHop
         opened.inner,
     );
     let received = &buf[buf.len() - ROUTE_HOP_TAG_SIZE..];
+    #[cfg(verus_only)]
+    proof! { assert(expected@.subrange(0, 16) =~= expected@); ct_same_bytes(expected@, received@); }
     if !bool::from(subtle::ConstantTimeEq::ct_eq(&expected[..], received)) {
         return Err(RouteHopError::BadTag);
     }
@@ -361,6 +412,7 @@ pub fn open<'a>(key: &[u8; 32], buf: &'a [u8]) -> Result<OpenedHop<'a>, RouteHop
 /// Independent of the packet-AEAD sequence space by construction —
 /// route-hop keys and sequences are separate, so a relay's hop
 /// accounting can never disturb the end-to-end session it is carrying.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone)]
 pub struct HopReplayWindow {
     highest: u64,
@@ -375,8 +427,12 @@ impl Default for HopReplayWindow {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl HopReplayWindow {
     /// Empty window.
+    #[cfg_attr(verus_only, verus_spec(w =>
+        ensures w.wf(), w.top() is None, forall|n: u64| !#[trigger] w.has(n),
+    ))]
     pub fn new() -> Self {
         Self {
             highest: 0,
@@ -393,11 +449,26 @@ impl HopReplayWindow {
     /// highest — the shift arithmetic and the staleness bound share
     /// that one constant, which is what keeps a sequence from being
     /// simultaneously "in window" and unrepresentable.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            r is Ok <==> !old(self).has(sequence) && !old(self).is_past(sequence),
+            r is Err ==> r == Err::<(), RouteHopError>(RouteHopError::Replay) && *final(self) == *old(self),
+            r is Ok ==> final(self).top() == Some(match old(self).top() {
+                Some(top) if top > sequence => top,
+                _ => sequence,
+            }),
+            r is Ok ==> forall|n: u64| !final(self).is_past(n) ==>
+                (#[trigger] final(self).has(n) <==> n == sequence || old(self).has(n)),
+    ))]
     pub fn admit(&mut self, sequence: u64) -> Result<(), RouteHopError> {
         const W: u64 = ROUTE_HOP_REPLAY_WINDOW;
         if !self.started {
             self.started = true;
             self.highest = sequence;
+            #[cfg(verus_only)]
+            proof! { assert forall|n: u64| n < sequence && sequence - n <= 128 implies !#[trigger] self.has(n) by { one_mark(0, (sequence - n - 1) as u128); } }
             return Ok(());
         }
         if sequence > self.highest {
@@ -419,6 +490,8 @@ impl HopReplayWindow {
                 (self.seen << advance) | (1u128 << (advance - 1))
             };
             self.highest = sequence;
+            #[cfg(verus_only)]
+            proof! { slid(*old(self), *self, sequence); }
             return Ok(());
         }
         if sequence == self.highest {
@@ -437,6 +510,8 @@ impl HopReplayWindow {
             return Err(RouteHopError::Replay);
         }
         self.seen |= bit;
+        #[cfg(verus_only)]
+        proof! { filled_in(*old(self), *self, sequence); }
         Ok(())
     }
 }

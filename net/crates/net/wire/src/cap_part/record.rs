@@ -16,6 +16,9 @@ use blake2::{Blake2s256, Digest};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
+#[cfg(verus_only)]
+use super::header::codec::*;
+
 use super::{
     PartError, MAX_PART_PAYLOAD, MAX_SLICE_DATA, RECORD_FIXED_SIZE, RECORD_FLAG_TOMBSTONE,
 };
@@ -164,7 +167,10 @@ impl<'a> EntryRecord<'a> {
     }
 
     /// The encoded size of this record.
-    #[cfg_attr(verus_only, verifier::external)]
+    #[cfg_attr(verus_only, verus_spec(n =>
+        requires 7 + vstd::utf8::encode_utf8(self.id@).len() + self.rec().body_bytes().len() <= usize::MAX,
+        ensures n == 7 + vstd::utf8::encode_utf8(self.id@).len() + self.rec().body_bytes().len(),
+    ))]
     pub fn encoded_len(&self) -> usize {
         RECORD_FIXED_SIZE + self.id.len() + self.body.map_or(0, <[u8]>::len)
     }
@@ -174,10 +180,17 @@ impl<'a> EntryRecord<'a> {
     /// Refused when the id is over [`MAX_ENTRY_ID_LEN`](super::MAX_ENTRY_ID_LEN) bytes, the body
     /// is empty (an upsert always carries a JSON object), or the body
     /// does not fit a `u32` length. `out` is unchanged on refusal.
-    #[cfg_attr(verus_only, verifier::external)]
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok <==> self.rec().ok(),
+            r is Ok ==> final(out)@ == old(out)@ + self.rec().bytes(),
+            r is Err ==> final(out)@ == old(out)@,
+    ))]
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), PartError> {
+        #[cfg(verus_only)]
+        str_fits(self.id);
         let id_len = u8::try_from(self.id.len()).map_err(|_| PartError::IdTooLong)?;
-        let body = self.body.unwrap_or_default();
+        let body = self.body.unwrap_or(&[]);
         if self.body.is_some() && body.is_empty() {
             return Err(PartError::EmptyBody);
         }
@@ -187,6 +200,8 @@ impl<'a> EntryRecord<'a> {
         } else {
             0
         };
+        #[cfg(verus_only)]
+        slice_fits(body);
         out.reserve(self.encoded_len());
         out.push(self.kind.0);
         out.push(rflags);
@@ -194,6 +209,8 @@ impl<'a> EntryRecord<'a> {
         out.extend_from_slice(self.id.as_bytes());
         out.extend_from_slice(&body_len.to_le_bytes());
         out.extend_from_slice(body);
+        #[cfg(verus_only)]
+        proof! { assert(out@ =~= old(out)@ + self.rec().bytes()); }
         Ok(())
     }
 
@@ -211,11 +228,35 @@ impl<'a> EntryRecord<'a> {
     /// A record whose declared length runs past the end of `bytes` is
     /// refused as [`PartError::RecordStraddles`]: a part never carries
     /// part of a record (rule 1).
-    #[cfg_attr(verus_only, verifier::external)]
+    ///
+    /// THEOREM. Accepts bytes exactly if they begin with the encoding of a record,
+    /// and then gives that record and the length of its encoding. For any other
+    /// bytes it returns an error: it does not panic or read out of bounds.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((record, used)) ==> record.rec().ok() && starts(bytes@, record.rec().bytes())
+                && used == record.rec().bytes().len(),
+            r is Err ==> forall|x: Rec| x.ok() ==> !starts(bytes@, #[trigger] x.bytes()),
+    ))]
     pub fn decode_prefix(bytes: &'a [u8]) -> Result<(Self, usize), PartError> {
-        let [kind, rflags, id_len, rest @ ..] = bytes else {
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost x = choose|x: Rec| x.ok() && starts(bytes@, #[trigger] x.bytes());
+            if x.ok() && starts(bytes@, x.bytes()) {
+                rec_fields(x, bytes@);
+            }
+        }
+        let Some(([kind, rflags, id_len], rest)) = bytes.split_first_chunk::<3>() else {
             return Err(PartError::RecordStraddles);
         };
+        #[cfg(verus_only)]
+        proof! {
+            tombstone_bit(*rflags);
+            assert forall|i: int, j: int| 0 <= i <= j <= rest@.len()
+                implies #[trigger] rest@.subrange(i, j) == bytes@.subrange(3 + i, 3 + j) by {
+                assert(rest@.subrange(i, j) =~= bytes@.subrange(3 + i, 3 + j));
+            }
+        }
         if rflags & !RECORD_FLAG_TOMBSTONE != 0 {
             return Err(PartError::UnknownRecordFlags(*rflags));
         }
@@ -229,11 +270,20 @@ impl<'a> EntryRecord<'a> {
         };
         let mut len = [0u8; 4];
         len.copy_from_slice(len_bytes);
+        #[cfg(verus_only)]
+        proof! { assert(rest.len() == rest@.len()); }
         let body_len = u32::from_le_bytes(len) as usize;
         let body_start = id_len + 4;
         let Some(body) = body_start
             .checked_add(body_len)
-            .and_then(|end| rest.get(body_start..end))
+            .and_then(
+                #[cfg_attr(verus_only, verus_spec(body =>
+                    ensures
+                        body is Some <==> body_start <= end <= rest@.len(),
+                        body matches Some(b) ==> b@ == rest@.subrange(body_start as int, end as int),
+                ))]
+                |end: usize| -> Option<&'a [u8]> { rest.get(body_start..end) },
+            )
         else {
             return Err(PartError::RecordStraddles);
         };
@@ -249,15 +299,38 @@ impl<'a> EntryRecord<'a> {
             id,
             body,
         };
+        #[cfg(verus_only)]
+        proof! {
+            let (r, n, m) = (record.rec(), id_len as int, body_len as int);
+            assert(r.body_bytes() =~= bytes@.subrange(7 + n, 7 + n + m));
+            rec_from_fields(r, bytes@, m);
+            assert(bytes.len() == bytes@.len());
+        }
         Ok((record, 3 + body_start + body_len))
     }
 
     /// Decode `bytes` as exactly one record: the reassembled bytes of a
     /// multi-part entry. Trailing bytes are refused.
-    #[cfg_attr(verus_only, verifier::external_body)]
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(record) ==> record.rec().ok() && record.rec().bytes() == bytes@,
+            r is Err ==> forall|x: Rec| x.ok() ==> #[trigger] x.bytes() != bytes@,
+    ))]
     pub fn decode_exact(bytes: &'a [u8]) -> Result<Self, PartError> {
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|x: Rec| x.ok() && #[trigger] x.bytes() == bytes@ implies starts(bytes@, x.bytes()) by {
+                assert(bytes@.take(bytes@.len() as int) =~= bytes@);
+            }
+        }
         let (record, used) = Self::decode_prefix(bytes)?;
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|x: Rec| x.ok() && #[trigger] x.bytes() == bytes@ implies x == record.rec() by {
+                rec_unique(x, record.rec(), bytes@);
+            }
+            assert(bytes@.take(bytes@.len() as int) =~= bytes@);
+        }
         if used != bytes.len() {
             return Err(PartError::TrailingBytes);
         }
@@ -267,18 +340,63 @@ impl<'a> EntryRecord<'a> {
 
 /// Decode an unsliced part's payload: one or more whole records,
 /// back to back, filling it exactly.
-#[cfg_attr(verus_only, verifier::external_body)]
-#[cfg_attr(verus_only, verus_spec())]
+///
+/// THEOREM. Accepts a payload exactly if it is the encodings of one or more records
+/// back to back, and then gives those records in order. For any other bytes it
+/// returns an error: it ends, and does not panic or read out of bounds.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r matches Ok(v) ==> v@.len() > 0 && all_ok(recs(v@)) && recs_bytes(recs(v@)) == payload@,
+        r is Err ==> forall|s: Seq<Rec>| s.len() > 0 && all_ok(s) ==> #[trigger] recs_bytes(s) != payload@,
+))]
+#[cfg_attr(verus_only, verifier::loop_isolation(false))]
 pub fn decode_records(mut payload: &[u8]) -> Result<Vec<EntryRecord<'_>>, PartError> {
+    #[cfg(verus_only)]
+    proof_decl! {
+        let ghost all = payload@;
+        let ghost s = choose|s: Seq<Rec>| s.len() > 0 && all_ok(s) && #[trigger] recs_bytes(s) == all;
+        let ghost some = s.len() > 0 && all_ok(s) && recs_bytes(s) == all;
+        if some {
+            recs_front(s);
+            assert(s[0].ok());
+            rec_len(s[0]);
+        }
+    }
     if payload.is_empty() {
         return Err(PartError::EmptyPayload);
     }
     let mut records = Vec::new();
+    #[cfg(verus_only)]
+    proof! { assert(recs_bytes(recs(records@)) + payload@ =~= all); }
+    #[cfg_attr(verus_only, verus_spec(
+            invariant
+                all_ok(recs(records@)), recs_bytes(recs(records@)) + payload@ == all,
+                records@.len() > 0 || payload@.len() > 0,
+                some == (s.len() > 0 && all_ok(s) && recs_bytes(s) == all),
+                some == exists|s: Seq<Rec>| s.len() > 0 && all_ok(s) && #[trigger] recs_bytes(s) == all,
+            decreases payload@.len(),
+    ))]
     while !payload.is_empty() {
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost (before, had) = (payload@, records@);
+            if some {
+                recs_next(recs(had), before, s);
+            }
+        }
         let (record, used) = EntryRecord::decode_prefix(payload)?;
         records.push(record);
         payload = &payload[used..];
+        #[cfg(verus_only)]
+        proof! {
+            rec_len(record.rec());
+            recs_push(recs(had), record.rec());
+            assert(recs(records@) =~= recs(had).push(record.rec()));
+            assert(recs_bytes(recs(records@)) + payload@ =~= recs_bytes(recs(had)) + before);
+        }
     }
+    #[cfg(verus_only)]
+    proof! { assert(recs_bytes(recs(records@)) + payload@ =~= recs_bytes(recs(records@))); }
     Ok(records)
 }
 

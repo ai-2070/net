@@ -1,12 +1,19 @@
 name: Proofs
 
-# Verus proves statements about `net-mesh-wire`'s capability-part receiver:
+# Verus proves statements about `net-mesh-wire`:
 # net/crates/net/wire/proof/README.md says which, and what to do when this fails.
 on:
   push:
     branches: ["**"]
     paths:
       - "net/crates/net/wire/src/cap_part/**"
+      - "net/crates/net/wire/src/route_hop.rs"
+      - "net/crates/net/wire/src/route_codec.rs"
+      - "net/crates/net/wire/src/crypto.rs"
+      - "net/crates/net/wire/src/aead.rs"
+      - "net/crates/net/wire/src/atomic64.rs"
+      - "net/crates/net/wire/src/noise_resolver.rs"
+      - "net/crates/net/wire/src/peer_addr.rs"
       - "net/crates/net/wire/proof/**"
       - ".github/workflows/proofs.yml"
 
@@ -25,11 +32,11 @@ env:
   VERUS: 0.2026.12.20.7c69201
   VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
   VERUS_RUST: 1.100.1
-  NOCAP: 872a360a3546fb194735f8ec5783a54d809a01fd
+  NOCAP: ffe221284a90451546dd7978db82887d531ea312
 
 jobs:
   cap-part:
-    name: Capability parts (${{ matrix.what }})
+    name: Wire proofs (${{ matrix.what }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:

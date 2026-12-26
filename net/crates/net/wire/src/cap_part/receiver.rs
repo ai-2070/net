@@ -67,6 +67,8 @@ use super::{
 #[cfg(verus_only)]
 include!("../../proof/src/invariant.rs");
 #[cfg(verus_only)]
+include!("../../proof/src/wants.rs");
+#[cfg(verus_only)]
 #[path = "../../proof/src/fencing.rs"]
 mod fencing;
 
@@ -422,6 +424,7 @@ pub struct ReceiverCounters {
 pub const FLOW_PAUSE_MS: u64 = 500;
 
 /// One revision whose parts are not all present.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingRevision {
     /// The era.
@@ -607,13 +610,29 @@ impl Bitmap {
 
     /// The runs of missing parts, ascending. Whole words that are all
     /// held or all missing are stepped over at once.
-    #[cfg_attr(verus_only, verifier::external)]
+    ///
+    /// THEOREM. For a bitmap that satisfies its invariant, a part number lies in one of
+    /// these ranges if and only if it is below `part_count` and the bitmap does not hold
+    /// it. The ranges are ascending, none is inverted, and a held part lies between each
+    /// two. This ends and does not panic.
+    #[cfg_attr(verus_only, verus_spec(ranges =>
+        requires self.wf(),
+        ensures unheld(ranges@, self.bits@, self.part_count as int), ascending(ranges@), apart(ranges@), below(ranges@, self.part_count as int),
+    ))]
     fn missing_ranges(&self) -> Vec<PartRange> {
         let count = u32::from(self.part_count);
         let mut ranges = Vec::new();
         let mut start: Option<u32> = None;
         let mut part = 0u32;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                self.wf(), count == self.part_count, part <= count,
+                scanned(ranges@, start, self.bits@, part as int),
+            decreases count - part,
+        ))]
         while part < count {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost (ranges0, start0) = (ranges@, start); }
             let word = self.bits[(part / 64) as usize];
             let whole = part.is_multiple_of(64) && part + 64 <= count;
             let (held, step) = if whole && (word == 0 || word == u64::MAX) {
@@ -621,6 +640,13 @@ impl Bitmap {
             } else {
                 (word & (1 << (part % 64)) != 0, 1)
             };
+            #[cfg(verus_only)]
+            proof! {
+                assert forall|p: int| part <= p < part + step implies #[trigger] bit(self.bits@, p) == held by {
+                    whole_word((p % 64) as u64);
+                    assert(p / 64 == part / 64);
+                }
+            }
             match (held, start) {
                 (false, None) => start = Some(part),
                 (true, Some(first)) => {
@@ -629,9 +655,13 @@ impl Bitmap {
                 }
                 _ => {}
             }
+            #[cfg(verus_only)]
+            proof! { scan(ranges0, start0, self.bits@, part as int, held, step as int, ranges@, start); }
             part += step;
         }
         if let Some(first) = start {
+            #[cfg(verus_only)]
+            proof! { names_push(ranges@, PartRange { first: first as u16, last: (count - 1) as u16 }); }
             ranges.push(PartRange::new(first as u16, (count - 1) as u16));
         }
         ranges
@@ -2239,13 +2269,45 @@ impl CapPartReceiver {
 
     /// What `stream` is missing of its current era, revision by revision
     /// (§7). Empty when it is complete or unknown.
-    #[cfg_attr(verus_only, verifier::external)]
+    ///
+    /// THEOREM. For a receiver that satisfies the invariant, a part is listed if and
+    /// only if its revision is at most the highest one named of the stream's current
+    /// era and either the revision is tracked and the part, below its `part_count`, is
+    /// not held, or the revision is not tracked and the part is one of the first
+    /// [`MAX_WANT_PARTS`]. Each revision is listed at most once, in ascending order,
+    /// with ascending ranges, none inverted. This ends and does not panic.
+    #[cfg_attr(verus_only, verus_spec(missing =>
+        requires self.wf(),
+        ensures
+            forall|r: u32, p: int| #[trigger] told(missing@, r, p) <==> self.lacks(stream, r, p),
+            forall|i: int| 0 <= i < missing@.len() ==> ascending((#[trigger] missing@[i]).ranges@) && missing@[i].era == self.standing_era(stream),
+            forall|i: int, j: int| 0 <= i < j < missing@.len() ==> (#[trigger] missing@[i]).revision < (#[trigger] missing@[j]).revision,
+    ))]
     pub fn missing(&self, stream: StreamId) -> Vec<MissingRevision> {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let Some(state) = self.streams.get(&stream) else {
             return Vec::new();
         };
         let mut out = Vec::new();
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                self.wf(), self.streams@.contains_key(stream), *state == self.streams@[stream],
+                it.seq().len() == state.highest_revision + 1, forall|i: int| 0 <= i < it.seq().len() ==> #[trigger] it.seq()[i] == i,
+                forall|r: u32, p: int| #[trigger] told(out@, r, p) <==> r < it.index() && state.lacks(r, p),
+                forall|i: int| 0 <= i < out@.len() ==> ascending((#[trigger] out@[i]).ranges@) && out@[i].era == state.era && out@[i].revision < it.index(),
+                forall|i: int, j: int| 0 <= i < j < out@.len() ==> (#[trigger] out@[i]).revision < (#[trigger] out@[j]).revision,
+        ))]
         for revision in 0..=state.highest_revision {
+            #[cfg(verus_only)]
+            proof! {
+                if state.revisions@.contains_key(revision) && state.revisions@[revision].full() {
+                    full_holds(state.revisions@[revision].bits@, state.revisions@[revision].part_count as nat);
+                }
+                window();
+            }
+            #[cfg(verus_only)]
+            proof_decl! { let ghost listed = out@; }
             match state.revisions.get(&revision) {
                 Some(bitmap) if bitmap.is_full() => {}
                 Some(bitmap) => out.push(MissingRevision {
@@ -2269,6 +2331,18 @@ impl CapPartReceiver {
                     highest_arrived: None,
                 }),
             }
+            #[cfg(verus_only)]
+            proof! {
+                if out@.len() > listed.len() {
+                    let m = out@.last();
+                    told_push(listed, m);
+                    assert(out@ =~= listed.push(m));
+                    if !state.revisions@.contains_key(revision) { assert(m.ranges@ =~= seq![PartRange { first: 0, last: (MAX_WANT_PARTS - 1) as u16 }]); }
+                    assert(forall|p: int| #[trigger] names(m.ranges@, p) <==> state.lacks(revision, p));
+                } else {
+                    assert(forall|p: int| !#[trigger] state.lacks(revision, p));
+                }
+            }
         }
         out
     }
@@ -2276,12 +2350,44 @@ impl CapPartReceiver {
     /// [`Self::missing`] as `Want` messages within the bounds of §7: each
     /// names at most [`MAX_WANT_RANGES`] ranges and [`MAX_WANT_PARTS`]
     /// parts, a long run split across several.
-    #[cfg_attr(verus_only, verifier::external)]
+    ///
+    /// THEOREM. For a receiver that satisfies the invariant, the `Want`s ask for
+    /// exactly the parts [`Self::missing`] lists: those of tracked revisions of the
+    /// stream's current era that are not held, and the first [`MAX_WANT_PARTS`] of each
+    /// revision, up to the highest named, that is not tracked. None is asked for twice,
+    /// and each `Want` is for this stream and era and passes [`Want::validate`]. This
+    /// ends and does not panic.
+    #[cfg_attr(verus_only, verus_spec(wants =>
+        requires self.wf(),
+        ensures
+            forall|r: u32, p: int| #[trigger] sought(wants@, r, p) <==> self.lacks(stream, r, p),
+            forall|i: int| 0 <= i < wants@.len() ==> (#[trigger] wants@[i]).valid() && wants@[i].target.origin == stream.origin
+                && wants@[i].target.scope == stream.scope && wants@[i].target.era == self.standing_era(stream),
+            all_in_order(wants@),
+    ))]
     pub fn wants(&self, stream: StreamId) -> Vec<Want> {
-        self.missing(stream)
-            .iter()
-            .flat_map(|missing| revision_wants(stream, missing))
-            .collect()
+        let missing = self.missing(stream);
+        let mut wants = Vec::new();
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                it.seq().len() == missing@.len(), forall|i: int| 0 <= i < it.seq().len() ==> *#[trigger] it.seq()[i] == missing@[i],
+                forall|i: int| 0 <= i < missing@.len() ==> ascending((#[trigger] missing@[i]).ranges@) && missing@[i].era == self.standing_era(stream),
+                forall|i: int, j: int| 0 <= i < j < missing@.len() ==> (#[trigger] missing@[i]).revision < (#[trigger] missing@[j]).revision,
+                forall|r: u32, p: int| #[trigger] sought(wants@, r, p) <==> told(missing@.take(it.index()), r, p),
+                forall|i: int| 0 <= i < wants@.len() ==> (#[trigger] wants@[i]).valid() && wants@[i].target.origin == stream.origin
+                    && wants@[i].target.scope == stream.scope && wants@[i].target.era == self.standing_era(stream),
+                forall|i: int, j: int| 0 <= i < wants@.len() && it.index() <= j < missing@.len() ==> (#[trigger] wants@[i]).target.revision < (#[trigger] missing@[j]).revision,
+                all_in_order(wants@),
+        ))]
+        for revision in &missing {
+            let mut more = revision_wants(stream, revision);
+            #[cfg(verus_only)]
+            proof! { sought_more(wants@, more@, missing@, it.index()); }
+            wants.append(&mut more);
+        }
+        #[cfg(verus_only)]
+        proof! { assert(missing@.take(missing@.len() as int) =~= missing@); }
+        wants
     }
 
     /// Drop every partial `peer` opened (its session ended). Their parts
@@ -2384,6 +2490,20 @@ impl CapPartReceiver {
 /// [`MAX_WANT_PARTS`] parts, a long run split across several. What
 /// [`CapPartReceiver::wants`] does for every missing revision, for a
 /// caller that asks only for the revisions due.
+///
+/// THEOREM. If the missing ranges are ascending and none is inverted, as those of
+/// [`CapPartReceiver::missing`] are, the `Want`s name exactly the parts in them, and
+/// none twice. Each `Want` is for that revision and passes [`Want::validate`]: 1 to
+/// [`MAX_WANT_RANGES`] ascending ranges, at most [`MAX_WANT_PARTS`] parts. This ends
+/// and does not panic.
+#[cfg_attr(verus_only, verus_spec(wants =>
+    requires ascending(missing.ranges@),
+    ensures
+        forall|p: int| #[trigger] asks(wants@, p) <==> names(missing.ranges@, p),
+        forall|i: int| 0 <= i < wants@.len() ==> (#[trigger] wants@[i]).valid()
+            && wants@[i].target == (RevisionId { origin: stream.origin, scope: stream.scope, era: missing.era, revision: missing.revision }),
+        in_order(wants@),
+))]
 pub fn revision_wants(stream: StreamId, missing: &MissingRevision) -> Vec<Want> {
     let target = RevisionId {
         origin: stream.origin,
@@ -2394,10 +2514,35 @@ pub fn revision_wants(stream: StreamId, missing: &MissingRevision) -> Vec<Want> 
     let mut wants = Vec::new();
     let mut ranges: Vec<PartRange> = Vec::new();
     let mut parts = 0usize;
+    #[cfg(verus_only)]
+    proof_decl! {
+        let ghost src = missing.ranges@;
+        let ghost mut hi = 0int;
+    }
+    #[cfg_attr(verus_only, verus_spec(it =>
+        invariant
+            src == missing.ranges@, ascending(src),
+            it.seq().len() == src.len(), forall|i: int| 0 <= i < it.seq().len() ==> *#[trigger] it.seq()[i] == src[i],
+            hi == (if it.index() == 0 { 0 } else { src[it.index() - 1].last + 1 }),
+            split_up(wants@, ranges@, src, hi, target), parts == parts_in(ranges@),
+    ))]
     for range in &missing.ranges {
         let mut first = range.first;
+        #[cfg(verus_only)]
+        proof! { split_skip(wants@, ranges@, src, hi, it.index(), target); }
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                src == missing.ranges@, 0 <= it.index() < src.len(), *range == src[it.index()],
+                range.first <= first <= range.last, parts == parts_in(ranges@),
+            invariant_except_break
+                split_up(wants@, ranges@, src, first as int, target),
+            ensures split_up(wants@, ranges@, src, range.last + 1, target),
+            decreases range.last - first,
+        ))]
         loop {
             if ranges.len() == MAX_WANT_RANGES || parts == MAX_WANT_PARTS {
+                #[cfg(verus_only)]
+                proof! { split_flush(wants@, Want { target, ranges }, src, first as int); }
                 wants.push(Want {
                     target,
                     ranges: core::mem::take(&mut ranges),
@@ -2408,6 +2553,12 @@ pub fn revision_wants(stream: StreamId, missing: &MissingRevision) -> Vec<Want> 
             let span = u32::from(range.last - first) + 1;
             let take = span.min(room);
             let last = first + (take - 1) as u16;
+            #[cfg(verus_only)]
+            proof! {
+                let piece = PartRange { first, last };
+                split_push(wants@, ranges@, src, piece, it.index(), target);
+                names_push(ranges@, piece);
+            }
             ranges.push(PartRange::new(first, last));
             parts += take as usize;
             if last == range.last {
@@ -2415,7 +2566,11 @@ pub fn revision_wants(stream: StreamId, missing: &MissingRevision) -> Vec<Want> 
             }
             first = last + 1;
         }
+        #[cfg(verus_only)]
+        proof! { hi = range.last + 1; }
     }
+    #[cfg(verus_only)]
+    proof! { split_done(wants@, ranges, src, hi, target); }
     if !ranges.is_empty() {
         wants.push(Want { target, ranges });
     }

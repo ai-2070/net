@@ -30,8 +30,41 @@ tick-drops-stream-in-use|receiver|s/&& !self.partials.keys().any(/\&\& self.part
 forgotten-partials-stay|receiver|/fn forget_origin/,$s/^            self.remove_partial(id);/            {}/
 part-number-unchecked|header|s/ || header.part_number >= header.part_count//
 slice-index-unchecked|header|s/if self.slice_index >= self.slice_count/if false/
+missing-word-inverted|receiver|s/(word == u64::MAX, 64)/(word == 0, 64)/
+missing-run-too-long|receiver|s/first as u16, (part - 1) as u16)/first as u16, part as u16)/
+want-over-part-limit|receiver|s/ || parts == MAX_WANT_PARTS {/ {/
+want-over-range-limit|receiver|s/if ranges.len() == MAX_WANT_RANGES/if ranges.len() > MAX_WANT_RANGES/
+want-loses-parts|receiver|s/first = last + 1;/first = range.last;/
+last-revision-not-asked|receiver|s/in 0..=state.highest_revision/in 0..state.highest_revision/
+first-window-too-long|receiver|s/MAX_WANT_PARTS as u16 - 1)/MAX_WANT_PARTS as u16)/
+want-any-total|repair|s/if total > MAX_WANT_PARTS/if false/
+want-trailing-bytes|repair|s/if rest.len() > n . 4 {/if false {/
+want-scope-swapped|repair|s/\[target\[8\], target\[9\]\]/[target[9], target[8]]/
 theorem-without-lapse|fencing|s/==> !(#.trigger. calls.i.).reopens(states.i., s)$/==> (#[trigger] calls[i]) == calls[i]/
 theorem-too-strong|fencing|s/version_of(k).0 >= b.streams/version_of(k).0 > b.streams/
+header-field-misplaced|header|s/part_count: u16_at(bytes, 51)/part_count: u16_at(bytes, 49)/
+framing-written-out-of-order|header|s/&self.slice_index.to_le_bytes/\&self.slice_count.to_le_bytes/
+refresh-of-any-part|header|s/if header.part_number != 0 {/if false {/
+record-length-unchecked|record|s/let Some(len_bytes) = rest.get(id_len..id_len + 4) else/let Some(len_bytes) = Some(\&rest[id_len..id_len + 4]) else/
+record-length-wrong|record|s/3 + body_start + body_len/body_start + body_len/
+tombstone-body-dropped|record|s/(true, false) => return Err(PartError::TombstoneWithBody)/(true, false) => None/
+trailing-bytes-accepted|record|s/if used != bytes.len() {/if false {/
+records-never-end|record|s/payload = &payload\[used..\];/payload = \&payload[0..];/
+empty-body-encoded|record|s/if self.body.is_some() && body.is_empty() {/if false {/
+theorem-longer-parts|codec|s/PART_SIGNATURE_SIZE <= MAX_PART_BYTES/PART_SIGNATURE_SIZE <= MAX_PART_BYTES + 1/
+hop-jump-of-128-clears|route_hop|s/if advance > W {/if advance >= W {/
+hop-old-highest-unmarked|route_hop|s/ | (1u128 << (advance - 1))$//
+hop-window-too-narrow|route_hop|s/if behind > W {/if behind >= W {/
+hop-mark-not-kept|route_hop|s/self.seen |= bit;/{}/
+hop-tag-unchecked|route_hop|s/if !bool::from(subtle/if false \&\& !bool::from(subtle/
+hop-length-unchecked|route_hop|s/if buf.len() < ROUTE_HOP_OVERHEAD + ROUTING_HEADER_SIZE {/if buf.len() < ROUTING_HEADER_SIZE {/
+packet-mark-not-kept|crypto|s/self.bitmap.word. |= mask;/{}/
+packet-shift-off-by-one|crypto|s/(received - self.rx_counter).saturating_add(1);/received - self.rx_counter;/
+packet-carry-lost|crypto|s/if i > word_shift {/if i > word_shift + 1 {/
+packet-window-too-wide|crypto|s/if age >= Self::WINDOW_SIZE {/if age > Self::WINDOW_SIZE {/
+packet-ceiling-admitted|crypto|/fn commit/,/fn warn_bitmap_reset/s/if received == u64::MAX {/if false {/
+theorem-hop-width|replay|s/calls@.i., 128)/calls@[i], 127)/
+theorem-ignores-spent|replay_packet|s/^            && !step_admitted(steps, said, i, (u64::MAX - 1) as u64),$/            ,/
 LIST
 }
 
@@ -42,9 +75,13 @@ run() {
     name=${line%%|*}; line=${line#*|}; file=${line%%|*}; edit=${line#*|}
     [ $# -eq 0 ] || [[ " $* " == *" $name "* ]] || continue
     n=$((n + 1)); [ $((n % JOBS)) -eq "$job" ] || continue
-    rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/src" "$dir/proof"
-    cp -r "$wire/src/cap_part" "$dir/src/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
-    case $file in fencing) file=$dir/proof/src/fencing.rs ;; *) file=$dir/src/cap_part/$file.rs ;; esac
+    rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/proof"
+    cp -r "$wire/src" "$dir/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
+    case $file in
+      fencing | codec | replay | replay_packet) file=$dir/proof/src/$file.rs ;;
+      route_hop | crypto) file=$dir/src/$file.rs ;;
+      *) file=$dir/src/cap_part/$file.rs ;;
+    esac
     cp "$file" "$dir/before"
     case $edit in '|'*) edit="s$edit" ;; esac
     sed -i "$edit" "$file"
