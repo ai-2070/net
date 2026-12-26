@@ -1703,13 +1703,19 @@ impl RedexFile {
         readers.push(reader);
     }
 
-    /// Whether every event from `seq` on is still here.
-    pub(crate) fn holds_from(&self, seq: u64) -> bool {
+    /// Where the log begins: the oldest event it holds, or, while it holds
+    /// none, the next one.
+    pub(crate) fn first_position(&self) -> u64 {
         let state = self.inner.state.lock();
         match state.index.first() {
-            Some(first) => first.seq <= seq,
-            None => self.inner.next_seq.load(Ordering::Acquire) <= seq,
+            Some(first) => first.seq,
+            None => self.inner.next_seq.load(Ordering::Acquire),
         }
+    }
+
+    /// Whether every event from `seq` on is still here.
+    pub(crate) fn holds_from(&self, seq: u64) -> bool {
+        self.first_position() <= seq
     }
 
     /// Drop every event below `seq` that no fold on this file still needs.

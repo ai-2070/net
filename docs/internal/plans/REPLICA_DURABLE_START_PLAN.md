@@ -2,15 +2,25 @@
 
 ## Status
 
-**Proposed 2026-12-25. Nothing here is built; the decisions at the end are the
-owner's.** It answers issue 177 of
+**Being built since 2026-12-26.** The user asked for the gap to be fixed without
+answering the four decisions at the end, so each was **taken as recommended**.
+
+| Slice | State |
+|---|---|
+| 1. Folds notice a hole | Built |
+| 2. `skip_to` for an empty persistent file | Open |
+| 3. The runtime uses it | Open |
+| 4. The reset of a file with entries | Open |
+| 5. Bindings and docs | Open |
+
+It answers issue 177 of
 [`PERF_AUDIT_2026_12_23_FAILURE_MODES.md`](../misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md)
 and REPL-10 of [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md),
-which asks for "an explicitly durable reset/anchor protocol". The first step has
-landed: such a replica backs off, warns, and counts in
-`behind_retention_total`. Paths are relative to
-`net/crates/net/src/adapter/net/`. What is said about the code comes from
-reading it, not from tests.
+which asks for "an explicitly durable reset/anchor protocol". Before it, such a
+replica only backed off, warned, and counted in `behind_retention_total`. Paths
+are relative to `net/crates/net/src/adapter/net/`. The plan was first written
+from reading the code; where the code turned out to differ, the text has been
+corrected and says so.
 
 ## The problem
 
@@ -175,6 +185,9 @@ Each is a commit that stands on its own.
 1. **Folds notice a hole.** The live path of the fold checks that each event
    follows the last, and stops with an error as the lag path does. An open
    refuses a checkpoint that ends before the log begins.
+   As built, the check is in the generic adapter, so it covers every fold, and
+   an event that recovery dropped as damaged stops a live fold too, as it did
+   the lag path. The refused open is `CortexAdapterError::StateBehindLog`.
    *Tests:* `skip_to` under a live store stops it and does not change its state;
    an open with such a checkpoint fails and names both positions.
 2. **`skip_to` for an empty persistent file (A)**, and the stricter reading of

@@ -78,10 +78,17 @@ impl<State: Send + Sync> LogReader for AdapterInner<State> {
         if self.closed.load(Ordering::Acquire) || !self.running.load(Ordering::Acquire) {
             return None;
         }
-        Some(match self.folded_through_seq.load(Ordering::Acquire) {
+        Some(self.next_to_fold())
+    }
+}
+
+impl<State> AdapterInner<State> {
+    /// The sequence of the next event to fold: the one after the last.
+    fn next_to_fold(&self) -> u64 {
+        match self.folded_through_seq.load(Ordering::Acquire) {
             u64::MAX => self.start_seq,
-            folded => folded + 1,
-        })
+            folded => folded.saturating_add(1),
+        }
     }
 }
 
@@ -919,6 +926,15 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
             StartPosition::LiveOnly => file.next_seq(),
             StartPosition::FromSeq(n) => n,
         };
+        // A state that ends before the log begins: the events between them
+        // are gone, and folding the rest onto it would hide that.
+        let log_starts_at = file.first_position();
+        if start_seq > 0 && log_starts_at > start_seq {
+            return Err(CortexAdapterError::StateBehindLog {
+                state_ends_at: start_seq - 1,
+                log_starts_at,
+            });
+        }
 
         let state = Arc::new(RwLock::new(initial_state));
         // Initial watermark encodes "applied through start_seq-1", so
@@ -1001,6 +1017,19 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
                             }
                             other => other,
                         };
+                        // An event that does not follow the last one: what is
+                        // between them was never here (a replica that skipped
+                        // to what its leader still has), or is gone or
+                        // damaged. The catch-up looks again, and halts if the
+                        // events are really missing: a state without them
+                        // would be wrong from here on, and so would every
+                        // checkpoint of it.
+                        let next = match next {
+                            Some(Ok(event)) if event.entry.seq != inner_task.next_to_fold() => {
+                                Some(Err(RedexError::Lagged))
+                            }
+                            other => other,
+                        };
                         match next {
                             None => break 'outer,
                             Some(Err(RedexError::Lagged)) => {
@@ -1021,14 +1050,7 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
                                 // `Lagged` again and we'd loop on the
                                 // same signal indefinitely.
                                 let resume_head = 'catchup: loop {
-                                    let folded = inner_task
-                                        .folded_through_seq
-                                        .load(Ordering::Acquire);
-                                    let resume = if folded == u64::MAX {
-                                        start_seq
-                                    } else {
-                                        folded.saturating_add(1)
-                                    };
+                                    let resume = inner_task.next_to_fold();
                                     let head = inner_task.file.next_seq();
                                     if resume >= head {
                                         break 'catchup Some(head);
@@ -1065,9 +1087,9 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
                                             gap_start,
                                             gap_end = head,
                                             first_retained = events.first().map(|e| e.entry.seq),
-                                            "cortex fold task cannot recover \
-                                             from tail lag: events evicted by \
-                                             retention"
+                                            "cortex fold task stopped: events \
+                                             it still needs are no longer in \
+                                             the log"
                                         );
                                         break 'catchup None;
                                     }
@@ -1219,6 +1241,9 @@ where
     /// snapshot time), the tail starts at seq 0 — equivalent to
     /// `StartPosition::FromBeginning` with the deserialized initial
     /// state.
+    ///
+    /// Fails with [`CortexAdapterError::StateBehindLog`] when the log begins
+    /// after `last_seq + 1`: the events between them are gone.
     pub fn open_from_snapshot<F>(
         redex: &Redex,
         name: &ChannelName,
@@ -2793,6 +2818,80 @@ mod tests {
             .expect("the fold task must recover from an overflow-ended stream");
         assert_eq!(*adapter.state().read(), 20);
         assert!(adapter.is_running());
+    }
+
+    /// A replica that skips ahead leaves a hole in its log. The events after
+    /// it arrive on the live tail like any other, and used to be folded as if
+    /// nothing were missing.
+    #[tokio::test]
+    async fn a_live_fold_stops_at_a_hole_and_keeps_its_state() {
+        let redex = Redex::new();
+        let name = cn("cortex/live-hole");
+        let file = redex.open_file(&name, RedexFileConfig::default()).unwrap();
+        let adapter = CortexAdapter::<u64>::open(
+            &redex,
+            &name,
+            RedexFileConfig::default(),
+            CortexAdapterConfig::default(),
+            CountFold,
+            0u64,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            file.append(b"").unwrap();
+        }
+        adapter.wait_for_seq(2).await.unwrap();
+
+        file.skip_to(10).unwrap();
+        assert_eq!(file.append(b"").unwrap(), 10);
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_secs(5), adapter.wait_for_seq(10))
+                .await
+                .expect("the stopped fold must release waiters");
+        assert_eq!(waited, Err(Some(2)));
+        assert!(!adapter.is_running());
+        assert_eq!(*adapter.state().read(), 3, "event 10 was not folded");
+        assert_eq!(adapter.snapshot().unwrap().1, Some(2));
+    }
+
+    /// The same hole after a restart: the state ends before the log begins.
+    #[tokio::test]
+    async fn an_open_refuses_a_state_that_ends_before_the_log_begins() {
+        let redex = Redex::new();
+        let name = cn("cortex/state-behind-log");
+        let file = redex.open_file(&name, RedexFileConfig::default()).unwrap();
+        let open = |last_seq| {
+            CortexAdapter::<u64>::open_from_snapshot(
+                &redex,
+                &name,
+                RedexFileConfig::default(),
+                CortexAdapterConfig::default(),
+                CountFold,
+                &postcard::to_allocvec(&3u64).unwrap(),
+                Some(last_seq),
+            )
+        };
+        file.skip_to(10).unwrap();
+        // The log holds nothing yet, and then one event: the same hole.
+        for _ in 0..2 {
+            let refused = open(2).unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    CortexAdapterError::StateBehindLog {
+                        state_ends_at: 2,
+                        log_starts_at: 10
+                    }
+                ),
+                "{refused}"
+            );
+            let message = refused.to_string();
+            assert!(message.contains("seq 2,") && message.contains("seq 10:"));
+            file.append(b"").unwrap();
+        }
+        let adapter = open(9).expect("a state that ends right before the log");
+        adapter.wait_for_seq(11).await.unwrap();
+        assert_eq!(*adapter.state().read(), 5);
     }
 
     /// CTX-03: the fold task holds the adapter's state while it awaits
