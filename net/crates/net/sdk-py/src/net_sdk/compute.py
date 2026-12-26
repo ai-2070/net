@@ -171,7 +171,9 @@ class DaemonRuntime:
         to 4 GiB), ``max_inflight_bytes`` the most for all of them at once (one
         full snapshot), and ``max_log_bytes`` the most for what a daemon does
         during its move. Large moves need ``chunk_dir`` on both nodes: a
-        directory for this alone, where encrypted chunks are kept meanwhile."""
+        directory for this alone, where encrypted chunks are kept meanwhile. A
+        target also records there which daemons it has restored, of any size,
+        to know it after a restart."""
         self._native.set_migration_limits(
             max_snapshot_bytes=max_snapshot_bytes,
             max_inflight_bytes=max_inflight_bytes,

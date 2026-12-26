@@ -1384,8 +1384,7 @@ mod network_tests {
             40,
         ];
         for on_disk in [false, true] {
-            #[cfg(not(feature = "dataforts"))]
-            if on_disk {
+            if on_disk && !cfg!(feature = "dataforts") {
                 continue;
             }
             let large_from = on_disk.then_some(64 << 10);

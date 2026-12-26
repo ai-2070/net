@@ -69,7 +69,12 @@ pub struct MigrationLimits {
     /// fetches and replays it.
     pub max_log_bytes: u64,
     /// Where the encrypted chunks of large snapshots are kept while a daemon
-    /// moves. A directory for this alone: what is in it is deleted.
+    /// moves. A directory for one node and for this alone: what is in it is
+    /// deleted.
+    ///
+    /// The node also keeps there which snapshots it has restored in the last
+    /// minutes, of daemons of any size, so that it does not take one again after
+    /// a restart. Without a directory a restart forgets that.
     pub chunk_dir: Option<PathBuf>,
 }
 

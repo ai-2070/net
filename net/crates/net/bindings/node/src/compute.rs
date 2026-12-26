@@ -261,7 +261,8 @@ pub struct MigrationLimitsJs {
     /// 64 MiB, the default, to 4 GiB.
     pub max_log_bytes: Option<BigInt>,
     /// Where the encrypted chunks of large snapshots are kept while a daemon
-    /// moves. A directory for this alone.
+    /// moves. A directory for this alone. A target also records there which
+    /// daemons it has restored, of any size, to know it after a restart.
     pub chunk_dir: Option<String>,
 }
 

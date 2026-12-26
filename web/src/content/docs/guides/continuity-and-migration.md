@@ -133,6 +133,10 @@ kept during the move. The method is `set_migration_limits` in Rust and Python,
 too busy for its events to fit in 64 MiB during the move needs a larger
 `max_log_bytes` on both nodes too.
 
+Set `chunk_dir` on a target also if it only takes small daemons. It then records there
+which snapshots it has restored, and after a restart does not take one of the last ten
+minutes again.
+
 An operator can also abort a migration in flight: `AdminEvent::KillMigration`
 is the Deck-side proposal that cancels one by id (`IceCommands.killMigration` in
 TypeScript, `IceCommands.kill_migration` in Python). See

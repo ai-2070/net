@@ -20,6 +20,7 @@ pub mod migration_target;
 pub mod orchestrator;
 mod registry;
 pub mod replica_group;
+pub(crate) mod restored;
 mod scheduler;
 pub(crate) mod snapshot_proof;
 pub mod standby_group;

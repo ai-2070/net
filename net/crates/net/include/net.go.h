@@ -1360,7 +1360,9 @@ int                     net_compute_runtime_start(
  * node. Call it before `net_compute_runtime_start`, which announces
  * the limits. Sizes are in bytes, 0 is the default. `chunk_dir` is
  * `chunk_dir_len` bytes of UTF-8, or NULL for none: a directory for
- * the encrypted chunks of such moves alone. Returns NET_COMPUTE_OK,
+ * the encrypted chunks of such moves alone, and for the record of
+ * which daemons this node has restored, which it so knows after a
+ * restart. Returns NET_COMPUTE_OK,
  * NET_COMPUTE_ERR_NULL on a NULL handle, NET_COMPUTE_ERR_INVALID_UTF8,
  * or NET_COMPUTE_ERR_CALL_FAILED with a detail in `*err_out` (free via
  * `net_compute_free_cstring`). */
