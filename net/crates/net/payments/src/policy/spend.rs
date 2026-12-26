@@ -286,10 +286,27 @@ pub struct Reservation {
     /// recorded reservation, one holder.
     #[serde(default = "one_holder")]
     pub holders: u32,
+    /// The payload signed for this quote (base64), once there is one, for a
+    /// scheme whose wallet signs a different transfer every time it is asked.
+    ///
+    /// The budget is committed once per quote, so at most one transfer may
+    /// be signed per quote: every later attempt re-presents this one. The
+    /// provider chooses which quote it answers with, so without the record
+    /// it could repeat one quote and collect a new transfer for every
+    /// purchase, each of them a "retry" that costs the day's budget nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_b64: Option<String>,
 }
 
 fn one_holder() -> u32 {
     1
+}
+
+fn decode_payload(b64: &str) -> Result<Vec<u8>, SpendError> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| SpendError::Malformed(format!("signed payload on file: {e}")))
 }
 
 impl Reservation {
@@ -638,6 +655,7 @@ impl SpendPolicyEngine {
                         asset: requirements_asset.clone(),
                         amount: amount.clone(),
                         holders: 1,
+                        payload_b64: None,
                     },
                 );
                 dirty = true;
@@ -732,6 +750,49 @@ impl SpendPolicyEngine {
         })
         .await?;
         Ok(())
+    }
+
+    /// The payload already signed for `quote_id`, if any. See
+    /// [`Reservation::payload_b64`].
+    pub(crate) async fn signed_payload(
+        &self,
+        quote_id: &str,
+    ) -> Result<Option<Vec<u8>>, SpendError> {
+        self.reservation(quote_id)
+            .await?
+            .and_then(|r| r.payload_b64)
+            .map(|b64| decode_payload(&b64))
+            .transpose()
+    }
+
+    /// Put the payload just signed for `quote_id` on file, **before** it is
+    /// sent anywhere, and return the one to send: `payload`, or the one that
+    /// another attempt put there first, in which case `payload` has to be
+    /// dropped. Refused without a reservation: nothing would count it.
+    pub(crate) async fn record_signed_payload(
+        &self,
+        quote_id: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, SpendError> {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+        let on_file = mutate_json_if_changed::<SpendPolicyFile, _, _>(&self.path, |s| {
+            match s.reservations.get_mut(quote_id) {
+                None => (None, false),
+                Some(reservation) => {
+                    let first = reservation.payload_b64.is_none();
+                    let on_file = reservation.payload_b64.get_or_insert(b64);
+                    (Some(on_file.clone()), first)
+                }
+            }
+        })
+        .await?;
+        match on_file {
+            Some(b64) => decode_payload(&b64),
+            None => Err(SpendError::Malformed(
+                "no spend reservation for this quote: reserve before signing".to_string(),
+            )),
+        }
     }
 
     /// The reservation currently on file for `quote_id`, if any.
