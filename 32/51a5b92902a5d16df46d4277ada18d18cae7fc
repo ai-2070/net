@@ -1,0 +1,21 @@
+net/crates/net/src/adapter/net/behavior/org_sensing_demand.rs
+  s_77756dea984ca7::t_222d462abdb8f2 2454-2455,2469-2471
+net/crates/net/tests/channel_auth.rs
+  s_77756dea984ca7::t_222d462abdb8f2 1270-1272
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3251a5b92902a5d16df46d4277ada18d18cae7fc",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
