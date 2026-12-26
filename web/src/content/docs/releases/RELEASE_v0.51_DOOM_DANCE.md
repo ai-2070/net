@@ -62,7 +62,7 @@ New on the Rust `OrgClient`:
 | `avoiding(nodes)` | Tries these last, for example after they failed a request |
 | `charging(price)` | Ranks every organization's providers together, with a price in time on each |
 
-- **One name for both kinds of caller.** `OrgAccess::SameOrgOrGranted` serves a name to your own organization and to grant holders. A call with a grant has to pass every check for grants, and one without has to pass every check for members. Rust only.
+- **One name for both kinds of caller.** `OrgAccess::SameOrgOrGranted` serves a name to your own organization and to grant holders. A call with a grant has to pass every check for grants, and one without has to pass every check for members. Both share the service's readiness, so a grant that permits sensing shows the partner how busy the service is, including load from your own members. Rust only.
 - **Organization-only services arrive after a lost packet.** A new peer that missed their first delivery used to wait up to 150 s for them.
 
 ---
@@ -227,6 +227,7 @@ Bump to 0.51.0 and rebuild, with Rust 1.101 or later if you build from source. N
 - **Rust only so far:** `preferring`, `insisting`, `avoiding`, `charging`, `SameOrgOrGranted`, `is_watched` and the proximity graph's limits.
 - **Sensing:** a lost first subscription still takes about 1 s over a path nobody has measured, as does a lost first update from a restarted provider. Interests registered without a lease are not repeated.
 - **Large protected requests on slow links:** a call's proof lasts at most 30 s, so 4 MiB needs about 1.2 Mbit/s.
+- **A large protected request that is refused early can still run.** If the refusal was temporary, such as a rate limit, and the rest of the request had already arrived, it is judged again and may be admitted after the caller was told no.
 - **Replication:** stores built on your own `CortexAdapter` fold do not take over a leader's state.
 - **Migration:** a daemon can still be lost if its source and target both crash in the handover.
 - **Performance figures** for the failure-mode fixes. What each one leaves open is in `docs/internal/misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md`.
