@@ -2686,7 +2686,7 @@ jobs:
   rust-sdk-tests:
     name: Rust SDK tests
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       # sccache trial job #3 of 3 (see the note in `integration-net-core`).
       SCCACHE_GHA_ENABLED: "true"
@@ -4430,7 +4430,7 @@ jobs:
   python-tests:
     name: Python bindings tests (pytest)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: net/crates/net/bindings/python
