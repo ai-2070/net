@@ -14,7 +14,7 @@ use net_wire::rpc_fragment::{
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,11 +60,14 @@ impl ByteBudget {
         }
         peers.insert(peer, by_peer + bytes);
         self.used.store(used + bytes, Ordering::Release);
-        Some(HeldBytes(Arc::new(Claim {
-            budget: Arc::clone(self),
-            peer,
-            bytes,
-        })))
+        Some(HeldBytes {
+            _claim: Some(Arc::new(Claim {
+                budget: Arc::clone(self),
+                peer,
+                bytes,
+            })),
+            refused: Arc::default(),
+        })
     }
 }
 
@@ -89,9 +92,26 @@ impl Drop for Claim {
 }
 
 /// Memory a frame larger than one packet takes, charged to the peer that sent
-/// it until the last clone is dropped.
+/// it until the last clone is dropped. The headers of a large request, handed
+/// out before the rest, come with one that takes no memory.
 #[derive(Debug, Clone)]
-pub struct HeldBytes(#[allow(dead_code)] Arc<Claim>);
+pub struct HeldBytes {
+    _claim: Option<Arc<Claim>>,
+    /// Whether the request was refused on its headers. Shared by the headers
+    /// and the whole request, which may already be queued behind them.
+    refused: Arc<AtomicBool>,
+}
+
+impl HeldBytes {
+    /// The service answered this request with a refusal: it must not run.
+    pub(crate) fn refuse(&self) {
+        self.refused.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
+    }
+}
 
 /// One call of one peer: `(peer, caller origin, call id)`.
 pub(crate) type CallOfPeer = (u64, u64, u64);
@@ -113,7 +133,7 @@ pub(crate) enum Step {
     /// An opening request's headers are complete. The frame holds them, with
     /// no body, under the fragment dispatch code: enough to refuse the call,
     /// and not something that can start it.
-    Head(Bytes),
+    Head(Bytes, HeldBytes),
     /// The item is complete.
     Whole(Bytes, HeldBytes),
     /// The item is dropped and its call has to end.
@@ -237,12 +257,13 @@ impl InboundFragments {
             let Partial {
                 assembly, claim, ..
             } = entry.remove();
-            let Some(held) = self.held.claim(call.0, header.total as usize) else {
+            let Some(mut held) = self.held.claim(call.0, header.total as usize) else {
                 return Step::Refused {
                     busy: true,
                     why: "too many large items wait for their handlers",
                 };
             };
+            held.refused = Arc::clone(&claim.refused);
             drop(claim);
             return Step::Whole(assembly.into_frame(), held);
         }
@@ -254,7 +275,11 @@ impl InboundFragments {
             Ok(None) => Step::Wait,
             Ok(Some(head)) => {
                 partial.wants_head = false;
-                Step::Head(head)
+                let held = HeldBytes {
+                    _claim: None,
+                    refused: Arc::clone(&partial.claim.refused),
+                };
+                Step::Head(head, held)
             }
             Err(()) => {
                 entry.remove();
@@ -399,7 +424,7 @@ mod tests {
         for (index, piece) in pieces.iter().enumerate() {
             match accept(&inbound, CALL, piece) {
                 Step::Wait => assert_ne!(index + 1, pieces.len()),
-                Step::Head(head) => {
+                Step::Head(head, _) => {
                     heads += 1;
                     assert_eq!(index, 3, "as soon as the headers are complete");
                     assert_eq!(head[0], DISPATCH_RPC_FRAGMENT);

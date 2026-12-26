@@ -2,6 +2,8 @@
 //! Real UDP calls with deliberately incomplete replies. Session eviction and
 //! credit exhaustion are injected at the owning table/window, not mocked RPCs.
 use super::*;
+use crate::adapter::net::behavior::org::{OrgKeypair, OrgMembershipCert};
+use crate::adapter::net::behavior::org_admission::OrgAdmission;
 use crate::adapter::net::cortex::{
     encode_rpc_route, EventMeta, RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload,
     RpcStatus, DISPATCH_RPC_REQUEST, DISPATCH_RPC_RESPONSE, HEADER_NRPC_HANDLER_RAN,
@@ -1007,20 +1009,29 @@ async fn a_full_reply_window_holds_up_only_its_own_caller() {
 
 /// The packets of a request of `body` bytes from `caller` to `service`.
 fn request_pieces(caller: &MeshNode, service: &str, call_id: u64, body: usize) -> Vec<Bytes> {
+    let request = crate::adapter::net::cortex::RpcRequestPayload {
+        service: service.into(),
+        deadline_ns: 0,
+        flags: 0,
+        headers: vec![],
+        body: Bytes::from(vec![b'x'; body]),
+    };
+    pieces_of(caller, call_id, &request)
+}
+
+fn pieces_of(
+    caller: &MeshNode,
+    call_id: u64,
+    request: &crate::adapter::net::cortex::RpcRequestPayload,
+) -> Vec<Bytes> {
+    let service = &request.service;
     let origin = caller.identity.entity_id().origin_hash();
     let mut frame = EventMeta::new(DISPATCH_RPC_REQUEST, 0, origin, call_id, 0)
         .to_bytes()
         .to_vec();
     let channel = ChannelName::new(&format!("{service}.requests")).unwrap();
     encode_rpc_route(&mut frame, channel.hash());
-    crate::adapter::net::cortex::RpcRequestPayload {
-        service: service.into(),
-        deadline_ns: 0,
-        flags: 0,
-        headers: vec![],
-        body: Bytes::from(vec![b'x'; body]),
-    }
-    .encode_into(&mut frame);
+    request.encode_into(&mut frame);
     net_wire::rpc_fragment::split(Bytes::from(frame), caller.next_rpc_item()).unwrap()
 }
 
@@ -1109,23 +1120,15 @@ async fn a_request_with_a_missing_piece_is_answered() {
     server.shutdown().await.unwrap();
 }
 
-/// A caller that a protected service would refuse is refused on the headers of
-/// its large request. The rest of the body is neither awaited nor kept.
-#[tokio::test]
-async fn a_refused_caller_does_not_get_to_send_its_body() {
-    use crate::adapter::net::behavior::{
-        org::{OrgKeypair, OrgMembershipCert},
-        org_admission::OrgAdmission,
-        org_authority::NodeAuthority,
-    };
-    let (caller, server) = connected_pair(true).await;
-    let org = OrgKeypair::from_bytes([0x42; 32]);
+/// `server` belongs to `org` and knows who `caller` is.
+async fn adopt(server: &MeshNode, caller: &MeshNode, org: &OrgKeypair) -> tempfile::TempDir {
+    use crate::adapter::net::behavior::org_authority::NodeAuthority;
     let me = server.identity.entity_id().clone();
-    let cert = OrgMembershipCert::try_issue(&org, me.clone(), 1, 3600).unwrap();
+    let cert = OrgMembershipCert::try_issue(org, me.clone(), 1, 3600).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let authority = NodeAuthority::adopt(dir.path(), cert, &me, 0, None).unwrap();
     server.install_node_authority(Arc::new(authority)).unwrap();
-    for node in [&caller, &server] {
+    for node in [caller, server] {
         node.announce_capabilities(Default::default())
             .await
             .unwrap();
@@ -1134,6 +1137,15 @@ async fn a_refused_caller_does_not_get_to_send_its_body() {
         server.peer_entity_id(caller.node_id()).is_some()
     })
     .await;
+    dir
+}
+
+/// A caller that a protected service would refuse is refused on the headers of
+/// its large request. The rest of the body is neither awaited nor kept.
+#[tokio::test]
+async fn a_refused_caller_does_not_get_to_send_its_body() {
+    let (caller, server) = connected_pair(true).await;
+    let _dir = adopt(&server, &caller, &OrgKeypair::from_bytes([0x42; 32])).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let _serve = server
         .serve_rpc_protected(
@@ -1163,6 +1175,127 @@ async fn a_refused_caller_does_not_get_to_send_its_body() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(server.rpc_fragments().used_for_test(), (0, 0));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    caller.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+/// The whole of a large request can be queued by the time its headers are
+/// refused. If the reason has passed when its turn comes, it still does not
+/// run: its caller was told so, and may have gone to another provider.
+#[tokio::test]
+async fn a_request_refused_on_its_headers_never_runs() {
+    use crate::adapter::net::behavior::{
+        org_admission::CoarseAdmissionReason,
+        org_call::{OrgCallProof, ORG_ADMISSION_HEADER},
+        org_grant::{CapabilityAuthorityId, DispatcherScope, OrgDispatcherGrant},
+    };
+    use crate::adapter::net::cortex::{
+        rpc::fragments::{InboundFragments, Step},
+        RpcInboundEvent, RpcRequestPayload,
+    };
+    let (caller, server) = connected_pair(true).await;
+    let org = OrgKeypair::from_bytes([0x42; 32]);
+    let _dir = adopt(&server, &caller, &org).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let serve = server
+        .serve_rpc_protected(
+            "guarded",
+            Arc::new(SizedHandler(calls.clone())),
+            OrgAdmission::OwnerDelegated,
+            Arc::new(|_| true),
+        )
+        .unwrap();
+    // Subscribes the caller to the service's replies.
+    let options = CallOptions::default();
+    let small = caller.call(server.node_id(), "guarded", Bytes::new(), options);
+    small.await.unwrap_err();
+
+    // The headers and the whole of a request that is in order, as the packets
+    // it came in put them together.
+    let me = caller.identity.entity_id().clone();
+    let inbound = InboundFragments::default();
+    let session = server.peer_session_id(caller.node_id()).unwrap();
+    let request = |call_id: u64| {
+        let mut request = RpcRequestPayload {
+            service: "guarded".into(),
+            deadline_ns: 0,
+            flags: 0,
+            headers: vec![],
+            body: Bytes::from(vec![b'x'; 22_000]),
+        };
+        let expires = std::time::SystemTime::now() + Duration::from_secs(20);
+        let expires = expires.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let proof = OrgCallProof::sign_for_call(
+            &caller.identity,
+            OrgMembershipCert::try_issue(&org, me.clone(), 1, 3600).unwrap(),
+            OrgDispatcherGrant::try_issue(&org, me.clone(), DispatcherScope::Any, 3600).unwrap(),
+            None,
+            org.org_id(),
+            org.org_id(),
+            server.identity.entity_id().clone(),
+            call_id,
+            CapabilityAuthorityId::for_tag("nrpc:guarded"),
+            expires.as_nanos() as u64,
+            crate::adapter::net::org_admission_gate::org_request_digest(&request).unwrap(),
+        );
+        let header = (ORG_ADMISSION_HEADER.into(), proof.encode().unwrap());
+        request.headers.push(header);
+        let origin = me.origin_hash();
+        let mut events = Vec::new();
+        for piece in pieces_of(&caller, call_id, &request) {
+            let call = (caller.node_id(), origin, call_id);
+            let (payload, held) = match inbound.accept(call, session, &piece, Instant::now()) {
+                Step::Wait => continue,
+                Step::Head(payload, held) | Step::Whole(payload, held) => (payload, held),
+                Step::Refused { why, .. } => panic!("{why}"),
+            };
+            events.push(RpcInboundEvent {
+                held: Some(held),
+                session_id: session,
+                channel_hash: 0,
+                origin_hash: origin,
+                from_node: caller.node_id(),
+                payload,
+            });
+        }
+        let whole = events.pop().unwrap();
+        (events.pop().expect("its headers came first"), whole)
+    };
+    let pending = caller.rpc_client_pending_arc();
+    let answer = |call_id| {
+        let answer = pending.register(call_id, server.node_id());
+        async {
+            let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+            answer.expect("the call is answered").unwrap()
+        }
+    };
+
+    // Out of attempts, for the moment.
+    let limiter = server.admission_rate_limiter();
+    while limiter.may_attempt(caller.node_id(), Instant::now()) {
+        limiter.on_failure(caller.node_id(), Instant::now());
+    }
+    let (head, whole) = request(7);
+    let refused = answer(7);
+    assert!(serve.inject_inbound_for_test(head));
+    let refused = refused.await;
+    assert_eq!(refused.status, RpcStatus::AdmissionDenied);
+    assert_eq!(
+        refused.body[..],
+        [CoarseAdmissionReason::Unavailable.to_wire()]
+    );
+    let later = Instant::now() + Duration::from_secs(3600);
+    assert!(limiter.may_attempt(caller.node_id(), later));
+
+    assert!(serve.inject_inbound_for_test(whole));
+    // One like it that was not refused does run, after it.
+    let (head, whole) = request(8);
+    let served = answer(8);
+    assert!(serve.inject_inbound_for_test(head));
+    assert!(serve.inject_inbound_for_test(whole));
+    assert_eq!(served.await.status, RpcStatus::Ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(inbound.used_for_test(), (0, 0));
     caller.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
 }

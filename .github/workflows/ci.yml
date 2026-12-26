@@ -2829,18 +2829,18 @@ jobs:
       # test in its own process); this gate PINS its result set — a witness
       # must not disappear silently. Fail-closed on identity/verdict/retries/
       # anti-vacuity per the gate contract above; `--self-test` proves the
-      # predicates first. Floor = 14 (the 10-roster + the four
-      # closure witnesses: the Granted-arm rows, the Q1 default deadline,
+      # predicates first. Floor = 16 (the 10-roster + the two of
+      # a service for members and partners + the four closure witnesses: the Granted-arm rows, the Q1 default deadline,
       # the OrgStreamRaw error items, the CS-seam typed terminal); raised with
       # each landing, names extended in the same commit as the witnesses.
-      - name: Witness floor — org_streaming (14)
+      - name: Witness floor — org_streaming (16)
         if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
           CHECK="$GITHUB_WORKSPACE/.github/scripts/check-witness-results.py"
           python3 "$CHECK" --self-test || exit 1
           python3 "$CHECK" --junit "$RUNNER_TEMP/sdk-suite-junit.xml" \
-            --suite org_streaming --min 14 \
+            --suite org_streaming --min 16 \
             live_same_org_streaming_through_the_facade \
             live_same_org_client_stream_through_the_facade \
             live_same_org_duplex_through_the_facade \
@@ -2854,7 +2854,9 @@ jobs:
             granted_facade_streaming_serve_rows_complete_cross_org \
             facade_default_deadline_at_zero_outlives_a_shorter_provider_default \
             org_stream_raw_surfaces_midstream_errors_as_items \
-            call_client_stream_bytes_deadline_reaches_a_typed_terminal || exit 1
+            call_client_stream_bytes_deadline_reaches_a_typed_terminal \
+            a_mixed_service_refuses_whoever_is_neither_member_nor_partner \
+            revoking_one_kind_of_caller_leaves_the_others_stream || exit 1
 
       # === the CONSUMER observation lifecycle ==========================
       #
