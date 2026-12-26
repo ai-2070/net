@@ -1,8 +1,8 @@
 # Proofs about `net-mesh-wire`
 
 [Verus](https://github.com/verus-lang/verus) proves the statements below about the
-capability parts in [`../src/cap_part`](../src/cap_part) and about the two replay windows, for
-every input and not only for those a test tries. `cargo nocap check` runs it and lists what the proofs take for granted.
+capability parts in [`../src/cap_part`](../src/cap_part), about the two replay windows and about what
+reliable streams keep count of, for every input and not only for those a test tries. `cargo nocap check` runs it and lists what the proofs take for granted.
 
 ## What is proved
 
@@ -58,6 +58,29 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
   it was, it is `u64::MAX`, or `u64::MAX - 1` was admitted.
 - **`route_hop::open`** succeeds only if the tag it computes equals the one in the packet.
 
+### Reliable streams
+
+About [`../src/reliability`](../src/reliability), which `ReliableStream` calls. Sequence numbers are
+those up to 66 below `u64::MAX`.
+
+- **What is acknowledged has arrived** (`any_arrivals` and `acknowledged_has_arrived` in
+  [`src/reliable_received.rs`](src/reliable_received.rs)). Packets arrive in any order, with any losses
+  and repeats. After each, every number below the cumulative acknowledgement and every number in a
+  range was taken in, or the sender waived it: it is below a `MODE_BOUNDARY` or the `resume_at` of a
+  `StreamReset`, or below where the stream started over. Nothing else is ever passed over.
+- **Repeats and room.** A number is not taken in twice. One that is new is refused only if it is not
+  the lowest missing one, and is beyond the horizon or 32 ranges are held already. The ranges are in
+  order, disjoint, not adjacent and never more than 32.
+- **NACKs.** There is one if and only if a number below something that arrived is missing. It names
+  exactly the missing ones up to 64 above the lowest, and `missing_sequences`
+  ([`src/reliable_nack.rs`](src/reliable_nack.rs)) gives exactly those, each once.
+- **The retransmit window** (`any_calls` in [`src/reliable_window.rs`](src/reliable_window.rs)). Let
+  sends, reservations and acknowledgements with any numbers and ranges come in any order. A packet that
+  was sent stays, unless the receiver said that it has it, a reset was acknowledged after it, a packet
+  sent without a slot took its place, or the stream gave up on it or a later one and says so. Slots
+  reserved are those that callers still hold, and packets and slots together stay within the limit, or
+  one above it if a packet was ever sent without a slot.
+
 ## What is not
 
 - That a removed entry stays removed once the record that replaced the removal has expired. If
@@ -71,6 +94,10 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - Anything about expiries in what `catch_up` gives a peer, or in what the emitter announces over time.
 - That a tag or a signature is hard to forge, that comparing it takes constant time, and anything
   about `SharedHopReplayWindow`, which uses atomics.
+- Of reliable streams: when a packet is sent again, the congestion window, and the marks on a packet
+  that decide both. That what `on_receive` took in is delivered, and that the caller does not take in
+  what it has no room for. That what a peer says it has is true. That an acknowledged packet leaves at once if it is behind 32 others
+  that are not acknowledged. The bytes of a NACK and of the ranges.
 - That a jump forward of the packet window is bounded: `is_valid` bounds it, `commit` does not.
 
 ## What it takes for granted
@@ -86,6 +113,8 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
   takes an id out of a queue; and two that are taken not to panic.
 - Contracts for `subtle`, `RoutingHeader::from_bytes` and byte conversions, in `src/replay.rs` and
   `src/repair.rs`.
+- That `VecDeque::swap` swaps, and that a packet's sequence number does not change, in
+  `src/reliable_window.rs`.
 - That the profile leaves room in a `usize`, which `NATIVE`, `BROWSER` and `EMBEDDED` do.
 
 ## Run it
@@ -95,7 +124,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 81 broken versions, each of which has to be refused
+    ./mutants.sh                   # 108 broken versions, each of which has to be refused
 
 ## When you change the code
 
@@ -110,10 +139,11 @@ same files.
   closure arguments instead of patterns, and no `entry().or_insert_with()` cover most cases. A
   small function with `verifier::external_body` and an exact contract covers the rest: it then
   shows up in the list of what is taken for granted, and needs a test.
-- A new method that changes the receiver belongs in `Call` in `src/fencing.rs`. Nothing checks
-  that it is there.
+- A new method that changes the receiver belongs in `Call` in `src/fencing.rs`, one that changes the
+  retransmit window in `Call` in `src/reliable_window.rs`, and one that changes what a stream has
+  received in `Event` in `src/reliable_received.rs`. Nothing checks that it is there.
 
-`invariant.rs`, `wants.rs`, `emit.rs`, `replay.rs` and `replay_packet.rs` in `src` are included into the modules
+`invariant.rs`, `wants.rs`, `emit.rs`, `replay.rs`, `replay_packet.rs` and `reliable_*.rs` in `src` are included into the modules
 they are about, because they are about private fields.
 
 Before you add an assumption, try to prove `false` from it, with every opaque definition behind it

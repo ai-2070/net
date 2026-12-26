@@ -1,0 +1,443 @@
+//! The packets a reliable stream has sent and may have to send again: the
+//! slots they take, and which of them an acknowledgement ends.
+
+use std::collections::VecDeque;
+
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them (`proof/README.md`).
+#[cfg(verus_only)]
+include!("../../proof/src/reliable_window.rs");
+
+/// A packet with a sequence number, which never changes.
+#[cfg_attr(verus_only, verifier::external)]
+pub(super) trait Numbered {
+    fn seq(&self) -> u64;
+}
+
+/// Is told of every packet that an acknowledgement removes, oldest first.
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) trait Acknowledge<P> {
+    #[cfg_attr(verus_only, verus_spec())]
+    fn acknowledge(&mut self, packet: &P);
+}
+
+#[cfg_attr(verus_only, verifier::external)]
+impl<P, F: FnMut(&P)> Acknowledge<P> for F {
+    #[inline]
+    fn acknowledge(&mut self, packet: &P) {
+        self(packet)
+    }
+}
+
+/// Decides whether to keep a packet, and may put marks on it.
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) trait Keep<P: Numbered> {
+    #[cfg_attr(verus_only, verus_spec(ensures final(packet).number() == old(packet).number()))]
+    fn keep(&mut self, packet: &mut P) -> bool;
+}
+
+#[cfg_attr(verus_only, verifier::external)]
+impl<P: Numbered, F: FnMut(&mut P) -> bool> Keep<P> for F {
+    #[inline]
+    fn keep(&mut self, packet: &mut P) -> bool {
+        self(packet)
+    }
+}
+
+/// Whether `seq` is in one of these half-open runs.
+#[inline]
+#[cfg_attr(verus_only, verus_spec(yes => ensures yes == within(runs@, seq)))]
+pub(super) fn in_runs(runs: &[(u64, u64)], seq: u64) -> bool {
+    #[cfg(verus_only)]
+    proof! { reveal(within); }
+    let mut at = 0;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant at <= runs@.len(), forall|i: int| 0 <= i < at ==> !((#[trigger] runs@[i]).0 <= seq < runs@[i].1),
+        decreases runs@.len() - at
+    ))]
+    while at < runs.len() {
+        #[cfg(verus_only)]
+        proof! { reveal(within); }
+        let (start, end) = runs[at];
+        if seq >= start && seq < end {
+            #[cfg(verus_only)]
+            proof! { assert(runs@[at as int].0 <= seq < runs@[at as int].1); }
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// See the [module](self).
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) struct Window<P> {
+    /// Pending unacknowledged packets (bounded), in the order in which they
+    /// were registered, which is nearly that of their numbers.
+    pending: VecDeque<P>,
+    /// Slots of `pending` promised to admitted packets that have not
+    /// registered their descriptors yet. Counted wherever `pending` is
+    /// counted as in flight; `pending.len() + reserved <= max_pending`
+    /// for admitted traffic.
+    reserved: usize,
+    /// Maximum pending packets
+    max_pending: usize,
+    /// Highest cumulative ack this sender has APPLIED, as an
+    /// exclusive frontier: `Some(f)` means the peer reported having
+    /// contiguously received every sequence below `f`. `None` until
+    /// the first cumulative ack arrives.
+    ///
+    /// An empty `pending` does not mean the window drained by
+    /// acknowledgement — [`Self::retain`] deletes exhausted
+    /// descriptors, so a give-up empties it too. This is the
+    /// positive half of that distinction: what the receiver actually
+    /// reported. Only CUMULATIVE acks move it; a SACK names
+    /// non-contiguous runs and would make the frontier a lie.
+    ack_frontier: Option<u64>,
+    /// Newest SACK view received via
+    /// [`ReliabilityMode::on_ack_ranges`](super::ReliabilityMode::on_ack_ranges),
+    /// kept (≤ 16 entries, one message's worth) for the NACK-vs-SACK
+    /// contradiction check — best-effort observability, last message
+    /// wins (R-3).
+    sacked: Vec<(u64, u64)>,
+    /// Highest sequence whose descriptor was deleted because its
+    /// retransmits were exhausted (H-3) — the other half of the same
+    /// distinction. `None` until the layer gives up on something.
+    /// Kept beside `ReliableStream::failed`, which is taken-and-cleared by
+    /// the owning node and so cannot answer the question later.
+    abandoned_seq: Option<u64>,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl<P: Numbered> Window<P> {
+    #[cfg_attr(verus_only, verus_spec(w => ensures w.is_new(max_pending)))]
+    pub(super) fn new(max_pending: usize) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            reserved: 0,
+            max_pending,
+            ack_frontier: None,
+            sacked: Vec::new(),
+            abandoned_seq: None,
+        }
+    }
+
+    /// The packets, oldest first.
+    #[inline]
+    #[cfg_attr(verus_only, verifier::external)]
+    pub(super) fn packets(&self) -> &VecDeque<P> {
+        &self.pending
+    }
+
+    /// The same, to put marks on, and [`Self::sacked`].
+    #[inline]
+    #[cfg_attr(verus_only, verifier::external)]
+    pub(super) fn packets_mut(
+        &mut self,
+    ) -> (std::collections::vec_deque::IterMut<'_, P>, &[(u64, u64)]) {
+        (self.pending.iter_mut(), &self.sacked)
+    }
+
+    /// What the newest acknowledgement with ranges reported received.
+    #[inline]
+    #[cfg_attr(verus_only, verifier::external)]
+    pub(super) fn sacked(&self) -> &[(u64, u64)] {
+        &self.sacked
+    }
+
+    #[inline]
+    #[cfg_attr(verus_only, verifier::external)]
+    pub(super) fn max_pending(&self) -> usize {
+        self.max_pending
+    }
+
+    #[inline]
+    #[cfg_attr(verus_only, verifier::external)]
+    pub(super) fn reserved(&self) -> usize {
+        self.reserved
+    }
+
+    #[inline]
+    #[cfg_attr(verus_only, verifier::external)]
+    pub(super) fn ack_frontier(&self) -> Option<u64> {
+        self.ack_frontier
+    }
+
+    #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.given_up()))]
+    pub(super) fn abandoned_seq(&self) -> Option<u64> {
+        self.abandoned_seq
+    }
+
+    /// Packets this stream owns a retransmit slot for: registered and
+    /// unacknowledged, plus admitted and not registered yet.
+    #[inline]
+    #[cfg_attr(verus_only, verus_spec(n => requires self.taken() <= usize::MAX ensures n == self.taken()))]
+    pub(super) fn in_flight(&self) -> usize {
+        self.pending.len() + self.reserved
+    }
+
+    #[inline]
+    #[cfg_attr(verus_only, verus_spec(n =>
+        requires self.taken() <= usize::MAX
+        ensures n == if self.taken() < self.limit() { self.limit() - self.taken() } else { 0 }
+    ))]
+    pub(super) fn headroom(&self) -> usize {
+        self.max_pending.saturating_sub(self.in_flight())
+    }
+
+    #[cfg_attr(verus_only, verus_spec(ensures final(self).only_limit(*old(self)), final(self).limit() == if max_pending > old(self).limit() { max_pending as int } else { old(self).limit() }))]
+    pub(super) fn grow(&mut self, max_pending: usize) {
+        self.max_pending = self.max_pending.max(max_pending);
+    }
+
+    /// Reserve `positions` slots, if as many are free.
+    #[cfg_attr(verus_only, verus_spec(yes =>
+        requires old(self).taken() + positions <= usize::MAX
+        ensures yes <==> old(self).taken() + positions <= old(self).limit(),
+            final(self).only_reserved(*old(self), old(self).promised() + if yes { positions as int } else { 0 }),
+    ))]
+    pub(super) fn try_reserve(&mut self, positions: usize) -> bool {
+        if self.in_flight() + positions > self.max_pending {
+            return false;
+        }
+        self.reserved += positions;
+        true
+    }
+
+    /// Give back `positions` reserved slots.
+    #[cfg_attr(verus_only, verus_spec(
+        ensures final(self).only_reserved(*old(self), if positions < old(self).promised() { old(self).promised() - positions } else { 0 })
+    ))]
+    pub(super) fn release(&mut self, positions: usize) {
+        self.reserved = self.reserved.saturating_sub(positions);
+    }
+
+    /// Whether `seq` was already reported received — cumulatively, or by
+    /// the newest SACK.
+    #[cfg_attr(verus_only, verus_spec(yes => ensures yes == self.reported(seq)))]
+    pub(super) fn already_acknowledged(&self, seq: u64) -> bool {
+        match self.ack_frontier {
+            Some(frontier) if seq < frontier => true,
+            _ => in_runs(&self.sacked, seq),
+        }
+    }
+
+    /// Before a packet without a reserved slot: if every slot is taken, take
+    /// that of the oldest packet.
+    #[cfg_attr(verus_only, verus_spec(oldest =>
+        requires old(self).taken() <= usize::MAX
+        ensures match oldest {
+            Some(p) => old(self).taken() >= old(self).limit() && old(self).packets_view().len() > 0
+                && p == old(self).packets_view()[0]
+                && final(self).only_packets(*old(self)) && final(self).packets_view() == old(self).packets_view()[1..],
+            None => final(self).only_packets(*old(self)) && final(self).packets_view() == old(self).packets_view() && (old(self).taken() < old(self).limit() || old(self).packets_view().len() == 0),
+        }
+    ))]
+    pub(super) fn make_room(&mut self) -> Option<P> {
+        if self.in_flight() >= self.max_pending {
+            self.pending.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Keep a packet that was just sent.
+    #[cfg_attr(verus_only, verus_spec(
+        ensures final(self).only_packets(*old(self)), final(self).packets_view() == old(self).packets_view().push(packet)
+    ))]
+    pub(super) fn push(&mut self, packet: P) {
+        self.pending.push_back(packet);
+    }
+
+    /// The receiver has everything below `ack_seq`: remove it.
+    #[cfg_attr(verus_only, verus_spec(
+        ensures final(self).only_acknowledged(*old(self), ack_seq),
+            forall|i: int| 0 <= i < 32 && i < final(self).packets_view().len() ==> (#[trigger] final(self).packets_view()[i]).number() >= ack_seq,
+    ))]
+    pub(super) fn acknowledge_below<A: Acknowledge<P>>(&mut self, ack_seq: u64, said: &mut A) {
+        // The positive receipt, recorded whether or not anything was
+        // still in the window to prune: the receiver reported
+        // contiguous receipt below `ack_seq`. A descriptor registered
+        // AFTER its own ack was applied (mesh.rs awaits the socket
+        // before registering) is the one case where the window
+        // outlives the acknowledgement of its contents, and this
+        // frontier is what still proves the acknowledgement happened.
+        self.ack_frontier = match self.ack_frontier {
+            Some(frontier) if frontier > ack_seq => Some(frontier),
+            _ => Some(ack_seq),
+        };
+        #[cfg_attr(verus_only, verus_spec(
+            invariant self.only_acknowledged(*old(self), ack_seq),
+            decreases self.pending@.len()
+        ))]
+        while let Some(front) = self.pending.front() {
+            #[cfg(verus_only)]
+            proof! { taken_out(self.pending@, 0); }
+            if front.seq() >= ack_seq {
+                break;
+            }
+            said.acknowledge(front);
+            self.pending.pop_front();
+        }
+        // Straggler tail sweep: a concurrent `send_on_stream` can
+        // register a packet whose seq is older than `ack_seq` but
+        // ends up behind a newer packet (mesh.rs awaits the
+        // socket before registering, so two senders can interleave
+        // out-of-order at the tail). These are rare; a bounded
+        // look-ahead handles them without falling back to the full
+        // O(window) scan. STRAGGLER_LOOKAHEAD = 32 covers the
+        // realistic concurrent-sender count comfortably.
+        const STRAGGLER_LOOKAHEAD: usize = 32;
+        let mut idx = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant idx <= 32, idx <= self.pending@.len(), self.only_acknowledged(*old(self), ack_seq),
+                forall|i: int| 0 <= i < idx ==> (#[trigger] self.pending@[i]).number() >= ack_seq,
+            ensures idx >= 32 || idx >= self.pending@.len(),
+            decreases self.pending@.len() - idx
+        ))]
+        while idx < STRAGGLER_LOOKAHEAD && idx < self.pending.len() {
+            #[cfg(verus_only)]
+            proof! { taken_out(self.pending@, idx as int); }
+            if self.pending[idx].seq() < ack_seq {
+                // `remove(idx)` is O(min(idx, len - idx)) — at most
+                // STRAGGLER_LOOKAHEAD = 32 element shifts, bounded
+                // and independent of total window size.
+                let Some(packet) = self.pending.remove(idx) else {
+                    // Unreachable: `idx < self.pending.len()` is
+                    // verified by the while guard. Bail rather
+                    // than panic if it ever ceases to hold.
+                    break;
+                };
+                said.acknowledge(&packet);
+                // Don't bump `idx` — the slot now holds what was
+                // at `idx + 1`.
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    /// Take `ranges` for what [`Self::sacked`] returns.
+    ///
+    /// Reuse the existing buffer instead of allocating a fresh Vec
+    /// per SACK: on a loss episode these arrive at up to the drain
+    /// cadence (~1 kHz) plus the 25 ms tick, and the capacity is
+    /// bounded at MAX_ACK_RANGES, so `clear` and pushing them is
+    /// steady-state allocation-free (review SACKSCAN/H7).
+    #[cfg_attr(verus_only, verus_spec(ensures final(self).only_sacked(*old(self), ranges@)))]
+    pub(super) fn set_sacked(&mut self, ranges: &[(u64, u64)]) {
+        self.sacked.clear();
+        #[cfg(verus_only)]
+        proof! { assert(ranges@.take(0) =~= Seq::empty()); }
+        self.sacked.reserve(ranges.len());
+        let mut at = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant at <= ranges@.len(), self.only_sacked(*old(self), ranges@.take(at as int)),
+            decreases ranges@.len() - at
+        ))]
+        while at < ranges.len() {
+            self.sacked.push(ranges[at]);
+            #[cfg(verus_only)]
+            proof! { assert(ranges@.take(at + 1) =~= ranges@.take(at as int).push(ranges@[at as int])); }
+            at += 1;
+        }
+        #[cfg(verus_only)]
+        proof! { assert(ranges@.take(at as int) =~= ranges@); }
+    }
+
+    /// Remove the packets in the runs of [`Self::sacked`]: `VecDeque::retain`,
+    /// written out.
+    #[cfg_attr(verus_only, verus_spec(
+        ensures final(self).only_packets(*old(self)), final(self).packets_view().len() <= old(self).packets_view().len(),
+            forall|p: P| #[trigger] final(self).packets_view().contains(p) <==> old(self).packets_view().contains(p) && !within(old(self).ranges_view(), p.number()),
+    ))]
+    pub(super) fn acknowledge_sacked<A: Acknowledge<P>>(&mut self, said: &mut A) {
+        let len = self.pending.len();
+        let mut kept = 0;
+        let mut at = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant kept <= at <= len, len == self.pending@.len(), len == old(self).pending@.len(), self.only_packets(*old(self)),
+                forall|i: int| at <= i < len ==> #[trigger] self.pending@[i] == old(self).pending@[i],
+                forall|p: P| #[trigger] self.pending@.take(kept as int).contains(p) <==> old(self).pending@.take(at as int).contains(p) && !within(old(self).sacked@, p.number()),
+            decreases len - at
+        ))]
+        while at < len {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost (before, was) = (self.pending@, kept as int); }
+            let packet = &self.pending[at];
+            if in_runs(&self.sacked, packet.seq()) {
+                said.acknowledge(packet);
+            } else {
+                if kept != at {
+                    self.pending.swap(kept, at);
+                }
+                kept += 1;
+            }
+            #[cfg(verus_only)]
+            proof! { one_judged(old(self).pending@, before, self.pending@, old(self).sacked@, was, at as int, kept as int); }
+            at += 1;
+        }
+        self.pending.truncate(kept);
+        #[cfg(verus_only)]
+        proof! { assert(old(self).pending@.take(len as int) == old(self).pending@); }
+    }
+
+    /// Remove the packets that `judge` does not keep, and note the highest of
+    /// them as abandoned: `VecDeque::retain_mut`, written out.
+    #[cfg_attr(verus_only, verus_spec(
+        ensures final(self).gave_up_on_some(*old(self)),
+    ))]
+    pub(super) fn retain<K: Keep<P>>(&mut self, judge: &mut K) {
+        let len = self.pending.len();
+        let mut kept = 0;
+        let mut at = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant kept <= at <= len, len == self.pending@.len(), len == old(self).pending@.len(),
+                *self == (Window { pending: self.pending, abandoned_seq: self.abandoned_seq, ..*old(self) }),
+                no_less(self.abandoned_seq, old(self).abandoned_seq),
+                forall|i: int| at <= i < len ==> #[trigger] self.pending@[i] == old(self).pending@[i],
+                forall|n: u64| #[trigger] has_number(self.pending@.take(kept as int), n) ==> has_number(old(self).pending@.take(at as int), n),
+                forall|n: u64| #[trigger] has_number(old(self).pending@.take(at as int), n) ==> has_number(self.pending@.take(kept as int), n) || no_less(self.abandoned_seq, Some(n)),
+            decreases len - at
+        ))]
+        while at < len {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost (before, was) = (self.pending@, kept as int); }
+            let packet = &mut self.pending[at];
+            if judge.keep(packet) {
+                if kept != at {
+                    self.pending.swap(kept, at);
+                }
+                kept += 1;
+            } else {
+                let seq = packet.seq();
+                self.abandoned_seq = match self.abandoned_seq {
+                    Some(abandoned) if abandoned > seq => Some(abandoned),
+                    _ => Some(seq),
+                };
+            }
+            #[cfg(verus_only)]
+            proof! {
+                assert(self.pending@.take(was) =~= before.take(was));
+                one_kept(old(self).pending@, before, self.pending@, was, at as int, kept as int);
+            }
+            at += 1;
+        }
+        self.pending.truncate(kept);
+        #[cfg(verus_only)]
+        proof! { assert(old(self).pending@.take(len as int) == old(self).pending@); }
+    }
+
+    /// Forget every packet, what was reported received in ranges, and what
+    /// was given up on.
+    #[cfg_attr(verus_only, verus_spec(ensures final(self).restarted(*old(self))))]
+    pub(super) fn forget_sent(&mut self) {
+        self.pending.clear();
+        self.sacked.clear();
+        self.abandoned_seq = None;
+    }
+}

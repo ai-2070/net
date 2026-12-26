@@ -20,7 +20,7 @@ missing_docs = "warn"
 # `atomic64.rs`: selects the lock-backed `AtomicU64` (the ESP32 one) on a
 # host that has `core`'s, so the suite can run against it:
 # `RUSTFLAGS="--cfg net_wire_atomic64_locked" cargo test -p net-mesh-wire`.
-# `verus_only`: the contracts in `cap_part`, which only Verus sees (`proof/README.md`).
+# `verus_only`: the contracts in `cap_part` and elsewhere, which only Verus sees (`proof/README.md`).
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(net_wire_atomic64_locked)", "cfg(verus_only)"] }
 
 [features]

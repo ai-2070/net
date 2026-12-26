@@ -1,4 +1,4 @@
-//! `net_wire::cap_part`, the replay windows, and the proofs about them. See `../README.md`.
+//! `net_wire::cap_part`, the replay windows, what reliable streams count, and the proofs about them. See `../README.md`.
 #![feature(allocator_api, allocator_ext, proc_macro_hygiene)]
 #![allow(dead_code, unused_imports)]
 
@@ -28,6 +28,14 @@ pub mod route_codec {
 }
 #[path = "../../src/route_hop.rs"]
 pub mod route_hop;
+// The parts of `reliability` that keep the books. What has the clock and the congestion window is not
+// here.
+#[path = "../../src/reliability/nack.rs"]
+pub(crate) mod nack;
+#[path = "../../src/reliability/received.rs"]
+mod received;
+#[path = "../../src/reliability/window.rs"]
+mod window;
 #[cfg(verus_only)]
 mod lemmas;
 #[cfg(verus_only)]

@@ -723,16 +723,7 @@ impl NackPayload {
     /// missing bitmap.
     #[inline]
     pub fn missing_sequences(&self) -> impl Iterator<Item = u64> + '_ {
-        let base = self.next_expected;
-        std::iter::once(base).chain((0..64).filter_map(move |i| {
-            if (self.missing_bitmap >> i) & 1 != 0 {
-                // `base + 1 + i` cannot overflow in any realistic
-                // stream (2^64 packets is far beyond any deployment).
-                Some(base.saturating_add(1).saturating_add(i))
-            } else {
-                None
-            }
-        }))
+        crate::reliability::nack::Missing::new(self.next_expected, self.missing_bitmap)
     }
 }
 
