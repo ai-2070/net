@@ -151,6 +151,13 @@ class TypedOrgClient:
         exact-target call, never retries."""
         return _decode(self.raw.call(service, _encode(request)))
 
+    def prepare(self, service: str) -> int:
+        """Get ready to call ``service`` at every provider a call could pick now,
+        so that the first call to each does not wait an extra round trip.
+        Returns how many are ready. Calls work without it. Repeat it now and
+        then: providers come and go, and a ready one is sent nothing."""
+        return self.raw.prepare(service)
+
     @property
     def acting_org(self) -> bytes:
         return self.raw.acting_org

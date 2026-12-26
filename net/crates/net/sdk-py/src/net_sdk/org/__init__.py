@@ -144,6 +144,13 @@ class OrgClient:
         Discovers privately, issues ONE exact-target call, never retries."""
         return self.raw.call(service, request)
 
+    def prepare(self, service: str) -> int:
+        """Get ready to call ``service`` at every provider a call could pick now,
+        so that the first call to each does not wait an extra round trip.
+        Returns how many are ready. Calls work without it. Repeat it now and
+        then: providers come and go, and a ready one is sent nothing."""
+        return self.raw.prepare(service)
+
     def call_exported(self, service: str, request: bytes) -> bytes:
         """The preserved unary call through a subnet export."""
         return self.raw.call_exported(service, request)
@@ -252,6 +259,13 @@ class AsyncOrgClient:
         """Bind a validated credential set to ``mesh`` (a ``MeshNode`` or the
         raw wheel mesh). Consumes ``credentials``."""
         return AsyncOrgClient(_AsyncOrgClient.bind(_native_mesh(mesh), credentials))
+
+    async def prepare(self, service: str) -> int:
+        """Get ready to call ``service`` at every provider a call could pick now,
+        so that the first call to each does not wait an extra round trip.
+        Returns how many are ready. Calls work without it. Repeat it now and
+        then: providers come and go, and a ready one is sent nothing."""
+        return await self.raw.prepare(service)
 
     async def call_streaming(
         self, service: str, request: bytes, deadline_ms: int = 0
@@ -451,6 +465,13 @@ class TypedOrgClient:
         """Call a protected service. Discovers privately, issues ONE
         exact-target call, never retries. Provider pinned per call."""
         return self.raw.call(service, request)
+
+    def prepare(self, service: str) -> int:
+        """Get ready to call ``service`` at every provider a call could pick now,
+        so that the first call to each does not wait an extra round trip.
+        Returns how many are ready. Calls work without it. Repeat it now and
+        then: providers come and go, and a ready one is sent nothing."""
+        return self.raw.prepare(service)
 
     @property
     def acting_org(self) -> bytes:

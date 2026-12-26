@@ -451,6 +451,7 @@ net_org_credentials_new
 net_org_free_cstring
 net_org_install_authority
 net_org_install_provider_grant_audience
+net_org_prepare
 net_org_reserve_cancel_token
 net_org_reserve_handler_id
 net_org_response_free

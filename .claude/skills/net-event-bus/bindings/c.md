@@ -19,7 +19,7 @@ wrong; picking the wrong library is not a mistake you can make.
 | `net_meshdb.h` | `NET_MESHDB_H` | Federated queries | `libnet` |
 | `net_meshos.h` | `NET_MESHOS_H` | Daemon authoring | `libnet` |
 | `net_deck.h` | `NET_DECK_H` | Operator surface | `libnet` |
-| `net_org.h` | `NET_ORG_H` | Organization capability auth, unary through duplex (own ABI stamp `NET_ORG_ABI_VERSION` `0x0002`) | `libnet` |
+| `net_org.h` | `NET_ORG_H` | Organization capability auth, unary through duplex (own ABI stamp `NET_ORG_ABI_VERSION` `0x0003`) | `libnet` |
 | `net_subnet.h` | `NET_SUBNET_H` | Subnet authority — exported serve, gateway provisioning | `libnet` |
 | `net_sensing.h` | `NET_SENSING_H` | Capability sensing — value provider, watch, sensed service call | `libnet` |
 | `net_mcp.h` | `NET_MCP_H` | MCP bridge, consent / pin surface | `libnet` |

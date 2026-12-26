@@ -741,6 +741,29 @@ async fn a_withdrawn_model_fails_no_request_and_can_return() {
     }
 }
 
+/// The first call to a site that was prepared takes one round trip, like every
+/// call after it. Unprepared, it takes a second one to subscribe to replies.
+///
+/// RED against a `prepare` that leaves the subscription to the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_first_call_takes_one_round_trip() {
+    let apart = Duration::from_millis(400);
+    let federation = Federation::stand_up_apart(vec![site("a", 1, 8)], &["far"], apart, true)
+        .await
+        .unwrap();
+    let ingress = &federation.ingresses[0];
+    let begun = Instant::now();
+    while ingress.prepare(MODEL).await.unwrap_or(0) < 1 {
+        assert!(begun.elapsed() < SETTLE, "the site was never prepared");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let begun = Instant::now();
+    ingress.call(MODEL, &request()).await.expect("call");
+    let took = begun.elapsed();
+    assert!(took >= apart, "{took:?}");
+    assert!(took < apart * 7 / 4, "{took:?} is a second round trip");
+}
+
 /// A site that is killed and comes back is judged by its new load at once, not
 /// at the next renewal of the ingress's subscriptions 15 s later.
 ///

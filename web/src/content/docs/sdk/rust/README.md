@@ -42,6 +42,8 @@ Two authority surfaces sit on top of the mesh, both marshaling-free in Rust:
   three streaming shapes; the caller binds once with `mesh.org(credentials)?` and
   uses `call(service, &req)` beside `call_streaming` / `call_client_stream` /
   `call_duplex`. The service is invisible outside its audience, not merely refused.
+  `org.prepare(service)` readies its providers ahead of the first call, which
+  otherwise waits an extra round trip.
 - **Subnet authority** ([concepts](/docs/concepts/subnets)) — a provider inside
   a protected subnet exports one service against a *named export* configured on
   the builder (`.subnet_export(..)`):

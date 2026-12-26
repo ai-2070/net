@@ -251,6 +251,20 @@ export class TypedOrgClient {
   }
 
   /**
+   * Get ready to call `service` at every provider a call could pick now, so
+   * that the first call to each does not wait an extra round trip. Resolves to
+   * how many are ready. Calls work without it. Repeat it now and then, since
+   * providers come and go; one that is ready already is sent nothing.
+   */
+  async prepare(service: string): Promise<number> {
+    try {
+      return await this.raw.prepare(service)
+    } catch (e) {
+      throw classifyOrgError(e)
+    }
+  }
+
+  /**
    * Call a subnet-exported service (`SUBNET_AUTH_SDK_PLAN.md` §3.6).
    *
    * Discovers on the PUBLIC plane through the verified ownership

@@ -17,7 +17,7 @@ both.
 | `net_mcp.h` | 22 | 20 | 20 |
 | `net_meshdb.h` | 28 | 25 | 25 |
 | `net_meshos.h` | 23 | 22 | 22 |
-| `net_org.h` | 30 | 18 | 22 |
+| `net_org.h` | 31 | 18 | 22 |
 | `net_rpc.h` | 85 | 10 | 17 |
 | `net_sensing.h` | 16 | 0 | 0 |
 | `net_subnet.h` | 4 | 3 | 3 |
@@ -627,6 +627,7 @@ both.
 | `net_org_free_cstring` | org_call, subnet | – | net_org_streaming |
 | `net_org_install_authority` | org_call, subnet | – | net_org_streaming |
 | `net_org_install_provider_grant_audience` | org_call | – | net_org_streaming |
+| `net_org_prepare` | – | – | – |
 | `net_org_reserve_cancel_token` | org_call | – | – |
 | `net_org_reserve_handler_id` | org_call, subnet | – | net_org_streaming |
 | `net_org_response_free` | org_call, subnet | – | – |

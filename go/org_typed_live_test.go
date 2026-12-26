@@ -91,6 +91,12 @@ func TestLiveTypedServeOrgAndOrgCall(t *testing.T) {
 	if customer != (docCustomerRecord{ID: "c-42", Name: "customer c-42"}) {
 		t.Fatalf("OrgCall reply = %+v, want {c-42, customer c-42}", customer)
 	}
+	if ready, err := p.client.Prepare(p.service); err != nil || ready != 1 {
+		t.Fatalf("Prepare = %d, %v; want the one provider ready", ready, err)
+	}
+	if ready, err := p.client.Prepare("no.such.service"); err != nil || ready != 0 {
+		t.Fatalf("Prepare of an unserved name = %d, %v; want 0", ready, err)
+	}
 	p.assertCaller(t)
 }
 

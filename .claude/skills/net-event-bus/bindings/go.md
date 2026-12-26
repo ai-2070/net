@@ -94,7 +94,7 @@ shut down both.
 
 Org capability auth is fully in the **shipped** module (`go/org.go`) — no
 reference-tree caveat, unlike the resilience helpers above. It carries its own
-ABI handshake, independent of the rest of the binding: `orgABIVersion = 0x0002`,
+ABI handshake, independent of the rest of the binding: `orgABIVersion = 0x0003`,
 checked in `init()`, which hard-fails on a mismatch.
 
 The unary typed call is a **free function** — `net.OrgCall[Req, Resp](ctx,

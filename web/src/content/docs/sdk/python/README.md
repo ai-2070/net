@@ -34,7 +34,9 @@ half also wrapped by `net_sdk.org` (`OrgClient` / `AsyncOrgClient`,
 `serve_org_client_stream` / `serve_org_duplex` on the provider, and `OrgClient`
 with `call` / `call_streaming` / `call_client_stream` / `call_duplex` on the
 caller — `AsyncOrgClient` carries the three streaming verbs, not the unary `call`
-([concepts](/docs/concepts/organizations)). The subnet
+([concepts](/docs/concepts/organizations)). `prepare(service)`, on both, readies
+its providers ahead of the first call, which otherwise waits an extra round trip.
+The subnet
 authority plane ([concepts](/docs/concepts/subnets)) —
 `mesh.serve_subnet_exported(service, export_name, handler)`
 for a provider inside a protected subnet, `client.call_exported(service,

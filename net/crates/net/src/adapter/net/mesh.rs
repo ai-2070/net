@@ -11271,12 +11271,13 @@ struct ArmedRefresh {
     expires_at: Option<Instant>,
     /// When this record must be renewed even if the provider is answering.
     ///
-    /// Later than `deadline` only while the last registration is unanswered:
-    /// the worker then looks at `deadline` whether anything was heard, and
-    /// sends again only if not. See [`resend_delay`].
+    /// Until then the worker only looks, at `deadline`, whether the provider is
+    /// being heard, and registers again if not: the last registration may have
+    /// been lost, and with it, once the row expires, every later update.
     renew_at: Instant,
     /// Registrations before the last one that went without an answer.
-    /// `None`: none was sent since the session with the provider was set up.
+    /// `None`: none was sent since the provider was last heard, or since the
+    /// session with it was set up.
     unanswered: Option<u32>,
     /// Updates that arrived before this do not count as an answer: they belong
     /// to a session that is gone, and the provider may have restarted since.
@@ -11289,15 +11290,20 @@ struct ArmedRefresh {
 const SENSING_RESEND_AFTER: Duration = Duration::from_secs(1);
 
 /// How long to wait for an answer after `unanswered` earlier registrations went
-/// without one: 1 s, 2 s, 4 s, and so on up to the renewal `period`.
+/// without one: 1 s three times, then 2 s, 4 s, and so on up to the renewal
+/// `period`.
 ///
 /// Registrations are single unacknowledged datagrams. Without this, one lost on
 /// the way was not sent again until its renewal at `ttl/2`, and the provider
-/// read `Unknown` for those 15 s. Doubling keeps a provider that is simply gone
-/// at the ordinary renewal rate after a few tries.
+/// read `Unknown` for those 15 s. A node with thousands of them on a bad link
+/// loses a few twice in a row, so the wait does not grow at once. Doubling after
+/// that keeps a provider that is simply gone at the ordinary renewal rate.
 fn resend_delay(unanswered: u32, period: Duration) -> Duration {
     SENSING_RESEND_AFTER
-        .saturating_mul(1u32.checked_shl(unanswered).unwrap_or(u32::MAX))
+        .saturating_mul(
+            1u32.checked_shl(unanswered.saturating_sub(2))
+                .unwrap_or(u32::MAX),
+        )
         .min(period)
 }
 
@@ -21036,14 +21042,13 @@ impl MeshNode {
             period,
             provenance,
             carried_expiry,
-            (Some(0), None),
+            (0, None),
         )
     }
 
     /// [`Self::arm_sensing_refresh`], for a caller that knows how the provider
     /// has been answering: `unanswered` is how many registrations before this
-    /// one went without an answer, or `None` while the provider is being heard,
-    /// in which case only the ordinary renewal is scheduled.
+    /// one went without an answer.
     fn arm_sensing_refresh_after(
         node: &Arc<MeshNode>,
         key: sensing::SensingLeaseKey,
@@ -21051,7 +21056,7 @@ impl MeshNode {
         period: Duration,
         provenance: SensingArmProvenance,
         carried_expiry: Option<Instant>,
-        (unanswered, heard_since): (Option<u32>, Option<Instant>),
+        (unanswered, heard_since): (u32, Option<Instant>),
     ) -> bool {
         let now = Instant::now();
         let mut schedule = node.sensing_refresh.lock();
@@ -21107,10 +21112,8 @@ impl MeshNode {
             }
         };
         // Only a registration that just went out can be waiting for an answer.
-        let deadline = match (provenance, unanswered) {
-            (SensingArmProvenance::Established, Some(unanswered)) => {
-                now + resend_delay(unanswered, period)
-            }
+        let deadline = match provenance {
+            SensingArmProvenance::Established => now + resend_delay(unanswered, period),
             _ => renew_at,
         };
         match schedule.armed.get(&key) {
@@ -21153,7 +21156,7 @@ impl MeshNode {
                 installation_id,
                 period,
                 renew_at,
-                unanswered,
+                unanswered: Some(unanswered),
                 heard_since,
             },
         );
@@ -21181,42 +21184,45 @@ impl MeshNode {
         true
     }
 
-    /// Whether load updates for `key`'s live installation are arriving now.
+    /// Until when load updates for `key`'s live installation count as arriving,
+    /// if they are: past that they are overdue, and the provider may have
+    /// dropped the registration.
     ///
     /// Only a live stream counts. A relay's cached answer does not: it shows
     /// the relay was reached, not that the provider was. Nor do updates from
     /// before `since`.
-    fn sensing_provider_is_heard(
+    fn sensing_provider_heard_until(
         &self,
         key: &sensing::SensingLeaseKey,
         since: Option<Instant>,
-    ) -> bool {
+    ) -> Option<Instant> {
         let sensing::SensingLeaseKey::ExactProvider { provider, .. } = key else {
-            return false;
+            return None;
         };
-        let Some(view) = self.sensing_interest_leases.refresh_view(key) else {
-            return false;
-        };
+        let view = self.sensing_interest_leases.refresh_view(key)?;
         let branch = sensing::ProviderInterestKey::new(
             sensing::CapabilityInterestKey::for_spec(view.spec()),
             *provider,
         );
-        let now = Instant::now();
-        self.lock_sensing_observations()
-            .consumer_cells
-            .get(&branch)
-            .is_some_and(|cell| {
-                let last = cell.observation().map(|seen| seen.locally_observed_at);
-                cell.is_live_at(now) && last >= since
-            })
+        let observations = self.lock_sensing_observations();
+        let cell = observations.consumer_cells.get(&branch)?;
+        let last = cell.observation().map(|seen| seen.locally_observed_at);
+        let until = cell.quiet_at().filter(|until| Instant::now() < *until)?;
+        (last >= since).then_some(until)
     }
 
-    /// Put a record the worker took out back, to be renewed at its ordinary
-    /// time: its provider answered, so nothing has to be sent now.
+    /// Put a record the worker took out back: its provider is being heard, so
+    /// nothing has to be sent now. The worker looks again at `until`, when that
+    /// stops being so unless more was heard, or at the ordinary renewal.
     ///
     /// Yields to whatever was armed for the key meanwhile, unless that belongs
     /// to an older installation.
-    fn keep_sensing_refresh(&self, key: sensing::SensingLeaseKey, record: ArmedRefresh) {
+    fn keep_sensing_refresh(
+        &self,
+        key: sensing::SensingLeaseKey,
+        record: ArmedRefresh,
+        until: Instant,
+    ) {
         let mut schedule = self.sensing_refresh.lock();
         let superseded = schedule
             .armed
@@ -21228,8 +21234,8 @@ impl MeshNode {
         schedule.insert(
             key,
             ArmedRefresh {
-                deadline: record.renew_at,
-                unanswered: Some(0),
+                deadline: record.renew_at.min(until),
+                unanswered: None,
                 heard_since: None,
                 ..record
             },
@@ -21613,9 +21619,9 @@ impl MeshNode {
                         return;
                     }
                     // OFF the schedule lock, like the effect below.
-                    let heard = live.sensing_provider_is_heard(&key, record.heard_since);
-                    if heard && Instant::now() < record.renew_at {
-                        live.keep_sensing_refresh(key, record);
+                    let heard = live.sensing_provider_heard_until(&key, record.heard_since);
+                    if let Some(until) = heard.filter(|_| Instant::now() < record.renew_at) {
+                        live.keep_sensing_refresh(key, record, until);
                         drop(live);
                         tokio::task::yield_now().await;
                         continue;
@@ -21667,12 +21673,12 @@ impl MeshNode {
                             record.period,
                             provenance,
                             record.expires_at,
-                            if heard {
-                                (None, None)
+                            if heard.is_some() {
+                                (0, None)
                             } else {
                                 let before = record.unanswered;
                                 let unanswered = before.map_or(0, |n| n.saturating_add(1));
-                                (Some(unanswered), record.heard_since)
+                                (unanswered, record.heard_since)
                             },
                         );
                     }

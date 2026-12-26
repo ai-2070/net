@@ -40,7 +40,9 @@ the one `libnet`: the provider registers with `net.ServeOrg[Req, Resp]` for unar
 `net.ServeOrgStreaming` / `net.ServeOrgClientStream` / `net.ServeOrgDuplex`, and the
 caller binds with `net.NewOrgClient(node, creds)` and uses `client.CallBytes` beside
 `client.CallStreaming` / `client.CallClientStream` / `client.CallDuplex`, or the
-typed `net.OrgCall[Req, Resp]`. The subnet authority plane
+typed `net.OrgCall[Req, Resp]`. `client.Prepare(service)` readies its providers
+ahead of the first call, which otherwise waits an extra round trip. The subnet
+authority plane
 ([concepts](/docs/concepts/subnets)) adds
 `net.ServeSubnetExported[Req, Resp](node, service, exportName, handler)` for a
 provider inside a protected subnet (`exportName` resolves against

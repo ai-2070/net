@@ -9892,6 +9892,20 @@ impl MeshNode {
         result
     }
 
+    /// Subscribe to `target_node_id`'s replies for `service` before there is a
+    /// call to make. The first call would do it, and wait a round trip for it.
+    /// Nothing is sent when it is already done on the current session.
+    pub async fn prepare_replies(
+        self: &Arc<Self>,
+        target_node_id: u64,
+        service: &str,
+    ) -> Result<(), RpcError> {
+        let route = self.rpc_route_or_no_route(target_node_id, service)?;
+        let (channel, hash) = (route.reply_channel.clone(), route.reply_hash);
+        self.ensure_reply_subscription(target_node_id, service, channel, hash)
+            .await
+    }
+
     /// The subscribe itself, for the one caller doing it.
     async fn subscribe_reply_channel(
         self: &Arc<Self>,

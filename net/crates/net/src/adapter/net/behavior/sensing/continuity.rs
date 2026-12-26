@@ -405,10 +405,14 @@ impl ObservationCell {
         self.projected()
     }
 
-    /// Whether a live stream from the provider is arriving at `now`: continuity
-    /// is established and its window has not run out.
-    pub(crate) fn is_live_at(&self, now: Instant) -> bool {
-        self.continuity == Continuity::Established && now < self.deadline
+    /// When an established cell has gone without an update for half its window.
+    /// Several are overdue by then, and there is still time to subscribe again
+    /// before the cell runs out. `None`: it is not established.
+    pub(crate) fn quiet_at(&self) -> Option<Instant> {
+        let left = self.deadline_window(self.own_interval) / 2;
+        (self.continuity == Continuity::Established)
+            .then(|| self.deadline.checked_sub(left))
+            .flatten()
     }
 
     /// The instant this cell stops vouching (fixtures/tests only).

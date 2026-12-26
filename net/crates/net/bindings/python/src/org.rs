@@ -299,6 +299,21 @@ impl PyOrgClient {
         Ok(PyBytes::new(py, &reply))
     }
 
+    /// Get ready to call `service` at every provider a call could pick now, so
+    /// that the first call to each does not wait an extra round trip. Returns
+    /// how many are ready. Calls work without it. Repeat it now and then:
+    /// providers come and go, and one that is ready already is sent nothing.
+    /// Releases the GIL.
+    #[pyo3(signature = (service))]
+    fn prepare(&self, py: Python<'_>, service: String) -> PyResult<usize> {
+        let client = self.inner.load_full().ok_or_else(|| {
+            OrgCredentialsError::new_err("org:credentials:closed: this OrgClient has been closed")
+        })?;
+        let runtime = self.runtime.clone();
+        py.detach(move || runtime.block_on(async move { client.prepare(&service).await }))
+            .map_err(org_err_to_py)
+    }
+
     /// Call a subnet-exported service — bytes in, bytes out
     /// (`SUBNET_AUTH_SDK_PLAN.md` §3.6). Releases the GIL for the call.
     ///
@@ -584,6 +599,18 @@ impl PyAsyncOrgClient {
             inner: ArcSwapOption::from_pointee(client),
             node,
             runtime: mesh.runtime_arc(),
+        })
+    }
+
+    /// Await to get ready to call `service` at every provider a call could pick
+    /// now; see :meth:`OrgClient.prepare`. Resolves to how many are ready.
+    #[pyo3(signature = (service))]
+    fn prepare<'py>(&self, py: Python<'py>, service: String) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.load_full().ok_or_else(|| {
+            OrgCredentialsError::new_err("org:credentials:closed: this OrgClient has been closed")
+        })?;
+        crate::async_bridge::await_with_cancel(py, &self.node, move |_token| async move {
+            client.prepare(&service).await.map_err(org_err_to_py)
         })
     }
 

@@ -212,7 +212,8 @@ fn org_error_code(e: &OrgSdkError) -> c_int {
 ///     (`rpc-ffi`'s fn types plus a leading `*const NetOrgCaller`), and
 ///     `net_org_serve_{streaming,client_stream,duplex}`. ADDITIVE — every
 ///     0x0001 symbol keeps its signature and semantics.
-pub const NET_ORG_ABI_VERSION: u32 = 0x0002;
+///   - **0x0003** — `net_org_prepare`. ADDITIVE.
+pub const NET_ORG_ABI_VERSION: u32 = 0x0003;
 
 /// Return the ABI version this cdylib was built with.
 #[unsafe(no_mangle)]
@@ -957,6 +958,47 @@ pub extern "C" fn net_org_call(
         match result {
             Ok(body) => {
                 write_response(body.to_vec(), out_resp_ptr, out_resp_len);
+                NET_ORG_OK
+            }
+            Err(e) => {
+                let code = org_error_code(&e);
+                write_err(out_err, e.to_wire());
+                code
+            }
+        }
+    })
+}
+
+/// Get ready to call `service` at every provider [`net_org_call`] could pick
+/// now, so that the first call to each does not wait an extra round trip.
+///
+/// Writes how many are ready to `out_ready` (which may be NULL) and returns
+/// `NET_ORG_OK`. Calls work without this. Providers come and go, so repeat it
+/// now and then: one that is ready already is sent nothing. On failure returns
+/// the domain code and writes the `org:<domain>:<kind>` wire to `out_err`.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_org_prepare(
+    client: *mut NetOrgClient,
+    service_ptr: *const c_char,
+    service_len: usize,
+    out_ready: *mut usize,
+    out_err: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(NET_ORG_ERR_NULL, {
+        // SAFETY: a non-NULL `client` is a live handle from `net_org_bind`.
+        let Some(h) = (unsafe { client.as_ref() }) else {
+            return NET_ORG_ERR_NULL;
+        };
+        let Some(service) = cstr_to_string(service_ptr, service_len) else {
+            write_err(out_err, "service name is NULL or non-UTF-8".into());
+            return NET_ORG_ERR_INVALID_UTF8;
+        };
+        match block_on(h.inner.prepare(&service)) {
+            Ok(ready) => {
+                // SAFETY: NULL, or valid for one write by contract.
+                if let Some(out) = unsafe { out_ready.as_mut() } {
+                    *out = ready;
+                }
                 NET_ORG_OK
             }
             Err(e) => {
@@ -2492,10 +2534,11 @@ mod tests {
     ///     the subnet + provisioning entry points).
     ///   - 0x0002 — the streaming shapes (Stage 4, §4.4). ADDITIVE — every
     ///     0x0001 symbol kept its signature and semantics.
+    ///   - 0x0003 — `net_org_prepare`. ADDITIVE.
     #[test]
     fn abi_version_is_independent_and_exact() {
-        assert_eq!(net_org_abi_version(), 0x0002);
-        assert_eq!(net_org_check_abi_version(0x0002), NET_ORG_OK);
+        assert_eq!(net_org_abi_version(), 0x0003);
+        assert_eq!(net_org_check_abi_version(0x0003), NET_ORG_OK);
         // The additive bump still requires consumers to rebuild against the
         // current headers: an older expectation is refused, never waved on.
         assert_eq!(net_org_check_abi_version(0x0001), NET_ORG_ERR_NULL);

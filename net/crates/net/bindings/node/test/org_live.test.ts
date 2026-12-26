@@ -203,6 +203,8 @@ describe.skipIf(!HAS_ORG)('X2 — live cross-org call through the Node binding',
       expect(reply, `the cross-org protected call was admitted (last error: ${String(lastErr)})`).toBeDefined()
       expect(JSON.parse((reply as Buffer).toString('utf8'))).toEqual({ n: 8, servedBy: 'node-provider' })
       expect(sawCrossOrgCaller, 'four-party attribution reached the handler').toBe(true)
+      expect(await client.prepare(manifest.granted_service), 'the one provider is ready').toBe(1)
+      expect(await client.prepare('no.such.service'), 'nobody serves it').toBe(0)
     } finally {
       try {
         client?.close()
