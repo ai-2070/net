@@ -273,6 +273,11 @@ impl<P: Numbered> Window<P> {
     pub(super) fn first_from(&self, seq: u64) -> usize {
         let mut low = 0;
         let mut high = self.pending.len();
+        // Most often asked for: what an acknowledgement repeats is above the
+        // few packets left.
+        if high > 0 && self.pending[high - 1].seq() < seq {
+            return high;
+        }
         #[cfg_attr(verus_only, verus_spec(
             invariant self.wf(), low <= high <= self.pending@.len(),
                 forall|i: int| 0 <= i < low ==> (#[trigger] self.pending@[i]).number() < seq,
@@ -378,46 +383,105 @@ impl<P: Numbered> Window<P> {
         proof! { assert(ranges@.take(at as int) =~= ranges@); }
     }
 
-    /// Remove the packets in the runs of [`Self::sacked`]: `VecDeque::retain`,
-    /// written out.
+    /// Remove the packets in the runs of [`Self::sacked`], the last run first,
+    /// as the peer sends them in descending order. Each run is looked up, so
+    /// one that names nothing costs next to nothing however full the window
+    /// is. A peer can put hundreds of acknowledgements in a packet.
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).wf()
         ensures final(self).wf(), final(self).only_packets(*old(self)), final(self).packets_view().len() <= old(self).packets_view().len(),
             forall|p: P| #[trigger] final(self).packets_view().contains(p) <==> old(self).packets_view().contains(p) && !within(old(self).ranges_view(), p.number()),
     ))]
     pub(super) fn acknowledge_sacked<A: Acknowledge<P>>(&mut self, said: &mut A) {
-        let len = self.pending.len();
-        let mut kept = 0;
-        let mut at = 0;
-        #[cfg_attr(verus_only, verus_spec(
-            invariant kept <= at <= len, len == self.pending@.len(), len == old(self).pending@.len(), self.only_packets(*old(self)),
-                old(self).wf(), kept_in_order(old(self).pending@, self.pending@, at as int, kept as int),
-                forall|i: int| at <= i < len ==> #[trigger] self.pending@[i] == old(self).pending@[i],
-                forall|p: P| #[trigger] self.pending@.take(kept as int).contains(p) <==> old(self).pending@.take(at as int).contains(p) && !within(old(self).sacked@, p.number()),
-            decreases len - at
-        ))]
-        while at < len {
-            #[cfg(verus_only)]
-            proof_decl! { let ghost (before, was) = (self.pending@, kept as int); }
-            let packet = &self.pending[at];
-            if in_runs(&self.sacked, packet.seq()) {
-                said.acknowledge(packet);
-            } else {
-                if kept != at {
-                    self.pending.swap(kept, at);
-                }
-                kept += 1;
-            }
-            #[cfg(verus_only)]
-            proof! {
-                one_judged(old(self).pending@, before, self.pending@, old(self).sacked@, was, at as int, kept as int);
-                still_in_order(old(self).pending@, before, self.pending@, was, at as int, kept as int);
-            }
-            at += 1;
-        }
-        self.pending.truncate(kept);
+        let mut left = self.sacked.len();
         #[cfg(verus_only)]
-        proof! { assert(old(self).pending@.take(len as int) == old(self).pending@); }
+        proof! { reveal(within); }
+        #[cfg_attr(verus_only, verus_spec(
+            invariant left <= self.sacked@.len(), self.wf(), self.only_packets(*old(self)), self.pending@.len() <= old(self).pending@.len(),
+                forall|p: P| #[trigger] self.pending@.contains(p) <==> old(self).pending@.contains(p) && !within(self.sacked@.skip(left as int), p.number()),
+            decreases left
+        ))]
+        while left > 0 {
+            left -= 1;
+            #[cfg(verus_only)]
+            proof_decl! { let ghost before = self.pending@; }
+            let (start, end) = self.sacked[left];
+            let from = self.first_from(start);
+            let mut to = from;
+            #[cfg_attr(verus_only, verus_spec(
+                invariant from <= to <= self.pending@.len(), self.wf(), self.pending@ == before,
+                    forall|i: int| 0 <= i < from ==> (#[trigger] before[i]).number() < start,
+                    forall|i: int| from <= i < before.len() ==> (#[trigger] before[i]).number() >= start,
+                    forall|i: int| from <= i < to ==> (#[trigger] before[i]).number() < end,
+                ensures to < before.len() ==> before[to as int].number() >= end,
+                decreases self.pending@.len() - to
+            ))]
+            while to < self.pending.len() && self.pending[to].seq() < end {
+                said.acknowledge(&self.pending[to]);
+                to += 1;
+            }
+            if from < to {
+                self.remove_run(from, to);
+            }
+            #[cfg(verus_only)]
+            proof! { one_run(old(self).pending@, before, self.pending@, self.sacked@, left as int, from as int, to as int); }
+        }
+        #[cfg(verus_only)]
+        proof! { assert(self.sacked@.skip(0) =~= self.sacked@); }
+    }
+
+    /// Remove the packets from index `from` up to `to`: `VecDeque::drain`,
+    /// written out. It moves those before or those after them, whichever are
+    /// fewer. Next to a lost packet at the head, or at the tail, that is next
+    /// to none.
+    #[cfg_attr(verus_only, verus_spec(
+        requires from < to <= old(self).pending@.len(),
+        ensures final(self).only_packets(*old(self)), final(self).pending@ == old(self).pending@.take(from as int) + old(self).pending@.skip(to as int),
+    ))]
+    fn remove_run(&mut self, from: usize, to: usize) {
+        let len = self.pending.len();
+        let gone = to - from;
+        if from < len - to {
+            let mut at = from;
+            #[cfg_attr(verus_only, verus_spec(
+                invariant at <= from < to <= len, gone == to - from, len == self.pending@.len(), len == old(self).pending@.len(), self.only_packets(*old(self)),
+                    forall|i: int| 0 <= i < at || to <= i < len ==> #[trigger] self.pending@[i] == old(self).pending@[i],
+                    forall|i: int| at + gone <= i < to ==> #[trigger] self.pending@[i] == old(self).pending@[i - gone],
+                decreases at
+            ))]
+            while at > 0 {
+                at -= 1;
+                self.pending.swap(at, at + gone);
+            }
+            #[cfg(verus_only)]
+            proof_decl! { let ghost moved = self.pending@; }
+            let mut popped = 0;
+            #[cfg_attr(verus_only, verus_spec(
+                invariant popped <= gone <= moved.len(), self.only_packets(*old(self)), self.pending@ == moved.skip(popped as int),
+                decreases gone - popped
+            ))]
+            while popped < gone {
+                self.pending.pop_front();
+                popped += 1;
+                #[cfg(verus_only)]
+                proof! { assert(self.pending@ =~= moved.skip(popped as int)); }
+            }
+        } else {
+            let mut at = to;
+            #[cfg_attr(verus_only, verus_spec(
+                invariant from < to <= at <= len, gone == to - from, len == self.pending@.len(), len == old(self).pending@.len(), self.only_packets(*old(self)),
+                    forall|i: int| 0 <= i < from || at <= i < len ==> #[trigger] self.pending@[i] == old(self).pending@[i],
+                    forall|i: int| from <= i < at - gone ==> #[trigger] self.pending@[i] == old(self).pending@[i + gone],
+                decreases len - at
+            ))]
+            while at < len {
+                self.pending.swap(at - gone, at);
+                at += 1;
+            }
+            self.pending.truncate(len - gone);
+        }
+        #[cfg(verus_only)]
+        proof! { assert(self.pending@ =~= old(self).pending@.take(from as int) + old(self).pending@.skip(to as int)); }
     }
 
     /// Remove the packets that `judge` does not keep, and note the highest of

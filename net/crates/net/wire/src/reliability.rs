@@ -1718,15 +1718,9 @@ impl ReliabilityMode for ReliableStream {
         // Remember the newest SACK view for the NACK contradiction
         // check (best-effort; last message wins, ≤ MAX_ACK_RANGES).
         //
-        // Note on the full-`retain` cost (review SACKSCAN/H1): a
-        // deliberate short-circuit for a repeated-identical SACK is NOT
-        // applied. After the first SACK prunes the window down to only
-        // the genuinely-missing packets, `pending` is O(lost), so a
-        // repeated SACK's `retain` is already cheap; and skipping it
-        // would leave a packet in range that was registered after the
-        // last one in `pending` for a spurious later retransmit —
-        // trading the feature's core no-RTO-flood guarantee for a scan
-        // that is no longer hot.
+        // A repeated-identical SACK is looked up like any other: a packet
+        // in range that was registered after the last one has to go too.
+        // It costs a search for each range, and no scan of the window.
         self.window.set_sacked(ranges);
         // Remove SACKed packets outright — no mark-and-skip. A
         // positive SACK means the receiver HAS them: they leave
@@ -2785,6 +2779,82 @@ mod tests {
         // Now that all are handed out, the same acknowledgement is.
         assert!(s.on_ack_ranges(1, &[(3, 4), (2, 3)], 4));
         assert_eq!(s.window.packets().len(), 1);
+    }
+
+    /// A packet that counts how often its number is read.
+    struct Counted<'a>(u64, &'a std::cell::Cell<u32>);
+
+    impl Numbered for Counted<'_> {
+        fn seq(&self) -> u64 {
+            self.1.set(self.1.get() + 1);
+            self.0
+        }
+    }
+
+    /// An acknowledgement whose ranges name nothing in the window, or little,
+    /// does not go through the window. Hundreds fit in a packet.
+    #[test]
+    fn ranges_are_looked_up_in_a_full_window() {
+        let reads = std::cell::Cell::new(0);
+        let mut window = Window::new(16_384);
+        for seq in 0..16_384 {
+            window.push(Counted(seq, &reads));
+        }
+        let mut cost = |ranges: &[(u64, u64)]| {
+            let mut said = Vec::new();
+            reads.set(0);
+            window.set_sacked(ranges);
+            window.acknowledge_sacked(&mut |packet: &Counted<'_>| said.push(packet.0));
+            (reads.get(), said)
+        };
+        for (ranges, named) in [
+            (vec![(20_000, 20_001)], vec![]),
+            (vec![(9_000, 9_002), (1, 3)], vec![1, 2, 9_000, 9_001]),
+            (vec![(9_000, 9_002), (1, 3)], vec![]),
+        ] {
+            let (reads, said) = cost(&ranges);
+            assert_eq!(said, named, "oldest first");
+            assert!(reads < 60, "{reads} for {ranges:?}");
+        }
+    }
+
+    /// Exactly the packets in a range go, and the others stay in order: for
+    /// ranges at either end, next to each other, overlapping or empty, and for
+    /// packets registered out of order or after the range was reported.
+    #[test]
+    fn ranges_take_exactly_what_they_cover() {
+        let mut random = 1u64;
+        let mut below = |n: u64| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (random >> 33) % n
+        };
+        for _ in 0..2_000 {
+            let mut s = ReliableStream::with_settings(Duration::from_secs(9), 64, 7);
+            let mut left: Vec<u64> = Vec::new();
+            for seq in 0..below(40) {
+                left.insert(below(left.len() as u64 + 1) as usize, seq);
+            }
+            let late = left.split_off(left.len() / 2);
+            let mut ranges = Vec::new();
+            for _ in 0..below(5) {
+                let start = below(40);
+                ranges.push((start, start + below(9)));
+            }
+            let covered = |seq: &u64| ranges.iter().any(|r| (r.0..r.1).contains(seq));
+            for batch in [left.clone(), late.clone()] {
+                for seq in batch {
+                    s.on_send(descriptor(seq, Bytes::new()));
+                }
+                s.on_ack_ranges(0, &ranges, SENT);
+            }
+            left.extend(late);
+            left.retain(|seq| !covered(seq));
+            left.sort_unstable();
+            let kept: Vec<u64> = s.window.packets().iter().map(|p| p.seq()).collect();
+            assert_eq!(kept, left, "{ranges:?}");
+        }
     }
 
     /// Acknowledgements that arrive between the admission of packets and their

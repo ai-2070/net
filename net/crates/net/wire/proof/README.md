@@ -160,7 +160,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 174 broken versions, each of which has to be refused
+    ./mutants.sh                   # 179 broken versions, each of which has to be refused
 
 ## When you change the code
 

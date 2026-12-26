@@ -136,6 +136,11 @@ tx-reservation-not-counted|window|s/self.reserved += positions;/{}/
 tx-reserved-over-the-limit|window|s/if self.in_flight() + positions > self.max_pending {/if self.pending.len() + positions > self.max_pending {/
 tx-releases-all|window|s/self.reserved.saturating_sub(positions)/0/
 tx-evicts-with-room|window|s/if self.in_flight() >= self.max_pending {/if true {/
+tx-sacked-run-too-long|window|s/self.pending.to..seq() < end {/self.pending[to].seq() <= end {/
+tx-run-moves-too-few|window|s/^            while at > 0 {/            while at > 1 {/
+tx-run-leaves-one|window|s/while popped < gone {/while popped + 1 < gone {/
+tx-run-takes-one-more|window|s/self.pending.truncate(len - gone);/self.pending.truncate(len - gone - 1);/
+tx-found-past-the-last|window|s/if high > 0 && self.pending.high - 1..seq() < seq {/if high > 0 \&\& self.pending[high - 1].seq() <= seq {/
 theorem-nothing-waived|reliable_received|s/Event::Waived(b) => n < b <= top() || known/Event::Waived(b) => known/
 theorem-fewer-ranges|reliable_received|s/<= r.held <= 32$/<= r.held <= 31/
 theorem-names-more|reliable_nack|s/next < n <= next + 64 \&\&/next < n <= next + 63 \&\&/

@@ -104,7 +104,7 @@ spec fn kept_in_order<P: Numbered>(old: Seq<P>, now: Seq<P>, at: int, kept: int)
     &&& forall|i: int, j: int| 0 <= i < j < kept ==> (#[trigger] now[i]).number() <= (#[trigger] now[j]).number()
     &&& forall|i: int, j: int| 0 <= i < kept && at <= j < old.len() ==> (#[trigger] now[i]).number() <= (#[trigger] old[j]).number()
 }
-/// One step of `acknowledge_sacked` or `retain` leaves it so.
+/// One step of `retain` leaves it so.
 proof fn still_in_order<P: Numbered>(o: Seq<P>, b: Seq<P>, a: Seq<P>, was: int, at: int, kept: int)
     requires in_order(o), 0 <= was <= at < o.len() == b.len() == a.len(), kept_in_order(o, b, at, was),
         forall|i: int| 0 <= i < was ==> #[trigger] a[i] == b[i],
@@ -124,17 +124,31 @@ proof fn contains_push<P>(s: Seq<P>, x: P) ensures forall|p: P| #[trigger] s.pus
         if s.contains(p) { assert(s.push(x)[s.index_of(p)] == p); } if p == x { assert(s.push(x)[s.len() as int] == p); }
     }
 }
-/// One step of `acknowledge_sacked`: packet `at` of `b` is moved to the end of the kept ones, or not.
-proof fn one_judged<P: Numbered>(o: Seq<P>, b: Seq<P>, a: Seq<P>, runs: Seq<(u64, u64)>, was: int, at: int, kept: int)
-    requires 0 <= was <= at < o.len() == b.len() == a.len(), b[at] == o[at],
-        kept == if within(runs, o[at].number()) { was } else { was + 1 },
-        a == (if kept == was || was == at { b } else { b.update(was, b[at]).update(at, b[was]) }),
-        forall|p: P| #[trigger] b.take(was).contains(p) <==> o.take(at).contains(p) && !within(runs, p.number()),
-    ensures forall|p: P| #[trigger] a.take(kept).contains(p) <==> o.take(at + 1).contains(p) && !within(runs, p.number()),
+/// One step of `acknowledge_sacked`: the packets of run `left`, which are those from `from` up to `to`, go.
+proof fn one_run<P: Numbered>(o: Seq<P>, b: Seq<P>, a: Seq<P>, runs: Seq<(u64, u64)>, left: int, from: int, to: int)
+    requires in_order(b), 0 <= left < runs.len(), 0 <= from <= to <= b.len(), a == b.take(from) + b.skip(to) || from == to && a == b,
+        forall|i: int| 0 <= i < from ==> (#[trigger] b[i]).number() < runs[left].0,
+        forall|i: int| from <= i < b.len() ==> (#[trigger] b[i]).number() >= runs[left].0,
+        forall|i: int| from <= i < to ==> (#[trigger] b[i]).number() < runs[left].1,
+        to < b.len() ==> b[to].number() >= runs[left].1,
+        forall|p: P| #[trigger] b.contains(p) <==> o.contains(p) && !within(runs.skip(left + 1), p.number()),
+    ensures in_order(a), a.len() <= b.len(), forall|p: P| #[trigger] a.contains(p) <==> o.contains(p) && !within(runs.skip(left), p.number()),
 {
-    assert(o.take(at + 1) =~= o.take(at).push(o[at]));
-    contains_push(o.take(at), o[at]);
-    if kept != was { assert(a.take(kept) =~= b.take(was).push(o[at])); contains_push(b.take(was), o[at]); }
+    reveal(within);
+    let (here, later) = (runs.skip(left), runs.skip(left + 1));
+    assert(a =~= b.take(from) + b.skip(to));
+    let from_b = |i: int| if i < from { i } else { i + to - from };
+    assert forall|i: int| 0 <= i < a.len() implies #[trigger] a[i] == b[from_b(i)] by {}
+    assert forall|i: int, j: int| 0 <= i < j < a.len() implies (#[trigger] a[i]).number() <= (#[trigger] a[j]).number() by { assert(a[i] == b[from_b(i)] && a[j] == b[from_b(j)]); }
+    assert forall|n: u64| #[trigger] within(here, n) <==> within(later, n) || runs[left].0 <= n < runs[left].1 by {
+        if within(here, n) { let i = choose|i: int| 0 <= i < here.len() && (#[trigger] here[i]).0 <= n < here[i].1; if i > 0 { assert(later[i - 1] == here[i]); } }
+        if within(later, n) { let i = choose|i: int| 0 <= i < later.len() && (#[trigger] later[i]).0 <= n < later[i].1; assert(here[i + 1] == later[i]); }
+        if runs[left].0 <= n < runs[left].1 { assert(here[0] == runs[left]); }
+    }
+    assert forall|p: P| #[trigger] a.contains(p) <==> b.contains(p) && !(runs[left].0 <= p.number() < runs[left].1) by {
+        if a.contains(p) { let i = a.index_of(p); assert(a[i] == b[from_b(i)]); assert(b.contains(p)); if i >= from { assert(b[to].number() <= b[from_b(i)].number()); } }
+        if b.contains(p) && !(runs[left].0 <= p.number() < runs[left].1) { let i = b.index_of(p); assert(!(from <= i < to)); assert(a[if i < from { i } else { i - (to - from) }] == p); }
+    }
 }
 proof fn number_push<P: Numbered>(s: Seq<P>, x: P) ensures forall|n: u64| #[trigger] has_number(s.push(x), n) <==> has_number(s, n) || n == x.number()
 {
