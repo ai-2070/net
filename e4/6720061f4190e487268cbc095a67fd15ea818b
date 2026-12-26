@@ -1,0 +1,22 @@
+net/crates/net/tests/dir_transfer.rs
+  s_77756dea984ca7::t_c8d647c7ef0bb5 1255-1256,1286
+net/crates/net/wire/src/session.rs
+  s_77756dea984ca7::t_778d2e95681aec 648-650,652,7816-7829
+  s_77756dea984ca7::t_60e3753cc3f0bc 7830-7832
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e46720061f4190e487268cbc095a67fd15ea818b",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
