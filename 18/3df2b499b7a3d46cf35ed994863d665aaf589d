@@ -1,0 +1,58 @@
+net/crates/net/sdk/tests/review_a2a_provider.rs
+  s_5647c68b3f7b3a::t_647ff47b102dd3 463,724,838-840
+net/crates/net/leaf/src/rpc_serve.rs
+  s_5647c68b3f7b3a::t_8ae3ebbf075c29 46-47,589-592,597-599,601,604,609,625,634,640,649,655,657-726,737,751-754,756,758,1475-1509
+  s_5647c68b3f7b3a::t_037acec71ef4a3 1510
+net/crates/net/sdk/tests/a2a_call_bounds.rs
+  s_5647c68b3f7b3a::t_647ff47b102dd3 7-10,24-25,36,41,137,424-469,472,474,494,505,515,523,528,536,565,588,620
+net/crates/net/sdk/tests/a2a_paid_admission.rs
+  s_5647c68b3f7b3a::t_7ee23864954881 983
+  s_5647c68b3f7b3a::t_647ff47b102dd3 463,724,838-840
+web/src/content/docs/reference/cli.md
+  s_5647c68b3f7b3a::t_c6f43dece9adba 364
+net/crates/net/bindings/node/test/mesh_rpc_live.test.ts
+  s_5647c68b3f7b3a::t_ad32dc1320a589 124,131
+net/crates/net/bindings/python/tests/test_mesh_rpc_handler_ran.py
+  s_5647c68b3f7b3a::t_ad32dc1320a589 2,23
+web/src/content/docs/guides/agent-to-agent.md
+  s_5647c68b3f7b3a::t_7ee23864954881 34-37,49-51,53-64,69-70
+net/crates/net/sdk/src/a2a.rs
+  s_5647c68b3f7b3a::t_647ff47b102dd3 166-179,181-191,302-304,380-383,385-390,425-427,788-837,923,946-952,1304,1368-1379,1407-1410,1422,1453-1455,1465,1862-1888
+  s_5647c68b3f7b3a::t_3af89e2cae7ea6 1889
+.github/workflows/ci.yml
+  s_5647c68b3f7b3a::t_7ee23864954881 3188-3193,3202
+.claude/skills/net-event-bus/cli.md
+  s_5647c68b3f7b3a::t_d9571efddf8a1f 296
+net/crates/net/docs/NRPC_LARGE_RESPONSES.md
+  s_5647c68b3f7b3a::t_59f3e48cbd249b 71-72
+net/crates/net/leaf/tests/org_streaming_lifecycle.rs
+  s_5647c68b3f7b3a::t_8ae3ebbf075c29 2402-2503
+net/crates/net/leaf/src/node.rs
+  s_5647c68b3f7b3a::t_8ae3ebbf075c29 2831-2837,2880-2918,3444
+net/crates/net/leaf/src/org/admission.rs
+  s_5647c68b3f7b3a::t_eeb39d0733e371 24
+  s_5647c68b3f7b3a::t_8ae3ebbf075c29 394-433,435-438,442-452,481,586,600,614-657
+net/crates/net/leaf/src/rpc_wire.rs
+  s_5647c68b3f7b3a::t_8ae3ebbf075c29 343-370
+net/crates/net/sdk/src/mesh_a2a.rs
+  s_5647c68b3f7b3a::t_e5176362cc64ad 154,175,182-183,190-191,194,196-197,199-200,217,219-222,231,239-240,244,315-316,328-329,334,337-338,362-364,415-416,457-459,468,507-509,511,583,601-602,612-613,636-638,680,1541,1714,2378,2743-2756,2767-2769,2781-2783,2796-2798,2814-2815,2888-2890,2909,2912-2913,2919-2920,2946
+  s_5647c68b3f7b3a::t_647ff47b102dd3 716,737,2297,2345
+net/crates/net/leaf/src/rpc_large.rs
+  s_5647c68b3f7b3a::t_8ae3ebbf075c29 11-12,111-112,120-122,175-181,190-198,200-203,205-209,211,214-223,289,311
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "183df2b499b7a3d46cf35ed994863d665aaf589d",
+  "prompts": {},
+  "sessions": {
+    "s_5647c68b3f7b3a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "82353ec5-3286-4586-8eda-bcf99068574c",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
