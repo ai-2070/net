@@ -5257,6 +5257,31 @@ mod tests {
         }
     }
 
+    /// A reset that fails cleans up: neither its mark nor an empty generation
+    /// stays, which an open without a manifest would take for the newest log.
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_reset_that_fails_leaves_the_log_alone() {
+        let dir = tmp_persistent_dir("reset_fails");
+        let channel = dir.join("reset").join("fails");
+        let f = make_persistent("reset/fails", &dir);
+        f.append(b"kept").unwrap();
+        // A directory where the manifest is staged: the flip itself fails.
+        let staged = channel.join("manifest.tmp");
+        std::fs::create_dir(&staged).unwrap();
+        assert!(f.reset_to(100).is_err());
+        assert_eq!(f.len_and_next_seq(), (1, 1));
+        std::fs::remove_dir(&staged).unwrap();
+        assert_eq!(channel_dirs(&channel), ["v0000000001"]);
+        assert!(!channel.join("v0000000001").join("set-aside").exists());
+        f.close().unwrap();
+        drop(f);
+        std::fs::remove_file(channel.join("manifest")).unwrap();
+        let f = reopen("reset/fails", &dir).unwrap();
+        assert_eq!(f.len_and_next_seq(), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A crash with the mark written and nothing else: it is in the live
     /// generation, where it means nothing.
     #[cfg(feature = "redex-disk")]

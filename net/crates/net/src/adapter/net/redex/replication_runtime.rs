@@ -2912,8 +2912,8 @@ fn stuck_behind_retention(
         first_kept,
         %error,
         "replication: this replica is stuck: the leader has trimmed events it still needs, and \
-         its file does not skip them; set on_behind_retention to Reset, or delete the channel's \
-         directory here while it is closed"
+         its file does not skip them; set on_behind_retention to Reset, or move the channel's \
+         directory here away while it is closed"
     );
 }
 

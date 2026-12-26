@@ -75,6 +75,9 @@ one that retention emptied, which did hold everything below `N` and may say so i
 an election (see "Elections"). It counts only while the log is empty, the next
 compaction leaves it out, and versions that do not know it ignore it.
 
+If writing the generation fails, its directory is deleted. It is empty, and an
+open that finds no manifest takes the newest complete generation.
+
 ### B. A file with entries is reset to `f`
 
 The same generation flip, but the file holds events `[a, n)` with `n < f`. What
@@ -270,8 +273,8 @@ All four were taken as recommended (see "Status").
    disk again as the channel's cap. The alternative is to delete them, as
    retention would have done had the replica kept up.
 3. **May an empty log with a damaged `seq` refuse to open?** Recommended: yes.
-   Starting again at 0 reuses sequences. The operator can delete the directory,
-   which holds nothing.
+   Starting again at 0 reuses sequences. The operator can move the directory
+   away: its log holds nothing, but events set aside are in there too.
 4. **Typed stores on persistent replicas:** leave them stuck and reported until
    there is a snapshot transfer? Recommended: yes, and write that plan only when
    somebody runs such a replica with retention.

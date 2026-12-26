@@ -216,8 +216,8 @@ fn seq_floor(gen_dir: &Path, holds_events: bool, starts_late: bool) -> Result<u6
     }
     Err(RedexError::Io(format!(
         "redex: this log holds no event, and {}, which says where it goes on, is damaged: \
-         {problem}. Starting again at 0 would give out sequences twice. Delete the channel's \
-         directory to start over; its log is empty",
+         {problem}. Starting again at 0 would give out sequences twice. To start over, move the \
+         channel's directory away",
         path.display()
     )))
 }
@@ -409,6 +409,9 @@ pub(super) struct DiskSegment {
     /// there, as a crash would.
     #[cfg(test)]
     fail_at_step: Mutex<Option<PublishStep>>,
+    /// Test-only: `fail_at_step` was reached.
+    #[cfg(test)]
+    stopped: AtomicBool,
     /// Test-only injection: when set, the next `idx.metadata()`
     /// call inside an append path returns `RedexError::Io`. Used
     /// to exercise the append rollback path — that an idx
@@ -859,6 +862,8 @@ impl DiskSegment {
             fail_next_compact: AtomicBool::new(false),
             #[cfg(test)]
             fail_at_step: Mutex::new(None),
+            #[cfg(test)]
+            stopped: AtomicBool::new(false),
             #[cfg(test)]
             fail_next_idx_metadata: AtomicBool::new(false),
             #[cfg(test)]
@@ -1632,6 +1637,7 @@ impl DiskSegment {
     #[cfg(test)]
     pub(super) fn arm_publish_failure(&self, step: PublishStep) {
         *self.fail_at_step.lock() = Some(step);
+        self.stopped.store(false, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1641,6 +1647,7 @@ impl DiskSegment {
             return Ok(());
         }
         *armed = None;
+        self.stopped.store(true, Ordering::Release);
         Err(RedexError::Io(format!("test-injected failure at {step:?}")))
     }
 
@@ -1720,7 +1727,8 @@ impl DiskSegment {
     /// is what retention leaves when it evicts everything, so any version
     /// that knows the `seq` sidecar resumes at `start`.
     pub(super) fn restart_empty_at(&self, start: u64) -> Result<(), RedexError> {
-        self.publish(Generation {
+        let gen = self.live_gen.load(Ordering::Acquire);
+        let published = self.publish(Generation {
             index: &[],
             timestamps: &[],
             dat_from: None,
@@ -1728,7 +1736,22 @@ impl DiskSegment {
             chain_anchor: None,
             // At 0 it is a new file like any other.
             awaits_first_event: start > 0,
-        })
+        });
+        // An open that finds no manifest takes the newest generation that is
+        // complete. That must not be an empty one that was given up.
+        if published.is_err() && !self.stopped_by_test() {
+            delete_generation(&self.dir, gen.saturating_add(1));
+        }
+        published
+    }
+
+    /// Whether an injected failure stands for a crash, after which nothing is
+    /// cleaned up.
+    fn stopped_by_test(&self) -> bool {
+        #[cfg(test)]
+        return self.stopped.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        false
     }
 
     /// Replace a log that holds the events `held` with an empty one that goes
@@ -1753,7 +1776,7 @@ impl DiskSegment {
             .map_err(RedexError::io);
         let published = marked.and_then(|()| self.restart_empty_at(start));
         // Still the live one, so the mark says nothing.
-        if self.live_gen.load(Ordering::Acquire) == gen {
+        if self.live_gen.load(Ordering::Acquire) == gen && !self.stopped_by_test() {
             if let Err(error) = remove_if_there(&mark) {
                 tracing::warn!(%error, path = %mark.display(), "redex: could not remove a mark");
             }
