@@ -65,7 +65,10 @@ and the call actually received.
   per call: with a capability grant it is held to every `CrossOrgGranted` check,
   without one to every `OwnerDelegated` check. It admits the union of the two and
   nothing else. The service is announced in the owner audience and in the grant
-  audiences, each sealed separately.
+  audiences, each sealed separately. Both kinds of caller share its readiness,
+  so a grant that permits sensing shows the partner load that your own members
+  cause, though not who they are. Leave sensing out of the grant if that is
+  confidential.
 
 The checks run in a fixed order, and the order is the security argument:
 
