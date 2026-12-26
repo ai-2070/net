@@ -372,30 +372,7 @@ impl core::fmt::Debug for OrgCallProof {
     }
 }
 
-/// Expiry + TTL-ceiling check with skew, shared by the unary and
-/// streaming proofs (§2.3): the proof must not be expired, and its
-/// claimed expiry must not exceed `now + MAX_ORG_PROOF_TTL_SECS`.
-/// `pub` as the shared pin surface both proofs and the engine name.
-pub fn check_proof_expiry_at(
-    proof_expires_at_unix_ns: u64,
-    now_ns: u64,
-    skew_secs: u64,
-) -> Result<(), OrgError> {
-    if skew_secs > crate::org::MAX_TOKEN_CLOCK_SKEW_SECS {
-        return Err(OrgError::ClockSkewTooLarge);
-    }
-    let skew_ns = skew_secs.saturating_mul(1_000_000_000);
-    if now_ns >= proof_expires_at_unix_ns.saturating_add(skew_ns) {
-        return Err(OrgError::Expired);
-    }
-    let ceiling_ns = now_ns
-        .saturating_add(MAX_ORG_PROOF_TTL_SECS.saturating_mul(1_000_000_000))
-        .saturating_add(skew_ns);
-    if proof_expires_at_unix_ns > ceiling_ns {
-        return Err(OrgError::TtlTooLong);
-    }
-    Ok(())
-}
+pub use crate::org::window::check_proof_expiry_at;
 
 /// The streaming four-party call binding (streaming plan §1.2): the
 /// 11 [`CallBinding`] fields PLUS `kind` and `session_binding`, fixed

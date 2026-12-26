@@ -63,6 +63,7 @@ pub mod grant_revocation;
 pub mod proof;
 pub mod replay;
 pub mod revocation;
+mod window;
 
 pub use admission::{
     verify_org_admission, AdmissionContext, AdmissionDenied, Admitted, CoarseAdmissionReason,

@@ -22,6 +22,9 @@ about rules in `net-mesh` where a mistake lets somebody in who should not get in
 2. **Reservations and the task lease**, `proofs/reservation`, 2026-12-26. Entries change only as the
    documented table allows, nobody takes a resource from its holder before the deadline, and what a lease
    guarantees. 10 theorems, 32 broken versions. Old and new code agreed on 3,000,000 random inputs.
+3. **The call replay guards** of the core and the leaf, `proofs/replay-guard`, 2026-12-26. Both satisfy one
+   specification: a call that was admitted is not admitted again while its record stands. 15 theorems,
+   44 broken versions. Old and new guards agreed on 2,768,000 random calls.
 
 ## Risks
 

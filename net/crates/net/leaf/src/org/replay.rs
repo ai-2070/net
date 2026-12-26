@@ -27,34 +27,56 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use crate::org::cert::OrgId;
 use crate::org::entity::EntityId;
+
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. What they say and how to check them is in
+// `proofs/replay-guard/README.md`, two directories up from this crate's `src`.
+#[cfg(verus_only)]
+include!("../../../proofs/replay-guard/src/guard.rs");
+#[cfg(verus_only)]
+include!("../../../proofs/replay-guard/src/leaf.rs");
+#[cfg(verus_only)]
+#[path = "../../../proofs/replay-guard/src/arrivals.rs"]
+mod arrivals;
+#[cfg(verus_only)]
+#[path = "../../../proofs/replay-guard/src/calls.rs"]
+mod calls;
 
 /// Ceiling on tracked in-flight+recent admissions. Sized so a burst
 /// of legitimate concurrent callers fits comfortably while a single
 /// caller cannot exhaust memory with novel `call_id`s.
+#[cfg_attr(verus_only, verus_verify)]
 pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 65_536;
 
 /// Per-caller ceiling. Policy runs AFTER replay insertion, so even a
 /// policy-vetoed VALID proof consumes a slot; without a per-caller
 /// sub-ceiling a single credentialed caller could fill the whole
 /// global map and starve every other org fail-closed.
+#[cfg_attr(verus_only, verus_verify)]
 pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER: usize = 4_096;
 
 /// Entries within [`DEFAULT_MAX_REPLAY_ENTRIES`] reserved for the
 /// PROVIDER'S OWN owner org. External callers can never consume
 /// this reserve, so no external coalition of any size can deny the
 /// provider's own org.
+#[cfg_attr(verus_only, verus_verify)]
 pub const DEFAULT_OWNER_RESERVED_REPLAY_ENTRIES: usize = 16_384;
 
 /// Aggregate ceiling for ONE external acting organization, across
 /// ALL of its member identities — the quota that defeats a coalition
 /// of cheaply-minted identities. Keyed on the VERIFIED acting org —
 /// never the issuer, the peer/session, or any claimed wire field.
+#[cfg_attr(verus_only, verus_verify)]
 pub const DEFAULT_MAX_REPLAY_ENTRIES_PER_EXTERNAL_ORG: usize = 4_096;
 
 /// Replay-guard ceilings — a global map cap plus the per-caller and
 /// per-external-org sub-ceilings and the owner reserve.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy)]
 pub struct AdmissionReplayConfig {
     /// Maximum simultaneously-retained `(caller, call_id)` entries
@@ -200,6 +222,7 @@ impl std::error::Error for ReplayConfigError {}
 /// The outcome of an admission check. Only [`Self::Admitted`] lets
 /// the handler run; the §2.4 engine maps the others to typed
 /// `AdmissionDenied` reasons.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayOutcome {
     /// First sight of this `(caller, call_id)` within its window —
@@ -236,6 +259,7 @@ pub enum ReplayOutcome {
 /// quota is keyed on is the whole security property, and a
 /// positional `&OrgId, &OrgId` pair would be trivial to transpose at
 /// a call site.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy)]
 pub struct ReplayPrincipal<'a> {
     /// The caller entity, resolved from the AUTHENTICATED direct
@@ -252,14 +276,18 @@ pub struct ReplayPrincipal<'a> {
     pub provider_owner_org: &'a OrgId,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl ReplayPrincipal<'_> {
     /// Whether this admission is charged to the provider's own org,
     /// and so draws on the reserve rather than the external pool.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == (*self.acting_org == *self.provider_owner_org)))]
     fn is_owner_org(&self) -> bool {
         self.acting_org == self.provider_owner_org
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
+#[derive(Clone, Copy)]
 struct ReplayEntry {
     binding_digest: [u8; 32],
     /// Monotonic instant (u64 ms) at/after which this entry is
@@ -281,6 +309,7 @@ struct ReplayEntry {
 /// the per-caller ceiling and per-caller reclamation touch ONLY one
 /// caller's entries; `total` mirrors the summed inner lengths so the
 /// global cap is a field read, not an O(callers) sum.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Default)]
 struct ReplayState {
     by_caller: HashMap<EntityId, HashMap<u64, ReplayEntry>>,
@@ -292,10 +321,17 @@ struct ReplayState {
     external_total: usize,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl ReplayState {
     /// Charge one entry to every counter it consumes. The four
     /// counters move together, under the caller's borrow, or not at
     /// all.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).total < usize::MAX, old(self).external_total < usize::MAX, hash_map_inv(&old(self).by_org), count_of(old(self).by_org@, *acting_org) < usize::MAX,
+        ensures final(self).by_caller == old(self).by_caller, hash_map_inv(&final(self).by_org), final(self).total == old(self).total + 1,
+            final(self).external_total == old(self).external_total + if entry_external { 1int } else { 0 },
+            final(self).by_org@ == old(self).by_org@.insert(*acting_org, (count_of(old(self).by_org@, *acting_org) + 1) as usize),
+    ))]
     fn charge(&mut self, entry_external: bool, acting_org: &OrgId) {
         self.total += 1;
         self.charge_quota(entry_external, acting_org);
@@ -305,6 +341,14 @@ impl ReplayState {
     /// the mirror of [`Self::charge`]. Decrementing out of step
     /// leaks a quota upward forever and eventually denies a
     /// legitimate caller with no live entries to justify it.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).total > 0, hash_map_inv(&old(self).by_org), entry.external ==> old(self).external_total > 0, count_of(old(self).by_org@, entry.acting_org) > 0,
+            forall|o: OrgId| #[trigger] old(self).by_org@.contains_key(o) ==> old(self).by_org@[o] > 0,
+        ensures final(self).total == old(self).total - 1, final(self).by_caller == old(self).by_caller, hash_map_inv(&final(self).by_org),
+            final(self).external_total == old(self).external_total - if entry.external { 1int } else { 0 },
+            forall|o: OrgId| #[trigger] count_of(final(self).by_org@, o) == count_of(old(self).by_org@, o) - if o == entry.acting_org { 1int } else { 0 },
+            forall|o: OrgId| #[trigger] final(self).by_org@.contains_key(o) ==> final(self).by_org@[o] > 0,
+    ))]
     fn release(&mut self, entry: &ReplayEntry) {
         self.total -= 1;
         self.release_quota(entry);
@@ -313,6 +357,12 @@ impl ReplayState {
     /// Charge one entry's per-org and external-pool share — every
     /// counter except `total`. Split out so [`Self::charge`] and
     /// the expired-overwrite path share one implementation of the quota moves.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).external_total < usize::MAX, hash_map_inv(&old(self).by_org), count_of(old(self).by_org@, *acting_org) < usize::MAX,
+        ensures final(self).by_caller == old(self).by_caller, hash_map_inv(&final(self).by_org), final(self).total == old(self).total,
+            final(self).external_total == old(self).external_total + if entry_external { 1int } else { 0 },
+            final(self).by_org@ == old(self).by_org@.insert(*acting_org, (count_of(old(self).by_org@, *acting_org) + 1) as usize),
+    ))]
     fn charge_quota(&mut self, entry_external: bool, acting_org: &OrgId) {
         *self.by_org.entry(*acting_org).or_insert(0) += 1;
         if entry_external {
@@ -327,6 +377,14 @@ impl ReplayState {
     /// panic inside the admission path — or, in release, into
     /// `usize::MAX` and [`ReplayOutcome::ExternalPoolCapacityExhausted`]
     /// for every external caller, forever.
+    #[cfg_attr(verus_only, verus_spec(
+        requires hash_map_inv(&old(self).by_org), entry.external ==> old(self).external_total > 0, count_of(old(self).by_org@, entry.acting_org) > 0,
+            forall|o: OrgId| #[trigger] old(self).by_org@.contains_key(o) ==> old(self).by_org@[o] > 0,
+        ensures final(self).total == old(self).total, final(self).by_caller == old(self).by_caller, hash_map_inv(&final(self).by_org),
+            final(self).external_total == old(self).external_total - if entry.external { 1int } else { 0 },
+            forall|o: OrgId| #[trigger] count_of(final(self).by_org@, o) == count_of(old(self).by_org@, o) - if o == entry.acting_org { 1int } else { 0 },
+            forall|o: OrgId| #[trigger] final(self).by_org@.contains_key(o) ==> final(self).by_org@[o] > 0,
+    ))]
     fn release_quota(&mut self, entry: &ReplayEntry) {
         if let Some(count) = self.by_org.get_mut(&entry.acting_org) {
             *count -= 1;
@@ -341,78 +399,372 @@ impl ReplayState {
 
     /// Drop `caller`'s expired entries (and the caller bucket if it
     /// empties), releasing each from every counter it held.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).maps_ok(), old(self).counted(seq![]),
+        ensures final(self).maps_ok(), final(self).counted(seq![]), final(self).less(*old(self), now), final(self).fresh(*caller, now),
+    ))]
     fn reclaim_caller(&mut self, caller: &EntityId, now: u64) {
+        #[cfg(verus_only)]
+        proof! { reveal(ReplayState::less); reveal(ReplayState::counted); }
+        let mut released: Vec<ReplayEntry> = Vec::new();
+        #[cfg(verus_only)]
+        proof_decl! { let ghost b = *self; }
         let Some(inner) = self.by_caller.get_mut(caller) else {
             return;
         };
-        let expired: Vec<ReplayEntry> = {
-            let mut drained = Vec::new();
-            inner.retain(|_, e| {
-                if e.expires_at > now {
-                    true
-                } else {
-                    drained.push(ReplayEntry {
-                        binding_digest: e.binding_digest,
-                        expires_at: e.expires_at,
-                        acting_org: e.acting_org,
-                        external: e.external,
-                    });
-                    false
-                }
-            });
-            drained
-        };
-        let empty = inner.is_empty();
-        for entry in &expired {
-            self.release(entry);
+        collect_expired(inner, now, &mut released);
+        #[cfg(verus_only)]
+        proof! { assert(cnt(released@, any()) == held(inner@, due(now, any()))); if released@.len() == 0 { nothing_due_in(inner@, now); } }
+        if released.is_empty() {
+            #[cfg(verus_only)]
+            proof! { assert(b.by_caller@.insert(*caller, *inner) =~= b.by_caller@); }
+            return;
         }
-        if empty {
+        let any_left = keep_live(inner, now);
+        #[cfg(verus_only)]
+        proof_decl! { let ghost kept = *inner; }
+        #[cfg(verus_only)]
+        proof! { assert(self.by_caller@ == b.by_caller@.insert(*caller, kept)); assert(self.by_caller@.contains_key(*caller)); }
+        if !any_left {
             self.by_caller.remove(caller);
         }
+        #[cfg(verus_only)]
+        proof_decl! { let ghost a = *self; swept_one(b, a, *caller, kept, now, released@); }
+        self.release_all(&released);
+        #[cfg(verus_only)]
+        proof! { less_same(b, a, *self, now); }
     }
 
     /// Drop every expired entry across all callers, releasing each
     /// from every counter it held. Returns the number reclaimed.
+    #[cfg_attr(verus_only, verus_spec(n =>
+        requires old(self).maps_ok(), old(self).counted(seq![]),
+        ensures final(self).maps_ok(), final(self).counted(seq![]), final(self).less(*old(self), now),
+            forall|c: EntityId| #[trigger] final(self).fresh(c, now),
+    ))]
+    // The proof names the key.
+    #[allow(clippy::for_kv_map)]
     fn reclaim_all(&mut self, now: u64) -> usize {
+        #[cfg(verus_only)]
+        proof! { reveal(ReplayState::less); reveal(ReplayState::counted); }
         let mut released: Vec<ReplayEntry> = Vec::new();
-        self.by_caller.retain(|_, inner| {
-            inner.retain(|_, e| {
-                if e.expires_at > now {
-                    true
-                } else {
-                    released.push(ReplayEntry {
-                        binding_digest: e.binding_digest,
-                        expires_at: e.expires_at,
-                        acting_org: e.acting_org,
-                        external: e.external,
-                    });
-                    false
+        #[cfg(verus_only)]
+        proof_decl! { let ghost b = *self; let ghost mut seen = Map::<EntityId, Inner>::empty(); walk_start(self.by_caller@); }
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                self.maps_ok(), *self == b, walked(self.by_caller@, it.seq(), seen, it.index() as int),
+                forall|p: Cond| #[trigger] cnt(released@, p) == tally(seen, due(now, p)),
+        ))]
+        for (_caller, inner) in self.by_caller.iter() {
+            #[cfg(verus_only)]
+            proof! {
+                let (k, i) = (*_caller, it.index() as int);
+                step_walk(self.by_caller@, it.seq(), seen, i);
+                assert forall|p: Cond| cnt(released@, p) + held(inner@, due(now, p)) == #[trigger] tally(seen.insert(k, *inner), due(now, p)) by {
+                    sum_insert(seen, holds(due(now, p)), k, *inner);
                 }
-            });
-            !inner.is_empty()
-        });
-        for entry in &released {
-            self.release(entry);
+                seen = seen.insert(k, *inner);
+            }
+            collect_expired(inner, now, &mut released);
         }
+        #[cfg(verus_only)]
+        proof! {
+            assert(seen =~= self.by_caller@);
+            assert(cnt(released@, any()) == b.many(due(now, any()))); if released@.len() == 0 { nothing_due(*self, now); }
+        }
+        if released.is_empty() {
+            return 0;
+        }
+        self.by_caller.retain(
+            #[cfg_attr(verus_only, verus_spec(some: bool =>
+                requires hash_map_inv(old(inner)),
+                ensures hash_map_inv(final(inner)), thinned(old(inner)@, final(inner)@, now), some == (final(inner)@.dom().len() > 0),
+            ))]
+            |_: &EntityId, inner: &mut HashMap<u64, ReplayEntry>| keep_live(inner, now),
+        );
+        #[cfg(verus_only)]
+        proof_decl! { let ghost a = *self; swept(b, a, now, released@); }
+        self.release_all(&released);
+        #[cfg(verus_only)]
+        proof! { less_same(b, a, *self, now); assert forall|c: EntityId| #[trigger] self.fresh(c, now) by { assert(a.fresh(c, now)); } }
         released.len()
     }
 
+    /// Release every entry of `entries`.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).maps_ok(), old(self).counted(entries@),
+        ensures final(self).maps_ok(), final(self).counted(seq![]), final(self).by_caller == old(self).by_caller,
+    ))]
+    fn release_all(&mut self, entries: &[ReplayEntry]) {
+        #[cfg(verus_only)]
+        proof_decl! { let ghost b = *self; assert(entries@.skip(0) =~= entries@); }
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                self.maps_ok(), self.by_caller == b.by_caller, it.seq().len() == entries@.len(), forall|i: int| 0 <= i < entries@.len() ==> *#[trigger] it.seq()[i] == entries@[i],
+                self.counted(entries@.skip(it.index() as int)),
+        ))]
+        for entry in entries {
+            #[cfg(verus_only)]
+            proof! {
+                reveal(ReplayState::counted);
+                let rest = entries@.skip(it.index() as int);
+                assert(rest[0] == *entry); assert(rest.skip(1) =~= entries@.skip(it.index() + 1));
+                assert(count_of(self.by_org@, entry.acting_org) == self.many(of(entry.acting_org)) + cnt(rest, of(entry.acting_org)));
+            }
+            self.release(entry);
+        }
+        #[cfg(verus_only)]
+        proof! { assert(entries@.skip(entries@.len() as int) =~= seq![]); }
+    }
+
+    /// The entry recorded for `(caller, call_id)`, expired or not.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.maps_ok(),
+        ensures r is Some <==> self.has(*caller, call_id), r is Some ==> r->0 == self.at(*caller, call_id),
+    ))]
+    fn recorded(&self, caller: &EntityId, call_id: u64) -> Option<ReplayEntry> {
+        self.by_caller.get(caller)?.get(&call_id).copied()
+    }
+
+    /// Entries of `caller`, expired ones that are not reclaimed yet included.
+    #[cfg_attr(verus_only, verus_spec(n => requires self.maps_ok(), ensures n == self.held_by(*caller)))]
+    fn caller_live(&self, caller: &EntityId) -> usize {
+        match self.by_caller.get(caller) {
+            Some(inner) => inner.len(),
+            None => 0,
+        }
+    }
+
     /// Live entries charged to `org`.
+    #[cfg_attr(verus_only, verus_spec(n => requires self.maps_ok(), ensures n == count_of(self.by_org@, *org)))]
     fn org_live(&self, org: &OrgId) -> usize {
         self.by_org.get(org).copied().unwrap_or(0)
     }
+
+    /// What [`AdmissionReplayGuard::admit`] decides, and records if it
+    /// admits. The guard counts the denials.
+    #[cfg_attr(verus_only, verus_spec(outcome =>
+        requires old(self).wf(*config),
+        ensures final(self).wf(*config),
+            step(old(self).book(), final(self).book(), Call::Admit { key: (principal.caller.0, call_id), rec: Rec {
+                digest: binding_digest, until: expires_at as int, org: principal.acting_org.0, external: *principal.acting_org != *principal.provider_owner_org,
+            } }, now as int, outcome.said()),
+            final(self).refused_for(*config, principal, now, outcome),
+    ))]
+    fn admit(
+        &mut self,
+        config: &AdmissionReplayConfig,
+        principal: ReplayPrincipal<'_>,
+        call_id: u64,
+        binding_digest: [u8; 32],
+        expires_at: u64,
+        now: u64,
+    ) -> ReplayOutcome {
+        let caller = principal.caller;
+        let external = !principal.is_owner_org();
+        #[cfg(verus_only)]
+        proof_decl! {
+            less_self(*self, now);
+            let ghost b = *self; let ghost mut last = *self;
+            let ghost entry = ReplayEntry { binding_digest, expires_at, acting_org: *principal.acting_org, external };
+            assert(EntityId(caller.0) == *caller);
+        }
+
+        // An existing entry for this exact `(caller, call_id)`:
+        // replay vs collision, UNLESS it has expired (then it is
+        // reusable — the window closed, so this is a legitimate new
+        // call reusing the id).
+        if let Some(old) = self.recorded(caller, call_id) {
+            if old.expires_at > now {
+                #[cfg(verus_only)]
+                proof! { known(b, *self, *caller, call_id, entry, now); }
+                return if old.binding_digest == binding_digest {
+                    ReplayOutcome::Replay
+                } else {
+                    ReplayOutcome::CallIdCollision
+                };
+            }
+            if old.acting_org == *principal.acting_org && old.external == external {
+                // Same trust-domain charge: overwrite in place. The key
+                // stays occupied, so no counter moves.
+                if let Some(inner) = self.by_caller.get_mut(caller) {
+                    inner.insert(
+                        call_id,
+                        ReplayEntry {
+                            binding_digest,
+                            expires_at,
+                            acting_org: *principal.acting_org,
+                            external,
+                        },
+                    );
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    overwritten(b, *self, *caller, call_id, entry, *config);
+                    admitted(b, b, *self, *caller, call_id, entry, now);
+                }
+                return ReplayOutcome::Admitted;
+            }
+            // The charge would MOVE — the caller returned under a different
+            // verified acting org, or a re-adopt flipped `external` (the key
+            // excludes both, and this runs only after the window expired).
+            // For quota purposes that is a NEW admission: release the expired
+            // entry through the ordinary reclaim and admit it below, so the
+            // per-org and external-pool limits apply. Moving the charge in
+            // place (LEAF-2's first repair) skipped them and could overshoot a
+            // full pool by one entry per reused call id (§23 audit).
+            self.reclaim_caller(caller, now);
+            #[cfg(verus_only)]
+            proof! { less_again(b, last, *self, now, *config); last = *self; }
+        }
+
+        // New key for this caller. Per-caller ceiling FIRST so a
+        // flooding caller hits its own limit before it can pressure
+        // the global cap. At capacity, reclaim only THIS caller's
+        // expired slots; if still full, deny only this caller.
+        let caller_live = self.caller_live(caller);
+        if caller_live >= config.max_entries_per_caller {
+            self.reclaim_caller(caller, now);
+            #[cfg(verus_only)]
+            proof! { less_again(b, last, *self, now, *config); last = *self; }
+            let caller_live = self.caller_live(caller);
+            if caller_live >= config.max_entries_per_caller {
+                #[cfg(verus_only)]
+                proof! { refused(b, *self, call_id, entry, now, *config, principal, ReplayOutcome::PerCallerCapacityExhausted); }
+                return ReplayOutcome::PerCallerCapacityExhausted;
+            }
+        }
+
+        // The TRUST-DOMAIN quotas, checked before the global cap so
+        // a flooding org exhausts its own allocation first and the
+        // owner reserve is never reachable from outside. Owner-org
+        // traffic is exempt from both: it is bounded per-identity and
+        // by the global cap, and may borrow whatever external
+        // capacity is idle. It cannot starve external callers — the
+        // external pool is a floor for them in exactly the way the
+        // reserve is a floor for the owner.
+        if external {
+            let org_live = self.org_live(principal.acting_org);
+            if org_live >= config.max_entries_per_external_org {
+                self.reclaim_all(now);
+                #[cfg(verus_only)]
+                proof! { less_again(b, last, *self, now, *config); last = *self; }
+                if self.org_live(principal.acting_org) >= config.max_entries_per_external_org {
+                    #[cfg(verus_only)]
+                    proof! { refused(b, *self, call_id, entry, now, *config, principal, ReplayOutcome::PerOrganizationCapacityExhausted); }
+                    return ReplayOutcome::PerOrganizationCapacityExhausted;
+                }
+            }
+            let external_pool = config
+                .max_entries
+                .saturating_sub(config.owner_reserved_entries);
+            if self.external_total >= external_pool {
+                self.reclaim_all(now);
+                #[cfg(verus_only)]
+                proof! { less_again(b, last, *self, now, *config); last = *self; }
+                if self.external_total >= external_pool {
+                    #[cfg(verus_only)]
+                    proof! { refused(b, *self, call_id, entry, now, *config, principal, ReplayOutcome::ExternalPoolCapacityExhausted); }
+                    return ReplayOutcome::ExternalPoolCapacityExhausted;
+                }
+            }
+        }
+
+        // Global ceiling. Reclaim EXPIRED slots fleet-wide; if none
+        // are reclaimable, deny fail-closed rather than evict a live
+        // guard. Still reachable for OWNER traffic (external traffic
+        // is bounded tighter by the pool above).
+        if self.total >= config.max_entries {
+            self.reclaim_all(now);
+            #[cfg(verus_only)]
+            proof! { less_again(b, last, *self, now, *config); last = *self; }
+            if self.total >= config.max_entries {
+                #[cfg(verus_only)]
+                proof! { refused(b, *self, call_id, entry, now, *config, principal, ReplayOutcome::CapacityExhausted); }
+                return ReplayOutcome::CapacityExhausted;
+            }
+        }
+
+        #[cfg(verus_only)]
+        proof! { room(*self, *principal.acting_org, *config); absent(b, last, *caller, call_id, now); }
+        self.by_caller.entry(caller.clone()).or_default().insert(
+            call_id,
+            ReplayEntry {
+                binding_digest,
+                expires_at,
+                acting_org: *principal.acting_org,
+                external,
+            },
+        );
+        self.charge(external, principal.acting_org);
+        #[cfg(verus_only)]
+        proof! {
+            inserted(last, *self, *caller, call_id, entry, *config);
+            admitted(b, last, *self, *caller, call_id, entry, now);
+        }
+        ReplayOutcome::Admitted
+    }
+}
+
+/// Append `inner`'s entries that have expired as of `now` to `expired`.
+#[cfg_attr(verus_only, verus_spec(
+    requires hash_map_inv(inner),
+    ensures forall|p: Cond| #[trigger] cnt(final(expired)@, p) == cnt(old(expired)@, p) + held(inner@, due(now, p)),
+))]
+// The proof names the key.
+#[allow(clippy::for_kv_map)]
+fn collect_expired(inner: &HashMap<u64, ReplayEntry>, now: u64, expired: &mut Vec<ReplayEntry>) {
+    #[cfg(verus_only)]
+    proof_decl! { let ghost before = expired@; let ghost mut seen = Map::<u64, ReplayEntry>::empty(); walk_start(inner@); }
+    #[cfg_attr(verus_only, verus_spec(it =>
+        invariant
+            hash_map_inv(inner), walked(inner@, it.seq(), seen, it.index() as int),
+            forall|p: Cond| #[trigger] cnt(expired@, p) == cnt(before, p) + held(seen, due(now, p)),
+    ))]
+    for (_id, entry) in inner.iter() {
+        #[cfg(verus_only)]
+        proof! {
+            let (k, i) = (*_id, it.index() as int);
+            step_walk(inner@, it.seq(), seen, i);
+            assert forall|p: Cond| cnt(expired@, p) + one(due(now, p))(*entry) == cnt(before, p) + #[trigger] held(seen.insert(k, *entry), due(now, p)) by {
+                sum_insert(seen, one(due(now, p)), k, *entry);
+            }
+            assert forall|p: Cond| #[trigger] cnt(expired@.push(*entry), p) == cnt(expired@, p) + one(p)(*entry) by { cnt_push(expired@, *entry, p); }
+            seen = seen.insert(k, *entry);
+        }
+        if entry.expires_at <= now {
+            expired.push(*entry);
+        }
+    }
+}
+
+/// Drop `inner`'s entries that have expired as of `now`. Returns whether
+/// any is left.
+#[cfg_attr(verus_only, verus_spec(some =>
+    requires hash_map_inv(old(inner)),
+    ensures hash_map_inv(final(inner)), thinned(old(inner)@, final(inner)@, now), some == (final(inner)@.dom().len() > 0),
+))]
+fn keep_live(inner: &mut HashMap<u64, ReplayEntry>, now: u64) -> bool {
+    inner.retain(
+        #[cfg_attr(verus_only, verus_spec(keep: bool => ensures keep == (old(entry).expires_at > now), *final(entry) == *old(entry)))]
+        |_: &u64, entry: &mut ReplayEntry| entry.expires_at > now,
+    );
+    !inner.is_empty()
 }
 
 /// Burst of FAILED admissions one authenticated peer may cost before
 /// it is throttled.
+#[cfg_attr(verus_only, verus_verify)]
 pub const DEFAULT_MAX_FAILED_ADMISSIONS_PER_PEER: u32 = 64;
 
 /// Failed-admission budget refilled per second, per peer.
+#[cfg_attr(verus_only, verus_verify)]
 pub const DEFAULT_FAILED_ADMISSION_REFILL_PER_SEC: u32 = 8;
 
 /// Maximum peers tracked at once; the oldest idle entry is reclaimed
 /// at capacity. Bounded so the limiter cannot itself become the
 /// memory exhaustion it exists to prevent.
+#[cfg_attr(verus_only, verus_verify)]
 pub const DEFAULT_MAX_RATE_LIMITED_PEERS: usize = 4_096;
 
 /// Per-peer throttle on the SIGNATURE work a failing caller can
@@ -432,7 +784,7 @@ pub const DEFAULT_MAX_RATE_LIMITED_PEERS: usize = 4_096;
 /// faster than the refill is — by construction — broken or hostile,
 /// and is refused BEFORE the signature work.
 pub struct AdmissionFailureLimiter {
-    buckets: RefCell<HashMap<u64, PeerBucket>>,
+    buckets: RefCell<PeerBuckets>,
     config: AdmissionRateLimitConfig,
     /// Admissions refused because the peer's failure budget was
     /// exhausted.
@@ -440,6 +792,7 @@ pub struct AdmissionFailureLimiter {
 }
 
 /// Tunables for [`AdmissionFailureLimiter`].
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy)]
 pub struct AdmissionRateLimitConfig {
     /// Burst of failed admissions one peer may cost before
@@ -480,6 +833,7 @@ impl AdmissionRateLimitConfig {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 struct PeerBucket {
     /// Remaining failed-admission allowance.
     tokens: u32,
@@ -489,67 +843,42 @@ struct PeerBucket {
     last_seen: u64,
 }
 
-impl AdmissionFailureLimiter {
-    /// A limiter with the given envelope, VALIDATED.
-    pub fn try_new(config: AdmissionRateLimitConfig) -> Result<Self, ReplayConfigError> {
-        config.validate()?;
-        Ok(Self {
-            buckets: RefCell::new(HashMap::new()),
-            config,
-            throttled: Cell::new(0),
-        })
-    }
+/// The borrow-guarded state of [`AdmissionFailureLimiter`].
+#[cfg_attr(verus_only, verus_verify)]
+#[derive(Default)]
+struct PeerBuckets {
+    by_peer: HashMap<u64, PeerBucket>,
+}
 
-    /// A limiter with the default envelope (always valid).
-    pub fn with_defaults() -> Self {
-        Self {
-            buckets: RefCell::new(HashMap::new()),
-            config: AdmissionRateLimitConfig::default(),
-            throttled: Cell::new(0),
-        }
-    }
-
-    /// May `from_node` attempt an admission at monotonic instant
-    /// `now` (u64 ms)? Call BEFORE the signature work. `false` means
-    /// the peer has spent its failure budget and must be denied
-    /// cheaply.
-    pub fn may_attempt(&self, from_node: u64, now: u64) -> bool {
-        let mut buckets = self.buckets.borrow_mut();
-        let cfg = self.config;
-        match buckets.get_mut(&from_node) {
+#[cfg_attr(verus_only, verus_verify)]
+impl PeerBuckets {
+    #[cfg_attr(verus_only, verus_spec(allowed =>
+        requires old(self).wf(cfg),
+        ensures final(self).wf(cfg), asked(old(self).table(), final(self).table(), cfg.limits(), from_node, now as int, allowed),
+    ))]
+    fn may_attempt(&mut self, cfg: AdmissionRateLimitConfig, from_node: u64, now: u64) -> bool {
+        match self.by_peer.get_mut(&from_node) {
             None => true, // unseen peer: no failures charged yet
             Some(bucket) => {
                 Self::refill(bucket, cfg, now);
                 bucket.last_seen = now;
-                if bucket.tokens > 0 {
-                    true
-                } else {
-                    self.throttled.set(self.throttled.get() + 1);
-                    false
-                }
+                bucket.tokens > 0
             }
         }
     }
 
-    /// Charge one failed admission to `from_node`. Called ONLY on a
-    /// denial. At capacity the least-recently-seen peer is evicted —
-    /// safe: losing a bucket only restores that peer's full
-    /// allowance, and the evicted one is by definition the least
-    /// active.
-    pub fn on_failure(&self, from_node: u64, now: u64) {
-        let mut buckets = self.buckets.borrow_mut();
-        let cfg = self.config;
-        if !buckets.contains_key(&from_node) {
-            if buckets.len() >= cfg.max_tracked_peers {
-                if let Some(oldest) = buckets
-                    .iter()
-                    .min_by_key(|(_, b)| b.last_seen)
-                    .map(|(peer, _)| *peer)
-                {
-                    buckets.remove(&oldest);
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(cfg),
+        ensures final(self).wf(cfg), failed(old(self).table(), final(self).table(), cfg.limits(), from_node, now as int),
+    ))]
+    fn on_failure(&mut self, cfg: AdmissionRateLimitConfig, from_node: u64, now: u64) {
+        if !self.by_peer.contains_key(&from_node) {
+            if self.by_peer.len() >= cfg.max_tracked_peers {
+                if let Some(oldest) = self.least_recent() {
+                    self.by_peer.remove(&oldest);
                 }
             }
-            buckets.insert(
+            self.by_peer.insert(
                 from_node,
                 PeerBucket {
                     tokens: cfg.max_failed_per_peer,
@@ -558,15 +887,52 @@ impl AdmissionFailureLimiter {
                 },
             );
         }
-        if let Some(bucket) = buckets.get_mut(&from_node) {
+        if let Some(bucket) = self.by_peer.get_mut(&from_node) {
             Self::refill(bucket, cfg, now);
             bucket.tokens = bucket.tokens.saturating_sub(1);
             bucket.last_seen = now;
         }
     }
 
+    /// The peer seen least recently.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires hash_map_inv(&self.by_peer),
+        ensures r is None ==> self.by_peer@.dom().len() == 0,
+            r matches Some(p) ==> self.by_peer@.contains_key(p) && forall|q: u64| #[trigger] self.by_peer@.contains_key(q) ==> self.by_peer@[p].last_seen <= self.by_peer@[q].last_seen,
+    ))]
+    fn least_recent(&self) -> Option<u64> {
+        let mut oldest: Option<(u64, u64)> = None;
+        #[cfg(verus_only)]
+        proof_decl! { let ghost mut seen = Map::<u64, PeerBucket>::empty(); walk_start(self.by_peer@); }
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                walked(self.by_peer@, it.seq(), seen, it.index() as int),
+                oldest is None ==> seen == Map::<u64, PeerBucket>::empty(),
+                oldest matches Some((p, t)) ==> seen.contains_key(p) && seen[p].last_seen == t && forall|q: u64| #[trigger] seen.contains_key(q) ==> t <= seen[q].last_seen,
+        ))]
+        for (peer, bucket) in self.by_peer.iter() {
+            let older = match oldest {
+                Some((_, seen)) => bucket.last_seen < seen,
+                None => true,
+            };
+            #[cfg(verus_only)]
+            proof! { step_walk(self.by_peer@, it.seq(), seen, it.index() as int); seen = seen.insert(*peer, *bucket); }
+            if older {
+                oldest = Some((*peer, bucket.last_seen));
+            }
+        }
+        oldest.map(
+            #[cfg_attr(verus_only, verus_spec(p: u64 => ensures p == o.0))]
+            |o: (u64, u64)| o.0,
+        )
+    }
+
     /// Refill by whole elapsed seconds (u64 mono ms), capped at the
     /// burst.
+    #[cfg_attr(verus_only, verus_spec(
+        requires cfg.refill_per_sec > 0, old(bucket).tokens <= cfg.max_failed_per_peer,
+        ensures final(bucket).abs() == refilled(old(bucket).abs(), cfg.limits(), now as int), final(bucket).tokens <= cfg.max_failed_per_peer,
+    ))]
     fn refill(bucket: &mut PeerBucket, cfg: AdmissionRateLimitConfig, now: u64) {
         let secs = now.saturating_sub(bucket.last_refill) / 1000;
         if secs == 0 {
@@ -580,6 +946,53 @@ impl AdmissionFailureLimiter {
             .min(cfg.max_failed_per_peer);
         bucket.last_refill = now;
     }
+}
+
+impl AdmissionFailureLimiter {
+    /// A limiter with the given envelope, VALIDATED.
+    pub fn try_new(config: AdmissionRateLimitConfig) -> Result<Self, ReplayConfigError> {
+        config.validate()?;
+        Ok(Self {
+            buckets: RefCell::default(),
+            config,
+            throttled: Cell::new(0),
+        })
+    }
+
+    /// A limiter with the default envelope (always valid).
+    pub fn with_defaults() -> Self {
+        Self {
+            buckets: RefCell::default(),
+            config: AdmissionRateLimitConfig::default(),
+            throttled: Cell::new(0),
+        }
+    }
+
+    /// May `from_node` attempt an admission at monotonic instant
+    /// `now` (u64 ms)? Call BEFORE the signature work. `false` means
+    /// the peer has spent its failure budget and must be denied
+    /// cheaply.
+    pub fn may_attempt(&self, from_node: u64, now: u64) -> bool {
+        let allowed = self
+            .buckets
+            .borrow_mut()
+            .may_attempt(self.config, from_node, now);
+        if !allowed {
+            self.throttled.set(self.throttled.get() + 1);
+        }
+        allowed
+    }
+
+    /// Charge one failed admission to `from_node`. Called ONLY on a
+    /// denial. At capacity the least-recently-seen peer is evicted —
+    /// safe: losing a bucket only restores that peer's full
+    /// allowance, and the evicted one is by definition the least
+    /// active.
+    pub fn on_failure(&self, from_node: u64, now: u64) {
+        self.buckets
+            .borrow_mut()
+            .on_failure(self.config, from_node, now);
+    }
 
     /// Admissions refused because the peer's failure budget was
     /// exhausted.
@@ -592,13 +1005,14 @@ impl AdmissionFailureLimiter {
     pub fn tokens_for(&self, from_node: u64) -> u32 {
         self.buckets
             .borrow()
+            .by_peer
             .get(&from_node)
             .map_or(self.config.max_failed_per_peer, |b| b.tokens)
     }
 
     /// Peers currently tracked (test/metric surface).
     pub fn tracked_peers(&self) -> usize {
-        self.buckets.borrow().len()
+        self.buckets.borrow().by_peer.len()
     }
 }
 
@@ -673,123 +1087,25 @@ impl AdmissionReplayGuard {
         expires_at: u64,
         now: u64,
     ) -> ReplayOutcome {
-        let caller = principal.caller;
-        let external = !principal.is_owner_org();
-        let mut st = self.entries.borrow_mut();
-
-        // An existing entry for this exact `(caller, call_id)`:
-        // replay vs collision, UNLESS it has expired (then it is
-        // reusable — the window closed, so this is a legitimate new
-        // call reusing the id).
-        let existing = st
-            .by_caller
-            .get(caller)
-            .and_then(|inner| inner.get(&call_id))
-            .map(|e| (e.expires_at, e.binding_digest, e.acting_org, e.external));
-        if let Some((expires, digest, old_org, old_external)) = existing {
-            if expires > now {
-                return if digest == binding_digest {
-                    ReplayOutcome::Replay
-                } else {
-                    ReplayOutcome::CallIdCollision
-                };
-            }
-            if old_org == *principal.acting_org && old_external == external {
-                // Same trust-domain charge: overwrite in place. The key
-                // stays occupied, so no counter moves.
-                if let Some(inner) = st.by_caller.get_mut(caller) {
-                    inner.insert(
-                        call_id,
-                        ReplayEntry {
-                            binding_digest,
-                            expires_at,
-                            acting_org: *principal.acting_org,
-                            external,
-                        },
-                    );
-                }
-                return ReplayOutcome::Admitted;
-            }
-            // The charge would MOVE — the caller returned under a different
-            // verified acting org, or a re-adopt flipped `external` (the key
-            // excludes both, and this runs only after the window expired).
-            // For quota purposes that is a NEW admission: release the expired
-            // entry through the ordinary reclaim and admit it below, so the
-            // per-org and external-pool limits apply. Moving the charge in
-            // place (LEAF-2's first repair) skipped them and could overshoot a
-            // full pool by one entry per reused call id (§23 audit).
-            st.reclaim_caller(caller, now);
-        }
-
-        // New key for this caller. Per-caller ceiling FIRST so a
-        // flooding caller hits its own limit before it can pressure
-        // the global cap. At capacity, reclaim only THIS caller's
-        // expired slots; if still full, deny only this caller.
-        let caller_live = st.by_caller.get(caller).map_or(0, HashMap::len);
-        if caller_live >= self.config.max_entries_per_caller {
-            st.reclaim_caller(caller, now);
-            let caller_live = st.by_caller.get(caller).map_or(0, HashMap::len);
-            if caller_live >= self.config.max_entries_per_caller {
-                self.per_caller_denials
-                    .set(self.per_caller_denials.get() + 1);
-                return ReplayOutcome::PerCallerCapacityExhausted;
-            }
-        }
-
-        // The TRUST-DOMAIN quotas, checked before the global cap so
-        // a flooding org exhausts its own allocation first and the
-        // owner reserve is never reachable from outside. Owner-org
-        // traffic is exempt from both: it is bounded per-identity and
-        // by the global cap, and may borrow whatever external
-        // capacity is idle. It cannot starve external callers — the
-        // external pool is a floor for them in exactly the way the
-        // reserve is a floor for the owner.
-        if external {
-            let org_live = st.org_live(principal.acting_org);
-            if org_live >= self.config.max_entries_per_external_org {
-                st.reclaim_all(now);
-                if st.org_live(principal.acting_org) >= self.config.max_entries_per_external_org {
-                    self.per_org_denials.set(self.per_org_denials.get() + 1);
-                    return ReplayOutcome::PerOrganizationCapacityExhausted;
-                }
-            }
-            let external_pool = self
-                .config
-                .max_entries
-                .saturating_sub(self.config.owner_reserved_entries);
-            if st.external_total >= external_pool {
-                st.reclaim_all(now);
-                if st.external_total >= external_pool {
-                    self.external_pool_denials
-                        .set(self.external_pool_denials.get() + 1);
-                    return ReplayOutcome::ExternalPoolCapacityExhausted;
-                }
-            }
-        }
-
-        // Global ceiling. Reclaim EXPIRED slots fleet-wide; if none
-        // are reclaimable, deny fail-closed rather than evict a live
-        // guard. Still reachable for OWNER traffic (external traffic
-        // is bounded tighter by the pool above).
-        if st.total >= self.config.max_entries {
-            st.reclaim_all(now);
-            if st.total >= self.config.max_entries {
-                self.capacity_denials.set(self.capacity_denials.get() + 1);
-                return ReplayOutcome::CapacityExhausted;
-            }
-        }
-
-        st.by_caller.entry(caller.clone()).or_default().insert(
+        let outcome = self.entries.borrow_mut().admit(
+            &self.config,
+            principal,
             call_id,
-            ReplayEntry {
-                binding_digest,
-                expires_at,
-                acting_org: *principal.acting_org,
-                external,
-            },
+            binding_digest,
+            expires_at,
+            now,
         );
-        st.charge(external, principal.acting_org);
-        ReplayOutcome::Admitted
+        let denials = match outcome {
+            ReplayOutcome::Admitted | ReplayOutcome::Replay | ReplayOutcome::CallIdCollision => {
+                return outcome
+            }
+            ReplayOutcome::CapacityExhausted => &self.capacity_denials,
+            ReplayOutcome::PerCallerCapacityExhausted => &self.per_caller_denials,
+            ReplayOutcome::PerOrganizationCapacityExhausted => &self.per_org_denials,
+            ReplayOutcome::ExternalPoolCapacityExhausted => &self.external_pool_denials,
+        };
+        denials.set(denials.get() + 1);
+        outcome
     }
 
     /// Reclaim every entry whose window has closed as of `now` (u64

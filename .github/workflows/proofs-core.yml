@@ -11,6 +11,12 @@ on:
       - "net/crates/net/src/adapter/net/identity/token.rs"
       - "net/crates/net/src/adapter/net/identity/entity.rs"
       - "net/crates/net/wire/src/channel/name.rs"
+      - "net/crates/net/leaf/src/org/cert.rs"
+      - "net/crates/net/leaf/src/org/entity.rs"
+      - "net/crates/net/leaf/src/org/replay.rs"
+      - "net/crates/net/leaf/src/org/window.rs"
+      - "net/crates/net/src/adapter/net/behavior/org.rs"
+      - "net/crates/net/src/adapter/net/behavior/org_admission_replay.rs"
       - "net/crates/net/src/adapter/net/behavior/fold/reservation.rs"
       - "net/crates/net/src/adapter/net/behavior/fold/state.rs"
       - "net/crates/net/src/adapter/net/behavior/fold/wheel.rs"
@@ -45,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [token, reservation]
+        package: [token, reservation, replay-guard]
         # `mutants` breaks the code in known ways: a proof that still passes
         # then would prove nothing.
         what: [check, mutants]
