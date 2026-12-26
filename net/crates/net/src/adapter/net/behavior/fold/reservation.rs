@@ -85,6 +85,34 @@
 //! after its release *and* after another publisher's word is still taken,
 //! and is kept until its retention is over.
 //!
+//! ## Two nodes that claim at the same time
+//!
+//! A node keeps the reservation it heard first until it is released or
+//! its deadline passes. So if two nodes reserve a free resource before
+//! they hear of each other, both hold it, each in its own view, and
+//! every other node believes the one it heard first. Nobody is told, and
+//! as long as both renew in time it stays that way. It ends when one of
+//! them releases the resource or lets its deadline pass: the next renewal
+//! of the other is then taken by every node that knows.
+//!
+//! There is no tie-break, on purpose. For all nodes to agree whatever the
+//! order, one of the two claims has to win also where it is heard second,
+//! and a node cannot tell a claim that arrives late from one that was
+//! made late. All there is to compare, the node id, the generation, the
+//! deadline and the time, is chosen by the claimant. So any peer could
+//! take any reservation from a holder that had it undisturbed. That no
+//! rule does both is proved (`no_tie_break` in `proofs/reservation`).
+//!
+//! `Reserved` therefore means only that this node has heard of nobody
+//! else. It is good for choosing a resource and for keeping most others
+//! away from it, not for work that two nodes must never do at once. For
+//! that, reserve and then commit through a quorum of the resource's
+//! replicas, and keep renewing there:
+//! [`commit_active`](crate::adapter::net::behavior::gang::commit_active),
+//! which the workflow layer's `acquire_step` calls. The proof of it is
+//! the quorum's answer and not the `Activated` entry in a fold, which any
+//! node can announce over a free resource.
+//!
 //! ## TTL-driven takeover
 //!
 //! The `until_unix_us` field on `Reserved` carries the
@@ -1787,6 +1815,65 @@ mod tests {
         }
         let other = say(9, 1, reserved(9, fresh_deadline_us()));
         assert_eq!(fold.apply_heard(other).unwrap(), ApplyOutcome::Rejected);
+    }
+
+    /// Two nodes reserve a free resource at the same time. Each peer keeps
+    /// the one it hears first, through any number of renewals, until one of
+    /// the two gives up. "Two nodes that claim at the same time" in the
+    /// module docs says why there is no tie-break.
+    #[test]
+    fn two_claims_at_once_split_the_views_until_one_gives_up() {
+        let until = fresh_deadline_us();
+        let (a, b) = (
+            |generation| say(1, generation, reserved(1, until)),
+            |generation| say(2, generation, reserved(2, until)),
+        );
+        let (one, other) = (new_fold(), new_fold());
+        let hear = |ann: SignedAnnouncement<_>| {
+            for fold in [&one, &other] {
+                fold.apply_heard(ann.clone()).expect("heard");
+            }
+        };
+        one.apply_heard(a(1)).expect("heard");
+        other.apply_heard(b(1)).expect("heard");
+        hear(b(1));
+        hear(a(1));
+        for generation in 2..20 {
+            hear(a(generation));
+            hear(b(generation));
+        }
+        assert_eq!((kept(&one).0, kept(&other).0), (1, 2));
+
+        // At its deadline `a` can be replaced where it was believed.
+        let late = |now| one.with_state(|s| merge_heard_at(s.entries.get(&7), &b(20), || now));
+        assert_eq!(late(until - 1), MergeAction::Reject);
+        assert_eq!(late(until), MergeAction::Replace);
+
+        // Or it releases: the next renewal of `b` is taken by both.
+        hear(say(1, 20, ReservationState::Free));
+        hear(b(21));
+        assert_eq!((kept(&one).0, kept(&other).0), (2, 2));
+    }
+
+    /// Whatever id, generation and deadline a claimant picks, it does not
+    /// get a resource that another node holds. A tie-break would let it.
+    #[test]
+    fn no_choice_of_numbers_takes_a_reservation() {
+        const HOLDER: NodeId = 1 << 40;
+        for state in [reserved(HOLDER, fresh_deadline_us()), activated(HOLDER, 5)] {
+            let fold = new_fold();
+            fold.apply_heard(say(HOLDER, 5, state.clone())).unwrap();
+            for node in [0, 1, HOLDER - 1, HOLDER + 1, u64::MAX] {
+                for generation in [1, 4, 5, 6, u64::MAX] {
+                    for until in [0, 1, fresh_deadline_us() - 1, u64::MAX] {
+                        for claim in [reserved(node, until), activated(node, until)] {
+                            fold.apply_heard(say(node, generation, claim)).unwrap();
+                        }
+                    }
+                }
+            }
+            assert_eq!(kept(&fold), (HOLDER, 5, state));
+        }
     }
 
     #[test]

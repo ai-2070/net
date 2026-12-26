@@ -739,3 +739,60 @@ async fn an_island_reservation_is_kept_until_its_deadline() {
         );
     }
 }
+
+/// `reserve_island` answers from this node's view. Two nodes that reserve an
+/// island before they hear of each other both win, and go on winning after
+/// each has heard the other's claim. It ends when one of them releases it.
+/// This is by design: "Two nodes that claim at the same time" in
+/// `fold/reservation.rs` says why there is no tie-break.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_nodes_that_reserve_at_once_both_win_until_one_releases() {
+    const ISLAND: u64 = 0xE1;
+    let a = build_node().await;
+    let b = build_node().await;
+    let (a_id, b_id) = (a.node_id(), b.node_id());
+    let reserve = async |node: &Arc<MeshNode>| {
+        node.reserve_island(ISLAND, now_us() + 3_600_000_000)
+            .await
+            .expect("reserve")
+    };
+    assert_eq!(reserve(&a).await, ClaimOutcome::Won);
+    assert_eq!(reserve(&b).await, ClaimOutcome::Won);
+
+    connect_pair(&a, &b).await;
+    a.start();
+    b.start();
+    for node in [&a, &b] {
+        node.announce_capabilities(CapabilitySet::new())
+            .await
+            .expect("announce");
+    }
+    // Both renew until each has heard, and refused, the other's claim.
+    let refused = |node: &Arc<MeshNode>| node.reservation_fold().stats().applies_rejected;
+    for _ in 0..100 {
+        assert_eq!(reserve(&a).await, ClaimOutcome::Won);
+        assert_eq!(reserve(&b).await, ClaimOutcome::Won);
+        if refused(&a) >= 3 && refused(&b) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(refused(&a) >= 3 && refused(&b) >= 3, "both were heard");
+    assert_eq!(holder_of_island(&a, ISLAND), Some(a_id));
+    assert_eq!(holder_of_island(&b, ISLAND), Some(b_id));
+
+    // One gives up: the next renewal of the other settles it.
+    assert_eq!(
+        a.release_island(ISLAND).await.expect("release"),
+        ClaimOutcome::Won
+    );
+    for _ in 0..100 {
+        assert_eq!(reserve(&b).await, ClaimOutcome::Won);
+        if holder_of_island(&a, ISLAND) == Some(b_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(holder_of_island(&a, ISLAND), Some(b_id));
+    assert_eq!(reserve(&a).await, ClaimOutcome::Lost);
+}

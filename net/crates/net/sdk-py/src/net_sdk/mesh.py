@@ -1003,7 +1003,12 @@ class MeshNode:
 
     def reserve_island(self, island_id: int, until_unix_us: int) -> str:
         """Reserve `island_id` until `until_unix_us` (wall-clock micros).
-        Returns ``"won"`` if this node now holds it, ``"lost"`` otherwise."""
+        Returns ``"won"`` if this node had heard of no other holder,
+        ``"lost"`` otherwise.
+
+        Not a lock: another node that claimed at the same time can hold the
+        island too. Neither is told, and reserving again in time returns
+        ``"won"`` to both."""
         return self._native.reserve_island(island_id, until_unix_us)
 
     def release_island(self, island_id: int) -> str:
@@ -1029,7 +1034,8 @@ class MeshNode:
         prefer_capability: Optional[str] = None,
     ) -> Optional[int]:
         """Match + reserve the first available island in one call. Returns
-        its id, or ``None`` when nothing matched / all contended."""
+        its id, or ``None`` when nothing matched / all contended. Not a
+        lock, as for `reserve_island`."""
         return self._native.claim_island(
             tags_all,
             until_unix_us,

@@ -59152,7 +59152,8 @@ impl MeshNode {
     /// available island — the sensed order makes the first success
     /// target the SELECTED provider (the aggregate's best-ranked
     /// viable candidate), falling through to the next candidate on
-    /// contention exactly like [`Self::claim_island`].
+    /// contention exactly like [`Self::claim_island`]. Another node can
+    /// hold the island too: see [`Self::reserve_island`].
     pub async fn claim_island_sensed(
         &self,
         criteria: &super::behavior::gang::MatchCriteria,
@@ -59178,7 +59179,17 @@ impl MeshNode {
     /// local CAS accepted it**, broadcast it to peers. Returns the
     /// local CAS outcome (`Won` if the island was free/unheld in this
     /// node's view, `Lost` if already held). `until_unix_us` is the
-    /// takeover deadline. No node keeps the reservation for longer than a
+    /// takeover deadline.
+    ///
+    /// `Won` means that this node had heard of no other holder. It does
+    /// not make this node the only one: another that reserved the island
+    /// before it heard of us holds it too, in its own view. Neither is
+    /// told, and reserving again in time returns `Won` to both. Work that
+    /// must not run twice needs a commit through the island's replicas
+    /// ([`commit_active`](super::behavior::gang::commit_active), or the
+    /// workflow layer's `acquire_step`) before it starts.
+    ///
+    /// No node keeps the reservation for longer than a
     /// day ([`ReservationFold::MAX_TTL`](super::behavior::fold::FoldKind::MAX_TTL)):
     /// reserve again before that to hold it for longer.
     ///
@@ -59231,7 +59242,8 @@ impl MeshNode {
     /// island gang against my own folds" loop (the `Reserved` reject
     /// walks to the next candidate). Returns the claimed island, or
     /// `None` when nothing matched or every match was contended in this
-    /// node's view.
+    /// node's view. The island is reserved as by [`Self::reserve_island`]:
+    /// another node can hold it too.
     pub async fn claim_island(
         &self,
         criteria: &super::behavior::gang::MatchCriteria,

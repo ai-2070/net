@@ -151,6 +151,10 @@ impl NetMesh {
 
     /// Reserve `island` (optimistic AP CAS) until `untilUnixUs`
     /// (wall-clock micros). Returns `won` / `lost`.
+    ///
+    /// Not a lock: `won` means this node had heard of no other holder.
+    /// Another node that claimed at the same time can hold the island
+    /// too, and neither is told.
     #[napi]
     pub async fn reserve_island(&self, island: BigInt, until_unix_us: BigInt) -> Result<String> {
         let node = self.node_arc_clone()?;
@@ -174,7 +178,8 @@ impl NetMesh {
     }
 
     /// Match + reserve the first available island in one call. Returns
-    /// its id, or `null` when nothing matched / all contended.
+    /// its id, or `null` when nothing matched / all contended. Not a
+    /// lock, as for `reserveIsland`.
     #[napi]
     pub async fn claim_island(
         &self,

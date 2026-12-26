@@ -50,6 +50,56 @@ proof fn held_throughout(r: u64, e: Option<Claim>, events: Seq<Event>, holder: u
     }
 }
 
+/// Any rule by which a node decides from what it hears who holds a resource: what it remembers at the
+/// start, what it remembers after it heard a claim when its clock showed a time, and who holds the
+/// resource then. It may remember anything.
+#[verifier::reject_recursive_types(M)]
+pub ghost struct Rule<M> { pub start: M, pub hears: spec_fn(M, Claim, u64) -> M, pub holder: spec_fn(M) -> Option<u64> }
+impl<M> Rule<M> {
+    /// Who holds the resource after two claims, the first heard at `at` and the second at `later`.
+    pub open spec fn holder_after(self, first: Claim, at: u64, second: Claim, later: u64) -> Option<u64> {
+        (self.holder)((self.hears)((self.hears)(self.start, first, at), second, later))
+    }
+    /// A node that reserved the resource and was alone with it for `quiet` microseconds keeps it until
+    /// its deadline, whatever another then announces.
+    pub open spec fn keeps_holders(self, r: u64, quiet: nat) -> bool {
+        forall|held: Claim, other: Claim, at: u64, later: u64| reserves(r, held) && reserves(r, other) && other.publisher != held.publisher
+            && at + quiet <= later && held.fresh(later as int) ==> #[trigger] self.holder_after(held, at, other, later) == Some(held.publisher)
+    }
+}
+/// `c` is a reservation of `r` for its publisher.
+pub open spec fn reserves(r: u64, c: Claim) -> bool { concerns(r, c) && c.own() && c.about.state is Reserved }
+/// The rule of the fold for what it hears.
+pub open spec fn fold_rule(r: u64) -> Rule<Option<Claim>> {
+    Rule {
+        start: None,
+        hears: |e: Option<Claim>, claim: Claim, at: u64| after(r, e, Event::Hear { claim, at, own: false }),
+        holder: |e: Option<Claim>| match e { Some(c) => c.holder(), None => None },
+    }
+}
+/// THEOREM. No tie-break. Whatever rule nodes follow, and whatever they remember: if it never takes a
+/// resource from a node that reserved it and was alone with it for `quiet` microseconds, then two nodes
+/// that hear the same two claims in opposite order, that far apart, believe in different holders. So a
+/// rule by which nodes always agree lets some claimant take a resource that another held undisturbed.
+/// The two nodes may even follow different rules.
+pub proof fn no_tie_break<M, N>(r: u64, one: Rule<M>, other: Rule<N>, a: Claim, b: Claim, at: u64, later: u64, quiet: nat)
+    requires one.keeps_holders(r, quiet), other.keeps_holders(r, quiet), reserves(r, a), reserves(r, b), a.publisher != b.publisher,
+        at + quiet <= later, a.fresh(later as int), b.fresh(later as int),
+    ensures one.holder_after(a, at, b, later) == Some(a.publisher), other.holder_after(b, at, a, later) == Some(b.publisher),
+        one.holder_after(a, at, b, later) != other.holder_after(b, at, a, later),
+{}
+/// THEOREM. The fold keeps holders, even one that was not alone for any time. So the theorem above is
+/// about it: two nodes that hear two reservations in opposite order believe in different holders.
+pub proof fn the_fold_keeps_holders(r: u64) ensures fold_rule(r).keeps_holders(r, 0) {}
+
+/// THEOREM. Two views stay two. One node has the entry of `a` and another that of `b`, for the same
+/// resource. As long as both renew in time and neither releases it, each node goes on believing in its
+/// holder, whatever else it hears.
+pub proof fn both_believed(r: u64, one: (Option<Claim>, Seq<Event>), other: (Option<Claim>, Seq<Event>), a: u64, b: u64)
+    requires a != b, holds(one.0, a), left_to(r, one.0, one.1, a), holds(other.0, b), left_to(r, other.0, other.1, b)
+    ensures holds(run(r, one.0, one.1), a), holds(run(r, other.0, other.1), b), run(r, one.0, one.1) != run(r, other.0, other.1)
+{ no_takeover(r, one.0, one.1, a); no_takeover(r, other.0, other.1, b); }
+
 /// `c` is what `node` announced of `r`, and can be taken: it names nobody else.
 pub open spec fn says(r: u64, node: u64, c: Claim) -> bool { concerns(r, c) && c.publisher == node && c.own() }
 /// `top` is the last word over `c`: it is `c`, or it is later and not about an earlier acquisition.
@@ -236,5 +286,12 @@ proof fn for_example() {
     assert(counted_on(renewals, clock, 10, 200));
     assert(renewals[1] matches Event::Hear { claim, .. } && claim == lease(5, 1, 3, 300));
     one_owner(5, 1, 2, 200, renewals, clock, 10);
+    // Nodes 1 and 9 reserve at once. Two peers hear them in opposite order, and then a renewal of each.
+    the_fold_keeps_holders(5);
+    no_tie_break(5, fold_rule(5), fold_rule(5), one, foreign, 50, 60, 10);
+    let both = seq![Event::Hear { claim: two, at: 70, own: false }, Event::Hear { claim: lease(5, 9, 8, 500), at: 80, own: false }];
+    assert(both.take(0) =~= seq![]); assert(both.take(1) =~= seq![both[0]]);
+    one_more(5, Some(one), both, 0); one_more(5, Some(foreign), both, 0);
+    both_believed(5, (Some(one), both), (Some(foreign), both), 1, 9);
 }
 }

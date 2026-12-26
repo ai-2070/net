@@ -1505,8 +1505,12 @@ export class MeshNode {
 
   /**
    * Reserve `island` (optimistic AP CAS) until `untilUnixUs`
-   * (wall-clock micros). `'won'` if this node now holds it, `'lost'`
-   * if already held by someone with a live reservation.
+   * (wall-clock micros). `'won'` if this node had heard of no other
+   * holder, `'lost'` if it knows of someone with a live reservation.
+   *
+   * Not a lock: another node that claimed at the same time can hold the
+   * island too. Neither is told, and reserving again in time returns
+   * `'won'` to both.
    */
   async reserveIsland(island: bigint, untilUnixUs: bigint): Promise<ClaimOutcome> {
     return (await this.native.reserveIsland(island, untilUnixUs)) as ClaimOutcome;
@@ -1523,7 +1527,8 @@ export class MeshNode {
   /**
    * Match + reserve the first available island in one call. Returns
    * its id, or `null` when nothing matched or every match was
-   * contended in this node's view.
+   * contended in this node's view. Not a lock, as for
+   * {@link reserveIsland}.
    */
   async claimIsland(criteria: IslandCriteria, untilUnixUs: bigint): Promise<bigint | null> {
     return this.native.claimIsland(criteria, untilUnixUs);

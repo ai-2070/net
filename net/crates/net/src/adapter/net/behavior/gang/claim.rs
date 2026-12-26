@@ -1,15 +1,15 @@
-//! Gang-claim commit step (plan §2 step 4): the single
-//! `ReservationFold` CAS that actually grants — or refuses — an
-//! island. A single-island gang is exactly one of these (plan §3,
+//! Gang-claim reservation step (plan §2 step 4): the single
+//! `ReservationFold` CAS that grants — or refuses — an island in this
+//! node's view. A single-island gang is exactly one of these (plan §3,
 //! locked decision 1): the island *is* the `ResourceId`, so the
 //! claim is one existing reservation CAS, atomic and deadlock-free
 //! with zero new protocol.
 //!
 //! The lifecycle a single-island job walks is `Reserved` (claim) →
 //! `Active` (run) → `Free` (release), each one a local-AP CAS on the
-//! reservation fold. The `→ Active` edge gets quorum-gating + a
-//! fencing epoch in Phase D; here it is a plain optimistic CAS like
-//! the others.
+//! reservation fold. Here the `→ Active` edge is a plain optimistic CAS
+//! like the others. It excludes other nodes only behind the quorum and the
+//! fencing epoch of [`commit_active`](super::commit_active).
 
 use crate::adapter::net::behavior::fold::{
     holder_of, reservation_ttl_secs, ApplyOutcome, EnvelopeMeta, Fold, FoldError, FoldKind,
@@ -21,8 +21,10 @@ use crate::adapter::net::identity::EntityKeypair;
 /// Outcome of a single-island claim attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimOutcome {
-    /// We hold the island — the CAS installed our state (the island
-    /// was `Free` / unheld / already ours).
+    /// We hold the island in this node's view — the CAS installed our
+    /// state (the island was `Free` / unheld / already ours). Another node
+    /// that had not heard of us can have won it too, and neither is told:
+    /// only [`commit_active`](super::commit_active) excludes that.
     Won,
     /// Someone else holds it — the CAS was rejected. The caller
     /// re-runs the match pipeline and retries elsewhere.

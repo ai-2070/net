@@ -5294,7 +5294,9 @@ pub unsafe extern "C" fn net_mesh_match_islands(
 }
 
 /// Reserve `island` until `until_unix_us`. On success writes `0` (won)
-/// or `1` (lost) to `*out_outcome`.
+/// or `1` (lost) to `*out_outcome`. Won is this node's view: another node
+/// that had not heard of this one can hold the island too, and neither is
+/// told ([`MeshNode::reserve_island`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn net_mesh_reserve_island(
     handle: *mut MeshNodeHandle,
@@ -5352,7 +5354,8 @@ pub unsafe extern "C" fn net_mesh_release_island(
 
 /// Match + reserve the first available island. On success `*out_found`
 /// is 1 and `*out_island` holds the id, or `*out_found` is 0 when
-/// nothing matched / all contended.
+/// nothing matched / all contended. As with [`net_mesh_reserve_island`],
+/// another node can hold the island too.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn net_mesh_claim_island(
     handle: *mut MeshNodeHandle,

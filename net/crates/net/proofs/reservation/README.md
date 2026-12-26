@@ -19,6 +19,12 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - **No takeover** (`no_takeover` in [`src/theorems.rs`](src/theorems.rs)). While a node holds a
   resource and does not release it, nobody else's announcement changes the entry, unless it is a
   reservation and its deadline has passed.
+- **No tie-break** (`no_tie_break`, `the_fold_keeps_holders`, `both_believed`). Two nodes that hear two
+  reservations in opposite order believe in different holders, and go on doing so while both holders
+  renew in time. No other rule helps, whatever nodes remember: if a node that reserved a resource and
+  was alone with it for some time keeps it, then two nodes that hear two claims that far apart, in
+  opposite order, disagree. `Reserved` is therefore a hint, and what must not run twice needs the
+  quorum of `gang/active.rs`, which is not proved here.
 - **Order and repeats** (`last_word_wins`, `nodes_agree`, `never_twice`). If the last announcement of
   a holder arrives at a peer, it is the entry there in the end: in any order, with any repeats, and
   whatever was lost before it. Two nodes that it reached so agree, whatever else they heard. This asks
@@ -48,8 +54,8 @@ deadline: `one_owner` says so.
   - two nodes that have not heard of each other can both acquire it;
   - a node that has not heard of a renewal gives the task away at the older deadline;
   - a node that has dropped the entry gives it to whoever asks.
-- That nodes agree on a resource that two nodes claim, or that the order does not matter if
-  the last announcement is about an earlier acquisition than one of the others.
+- That nodes agree on a resource that two nodes claim: they need not, see `no_tie_break`. Or that the
+  order does not matter if the last announcement is about an earlier acquisition than one of the others.
 - That a release is remembered for longer than the entry is its publisher's. An entry has one
   publisher: a claim that arrives after its release and after another node's word is taken.
 - That an entry stays in the fold until its deadline: only that the retention `ttl_secs_at` gives is
@@ -79,7 +85,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs
-    ./mutants.sh                   # 42 broken versions, each of which has to be refused
+    ./mutants.sh                   # 48 broken versions, each of which has to be refused
 
 ## When you change the code
 

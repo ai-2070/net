@@ -24,6 +24,14 @@
 //! return. See [`crate::cortex::workflow`] for the task-lifecycle layer
 //! that runs on top of a held island.
 //!
+//! ## A reservation is a hint
+//!
+//! `reserve_island` and `claim_island` decide in this node's view. Two
+//! nodes that claim the same island before they hear of each other both
+//! win, neither is told, and it stays so while both renew in time. Use
+//! them to choose an island and to keep others away from it, not as a
+//! lock: see [`Mesh::reserve_island`](crate::mesh::Mesh::reserve_island).
+//!
 //! ## Note on convergence
 //!
 //! `match_islands` / `claim_island` read this node's local capability +

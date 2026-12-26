@@ -7,9 +7,16 @@
 //! exclusive units, right now, without double-booking it across a
 //! partition.* (A GPU NVLink domain is the motivating instance; the
 //! mechanism is resource-agnostic.) There
-//! is no central coordinator — matching is a local read, the claim
-//! is a CAS against a single-writer chain, and arbitration falls out
-//! of the chain's total order.
+//! is no central coordinator: matching is a local read, reserving is a
+//! CAS against this node's own view, and a quorum of the island's
+//! replicas decides who runs on it.
+//!
+//! Only that last step is exclusive. Two nodes that reserve an island
+//! before they hear of each other both win it, each in its own view, and
+//! neither is told; see "Two nodes that claim at the same time" in
+//! [`fold::reservation`](crate::adapter::net::behavior::fold::reservation).
+//! A job that must not run twice goes through [`commit_active`] first and
+//! stops when [`renew_through_quorum`] fails.
 //!
 //! The pipeline (plan §2):
 //!
@@ -18,13 +25,14 @@
 //!   └─[1] CapabilityQuery::Composite  → candidate hosts   (capability fold, read)
 //!        └─[2] numeric filter          → tightened islands (IslandTopology, read)
 //!             └─[3] select             → ordered island list (pure fn)
-//!                  └─[4] ReservationFold CAS                (the only commit)
+//!                  └─[4] ReservationFold CAS                (this node's view)
+//!                       └─[5] quorum of the replicas        (exclusive)
 //! ```
 //!
 //! Steps 1–3 ([`match_islands`]) are read-only and cheap — "match
 //! narrows, CAS commits" (locked decision 4). Step 4 is the single
 //! reservation CAS in [`claim`]; for a single-island gang that is the
-//! whole claim, atomic and deadlock-free because the island *is* the
+//! whole reservation, atomic in one fold and deadlock-free because the island *is* the
 //! [`ResourceId`](crate::adapter::net::behavior::fold::ResourceId)
 //! (locked decision 1).
 //!
