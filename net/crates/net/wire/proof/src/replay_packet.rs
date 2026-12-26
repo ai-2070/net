@@ -67,122 +67,91 @@ proof fn moved_up(old: Seq<u64>, new: Seq<u64>, shift: int)
     }
 }
 
-/// What a caller does with the window, in the order in which it is locked for it.
-enum Step {
-    /// `is_valid`, which may be asked before the packet is decrypted.
-    Check(u64),
-    /// `commit`, once the packet is decrypted.
-    Commit(u64),
+/// One of the first `i` commits admitted `n`.
+spec fn was_admitted(counters: Seq<u64>, said: Seq<bool>, i: int, n: u64) -> bool {
+    exists|j: int| 0 <= j < i && said[j] && #[trigger] counters[j] == n
 }
-impl Step { spec fn counter(self) -> u64 { match self { Step::Check(n) => n, Step::Commit(n) => n } } }
-/// One of the first `i` steps admitted `n`.
-spec fn step_admitted(steps: Seq<Step>, said: Seq<bool>, i: int, n: u64) -> bool {
-    exists|j: int| 0 <= j < i && said[j] && #[trigger] steps[j] == Step::Commit(n)
+/// One of the first `i` commits admitted a counter 1024 or more above `n`.
+spec fn was_overtaken(counters: Seq<u64>, said: Seq<bool>, i: int, n: u64) -> bool {
+    exists|m: u64| m - n >= 1024 && #[trigger] was_admitted(counters, said, i, m)
 }
-/// One of the first `i` steps admitted a counter 1024 or more above `n`.
-spec fn step_overtaken(steps: Seq<Step>, said: Seq<bool>, i: int, n: u64) -> bool {
-    exists|m: u64| m - n >= 1024 && #[trigger] step_admitted(steps, said, i, m)
-}
-/// `n` is more than 1024 above the counter that is next in order after the first `i` steps.
-spec fn step_ahead(steps: Seq<Step>, said: Seq<bool>, i: int, n: u64) -> bool {
-    n > 1024 && forall|m: u64| #[trigger] step_admitted(steps, said, i, m) ==> n - (m + 1) > 1024
-}
-/// What the window says to step `i`.
-spec fn step_answer(steps: Seq<Step>, said: Seq<bool>, i: int) -> bool {
-    match steps[i] {
-        Step::Commit(n) => n != u64::MAX && !step_admitted(steps, said, i, n) && !step_overtaken(steps, said, i, n)
-            && !step_admitted(steps, said, i, (u64::MAX - 1) as u64),
-        Step::Check(n) => n != u64::MAX && !step_admitted(steps, said, i, n) && !step_overtaken(steps, said, i, n)
-            && !step_ahead(steps, said, i, n),
-    }
+/// What the window says to commit `i`.
+spec fn commit_answer(counters: Seq<u64>, said: Seq<bool>, i: int) -> bool {
+    &&& counters[i] != u64::MAX
+    &&& !was_admitted(counters, said, i, counters[i])
+    &&& !was_overtaken(counters, said, i, counters[i])
+    &&& !was_admitted(counters, said, i, (u64::MAX - 1) as u64)
 }
 /// Later answers do not change what the first ones were.
-proof fn step_prefix(steps: Seq<Step>, a: Seq<bool>, b: Seq<bool>, n: int)
+proof fn answers_stand(counters: Seq<u64>, a: Seq<bool>, b: Seq<bool>, n: int)
     requires n <= a.len(), n <= b.len(), forall|j: int| 0 <= j < n ==> #[trigger] a[j] == b[j]
-    ensures forall|i: int, m: u64| 0 <= i <= n ==> #[trigger] step_admitted(steps, a, i, m) == step_admitted(steps, b, i, m),
-        forall|i: int| 0 <= i <= n ==> #[trigger] step_answer(steps, a, i) == step_answer(steps, b, i),
+    ensures forall|i: int, m: u64| 0 <= i <= n ==> #[trigger] was_admitted(counters, a, i, m) == was_admitted(counters, b, i, m),
+        forall|i: int| 0 <= i <= n ==> #[trigger] commit_answer(counters, a, i) == commit_answer(counters, b, i),
 {
-    assert forall|i: int, m: u64| 0 <= i <= n implies #[trigger] step_admitted(steps, a, i, m) == step_admitted(steps, b, i, m) by {
-        if step_admitted(steps, a, i, m) { let j = choose|j: int| 0 <= j < i && a[j] && #[trigger] steps[j] == Step::Commit(m); assert(b[j]); }
-        if step_admitted(steps, b, i, m) { let j = choose|j: int| 0 <= j < i && b[j] && #[trigger] steps[j] == Step::Commit(m); assert(a[j]); }
+    assert forall|i: int, m: u64| 0 <= i <= n implies #[trigger] was_admitted(counters, a, i, m) == was_admitted(counters, b, i, m) by {
+        if was_admitted(counters, a, i, m) { let j = choose|j: int| 0 <= j < i && a[j] && #[trigger] counters[j] == m; assert(b[j]); }
+        if was_admitted(counters, b, i, m) { let j = choose|j: int| 0 <= j < i && b[j] && #[trigger] counters[j] == m; assert(a[j]); }
     }
-    assert forall|i: int| 0 <= i <= n implies #[trigger] step_answer(steps, a, i) == step_answer(steps, b, i) by {
-        assert forall|m: u64| #[trigger] step_overtaken(steps, a, i, m) == step_overtaken(steps, b, i, m) by {
-            if step_overtaken(steps, a, i, m) { let k = choose|k: u64| k - m >= 1024 && #[trigger] step_admitted(steps, a, i, k); assert(step_admitted(steps, b, i, k)); }
-            if step_overtaken(steps, b, i, m) { let k = choose|k: u64| k - m >= 1024 && #[trigger] step_admitted(steps, b, i, k); assert(step_admitted(steps, a, i, k)); }
-        }
-        let n = steps[i].counter();
-        assert(step_overtaken(steps, a, i, n) == step_overtaken(steps, b, i, n));
-        assert(step_ahead(steps, a, i, n) == step_ahead(steps, b, i, n)) by {
-            if step_ahead(steps, a, i, n) { assert forall|k: u64| #[trigger] step_admitted(steps, b, i, k) implies n - (k + 1) > 1024 by { assert(step_admitted(steps, a, i, k)); } }
-            if step_ahead(steps, b, i, n) { assert forall|k: u64| #[trigger] step_admitted(steps, a, i, k) implies n - (k + 1) > 1024 by { assert(step_admitted(steps, b, i, k)); } }
-        }
+    assert forall|i: int| 0 <= i <= n implies #[trigger] commit_answer(counters, a, i) == commit_answer(counters, b, i) by {
+        let m = counters[i];
+        if was_overtaken(counters, a, i, m) { let k = choose|k: u64| k - m >= 1024 && #[trigger] was_admitted(counters, a, i, k); assert(was_admitted(counters, b, i, k)); }
+        if was_overtaken(counters, b, i, m) { let k = choose|k: u64| k - m >= 1024 && #[trigger] was_admitted(counters, b, i, k); assert(was_admitted(counters, a, i, k)); }
     }
 }
 
-/// THEOREM. Check and commit any counters on a new `ReplayWindow`, in any order, with any gaps.
-/// `commit` refuses a counter if and only if the same one was admitted before, or one 1024 or more
-/// above it was, or the counter is `u64::MAX`, or `u64::MAX - 1` was admitted: after that it admits
-/// nothing. `is_valid` changes nothing, and says no if and only if the counter was admitted before,
-/// or one 1024 or more above it was, or it is `u64::MAX`, or it is more than 1024 above the next in
-/// order. No counter makes either panic or overflow.
-fn packet_window_is_exact(steps: &[Step]) -> (said: Vec<bool>)
-    ensures said@.len() == steps@.len(),
-        forall|i: int| 0 <= i < steps@.len() ==> #[trigger] said@[i] == step_answer(steps@, said@, i),
+/// THEOREM. Commit any counters to a new `ReplayWindow`, in any order, with any gaps. It refuses one
+/// if and only if the same one was admitted before, or one 1024 or more above it was, or it is
+/// `u64::MAX`, or `u64::MAX - 1` was admitted: after that it admits nothing. How far it is ahead does
+/// not matter. No counter makes it panic or overflow.
+fn packet_window_is_exact(counters: &[u64]) -> (said: Vec<bool>)
+    ensures said@.len() == counters@.len(),
+        forall|i: int| 0 <= i < counters@.len() ==> #[trigger] said@[i] == commit_answer(counters@, said@, i),
 {
     let mut window = ReplayWindow::new();
     let mut said: Vec<bool> = Vec::new();
     let ghost mut admitted = Set::<u64>::empty();
     let mut at = 0;
-    while at < steps.len()
-        invariant at <= steps@.len(), said@.len() == at, window.records(admitted),
-            forall|n: u64| #[trigger] admitted.contains(n) <==> step_admitted(steps@, said@, at as int, n),
-            forall|i: int| 0 <= i < at ==> #[trigger] said@[i] == step_answer(steps@, said@, i),
-        decreases steps@.len() - at
+    while at < counters.len()
+        invariant at <= counters@.len(), said@.len() == at, window.records(admitted),
+            forall|n: u64| #[trigger] admitted.contains(n) <==> was_admitted(counters@, said@, at as int, n),
+            forall|i: int| 0 <= i < at ==> #[trigger] said@[i] == commit_answer(counters@, said@, i),
+        decreases counters@.len() - at
     {
         let ghost (before, had, earlier) = (window, admitted, said@);
-        let yes = match &steps[at] {
-            Step::Check(n) => window.is_valid(*n),
-            Step::Commit(n) => window.commit(*n),
-        };
+        let yes = window.commit(counters[at]);
         said.push(yes);
         proof {
             let now = said@;
-            let n = steps@[at as int].counter();
-            if yes && steps@[at as int] is Commit { admitted = admitted.insert(n); }
-            step_prefix(steps@, now, earlier, at as int);
-            assert forall|m: u64| #[trigger] admitted.contains(m) <==> step_admitted(steps@, now, at + 1, m) by {
-                if step_admitted(steps@, now, at + 1, m) {
-                    let j = choose|j: int| 0 <= j < at + 1 && now[j] && #[trigger] steps@[j] == Step::Commit(m);
-                    if j < at { assert(step_admitted(steps@, now, at as int, m)); }
+            let n = counters@[at as int];
+            if yes { admitted = admitted.insert(n); }
+            answers_stand(counters@, now, earlier, at as int);
+            assert forall|m: u64| #[trigger] admitted.contains(m) <==> was_admitted(counters@, now, at + 1, m) by {
+                if was_admitted(counters@, now, at + 1, m) {
+                    let j = choose|j: int| 0 <= j < at + 1 && now[j] && #[trigger] counters@[j] == m;
+                    if j < at { assert(was_admitted(counters@, now, at as int, m)); }
                 }
                 if had.contains(m) {
-                    let j = choose|j: int| 0 <= j < at && earlier[j] && #[trigger] steps@[j] == Step::Commit(m);
-                    assert(now[j] && steps@[j] == Step::Commit(m));
+                    let j = choose|j: int| 0 <= j < at && earlier[j] && #[trigger] counters@[j] == m;
+                    assert(now[j] && counters@[j] == m);
                 }
-                if admitted.contains(m) && !had.contains(m) { assert(now[at as int] && steps@[at as int] == Step::Commit(m)); }
+                if admitted.contains(m) && !had.contains(m) { assert(now[at as int] && counters@[at as int] == m); }
             }
-            // The highest admitted decides whether one is overtaken, too far ahead, or the last.
-            if let Some(top) = before.top() { assert(had.contains(top)); assert(step_admitted(steps@, earlier, at as int, top)); }
-            assert(before.is_past(n) <==> step_overtaken(steps@, earlier, at as int, n)) by {
-                if step_overtaken(steps@, earlier, at as int, n) {
-                    let m = choose|m: u64| m - n >= 1024 && #[trigger] step_admitted(steps@, earlier, at as int, m);
+            // The highest admitted decides whether one is overtaken, or the last.
+            if let Some(top) = before.top() { assert(had.contains(top)); assert(was_admitted(counters@, earlier, at as int, top)); }
+            assert(before.is_past(n) <==> was_overtaken(counters@, earlier, at as int, n)) by {
+                if was_overtaken(counters@, earlier, at as int, n) {
+                    let m = choose|m: u64| m - n >= 1024 && #[trigger] was_admitted(counters@, earlier, at as int, m);
                     assert(had.contains(m));
                 }
             }
             assert(before.is_spent() <==> had.contains((u64::MAX - 1) as u64));
-            assert(n - before.rx_counter > 1024 <==> step_ahead(steps@, earlier, at as int, n)) by {
-                if n - before.rx_counter > 1024 {
-                    assert forall|m: u64| #[trigger] step_admitted(steps@, earlier, at as int, m) implies n - (m + 1) > 1024 by { assert(had.contains(m)); }
-                }
-            }
-            assert(yes == step_answer(steps@, earlier, at as int));
+            assert(yes == commit_answer(counters@, earlier, at as int));
             assert(window.records(admitted)) by {
                 assert forall|m: u64| !window.is_past(m) implies (#[trigger] window.has(m) <==> admitted.contains(m)) by {
                     assert(before.has(m) <==> had.contains(m));
                 }
             }
-            assert forall|i: int| 0 <= i < at + 1 implies #[trigger] now[i] == step_answer(steps@, now, i) by {
+            assert forall|i: int| 0 <= i < at + 1 implies #[trigger] now[i] == commit_answer(counters@, now, i) by {
                 if i < at { assert(now[i] == earlier[i]); }
             }
         }
@@ -191,52 +160,17 @@ fn packet_window_is_exact(steps: &[Step]) -> (said: Vec<bool>)
     said
 }
 
-/// THEOREM. Whatever is checked and committed on a new `ReplayWindow`, and in whatever order, no
-/// counter is admitted twice.
-fn packet_never_twice(steps: &[Step]) -> (said: Vec<bool>)
-    ensures said@.len() == steps@.len(),
-        forall|i: int, j: int| 0 <= i < j < steps@.len() && #[trigger] steps@[i] is Commit && #[trigger] steps@[j] is Commit
-            && said@[i] && said@[j] ==> steps@[i].counter() != steps@[j].counter(),
+/// THEOREM. Whatever is committed to a new `ReplayWindow`, and in whatever order, no counter is
+/// admitted twice.
+fn packet_never_twice(counters: &[u64]) -> (said: Vec<bool>)
+    ensures said@.len() == counters@.len(),
+        forall|i: int, j: int| 0 <= i < j < counters@.len() && #[trigger] said@[i] && #[trigger] said@[j] ==> counters@[i] != counters@[j],
 {
-    let said = packet_window_is_exact(steps);
+    let said = packet_window_is_exact(counters);
     proof {
-        assert forall|i: int, j: int| 0 <= i < j < steps@.len() && #[trigger] steps@[i] is Commit && #[trigger] steps@[j] is Commit
-            && said@[i] && said@[j] implies steps@[i].counter() != steps@[j].counter() by {
-            let n = steps@[j].counter();
-            assert(step_answer(steps@, said@, j));
-            if steps@[i].counter() == n { assert(steps@[i] == Step::Commit(n)); assert(step_admitted(steps@, said@, j, n)); }
-        }
-    }
-    said
-}
-
-/// A step after `i` and before `j` admitted `n`, or a counter 1024 or more above it.
-spec fn step_between(steps: Seq<Step>, said: Seq<bool>, i: int, j: int, n: u64) -> bool {
-    exists|k: int| i < k < j && said[k] && #[trigger] steps[k] is Commit && (steps[k].counter() == n || steps[k].counter() - n >= 1024)
-}
-
-/// THEOREM. If `is_valid` said yes to a counter and `commit` refuses it at a later step, then a
-/// step between the two admitted that counter or one 1024 or more above it, or `u64::MAX - 1` was
-/// admitted before the `commit`.
-fn packet_check_then_commit(steps: &[Step]) -> (said: Vec<bool>)
-    ensures said@.len() == steps@.len(),
-        forall|i: int, j: int| 0 <= i < j < steps@.len() && #[trigger] steps@[i] is Check && #[trigger] steps@[j] is Commit
-            && steps@[i].counter() == steps@[j].counter() && said@[i] && !said@[j]
-            ==> step_between(steps@, said@, i, j, steps@[j].counter()) || step_admitted(steps@, said@, j, (u64::MAX - 1) as u64),
-{
-    let said = packet_window_is_exact(steps);
-    proof {
-        assert forall|i: int, j: int| 0 <= i < j < steps@.len() && #[trigger] steps@[i] is Check && #[trigger] steps@[j] is Commit
-            && steps@[i].counter() == steps@[j].counter() && said@[i] && !said@[j]
-            implies step_between(steps@, said@, i, j, steps@[j].counter()) || step_admitted(steps@, said@, j, (u64::MAX - 1) as u64) by {
-            let n = steps@[j].counter();
-            assert(step_answer(steps@, said@, i) && !step_answer(steps@, said@, j));
-            if !step_admitted(steps@, said@, j, (u64::MAX - 1) as u64) {
-                let m = if step_admitted(steps@, said@, j, n) { n } else { choose|m: u64| m - n >= 1024 && #[trigger] step_admitted(steps@, said@, j, m) };
-                let k = choose|k: int| 0 <= k < j && said@[k] && #[trigger] steps@[k] == Step::Commit(m);
-                if k <= i { assert(step_admitted(steps@, said@, i, m)); }
-                assert(steps@[k] is Commit);
-            }
+        assert forall|i: int, j: int| 0 <= i < j < counters@.len() && #[trigger] said@[i] && #[trigger] said@[j] implies counters@[i] != counters@[j] by {
+            assert(commit_answer(counters@, said@, j));
+            if counters@[i] == counters@[j] { assert(was_admitted(counters@, said@, j, counters@[j])); }
         }
     }
     said

@@ -2929,14 +2929,9 @@ impl NetSession {
         {
             return false;
         }
-        // Per crypto-session perf #132: single-lock admit replaces
-        // the legacy `is_valid_rx_counter` (pre-verify) +
-        // `update_rx_counter` (post-verify) two-step. Heartbeat
-        // replays now pay the AEAD verify before being rejected at
-        // admit, but the AEAD verify on a 16-byte heartbeat is the
-        // cheapest case of ChaCha20-Poly1305 and the saved Mutex
-        // op per non-replay heartbeat (which dominates the rate at
-        // healthy steady state) is the actual hot path.
+        // The counter is checked and marked as seen under one lock, after
+        // the AEAD (crypto-session perf #132). A replay pays for a verify
+        // of 16 bytes before it is refused.
         if !self.rx_cipher.try_admit_rx_counter(counter) {
             return false;
         }

@@ -85,7 +85,7 @@ packet-carry-lost|crypto|s/if i > word_shift {/if i > word_shift + 1 {/
 packet-window-too-wide|crypto|s/if age >= Self::WINDOW_SIZE {/if age > Self::WINDOW_SIZE {/
 packet-ceiling-admitted|crypto|/fn commit/,/fn warn_bitmap_reset/s/if received == u64::MAX {/if false {/
 theorem-hop-width|replay|s/calls@.i., 128)/calls@[i], 127)/
-theorem-ignores-spent|replay_packet|s/^            && !step_admitted(steps, said, i, (u64::MAX - 1) as u64),$/            ,/
+theorem-ignores-spent|replay_packet|/^    &&& !was_admitted(counters, said, i, (u64::MAX - 1) as u64)$/d
 removal-dropped-at-cap|receiver|s/state.removed_unheld.insert(key, removal);/{}/
 forgotten-without-saying|receiver|s/state.refused_overflow = Some(era);/{}/
 sweep-clears-its-own-note|receiver|s/| at < era,$/| at <= era,/

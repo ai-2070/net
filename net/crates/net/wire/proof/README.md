@@ -125,7 +125,7 @@ those up to 66 below `u64::MAX`.
 - `PacketFlags` but for its byte, and which error is given.
 - `Assembly::open` with a header that `decode` did not give. How much memory the allocator gives for an
   `Assembly`: what is asked for is at most the prefix and the total.
-- That a jump forward of the packet window is bounded: `is_valid` bounds it, `commit` does not.
+- A bound on how far the packet window may jump ahead: there is none.
 
 ## What it takes for granted
 

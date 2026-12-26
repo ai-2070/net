@@ -61,7 +61,6 @@ impl NetSession {
         let counter = u64::from_le_bytes(
             parsed.header.nonce[4..12].try_into().unwrap_or([0u8; 8])
         );
-        if !self.rx_cipher.is_valid_rx_counter(counter) { return false; }
         if self.rx_cipher.decrypt(counter, &aad, &parsed.payload).is_err() {
             return false;
         }
