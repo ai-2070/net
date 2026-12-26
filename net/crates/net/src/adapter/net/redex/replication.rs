@@ -17,6 +17,10 @@
 //! - `SyncRangeRequest` (`0x24`, replica → leader) and `SyncRangePart`
 //!   (`0x25`, leader → replica): a byte range of the log in as many packets
 //!   as it needs. Sent only to a leader whose heartbeat says it serves them.
+//! - `SyncStateRequest` (`0x26`, replica → leader) and `SyncStatePart`
+//!   (`0x27`, leader → replica): the same for the state of the typed store that
+//!   folds the log, for a replica whose store needs events that the leader has
+//!   trimmed.
 //!
 //! Encoding conventions (LOCKED, mirroring §2 of the plan):
 //!
@@ -30,7 +34,7 @@
 //!
 //! Election is wire-free — `StandbyGroup` invokes RedEX's deterministic
 //! `elect()` selection function from local state, so no `LEADER_ELECTION`
-//! dispatch code exists. Reserved range `0x26..=0x2F` (10 codes) is held
+//! dispatch code exists. Reserved range `0x28..=0x2F` (8 codes) is held
 //! for future variants.
 //!
 //! Codec layer only — daemon, heartbeat loop, election integration, and
@@ -63,6 +67,11 @@ pub const DISPATCH_SYNC_RANGE_REQUEST: u8 = 0x24;
 /// Leader → replica: one packet of the answer to a range request.
 pub const DISPATCH_SYNC_RANGE_PART: u8 = 0x25;
 
+/// Replica → leader: ask for a byte range of a typed store's state.
+pub const DISPATCH_SYNC_STATE_REQUEST: u8 = 0x26;
+/// Leader → replica: one packet of the answer to a state request.
+pub const DISPATCH_SYNC_STATE_PART: u8 = 0x27;
+
 /// [`SyncHeartbeat::features`]: the sender answers [`SyncRangeRequest`]s.
 pub const SYNC_FEATURE_RANGES: u8 = 1;
 
@@ -70,6 +79,13 @@ pub const SYNC_FEATURE_RANGES: u8 = 1;
 /// A channel goes quiet only when every peer says so, because a peer
 /// that predates the flag would take a quiet sender for a failed one.
 pub const SYNC_FEATURE_QUIET: u8 = 2;
+
+/// [`SyncHeartbeat::features`]: the sender answers [`SyncStateRequest`]s, if
+/// only to say that it has no state to give.
+pub const SYNC_FEATURE_STATE: u8 = 4;
+
+/// The features of this version, for its heartbeats.
+pub(super) const SYNC_FEATURES: u8 = SYNC_FEATURE_RANGES | SYNC_FEATURE_QUIET | SYNC_FEATURE_STATE;
 
 /// [`SyncHeartbeat::features`]: not a capability but the sender's
 /// state. It is quiet: its next heartbeat may be up to
@@ -84,7 +100,7 @@ pub const SYNC_FLAG_QUIET: u8 = 0x80;
 pub const QUIET_HEARTBEAT_FACTOR: u64 = 20;
 
 /// Reserved range upper bound (exclusive) for future
-/// `DISPATCH_REPLICA_SYNC` variants. `0x26..0x2F` is unassigned;
+/// `DISPATCH_REPLICA_SYNC` variants. `0x28..0x2F` is unassigned;
 /// document each new code in `SUBPROTOCOLS.md` as it lands.
 pub const DISPATCH_REPLICA_SYNC_RESERVED_END: u8 = 0x30;
 
@@ -228,6 +244,15 @@ pub enum SyncNackError {
     /// rebuilt. A replica that predates this code fails to decode the
     /// NACK and drops it; its request then simply goes unanswered.
     Diverged = 6,
+    /// The leader cannot give the state that a [`SyncStateRequest`] asks for:
+    /// it has no such store open, or one that skipped an event. The detail
+    /// says why. Only ever an answer to that request, so a replica that
+    /// predates this code never gets it.
+    NoState = 7,
+    /// The snapshot that a [`SyncStateRequest`] names is not served any more:
+    /// the leader has trimmed what follows it, or let it go. The replica starts
+    /// over with another. Like `NoState`, only an answer to that request.
+    StateGone = 8,
 }
 
 impl SyncNackError {
@@ -239,6 +264,8 @@ impl SyncNackError {
             4 => Some(Self::ChannelClosed),
             5 => Some(Self::EventTooLarge),
             6 => Some(Self::Diverged),
+            7 => Some(Self::NoState),
+            8 => Some(Self::StateGone),
             _ => None,
         }
     }
@@ -416,6 +443,54 @@ pub struct SyncRangePart {
     /// [`SyncResponse::prev_digest`].
     pub prev_digest: Option<u64>,
     /// Stream bytes. Empty only when the leader has nothing at `offset`.
+    pub bytes: bytes::Bytes,
+}
+
+/// Replica → leader: ask for `len` bytes, from `offset` on, of a snapshot of
+/// the typed store that folds this log on the leader. Answered by
+/// [`SyncStatePart`]s, or refused by a [`SyncNack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStateRequest {
+    /// 32-byte BLAKE2s hash of the channel name.
+    pub channel_id: ChannelId,
+    /// The replica's tail. For the operator; the leader does not need it.
+    pub since_seq: u64,
+    /// The kind of store: 1 for tasks, 2 for memories.
+    pub kind: u8,
+    /// The snapshot asked for ([`SyncStatePart::digest`]). `None` for the one
+    /// the leader has or makes, with `offset` 0. Zero on the wire.
+    pub snapshot: Option<[u8; 32]>,
+    /// First byte wanted.
+    pub offset: u64,
+    /// Bytes wanted. The leader may send fewer.
+    pub len: u32,
+    /// Replica-minted correlation token, echoed on every part.
+    pub request_id: u64,
+    /// Bandwidth class, as on [`SyncRequest::class`].
+    pub class: super::bandwidth::BandwidthClass,
+}
+
+/// Leader → replica: one packet of the answer to a [`SyncStateRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStatePart {
+    /// 32-byte BLAKE2s hash of the channel name.
+    pub channel_id: ChannelId,
+    /// Echo of [`SyncStateRequest::request_id`].
+    pub request_id: u64,
+    /// The last event the state reflects. The leader has every later one.
+    pub through_seq: u64,
+    /// The leader's chain digest below `through_seq + 1`.
+    pub chain_digest: u64,
+    /// The length of the whole snapshot.
+    pub total_len: u64,
+    /// The digest of the whole snapshot, with the channel, the kind of store
+    /// and the two fields above it. It also names the snapshot.
+    pub digest: [u8; 32],
+    /// Where `bytes` start in the snapshot.
+    pub offset: u64,
+    /// Where the whole answer ends in the snapshot, the same on every part.
+    pub reply_end: u64,
+    /// Snapshot bytes.
     pub bytes: bytes::Bytes,
 }
 
@@ -903,6 +978,109 @@ impl SyncRangePart {
 }
 
 // ============================================================================
+// SyncStateRequest — 0x26, replica → leader
+// SyncStatePart    — 0x27, leader → replica
+// ============================================================================
+
+/// Encoded size of a [`SyncStateRequest`], including the 3-byte header.
+pub const SYNC_STATE_REQUEST_SIZE: usize = 3 + 32 + 8 + 1 + 32 + 8 + 4 + 8 + 1;
+
+/// A [`SyncStatePart`]'s bytes besides the snapshot bytes it carries.
+const SYNC_STATE_PART_FIXED_BYTES: usize = 3 + 32 + 8 + 8 + 8 + 8 + 32 + 8 + 8;
+
+/// The most snapshot bytes one [`SyncStatePart`] carries: what fits one packet.
+pub const SYNC_STATE_PART_MAX_BYTES: usize =
+    net_wire::protocol::MAX_EVENT_SIZE - SYNC_STATE_PART_FIXED_BYTES;
+
+/// Caller ensures 32 bytes remain.
+fn get_digest_32(cursor: &mut &[u8]) -> [u8; 32] {
+    let mut digest = [0; 32];
+    cursor.copy_to_slice(&mut digest);
+    digest
+}
+
+impl SyncStateRequest {
+    /// Serialize to [`SYNC_STATE_REQUEST_SIZE`] bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(SYNC_STATE_REQUEST_SIZE);
+        put_header(&mut buf, DISPATCH_SYNC_STATE_REQUEST);
+        buf.put_slice(self.channel_id.as_bytes());
+        buf.put_u64_le(self.since_seq);
+        buf.put_u8(self.kind);
+        buf.put_slice(&self.snapshot.unwrap_or([0; 32]));
+        buf.put_u64_le(self.offset);
+        buf.put_u32_le(self.len);
+        buf.put_u64_le(self.request_id);
+        buf.put_u8(self.class.as_u8());
+        debug_assert_eq!(buf.len(), SYNC_STATE_REQUEST_SIZE);
+        buf
+    }
+
+    /// Deserialize from bytes. Bytes past the known fields are left for
+    /// future ones.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, WireError> {
+        let mut cursor = check_header(data, DISPATCH_SYNC_STATE_REQUEST)?;
+        if data.len() < SYNC_STATE_REQUEST_SIZE {
+            return Err(WireError::Truncated {
+                need: SYNC_STATE_REQUEST_SIZE,
+                have: data.len(),
+            });
+        }
+        Ok(Self {
+            channel_id: get_channel_id(&mut cursor),
+            since_seq: cursor.get_u64_le(),
+            kind: cursor.get_u8(),
+            snapshot: Some(get_digest_32(&mut cursor)).filter(|digest| *digest != [0; 32]),
+            offset: cursor.get_u64_le(),
+            len: cursor.get_u32_le(),
+            request_id: cursor.get_u64_le(),
+            class: super::bandwidth::BandwidthClass::from_wire_or_default(cursor.get_u8()),
+        })
+    }
+}
+
+impl SyncStatePart {
+    /// Serialize to bytes: a fixed header, then the snapshot bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(SYNC_STATE_PART_FIXED_BYTES + self.bytes.len());
+        put_header(&mut buf, DISPATCH_SYNC_STATE_PART);
+        buf.put_slice(self.channel_id.as_bytes());
+        buf.put_u64_le(self.request_id);
+        buf.put_u64_le(self.through_seq);
+        buf.put_u64_le(self.chain_digest);
+        buf.put_u64_le(self.total_len);
+        buf.put_slice(&self.digest);
+        buf.put_u64_le(self.offset);
+        buf.put_u64_le(self.reply_end);
+        debug_assert_eq!(buf.len(), SYNC_STATE_PART_FIXED_BYTES);
+        buf.put_slice(&self.bytes);
+        buf
+    }
+
+    /// Deserialize from bytes. Everything after the header is snapshot bytes.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, WireError> {
+        let mut cursor = check_header(data, DISPATCH_SYNC_STATE_PART)?;
+        if data.len() < SYNC_STATE_PART_FIXED_BYTES {
+            return Err(WireError::Truncated {
+                need: SYNC_STATE_PART_FIXED_BYTES,
+                have: data.len(),
+            });
+        }
+        Ok(Self {
+            channel_id: get_channel_id(&mut cursor),
+            request_id: cursor.get_u64_le(),
+            through_seq: cursor.get_u64_le(),
+            chain_digest: cursor.get_u64_le(),
+            total_len: cursor.get_u64_le(),
+            digest: get_digest_32(&mut cursor),
+            offset: cursor.get_u64_le(),
+            reply_end: cursor.get_u64_le(),
+            bytes: bytes::Bytes::copy_from_slice(cursor),
+        })
+    }
+}
+
+// ============================================================================
 // SyncNack — 0x23, leader → replica
 // ============================================================================
 
@@ -949,7 +1127,7 @@ impl SyncNack {
     }
 
     /// Deserialize from bytes. Errors on truncation, header
-    /// mismatch, `error_code` outside `1..=6`, or non-UTF-8 detail.
+    /// mismatch, `error_code` outside `1..=8`, or non-UTF-8 detail.
     pub fn from_bytes(data: &[u8]) -> Result<Self, WireError> {
         let payload = check_header(data, DISPATCH_SYNC_NACK)?;
         let prefix_needed = 32 + 8 + 1 + 8 + 8 + 2;
@@ -1652,6 +1830,54 @@ mod tests {
 
     /// The feature byte is how a replica learns what its leader can serve, so
     /// both directions of a mixed-version pair have to read it right.
+    #[test]
+    fn state_messages_round_trip_and_refuse_every_truncation() {
+        let request = SyncStateRequest {
+            channel_id: sample_channel_id(),
+            since_seq: 7,
+            kind: 2,
+            snapshot: Some([9; 32]),
+            offset: 1 << 40,
+            len: 262_144,
+            request_id: 0xDEAD_BEEF,
+            class: Default::default(),
+        };
+        let wire = request.to_bytes();
+        assert_eq!(wire.len(), SYNC_STATE_REQUEST_SIZE);
+        assert_eq!(wire[..3], [0x00, 0x0E, 0x26]);
+        assert_eq!(wire[43], 2, "the kind, after the channel and the tail");
+        assert_eq!(wire[44..76], [9; 32]);
+        assert_eq!(SyncStateRequest::from_bytes(&wire).unwrap(), request);
+        let any = SyncStateRequest {
+            snapshot: None,
+            ..request
+        };
+        assert_eq!(SyncStateRequest::from_bytes(&any.to_bytes()).unwrap(), any);
+        for len in 0..wire.len() {
+            assert!(SyncStateRequest::from_bytes(&wire[..len]).is_err());
+        }
+
+        let part = SyncStatePart {
+            channel_id: sample_channel_id(),
+            request_id: 0xDEAD_BEEF,
+            through_seq: 41,
+            chain_digest: 5,
+            total_len: 1_000,
+            digest: [9; 32],
+            offset: 990,
+            reply_end: 1_000,
+            bytes: bytes::Bytes::from_static(b"0123456789"),
+        };
+        let wire = part.to_bytes();
+        assert_eq!(wire[..3], [0x00, 0x0E, 0x27]);
+        assert_eq!(wire.len(), SYNC_STATE_PART_FIXED_BYTES + 10);
+        assert_eq!(SyncStatePart::from_bytes(&wire).unwrap(), part);
+        for len in 0..SYNC_STATE_PART_FIXED_BYTES {
+            assert!(SyncStatePart::from_bytes(&wire[..len]).is_err());
+        }
+        assert!(SyncRangePart::from_bytes(&wire).is_err());
+    }
+
     #[test]
     fn the_heartbeat_feature_byte_is_optional_both_ways() {
         let mut hb = SyncHeartbeat {

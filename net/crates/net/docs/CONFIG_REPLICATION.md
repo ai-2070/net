@@ -258,11 +258,35 @@ the gap whatever this says.
   the channel deletes it. It can take as much disk again as the
   channel's log.
 
-A reset does not happen on any doubt: while a typed store (tasks,
-memories) is open on the channel, while the replica is quarantined
-because its log contradicts the leader's, or if the leader does not say
-where its log begins. The replica then holds, and is counted. A typed
-store whose checkpoint ends before the log begins refuses to open.
+**With a typed store.** A tasks or memories store folds the log into its
+state, and the state lacks what the log skips. So with `Reset` the replica
+also takes over the leader's state, and goes on from the event after it.
+Both the store here and the one on the leader must be open. The old state
+is set aside with the old events, as `cortex.snapshot` in the same
+directory. A new, empty store on a channel that is trimmed already joins the
+same way, and it needs `Reset` too.
+
+Handles to the store stay valid. A reader sees the old state or the new one,
+never a mixture. `changes()` jumps to the last event in the new state,
+`changes_with_lag()` says `Lagged` with the number of events before that,
+and a `watch()` emits its new result. A write that only this replica had is
+gone from the state.
+
+To read a store that was set aside, put the directory as `v0000000001` into
+the store's channel directory (`cortex/tasks` or `cortex/memories`) under
+another data directory, and move its `cortex.snapshot` one level up.
+
+A reset does not happen on any doubt. The replica holds, and is counted:
+
+- while it is quarantined because its log contradicts the leader's, or if
+  the leader does not say where its log begins;
+- if a store has a checkpoint of the log and is not open;
+- if the leader cannot give the state: its store is not open or skipped an
+  event it could not decode, its version is older, or the state is over
+  512 MiB;
+- if something else than a tasks or memories store folds the log.
+
+A typed store whose checkpoint ends before the log begins refuses to open.
 
 On Windows a directory cannot be renamed while a file in it is open. The
 old events then stay in `v<number>` until the next open of the channel.
@@ -430,7 +454,7 @@ Option<Arc<ReplicationCoordinator>>` returns the coordinator handle.
 | `skip_ahead_total` > 0 | Replica fell more than `skip_threshold` behind; leader's retained range trimmed past replica's tail | Either accept the data loss or bump leader's retention caps |
 | `election_thrash_total` rising | Two replicas oscillating leadership under flaky connectivity | Investigate the proximity graph; partition-detector should fire if pathology is partition-shaped |
 | `candidacy_refused_total` rising | The node's capability set is full. Every replicated channel, and so every replicated blob chunk, adds a tag | The channel has no replica here. Spread channels or blobs over more nodes, or serve fewer tools from this one |
-| `behind_retention_total` rising | The leader's retention trimmed events a persistent replica still needed. A persistent file that holds events does not skip ahead. (Or the leader trims each event before the replica gets it) | Set `on_behind_retention` to `Reset`, or close the channel on the replica, move its directory away and open it again: either way it starts at what the leader still has. Raise the leader's retention caps so that a replica that was away can still catch up |
+| `behind_retention_total` rising | The leader's retention trimmed events a persistent replica still needed. A persistent file that holds events does not skip ahead. (Or the leader trims each event before the replica gets it) | Set `on_behind_retention` to `Reset`, or close the channel on the replica, move its directory away and open it again: either way it starts at what the leader still has. Raise the leader's retention caps so that a replica that was away can still catch up. With a typed store on the channel, the store must be open here and on the leader; the log says what is missing |
 
 ## Limits + non-goals
 
@@ -444,8 +468,9 @@ Option<Arc<ReplicationCoordinator>>` returns the coordinator handle.
   replica needs next, the replica goes on at the first event the
   leader still has. A replica in memory drops what it holds. A
   persistent one skips only while it holds no event, as a new one
-  does; with events, `on_behind_retention` decides. A persistent file with a typed store open
-  on it never skips: the store would miss events.
+  does; with events, `on_behind_retention` decides. A persistent file with
+  a typed store on it moves only together with the store's state, which
+  comes from the leader and needs `Reset`.
 - **A replica that skipped claims nothing yet** — until its first event
   is durable it reports tail 0, and leaves an election to a peer that
   has events.

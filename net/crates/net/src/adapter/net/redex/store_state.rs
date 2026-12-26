@@ -8,6 +8,9 @@
 //! ([`RedexFile::install_state`]). `replication_state_transfer` moves it. See
 //! `docs/internal/plans/TYPED_STORE_SNAPSHOT_TRANSFER_PLAN.md`.
 
+// Only a store on disk takes a state over.
+#![cfg_attr(not(all(feature = "cortex", feature = "redex-disk")), allow(dead_code))]
+
 use std::sync::Arc;
 
 use blake2::{digest::consts::U32, digest::FixedOutput, digest::KeyInit, digest::Mac, Blake2sMac};

@@ -2,7 +2,7 @@
 
 ## Status
 
-**Being built, 2026-12-26.** The user asked for the gap to be closed. It is the
+**Built 2026-12-26.** The user asked for the gap to be closed. It is the
 one that decision 4 of
 [`REPLICA_DURABLE_START_PLAN.md`](REPLICA_DURABLE_START_PLAN.md) left open.
 
@@ -10,9 +10,9 @@ one that decision 4 of
 |---|---|
 | 1. The state and the log start flip together on disk | Built |
 | 2. A live store can be given another state | Built |
-| 3. Messages, the leader's side | Open |
-| 4. The replica's side | Open |
-| 5. Docs | Open |
+| 3. Messages, the leader's side | Built |
+| 4. The replica's side | Built, with 3 |
+| 5. Docs | Built, with 3 |
 
 **Choices taken for the owner.** Each is the cautious one, and can be loosened
 later without a change to the disk or the wire.
@@ -30,6 +30,18 @@ later without a change to the disk or the wire.
 6. Live handles stay valid. They jump to the new state (see "Readers").
 7. In-memory stores are left as they are: such a store stops, and can be opened
    again.
+
+**Left open.**
+
+- The log here was already moved without its store: by a version before this one,
+  or because the channel was open as a plain log before the store was first
+  opened. Then the store has no state for where the log begins. It does not open,
+  or stops at the first event. To recover, close the channel, move its directory
+  away, and open the store. With `Reset` it gets the leader's state.
+- The generic `CortexAdapter` with a fold of one's own is not transferred. It has
+  no agreed encoding of its state.
+- There is no metric for a transfer that worked. It is logged as a warning, as a
+  reset is, and `behind_retention_total` does not rise.
 
 Paths are relative to `net/crates/net/src/adapter/net/`.
 
@@ -83,7 +95,7 @@ stream is needed before any of it is used.
 **The leader** makes one snapshot per channel, off the replication task, and
 answers `Backpressure` until it is ready. All replicas share it. It is dropped
 after 30 s without a request, or as soon as the log does not hold `S + 1` any
-more. It first syncs its own log, as for a checkpoint.
+more. If there is none to give, it says why for 5 s before it looks again. It first syncs its own log, as for a checkpoint.
 
 **The replica** starts when it is told that its events are gone, by the leader it
 follows, in answer to a request, with the start of the leader's log named: the
@@ -143,7 +155,8 @@ goes on. It is tried again before the next generation is written, before the nex
 checkpoint, and at the next open of the store or the file.
 
 **What is set aside** is the old log together with a checkpoint of the old state.
-To read it, put the directory as `v0000000001` into the store's channel directory
+Nothing is set aside if there was neither an event nor a checkpoint, so that an
+earlier `behind@…` stays. To read it, put the directory as `v0000000001` into the store's channel directory
 under another data directory, and move the `cortex.snapshot` in it one level up.
 
 **No reset past a checkpoint.** A plain reset, a skip and a start-over now refuse
@@ -196,6 +209,13 @@ The replica stays stuck, keeps everything, and is counted, if:
 
 End to end with two nodes: a tasks store and a memories store fall behind a
 trimmed leader and end with its state, live and over a restart, and go on. In
-units: every row of the crash table; an older peer; a leader without the store;
+units: every row of the crash table; an older leader; a leader without the store;
 `Hold`; quarantine; damaged, truncated, changed and unsolicited parts; a lossy
 link; the fold's race with the install.
+
+| Where | What |
+|---|---|
+| `tests/redex_replication_e2e.rs`, `typed_stores_…` | both stores, two nodes, a restart |
+| `replication_runtime.rs`, `tests::typed_stores` | the protocol between two runtimes, and part by part |
+| `store_state.rs`, `tests` | cut and install, crash table, refusals, races |
+| `cortex/adapter.rs`, `an_event_of_the_old_log_…` | an event held while the state is replaced |

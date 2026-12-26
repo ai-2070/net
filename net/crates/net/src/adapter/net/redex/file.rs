@@ -45,6 +45,7 @@ pub(crate) trait LogReader: Send + Sync {
     fn reads_from(&self) -> Option<u64>;
 
     /// Whether its owner closed it, so that nobody expects it to go on.
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
     fn is_closed(&self) -> bool {
         false
     }

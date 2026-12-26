@@ -119,6 +119,7 @@ const CHANGES_BROADCAST_CAP: usize = 64;
 /// How long a state may stay locked by its readers before a replacement of it
 /// is put off.
 #[cfg(feature = "cortex")]
+#[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
 const REPLACE_PATIENCE: Duration = Duration::from_secs(1);
 
 /// What the change channel carries.
@@ -129,7 +130,7 @@ enum Change {
     /// The state was replaced by one that ends with `through`
     /// ([`CortexAdapter::replace_state`]). It covers `missed` events that were
     /// not folded here.
-    #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "cortex", feature = "redex-disk")), allow(dead_code))]
     Replaced { through: u64, missed: u64 },
 }
 
@@ -1353,6 +1354,7 @@ where
     /// fold applies no event of the old log to the new state. If it fails, it
     /// must have changed nothing.
     #[cfg(feature = "cortex")]
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
     pub(crate) fn replace_state(
         &self,
         through: u64,
@@ -1388,6 +1390,7 @@ where
 
     /// Whether `reader` is this adapter's fold.
     #[cfg(feature = "cortex")]
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
     pub(crate) fn reads_with(&self, reader: &Arc<dyn LogReader>) -> bool {
         std::ptr::addr_eq(Arc::as_ptr(reader), Arc::as_ptr(&self.inner))
     }
@@ -2949,6 +2952,44 @@ mod tests {
         assert!(!adapter.is_running());
         assert_eq!(*adapter.state().read(), 3, "event 10 was not folded");
         assert_eq!(adapter.snapshot().unwrap().1, Some(2));
+    }
+
+    /// The fold holds an event, about to apply it, when the state is replaced
+    /// by one that covers it. It is dropped, and the fold goes on after the new
+    /// state. A state that is not replaced after all stays, and is folded on.
+    #[tokio::test]
+    async fn an_event_of_the_old_log_does_not_get_into_a_new_state() {
+        let redex = Redex::new();
+        let name = cn("cortex/replaced");
+        let config = RedexFileConfig::default();
+        let file = redex.open_file(&name, config.clone()).unwrap();
+        let start = CortexAdapterConfig::default();
+        let adapter = CortexAdapter::open(&redex, &name, config, start, CountFold, 0u64).unwrap();
+        for _ in 0..3 {
+            file.append(b"").unwrap();
+        }
+        adapter.wait_for_seq(2).await.unwrap();
+        let held = file.read_one(2).unwrap();
+
+        let failed = adapter.replace_state(9, |_| Err(RedexError::Closed));
+        assert!(failed.is_err());
+        assert_eq!(adapter.folded_through_seq(), Some(2));
+        adapter
+            .replace_state(9, |state| {
+                file.skip_to(10)?;
+                *state = 100;
+                Ok(())
+            })
+            .unwrap();
+        let policy = FoldErrorPolicy::Stop;
+        assert!(!handle_event(&adapter.inner, &mut CountFold, &held, policy));
+        assert_eq!(*adapter.state().read(), 100);
+        assert_eq!(adapter.applied_through_seq(), Some(9));
+
+        assert_eq!(file.append(b"").unwrap(), 10);
+        adapter.wait_for_seq(10).await.unwrap();
+        assert_eq!(*adapter.state().read(), 101);
+        assert_eq!(adapter.snapshot().unwrap().1, Some(10));
     }
 
     /// The same hole after a restart: the state ends before the log begins.

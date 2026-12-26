@@ -540,6 +540,9 @@ impl VirtualCluster {
             Inbound::SyncRangeRequest { .. } | Inbound::SyncRangePart { .. } => {
                 unreachable!("the harness sends no range requests")
             }
+            Inbound::SyncStateRequest { .. } | Inbound::SyncStatePart { .. } => {
+                unreachable!("the harness has no typed stores")
+            }
         }
     }
 

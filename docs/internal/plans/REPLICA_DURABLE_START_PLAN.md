@@ -17,7 +17,10 @@ It answers issue 177 of
 [`PERF_AUDIT_2026_12_23_FAILURE_MODES.md`](../misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md)
 and REPL-10 of [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md),
 which asks for "an explicitly durable reset/anchor protocol". Before it, such a
-replica only backed off, warned, and counted in `behind_retention_total`. Paths
+replica only backed off, warned, and counted in `behind_retention_total`. Decision 4, typed
+stores, has been overtaken by
+[`TYPED_STORE_SNAPSHOT_TRANSFER_PLAN.md`](TYPED_STORE_SNAPSHOT_TRANSFER_PLAN.md):
+such a replica now takes over its leader's state. Paths
 are relative to `net/crates/net/src/adapter/net/`. The plan was first written
 from reading the code; where the code turned out to differ, the text has been
 corrected and says so.
@@ -109,7 +112,8 @@ today: backed off and counted.
   have in the leader's range, is not a log that was merely trimmed.
 - `f` is above the local tail. Equal or below is no gap.
 - The replica is not quarantined.
-- Nothing on this node folds the log (see "Typed stores").
+- Nothing on this node folds the log (see "Typed stores"). Since the transfer
+  plan, no store may have a checkpoint of it either.
 - The old generation could be synced.
 
 ### Crash points
@@ -160,7 +164,9 @@ So **a file with a registered reader is not reset**, and an open that finds a
 checkpoint below the start of the log must fail and say so. To recover a typed
 store, a replica needs the leader's state at `f`, not only its log. That is a
 snapshot transfer with a wire change, and a plan of its own. Until then these
-replicas stay stuck and reported. The in-memory `skip_to` has the live half of
+replicas stay stuck and reported. (That plan is built:
+[`TYPED_STORE_SNAPSHOT_TRANSFER_PLAN.md`](TYPED_STORE_SNAPSHOT_TRANSFER_PLAN.md).
+What is said here holds for a plain reset, without the state.) The in-memory `skip_to` has the live half of
 this problem today, which slice 1 fixes first.
 
 Once A and B exist, a replicated typed store could trim below its own checkpoint
@@ -277,4 +283,5 @@ All four were taken as recommended (see "Status").
    away: its log holds nothing, but events set aside are in there too.
 4. **Typed stores on persistent replicas:** leave them stuck and reported until
    there is a snapshot transfer? Recommended: yes, and write that plan only when
-   somebody runs such a replica with retention.
+   somebody runs such a replica with retention. (The user asked for it the same
+   day. It is built, for channels with `Reset`.)

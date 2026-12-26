@@ -31,11 +31,13 @@ use tokio::time::Instant;
 
 use super::file::RedexFile;
 use super::replication::{
-    ChannelId, SyncEvent, SyncNackError, SyncRangePart, SyncRangeRequest, SYNC_RANGE_PART_MAX_BYTES,
+    ChannelId, SyncEvent, SyncNackError, SyncRangePart, SyncRangeRequest, SyncStatePart,
+    SYNC_RANGE_PART_MAX_BYTES,
 };
 use super::replication_catchup::{
     check_join, leader_first_retained, SyncRequestOutcome, CHUNK_MAX_HARD_CEILING_BYTES,
 };
+use super::store_state::{StateSnapshot, MAX_STATE_BYTES};
 use crate::adapter::net::behavior::placement::NodeId;
 
 /// The most stream bytes one request may ask for, and what a replica asks for:
@@ -205,10 +207,47 @@ pub(super) enum Taken {
     Malformed,
 }
 
-/// A replica's pull of the log from one leader.
+/// The state that a [`RangePull`] pulls.
+#[derive(Debug)]
+pub(super) struct StateStream {
+    pub(super) kind: u8,
+    /// What the first part said of it. Every other has to say the same.
+    pub(super) offer: Option<StateOffer>,
+}
+
+/// What every [`SyncStatePart`] says of its snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StateOffer {
+    through_seq: u64,
+    chain_digest: u64,
+    total_len: u64,
+    pub(super) digest: [u8; 32],
+}
+
+/// What a part did to a [`RangePull`] of a state.
+#[derive(Debug)]
+pub(super) enum StateStep {
+    /// As [`RangeStep::Wait`].
+    Wait,
+    /// As [`RangeStep::Gap`].
+    Gap,
+    /// A window is here, and there is more.
+    WindowDone,
+    /// All of it is here. It is not checked yet.
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
+    Whole(StateSnapshot),
+    /// Something no correct leader sends, and what.
+    Malformed(&'static str),
+}
+
+/// A replica's pull of the log from one leader, or of a store's state.
 #[derive(Debug)]
 pub(super) struct RangePull {
     pub(super) leader: NodeId,
+    /// Set if the stream is not the log but a typed store's state.
+    pub(super) state: Option<StateStream>,
+    /// The stream ends here at the latest. Known for a state only.
+    limit: u64,
     /// Echoed by every part, and the same for the whole pull: a late part is
     /// still good, because its bytes cannot have changed.
     pub(super) id: u64,
@@ -263,6 +302,8 @@ impl RangePull {
     ) -> Self {
         Self {
             leader,
+            state: None,
+            limit: u64::MAX,
             id,
             base_seq,
             prefix_digest,
@@ -285,6 +326,75 @@ impl RangePull {
         }
     }
 
+    /// A pull of the state of a store of `kind`, by a replica whose log ends
+    /// at `base_seq`.
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
+    pub(super) fn of_state(leader: NodeId, id: u64, base_seq: u64, kind: u8, now: Instant) -> Self {
+        Self {
+            state: Some(StateStream { kind, offer: None }),
+            limit: MAX_STATE_BYTES,
+            ..Self::new(leader, id, base_seq, None, now)
+        }
+    }
+
+    /// Fold in one part of a state.
+    pub(super) fn accept_state(&mut self, part: SyncStatePart) -> StateStep {
+        let Some(stream) = &mut self.state else {
+            return StateStep::Wait;
+        };
+        let offer = StateOffer {
+            through_seq: part.through_seq,
+            chain_digest: part.chain_digest,
+            total_len: part.total_len,
+            digest: part.digest,
+        };
+        if stream.offer.get_or_insert(offer) != &offer {
+            return StateStep::Malformed("its parts are of different snapshots");
+        }
+        if !(1..=MAX_STATE_BYTES).contains(&offer.total_len) {
+            return StateStep::Malformed("it is empty, or too large");
+        }
+        if offer.through_seq < self.base_seq {
+            return StateStep::Malformed("it ends before the local log does");
+        }
+        if part.reply_end > offer.total_len {
+            return StateStep::Malformed("a part lies outside it");
+        }
+        let kind = stream.kind;
+        self.limit = offer.total_len;
+        self.window_end = self.window_end.min(self.limit);
+        self.end = self.end.min(self.limit);
+        let step = self.accept(SyncRangePart {
+            channel_id: part.channel_id,
+            request_id: part.request_id,
+            since_seq: self.base_seq,
+            offset: part.offset,
+            reply_end: part.reply_end,
+            prev_digest: None,
+            bytes: part.bytes,
+        });
+        match step {
+            RangeStep::Wait => StateStep::Wait,
+            RangeStep::Gap => StateStep::Gap,
+            RangeStep::WindowDone if self.contiguous.len() as u64 == self.limit => {
+                StateStep::Whole(StateSnapshot {
+                    kind,
+                    through_seq: offer.through_seq,
+                    chain_digest: offer.chain_digest,
+                    digest: offer.digest,
+                    bytes: std::mem::take(&mut self.contiguous).freeze(),
+                })
+            }
+            RangeStep::WindowDone if self.contiguous.len() as u64 == self.window_start => {
+                StateStep::Malformed("the leader sends nothing more of it")
+            }
+            RangeStep::WindowDone => {
+                self.next_window();
+                StateStep::WindowDone
+            }
+        }
+    }
+
     /// How many windows to go on with.
     pub(super) fn width(&self) -> usize {
         self.width
@@ -293,7 +403,8 @@ impl RangePull {
     /// Go on with `windows` windows from what is here.
     pub(super) fn open(&mut self, windows: usize) {
         let have = self.contiguous.len() as u64;
-        self.window_end = have + windows as u64 * u64::from(RANGE_WINDOW_BYTES);
+        let end = have + windows as u64 * u64::from(RANGE_WINDOW_BYTES);
+        self.window_end = end.min(self.limit);
         self.end = self.window_end;
         drop(self.ahead.split_off(&self.window_end));
     }
@@ -426,6 +537,17 @@ impl RangePull {
             events.push(SyncEvent { event_seq, payload });
         }
         self.base_seq += events.len() as u64;
+        self.next_window();
+        if events.is_empty() {
+            Taken::Partial
+        } else {
+            self.prev_digest = None;
+            Taken::Events(events)
+        }
+    }
+
+    /// A window is here: move on to the one after it.
+    fn next_window(&mut self) {
         self.ahead.clear();
         self.furthest = 0;
         self.asked.clear();
@@ -435,12 +557,6 @@ impl RangePull {
         }
         self.clean = true;
         self.open(1);
-        if events.is_empty() {
-            Taken::Partial
-        } else {
-            self.prev_digest = None;
-            Taken::Events(events)
-        }
     }
 
     /// Whether the start of an event is already here.

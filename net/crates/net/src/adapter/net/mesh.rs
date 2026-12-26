@@ -44453,8 +44453,10 @@ impl MeshNode {
     ) {
         use super::redex::{
             Inbound, SyncHeartbeat, SyncNack, SyncRangePart, SyncRangeRequest, SyncRequest,
-            SyncResponse, DISPATCH_SYNC_HEARTBEAT, DISPATCH_SYNC_NACK, DISPATCH_SYNC_RANGE_PART,
-            DISPATCH_SYNC_RANGE_REQUEST, DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE,
+            SyncResponse, SyncStatePart, SyncStateRequest, DISPATCH_SYNC_HEARTBEAT,
+            DISPATCH_SYNC_NACK, DISPATCH_SYNC_RANGE_PART, DISPATCH_SYNC_RANGE_REQUEST,
+            DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE, DISPATCH_SYNC_STATE_PART,
+            DISPATCH_SYNC_STATE_REQUEST,
         };
         if payload.len() < 3 {
             return;
@@ -44524,7 +44526,27 @@ impl MeshNode {
                 ),
                 Err(_) => return,
             },
-            // Reserved range `0x26..0x2F` lands here when a future
+            DISPATCH_SYNC_STATE_REQUEST => match SyncStateRequest::from_bytes(payload) {
+                Ok(msg) => (
+                    msg.channel_id,
+                    Inbound::SyncStateRequest {
+                        from: from_node,
+                        msg,
+                    },
+                ),
+                Err(_) => return,
+            },
+            DISPATCH_SYNC_STATE_PART => match SyncStatePart::from_bytes(payload) {
+                Ok(msg) => (
+                    msg.channel_id,
+                    Inbound::SyncStatePart {
+                        from: from_node,
+                        msg: Box::new(msg),
+                    },
+                ),
+                Err(_) => return,
+            },
+            // Reserved range `0x28..0x2F` lands here when a future
             // peer uses a code we haven't taught yet — silently
             // drop per the opaque-forwarding contract from
             // `SUBPROTOCOLS.md`.

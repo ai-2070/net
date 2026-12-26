@@ -50,6 +50,7 @@ pub(super) trait StoredState:
     fn rows(&self) -> usize;
     /// Take the place of `old`: the same view for its watchers, in which any
     /// entry may have changed.
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
     fn take_over(&mut self, old: &mut Self);
     /// The id an event deletes, if it is a deletion.
     fn deleted_id(dispatch: u8, tail: &[u8]) -> Option<u64>;
@@ -128,6 +129,7 @@ impl LogFacts {
     }
 
     /// The state was replaced by one with these, which took `state_bytes`.
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
     fn replace(&self, next_app_seq: u64, deleted: BTreeSet<u64>, state_bytes: u64) {
         self.assigned(next_app_seq);
         *self.deleted.lock() = deleted;
@@ -253,8 +255,9 @@ impl<S: StoredState> Checkpointer<S> {
         self.facts
             .checkpoint_at
             .store(CHECKPOINT_EVERY_BYTES.max(state_bytes), Ordering::Release);
-        // A persistent replica with a store on it does not skip what its leader
-        // has dropped.
+        // A replica whose store needs what its leader has dropped can only take
+        // over the leader's state, if it may and the leader has it. So as not to
+        // need that more often, retention alone trims a replicated log.
         if self.redex_file.config().replication.is_none() {
             self.redex_file.trim_folded_below(last_seq + 1)?;
         }
@@ -380,6 +383,7 @@ impl<S: StoredState> TypedStore for Checkpointer<S> {
 }
 
 /// A leader's state, decoded for `store`.
+#[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
 struct Prepared<'a, S> {
     store: &'a Checkpointer<S>,
     through: u64,
