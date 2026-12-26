@@ -1,0 +1,25 @@
+net/crates/net/sdk/examples/gpu_federation/federation.rs
+  s_77756dea984ca7::t_22734dcf7ffdbe 1052-1056
+net/crates/net/sdk/examples/gpu_federation/processes.rs
+  s_77756dea984ca7::t_22734dcf7ffdbe 28-31,62-64,125-135,166,168-174,188,379-396
+net/crates/net/docs/SENSING.md
+  s_77756dea984ca7::t_0596bf94db0ad2 257-260
+net/crates/net/sdk/tests/org_exact_sensing.rs
+  s_77756dea984ca7::t_fef2cd835a8ef8 765
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "eb262b21ca6af70f688582051f5775b1ef3f8445",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
