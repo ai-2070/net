@@ -58,12 +58,12 @@ use net::adapter::Adapter;
 const STRICT_D: Duration = Duration::from_millis(100);
 const LOOSE_D: Duration = Duration::from_millis(500);
 const TTL: Duration = Duration::from_millis(1500);
-/// The plan's ttl/2 refresh discipline — deliberately NOT faster:
-/// every registration re-sends the cached latest as §4.4
-/// anti-entropy, so an over-eager refresh loop would dominate a
-/// loose watcher's delivery schedule and blur the down-sampling
-/// measurement below.
-const REFRESH: Duration = Duration::from_millis(750);
+/// Later than half the ttl, when a renewal is due, and deliberately so. A
+/// registration that arrives sooner than that is taken for a consumer that
+/// missed an update, and is answered with an extra one. At exactly half, one
+/// slow datagram on a busy machine was enough for that, and the extra update
+/// blurred the down-sampling measurement below.
+const REFRESH: Duration = Duration::from_millis(900);
 
 fn base_config() -> MeshNodeConfig {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
