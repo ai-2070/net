@@ -5,7 +5,6 @@
 //! - Reliable: Per-stream reliability with selective NACKs
 
 use bytes::Bytes;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +15,15 @@ use crate::clock::{Clock, Instant, SystemClock};
 
 use crate::path::{Loss, Path, PathShare};
 use crate::protocol::{EventFrame, NackPayload, PacketFlags, HEADER_SIZE, TAG_SIZE};
+
+// The bookkeeping, apart from clocks and congestion: `proof/README.md` says
+// what is proved of it.
+pub(crate) mod nack;
+mod received;
+mod window;
+
+use received::Received;
+use window::{in_runs, Numbered, Window};
 
 /// One stream's delivery mode **and where it began** — the single
 /// answer the wire's acknowledgement accounting, the consumer's
@@ -659,12 +667,14 @@ struct UnackedPacket {
     backoff: u8,
 }
 
-impl UnackedPacket {
+impl Numbered for UnackedPacket {
     #[inline]
     fn seq(&self) -> u64 {
         self.descriptor.seq
     }
+}
 
+impl UnackedPacket {
     /// Note that the packet is sent again at `now`.
     #[inline]
     fn sent_again(&mut self, now: Instant) {
@@ -751,41 +761,10 @@ impl Acknowledged {
 /// - Session lifecycle events
 /// - Error propagation
 pub struct ReliableStream {
-    /// The next sequence number we haven't yet received. All sequences
-    /// `< next_expected` have been received contiguously. Starts at 0,
-    /// expecting seq 0 as the first packet of the stream.
-    ///
-    /// Use `next_expected()` / `ack_seq()` accessors externally.
-    next_expected: u64,
-    /// Received-range index for out-of-order arrivals above
-    /// `next_expected` (R-2): half-open `[start, end)` runs, ASCENDING
-    /// by start, fully merged (non-overlapping, non-adjacent; every
-    /// start > `next_expected`). Replaces the v1 64-bit SACK bitmap,
-    /// whose fixed horizon turned one lost head packet into a
-    /// 64-packet in-flight ceiling. This is an INDEX, not a payload
-    /// buffer — per H-8, payloads are pushed to consumers in arrival
-    /// order and reassembled by seq — so memory is
-    /// O([`Self::MAX_REORDER_RANGES`]).
-    received_ranges: VecDeque<(u64, u64)>,
-    /// Out-of-order arrivals accepted into the range index (R-2).
-    oo_accepted: u64,
-    /// Set when an arrival opened a hole nobody has reported yet
-    /// (`insert_received`), and taken by
-    /// [`ReliabilityMode::take_gap_opened`]. One report per hole:
-    /// eight arrivals behind one loss produce one NACK, not eight.
-    gap_opened: bool,
-    /// Arrivals rejected past the reorder horizon (R-2).
-    oo_dropped_horizon: u64,
-    /// Arrivals rejected because the range index was at
-    /// [`Self::MAX_REORDER_RANGES`] capacity (R-2).
-    oo_dropped_capacity: u64,
-    /// Newest SACK view received via
-    /// [`ReliabilityMode::on_ack_ranges`], kept (≤ 16 entries, one
-    /// message's worth) for the NACK-vs-SACK contradiction check —
-    /// best-effort observability, last message wins (R-3).
-    last_sacked: Vec<(u64, u64)>,
+    /// What arrived, and what the peer is told of it.
+    received: Received,
     /// NACK-vs-SACK contradictions observed: a NACK named a seq that
-    /// a prior SACK (in `last_sacked`) positively acknowledged.
+    /// a prior SACK (in `window`) positively acknowledged.
     /// Positive ack wins — the packet is already out of the window —
     /// so this only counts (R-3). Best-effort signal, NOT proof of a
     /// hostile peer: the receiver's NACK and SACK for one gap travel
@@ -794,17 +773,10 @@ pub struct ReliableStream {
     /// receiver on a lossy/jittery path trips this too. Treat a
     /// non-zero value as "investigate," not "ban."
     protocol_anomalies: u64,
-    /// Pending unacknowledged packets (bounded)
-    pending: VecDeque<UnackedPacket>,
-    /// Slots of `pending` promised to admitted packets that have not
-    /// registered their descriptors yet. Counted wherever `pending` is
-    /// counted as in flight; `pending.len() + reserved <= max_pending`
-    /// for admitted traffic.
-    reserved: usize,
+    /// The unacknowledged packets, and the slots for more.
+    window: Window<UnackedPacket>,
     /// Retransmit timeout
     rto: Duration,
-    /// Maximum pending packets
-    max_pending: usize,
     /// Maximum retries per packet
     max_retries: u8,
     /// Number of unacknowledged packets evicted from `pending` because
@@ -842,24 +814,6 @@ pub struct ReliableStream {
     /// When [`ReliabilityMode::take_backed_off`] last returned packets;
     /// it returns nothing again until one RTO has passed.
     last_backed_off_resend: Option<Instant>,
-    /// Highest cumulative ack this sender has APPLIED, as an
-    /// exclusive frontier: `Some(f)` means the peer reported having
-    /// contiguously received every sequence below `f`. `None` until
-    /// the first cumulative ack arrives.
-    ///
-    /// An empty `pending` does not mean the window drained by
-    /// acknowledgement — [`Self::get_timed_out`] deletes exhausted
-    /// descriptors, so a give-up empties it too. This is the
-    /// positive half of that distinction: what the receiver actually
-    /// reported. Only CUMULATIVE acks move it; a SACK names
-    /// non-contiguous runs and would make the frontier a lie.
-    ack_frontier: Option<u64>,
-    /// Highest sequence whose descriptor was deleted because its
-    /// retransmits were exhausted (H-3) — the other half of the same
-    /// distinction. `None` until the layer gives up on something.
-    /// Kept beside [`Self::failed`], which is taken-and-cleared by
-    /// the owning node and so cannot answer the question later.
-    abandoned_seq: Option<u64>,
     /// Set by [`ReliabilityMode::abandon_send`]; never cleared.
     send_abandoned: bool,
     /// How many times the RTO is doubled for a new packet (RFC 6298 §5.5 to
@@ -871,7 +825,7 @@ pub struct ReliableStream {
     /// only, each new one started over at 50 ms, was resent before its
     /// acknowledgement could arrive, and the stream never learned the RTT.
     backoff: u8,
-    /// This stream's part of the session's congestion window: what `pending`
+    /// This stream's part of the session's congestion window: what `window`
     /// and the cleared packets have in flight. See
     /// [`ReliabilityMode::join_path`].
     share: PathShare,
@@ -967,7 +921,7 @@ impl ReliableStream {
     /// memory and the per-packet merge cost. 32 disjoint holes in one
     /// window is pathological sustained reordering; the sender's RTO
     /// recovers whatever a reject drops.
-    pub const MAX_REORDER_RANGES: usize = 32;
+    pub const MAX_REORDER_RANGES: usize = received::MAX_RANGES;
 
     /// Cap on the reorder-acceptance horizon in packets (R-2). Equal
     /// to the retransmit-window cap — accepting further ahead than
@@ -1006,18 +960,10 @@ impl ReliableStream {
     /// pre-reservation) — see [`Self::new`].
     pub fn with_settings(rto: Duration, max_pending: usize, max_retries: u8) -> Self {
         Self {
-            next_expected: 0,
-            received_ranges: VecDeque::new(),
-            oo_accepted: 0,
-            gap_opened: false,
-            oo_dropped_horizon: 0,
-            oo_dropped_capacity: 0,
-            last_sacked: Vec::new(),
+            received: Received::new(),
             protocol_anomalies: 0,
-            pending: VecDeque::new(),
-            reserved: 0,
+            window: Window::new(max_pending),
             rto,
-            max_pending,
             max_retries,
             untracked_evictions: 0,
             failed: false,
@@ -1026,29 +972,17 @@ impl ReliableStream {
             recover: None,
             suspects: Vec::new(),
             last_backed_off_resend: None,
-            ack_frontier: None,
-            abandoned_seq: None,
             send_abandoned: false,
             backoff: 0,
             share: PathShare::default(),
         }
     }
 
-    /// Whether `seq` was already reported received — cumulatively, or by
-    /// the newest SACK.
-    fn already_acknowledged(&self, seq: u64) -> bool {
-        self.ack_frontier.is_some_and(|frontier| seq < frontier)
-            || self
-                .last_sacked
-                .iter()
-                .any(|&(start, end)| seq >= start && seq < end)
-    }
-
     /// Keep the descriptor of a packet that was just sent.
     fn track(&mut self, descriptor: Arc<RetransmitDescriptor>, cleared: u32) {
         let bytes = descriptor.wire_bytes();
         self.share.replace(u64::from(cleared), bytes);
-        self.pending.push_back(UnackedPacket {
+        self.window.push(UnackedPacket {
             descriptor,
             sent_at: SystemClock::now(),
             bytes,
@@ -1088,7 +1022,7 @@ impl ReliableStream {
             return;
         }
         let soonest_repair = self.soonest_repair();
-        let sacked = &self.last_sacked;
+        let sacked = self.window.sacked();
         let mut newest_lost = None;
         let mut lost = 0;
         self.suspects.retain(|suspect| {
@@ -1106,13 +1040,6 @@ impl ReliableStream {
         if let Some(sent_at) = newest_lost {
             self.share.cut(Loss::Packet, lost, sent_at, now);
         }
-    }
-
-    /// Packets this stream owns a retransmit slot for: registered and
-    /// unacknowledged, plus admitted and not registered yet.
-    #[inline]
-    fn in_flight(&self) -> usize {
-        self.pending.len() + self.reserved
     }
 
     /// How long a packet that has already been retransmitted
@@ -1161,7 +1088,7 @@ impl ReliableStream {
         if !self.share.has_lost() {
             return out;
         }
-        for (index, unacked) in self.pending.iter_mut().enumerate() {
+        for (index, unacked) in self.window.packets_mut().0.enumerate() {
             if !unacked.lost {
                 continue;
             }
@@ -1246,18 +1173,14 @@ impl ReliableStream {
     /// strictly below this value are contiguously received.
     #[inline]
     pub fn next_expected(&self) -> u64 {
-        self.next_expected
+        self.received.next_expected()
     }
 
     /// Highest contiguously-received sequence number, or `None` if no
     /// packets have been received yet.
     #[inline]
     pub fn last_received_contiguous(&self) -> Option<u64> {
-        if self.next_expected == 0 {
-            None
-        } else {
-            Some(self.next_expected - 1)
-        }
+        self.received.next_expected().checked_sub(1)
     }
 
     /// Get the current ack sequence (highest contiguously-received seq).
@@ -1265,7 +1188,7 @@ impl ReliableStream {
     /// to distinguish "received seq 0" from "received nothing" should use
     /// [`Self::last_received_contiguous`] instead.
     pub fn ack_seq(&self) -> u64 {
-        self.next_expected.saturating_sub(1)
+        self.received.next_expected().saturating_sub(1)
     }
 
     /// The peer's cumulative acknowledgement frontier as this sender
@@ -1277,7 +1200,7 @@ impl ReliableStream {
     /// because exhausted descriptors are deleted.
     #[inline]
     pub fn ack_frontier(&self) -> Option<u64> {
-        self.ack_frontier
+        self.window.ack_frontier()
     }
 
     /// The highest sequence this layer gave up on — deleted from the
@@ -1285,78 +1208,7 @@ impl ReliableStream {
     /// has never given up on anything.
     #[inline]
     pub fn abandoned_seq(&self) -> Option<u64> {
-        self.abandoned_seq
-    }
-
-    /// Check if there are gaps in received sequences.
-    ///
-    /// A gap exists whenever at least one future sequence has been
-    /// received out of order — meaning `next_expected` itself is still
-    /// pending (the implicit gap) plus any interior holes between the
-    /// received ranges.
-    fn has_gaps(&self) -> bool {
-        !self.received_ranges.is_empty()
-    }
-
-    /// Get bitmap of missing sequences after `next_expected` for the
-    /// (unchanged) legacy NACK wire form.
-    ///
-    /// Bit `i` set means sequence `next_expected + 1 + i` is missing.
-    /// Sequence `next_expected` itself is always implicitly missing
-    /// whenever `has_gaps()` returns true (that's what makes the NACK
-    /// meaningful) — `missing_sequences()` on the resulting NACK emits
-    /// `next_expected` first, then the bits of this bitmap.
-    ///
-    /// Post-R-2 this view is DERIVED from the range index and is
-    /// byte-identical to the pre-R-2 bitmap for every state the old
-    /// 64-seq horizon could express. When received runs extend past
-    /// the 64-seq window the mask widens to all ones — every
-    /// unreceived seq inside the window is genuinely missing (there
-    /// is provably later data).
-    fn missing_bitmap(&self) -> u64 {
-        if self.received_ranges.is_empty() {
-            return 0;
-        }
-        // Rebuild the 64-bit received view: bit i = received
-        // (next_expected + 1 + i). Ranges are ascending + merged.
-        let base = self.next_expected + 1;
-        let mut sack: u64 = 0;
-        let mut beyond = false;
-        for &(start, end) in &self.received_ranges {
-            if start >= base + 64 {
-                beyond = true;
-                break; // ascending — every later range is beyond too
-            }
-            if end > base + 64 {
-                beyond = true;
-            }
-            // Every range starts > next_expected, i.e. >= base, so
-            // the clip below cannot underflow.
-            let lo = start.max(base) - base;
-            let hi = end.min(base + 64) - base;
-            let width = hi - lo;
-            if width >= 64 {
-                sack = u64::MAX;
-            } else {
-                sack |= ((1u64 << width) - 1) << lo;
-            }
-        }
-        if sack == 0 {
-            // Every received run lives beyond the 64-seq window: the
-            // whole window is missing.
-            return u64::MAX;
-        }
-        let mask = if beyond {
-            u64::MAX
-        } else {
-            let highest_bit = 63 - sack.leading_zeros();
-            if highest_bit >= 63 {
-                u64::MAX
-            } else {
-                (1u64 << (highest_bit + 1)) - 1
-            }
-        };
-        (!sack) & mask
+        self.window.abandoned_seq()
     }
 
     /// Reorder-acceptance horizon in packets (R-2): how far above
@@ -1369,25 +1221,25 @@ impl ReliableStream {
     /// `StreamState::has_reorder_room`.
     pub fn reorder_horizon(&self) -> u64 {
         let grown = Self::max_pending_for_window(crate::stream::LARGEST_STREAM_WINDOW_BYTES);
-        (self.max_pending.max(grown) as u64).min(Self::MAX_REORDER_PACKETS)
+        (self.window.max_pending().max(grown) as u64).min(Self::MAX_REORDER_PACKETS)
     }
 
     /// Out-of-order arrivals accepted into the range index (R-2).
     #[inline]
     pub fn out_of_order_accepted(&self) -> u64 {
-        self.oo_accepted
+        self.received.accepted()
     }
 
     /// Arrivals rejected past the reorder horizon (R-2).
     #[inline]
     pub fn out_of_order_dropped_horizon(&self) -> u64 {
-        self.oo_dropped_horizon
+        self.received.dropped_horizon()
     }
 
     /// Arrivals rejected at [`Self::MAX_REORDER_RANGES`] capacity.
     #[inline]
     pub fn out_of_order_dropped_capacity(&self) -> u64 {
-        self.oo_dropped_capacity
+        self.received.dropped_capacity()
     }
 
     /// NACK-vs-SACK contradictions observed (R-3). Positive ack wins.
@@ -1405,56 +1257,7 @@ impl ReliableStream {
     /// Current out-of-order range count (index occupancy).
     #[inline]
     pub fn reorder_ranges(&self) -> usize {
-        self.received_ranges.len()
-    }
-
-    /// Insert an out-of-order received `seq` into the range index,
-    /// merging with adjacent neighbors (R-2). Returns `false` for
-    /// duplicates and for inserts rejected at capacity.
-    fn insert_received(&mut self, seq: u64) -> bool {
-        // Index of the first range with start > seq.
-        let idx = self.received_ranges.partition_point(|&(s, _)| s <= seq);
-        // Left neighbor (start <= seq): duplicate or extend-right.
-        if idx > 0 {
-            let (_, left_end) = self.received_ranges[idx - 1];
-            if seq < left_end {
-                return false; // duplicate inside the left range
-            }
-            if seq == left_end {
-                // Extends the left range by one; may bridge to the
-                // right neighbor.
-                self.received_ranges[idx - 1].1 = left_end + 1;
-                if idx < self.received_ranges.len() && self.received_ranges[idx].0 == left_end + 1 {
-                    let (_, right_end) = self.received_ranges[idx];
-                    self.received_ranges[idx - 1].1 = right_end;
-                    self.received_ranges.remove(idx);
-                }
-                self.oo_accepted += 1;
-                return true;
-            }
-        }
-        // Right neighbor (start > seq): extend-left.
-        if idx < self.received_ranges.len() && self.received_ranges[idx].0 == seq + 1 {
-            self.received_ranges[idx].0 = seq;
-            self.oo_accepted += 1;
-            return true;
-        }
-        // Fresh disjoint range — which means this arrival did not
-        // touch anything already indexed, so the sequences between
-        // it and whatever precedes it are a hole nobody has reported
-        // yet. THE gap-opening event, and the one the receiver owes
-        // its sender a NACK for immediately: the cumulative ack it
-        // sends alongside says "I have through N" and cannot say
-        // which sequence above N is missing, so without this the
-        // sender learns nothing actionable until the next NACK tick.
-        if self.received_ranges.len() >= Self::MAX_REORDER_RANGES {
-            self.oo_dropped_capacity += 1;
-            return false;
-        }
-        self.received_ranges.insert(idx, (seq, seq + 1));
-        self.oo_accepted += 1;
-        self.gap_opened = true;
-        true
+        self.received.ranges().len()
     }
 }
 
@@ -1482,11 +1285,9 @@ impl ReliabilityMode for ReliableStream {
         // Admitted traffic never gets here full: it registers into a slot
         // `try_reserve` took. This stays for producers that register
         // without one.
-        if self.in_flight() >= self.max_pending && !self.pending.is_empty() {
-            if let Some(evicted) = self.pending.pop_front() {
-                let lost = if evicted.lost { evicted.bytes } else { 0 };
-                self.share.forget(evicted.bytes, lost);
-            }
+        if let Some(evicted) = self.window.make_room() {
+            let lost = if evicted.lost { evicted.bytes } else { 0 };
+            self.share.forget(evicted.bytes, lost);
             self.untracked_evictions = self.untracked_evictions.saturating_add(1);
             // Rate-limit the warning: the first eviction is the signal,
             // then every 64th, so a stream stuck in sustained overflow
@@ -1497,7 +1298,7 @@ impl ReliabilityMode for ReliableStream {
             if self.untracked_evictions == 1 || self.untracked_evictions.is_multiple_of(64) {
                 tracing::warn!(
                     untracked_evictions = self.untracked_evictions,
-                    max_pending = self.max_pending,
+                    max_pending = self.window.max_pending(),
                     "ReliableStream: retransmit window full; evicted oldest \
                      unacked packet — NACK for that seq can no longer \
                      recover it. Increase max_pending or apply upstream \
@@ -1535,50 +1336,7 @@ impl ReliabilityMode for ReliableStream {
         // everything at or above it is reliable and is NACKed until
         // it arrives. So there is nothing left for this path to
         // guess.
-        //
-        // Anything below next_expected has already been received
-        // contiguously, or was conceded below the boundary; reject
-        // as a duplicate either way.
-        if seq < self.next_expected {
-            return false;
-        }
-        if seq == self.next_expected {
-            // Head advance + collapse (R-2): absorb the range that
-            // just became contiguous, if any. Ranges are merged and
-            // non-adjacent, so at most ONE range can start at the new
-            // head — absorbing it cannot expose another contiguous
-            // range behind it. This is the correctness-critical path
-            // that ends a loss episode: e.g. `next_expected = 10`,
-            // ranges `[(11, 21)]`, receive 10 ⇒ `next_expected = 21`,
-            // ranges empty.
-            self.next_expected += 1;
-            if let Some(&(start, end)) = self.received_ranges.front() {
-                if start == self.next_expected {
-                    self.next_expected = end;
-                    self.received_ranges.pop_front();
-                }
-            }
-            return true;
-        }
-        // seq > next_expected: out-of-order future sequence.
-        //
-        // If the first packet of a stream arrives with seq > 0, this
-        // branch records it without advancing next_expected, so
-        // sequences `[0, seq)` remain flagged as missing — the
-        // receiver requests them via NACK instead of silently
-        // skipping them.
-        //
-        // Budgeted acceptance horizon (R-2): replaces the fixed
-        // 64-seq bitmap cap that turned one lost head packet into a
-        // 64-packet in-flight ceiling — everything further ahead was
-        // dropped on arrival and had to be resent even though it had
-        // already crossed the wire.
-        let offset = seq - self.next_expected;
-        if offset > self.reorder_horizon() {
-            self.oo_dropped_horizon += 1;
-            return false;
-        }
-        self.insert_received(seq)
+        self.received.on_receive(seq, self.reorder_horizon())
     }
 
     #[inline]
@@ -1587,10 +1345,10 @@ impl ReliabilityMode for ReliableStream {
     }
 
     fn build_nack(&self) -> Option<NackPayload> {
-        if self.has_gaps() {
+        if self.received.has_gaps() {
             Some(NackPayload {
-                next_expected: self.next_expected,
-                missing_bitmap: self.missing_bitmap(),
+                next_expected: self.received.next_expected(),
+                missing_bitmap: self.received.missing_bitmap(),
             })
         } else {
             None
@@ -1639,7 +1397,7 @@ impl ReliabilityMode for ReliableStream {
             // R-3 contradiction rule: positive ACK wins. A NACK for a
             // seq a prior SACK already acknowledged is a best-effort
             // anomaly signal — the packet is already gone from
-            // `pending`, so nothing could resend anyway; count it and
+            // the window, so nothing could resend anyway; count it and
             // move on. This is NOT proof of a hostile peer: an honest
             // receiver's NACK and SACK for one gap are separate
             // datagrams that reorder independently, so a stale NACK
@@ -1648,15 +1406,12 @@ impl ReliabilityMode for ReliableStream {
             // build is now consistent (one reliability-lock snapshot
             // in `build_session_control_events`), so what remains is
             // wire reordering, which no receiver can prevent.
-            if self
-                .last_sacked
-                .iter()
-                .any(|&(s, e)| missing_seq >= s && missing_seq < e)
-            {
+            if in_runs(self.window.sacked(), missing_seq) {
                 self.protocol_anomalies = self.protocol_anomalies.saturating_add(1);
                 continue;
             }
-            for unacked in &mut self.pending {
+            let (packets, sacked) = self.window.packets_mut();
+            for unacked in packets {
                 if unacked.seq() != missing_seq {
                     continue;
                 }
@@ -1675,7 +1430,7 @@ impl ReliabilityMode for ReliableStream {
                     unacked.resends_lost += u8::from(was_resent && !new_loss);
                     unacked.lost = true;
                     self.share.lose(unacked.bytes);
-                    let behind = received_above(missing_seq, &self.last_sacked)
+                    let behind = received_above(missing_seq, sacked)
                         .max(shown_received_above(missing_seq, nack));
                     if was_resent || behind >= Self::REORDER_PACKETS {
                         lost += unacked.bytes;
@@ -1722,7 +1477,7 @@ impl ReliabilityMode for ReliableStream {
             return Vec::new();
         }
         let max_retries = self.max_retries;
-        for unacked in self.pending.iter_mut() {
+        for unacked in self.window.packets_mut().0 {
             // In backoff: resent at least once, and not yet given up on.
             if unacked.retries > 0 && unacked.retries < max_retries && !unacked.lost {
                 unacked.lost = true;
@@ -1747,7 +1502,6 @@ impl ReliabilityMode for ReliableStream {
         let mut again = false;
         let mut forgotten = 0;
         let mut gave_up = false;
-        let mut gave_up_seq = None;
 
         // A packet that has timed out AND exhausted its retries is
         // dropped from the window (it can't be recovered) and flags the
@@ -1761,7 +1515,11 @@ impl ReliabilityMode for ReliableStream {
         // keeps its stream.
         //
         // One that is already waiting to be sent again has no timeout.
-        self.pending.retain_mut(|unacked| {
+        // `Window::retain` notes the highest one given up on. That stays beyond
+        // `failed`'s take-and-clear: "the window is empty" and "the window was
+        // acknowledged" are different claims, and this is what tells them apart
+        // afterwards.
+        self.window.retain(&mut |unacked: &mut UnackedPacket| {
             if !unacked.lost
                 && now.duration_since(unacked.sent_at)
                     > Self::retransmit_timeout(rto, unacked.backoff).max(least)
@@ -1778,8 +1536,6 @@ impl ReliabilityMode for ReliableStream {
                 } else {
                     gave_up = true;
                     forgotten += unacked.bytes;
-                    gave_up_seq =
-                        Some(gave_up_seq.map_or(unacked.seq(), |s: u64| s.max(unacked.seq())));
                     false // drop — retransmits exhausted
                 }
             } else {
@@ -1789,13 +1545,6 @@ impl ReliabilityMode for ReliableStream {
         if gave_up {
             self.share.forget(forgotten, 0);
             self.failed = true;
-            // Kept beyond `failed`'s take-and-clear: "the window is
-            // empty" and "the window was acknowledged" are different
-            // claims, and this is what tells them apart afterwards.
-            self.abandoned_seq = match (self.abandoned_seq, gave_up_seq) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
         }
         if let Some(sent_at) = newest_lost {
             let loss = if again { Loss::Again } else { Loss::Packet };
@@ -1814,39 +1563,38 @@ impl ReliabilityMode for ReliableStream {
     }
 
     fn send_failed(&self) -> bool {
-        self.send_abandoned || self.abandoned_seq.is_some()
+        self.send_abandoned || self.window.abandoned_seq().is_some()
     }
 
     fn resume_send(&mut self) {
         // What is still pending was sent before the reset, so the receiver
         // drops it: give its bytes back to the path and forget it.
-        let bytes: u64 = self.pending.drain(..).map(|unacked| unacked.bytes).sum();
+        let bytes = self.window.packets().iter().map(|p| p.bytes).sum();
+        self.window.forget_sent();
         self.share.forget(bytes, 0);
         self.failed = false;
         self.send_abandoned = false;
-        self.abandoned_seq = None;
         self.recover = None;
         self.suspects.clear();
-        self.last_sacked.clear();
         self.last_backed_off_resend = None;
         self.backoff = 0;
     }
 
     #[inline]
     fn take_gap_opened(&mut self) -> bool {
-        std::mem::take(&mut self.gap_opened)
+        self.received.take_gap_opened()
     }
 
     fn ack_frontier(&self) -> Option<u64> {
-        self.ack_frontier
+        self.window.ack_frontier()
     }
 
     fn abandoned_seq(&self) -> Option<u64> {
-        self.abandoned_seq
+        self.window.abandoned_seq()
     }
 
     fn rx_ack_seq(&self) -> u64 {
-        self.next_expected
+        self.received.next_expected()
     }
 
     fn on_ack(&mut self, ack_seq: u64) {
@@ -1865,50 +1613,9 @@ impl ReliabilityMode for ReliableStream {
         // back — same direction `retain` did pre-fix.
         let now = SystemClock::now();
         self.settle_suspects(now, |seq| seq < ack_seq);
-        // The positive receipt, recorded whether or not anything was
-        // still in the window to prune: the receiver reported
-        // contiguous receipt below `ack_seq`. A descriptor registered
-        // AFTER its own ack was applied (mesh.rs awaits the socket
-        // before registering) is the one case where the window
-        // outlives the acknowledgement of its contents, and this
-        // frontier is what still proves the acknowledgement happened.
-        self.ack_frontier = Some(self.ack_frontier.map_or(ack_seq, |f| f.max(ack_seq)));
         let mut said = Acknowledged::default();
-        while let Some(front) = self.pending.front() {
-            if front.seq() >= ack_seq {
-                break;
-            }
-            said.add(front, now);
-            self.pending.pop_front();
-        }
-        // Straggler tail sweep: a concurrent `send_on_stream` can
-        // register a packet whose seq is older than `ack_seq` but
-        // ends up behind a newer packet (mesh.rs awaits the
-        // socket before registering, so two senders can interleave
-        // out-of-order at the tail). These are rare; a bounded
-        // look-ahead handles them without falling back to the full
-        // O(window) scan. STRAGGLER_LOOKAHEAD = 32 covers the
-        // realistic concurrent-sender count comfortably.
-        const STRAGGLER_LOOKAHEAD: usize = 32;
-        let mut idx = 0;
-        while idx < STRAGGLER_LOOKAHEAD && idx < self.pending.len() {
-            if self.pending[idx].seq() < ack_seq {
-                // `remove(idx)` is O(min(idx, len - idx)) — at most
-                // STRAGGLER_LOOKAHEAD = 32 element shifts, bounded
-                // and independent of total window size.
-                let Some(u) = self.pending.remove(idx) else {
-                    // Unreachable: `idx < self.pending.len()` is
-                    // verified by the while guard. Bail rather
-                    // than panic if it ever ceases to hold.
-                    break;
-                };
-                said.add(&u, now);
-                // Don't bump `idx` — the slot now holds what was
-                // at `idx + 1`.
-            } else {
-                idx += 1;
-            }
-        }
+        self.window
+            .acknowledge_below(ack_seq, &mut |packet: &UnackedPacket| said.add(packet, now));
         self.learn_from(said);
         // Fast recovery (T-1): a cumulative ack past the recover point
         // means the loss episode is repaired — leave recovery so the
@@ -1927,11 +1634,6 @@ impl ReliabilityMode for ReliableStream {
         }
         // Remember the newest SACK view for the NACK contradiction
         // check (best-effort; last message wins, ≤ MAX_ACK_RANGES).
-        // Reuse the existing buffer instead of allocating a fresh Vec
-        // per SACK: on a loss episode these arrive at up to the drain
-        // cadence (~1 kHz) plus the 25 ms tick, and the capacity is
-        // bounded at MAX_ACK_RANGES, so `clear` + `extend_from_slice`
-        // is steady-state allocation-free (review SACKSCAN/H7).
         //
         // Note on the full-`retain` cost (review SACKSCAN/H1): a
         // deliberate short-circuit for a repeated-identical SACK is NOT
@@ -1942,8 +1644,7 @@ impl ReliabilityMode for ReliableStream {
         // (see the `on_ack` straggler sweep) in `pending` for a
         // spurious later retransmit — trading the feature's core
         // no-RTO-flood guarantee for a scan that is no longer hot.
-        self.last_sacked.clear();
-        self.last_sacked.extend_from_slice(ranges);
+        self.window.set_sacked(ranges);
         // Remove SACKed packets outright — no mark-and-skip. A
         // positive SACK means the receiver HAS them: they leave
         // in-flight accounting and must never be retransmit-eligible
@@ -1951,21 +1652,13 @@ impl ReliabilityMode for ReliableStream {
         // loss the window holds ONLY the genuinely missing packets,
         // so `get_timed_out` resends O(lost), not O(window).
         let now = SystemClock::now();
-        self.settle_suspects(now, |seq| ranges.iter().any(|&(s, e)| seq >= s && seq < e));
+        self.settle_suspects(now, |seq| in_runs(ranges, seq));
         let mut said = Acknowledged::default();
-        self.pending.retain(|unacked| {
-            let seq = unacked.seq();
-            let inside = ranges.iter().any(|&(s, e)| seq >= s && seq < e);
-            if inside {
-                // Karn: only never-retransmitted packets sample RTT.
-                // Front-to-back walk ⇒ the newest such packet's
-                // sample wins (same convention as `on_ack`).
-                said.add(unacked, now);
-                false
-            } else {
-                true
-            }
-        });
+        // Karn: only never-retransmitted packets sample RTT.
+        // Front-to-back walk ⇒ the newest such packet's
+        // sample wins (same convention as `on_ack`).
+        self.window
+            .acknowledge_sacked(&mut |packet: &UnackedPacket| said.add(packet, now));
         self.learn_from(said);
         // `recover` is intentionally NOT cleared by ranges — only a
         // cumulative ack past the recover point ends a loss episode
@@ -1973,32 +1666,24 @@ impl ReliabilityMode for ReliableStream {
     }
 
     fn build_ack_ranges(&self, max_ranges: usize) -> Vec<(u64, u64)> {
-        // Newest-first (descending by end): truncation under the cap
-        // drops the OLDEST ranges — the ones the next cumulative
-        // advance covers first (R-1 wire order).
-        self.received_ranges
-            .iter()
-            .rev()
-            .take(max_ranges)
-            .copied()
-            .collect()
+        self.received.newest_ranges(max_ranges)
     }
 
     #[inline]
     fn retransmit_headroom(&self) -> Option<usize> {
-        Some(self.max_pending.saturating_sub(self.in_flight()))
+        Some(self.window.headroom())
     }
 
     fn grow_retransmit_window(&mut self, max_pending: usize) {
-        self.max_pending = self.max_pending.max(max_pending);
+        self.window.grow(max_pending);
     }
 
     fn try_reserve(&mut self, positions: usize) -> ReserveOutcome {
-        if self.in_flight() + positions > self.max_pending {
-            return ReserveOutcome::DescriptorsFull;
+        if self.window.try_reserve(positions) {
+            ReserveOutcome::Reserved
+        } else {
+            ReserveOutcome::DescriptorsFull
         }
-        self.reserved += positions;
-        ReserveOutcome::Reserved
     }
 
     fn try_clear(&mut self, bytes: u32) -> bool {
@@ -2010,13 +1695,16 @@ impl ReliabilityMode for ReliableStream {
     }
 
     fn register_reserved(&mut self, descriptor: Arc<RetransmitDescriptor>, cleared: u32) {
-        debug_assert!(self.reserved > 0, "registering a slot nobody reserved");
-        self.reserved = self.reserved.saturating_sub(1);
+        debug_assert!(
+            self.window.reserved() > 0,
+            "registering a slot nobody reserved"
+        );
+        self.window.release(1);
         // The ack can beat the registration: the sender commits after the
         // transport accepted the packet, and a fast peer's ack may already
         // have been applied. A descriptor kept for an acknowledged packet
         // would only be retransmitted spuriously.
-        if self.already_acknowledged(descriptor.seq) {
+        if self.window.already_acknowledged(descriptor.seq) {
             self.release_cleared(cleared);
             return;
         }
@@ -2025,25 +1713,26 @@ impl ReliabilityMode for ReliableStream {
 
     fn release_reserved(&mut self, positions: usize) {
         debug_assert!(
-            self.reserved >= positions,
+            self.window.reserved() >= positions,
             "releasing more than was reserved"
         );
-        self.reserved = self.reserved.saturating_sub(positions);
+        self.window.release(positions);
     }
 
     #[inline]
     fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.window.packets().is_empty()
     }
 
     #[inline]
     fn has_outstanding(&self) -> bool {
-        self.in_flight() > 0
+        self.window.in_flight() > 0
     }
 
     #[cfg(test)]
     fn get_timed_out_for_test(&self) -> Vec<Arc<RetransmitDescriptor>> {
-        self.pending
+        self.window
+            .packets()
             .iter()
             .map(|u| Arc::clone(&u.descriptor))
             .collect()
@@ -2055,15 +1744,14 @@ impl ReliabilityMode for ReliableStream {
     /// has not been handed on in order.
     #[inline]
     fn rx_accepted_undelivered(&self) -> bool {
-        self.has_gaps()
+        self.received.has_gaps()
     }
 
     /// Only the receive half: `pending`, the RTO estimator and
     /// the give-up flag all describe what WE sent, and the peer's
     /// reset says nothing about that.
     fn reset_rx(&mut self) {
-        self.next_expected = 0;
-        self.received_ranges.clear();
+        self.received.resume_at(0);
     }
 
     /// `next_expected` already IS the contiguous frontier: the
@@ -2071,37 +1759,15 @@ impl ReliabilityMode for ReliableStream {
     /// sequence this mode cannot prove arrived is exactly it.
     #[inline]
     fn rx_resume_point(&self) -> Option<u64> {
-        Some(self.next_expected)
+        Some(self.received.next_expected())
     }
 
     fn resume_rx_at(&mut self, next_expected: u64) {
-        self.next_expected = next_expected;
-        self.received_ranges.clear();
+        self.received.resume_at(next_expected);
     }
 
     fn concede_rx_below(&mut self, boundary: u64) -> bool {
-        if boundary <= self.next_expected {
-            return false;
-        }
-        self.next_expected = boundary;
-        // Everything the index still holds below the new boundary
-        // is inside conceded territory; a range straddling it keeps
-        // only its upper half, and one that becomes contiguous with
-        // the boundary is absorbed. Ranges are ascending and merged,
-        // so this walk stops at the first range that survives whole.
-        while let Some(&(start, end)) = self.received_ranges.front() {
-            if end <= self.next_expected {
-                self.received_ranges.pop_front();
-                continue;
-            }
-            if start <= self.next_expected {
-                self.next_expected = end;
-                self.received_ranges.pop_front();
-                continue;
-            }
-            break;
-        }
-        true
+        self.received.concede_below(boundary)
     }
 
     #[inline]
@@ -2113,9 +1779,9 @@ impl ReliabilityMode for ReliableStream {
 impl std::fmt::Debug for ReliableStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReliableStream")
-            .field("next_expected", &self.next_expected)
-            .field("received_ranges", &self.received_ranges)
-            .field("pending_count", &self.pending.len())
+            .field("next_expected", &self.received.next_expected())
+            .field("received_ranges", self.received.ranges())
+            .field("pending_count", &self.window.packets().len())
             .field("rto_ms", &self.rto.as_millis())
             .finish()
     }
@@ -2300,7 +1966,8 @@ mod tests {
         let resent: Vec<u64> = s.take_backed_off().iter().map(|d| d.seq).collect();
         assert_eq!(resent, vec![0, 1, 2], "only the backed-off packets");
         assert!(
-            s.pending
+            s.window
+                .packets()
                 .iter()
                 .filter(|u| u.seq() < 3)
                 .all(|u| u.retries == 1),
@@ -2576,7 +2243,7 @@ mod tests {
         assert_eq!(window(&s), crate::path::LEAST_WINDOW_BYTES);
         assert_eq!(resent[0].seq, 4);
         assert_eq!(resent.len(), 2);
-        assert!(s.pending.iter().all(|u| u.retries <= 2));
+        assert!(s.window.packets().iter().all(|u| u.retries <= 2));
     }
 
     /// A carrier that repairs its own losses is only ever late, so its
@@ -2689,7 +2356,10 @@ mod tests {
             (0..10).for_each(|seq| s.on_send(descriptor(seq, Bytes::from_static(b"x"))));
             // The path is long: what is acknowledged now was sent a while ago.
             let round_trip = Duration::from_secs(8);
-            s.pending.iter_mut().for_each(|p| p.sent_at -= round_trip);
+            s.window
+                .packets_mut()
+                .0
+                .for_each(|p| p.sent_at -= round_trip);
             s.share.path().set_least_round_trip(round_trip);
             s
         };
@@ -2759,7 +2429,7 @@ mod tests {
 
         s.on_ack(19);
         for attempt in 1..=3 {
-            let pause = ReliableStream::retransmit_timeout(rto, s.pending[0].backoff);
+            let pause = ReliableStream::retransmit_timeout(rto, s.window.packets()[0].backoff);
             std::thread::sleep(pause + Duration::from_millis(5));
             assert_eq!(s.get_timed_out().len(), 1, "timeout {attempt} tries again");
             assert!(!s.take_failed());
@@ -2803,7 +2473,7 @@ mod tests {
         for _ in 0..ReliableStream::MAX_REPORTED_RESENDS {
             std::thread::sleep(rto);
             assert_eq!(s.on_nack(&nack).len(), 1);
-            assert_eq!(s.pending[3].retries, 0, "the peer is there");
+            assert_eq!(s.window.packets()[3].retries, 0, "the peer is there");
         }
         std::thread::sleep(rto);
         assert!(s.on_nack(&nack).is_empty(), "left to the timeout");
@@ -2937,11 +2607,11 @@ mod tests {
         for i in 0..10u64 {
             mode.on_send(descriptor(i, Bytes::from(format!("p{i}"))));
         }
-        assert_eq!(mode.pending.len(), 10);
+        assert_eq!(mode.window.packets().len(), 10);
         // Ack through seq 6 (exclusive); seqs 0..=5 should be gone.
         mode.on_ack(6);
-        assert_eq!(mode.pending.len(), 4);
-        let remaining_seqs: Vec<u64> = mode.pending.iter().map(|u| u.seq()).collect();
+        assert_eq!(mode.window.packets().len(), 4);
+        let remaining_seqs: Vec<u64> = mode.window.packets().iter().map(|u| u.seq()).collect();
         assert_eq!(remaining_seqs, vec![6, 7, 8, 9]);
     }
 
@@ -2963,13 +2633,13 @@ mod tests {
         mode.on_send(descriptor(7, Bytes::from_static(b"p7")));
         mode.on_send(descriptor(5, Bytes::from_static(b"p5"))); // straggler
         mode.on_send(descriptor(6, Bytes::from_static(b"p6")));
-        assert_eq!(mode.pending.len(), 8);
+        assert_eq!(mode.window.packets().len(), 8);
         // Ack through seq 6 (exclusive). Front drains 0..=4
         // (5 entries). Then the deque holds [7, 5, 6]; the straggler
         // sweep should pick up seq 5 (and seq 6 if its seq < ack_seq;
         // here 6 < 6 is false, so it stays).
         mode.on_ack(6);
-        let remaining_seqs: Vec<u64> = mode.pending.iter().map(|u| u.seq()).collect();
+        let remaining_seqs: Vec<u64> = mode.window.packets().iter().map(|u| u.seq()).collect();
         assert_eq!(remaining_seqs, vec![7, 6]);
     }
 
@@ -2994,14 +2664,14 @@ mod tests {
             mode.on_send(descriptor(i, Bytes::from(format!("p{i}"))));
         }
         mode.on_send(descriptor(0, Bytes::from_static(b"straggler")));
-        assert_eq!(mode.pending.len(), 41);
+        assert_eq!(mode.window.packets().len(), 41);
 
         // ACK covering only the straggler (ack_seq = 1 → seq 0 is
         // acked). Front is seq 1 (>= 1, no pop); the sweep stops at
         // index 31; seq 0 sits at index 40 — missed, still pending.
         mode.on_ack(1);
         assert_eq!(
-            mode.pending.len(),
+            mode.window.packets().len(),
             41,
             "straggler beyond the look-ahead is expected to survive this ACK"
         );
@@ -3011,9 +2681,13 @@ mod tests {
         // look-ahead — and the sweep collects it.
         mode.on_ack(41);
         assert!(
-            mode.pending.is_empty(),
+            mode.window.packets().is_empty(),
             "straggler must be swept once the packets ahead of it drain: {:?}",
-            mode.pending.iter().map(|u| u.seq()).collect::<Vec<_>>()
+            mode.window
+                .packets()
+                .iter()
+                .map(|u| u.seq())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -3044,7 +2718,11 @@ mod tests {
         // (>= 1, no pop), the sweep stops at index 31 — seq 0 stays
         // pending even though the peer has it.
         s.on_ack(1);
-        assert_eq!(s.pending.len(), 41, "straggler stranded past the sweep");
+        assert_eq!(
+            s.window.packets().len(),
+            41,
+            "straggler stranded past the sweep"
+        );
 
         // RTO elapses: the stranded-but-acked straggler is among the
         // retransmits (the bounded cost the look-ahead trades for
@@ -3066,9 +2744,13 @@ mod tests {
         // the acked straggler cannot survive a covering ack.
         s.on_ack(41);
         assert!(
-            s.pending.is_empty(),
+            s.window.packets().is_empty(),
             "covering cumulative ack reclaims the straggler: {:?}",
-            s.pending.iter().map(|u| u.seq()).collect::<Vec<_>>()
+            s.window
+                .packets()
+                .iter()
+                .map(|u| u.seq())
+                .collect::<Vec<_>>()
         );
         assert!(!s.take_failed(), "stream healthy after recovery");
     }
@@ -3389,14 +3071,14 @@ mod tests {
 
         // Should still have exactly max_pending packets tracked
         assert_eq!(
-            mode.pending.len(),
+            mode.window.packets().len(),
             4,
             "pending queue should be at max_pending"
         );
 
         // The oldest packets (0, 1) should have been evicted;
         // the newest (2, 3, 4, 5) should be retained.
-        let seqs: Vec<u64> = mode.pending.iter().map(|p| p.seq()).collect();
+        let seqs: Vec<u64> = mode.window.packets().iter().map(|p| p.seq()).collect();
         assert_eq!(
             seqs,
             vec![2, 3, 4, 5],
@@ -3809,7 +3491,7 @@ mod tests {
         // Receiver has 1..1000, missing only 0.
         s.on_ack_ranges(0, &[(1, 1000)]);
         assert_eq!(
-            s.pending.len(),
+            s.window.packets().len(),
             1,
             "only the genuinely missing head stays tracked"
         );
@@ -3834,15 +3516,15 @@ mod tests {
             s.on_send(descriptor(seq, Bytes::from_static(b"x")));
         }
         s.on_ack_ranges(0, &[(1, 1000)]);
-        let pending_after_first = s.pending.len();
+        let pending_after_first = s.window.packets().len();
         let window_after_first = s.share.path().window();
         assert_eq!(pending_after_first, 1, "only the missing head remains");
-        assert_eq!(s.last_sacked, vec![(1, 1000)]);
+        assert_eq!(s.window.sacked(), vec![(1, 1000)]);
 
         // Same SACK again: no change to either window.
         s.on_ack_ranges(0, &[(1, 1000)]);
         assert_eq!(
-            s.pending.len(),
+            s.window.packets().len(),
             pending_after_first,
             "repeated identical SACK removes nothing new"
         );
@@ -3851,7 +3533,11 @@ mod tests {
             window_after_first,
             "repeated identical SACK must not grow the congestion window again"
         );
-        assert_eq!(s.last_sacked, vec![(1, 1000)], "last_sacked stays correct");
+        assert_eq!(
+            s.window.sacked(),
+            vec![(1, 1000)],
+            "last_sacked stays correct"
+        );
     }
 
     /// Review NACKMAX: a >64-deep out-of-order arrival is accepted under

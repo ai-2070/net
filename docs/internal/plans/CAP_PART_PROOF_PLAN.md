@@ -88,6 +88,12 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
    proved with it. Proved by: `cargo nocap check`, 33 theorems, and 81 broken versions. Old and new
    emitter gave the same results on 8,000 random traces (880,046 calls).
 
+8. **Reliable streams**, a fifth pull request, 2026-12-26: the bookkeeping of `ReliableStream`, moved without
+   its clocks and congestion window to `reliability/{received,window,nack}.rs`. What is acknowledged has
+   arrived or was waived, a NACK names what is missing, and no packet leaves the retransmit window without
+   a stated reason. Proved by: `cargo nocap check`, 37 theorems, and 108 broken versions. Old and new
+   streams gave the same results on 3,000 random runs of 500 steps.
+
 ## Risks
 
 - **A change to `cap_part` breaks the proof and its author does not know Verus.** `wire/proof/README.md`

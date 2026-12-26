@@ -91,6 +91,33 @@ removals-expire-at-once|receiver|/state.removed_unheld.retain(/,/);/s/u64::from(
 queue-keeps-partial|receiver|s/^            forget_partial(queue, id);/            {}/
 stays-removed-after-expiry|removal|s/ &&& outlasts(states, calls@, s, k, v)$//
 stays-removed-when-forgotten|removal|s/&&& final(rx).streams@.s..complete || .*is None$/\&\&\& true/
+rx-gap-acknowledged|received|s/if start == self.next_expected {/if true {/
+rx-gap-waived|received|s/if start <= self.next_expected {/if start <= self.next_expected + 1 {/
+rx-repeat-accepted|received|s/if seq < left_end {/if false {/
+rx-ranges-not-merged|received|s/if seq == left_end {/if false {/
+rx-ranges-without-bound|received|s/if self.ranges.len() >= MAX_RANGES {/if false {/
+rx-ranges-oldest-first|received|s/self.ranges.len() - 1 - out.len()/out.len()/
+rx-next-one-refused|received|s/if seq == self.next_expected {/if false {/
+nack-names-received|received|s/^        (!sack) & mask$/        mask/
+nack-names-what-is-to-come|received|s/let mask = if beyond {/let mask = if true {/
+nack-gap-not-named|received|s/^                beyond = true;$/                beyond = false;/
+missing-off-by-one|nack|s/^                .saturating_add(1)$/                .saturating_add(0)/
+missing-without-the-first|nack|s|return Some(self.next_expected);|return Some(self.bits);|
+missing-named-twice|nack|s/self.bits &= self.bits - 1;/self.bits \&= self.bits;/
+tx-ack-takes-the-next|window|s/if front.seq() >= ack_seq {/if front.seq() > ack_seq {/
+tx-straggler-not-acknowledged|window|s/if self.pending\[idx\].seq() < ack_seq {/if self.pending[idx].seq() <= ack_seq {/
+tx-range-one-too-long|window|s/if seq >= start \&\& seq < end {/if seq >= start \&\& seq <= end {/
+tx-gives-up-silently|window|s/_ => Some(seq),/_ => None,/
+tx-reservation-not-counted|window|s/self.reserved += positions;/{}/
+tx-reserved-over-the-limit|window|s/if self.in_flight() + positions > self.max_pending {/if self.pending.len() + positions > self.max_pending {/
+tx-releases-all|window|s/self.reserved.saturating_sub(positions)/0/
+tx-evicts-with-room|window|s/if self.in_flight() >= self.max_pending {/if true {/
+theorem-nothing-waived|reliable_received|s/Event::Waived(b) => n < b || known/Event::Waived(b) => known/
+theorem-fewer-ranges|reliable_received|s/<= r.held <= 32$/<= r.held <= 31/
+theorem-names-more|reliable_nack|s/next < n <= next + 64 \&\&/next < n <= next + 63 \&\&/
+theorem-never-evicts|reliable_window|s/calls\[j\] is Resume || log\[j\].evicted == Some(n)/calls[j] is Resume/
+theorem-never-gives-up|reliable_window|s/==> r.0.tracks(n) || no_less(r.0.given_up(), Some(n))$/==> r.0.tracks(n)/
+theorem-limit-never-passed|reliable_window|s/r.0.taken() <= r.0.limit() + 1,/r.0.taken() <= r.0.limit(),/
 LIST
 }
 
@@ -104,7 +131,8 @@ run() {
     rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/proof"
     cp -r "$wire/src" "$dir/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
     case $file in
-      fencing | removal | codec | replay | replay_packet) file=$dir/proof/src/$file.rs ;;
+      fencing | removal | codec | replay | replay_packet | reliable_*) file=$dir/proof/src/$file.rs ;;
+      received | nack | window) file=$dir/src/reliability/$file.rs ;;
       route_hop | crypto) file=$dir/src/$file.rs ;;
       emission) file=$dir/proof/src/emit.rs ;;
       *) file=$dir/src/cap_part/$file.rs ;;
