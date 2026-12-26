@@ -294,6 +294,53 @@ async fn duplex_interleaves_send_and_recv() {
     assert_eq!(collected[5], "total:5");
 }
 
+/// Items larger than one packet, up to the limit, arrive whole and in order
+/// among small ones, both ways. One over the limit is refused, and the call
+/// goes on.
+#[tokio::test]
+async fn duplex_items_of_any_size_up_to_the_limit_arrive() {
+    use net::adapter::net::cortex::MAX_RPC_BODY_LEN;
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_duplex("large", Arc::new(EchoDuplexHandler))
+        .expect("serve_rpc_duplex");
+    let item = |size: usize| -> Bytes { (0..size).map(|i| (i % 251) as u8).collect() };
+    // The first rides in the opening request.
+    let sizes = [22_000, 3, 8_100, 8_200, MAX_RPC_BODY_LEN - 5, 0, 300_000];
+    let (mut sink, mut stream) = caller
+        .call_duplex(server.node_id(), "large", CallOptions::default())
+        .await
+        .expect("call_duplex")
+        .into_split();
+    let sender = tokio::spawn(async move {
+        for size in sizes {
+            sink.send(item(size)).await.expect("send");
+        }
+        let refused = sink.send(item(MAX_RPC_BODY_LEN + 1)).await;
+        assert!(
+            matches!(refused, Err(RpcError::Codec { .. })),
+            "{refused:?}"
+        );
+        sink.send(item(9_000)).await.expect("the call goes on");
+        sink.finish_sending().await.expect("finish_sending");
+    });
+    for size in sizes.into_iter().chain([9_000]) {
+        let echo = tokio::time::timeout(Duration::from_secs(30), stream.next())
+            .await
+            .expect("in time")
+            .expect("an echo")
+            .expect("Ok chunk");
+        assert_eq!(&echo[..5], b"echo:");
+        assert!(echo[5..] == item(size), "{size} bytes come back as sent");
+    }
+    let total = stream.next().await.expect("summary").expect("Ok chunk");
+    assert_eq!(total, format!("total:{}", sizes.len() + 1));
+    assert!(stream.next().await.is_none());
+    sender.await.unwrap();
+}
+
 /// 2/5 — `finish_sending` closes the upload but keeps the
 /// response stream alive. Server emits N=3 responses BEFORE the
 /// caller finishes sending; caller calls finish_sending without
@@ -881,8 +928,8 @@ async fn rpc03_a_failed_first_duplex_send_keeps_its_credit() {
         .await
         .expect("call_duplex");
 
-    // Larger than any single packet: refused before anything is published.
-    call.send(Bytes::from(vec![0u8; 1 << 20]))
+    // Over the item limit: refused before anything is published.
+    call.send(Bytes::from(vec![0u8; (4 << 20) + 1]))
         .await
         .expect_err("an oversized publish is refused");
     tokio::time::timeout(

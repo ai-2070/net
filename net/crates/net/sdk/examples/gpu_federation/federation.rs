@@ -89,9 +89,9 @@ pub struct InferRequest {
     pub body: Option<String>,
 }
 
-/// Bytes of JSON per item, in both directions. An item has to fit in one packet
-/// of 8 KB, the first with its proof, and JSON inside JSON can double in size.
-pub const PIECE_BYTES: usize = 3_000;
+/// Bytes of JSON per item, in both directions. An item may have 4 MiB, a body
+/// more, and JSON inside JSON can double in size.
+pub const PIECE_BYTES: usize = 1024 * 1024;
 /// The longest body a site takes.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -159,7 +159,7 @@ pub enum InferEvent {
     /// The next tokens.
     Tokens { count: u32 },
     /// The next piece of a real server's answer, as the JSON it sent.
-    /// `more`: the rest of it follows, since an item has to fit in one packet.
+    /// `more`: the rest of it follows ([`PIECE_BYTES`]).
     Chunk {
         site: String,
         data: String,

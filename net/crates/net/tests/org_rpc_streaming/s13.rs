@@ -145,6 +145,7 @@ pub(crate) fn inbound(
     payload: Bytes,
 ) -> RpcInboundEvent {
     RpcInboundEvent {
+        held: None,
         session_id,
         channel_hash: 0,
         origin_hash: origin,

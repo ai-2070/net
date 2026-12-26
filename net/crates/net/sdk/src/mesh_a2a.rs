@@ -191,11 +191,10 @@ const CANCELLED_BEFORE_LAUNCH: &str = "cancelled by the requester before the tas
 /// The largest reply body — or request body — that can actually cross
 /// the A2A wire, in bytes.
 ///
-/// One nRPC frame rides one mesh packet: the per-packet payload budget
-/// is [`MAX_PAYLOAD_SIZE`] (itself `MAX_PACKET_SIZE - HEADER_SIZE -
-/// TAG_SIZE`), and a frame that does not fit is **never delivered and
-/// never refused** — it simply disappears, which a caller cannot
-/// distinguish from a peer that never answers. Less
+/// A2A keeps each of its bodies to one mesh packet, although nRPC itself
+/// carries up to 4 MiB: the per-packet payload budget is
+/// [`MAX_PAYLOAD_SIZE`] (itself `MAX_PACKET_SIZE - HEADER_SIZE -
+/// TAG_SIZE`). Less
 /// `A2A_FRAMING_RESERVE` for everything that shares the packet with
 /// the body, this is what is left.
 ///

@@ -25,8 +25,15 @@ use tokio::sync::Notify;
 use super::super::redex::{RedexError, RedexEvent, RedexFold};
 use super::meta::{EventMeta, EVENT_META_SIZE};
 
+#[path = "rpc_fragments.rs"]
+pub(crate) mod fragments;
 #[path = "rpc_large_response.rs"]
 pub(crate) mod large_response;
+
+pub use fragments::HeldBytes;
+/// Dispatch code of a piece of an nRPC frame that is larger than one packet.
+/// The frame may be any of the others; see [`net_wire::rpc_fragment`].
+pub use net_wire::rpc_fragment::DISPATCH_RPC_FRAGMENT;
 
 // ============================================================================
 // `EventMeta::dispatch` byte assignments for nRPC.
@@ -198,6 +205,7 @@ pub fn is_rpc_dispatch_frame(event_type: u8) -> bool {
             | DISPATCH_RPC_STREAM_GRANT
             | DISPATCH_RPC_REQUEST_CHUNK
             | DISPATCH_RPC_REQUEST_GRANT
+            | DISPATCH_RPC_FRAGMENT
     )
 }
 
@@ -291,8 +299,7 @@ pub const FLAG_RPC_CLIENT_STREAMING_REQUEST: u16 = 1 << 4;
 /// Bidi streaming plan (Phase A).
 pub const FLAG_RPC_REQUEST_END: u16 = 1 << 5;
 
-// Bit 6 opts unary callers into bounded response fragmentation (see
-// `large_response`). Bits `7..=15` reserved; producers MUST write zero, consumers MUST
+// Bits `6..=15` reserved (6 once asked for large responses); producers MUST write zero, consumers MUST
 // ignore unknown bits (forward-compat with future flags).
 
 // ============================================================================
@@ -442,9 +449,9 @@ pub const MAX_RPC_HEADER_NAME_LEN: usize = 64;
 /// Maximum length of a single header value (bytes).
 pub const MAX_RPC_HEADER_VALUE_LEN: usize = 4096;
 
-/// Maximum length of a request or response body. Larger payloads
-/// must use streaming responses (Phase 3) or chunk at the
-/// application layer. Comparable to gRPC's default `max_message_size`
+/// Maximum length of a request, response or stream item body. One that
+/// does not fit a packet is cut and put together again below the RPC API
+/// (`net_wire::rpc_fragment`). Comparable to gRPC's default `max_message_size`
 /// of 4 MiB; tuned downward to match RedEX's
 /// `MAX_REDEX_HEAP_PAYLOAD` ceiling.
 pub const MAX_RPC_BODY_LEN: usize = 4 * 1024 * 1024;
@@ -1064,16 +1071,6 @@ pub(crate) fn request_names_header(payload: &[u8], name: &str) -> bool {
     names().unwrap_or(true)
 }
 
-/// [`request_names_header`] for an encoded [`RpcResponsePayload`], except that
-/// one too malformed to walk names nothing.
-pub(crate) fn response_names_header(payload: &[u8], name: &str) -> bool {
-    // status (u16)
-    let headers = payload.get(2..);
-    headers
-        .and_then(|headers| headers_name(headers, name))
-        .unwrap_or(false)
-}
-
 /// Whether the header section at the front of `section` names `name`. `None`
 /// when it ends before answering.
 fn headers_name(section: &[u8], name: &str) -> Option<bool> {
@@ -1261,6 +1258,9 @@ pub struct RpcInboundEvent {
     /// start with a 24-byte `EventMeta` followed by the
     /// `RpcRequestPayload` / `RpcResponsePayload` encoding.
     pub payload: bytes::Bytes,
+    /// What `payload` is charged to while it is in use, when it was larger
+    /// than one packet. `None` for every other frame.
+    pub held: Option<HeldBytes>,
 }
 
 /// Type-erased callback fired by the mesh's inbound dispatch
@@ -1814,6 +1814,8 @@ pub struct RpcServerFold {
     /// handed to the emitter with the response. `0` on
     /// test/loopback paths, like `from_node`.
     session_id: u64,
+    /// [`RpcInboundEvent::held`] of the frame being applied.
+    held: Option<HeldBytes>,
     /// (from_node, receiving_session_id, caller_origin, call_id) →
     /// cancellation token for the in-flight handler. `from_node` is the
     /// AEAD-authenticated last-hop session peer (AV-1 item 1): binding
@@ -1868,6 +1870,7 @@ impl RpcServerFold {
             emit,
             large_emit: None,
             session_id: 0,
+            held: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             early_cancels: HashMap::new(),
             metrics: None,
@@ -1991,7 +1994,10 @@ impl RpcServerFold {
     /// item 1).
     pub fn apply_inbound(&mut self, ev: &RpcInboundEvent) -> Result<(), RedexError> {
         self.session_id = ev.session_id;
-        self.apply_frame(ev.from_node, &ev.payload, None)
+        self.held = ev.held.clone();
+        let applied = self.apply_frame(ev.from_node, &ev.payload, None);
+        self.held = None;
+        applied
     }
 
     /// OA-2 protected entry point (E1.6). The protected serve bridge
@@ -2014,6 +2020,7 @@ impl RpcServerFold {
         mut lease: Option<ProtectedCallLease>,
     ) -> Result<(), crate::adapter::net::behavior::org_admission::AdmissionDenied> {
         self.session_id = ev.session_id;
+        self.held = ev.held.clone();
         let mut opening = AdmittedOpening {
             admitted,
             confirmed: None,
@@ -2195,6 +2202,7 @@ impl RpcServerFold {
                 let handler = self.handler.clone();
                 let emit = self.emit.clone();
                 let large_emit = self.large_emit.clone();
+                let held = self.held.take();
                 let deadline_ns = payload.deadline_ns;
                 let in_flight = self.in_flight.clone();
                 // R2-A: the receiving incarnation rides into the
@@ -2219,7 +2227,6 @@ impl RpcServerFold {
                 // a CANCEL that fired during handler execution and
                 // override its response with `RpcStatus::Cancelled`.
                 let cancel_probe = cancellation.clone();
-                let large_response_enabled = payload.flags & large_response::FLAG != 0;
                 // One task per call. The fold does not block on the
                 // handler and does not order handlers against each
                 // other — see `RpcHandler::call`'s ordering note.
@@ -2289,6 +2296,7 @@ impl RpcServerFold {
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
+                    drop(held);
                     // CANCEL-wins ordering: if the cancellation
                     // token fired at any point during handler
                     // execution, override the handler's outcome
@@ -2357,8 +2365,8 @@ impl RpcServerFold {
                             }
                         }
                     };
-                    if let Some(delivery) = large_emit
-                        .filter(|_| large_response_enabled && large_response::needs_transfer(&resp))
+                    if let Some(delivery) =
+                        large_emit.filter(|_| large_response::needs_transfer(&resp))
                     {
                         delivery(large_response::Transfer {
                             from_node,
@@ -2371,9 +2379,7 @@ impl RpcServerFold {
                         })
                         .await;
                     } else {
-                        large_response::emit(resp, large_response_enabled, |part| {
-                            emit(from_node, session_id, caller_origin, call_id, part);
-                        });
+                        emit(from_node, session_id, caller_origin, call_id, resp);
                     }
                     // CANCEL may have removed this entry and a new request
                     // reused the key while delivery was unwinding.
@@ -2585,7 +2591,11 @@ impl RpcResponseSink {
         let Some(charge) = self.byte_charge.as_ref() else {
             if self
                 .inner
-                .try_send(ChargedChunk { body, permit: None })
+                .try_send(ChargedChunk {
+                    body,
+                    permit: None,
+                    held: None,
+                })
                 .is_err()
             {
                 if let Some(m) = self.metrics.as_ref() {
@@ -2638,6 +2648,7 @@ impl RpcResponseSink {
                     slot.send(ChargedChunk {
                         body,
                         permit: Some(Arc::clone(shared)),
+                        held: None,
                     });
                 });
                 true
@@ -2685,7 +2696,11 @@ impl RpcResponseSink {
         let Some(charge) = self.byte_charge.as_ref() else {
             return self
                 .inner
-                .send(ChargedChunk { body, permit: None })
+                .send(ChargedChunk {
+                    body,
+                    permit: None,
+                    held: None,
+                })
                 .await
                 .map_err(|_| RpcSinkClosed);
         };
@@ -2770,6 +2785,7 @@ impl RpcResponseSink {
                         slot.send(ChargedChunk {
                             body,
                             permit: Some(Arc::clone(shared)),
+                            held: None,
                         });
                     });
                     return Ok(());
@@ -3968,6 +3984,9 @@ struct StreamCallRegistration {
     senders: Option<RequestChunkSenders>,
     /// Ends a PUBLIC call whose caller is gone. `None` for a protected one.
     _public_watch: Option<PublicStreamWatch>,
+    /// The opening request's memory, for a call whose handler has the whole
+    /// request. Where the body is a stream item, the item carries it.
+    _held: Option<HeldBytes>,
 }
 
 impl StreamCallRegistration {
@@ -4900,6 +4919,8 @@ pub struct ChargedChunk {
     pub body: bytes::Bytes,
     /// The item's byte reservation (release-once).
     pub permit: Option<Arc<SharedPermit>>,
+    /// Its memory, when it arrived in more than one packet.
+    pub held: Option<HeldBytes>,
 }
 
 /// Release a chunk's permit at the moment its bytes leave the queue
@@ -7199,6 +7220,8 @@ pub struct RpcServerStreamingFold {
     /// applied, set by `apply_inbound*` from the event. Part of every
     /// per-call key below; `0` on test/loopback paths, like `from_node`.
     session_id: u64,
+    /// [`RpcInboundEvent::held`] of the frame being applied.
+    held: Option<HeldBytes>,
     handler: Arc<dyn RpcStreamingHandler>,
     emit: RpcAsyncResponseEmitter,
     /// (from_node, receiving_session_id, caller_origin, call_id) →
@@ -7240,6 +7263,7 @@ impl RpcServerStreamingFold {
     pub fn new(handler: Arc<dyn RpcStreamingHandler>, emit: RpcAsyncResponseEmitter) -> Self {
         Self {
             session_id: 0,
+            held: None,
             handler,
             emit,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -7306,7 +7330,10 @@ impl RpcServerStreamingFold {
     /// it too (C5, public + protected).
     pub fn apply_inbound(&mut self, ev: &RpcInboundEvent) -> Result<(), RedexError> {
         self.session_id = ev.session_id;
-        self.apply_frame(ev.from_node, &ev.payload)
+        self.held = ev.held.clone();
+        let applied = self.apply_frame(ev.from_node, &ev.payload);
+        self.held = None;
+        applied
     }
 
     /// Fold seam of frozen contract 4 — `apply_inbound_admitted(frame,
@@ -7347,6 +7374,7 @@ impl RpcServerStreamingFold {
         use crate::adapter::net::behavior::org_admission::AdmissionDenied;
 
         self.session_id = ev.session_id;
+        self.held = ev.held.clone();
         let Some(meta) = (if ev.payload.len() >= EVENT_META_SIZE {
             EventMeta::from_bytes(&ev.payload[..EVENT_META_SIZE])
         } else {
@@ -7478,6 +7506,7 @@ impl RpcServerStreamingFold {
                 registry: call_ref,
                 senders: None,
                 _public_watch: None,
+                _held: self.held.take(),
             },
         ));
         Ok(call)
@@ -7686,6 +7715,7 @@ impl RpcServerStreamingFold {
                         registry: None,
                         senders: None,
                         _public_watch: public_watch,
+                        _held: self.held.take(),
                     },
                 ));
             }
@@ -7842,6 +7872,7 @@ fn deliver_protected_body(
     charge: &RegistryCallRef,
     tx: &tokio::sync::mpsc::Sender<ChargedChunk>,
     body: Bytes,
+    held: Option<HeldBytes>,
 ) -> bool {
     let body_len = body.len();
     let permit = match charge.registry.bytes().reserve(
@@ -7872,6 +7903,7 @@ fn deliver_protected_body(
                 slot.send(ChargedChunk {
                     body,
                     permit: Some(Arc::clone(shared)),
+                    held,
                 });
             });
             true
@@ -7902,6 +7934,7 @@ fn apply_request_chunk_to_senders(
     meta: &EventMeta,
     senders: &RequestChunkSenders,
     diag_tag: &'static str,
+    held: Option<HeldBytes>,
 ) {
     let payload = match RpcRequestChunkPayload::decode(payload_bytes) {
         Ok(p) => p,
@@ -7968,7 +8001,11 @@ fn apply_request_chunk_to_senders(
             None => {
                 if sender
                     .tx
-                    .try_send(ChargedChunk { body, permit: None })
+                    .try_send(ChargedChunk {
+                        body,
+                        permit: None,
+                        held,
+                    })
                     .is_err()
                 {
                     tracing::debug!(
@@ -7987,7 +8024,7 @@ fn apply_request_chunk_to_senders(
             // `ResourceExhausted` and stops all further delivery. Never a
             // silent drop followed by `Ok`.
             Some(charge) => {
-                if !deliver_protected_body(charge, &sender.tx, body) {
+                if !deliver_protected_body(charge, &sender.tx, body, held) {
                     charge.latch_exhausted();
                     senders.lock().remove(&key);
                     return;
@@ -8024,6 +8061,8 @@ fn apply_request_chunk_to_senders(
 pub struct RpcStreamingRequestFold {
     /// R2-A: the receiving incarnation of the frame being applied.
     session_id: u64,
+    /// [`RpcInboundEvent::held`] of the frame being applied.
+    held: Option<HeldBytes>,
     handler: Arc<dyn RpcClientStreamingHandler>,
     emit: RpcResponseEmitter,
     /// Optional request-direction grant emitter. `Some(...)`
@@ -8065,6 +8104,7 @@ impl RpcStreamingRequestFold {
     pub fn new(handler: Arc<dyn RpcClientStreamingHandler>, emit: RpcResponseEmitter) -> Self {
         Self {
             session_id: 0,
+            held: None,
             handler,
             emit,
             grant_emit: None,
@@ -8141,7 +8181,10 @@ impl RpcStreamingRequestFold {
     /// misses the map and no-ops (AV-1 item 1).
     pub fn apply_inbound(&mut self, ev: &RpcInboundEvent) -> Result<(), RedexError> {
         self.session_id = ev.session_id;
-        self.apply_frame(ev.from_node, &ev.payload)
+        self.held = ev.held.clone();
+        let applied = self.apply_frame(ev.from_node, &ev.payload);
+        self.held = None;
+        applied
     }
 
     /// Core frame application shared by [`Self::apply_inbound`] (real
@@ -8274,6 +8317,7 @@ impl RpcStreamingRequestFold {
                         .try_send(ChargedChunk {
                             body: payload.body,
                             permit: None,
+                            held: self.held.take(),
                         })
                         .is_err()
                     {
@@ -8514,6 +8558,7 @@ impl RpcStreamingRequestFold {
                     &meta,
                     &self.senders,
                     "client-streaming",
+                    self.held.take(),
                 );
             }
             DISPATCH_RPC_CANCEL => {
@@ -8579,6 +8624,7 @@ impl RpcStreamingRequestFold {
         use crate::adapter::net::behavior::org_admission::AdmissionDenied;
 
         self.session_id = ev.session_id;
+        self.held = ev.held.clone();
         let Some(meta) = (if ev.payload.len() >= EVENT_META_SIZE {
             EventMeta::from_bytes(&ev.payload[..EVENT_META_SIZE])
         } else {
@@ -8668,6 +8714,7 @@ impl RpcStreamingRequestFold {
                     registry: Some(ref_for_call.clone()),
                     senders: Some(self.senders.clone()),
                     _public_watch: None,
+                    _held: None,
                 },
                 armed: true,
             });
@@ -8690,7 +8737,8 @@ impl RpcStreamingRequestFold {
             // further delivery.
             match call_ref.as_ref() {
                 Some(charge) => {
-                    if !deliver_protected_body(charge, &tx, payload.body.clone()) {
+                    if !deliver_protected_body(charge, &tx, payload.body.clone(), self.held.take())
+                    {
                         charge.latch_exhausted();
                         // Ownership already transferred (§3 step 5) but no
                         // supervisor exists yet on this path — S2R (F-S2R-2)
@@ -8708,6 +8756,7 @@ impl RpcStreamingRequestFold {
                     let _ = tx.try_send(ChargedChunk {
                         body: payload.body.clone(),
                         permit: None,
+                        held: self.held.take(),
                     });
                 }
             }
@@ -8800,6 +8849,7 @@ impl RpcStreamingRequestFold {
                 registry: call_ref,
                 senders: Some(self.senders.clone()),
                 _public_watch: None,
+                _held: None,
             },
         ));
         // S2R (F-S2R-2): ownership transferred to the supervisor — its
@@ -8855,6 +8905,8 @@ pub struct RpcDuplexFold {
     /// applied, set by `apply_inbound` from the event. Part of every
     /// per-call key below; `0` on test/loopback paths, like `from_node`.
     session_id: u64,
+    /// [`RpcInboundEvent::held`] of the frame being applied.
+    held: Option<HeldBytes>,
     handler: Arc<dyn RpcDuplexHandler>,
     /// Async emitter for response chunks (per-call ordering via
     /// awaited emits — same rationale as `RpcServerStreamingFold`).
@@ -8889,6 +8941,7 @@ impl RpcDuplexFold {
     pub fn new(handler: Arc<dyn RpcDuplexHandler>, emit: RpcAsyncResponseEmitter) -> Self {
         Self {
             session_id: 0,
+            held: None,
             handler,
             emit,
             grant_emit: None,
@@ -8973,7 +9026,10 @@ impl RpcDuplexFold {
     /// misses the map and no-ops (AV-1 item 1).
     pub fn apply_inbound(&mut self, ev: &RpcInboundEvent) -> Result<(), RedexError> {
         self.session_id = ev.session_id;
-        self.apply_frame(ev.from_node, &ev.payload)
+        self.held = ev.held.clone();
+        let applied = self.apply_frame(ev.from_node, &ev.payload);
+        self.held = None;
+        applied
     }
 
     /// Core frame application shared by [`Self::apply_inbound`] (real
@@ -9097,6 +9153,7 @@ impl RpcDuplexFold {
                         .try_send(ChargedChunk {
                             body: payload.body,
                             permit: None,
+                            held: self.held.take(),
                         })
                         .is_err()
                     {
@@ -9207,6 +9264,7 @@ impl RpcDuplexFold {
                         registry: None,
                         senders: Some(self.senders.clone()),
                         _public_watch: public_watch,
+                        _held: None,
                     },
                 ));
             }
@@ -9218,6 +9276,7 @@ impl RpcDuplexFold {
                     &meta,
                     &self.senders,
                     "duplex",
+                    self.held.take(),
                 );
             }
             DISPATCH_RPC_STREAM_GRANT => {
@@ -9322,6 +9381,7 @@ impl RpcDuplexFold {
         use crate::adapter::net::behavior::org_admission::AdmissionDenied;
 
         self.session_id = ev.session_id;
+        self.held = ev.held.clone();
         let Some(meta) = (if ev.payload.len() >= EVENT_META_SIZE {
             EventMeta::from_bytes(&ev.payload[..EVENT_META_SIZE])
         } else {
@@ -9405,6 +9465,7 @@ impl RpcDuplexFold {
                     registry: Some(ref_for_call.clone()),
                     senders: Some(self.senders.clone()),
                     _public_watch: None,
+                    _held: None,
                 },
                 armed: true,
             });
@@ -9434,7 +9495,8 @@ impl RpcDuplexFold {
             // check-and-commit as any chunk.
             match call_ref.as_ref() {
                 Some(charge) => {
-                    if !deliver_protected_body(charge, &tx, payload.body.clone()) {
+                    if !deliver_protected_body(charge, &tx, payload.body.clone(), self.held.take())
+                    {
                         charge.latch_exhausted();
                         // The CS seam's clause verbatim (Stage 2 §4.2,
                         // F-S2.2-5, folded into the `ConfirmedStreamOpening`
@@ -9447,6 +9509,7 @@ impl RpcDuplexFold {
                     let _ = tx.try_send(ChargedChunk {
                         body: payload.body.clone(),
                         permit: None,
+                        held: self.held.take(),
                     });
                 }
             }
@@ -9532,6 +9595,7 @@ impl RpcDuplexFold {
                 registry: call_ref,
                 senders: Some(self.senders.clone()),
                 _public_watch: None,
+                _held: None,
             },
         ));
         // S2R (F-S2R-2): ownership transferred to the supervisor — its
@@ -9573,12 +9637,11 @@ impl RedexFold<()> for RpcDuplexFold {
 /// mpsc). The fold dispatches to the right variant based on
 /// what's registered for the `call_id`.
 enum PendingEntry {
-    /// Unary call — one logical response, optionally assembled from bounded
-    /// fragments. Completes the oneshot with the decoded payload.
+    /// Unary call — one response. Completes the oneshot with the decoded
+    /// payload.
     Unary {
         tx: tokio::sync::oneshot::Sender<RpcResponsePayload>,
         session: Option<u64>,
-        assembly: Option<large_response::Assembly>,
     },
     /// Server-streaming call — multiple non-terminal `Continue`
     /// chunks followed by one terminal frame. Each non-terminal
@@ -9789,11 +9852,22 @@ pub struct RpcClientPending {
     /// `expected_target == 0` entry opts out of the binding
     /// (loopback tests + paths with no session).
     senders: dashmap::DashMap<u64, (super::super::behavior::placement::NodeId, PendingEntry)>,
-    fragment_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Replies larger than one packet that are still arriving, by `call_id`.
+    /// One is here only while its call is in `senders`.
+    partials: dashmap::DashMap<u64, PartialReply>,
+    /// What `partials` may take.
+    arriving: Arc<fragments::ByteBudget>,
     /// What each call rides, for [`Self::fail_stream`] and
     /// [`Self::fail_lost_sessions`]. An entry can outlive its call for a
     /// while.
     streams: dashmap::DashMap<u64, CallStreams>,
+}
+
+/// A reply, or an item of one, that is still arriving.
+struct PartialReply {
+    session: u64,
+    assembly: net_wire::rpc_fragment::Assembly,
+    _claim: HeldBytes,
 }
 
 /// The streams a call's frames ride, and the session those streams are on.
@@ -9817,7 +9891,8 @@ impl RpcClientPending {
     pub fn new() -> Self {
         Self {
             senders: dashmap::DashMap::new(),
-            fragment_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            partials: dashmap::DashMap::new(),
+            arriving: fragments::ByteBudget::new(128 << 20, 512 << 20),
             streams: dashmap::DashMap::new(),
         }
     }
@@ -9911,6 +9986,7 @@ impl RpcClientPending {
             .senders
             .remove_if(&call_id, |_, (target, _)| *target == node);
         if let Some((_, (_, entry))) = removed {
+            self.drop_partial(call_id);
             self.streams.remove(&call_id);
             entry.end_locally(connection_lost_payload(why));
         }
@@ -9936,6 +10012,7 @@ impl RpcClientPending {
             .collect();
         for call_id in stranded {
             self.senders.remove(&call_id);
+            self.drop_partial(call_id);
         }
     }
 
@@ -9971,6 +10048,7 @@ impl RpcClientPending {
                     if *now == session && tx.is_closed() == closed)
             });
             if let Some((_, (_, entry))) = removed {
+                self.drop_partial(call_id);
                 entry.cancel_locally();
             }
         }
@@ -10019,14 +10097,7 @@ impl RpcClientPending {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.senders.insert(
             call_id,
-            (
-                target_node,
-                PendingEntry::Unary {
-                    tx,
-                    session: None,
-                    assembly: None,
-                },
-            ),
+            (target_node, PendingEntry::Unary { tx, session: None }),
         );
         rx
     }
@@ -10042,11 +10113,7 @@ impl RpcClientPending {
         // otherwise hold. Only while some reply holds budget at all: the
         // walk takes a lock and an allocation per shard, and on every call
         // it cost more than any other part of making one.
-        if self
-            .fragment_bytes
-            .load(std::sync::atomic::Ordering::Relaxed)
-            != 0
-        {
+        if self.arriving.used() != 0 {
             self.sweep_stranded_unary(STRANDED_UNARY_SWEEP_MAX);
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -10057,7 +10124,6 @@ impl RpcClientPending {
                 PendingEntry::Unary {
                     tx,
                     session: Some(session),
-                    assembly: None,
                 },
             ),
         );
@@ -10198,6 +10264,7 @@ impl RpcClientPending {
     /// `PendingEntry::cancel_locally`).
     pub fn cancel(&self, call_id: u64) {
         if let Some((_, (_, entry))) = self.senders.remove(&call_id) {
+            self.drop_partial(call_id);
             entry.cancel_locally();
         }
     }
@@ -10211,10 +10278,7 @@ impl RpcClientPending {
     /// Test-only observation of actual pending ownership, not a second counter.
     #[cfg(test)]
     pub(crate) fn retained_for_test(&self) -> (usize, usize) {
-        (
-            self.senders.len(),
-            self.fragment_bytes.load(Ordering::Acquire),
-        )
+        (self.senders.len(), self.arriving.used())
     }
 
     /// Test-only observation of the unary call ids currently registered —
@@ -10229,6 +10293,110 @@ impl RpcClientPending {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Drop the part of a reply that has arrived. Call it after removing the
+    /// call from `senders`: a slice is only added under that entry's lock.
+    fn drop_partial(&self, call_id: u64) {
+        if self.arriving.used() != 0 {
+            self.partials.remove(&call_id);
+        }
+    }
+
+    /// Take one fragment of a reply to `call_id`, and return the reply's
+    /// frame once it is complete. One that cannot be used ends the call: what
+    /// it was part of is lost.
+    fn accept_fragment(
+        &self,
+        call_id: u64,
+        from_node: u64,
+        session: u64,
+        frame: &Bytes,
+    ) -> Option<Bytes> {
+        use net_wire::rpc_fragment::{Assembly, FragmentHeader, RPC_FRAME_PREFIX};
+        let why = {
+            // Held throughout, so that the call cannot end in between.
+            let call = self.senders.get(&call_id)?;
+            let (target, entry) = call.value();
+            if *target != 0 && *target != from_node {
+                return None;
+            }
+            if let PendingEntry::Unary {
+                session: Some(expected),
+                ..
+            } = entry
+            {
+                if *expected != session {
+                    return None;
+                }
+            }
+            match FragmentHeader::decode(frame) {
+                Ok((header, _)) if header.dispatch != DISPATCH_RPC_RESPONSE => return None,
+                Err(_) => "part of the reply was malformed",
+                Ok((header, slice)) => {
+                    use dashmap::mapref::entry::Entry;
+                    let (added, slot) = match self.partials.entry(call_id) {
+                        Entry::Occupied(mut slot)
+                            if header.offset != 0 || slot.get().assembly.item() == header.item =>
+                        {
+                            let partial = slot.get_mut();
+                            if partial.session != session
+                                || partial.assembly.prefix()[1..] != frame[1..RPC_FRAME_PREFIX]
+                            {
+                                return None;
+                            }
+                            (partial.assembly.push(&header, &slice), slot)
+                        }
+                        // The rest of an item that was given up.
+                        Entry::Vacant(_) if header.offset != 0 => return None,
+                        // An item starts, over one the sender gave up if there
+                        // is one.
+                        slot => {
+                            let slot = match slot {
+                                Entry::Occupied(slot) => {
+                                    slot.remove();
+                                    None
+                                }
+                                Entry::Vacant(slot) => Some(slot),
+                            };
+                            let claim = self.arriving.claim(from_node, header.total as usize);
+                            let opened = Assembly::open(frame, &header, &slice);
+                            match (claim, opened) {
+                                (Some(claim), Ok(assembly)) => {
+                                    let partial = PartialReply {
+                                        session,
+                                        assembly,
+                                        _claim: claim,
+                                    };
+                                    match slot {
+                                        Some(slot) => drop(slot.insert(partial)),
+                                        None => drop(self.partials.insert(call_id, partial)),
+                                    }
+                                    return None;
+                                }
+                                _ => {
+                                    drop(slot);
+                                    drop(call);
+                                    self.lose(
+                                        call_id,
+                                        from_node,
+                                        "too many large replies are arriving",
+                                    );
+                                    return None;
+                                }
+                            }
+                        }
+                    };
+                    match added {
+                        Ok(()) if !slot.get().assembly.is_complete() => return None,
+                        Ok(()) => return Some(slot.remove().assembly.into_frame()),
+                        Err(_) => "part of the reply is missing",
+                    }
+                }
+            }
+        };
+        self.lose(call_id, from_node, why);
+        None
     }
 
     /// Deliver `resp` to the waiter for `call_id`, if any.
@@ -10290,31 +10458,13 @@ impl RpcClientPending {
             return;
         }
         match entry.get_mut() {
-            (
-                _,
-                PendingEntry::Unary {
-                    session, assembly, ..
-                },
-            ) => {
+            (_, PendingEntry::Unary { session, .. }) => {
                 if session.is_some_and(|expected| expected != session_id) {
                     return;
                 }
-                let resp = if session.is_some() {
-                    match large_response::Assembly::accept(assembly, &self.fragment_bytes, resp) {
-                        Ok(None) => return,
-                        Ok(Some(response)) => response,
-                        Err(message) => large_response::error(message),
-                    }
-                } else if resp
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name == large_response::HEADER)
-                {
-                    large_response::error("unsolicited response fragment")
-                } else {
-                    resp
-                };
-                if let (_, PendingEntry::Unary { tx, .. }) = entry.remove() {
+                let (_, removed) = entry.remove();
+                self.drop_partial(call_id);
+                if let PendingEntry::Unary { tx, .. } = removed {
                     let _ = tx.send(resp);
                 }
             }
@@ -10338,6 +10488,7 @@ impl RpcClientPending {
                     ),
                 )) = self.senders.remove(&call_id)
                 {
+                    self.drop_partial(call_id);
                     send_terminal.latch(&resp);
                     let _ = terminal_tx.send(resp);
                     // Last: dropping it wakes a `send` parked on credit.
@@ -10402,6 +10553,7 @@ impl RpcClientPending {
                 };
                 let _ = tx.send(item);
                 self.senders.remove(&call_id);
+                self.drop_partial(call_id);
             }
             StreamingChunkKind::Unary => {
                 tracing::warn!(
@@ -10416,6 +10568,7 @@ impl RpcClientPending {
                 }
                 let _ = tx.send(StreamItem::End);
                 self.senders.remove(&call_id);
+                self.drop_partial(call_id);
             }
         }
     }
@@ -10516,6 +10669,20 @@ impl RpcClientFold {
             return;
         };
         match meta.dispatch {
+            DISPATCH_RPC_FRAGMENT => {
+                if let Some(payload) = self.pending.accept_fragment(
+                    meta.seq_or_ts,
+                    ev.from_node,
+                    ev.session_id,
+                    &ev.payload,
+                ) {
+                    // A fragment cannot hold another, so this ends here.
+                    self.apply_inbound(&RpcInboundEvent {
+                        payload,
+                        ..ev.clone()
+                    });
+                }
+            }
             DISPATCH_RPC_RESPONSE => {
                 match RpcResponsePayload::decode(ev.payload.slice(RPC_FRAME_BODY_OFFSET..)) {
                     Ok(resp) => self.pending.deliver_session(
@@ -10701,34 +10868,6 @@ mod tests {
                 if !request_names_header(&bytes[..cut], wanted) {
                     assert!(!expected, "missed a header present in the frame");
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn response_names_header_agrees_with_the_decoder() {
-        let wanted = "net-rpc-large";
-        let name = wanted.as_bytes();
-        let cases = [
-            (vec![], b"".as_slice()),
-            (vec![header(wanted, b"1")], b""),
-            (vec![header("a", b""), header(wanted, b"")], b"x"),
-            (vec![header("a", name)], b""),
-            (vec![header("a", b"1")], name),
-            (vec![header("net-rpc-large-x", b"1")], b""),
-        ];
-        for (headers, body) in cases {
-            let expected = headers.iter().any(|(name, _)| name == wanted);
-            let response = RpcResponsePayload {
-                status: RpcStatus::Ok,
-                headers,
-                body: Bytes::copy_from_slice(body),
-            };
-            let bytes = response.encode();
-            assert_eq!(response_names_header(&bytes, wanted), expected);
-            for cut in 0..bytes.len() {
-                let named = response_names_header(&bytes[..cut], wanted);
-                assert!(expected || !named, "cut at {cut}");
             }
         }
     }
@@ -11169,6 +11308,7 @@ mod tests {
             tx.send(ChargedChunk {
                 body: Bytes::from_static(b"chunk"),
                 permit: None,
+                held: None,
             })
             .await
             .expect("queue chunk");
@@ -11483,6 +11623,7 @@ mod tests {
     fn inbound(from_node: u64, frame: bytes::Bytes) -> RpcInboundEvent {
         RpcInboundEvent {
             session_id: 0,
+            held: None,
             channel_hash: 0,
             origin_hash: 0,
             from_node,
@@ -11605,6 +11746,7 @@ mod tests {
             registry: None,
             senders: None,
             _public_watch: None,
+            _held: None,
         };
         (record, flow_sem, gate, registration)
     }
@@ -12039,7 +12181,7 @@ mod tests {
             RpcRequestPayload {
                 service: "echo".into(),
                 deadline_ns: 0,
-                flags: large_response::FLAG,
+                flags: 0,
                 headers: vec![],
                 body: Bytes::from(vec![b'x'; 22_000]),
             },
@@ -13312,6 +13454,7 @@ mod tests {
             registry: None,
             senders: None,
             _public_watch: None,
+            _held: None,
         };
         registration.complete_owning(Some(&own));
         assert!(flow_control.lock().contains_key(&key));
@@ -14244,26 +14387,25 @@ mod tests {
     /// fragment-owning one keeps charging the node-global reassembly
     /// budget until something removes it. `register_large` sweeps exactly
     /// such entries (review finding 1, closure (b)): no single missed
-    /// cleanup path can exhaust `fragment_bytes` for the node's lifetime.
+    /// cleanup path can exhaust the budget for the node's lifetime.
     #[tokio::test]
     async fn client_pending_sweep_releases_stranded_unary_storage() {
         let pending = RpcClientPending::new();
         let rx = pending.register_large(0x5EED, 0x42, 7);
-        let mut first = None;
-        super::large_response::emit(
-            RpcResponsePayload {
-                status: RpcStatus::Ok,
-                headers: vec![],
-                body: Bytes::from(vec![b'x'; 22_000]),
-            },
-            true,
-            |piece| {
-                if first.is_none() {
-                    first = Some(piece);
-                }
-            },
-        );
-        pending.deliver_session(0x5EED, 0x42, 7, first.unwrap());
+        let mut frame = EventMeta::new(DISPATCH_RPC_RESPONSE, 0, 0, 0x5EED, 0)
+            .to_bytes()
+            .to_vec();
+        encode_rpc_route(&mut frame, 0);
+        RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: vec![],
+            body: Bytes::from(vec![b'x'; 22_000]),
+        }
+        .encode_into(&mut frame);
+        let pieces = net_wire::rpc_fragment::split(Bytes::from(frame), 1).unwrap();
+        assert!(pending
+            .accept_fragment(0x5EED, 0x42, 7, &pieces[0])
+            .is_none());
         assert_eq!(
             pending.retained_for_test(),
             (1, 22_007),
@@ -15880,7 +16022,7 @@ mod tests {
             body: bytes::Bytes::from_static(b"1234"),
         }
         .encode_into(&mut small);
-        apply_request_chunk_to_senders(2, 3, Bytes::from(small), &meta, &senders, "unit");
+        apply_request_chunk_to_senders(2, 3, Bytes::from(small), &meta, &senders, "unit", None);
         {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -15910,7 +16052,7 @@ mod tests {
             body: bytes::Bytes::from(vec![0u8; 32]),
         }
         .encode_into(&mut big);
-        apply_request_chunk_to_senders(2, 3, Bytes::from(big), &meta, &senders, "unit");
+        apply_request_chunk_to_senders(2, 3, Bytes::from(big), &meta, &senders, "unit", None);
         assert_eq!(
             registry.terminal_reason(&key),
             Some(StreamTerminalReason::ResourceExhausted),
@@ -15929,7 +16071,7 @@ mod tests {
             body: bytes::Bytes::from_static(b"5678"),
         }
         .encode_into(&mut small2);
-        apply_request_chunk_to_senders(2, 3, Bytes::from(small2), &meta, &senders, "unit");
+        apply_request_chunk_to_senders(2, 3, Bytes::from(small2), &meta, &senders, "unit", None);
         {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()

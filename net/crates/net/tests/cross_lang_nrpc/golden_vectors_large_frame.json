@@ -1,0 +1,31 @@
+{
+  "description": "An nRPC frame larger than one packet, cut into fragment frames. Integers are little-endian. A fragment frame is frame_prefix_hex with fragment_dispatch as its first byte, then header_hex, then its slice of the payload. The payload is payload_prefix_hex, then body_byte repeated body_length times (a compact fixture, not a wire encoding).",
+  "fragment_dispatch": 23,
+  "max_packet_event_bytes": 8104,
+  "max_slice_bytes": 8059,
+  "max_frame_payload_bytes": 4456448,
+  "max_body_bytes": 4194304,
+  "frame_prefix_hex": "110102030405060708090a0b0c0d0e0f10111213141516178877665544332211",
+  "item": 7,
+  "payload_prefix_hex": "000000f0550000",
+  "body_byte": 120,
+  "body_length": 22000,
+  "payload_bytes": 22007,
+  "fragments": [
+    {
+      "offset": 0,
+      "header_hex": "1107000000f755000000000000",
+      "slice_bytes": 8059
+    },
+    {
+      "offset": 8059,
+      "header_hex": "1107000000f75500007b1f0000",
+      "slice_bytes": 8059
+    },
+    {
+      "offset": 16118,
+      "header_hex": "1107000000f7550000f63e0000",
+      "slice_bytes": 5889
+    }
+  ]
+}

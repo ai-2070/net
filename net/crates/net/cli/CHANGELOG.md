@@ -186,18 +186,17 @@ and output shape.
 
 ## Unreleased — bounded large RPC responses
 
-- Updated native peers negotiate unary responses up to 1 MiB including encoded
-  status and headers. The packet cap remains 8 KiB. Live typegen capture and
+- RPC requests and responses may be up to 4 MiB. Live typegen capture and
   offline regeneration now cover roughly 22 KB metadata; incomplete responses
-  cannot publish output. Older peers retain their single-packet limit.
+  cannot publish output. Nodes on older versions cannot exchange requests or
+  responses over about 8 KB with this one: upgrade both ends.
 
 ## Unreleased — explicit oversized RPC failure
 
-- An oversized metadata response now returns a small RPC error naming the
-  single-packet limit instead of silently waiting for the CLI deadline.
-  The handler may have completed; the CLI does not retry. Snapshot/generated
-  output remains unpublished. This remains the compatibility behavior for
-  callers that do not negotiate large responses; the packet limit is unchanged.
+- A metadata response over the limit returns a small RPC error that names it,
+  instead of silently waiting for the CLI deadline. The handler may have
+  completed; the CLI does not retry. Snapshot/generated output remains
+  unpublished.
 
 ## Unreleased — provider-bound live typegen metadata
 

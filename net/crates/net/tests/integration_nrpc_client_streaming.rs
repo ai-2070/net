@@ -692,8 +692,8 @@ async fn rpc03_a_failed_first_client_stream_send_keeps_its_credit() {
         )
         .await
         .expect("call_client_stream");
-    // Larger than any single packet: refused before anything is published.
-    call.send(Bytes::from(vec![0u8; 1 << 20]))
+    // Over the item limit: refused before anything is published.
+    call.send(Bytes::from(vec![0u8; (4 << 20) + 1]))
         .await
         .expect_err("an oversized publish is refused");
     tokio::time::timeout(
