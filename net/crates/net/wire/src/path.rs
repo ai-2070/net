@@ -376,6 +376,12 @@ impl PathShare {
         self.path.state.lock().lost += bytes;
     }
 
+    /// The bytes in flight and those of them that are lost.
+    #[cfg(test)]
+    pub(crate) fn counted(&self) -> (u64, u64) {
+        (self.in_flight, self.lost)
+    }
+
     /// Whether the window has room for a lost packet.
     pub(crate) fn may_resend(&self) -> bool {
         self.path.state.lock().may_resend()

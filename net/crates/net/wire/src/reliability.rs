@@ -275,10 +275,11 @@ pub trait ReliabilityMode: Send + Sync {
     /// delivery, so there is nothing to retract.
     fn abandon_send(&mut self) {}
 
-    /// Sender-side: the peer has acknowledged a reset, so everything sent
-    /// before it is written off on both sides and the send half may go on.
-    /// Default no-op.
-    fn resume_send(&mut self) {}
+    /// Sender-side: the peer has acknowledged a reset, so every sequence
+    /// below `resume_at`, which it named, is written off on both sides and the
+    /// send half may go on. What was sent since stays, and so does a failure
+    /// since. Default no-op.
+    fn resume_send(&mut self, _resume_at: u64) {}
 
     /// Sender-side: this lifetime's send half is over — it gave up on a
     /// sequence ([`Self::abandoned_seq`]) or was abandoned on purpose
@@ -1634,20 +1635,25 @@ impl ReliabilityMode for ReliableStream {
         self.send_abandoned || self.window.abandoned_seq().is_some()
     }
 
-    fn resume_send(&mut self) {
-        // What is still pending was sent before the reset, so the receiver
-        // drops it: give its bytes back to the path and forget it.
-        let packets = self.window.packets().iter();
+    fn resume_send(&mut self, resume_at: u64) {
+        // The receiver drops what is below: give its bytes back to the path and
+        // forget it.
+        let old = self.window.first_from(resume_at);
+        let packets = self.window.packets().iter().take(old);
         let bytes = packets.clone().map(|p| p.bytes).sum();
         let lost = packets.filter(|p| p.lost).map(|p| p.bytes).sum();
-        self.window.forget_sent();
+        self.window.forget_below(resume_at);
         self.share.forget(bytes, lost);
-        self.failed = false;
-        self.send_abandoned = false;
-        self.recover = None;
-        self.suspects.clear();
-        self.last_backed_off_resend = None;
-        self.backoff = 0;
+        self.suspects.retain(|suspect| suspect.seq >= resume_at);
+        self.recover = self.recover.filter(|gap| *gap >= resume_at);
+        // A failure that the owner has not taken is one that no reset has told
+        // the peer of. It still stands, unless it was of a packet written off.
+        self.send_abandoned &= self.failed;
+        self.failed = self.send_abandoned || self.failed && self.abandoned_seq().is_some();
+        if self.window.packets().is_empty() {
+            self.last_backed_off_resend = None;
+            self.backoff = 0;
+        }
     }
 
     #[inline]
@@ -2875,6 +2881,78 @@ mod tests {
         assert!(!s.has_outstanding());
     }
 
+    /// All that belongs to what a reset wrote off goes, and nothing of what was
+    /// sent after it: bytes in flight and lost, suspects, the loss episode, the
+    /// backoff and a failure.
+    #[test]
+    fn a_reset_splits_what_a_stream_keeps_count_of() {
+        let stream = || {
+            let mut s = ReliableStream::with_settings(Duration::from_secs(9), 400, 0);
+            for seq in 0..400 {
+                s.on_send(descriptor(seq, Bytes::from(vec![0u8; 1000])));
+            }
+            s
+        };
+        let bytes = |s: &ReliableStream, lost: bool| -> u64 {
+            let packets = s.window.packets().iter();
+            packets.filter(|p| p.lost || !lost).map(|p| p.bytes).sum()
+        };
+        for resume_at in [0, 1, 30, 200, 399, 400] {
+            let mut s = stream();
+            // Suspects on both sides, the loss episode at 325, lost ones waiting.
+            for next_expected in [20, 210] {
+                s.on_nack(&NackPayload {
+                    next_expected,
+                    missing_bitmap: (1 << 20) - 1,
+                });
+            }
+            for next_expected in [0, 65, 130, 260, 325] {
+                s.on_nack(&NackPayload {
+                    next_expected,
+                    missing_bitmap: u64::MAX,
+                });
+            }
+            assert!(s.share.has_lost());
+            let suspects = s.suspects.iter().filter(|p| p.seq >= resume_at).count();
+            assert!(resume_at > 0 || suspects > 30);
+            s.backoff = 2;
+            s.resume_send(resume_at);
+            assert_eq!(s.window.packets().len() as u64, 400 - resume_at);
+            assert!(s.window.packets().iter().all(|p| p.seq() >= resume_at));
+            assert_eq!(s.share.counted(), (bytes(&s, false), bytes(&s, true)));
+            assert!(s.suspects.iter().all(|p| p.seq >= resume_at));
+            assert_eq!(s.suspects.len(), suspects);
+            assert!(s.recover.is_none_or(|gap| gap >= resume_at));
+            assert_eq!(s.recover.is_some(), resume_at <= 325);
+            assert_eq!(s.backoff, if resume_at < 400 { 2 } else { 0 });
+        }
+
+        // A failure is written off with its packet, or once it has been told.
+        let give_up = |s: &mut ReliableStream, seqs: std::ops::Range<u64>| {
+            for p in s.window.packets_mut().0 {
+                if seqs.contains(&p.descriptor.seq) {
+                    p.sent_at -= Duration::from_secs(60);
+                }
+            }
+            s.get_timed_out();
+        };
+        for (resume_at, told, fails) in [(10, false, false), (3, false, true), (3, true, true)] {
+            let mut s = stream();
+            give_up(&mut s, 0..5);
+            assert!(!told || s.take_failed());
+            s.resume_send(resume_at);
+            assert_eq!(s.send_failed(), fails, "{resume_at} {told}");
+            assert_eq!(s.take_failed(), fails && !told, "{resume_at} {told}");
+        }
+        for told in [false, true] {
+            let mut s = stream();
+            s.abandon_send();
+            assert!(!told || s.take_failed());
+            s.resume_send(400);
+            assert_eq!((s.send_failed(), s.take_failed()), (!told, !told));
+        }
+    }
+
     /// The end of the sequence numbers, on the receiving side (finding 15): the
     /// last one is taken in, and none after it. Nothing panics or wraps, and
     /// neither the acknowledgement nor the NACK names what is not so.
@@ -2960,7 +3038,7 @@ mod tests {
         }
         assert!(s.share.has_lost(), "most wait for room");
         s.abandon_send();
-        s.resume_send();
+        s.resume_send(400);
         assert!(!s.has_pending() && !s.share.has_lost());
     }
 

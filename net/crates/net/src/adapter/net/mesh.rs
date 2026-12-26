@@ -847,7 +847,7 @@ fn dispose_abandoned_rtc_groups(
             continue;
         }
         session.reset_rx_stream(stream_id);
-        reassembly.retire_stream(group.session_id, stream_id, group.epoch, now);
+        reassembly.retire_stream(group.session_id, stream_id, group.epoch, u64::MAX, now);
         // WIRE-11: and the receive half is latched — its later frames
         // are refused rather than delivered past the hole, and the
         // consumer is told once. The peer's `StreamReset` clears it.
@@ -38193,7 +38193,22 @@ impl MeshNode {
                         session.session_id(),
                         reset.stream_id,
                         epoch,
+                        reset.resume_at,
                         std::time::Instant::now(),
+                    );
+                }
+                // What the peer sent after the reset may have overtaken it. It
+                // was acknowledged, and nothing before it is owed any more.
+                while let Some((held, lifetime)) =
+                    session.take_in_order_frame_with_lifetime(reset.stream_id)
+                {
+                    Self::dispatch_local_packet(
+                        held.parsed,
+                        held.decrypted,
+                        from_node,
+                        session,
+                        ctx,
+                        Some(lifetime),
                     );
                 }
             }
@@ -59698,6 +59713,7 @@ impl MeshNode {
                 stream.session_id(),
                 stream.stream_id(),
                 stream.epoch(),
+                u64::MAX,
                 std::time::Instant::now(),
             );
         }
@@ -59750,6 +59766,7 @@ impl MeshNode {
                     peer.session.session_id(),
                     stream_id,
                     epoch,
+                    u64::MAX,
                     std::time::Instant::now(),
                 );
             }

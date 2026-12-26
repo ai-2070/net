@@ -779,6 +779,10 @@ impl NetSession {
     /// [`Self::resume_after_reset`] sends again from here; any other stays
     /// failed for this session (WIRE-12). An acknowledgement of anything but
     /// the reset awaited is ignored.
+    ///
+    /// It says nothing of what was sent since the reset, which a stream that
+    /// only stopped receiving may have done: that stays as it is, and so does
+    /// a failure since.
     pub fn on_stream_reset_ack(&self, ack: StreamResetAck) {
         {
             let mut unacked = self.unacked_resets.lock();
@@ -796,7 +800,9 @@ impl NetSession {
         if !state.resumes.load(Ordering::Acquire) {
             return;
         }
-        state.resume_send();
+        if !state.resume_send(ack.resume_at) {
+            return;
+        }
         if self.send_failed.lock().remove(&ack.stream_id) {
             self.latched.fetch_sub(1, Ordering::AcqRel);
         }
@@ -815,7 +821,12 @@ impl NetSession {
     /// The peer gave up on everything below `reset.resume_at`: continue
     /// there, without touching what this side sends. Every copy is owed an
     /// acknowledgement ([`Self::take_reset_acks`]). Returns whether this
-    /// reset is new, which a repeat of the last one is not.
+    /// reset is new, which a repeat of the last one is not, nor a late copy of
+    /// an earlier one. Only a new one does more than that.
+    ///
+    /// What the peer sent from there on may have overtaken the reset. It is
+    /// held, and can be released now: the caller asks for it
+    /// ([`Self::take_in_order_frame`]).
     ///
     /// One that names a sequence no stream can have
     /// ([`ReliableStream::SEQUENCE_END`]) is ignored, and not acknowledged:
@@ -829,10 +840,15 @@ impl NetSession {
         let state = self.get_or_create_stream_for_packet(reset.stream_id, true, None);
         // Not "did that skip anything": a sender can give up right after all
         // it sent has arrived, and its reader still has to be told.
-        let new = state.rx_reset_at.swap(reset.resume_at, Ordering::AcqRel) != reset.resume_at;
-        if state.with_reliability(|r| r.concede_rx_below(reset.resume_at)) {
+        let new = state
+            .rx_reset_at
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                (last == u64::MAX || last < reset.resume_at).then_some(reset.resume_at)
+            })
+            .is_ok();
+        if new && state.with_reliability(|r| r.concede_rx_below(reset.resume_at)) {
             state.end_rx_lifetime_at(reset.resume_at);
-            let discarded = self.forget_in_order_hold(&state);
+            let discarded = self.forget_held_below(&state, reset.resume_at);
             if discarded > 0 {
                 tracing::warn!(
                     stream_id = format!("{:#x}", reset.stream_id),
@@ -843,7 +859,9 @@ impl NetSession {
             }
         }
         drop(state);
-        self.clear_recv_failed(reset.stream_id);
+        if new {
+            self.clear_recv_failed(reset.stream_id);
+        }
         let ack = StreamResetAck {
             stream_id: reset.stream_id,
             resume_at: reset.resume_at,
@@ -1487,7 +1505,10 @@ impl NetSession {
             } else if req.credit == CreditMode::Unconditional {
                 state.note_tx_bytes_sent(req.bytes);
                 None
-            } else if !state.try_acquire_tx_credit(req.bytes) {
+            } else if !state.try_acquire_tx_credit(req.bytes)
+                && !(state.settle_after_reset(mode.ack_frontier())
+                    && state.try_acquire_tx_credit(req.bytes))
+            {
                 if gated {
                     mode.release_cleared(cleared);
                 }
@@ -1883,7 +1904,13 @@ impl TxTicket {
             if let Some(state) = self.session.try_stream(self.stream_id) {
                 if state.epoch() == self.epoch {
                     let mut mode = state.reliability.lock();
-                    if self.tracked {
+                    if self.seq() < state.tx_resumed_at.load(Ordering::Acquire) {
+                        // Written off in the meantime: the receiver drops it.
+                        if self.tracked {
+                            mode.release_cleared(self.cleared);
+                            mode.release_reserved(1);
+                        }
+                    } else if self.tracked {
                         mode.register_reserved(descriptor, self.cleared);
                     } else {
                         // Admitted before the stream kept descriptors; a
@@ -1930,6 +1957,7 @@ impl Drop for TxTicket {
                 } else {
                     state.refund_tx_credit(self.bytes_left);
                 }
+                state.refund_below_reset(self.bytes_left);
             }
             if self.tracked {
                 mode.release_reserved((end - first_unsettled) as usize);
@@ -2256,6 +2284,9 @@ impl Drop for ControlDebitGuard {
                     return;
                 }
                 state.refund_control_debit(self.bytes);
+                if self.seq < state.tx_reset_at.load(Ordering::Acquire) {
+                    state.refund_below_reset(self.bytes);
+                }
                 // Same order as the admitted path: refund the bytes,
                 // then reclaim the sequence if nothing raced ahead.
                 state.hand_back_tx_seq(&**mode, self.seq);
@@ -2661,7 +2692,13 @@ impl NetSession {
     /// is the one place that knows they can never be released in
     /// order: the peer reset the stream, or the stream is gone.
     fn forget_in_order_hold(&self, state: &StreamState) -> usize {
-        let dropped = state.clear_in_order_hold();
+        self.forget_held_below(state, u64::MAX)
+    }
+
+    /// The same for the frames below `below`, where a reset lets the stream
+    /// go on: those from there on can be released.
+    fn forget_held_below(&self, state: &StreamState, below: u64) -> usize {
+        let dropped = state.inorder.lock().clear_below(below);
         if dropped > 0 {
             self.inorder_held.fetch_sub(dropped, Ordering::Relaxed);
         }
@@ -3208,6 +3245,13 @@ pub struct StreamState {
     /// under the lock of `reliability`.
     tx_reset_at: AtomicU64,
     tx_resumed_at: AtomicU64,
+    /// Of `tx_bytes_sent`, what was sent before that reset, and by a closed
+    /// predecessor, which a reset may still be about.
+    tx_reset_bytes: AtomicU64,
+    /// The stream went on after a reset with more than was written off on its
+    /// way, and which of it the receiver's total counted was not to be told.
+    /// See [`Self::settle_after_reset`].
+    tx_unsettled: AtomicBool,
     /// Fair-scheduler quantum multiplier (1 = equal share).
     fairness_weight: u8,
     /// Configured initial credit window in **bytes** for this stream's
@@ -3443,11 +3487,13 @@ impl InOrderBuffer {
         Some(frame)
     }
 
-    fn clear(&mut self) -> usize {
-        let dropped = self.held.len();
-        self.held.clear();
-        self.set_bytes(0);
-        dropped
+    /// Drop the frames below `below`.
+    fn clear_below(&mut self, below: u64) -> usize {
+        let kept = self.held.split_off(&below);
+        let dropped = std::mem::replace(&mut self.held, kept);
+        let cost = |frame: &HeldFrame| Self::cost(frame.decrypted.len());
+        self.set_bytes(self.bytes - dropped.values().map(cost).sum::<usize>());
+        dropped.len()
     }
 
     fn set_bytes(&mut self, bytes: usize) {
@@ -3687,6 +3733,8 @@ impl StreamState {
             tx_mode_boundary: AtomicU64::new(u64::MAX),
             tx_reset_at: AtomicU64::new(0),
             tx_resumed_at: AtomicU64::new(0),
+            tx_reset_bytes: AtomicU64::new(0),
+            tx_unsettled: AtomicBool::new(false),
             fairness_weight: fairness_weight.max(1),
             tx_window: AtomicU32::new(tx_window),
             opened_window: tx_window,
@@ -3768,6 +3816,9 @@ impl StreamState {
         let credit = open.min(tail.max_consumed_seen - 1);
         self.tx_bytes_sent
             .store(tail.tx_bytes_sent, Ordering::Release);
+        // A reset of the predecessor may be on its way.
+        self.tx_reset_bytes
+            .store(tail.tx_bytes_sent, Ordering::Release);
         self.max_consumed_seen
             .store(tail.max_consumed_seen, Ordering::Release);
         self.overdraft.store(tail.overdraft, Ordering::Release);
@@ -3824,6 +3875,10 @@ impl StreamState {
         }
         drop(continued);
         self.apply_authoritative_grant(total_consumed);
+        if self.tx_unsettled.load(Ordering::Relaxed) {
+            let _admissions = self.reliability.lock();
+            self.settle_after_reset(Some(ack_seq));
+        }
     }
 
     /// Refresh last-activity timestamp. Called on every send and on
@@ -4084,7 +4139,7 @@ impl StreamState {
     /// in front of these frames are never arriving and releasing
     /// them would be delivery out of order.
     pub fn clear_in_order_hold(&self) -> usize {
-        self.inorder.lock().clear()
+        self.inorder.lock().clear_below(u64::MAX)
     }
 
     /// Fair-scheduler weight for this stream.
@@ -4751,7 +4806,7 @@ impl StreamState {
         self.touch();
         // Nothing below the boundary is coming any more.
         self.rx_seq
-            .store(boundary.saturating_sub(1), Ordering::Relaxed);
+            .fetch_max(boundary.saturating_sub(1), Ordering::Relaxed);
         self.rx_mode_boundary.store(boundary, Ordering::Release);
         self.rx_boundary_signalled.store(true, Ordering::Release);
     }
@@ -4761,25 +4816,64 @@ impl StreamState {
         let _no_hand_back = self.reliability.lock();
         let next = self.tx_seq.load(Ordering::Acquire);
         self.tx_reset_at.store(next, Ordering::Release);
+        self.tx_reset_bytes
+            .store(self.tx_bytes_sent(), Ordering::Release);
         next
     }
 
-    /// The send half goes on after an acknowledged reset. What was sent and
-    /// not reported consumed is written off, so the receiver's later totals,
-    /// which never count it, still open the window fully.
-    fn resume_send(&self) {
+    /// Refund a send of a sequence below the reset: it was never made, so it is
+    /// not among what the reset gives up on.
+    fn refund_below_reset(&self, bytes: u32) {
+        self.tx_reset_bytes
+            .update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                v.saturating_sub(u64::from(bytes))
+            });
+    }
+
+    /// The send half goes on after a reset acknowledged at `resume_at`. What was
+    /// sent before it and not reported consumed is written off, so the
+    /// receiver's later totals, which never count it, still open the window
+    /// fully. `false` if the stream stays closed: a later reset was decided on,
+    /// or it has failed again.
+    ///
+    /// The receiver's total does not say which bytes it is of. If it counts any
+    /// that were sent after the reset, they are taken for older ones, and as
+    /// much too little is written off, never too much:
+    /// [`Self::settle_after_reset`] makes up for it.
+    fn resume_send(&self, resume_at: u64) -> bool {
         // Admissions spend credit under this lock.
         let mut reliability = self.reliability.lock();
-        reliability.resume_send();
-        self.tx_resumed_at
-            .store(self.tx_reset_at.load(Ordering::Acquire), Ordering::Release);
-        let sent = self.tx_bytes_sent.load(Ordering::Acquire);
-        let seen = self.max_consumed_seen.swap(sent, Ordering::AcqRel);
-        self.tx_written_off
-            .fetch_add(sent.saturating_sub(seen), Ordering::AcqRel);
-        self.overdraft.store(0, Ordering::Release);
-        self.tx_credit_remaining
-            .store(self.tx_window(), Ordering::Release);
+        if self.tx_reset_at.load(Ordering::Acquire) > resume_at {
+            return false;
+        }
+        reliability.resume_send(resume_at);
+        self.tx_resumed_at.store(resume_at, Ordering::Release);
+        let before = self.tx_reset_bytes.load(Ordering::Acquire);
+        self.write_off(before);
+        self.tx_unsettled
+            .store(self.tx_bytes_sent() > before, Ordering::Release);
+        self.settle_after_reset(reliability.ack_frontier());
+        !reliability.send_failed()
+    }
+
+    /// Of the first `sent` bytes, those not reported consumed are lost.
+    fn write_off(&self, sent: u64) {
+        let lost = self.apply_consumed_total(sent);
+        self.tx_written_off.fetch_add(lost, Ordering::AcqRel);
+    }
+
+    /// Once the receiver has every sequence handed out so far, nothing is on its
+    /// way, and what it has not reported consumed was written off or is by now.
+    /// The first such moment after [`Self::resume_send`] settles what that had
+    /// to leave open. Under the lock of `reliability`. Returns whether it did.
+    fn settle_after_reset(&self, ack_frontier: Option<u64>) -> bool {
+        let open = self.tx_unsettled.load(Ordering::Acquire);
+        if !open || ack_frontier != Some(self.current_tx_seq()) {
+            return false;
+        }
+        self.tx_unsettled.store(false, Ordering::Release);
+        self.write_off(self.tx_bytes_sent());
+        true
     }
 
     /// End the RECEIVE lifetime this stream has been tracking: drop
@@ -7997,6 +8091,210 @@ mod tests {
             drop(next);
             assert_eq!(session.stream_reset(35).resume_at, resume_at, "{case}");
         }
+    }
+
+    /// When only the receive half ended, the send half goes on after the reset.
+    /// The acknowledgement writes off what the reset gave up on, and nothing
+    /// that was sent since: packets, slots and credit alike.
+    #[test]
+    fn what_is_sent_after_a_reset_outlives_its_acknowledgement() {
+        for consumed_early in [0, 100] {
+            let (session, _) = admission_session(37, true, 1000);
+            session.resume_after_reset(37);
+            let send = || {
+                let mut ticket = admit(&session, request(37, 1, 100, true));
+                let d = tx_descriptor(&ticket);
+                ticket.commit(100, || d);
+                ticket.first_seq()
+            };
+            let state = || session.try_stream(37).unwrap();
+            let credit = || state().tx_credit_remaining();
+            let grant = |consumed, ack_seq| {
+                state().apply_grant(consumed, ack_seq);
+                state().with_reliability(|r| r.on_ack(ack_seq, 6));
+            };
+            let waiting = || {
+                let waiting = pending_descriptors(&session, 37);
+                waiting.iter().map(|d| d.0).collect::<Vec<_>>()
+            };
+
+            assert_eq!([send(), send()], [0, 1]);
+            let mut old = admit(&session, request(37, 1, 100, true));
+            session.note_receive_terminal(37);
+            for id in session.take_receive_terminals() {
+                session.begin_stream_reset(id);
+            }
+            let resume_at = session.take_due_resets()[0].resume_at;
+            assert_eq!([send(), send()], [resume_at, 4]);
+            let mut new = admit(&session, request(37, 1, 100, true));
+            // The first packet behind the reset overtook it, or did not.
+            grant(consumed_early, 0);
+            assert_eq!(credit(), 400 + consumed_early as u32);
+
+            session.on_stream_reset_ack(StreamResetAck {
+                stream_id: 37,
+                resume_at,
+            });
+            assert_eq!(waiting(), [3, 4]);
+            assert_eq!(credit(), 700, "3, 4 and 5 are on their way");
+            assert_eq!(
+                state().with_reliability(|r| r.retransmit_headroom()),
+                Some(32 - 4)
+            );
+
+            // The one below was still being sent: it is written off as well.
+            let d = tx_descriptor(&old);
+            old.commit(100, || d);
+            assert_eq!(waiting(), [3, 4]);
+            let d = tx_descriptor(&new);
+            new.commit(100, || d);
+            assert_eq!(waiting(), [3, 4, 5]);
+            assert_eq!(
+                state().with_reliability(|r| r.retransmit_headroom()),
+                Some(32 - 3)
+            );
+
+            grant(200, 5);
+            assert_eq!(waiting(), [5]);
+            assert!(credit() <= 900 && credit() >= 800);
+            grant(300, 6);
+            assert_eq!(
+                (waiting(), credit()),
+                (vec![], 1000),
+                "all is accounted for"
+            );
+            assert_eq!(state().tx_overdraft(), 0);
+            assert_eq!(state().tx_bytes_sent(), 600);
+            assert_eq!(state().tx_written_off(), 300);
+        }
+    }
+
+    /// The window full of what was sent after the reset and has arrived before
+    /// its acknowledgement: no grant is to come, and sending goes on.
+    #[test]
+    fn a_window_that_filled_after_a_reset_opens_again() {
+        let (session, _) = admission_session(38, true, 1000);
+        session.resume_after_reset(38);
+        let send = |bytes| {
+            let mut ticket = admit(&session, request(38, 1, bytes, true));
+            let d = tx_descriptor(&ticket);
+            ticket.commit(bytes, || d);
+        };
+        send(500);
+        session.begin_stream_reset(38);
+        let resume_at = session.take_due_resets()[0].resume_at;
+        send(500);
+        {
+            let state = session.try_stream(38).unwrap();
+            state.apply_grant(500, 2);
+            state.with_reliability(|r| r.on_ack(2, 2));
+        }
+        session.on_stream_reset_ack(StreamResetAck {
+            stream_id: 38,
+            resume_at,
+        });
+        send(1000);
+    }
+
+    /// A stream that was closed with packets unacknowledged and opened again: the
+    /// reset is of its predecessor, and its acknowledgement opens this one.
+    #[test]
+    fn a_reset_of_a_closed_stream_opens_its_successor() {
+        let (session, _) = admission_session(40, true, 20_000);
+        let mut sent = admit(&session, request(40, 2, 15_000, true));
+        for bytes in [10_000, 5_000] {
+            let d = tx_descriptor(&sent);
+            sent.commit(bytes, || d);
+        }
+        {
+            let state = session.try_stream(40).unwrap();
+            state.apply_grant(10_000, 1);
+            state.with_reliability(|r| r.on_ack(1, 2));
+        }
+        session.close_stream(40);
+        assert_eq!(session.take_receive_terminals(), [40]);
+        session.begin_stream_reset(40);
+        let resume_at = session.take_due_resets()[0].resume_at;
+        session.open_stream_full(40, true, 1, 20_000);
+        session.resume_after_reset(40);
+        assert!(matches!(
+            session.admit_tx(request(40, 1, 100, true)),
+            TxAdmission::SendFailed
+        ));
+        session.on_stream_reset_ack(StreamResetAck {
+            stream_id: 40,
+            resume_at,
+        });
+        let mut next = admit(&session, request(40, 1, 100, true));
+        assert_eq!(next.first_seq(), resume_at);
+        let d = tx_descriptor(&next);
+        next.commit(100, || d);
+        let state = session.try_stream(40).unwrap();
+        // The receiver kept its stream, and never got the 5,000.
+        state.apply_grant(10_100, 3);
+        assert_eq!(state.tx_credit_remaining(), 20_000);
+    }
+
+    /// A second reset takes the place of one not acknowledged yet, and only
+    /// its own acknowledgement counts, for all that is below it.
+    #[test]
+    fn a_second_reset_before_the_first_is_acknowledged() {
+        let (session, _) = admission_session(39, true, 1000);
+        session.resume_after_reset(39);
+        let send = || {
+            let mut ticket = admit(&session, request(39, 1, 100, true));
+            let d = tx_descriptor(&ticket);
+            ticket.commit(100, || d);
+        };
+        let ack = |resume_at| {
+            session.on_stream_reset_ack(StreamResetAck {
+                stream_id: 39,
+                resume_at,
+            });
+            let state = session.try_stream(39).unwrap();
+            (
+                pending_descriptors(&session, 39).len(),
+                state.tx_credit_remaining(),
+            )
+        };
+        send();
+        session.begin_stream_reset(39);
+        send();
+        // Given up on purpose, and the tick has not said so yet.
+        assert!(session.abandon_stream_send(39));
+        assert_eq!(ack(1), (1, 900));
+        assert!(matches!(
+            session.admit_tx(request(39, 1, 100, true)),
+            TxAdmission::SendFailed
+        ));
+        assert_eq!(session.take_failed_stream_ids(), [39], "still to be told");
+        session.latch_send_failed(39);
+        session.begin_stream_reset(39);
+        session.begin_stream_reset(39);
+        assert_eq!(ack(1), (1, 900), "the old one says nothing of the new");
+        assert_eq!(ack(2), (0, 1000));
+        send();
+
+        // The receiver's side: a late copy of the first is no news after the
+        // second, and changes nothing.
+        let (session, _) = admission_session(39, true, 1000);
+        let reset = |resume_at| {
+            session.apply_stream_reset(StreamReset {
+                stream_id: 39,
+                resume_at,
+            })
+        };
+        assert!(reset(1) && reset(2));
+        assert!(session.latch_recv_failed(39));
+        assert!(!reset(1) && !reset(2));
+        assert!(session.is_recv_failed(39), "it failed after them");
+        assert!(reset(3) && !session.is_recv_failed(39));
+        let acks: Vec<u64> = session
+            .take_reset_acks()
+            .iter()
+            .map(|a| a.resume_at)
+            .collect();
+        assert_eq!(acks, [1, 2, 3], "each is acknowledged");
     }
 
     /// Nor is a sequence that the peer says it has, sent or not: the packet

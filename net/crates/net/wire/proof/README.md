@@ -82,13 +82,13 @@ sequence numbers. None from `SEQUENCE_END` on, 65 below `u64::MAX`, is taken in 
   ([`src/reliable_nack.rs`](src/reliable_nack.rs)) gives exactly those, each once.
 - **The retransmit window** (`any_calls` in [`src/reliable_window.rs`](src/reliable_window.rs)). Let
   sends, reservations and acknowledgements with any numbers and ranges come in any order. A packet that
-  was sent stays, unless the receiver said that it has it, a reset was acknowledged after it, a packet
-  sent without a slot took its place, or the stream gave up on it or a later one and says so. An
-  acknowledgement of a number that was not handed out yet when it arrived is not applied, so none
-  counts for a packet sent later. An applied one takes every packet it covers at once, and the packets
-  stay in the order of their numbers, which is how a NACK finds them. Slots reserved are those that
-  callers still hold, and packets and slots together stay within the limit, or one above it if a packet
-  was ever sent without a slot.
+  was sent stays, unless the receiver said that it has it, a reset that names a later one was
+  acknowledged after it, a packet sent without a slot took its place, or the stream gave up on it or
+  a later one and says so. An acknowledgement of a number that was not handed out yet when it arrived
+  is not applied, so none counts for a packet sent later. An applied one takes every packet it covers
+  at once, and the packets stay in the order of their numbers, which is how a NACK finds them. Slots
+  reserved are those that callers still hold, and packets and slots together stay within the limit,
+  or one above it if a packet was ever sent without a slot.
 
 ### The small wire formats
 
@@ -160,7 +160,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 179 broken versions, each of which has to be refused
+    ./mutants.sh                   # 182 broken versions, each of which has to be refused
 
 ## When you change the code
 

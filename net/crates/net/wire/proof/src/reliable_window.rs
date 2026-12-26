@@ -67,9 +67,12 @@ impl<P: Numbered> Window<P> {
         &&& forall|n: u64| #[trigger] self.tracks(n) ==> b.tracks(n)
         &&& forall|n: u64| #[trigger] b.tracks(n) ==> self.tracks(n) || no_less(self.abandoned_seq, Some(n))
     }
-    pub(super) closed spec fn restarted(self, b: Self) -> bool {
-        self.pending@.len() == 0 && self.sacked@.len() == 0 && self.abandoned_seq is None
-            && self == (Window { pending: self.pending, sacked: self.sacked, abandoned_seq: None, ..b })
+    /// `self` is `b` without the packets below `below`, and without what was given up on there.
+    pub(super) closed spec fn written_off(self, b: Self, below: u64) -> bool {
+        &&& self == (Window { pending: self.pending, abandoned_seq: self.abandoned_seq, ..b })
+        &&& self.abandoned_seq == match b.abandoned_seq { Some(n) if n >= below => Some(n), _ => None }
+        &&& self.pending@.len() <= b.pending@.len()
+        &&& forall|p: P| #[trigger] self.pending@.contains(p) <==> b.pending@.contains(p) && p.number() >= below
     }
 }
 
@@ -199,8 +202,8 @@ pub(super) enum Call {
     AckRanges(u64, Vec<(u64, u64)>, u64),
     /// The timeout gives up on the packets with these numbers. Any others may be sent again.
     TimedOut(Vec<u64>),
-    /// The receiver acknowledged a reset: what was sent before is written off.
-    Resume,
+    /// The receiver acknowledged a reset: what is below the number it names is written off.
+    Resume(u64),
     Grow(usize),
 }
 /// What came of a call.
@@ -242,8 +245,8 @@ pub(super) open spec fn says_received(calls: Seq<Call>, j: int, n: u64) -> bool 
 pub(super) open spec fn before_handed_out(calls: Seq<Call>, j: int, n: u64) -> bool {
     match calls[j] { Call::Ack(_, next) => next <= n, Call::AckRanges(_, _, next) => next <= n, _ => false }
 }
-/// Call `j` took the slot of packet `n`, or came after a reset that wrote it off.
-pub(super) open spec fn displaced(calls: Seq<Call>, log: Seq<Outcome>, j: int, n: u64) -> bool { calls[j] is Resume || log[j].evicted == Some(n) }
+/// Call `j` took the slot of packet `n`, or acknowledged a reset that wrote it off.
+pub(super) open spec fn displaced(calls: Seq<Call>, log: Seq<Outcome>, j: int, n: u64) -> bool { (calls[j] matches Call::Resume(below) && n < below) || log[j].evicted == Some(n) }
 /// Why packet `n`, sent with call `i`, is not kept.
 pub(super) open spec fn ended(calls: Seq<Call>, log: Seq<Outcome>, i: int, j: int, n: u64) -> bool {
     says_received(calls, j, n) || i < j && displaced(calls, log, j, n)
@@ -270,7 +273,7 @@ impl Keep<Sent> for GiveUpOn<'_> {
 /// THEOREM. Make any calls on a new window, in any order: send, reserve and give back slots, and let
 /// acknowledgements arrive with any numbers and any ranges, for what was sent or was not, old or new.
 /// - A packet that was sent can still be sent again, unless an acknowledgement says that the receiver
-///   has it, a reset was acknowledged after it, a packet sent without a slot took its place, or the
+///   has it, a reset that names a later one was acknowledged after it, a packet sent without a slot took its place, or the
 ///   stream has given up on it or a later one, which `abandoned_seq` then says.
 /// - An acknowledgement that arrived before a number was handed out is never the reason that the packet
 ///   with that number cannot be sent again. One that beat the registration of its packet can be.
@@ -352,7 +355,7 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
                 }
             }
             Call::TimedOut(numbers) => window.retain(&mut GiveUpOn(numbers)),
-            Call::Resume => window.forget_sent(),
+            Call::Resume(below) => window.forget_below(*below),
             Call::Grow(n) => window.grow(*n),
         }
         log.push(outcome);
@@ -379,13 +382,14 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
                 }
                 Call::Ack(a, _) => { by_number(window.packets_view(), was.packets_view(), gone); }
                 Call::AckRanges(a, r, _) => { by_number(window.packets_view(), was.packets_view(), gone); }
+                Call::Resume(below) => { by_number(window.packets_view(), was.packets_view(), gone); }
                 _ => {}
             }
             assert forall|n: u64| #[trigger] was.tracks(n) implies window.tracks(n) || gone(n) || no_less(window.given_up(), Some(n)) by {}
             assert forall|n: u64| #[trigger] window.tracks(n) implies was.tracks(n) || sent(c, now, at as int, n) by {}
             assert forall|n: u64| #[trigger] sent(c, now, at as int, n) implies window.tracks(n) || was.reported(n) by {}
             assert forall|n: u64| #[trigger] window.reported(n) implies was.reported(n) || says_received(c, at as int, n) by { reveal(within); }
-            assert(no_less(window.given_up(), was.given_up()) || c[at as int] is Resume);
+            assert(no_less(window.given_up(), was.given_up()) || (c[at as int] matches Call::Resume(below) && was.given_up() matches Some(m) && m < below));
             // And so what holds after it.
             assert forall|n: u64| #[trigger] window.reported(n) implies exists|j: int| 0 <= j < at + 1 && #[trigger] says_received(c, j, n) by {
                 if says_received(c, at as int, n) {} else { let j = choose|j: int| 0 <= j < at && #[trigger] says_received(c, j, n); assert(says_received(c, j, n)); }
@@ -400,7 +404,7 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
                     if exists|j: int| 0 <= j < at && #[trigger] ended(c, earlier, i, j, n) {
                         let j = choose|j: int| 0 <= j < at && #[trigger] ended(c, earlier, i, j, n);
                         assert(now[j] == earlier[j]); assert(ended(c, now, i, j, n));
-                    } else if gone(n) || c[at as int] is Resume { assert(ended(c, now, i, at as int, n)); }
+                    } else if gone(n) || !no_less(window.given_up(), was.given_up()) && no_less(was.given_up(), Some(n)) { assert(ended(c, now, i, at as int, n)); }
                 }
             }
             assert forall|n: u64| #[trigger] window.tracks(n) implies exists|i: int| 0 <= i < at + 1 && #[trigger] sent(c, now, i, n) by {

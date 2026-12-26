@@ -534,12 +534,31 @@ impl<P: Numbered> Window<P> {
         proof! { assert(old(self).pending@.take(len as int) == old(self).pending@); }
     }
 
-    /// Forget every packet, what was reported received in ranges, and what
-    /// was given up on.
-    #[cfg_attr(verus_only, verus_spec(ensures final(self).wf(), final(self).restarted(*old(self))))]
-    pub(super) fn forget_sent(&mut self) {
-        self.pending.clear();
-        self.sacked.clear();
-        self.abandoned_seq = None;
+    /// Forget every packet below `below`, and that one of them was given up on.
+    /// What was reported received stays true.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf()
+        ensures final(self).wf(), final(self).written_off(*old(self), below)
+    ))]
+    pub(super) fn forget_below(&mut self, below: u64) {
+        #[cfg_attr(verus_only, verus_spec(
+            invariant self.wf(), self.only_packets(*old(self)), self.pending@.len() <= old(self).pending@.len(),
+                forall|p: P| #[trigger] self.pending@.contains(p) ==> old(self).pending@.contains(p),
+                forall|p: P| #[trigger] old(self).pending@.contains(p) && p.number() >= below ==> self.pending@.contains(p),
+            ensures self.pending@.len() == 0 || self.pending@[0].number() >= below,
+            decreases self.pending@.len()
+        ))]
+        while let Some(front) = self.pending.front() {
+            #[cfg(verus_only)]
+            proof! { taken_out(self.pending@, 0); }
+            if front.seq() >= below {
+                break;
+            }
+            self.pending.pop_front();
+        }
+        self.abandoned_seq = match self.abandoned_seq {
+            Some(seq) if seq >= below => Some(seq),
+            _ => None,
+        };
     }
 }

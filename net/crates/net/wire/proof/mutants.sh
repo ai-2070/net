@@ -141,11 +141,14 @@ tx-run-moves-too-few|window|s/^            while at > 0 {/            while at >
 tx-run-leaves-one|window|s/while popped < gone {/while popped + 1 < gone {/
 tx-run-takes-one-more|window|s/self.pending.truncate(len - gone);/self.pending.truncate(len - gone - 1);/
 tx-found-past-the-last|window|s/if high > 0 && self.pending.high - 1..seq() < seq {/if high > 0 \&\& self.pending[high - 1].seq() <= seq {/
+tx-reset-takes-the-next|window|s/if front.seq() >= below {/if front.seq() > below {/
+tx-reset-forgets-a-later-failure|window|s/Some(seq) if seq >= below => Some(seq),/Some(seq) if false => Some(seq),/
+theorem-reset-takes-all|reliable_window|s/matches Call::Resume(below) \&\& n < below) || log/matches Call::Resume(below) \&\& n + 1 < below) || log/
 theorem-nothing-waived|reliable_received|s/Event::Waived(b) => n < b <= top() || known/Event::Waived(b) => known/
 theorem-fewer-ranges|reliable_received|s/<= r.held <= 32$/<= r.held <= 31/
 theorem-names-more|reliable_nack|s/next < n <= next + 64 \&\&/next < n <= next + 63 \&\&/
 theorem-unsent-by-one-more|reliable_window|s/Call::Ack(_, next) => next <= n,/Call::Ack(_, next) => next <= n + 1,/
-theorem-never-evicts|reliable_window|s/calls\[j\] is Resume || log\[j\].evicted == Some(n)/calls[j] is Resume/
+theorem-never-evicts|reliable_window|s/ || log\[j\].evicted == Some(n) }/ }/
 theorem-never-gives-up|reliable_window|s/==> r.0.tracks(n) || no_less(r.0.given_up(), Some(n))$/==> r.0.tracks(n)/
 theorem-limit-never-passed|reliable_window|s/r.0.taken() <= r.0.limit() + 1,/r.0.taken() <= r.0.limit(),/
 net-header-short|protocol|s/if data.len() < HEADER_SIZE {/if data.len() < HEADER_SIZE - 1 {/

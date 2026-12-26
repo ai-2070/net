@@ -643,13 +643,22 @@ impl SessionState {
     /// that stream's terminal disposition and its owner has already
     /// been told. Reporting again would ask the ingress to reset a
     /// stream because it was reset.
-    fn retire_stream_groups(&mut self, stream_id: u64, epoch: u64, now: Instant) -> usize {
+    fn retire_stream_groups(
+        &mut self,
+        stream_id: u64,
+        epoch: u64,
+        below: u64,
+        now: Instant,
+    ) -> usize {
         let mut fence = Vec::new();
         self.groups.retain(|(id, partial)| {
             // **R4-7:** the epoch as well as the id. A reset ends one
             // receive lifetime; a predecessor's groups are not that
             // lifetime's and a successor's are somebody else's.
             if partial.provenance.stream_id != stream_id || partial.epoch != epoch {
+                return true;
+            }
+            if partial.pieces.iter().all(|piece| piece.sequence >= below) {
                 return true;
             }
             fence.push(*id);
@@ -1025,14 +1034,25 @@ impl RtcReassembly {
     /// id — and a predecessor's leftovers are not ended by a
     /// successor's reset either; their own lifetime already settled
     /// them.
-    pub fn retire_stream(&self, session_id: u64, stream_id: u64, epoch: u64, now: Instant) {
+    ///
+    /// Only groups that begin below `below`, where the reset lets the
+    /// stream go on: a later one overtook the reset, and is still
+    /// coming. `u64::MAX` for all.
+    pub fn retire_stream(
+        &self,
+        session_id: u64,
+        stream_id: u64,
+        epoch: u64,
+        below: u64,
+        now: Instant,
+    ) {
         let released = {
             let Some(mut entry) = self.sessions.get_mut(&session_id) else {
                 return;
             };
             entry
                 .value_mut()
-                .retire_stream_groups(stream_id, epoch, now)
+                .retire_stream_groups(stream_id, epoch, below, now)
         };
         if released > 0 {
             self.reset_retired_total
@@ -2485,7 +2505,9 @@ mod tests {
         let _ = r.accept(part_seq(SESSION, 1, 0, FRAG_FRAGMENTED, 4, piece(32)), now);
         let _ = r.accept(other, now);
         assert_eq!(r.held_bytes(SESSION), 48);
-        r.retire_stream(SESSION, STREAM, EPOCH, now);
+        r.retire_stream(SESSION, STREAM, EPOCH, 4, now);
+        assert_eq!(r.held_bytes(SESSION), 48, "4 is where the stream goes on");
+        r.retire_stream(SESSION, STREAM, EPOCH, 5, now);
         assert_eq!(
             r.held_bytes(SESSION),
             16,
