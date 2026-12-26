@@ -260,9 +260,8 @@ its interval, and the provider sends every live stream's update together.
 
 ### Lost updates
 
-Registrations and updates are single unacknowledged datagrams. For its retained
-demand a consumer notices two losses that would leave it without readiness, and
-registers again:
+Registrations and updates are single unacknowledged datagrams. A consumer
+notices two losses that would leave it without readiness, and registers again:
 
 - **The first answer.** Either the first registration or the first update was
   lost. The wait is the measured round trip plus the cadence floor, which a
@@ -287,8 +286,15 @@ an update too, instead of waiting for the next scheduled one. An older provider
 takes the repeat as an ordinary refresh, and the stream is back with its next
 scheduled update.
 
-A stream watched through an organization leader or a relay, or by a caller that
-keeps its own leases, waits for that update.
+This covers retained demand and every lease of
+`MeshNode::acquire_sensing_interest_lease`. The caller of the latter renews it,
+and no ordinary resend takes over. So its first registration is repeated until
+half its lifetime has passed, less and less often. A lease that was released or
+has lapsed is not repeated. `register_sensing_interest` holds no lease: what it
+registers is only sent again when the caller does so.
+
+A stream watched through an organization leader or a relay waits for the next
+scheduled update.
 
 The state edge is a **wake, never a value**. A woken beat carries
 whatever the evaluator reads at beat time, so publish the new state
@@ -406,7 +412,7 @@ up to `ttl/2`. Once updates arrive, only the ordinary renewal is left. A new
 session with a provider starts this over: the provider may have restarted
 and forgotten every registration, and what it sent before does not count
 as an answer. This
-covers retained demand; a caller that keeps its own leases resends them
+covers retained demand; a caller that keeps its own leases renews them
 itself.
 
 A retention takes THREE facts from one acquisition transaction: the

@@ -20208,14 +20208,27 @@ impl MeshNode {
     /// organization-routing layer converts such a failure into `Potential`
     /// and keeps routing deterministically; sensing failure is never
     /// invocation failure.
+    ///
+    /// The caller renews what it holds. The node only repeats a registration
+    /// whose answer was lost: the first one, and one after the provider
+    /// announced anew. A repeat renews the row for one lifetime, and none goes
+    /// out after half a lifetime without an answer.
     pub fn acquire_sensing_interest_lease(
         &self,
         spec: &sensing::InterestSpec,
         provider: u64,
         requested_sample_interval: Duration,
     ) -> Result<sensing::SensingLeaseTicket, SensingRegistrationError> {
-        self.acquire_sensing_interest_lease_seamed(spec, provider, requested_sample_interval, None)
-            .map(|acquired| acquired.ticket)
+        let acquired =
+            self.acquire_sensing_interest_lease_owned(spec, provider, requested_sample_interval)?;
+        if acquired.provenance == SensingArmProvenance::Established {
+            // Renewing the lease is the caller's. Seeing to it that this
+            // registration is answered is the node's.
+            if let Some(node) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
+                Self::await_first_update(&node, acquired.ticket.key, acquired.installation_id);
+            }
+        }
+        Ok(acquired.ticket)
     }
 
     /// [`Self::acquire_sensing_interest_lease`] returning everything the
@@ -21458,6 +21471,10 @@ impl MeshNode {
         if schedule.terminal || schedule.asks.contains_key(&key) {
             return;
         }
+        // A lease can be taken outside a runtime, where no worker can start.
+        if schedule.worker.is_none() && tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
         let wake_before = schedule.next_wake();
         let at = ask.at;
         schedule.ask(key, ask);
@@ -21588,7 +21605,29 @@ impl MeshNode {
             }
             since = now;
         }
-        if now.duration_since(since) >= SENSING_RESEND_AFTER {
+        // Where nothing else repeats it, a first registration is repeated until
+        // its renewal is due.
+        let renewed = {
+            let schedule = self.sensing_refresh.lock();
+            let armed = schedule.armed.get(lease);
+            armed.is_some_and(|armed| armed.installation_id == *installation_id)
+        };
+        let end = if ask.anew || renewed {
+            SENSING_RESEND_AFTER
+        } else {
+            self.sensing_refresh_period()
+        };
+        if now.duration_since(since) >= end {
+            return None;
+        }
+        // A lease its holder let lapse stays lapsed.
+        let row = sensing::DownstreamId::LeasedLocal;
+        let table = self.sensing_interest_table.lock();
+        let live = table
+            .downstream_entry(&branch, row)
+            .is_some_and(|row| row.expires_at > now);
+        drop(table);
+        if !live {
             return None;
         }
         if self.refresh_sensing_interest_lease(lease, *installation_id)
