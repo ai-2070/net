@@ -1425,6 +1425,49 @@ async fn a_stale_release_spares_a_recreated_record() {
     assert!(matches!(c, PaymentDecision::Served { .. }), "{c:?}");
 }
 
+/// An attempt that was taken over while it verified does not settle: its
+/// successor has the quote, and a second settlement could pay twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attempt_taken_over_while_it_verified_does_not_settle() {
+    let facilitator = Arc::new(SteppedFacilitator::new(false, true));
+    let (engine, caller, _dir) = stepped_engine(facilitator.clone());
+    let quote = engine
+        .issue_quote(
+            caller.entity_id().clone(),
+            CAPABILITY,
+            requirements("2500"),
+            None,
+            NOW,
+            TTL,
+        )
+        .unwrap();
+    let attempt = |payer: &str, at: u64| {
+        let (engine, quote, payload) = (engine.clone(), quote.clone(), payload_for(&quote, payer));
+        tokio::spawn(async move {
+            engine
+                .accept_payment(&quote, &payload, VerificationTier::Observed, at)
+                .await
+        })
+    };
+
+    let a = attempt("payer-1", NOW + 1);
+    facilitator.verifies_started(1).await;
+    // Past the TTL, B takes over with another authorization and settles.
+    let b = attempt("payer-2", NOW + 5000);
+    facilitator.settle_entered[0].notified().await;
+
+    facilitator.verify_gate.notify_one();
+    let a = a.await.unwrap().unwrap();
+    assert!(matches!(a, PaymentDecision::InProgress), "{a:?}");
+    facilitator.settle_gate[0].notify_one();
+    let b = b.await.unwrap().unwrap();
+    assert!(matches!(b, PaymentDecision::Served { .. }), "{b:?}");
+    let settles = facilitator
+        .settles
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(settles, 1);
+}
+
 // ---------------------------------------------------------------------
 // billing durability: a lost log append is recovered on retry (M4)
 // ---------------------------------------------------------------------

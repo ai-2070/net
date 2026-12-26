@@ -1184,11 +1184,17 @@ impl CallerPaymentFlow {
     /// [`bytes`](X402Carry::bytes) are what a resumable caller persists
     /// and later hands back to [`pay_exact`](Self::pay_exact) unchanged.
     ///
+    /// A wallet that signs a different transfer every time (`solana`,
+    /// `xrpl`) is asked at most once per quote: its payload is kept with the
+    /// spend reservation, and every later attempt gets those bytes. So the
+    /// reservation has to be taken first ([`reserve_spend`](Self::reserve_spend)).
+    ///
     /// Dispatches on the quoted scheme/network; the selection guard in
     /// [`quote_bound`](Self::quote_bound) makes the fall-through
     /// unreachable in practice, and it fails closed anyway.
     pub async fn author(&self, quote: &PaymentQuote) -> Result<X402Carry<PaymentPayload>, String> {
         let requirements = quote.requirements.view();
+        let mut signs_afresh = false;
         let payload_object = if requirements.network.starts_with("mock:") {
             let nonce = {
                 let mut hasher = blake3::Hasher::new();
@@ -1223,11 +1229,22 @@ impl CallerPaymentFlow {
             // (partially-signed SPL transfer / presigned XRPL Payment) from
             // the intent derived from the quoted requirements, via the
             // shared `author_opaque_blob_payload` (kept symmetric with the
-            // HTTP door). Retry honesty on this mesh path: idempotency holds
-            // at the quote — a re-signed SPL blob binds a fresh blockhash; an
-            // xrpl retry must re-present the IDENTICAL blob (never re-sign
-            // with a fresh Sequence), an expired LastLedgerSequence means a
-            // fresh quote, not a fresh signature.
+            // HTTP door).
+            //
+            // One signature per quote. Signing again would make a second
+            // transfer (a fresh blockhash, a fresh Sequence) that can settle
+            // beside the first, while the spend policy counts one: a retry
+            // re-presents the IDENTICAL blob. One that has expired on chain
+            // needs a fresh quote, not a fresh signature.
+            let on_file = self
+                .spend
+                .signed_payload(&quote.quote_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(bytes) = on_file {
+                return X402Carry::from_bytes(bytes).map_err(|e| e.to_string());
+            }
+            signs_afresh = true;
             let namespace = requirements.network.split(':').next().unwrap_or_default();
             let signer = self
                 .signers
@@ -1240,14 +1257,25 @@ impl CallerPaymentFlow {
                 requirements.scheme, requirements.network
             ));
         };
-        X402Carry::author(&PaymentPayload {
+        let payload = X402Carry::author(&PaymentPayload {
             x402_version: X402_VERSION,
             resource: None,
             accepted: requirements.clone(),
             payload: payload_object,
             extensions: None,
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        if !signs_afresh {
+            return Ok(payload);
+        }
+        // On file before it goes anywhere. If another attempt at this quote
+        // was first, its payload is the one to send and this one is dropped.
+        let bytes = self
+            .spend
+            .record_signed_payload(&quote.quote_id, payload.bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        X402Carry::from_bytes(bytes).map_err(|e| e.to_string())
     }
 
     /// Stage 4 — deliver exactly these bytes and map the provider's

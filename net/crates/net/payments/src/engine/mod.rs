@@ -437,6 +437,13 @@ struct QuoteRecord {
     /// every legacy record.
     #[serde(default)]
     settle_ambiguous: bool,
+    /// The claims (by generation) that asked the facilitator to settle and
+    /// have not been told that nothing moved. While there is one the record is
+    /// not released, whoever holds it: an attempt that took over from a slow
+    /// one may be refused *because* the slow one has settled, and releasing
+    /// then would delete the only trace of that payment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settling: Vec<u64>,
     /// Which claim holds this record: bumped by every `Claim::Fresh`, the
     /// stale takeover included, and carried by that attempt to its release
     /// and completion.
@@ -1539,6 +1546,7 @@ impl PaymentEngine {
                         billing: None,
                         billing_published: false,
                         settle_ambiguous: false,
+                        settling: Vec::new(),
                         claim_generation: next_claim_generation(last_generation, 0),
                     };
                     s.consumed.insert(payload_hash.clone(), quote_id.clone());
@@ -1648,6 +1656,13 @@ impl PaymentEngine {
             return Ok(PaymentDecision::Rejected {
                 reason: RejectReason::VerifyRejected(reason),
             });
+        }
+
+        // On record before the facilitator is asked: from here on this attempt
+        // may have paid until it is told otherwise. An attempt that was taken
+        // over while it verified stops here, since its successor settles.
+        if !self.begin_settle(&quote.quote_id, generation).await? {
+            return Ok(PaymentDecision::InProgress);
         }
 
         // -- settle (facilitator I/O, no lock held).
@@ -3090,6 +3105,24 @@ impl PaymentEngine {
         Ok(())
     }
 
+    /// Record that the claim `generation` is about to settle. `false` if it no
+    /// longer holds the quote.
+    async fn begin_settle(&self, quote_id: &str, generation: u64) -> Result<bool, EngineError> {
+        let quote_id = quote_id.to_string();
+        let holds = mutate_json_if_changed::<EngineState, _, _>(&self.state_path, move |s| {
+            let holds = match s.quotes.get_mut(&quote_id) {
+                Some(rec) if rec.claim_generation == generation => {
+                    rec.settling.push(generation);
+                    true
+                }
+                _ => false,
+            };
+            (holds, holds)
+        })
+        .await?;
+        Ok(holds)
+    }
+
     async fn release_claim(
         &self,
         quote_id: &str,
@@ -3099,16 +3132,22 @@ impl PaymentEngine {
         let quote_id = quote_id.to_string();
         let payload_hash = payload_hash.to_string();
         mutate_json::<EngineState, _, _>(&self.state_path, move |s| {
+            // This attempt has been told that nothing moved.
+            if let Some(rec) = s.quotes.get_mut(&quote_id) {
+                rec.settling.retain(|g| *g != generation);
+            }
             // Only release an unsettled claim — once a chain exists, value
             // moved and the record is permanent. A record whose settlement
             // was ever ambiguous may have moved value too, so it is never
-            // released (PAY-03). And only this attempt's own claim: a record
+            // released (PAY-03), nor is one that another attempt is still
+            // settling. And only this attempt's own claim: a record
             // taken over since belongs to its successor (PAY-02).
             let unsettled = s.quotes.get(&quote_id).is_some_and(|r| {
                 r.claim_generation == generation
                     && r.chain.is_empty()
                     && r.billing.is_none()
                     && !r.settle_ambiguous
+                    && r.settling.is_empty()
             });
             if unsettled {
                 s.quotes.remove(&quote_id);
