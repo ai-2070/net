@@ -197,7 +197,8 @@ str0m = { version = "0.24.0", optional = true, default-features = false, feature
 # `net-mesh/webrtc` for every crate in a `cargo test --workspace`
 # build, i.e. on by default in practice.
 net = { package = "net-mesh", version = "0.50.0", path = "..", features = ["fixtures"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
+# `process`: the agent_swarm example runs an AI harness as a command.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util", "process"] }
 # Isolated temp dirs for the pin-store file tests.
 tempfile = "3"
 # `rtc_bootstrap_acme`'s qualification tests mint certificates with
@@ -492,6 +493,12 @@ required-features = ["net", "macros"]
 # readiness choosing the site for each inference stream.
 [[example]]
 name = "gpu_federation"
+required-features = ["net", "cortex"]
+
+# A swarm of AI agents: every agent a member of one organization, talking
+# through hubs, and cut off when its membership or a permission is revoked.
+[[example]]
+name = "agent_swarm"
 required-features = ["net", "cortex"]
 
 # OSDK-L X2 — generate a live cross-org call scenario (adopted authorities,

@@ -163,7 +163,32 @@ pub struct TaskBrief {
     pub revision: Option<String>,
 }
 
+/// The most bytes a configured service takes in a brief beside its prompt: the
+/// task id, the service and revision names, the context refs and the tags.
+pub const MAX_BESIDE_PROMPT_BYTES: usize = 64 * 1024;
+
+/// Bytes of briefs a [`TaskRegistry`] keeps for one submitter, and for all,
+/// on the free path ([`TaskRegistry::submit`]). It has no published bounds,
+/// takes a brief of up to 4 MiB from any peer, and keeps it for
+/// [`TERMINAL_RECORD_TTL_SECS`] after the task ended.
+const MAX_HELD_BY_OWNER: usize = 64 * 1024 * 1024;
+const MAX_HELD: usize = 256 * 1024 * 1024;
+/// A brief is charged for what it has over this, so that many small tasks are
+/// not refused.
+const HELD_FREE: usize = 4 * 1024;
+
 impl TaskBrief {
+    /// Bytes of text in the brief.
+    fn size(&self) -> usize {
+        let list = |texts: &[String]| texts.iter().map(String::len).sum::<usize>();
+        self.task_id.len()
+            + self.prompt.len()
+            + list(&self.context_refs)
+            + list(&self.tags)
+            + self.service.as_ref().map_or(0, String::len)
+            + self.revision.as_ref().map_or(0, String::len)
+    }
+
     /// A brief for `prompt` with a fresh random task id.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
@@ -274,7 +299,9 @@ impl TaskRecord {
 /// provider cannot quietly widen — or narrow — what a caller paid for.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct A2aBounds {
-    /// Largest accepted `prompt`, in UTF-8 bytes.
+    /// Largest accepted `prompt`, in UTF-8 bytes. The admission journal
+    /// keeps every reserved brief and is rewritten whole on each change, so a
+    /// large bound also makes each admission slower.
     pub max_prompt_bytes: u64,
     /// Largest accepted number of `context_refs`.
     pub max_context_refs: u64,
@@ -350,7 +377,17 @@ impl A2aOffer {
     /// strength of the earlier check. Capacity
     /// ([`max_in_flight`](A2aBounds::max_in_flight)) is not a brief
     /// property and is enforced by the serving path, not here.
+    ///
+    /// Everything beside the prompt has a joint limit of its own,
+    /// [`MAX_BESIDE_PROMPT_BYTES`]: the published bounds count refs but do
+    /// not size them, and a provider stores each brief it admits.
     pub fn check_bounds(&self, brief: &TaskBrief) -> Result<(), SubmitRejection> {
+        if brief.size() - brief.prompt.len() > MAX_BESIDE_PROMPT_BYTES {
+            return Err(SubmitRejection::BoundsExceeded {
+                field: "beside_prompt_bytes".to_string(),
+                limit: MAX_BESIDE_PROMPT_BYTES as u64,
+            });
+        }
         if brief.prompt.len() as u64 > self.bounds.max_prompt_bytes {
             return Err(SubmitRejection::BoundsExceeded {
                 field: "prompt_bytes".to_string(),
@@ -385,12 +422,9 @@ impl A2aOffer {
 
 /// One request for a page of a provider's catalog (`net.a2a.describe`).
 ///
-/// Discovery is **paginated** because a catalog is the largest reply in
-/// the protocol and one reply must fit one packet: a description, a
-/// `net.pricing.terms@1` document and a bounds table ride it *per
-/// service*, so a catalog that a provider can legitimately configure can
-/// outgrow the wire. Before pagination it simply was not delivered, and
-/// the caller waited out its own deadline.
+/// Discovery is **paginated** because one reply has a limit and a catalog
+/// does not: a description, a `net.pricing.terms@1` document and a bounds
+/// table ride it *per service*.
 ///
 /// The cursor is the last `service_id` the previous page returned.
 /// Catalog order is the provider's `BTreeMap` order and is fixed for the
@@ -751,6 +785,56 @@ struct Entry {
     /// Per-entry terminal-record retention, overriding
     /// [`TERMINAL_RECORD_TTL_SECS`]. `None` uses the global default.
     retention_secs: Option<u64>,
+    /// What the brief takes of the registry's budget, given back with the
+    /// entry.
+    _held: Option<Held>,
+}
+
+/// Bytes of large briefs in a registry, by submitter.
+type HeldBriefs = Arc<Mutex<HashMap<TaskOwner, usize>>>;
+
+struct Held {
+    briefs: HeldBriefs,
+    owner: TaskOwner,
+    bytes: usize,
+}
+
+impl Held {
+    /// `Ok(None)` when there is nothing to charge.
+    fn charge(
+        briefs: &HeldBriefs,
+        owner: TaskOwner,
+        brief: &TaskBrief,
+    ) -> Result<Option<Self>, SubmitRejection> {
+        let bytes = brief.size().saturating_sub(HELD_FREE);
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let mut held = briefs.lock();
+        let all: usize = held.values().sum();
+        let own = held.get(&owner).copied().unwrap_or(0);
+        if own + bytes > MAX_HELD_BY_OWNER || all + bytes > MAX_HELD {
+            return Err(SubmitRejection::BriefsHeld);
+        }
+        held.insert(owner, own + bytes);
+        Ok(Some(Self {
+            briefs: briefs.clone(),
+            owner,
+            bytes,
+        }))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut held = self.briefs.lock();
+        if let Some(own) = held.get_mut(&self.owner) {
+            *own -= self.bytes;
+            if *own == 0 {
+                held.remove(&self.owner);
+            }
+        }
+    }
 }
 
 /// How long `e`'s terminal record is kept: its own override, else `default`.
@@ -836,7 +920,7 @@ pub enum SubmitRejection {
     #[error("brief exceeds the offered limit for {field}: at most {limit}")]
     BoundsExceeded {
         /// Which bound was exceeded (`prompt_bytes`, `context_refs`,
-        /// `tags`, `tag_bytes`).
+        /// `tags`, `tag_bytes`, `beside_prompt_bytes`).
         field: String,
         /// The published limit.
         limit: u64,
@@ -859,6 +943,13 @@ pub enum SubmitRejection {
     /// before any payment is redeemed.
     #[error("this service is at capacity; retry once an in-flight task finishes")]
     Busy,
+    /// This executor already keeps as many bytes of briefs as it will, for
+    /// this submitter or for all. Retryable once older tasks are retired.
+    #[error(
+        "this executor keeps too many large briefs already; retry later, or move the bulk \
+         into a context artifact ref"
+    )]
+    BriefsHeld,
 }
 
 /// Notified once when a registry entry reaches a terminal [`TaskState`]:
@@ -1210,6 +1301,7 @@ pub struct TaskRegistry {
     hook: Option<TerminalHook>,
     /// When [`Self::reserve`] last walked the table (unix seconds).
     swept_at: Arc<AtomicU64>,
+    held: HeldBriefs,
 }
 
 impl TaskRegistry {
@@ -1274,6 +1366,18 @@ impl TaskRegistry {
         owner: TaskOwner,
         brief: TaskBrief,
     ) -> Result<Admission, SubmitRejection> {
+        self.admit(owner, brief, false)
+    }
+
+    /// [`Self::reserve`], against the registry's budget when `charged`. The
+    /// configured path is not: its offers bound the brief and the tasks in
+    /// flight, and a refusal there could follow a payment.
+    fn admit(
+        &self,
+        owner: TaskOwner,
+        brief: TaskBrief,
+        charged: bool,
+    ) -> Result<Admission, SubmitRejection> {
         let id = brief.task_id.clone();
         let key = (owner, id.clone());
         let mut map = self.inner.lock();
@@ -1300,6 +1404,10 @@ impl TaskRegistry {
                 None => Admission::Existing(id),
             });
         }
+        let held = match charged {
+            true => Held::charge(&self.held, owner, &brief)?,
+            false => None,
+        };
         let cancel = CancelToken::new();
         let (verdict, _rx) = watch::channel(None);
         map.insert(
@@ -1311,6 +1419,7 @@ impl TaskRegistry {
                 cancel: cancel.clone(),
                 reservation: Some(verdict),
                 retention_secs: None,
+                _held: held,
             },
         );
         drop(map);
@@ -1341,6 +1450,9 @@ impl TaskRegistry {
     /// awaits the verdict, because there a reservation can also end in a
     /// refusal.)
     ///
+    /// Refuses a large brief with [`SubmitRejection::BriefsHeld`] while the
+    /// registry keeps 64 MiB of them for this submitter, or 256 MiB in all.
+    ///
     /// Requires a tokio runtime context (the serve handler / a `#[tokio::test]`
     /// provides it).
     pub fn submit(
@@ -1350,7 +1462,7 @@ impl TaskRegistry {
         executor: Arc<dyn TaskExecutor>,
     ) -> Result<String, SubmitRejection> {
         let id = brief.task_id.clone();
-        match self.reserve(owner, brief)? {
+        match self.admit(owner, brief, true)? {
             Admission::Existing(existing) => Ok(existing),
             Admission::Pending(_) => Ok(id),
             Admission::Reserved(ticket) => Ok(ticket.launch(executor)),
@@ -1744,6 +1856,34 @@ mod tests {
             self.runs.fetch_add(1, Ordering::SeqCst);
             cancel.cancelled().await;
             Err("cancelled".to_string())
+        }
+    }
+
+    /// Large briefs are kept up to a limit for each submitter, and forgetting
+    /// one makes room. Small ones are always taken.
+    #[tokio::test]
+    async fn one_submitter_cannot_fill_the_registry() {
+        let reg = TaskRegistry::new();
+        let (alice, bob) = (TaskOwner::Peer(1), TaskOwner::Peer(2));
+        let large = || TaskBrief::new("x".repeat(4 * 1024 * 1024));
+        let submit = |owner, brief| reg.submit(owner, brief, completing_executor());
+
+        let first = submit(alice, large()).unwrap();
+        let refused = (0..32).find_map(|_| submit(alice, large()).err());
+        assert_eq!(refused, Some(SubmitRejection::BriefsHeld));
+        assert!(reg.list_for(alice).len() >= 16);
+        submit(alice, TaskBrief::new("small")).unwrap();
+        submit(bob, large()).unwrap();
+
+        wait_terminal_of(&reg, alice, &first).await;
+        assert!(reg.forget(alice, &first));
+        submit(alice, large()).unwrap();
+        assert_eq!(submit(alice, large()), Err(SubmitRejection::BriefsHeld));
+    }
+
+    async fn wait_terminal_of(reg: &TaskRegistry, owner: TaskOwner, id: &str) {
+        while !reg.status(owner, id).is_some_and(|s| s.is_terminal()) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
 

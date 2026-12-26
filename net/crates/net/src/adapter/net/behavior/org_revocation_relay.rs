@@ -41,8 +41,9 @@ use crate::adapter::net::identity::EntityId;
 /// in. Stripped before the handler runs, like the admission header.
 pub const ORG_REVOCATIONS_HEADER: &str = "net-org-revocations";
 
-/// Most bytes one relay header may carry (the whole header value). One nRPC
-/// request rides one packet, so the relay shares that budget with the proof.
+/// Most bytes one relay header may carry (the whole header value). A small
+/// request is kept to one packet, so there the relay shares that with the
+/// proof.
 pub const MAX_RELAY_HEADER_BYTES: usize = 4 * 1024;
 
 /// Most bundles one relay header may carry.

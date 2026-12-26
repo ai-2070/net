@@ -1,5 +1,5 @@
 """``call_with_retry`` does not run a handler again when only its reply was
-lost, over two real meshes. A reply over the 1 MiB limit is replaced by an
+lost, over two real meshes. A reply over the 4 MiB limit is replaced by an
 error after its handler ran; a handler that fails has the same status and no
 such mark.
 """
@@ -20,7 +20,7 @@ def test_a_handler_whose_reply_was_lost_is_not_run_again(mesh_pair) -> None:
 
     def lost(req):
         runs["lost"] += 1
-        return "x" * (2 * 1024 * 1024)
+        return "x" * (5 * 1024 * 1024)
 
     def failing(req):
         runs["failing"] += 1

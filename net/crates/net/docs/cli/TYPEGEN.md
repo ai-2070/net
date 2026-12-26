@@ -82,15 +82,13 @@ observation and all metadata fetches. If omitted, acquisition after attachment
 has one 30-second limit; observation still lasts at most five seconds and SDK
 RPC limits still apply. Schema/metadata failure preserves existing output.
 Publication after successful acquisition is not a crash-atomic transaction.
-Metadata uses the existing unary RPC transport. Updated native peers negotiate
-responses up to 1 MiB **including encoded status and headers**, split into bounded
-packets; the 8 KiB packet limit is unchanged. A roughly 22 KB live contract is
-covered, including offline regeneration after provider shutdown. Incomplete
-responses never become successful metadata. Older providers may still refuse
-responses above the single-packet limit. Over-limit responses return an explicit
-RPC size error. The handler may have completed; do not automatically retry.
-The [bounded response contract](../NRPC_LARGE_RESPONSES.md) describes sender
-admission limits, transfer deadlines and cancellation after handler completion.
+Metadata uses the existing unary RPC transport, whose responses may be up to
+4 MiB. A roughly 22 KB live contract is covered, including offline regeneration
+after provider shutdown. Incomplete responses never become successful metadata.
+Over-limit responses return an explicit RPC size error. The handler may have
+completed; do not automatically retry. [nRPC frames larger than one
+packet](../NRPC_LARGE_RESPONSES.md) describes sender admission limits, transfer
+deadlines and cancellation after handler completion.
 
 ### Filtering
 

@@ -2399,6 +2399,108 @@ mod node_level {
         );
     }
 
+    /// A request larger than a packet is refused on its headers when the
+    /// caller's membership is revoked, before its body is here. One from a
+    /// member in good standing arrives whole.
+    #[test]
+    fn a_revoked_caller_does_not_get_to_send_its_body() {
+        let world = World::at(clock::now_unix_secs());
+        let peer_ident = peer_identity();
+        let peer = peer_ident.node_id();
+        let (mut node, peer_session) = connected(peer);
+        let signed = net_leaf::announce::build_announcement(
+            &peer_ident,
+            &["test.anchor".to_string()],
+            1,
+            clock::now_unix_nanos(),
+            300,
+        )
+        .expect("announcement");
+        assert!(node.ingest_announcement(&signed));
+        let calls: Rc<RefCell<Vec<ServeCall>>> = Rc::new(RefCell::new(Vec::new()));
+        let handler_calls = Rc::clone(&calls);
+        let opts = ServeOptions {
+            shape: RpcCallShape::ServerStreaming,
+            access: ServeAccess::SameOrg,
+            provider_owner_org: world.owner_org,
+            skew_secs: 0,
+            default_live_ns: 300 * 1_000_000_000,
+            max_live_ns: 3600 * 1_000_000_000,
+            policy: None,
+        };
+        let handler = Rc::new(move |call| handler_calls.borrow_mut().push(call));
+        node.org_serve(SERVICE, opts, handler).expect("serve");
+        let floors = BTreeMap::from([(world.caller_entity.clone(), 4u32)]);
+        let bundle = OrgRevocationBundle::issue_at(&world.org, &floors, world.now_secs)
+            .expect("bundle issues");
+        node.ingest_org_revocation_bundle(&bundle.to_bytes())
+            .expect("bundle verifies");
+
+        let route = Channel::from_name(channel::request_channel(SERVICE).expect("c")).canonical();
+        let stream_id = channel::publish_stream_id(route);
+        let binding = node.peer_session_binding(peer).expect("session binding");
+        let provider = EntityId::from_bytes(*node.identity().entity().entity_id());
+        let body = Bytes::from(vec![7u8; 30_000]);
+        let pieces = |call_id: u64, generation: u32| {
+            let mut req = RpcRequestPayload {
+                service: SERVICE.to_string(),
+                deadline_ns: 0,
+                flags: FLAG_RPC_STREAMING_RESPONSE,
+                headers: Vec::new(),
+                body: body.clone(),
+            };
+            attach_signed_admission(
+                &mut req,
+                &world.intent_at(generation, provider.clone()),
+                call_id,
+                SERVICE,
+                RpcCallShape::ServerStreaming,
+                Some(binding),
+                clock::now_unix_nanos(),
+            )
+            .expect("mint");
+            let origin = world.caller_entity.origin_hash();
+            let frame = rpc_wire::encode_request_frame(origin, call_id, route, &req);
+            net_wire::rpc_fragment::split(Bytes::from(frame.expect("frame")), call_id as u32)
+                .expect("splits")
+        };
+        let send = |node: &mut LeafNode, piece: &Bytes| {
+            let packet = peer_packet(&peer_session, stream_id, 0, route as u16, piece);
+            node.on_datagram(peer, packet, clock::now());
+        };
+        let answers = |node: &mut LeafNode| -> Vec<RpcResponsePayload> {
+            drain_events(&peer_session, node)
+                .into_iter()
+                .filter_map(|event| match rpc_wire::decode_frame(event) {
+                    Ok(Some(RpcFrame::Response { payload, .. })) => Some(payload),
+                    _ => None,
+                })
+                .collect()
+        };
+        answers(&mut node);
+
+        let revoked = pieces(0x3001, 3);
+        send(&mut node, &revoked[0]);
+        assert_eq!(
+            answers(&mut node),
+            vec![denied(CoarseAdmissionReason::Denied)],
+            "refused on the first piece"
+        );
+        for piece in &revoked[1..] {
+            send(&mut node, piece);
+        }
+        assert_eq!(answers(&mut node), vec![], "the rest is ignored");
+        assert!(calls.borrow().is_empty());
+
+        for piece in &pieces(0x3002, 5) {
+            assert!(calls.borrow().is_empty(), "not before the whole request");
+            send(&mut node, piece);
+        }
+        assert_eq!(answers(&mut node), vec![]);
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(calls.borrow()[0].poll_request(), Some(body));
+    }
+
     /// Grant revocation on the leaf: two live calls from one caller, each
     /// admitted under its OWN dispatcher grant. A grant-revocation bundle
     /// naming the first grant retires exactly that call (`Revoked`), while

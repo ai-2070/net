@@ -34,18 +34,21 @@ use crate::error::{LeafError, Result, RpcError};
 use crate::establish::{
     EstablishmentProof, ProofRole, PROOF_DEADLINE_MS, SUBPROTOCOL_ESTABLISHMENT_PROOF,
 };
-use crate::frame::{PieceMeta, Reassembler};
+use crate::frame::{PieceMeta, Reassembler, MAX_FRAGMENTED_PAYLOAD};
 use crate::identity::{unhex, LeafIdentity};
 use crate::org::cert::OrgRevocationBundle;
 use crate::org::entity::EntityId;
 use crate::org::proof::RpcCallShape;
 use crate::rpc::{CallOwner, CallResult, CallTable, DEFAULT_CALL_TIMEOUT_MS};
+use crate::rpc_large::{self, Arrival, Arriving, Outgoing};
 use crate::rpc_serve::{ServeAdmission, ServeHandler, ServeOptions, ServePeer};
 use crate::rpc_stream::{
     attach_signed_admission, CallHandle, CallOpenError, CallPin, OrgCallIntent, RetireReason,
     SinkError, StreamOpen, StreamTerminal,
 };
-use crate::rpc_wire::{self, EventMeta, RpcFrame, RpcRequestPayload, RpcStatus};
+use crate::rpc_wire::{
+    self, EventMeta, RpcFrame, RpcRequestPayload, RpcResponsePayload, RpcStatus,
+};
 use crate::session::{event_frame_bytes, rtc_addr, PendingHandshake, SessionTable};
 use crate::signal::{self, SeenSignals};
 use crate::stream::{stream_id_from_label, Reliability, RxStream, StreamRecord};
@@ -820,6 +823,10 @@ pub struct LeafNode {
     /// and [`Self::resubscribe_served`]; exactly one plane owner per
     /// carrier.
     served_carriers: Map<(NodeId, u64), String>,
+    /// nRPC frames that wait for their stream's window.
+    rpc_outgoing: Outgoing,
+    /// nRPC frames larger than a packet that are still arriving.
+    rpc_arriving: Arriving,
     /// `(peer, canonical channel hash)` the peer SUBSCRIBED here — the
     /// leaf's mirror of core's `SubscriberRoster` for the channels it
     /// serves. Written by [`Self::handle_membership`]; read by
@@ -886,6 +893,8 @@ impl LeafNode {
             org_calls,
             org_serves,
             served_carriers: Map::new(),
+            rpc_outgoing: Outgoing::default(),
+            rpc_arriving: Arriving::default(),
             channel_subscribers: PeerSet::new(),
             org_entity,
             org_revocation: crate::org::revocation::RevocationFacts::default(),
@@ -1544,6 +1553,7 @@ impl LeafNode {
             // A superseded incarnation retires `Replaced` — typed, and
             // first writer wins over the teardown reason inside
             // `retire_incarnation`.
+            self.rpc_outgoing.drop_peer(peer);
             self.org_calls
                 .fail_incarnation(old.incarnation(), RetireReason::Replaced);
             self.org_serves
@@ -1589,6 +1599,7 @@ impl LeafNode {
         self.send_failed.retain(|(i, _)| *i != incarnation);
         self.recv_failed.retain(|(i, _)| *i != incarnation);
         self.reassembler.retire(incarnation);
+        self.rpc_arriving.drop_incarnation(incarnation);
         self.calls.fail_incarnation(incarnation);
         // The org-scoped halves retire with the incarnation exactly
         // once (first writer wins: a supersession's `Replaced` reason
@@ -1662,6 +1673,7 @@ impl LeafNode {
         // incarnation to retire it; the peer is still the right key
         // for those.
         self.calls.fail_peer(peer);
+        self.rpc_outgoing.drop_peer(peer);
         // Its partial capability entries can no longer complete from
         // it, and its budgets die with it.
         self.announcements.parts_mut().forget_peer(peer);
@@ -1780,14 +1792,9 @@ impl LeafNode {
                 call.call_id,
                 call.route,
             );
-            let _ = self.send_event_plane(
-                call.peer,
-                route_stream_id(call.route),
-                call.route as u16,
-                &frame,
-                true,
-            );
+            let _ = self.send_rpc_frame(call.peer, call.route, &frame);
         }
+        self.rpc_arriving.sweep(now);
         self.sweep_reassemblies(now);
         self.sweep_provisional(now);
         self.sweep_handshakes(now);
@@ -2623,13 +2630,7 @@ impl LeafNode {
                 return Err(e);
             }
         };
-        if let Err(e) = self.send_event_plane(
-            peer,
-            request.publish_stream_id(),
-            request.wire_hash(),
-            &frame,
-            true,
-        ) {
+        if let Err(e) = self.send_rpc_frame(peer, route, &frame) {
             // The call never reached the wire. Fail it now rather
             // than let it time out — and never retry it.
             self.calls.take(call_id);
@@ -2727,28 +2728,205 @@ impl LeafNode {
         self.sessions.get(peer).map(|s| *s.handshake_hash())
     }
 
+    /// Send one nRPC frame on `route`'s stream, or queue it to go as the
+    /// stream's window allows: a frame too large to go at once, and any frame
+    /// behind one.
+    fn send_rpc_frame(&mut self, peer: NodeId, route: u64, frame: &[u8]) -> Result<()> {
+        let stream_id = route_stream_id(route);
+        if let Some(meta) = EventMeta::from_bytes(frame) {
+            if meta.dispatch == rpc_wire::DISPATCH_RPC_CANCEL {
+                self.rpc_outgoing.drop_call(peer, stream_id, meta.seq_or_ts);
+            }
+        }
+        if frame.len() <= MAX_FRAGMENTED_PAYLOAD && !self.rpc_outgoing.is_waiting(peer, stream_id) {
+            return self.send_event_plane(peer, stream_id, route as u16, frame, true);
+        }
+        if !self.sessions.get(peer).is_some() {
+            return Err(LeafError::Session(format!("no session with {peer:#x}")));
+        }
+        self.rpc_outgoing
+            .push(peer, stream_id, frame)
+            .map_err(|e| LeafError::Wire(e.to_string()))?;
+        self.flush_rpc_frames();
+        Ok(())
+    }
+
+    /// [`Self::send_rpc_frame`] for a frame of a stream call, which nobody
+    /// would send again: one that meets a full window waits as well.
+    fn send_rpc_frame_later(&mut self, peer: NodeId, route: u64, frame: &[u8]) {
+        if let Err(LeafError::Backpressure { .. } | LeafError::ReliableWindowFull { .. }) =
+            self.send_rpc_frame(peer, route, frame)
+        {
+            let _ = self.rpc_outgoing.push(peer, route_stream_id(route), frame);
+        }
+    }
+
+    /// Send the nRPC frames that were waiting, as far as the windows allow.
+    fn flush_rpc_frames(&mut self) {
+        for (peer, stream_id) in self.rpc_outgoing.streams() {
+            while let Some(frame) = self.rpc_outgoing.front(peer, stream_id) {
+                let Some(route) = rpc_wire::decode_route(&frame) else {
+                    self.rpc_outgoing.pop(peer, stream_id);
+                    continue;
+                };
+                match self.send_event_plane(peer, stream_id, route as u16, &frame, true) {
+                    Ok(()) => self.rpc_outgoing.pop(peer, stream_id),
+                    Err(LeafError::Backpressure { .. } | LeafError::ReliableWindowFull { .. }) => {
+                        break
+                    }
+                    // The stream or its session is gone, and its calls with it.
+                    Err(_) => self.rpc_outgoing.drop_stream(peer, stream_id),
+                }
+            }
+        }
+    }
+
+    /// Put an nRPC frame that arrives in fragments together. Returns the frame
+    /// to dispatch: `payload` itself if it is not a fragment, or the whole
+    /// frame with its last one. `None` while more is to come.
+    ///
+    /// A frame that cannot be completed ends its call: this leaf's own as if
+    /// refused by the peer, and one it serves with a refusal sent to the
+    /// caller.
+    fn assemble_rpc_frame(
+        &mut self,
+        peer: NodeId,
+        incarnation: u64,
+        stream_id: u64,
+        replies: bool,
+        payload: Bytes,
+    ) -> Option<Bytes> {
+        let Some(meta) = EventMeta::from_bytes(&payload) else {
+            return Some(payload);
+        };
+        let key = (incarnation, stream_id, meta.seq_or_ts);
+        if meta.dispatch == rpc_wire::DISPATCH_RPC_CANCEL {
+            self.rpc_arriving.drop_call(key);
+        }
+        if meta.dispatch != net_wire::rpc_fragment::DISPATCH_RPC_FRAGMENT {
+            return Some(payload);
+        }
+        let route = rpc_wire::decode_route(&payload).filter(|r| route_stream_id(*r) == stream_id);
+        let known = route.is_some_and(|reply_route| {
+            let presented = CallOwner {
+                peer,
+                incarnation,
+                reply_route,
+                carrier_stream_id: stream_id,
+            };
+            !replies
+                || self.calls.owns(presented, meta.seq_or_ts)
+                || self.org_calls.owns(presented, meta.seq_or_ts)
+        });
+        let Some(route) = route.filter(|_| known) else {
+            self.rpc_arriving.drop_call(key);
+            self.drop_counted(DropReason::UnknownCall);
+            return None;
+        };
+        let busy = match self
+            .rpc_arriving
+            .accept(peer, key, replies, &payload, clock::now())
+        {
+            Arrival::Wait => return None,
+            Arrival::Head(head) => {
+                if !self.may_send_body(peer, incarnation, stream_id, meta.seq_or_ts, &head) {
+                    self.rpc_arriving.drop_call(key);
+                    self.pump_org_frames();
+                }
+                return None;
+            }
+            Arrival::Whole(frame) => return Some(frame),
+            Arrival::Refused { busy } => busy,
+        };
+        let refusal = RpcResponsePayload {
+            status: if busy {
+                RpcStatus::Backpressure
+            } else {
+                RpcStatus::Internal
+            },
+            headers: Vec::new(),
+            body: Bytes::from_static(if busy {
+                b"too many large nRPC frames are arriving"
+            } else {
+                b"part of a large nRPC frame is missing"
+            }),
+        };
+        if replies {
+            return rpc_wire::encode_response_frame(
+                meta.origin_hash,
+                meta.seq_or_ts,
+                route,
+                &refusal,
+            )
+            .ok()
+            .map(Bytes::from);
+        }
+        let caller = self.peer_entity_id(peer)?;
+        let service = self.served_carriers.get(&(peer, stream_id))?.clone();
+        let reply = reply_channel(&service, caller.origin_hash()).ok()?;
+        let reply_route = Channel::from_name(reply).canonical();
+        let frame = rpc_wire::encode_response_frame(
+            self.identity.origin_hash(),
+            meta.seq_or_ts,
+            reply_route,
+            &refusal,
+        )
+        .ok()?;
+        self.send_rpc_frame_later(peer, reply_route, &frame);
+        // A handler that is running would wait for the item.
+        Some(rpc_large::cancel_like(&payload))
+    }
+
+    /// Whether a request whose headers are here may go on to send its body. A
+    /// caller refused by its headers has been answered.
+    fn may_send_body(
+        &mut self,
+        peer: NodeId,
+        incarnation: u64,
+        stream_id: u64,
+        call_id: u64,
+        head: &rpc_wire::RpcRequestPayload,
+    ) -> bool {
+        let from = self.serve_peer(peer, incarnation);
+        let service = self.served_carriers.get(&(peer, stream_id)).cloned();
+        let (Some(from), Some(service)) = (from, service) else {
+            self.drop_counted(DropReason::UnknownCall);
+            return false;
+        };
+        let admission = ServeAdmission {
+            provider: &self.org_entity,
+            facts: &self.org_revocation,
+            replay: &self.org_replay,
+        };
+        let now = clock::now_unix_nanos();
+        self.org_serves
+            .on_request_head(&from, &service, call_id, head, now, &admission)
+            .is_none()
+    }
+
+    /// Who is calling a service of this leaf. `None` without a pinned entity:
+    /// then there is no authenticated caller, and nothing org-protected can be
+    /// admitted.
+    fn serve_peer(&self, peer: NodeId, incarnation: u64) -> Option<ServePeer> {
+        Some(ServePeer {
+            peer,
+            incarnation,
+            caller: self.peer_entity_id(peer)?,
+            session_binding: self.peer_session_binding(peer),
+        })
+    }
+
     /// Flush both org registries' outbound queues onto the event plane.
     /// Every frame rides its channel's publish stream, reliable, exactly
     /// like the unary path — this is what makes browser ↔ native
     /// interop work.
     fn pump_org_frames(&mut self) {
+        self.flush_rpc_frames();
         for frame in self.org_calls.take_outbound() {
-            let _ = self.send_event_plane(
-                frame.peer,
-                route_stream_id(frame.route),
-                frame.route as u16,
-                &frame.frame,
-                true,
-            );
+            self.send_rpc_frame_later(frame.peer, frame.route, &frame.frame);
         }
         for frame in self.org_serves.take_outbound() {
-            let _ = self.send_event_plane(
-                frame.peer,
-                route_stream_id(frame.route),
-                frame.route as u16,
-                &frame.frame,
-                true,
-            );
+            self.send_rpc_frame_later(frame.peer, frame.route, &frame.frame);
         }
     }
 
@@ -2968,13 +3146,7 @@ impl LeafNode {
         }
         let frame =
             rpc_wire::encode_request_frame(self.identity.origin_hash(), call_id, route, &req)?;
-        if let Err(e) = self.send_event_plane(
-            peer,
-            request.publish_stream_id(),
-            request.wire_hash(),
-            &frame,
-            true,
-        ) {
+        if let Err(e) = self.send_rpc_frame(peer, route, &frame) {
             self.calls.take(call_id);
             return Err(e);
         }
@@ -3247,6 +3419,11 @@ impl LeafNode {
         record: &StreamRecord,
         payload: Bytes,
     ) {
+        let Some(payload) =
+            self.assemble_rpc_frame(peer, incarnation, record.stream_id, false, payload)
+        else {
+            return;
+        };
         let Some(meta) = EventMeta::from_bytes(&payload) else {
             self.drop_counted(DropReason::Unparsable);
             return;
@@ -3264,18 +3441,9 @@ impl LeafNode {
             self.drop_counted(DropReason::UnknownCall);
             return;
         };
-        let Some(caller) = self.peer_entity_id(peer) else {
-            // No pinned entity ⇒ no authenticated caller ⇒ nothing
-            // org-protected can be admitted here.
+        let Some(from) = self.serve_peer(peer, incarnation) else {
             self.drop_counted(DropReason::UnknownCall);
             return;
-        };
-        let session_binding = self.sessions.get(peer).map(|s| *s.handshake_hash());
-        let from = ServePeer {
-            peer,
-            incarnation,
-            caller,
-            session_binding,
         };
         let Some(service) = self.served_carriers.get(&(peer, record.stream_id)).cloned() else {
             self.drop_counted(DropReason::UnknownCall);
@@ -4395,6 +4563,7 @@ impl LeafNode {
                     stream.apply_authoritative_grant(grant.total_consumed);
                 }
                 session.apply_ack(grant.stream_id, grant.ack_seq);
+                self.flush_rpc_frames();
             }
             Decoded::StreamAck(ack) => {
                 if let Some(session) = self.sessions.get(peer) {
@@ -4680,6 +4849,11 @@ impl LeafNode {
             }
             dispatch::Plane::CallerRpc => {}
         }
+        let Some(payload) =
+            self.assemble_rpc_frame(peer, incarnation, record.stream_id, true, payload)
+        else {
+            return;
+        };
         let reply = match rpc_wire::decode_reply_frame(payload.clone()) {
             Ok(Some(frame)) => rpc_wire::decode_route(&payload)
                 .filter(|route| route_stream_id(*route) == record.stream_id)
@@ -6457,6 +6631,104 @@ mod tests {
             to.on_datagram(id, packet.packet, clock::now());
         }
         n
+    }
+
+    /// A call of 1 MB, far over one window, goes out as credit allows, with a
+    /// later small one behind it.
+    #[test]
+    fn a_large_call_crosses_as_the_window_allows() {
+        let (mut a, mut b) = pair();
+        let (aid, bid) = (a.node_id(), b.node_id());
+        let body: Vec<u8> = (0..1_000_000u32).map(|i| i as u8).collect();
+        let _large = a.call(bid, "app.big", &body, Some(5_000)).expect("large");
+        let _small = a.call(bid, "app.big", b"x", Some(5_000)).expect("small");
+        let route = Channel::new("app.big.requests").expect("name").canonical();
+        let mut arriving = Arriving::default();
+        let mut got = Vec::new();
+        for _ in 0..1_000 {
+            if pump(&mut a, &mut b) + pump(&mut b, &mut a) == 0 {
+                break;
+            }
+            for event in b.drain_events() {
+                let LeafEvent::ChannelMessage { payload, .. } = event else {
+                    continue;
+                };
+                if payload[0] != net_wire::rpc_fragment::DISPATCH_RPC_FRAGMENT {
+                    got.push(payload);
+                } else if let Arrival::Whole(frame) =
+                    arriving.accept(aid, (1, 1, 1), false, &payload, clock::now())
+                {
+                    got.push(frame);
+                }
+            }
+        }
+        assert_eq!(got.len(), 2, "both requests, in order");
+        assert_eq!(rpc_wire::decode_route(&got[0]), Some(route));
+        for (frame, body) in got.into_iter().zip([body.as_slice(), b"x"]) {
+            match rpc_wire::decode_frame(frame) {
+                Ok(Some(RpcFrame::Request(request))) => assert!(request.body == body),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(!a.rpc_outgoing.is_waiting(bid, route_stream_id(route)));
+    }
+
+    /// A reply of that size resolves its call, and one for a call that is not
+    /// there takes no memory.
+    #[test]
+    fn a_large_reply_resolves_its_call() {
+        let (mut a, mut b) = pair();
+        let (aid, bid) = (a.node_id(), b.node_id());
+        let body: Vec<u8> = (0..1_000_000u32).map(|i| i as u8).collect();
+        let mut large = a.call(bid, "app.big", b"x", Some(5_000)).expect("call");
+        let call_id = a.calls.only_call_for_test();
+        // `b` serves nothing and would refuse the subscription.
+        a.take_outbound();
+        let reply = Channel::new(&a.reply_channel_for("app.big").expect("name")).expect("valid");
+        let response = RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: Vec::new(),
+            body: Bytes::from(body.clone()),
+        };
+        let route = reply.canonical();
+        let frame = rpc_wire::encode_response_frame(1, call_id, route, &response).expect("frame");
+        let stray = rpc_wire::encode_response_frame(1, !call_id, route, &response).expect("frame");
+        b.send_rpc_frame(aid, route, &stray).expect("queued");
+        pump(&mut b, &mut a);
+        assert_eq!(a.rpc_arriving.len(), 0);
+        b.send_rpc_frame(aid, route, &frame).expect("queued");
+        while pump(&mut b, &mut a) + pump(&mut a, &mut b) != 0 {}
+        let outcome = large.try_recv().expect("alive").expect("resolved");
+        assert!(outcome.expect("Ok") == body);
+        assert_eq!(a.rpc_arriving.len(), 0);
+    }
+
+    /// A reply that lost a piece ends its call.
+    #[test]
+    fn a_reply_with_a_missing_piece_fails_its_call() {
+        let (mut a, mut b) = pair();
+        let (aid, bid) = (a.node_id(), b.node_id());
+        let mut call = a.call(bid, "app.big", b"x", Some(5_000)).expect("call");
+        let call_id = a.calls.only_call_for_test();
+        let reply = Channel::new(&a.reply_channel_for("app.big").expect("name")).expect("valid");
+        let response = RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: Vec::new(),
+            body: Bytes::from(vec![7; 30_000]),
+        };
+        let route = reply.canonical();
+        let frame = rpc_wire::encode_response_frame(1, call_id, route, &response).expect("frame");
+        let pieces = net_wire::rpc_fragment::split(Bytes::from(frame), 1).expect("splits");
+        for piece in [&pieces[0], &pieces[2]] {
+            b.send_rpc_frame(aid, route, piece).expect("sent");
+        }
+        pump(&mut b, &mut a);
+        let outcome = call.try_recv().expect("alive").expect("resolved");
+        assert!(
+            matches!(outcome, Err(RpcError::Refused { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(a.rpc_arriving.len(), 0);
     }
 
     /// Announcement-parts slice 0, gap 1

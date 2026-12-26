@@ -84,6 +84,7 @@ pub mod org;
 /// the rule is assertable without a browser.
 pub mod retry;
 pub mod rpc;
+mod rpc_large;
 pub mod rpc_serve;
 pub mod rpc_stream;
 pub mod rpc_wire;

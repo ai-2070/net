@@ -536,6 +536,245 @@ pub fn verify_org_admission(
     stability_recheck: impl FnOnce() -> bool,
     provider_policy: impl FnOnce(&OrgCallProof) -> bool,
 ) -> Result<Admitted, AdmissionDenied> {
+    let proof = verify_credentials(ctx, admission_headers, clock)?;
+    let (membership, _, _, expires_ns, call_binding_sig) = proof.parts();
+    let acting_org = membership.org_id;
+
+    // 9. Call binding: the caller ENTITY signed THIS exact call.
+    //    The provider supplies its own owner org, identity,
+    //    call_id, the invoked capability, and the request digest —
+    //    a proof minted for another call/callee/capability fails.
+    //    Unary verifies the 11-field `"net-org-call-v1"` transcript
+    //    (byte-for-byte unchanged); streaming verifies the 13-field
+    //    `"net-org-stream-call-v1"` transcript (§1.2), so a
+    //    unary-domain signature can never authorize a streaming
+    //    opening and vice versa.
+    match &proof {
+        DecodedProof::Unary(p) => {
+            let binding = p.binding_for_verify(
+                ctx.provider_owner_org,
+                ctx.provider.clone(),
+                ctx.call_id,
+                ctx.invoked_capability,
+                ctx.request_digest,
+            );
+            binding
+                .verify(call_binding_sig)
+                .map_err(|_| AdmissionDenied::BindingInvalid)?;
+        }
+        DecodedProof::Stream(p) => {
+            let binding = p.binding_for_stream_verify(
+                ctx.provider_owner_org,
+                ctx.provider.clone(),
+                ctx.call_id,
+                ctx.invoked_capability,
+                ctx.request_digest,
+            );
+            binding
+                .verify(call_binding_sig)
+                .map_err(|_| AdmissionDenied::BindingInvalid)?;
+            // 9b. Session binding (§1.3): the opening is admitted only
+            //     on the ONE session its proof binds — the RECEIVING
+            //     session's full Noise handshake hash must equal
+            //     `proof.session_binding`. A hand-built session (`None`)
+            //     can never admit a protected stream; a captured opening
+            //     replayed on any later session fails here, BEFORE the
+            //     replay insert (so the typed reason is
+            //     `SessionBindingMismatch`, not `Replay`).
+            match ctx.session_binding {
+                Some(resolved) if resolved == p.session_binding => {}
+                _ => return Err(AdmissionDenied::SessionBindingMismatch),
+            }
+        }
+    }
+
+    // 9.5. Stability linearization (E1.4, verdict §6). Steps 1–9
+    //      verified the proof against a floor snapshot + authority
+    //      captured by the gate BEFORE this call. A floor raise, an
+    //      authority swap, or a store poison DURING verification
+    //      would make that view stale. Recheck it HERE — before the
+    //      replay insert — so a stale decision neither runs the
+    //      handler nor consumes the `(caller, call_id)` slot. On a
+    //      changed view the gate retries from a fresh snapshot; a
+    //      persistent change denies `AuthorityChanged`.
+    if !stability_recheck() {
+        return Err(AdmissionDenied::AuthorityChanged);
+    }
+
+    // 10. Replay guard: atomic insert-or-deny BEFORE the handler.
+    //     Keyed on (caller, call_id); the binding signature
+    //     distinguishes replay from call-id collision.
+    //
+    //     Retention derives from the SAME `clock` sample (Kyra E1
+    //     audit): the wall deadline is the proof's expiry PLUS a skew
+    //     allowance (a proof admitted within skew is still live, so it
+    //     must be retained that far), translated onto the sample's
+    //     monotonic instant. Using `clock.monotonic` as `now` keeps
+    //     insertion and expiry on one monotonic timeline — a wall-clock
+    //     jump cannot evict a just-admitted proof.
+    //
+    //     §5 — that allowance is the HARD CEILING, not `ctx.skew_secs`.
+    //     Retention must dominate every acceptance window the freshness
+    //     check could ever apply, and freshness re-reads the LIVE skew
+    //     on every call (`facts.skew_secs`, resolved from the installed
+    //     authority in `verify_provider_authority`). Retaining to
+    //     `expiry + ctx.skew_secs` ties the two to the same mutable
+    //     value read at different TIMES, which is not the same thing as
+    //     tying them together:
+    //
+    //       P runs at skew 0 (the serde default). Caller S issues a
+    //       protected call at T, proof expiry T+30; the guard entry is
+    //       retained to monotonic M+30. S keeps the frame and re-sends
+    //       it periodically — all denied ProofExpired. An operator then
+    //       runs `net node adopt --skew-secs 300` after a clock-drift
+    //       incident and calls install_node_authority: a supported
+    //       same-org renewal, runtime-installable, no restart, guard not
+    //       cleared. S's next resend at T+200 finds an EXPIRED guard
+    //       entry (so `admit` takes the reusable-key branch and returns
+    //       Admitted), passes freshness (T+200 < T+30+300), passes the
+    //       TTL ceiling, and passes every credential check — the grants
+    //       run days-to-weeks and nothing else changed. The handler runs
+    //       a SECOND time on one signed proof. The fold's duplicate
+    //       -REQUEST guard covers only in-flight calls, so the first
+    //       call having COMPLETED is the enabling condition.
+    //
+    //     The same shape has a second, non-attacker-controlled trigger:
+    //     retention is anchored on `Instant` while freshness reads wall
+    //     time, so a backward wall step (NTP correcting a fast clock)
+    //     makes monotonic elapse more than wall and expires the entry
+    //     while the proof is still fresh. `admission_clock` closes the
+    //     INTRA-admission case; this closes the inter-admission one.
+    //
+    //     `MAX_TOKEN_CLOCK_SKEW_SECS` is the ceiling `check_expiry_at`
+    //     enforces on `skew_secs` (org_call.rs), so no future skew can
+    //     produce an acceptance window wider than this retention. The
+    //     cost is bounded: entries live at most 5 minutes past expiry
+    //     rather than `ctx.skew_secs`, and the per-caller ceiling
+    //     already bounds how many a caller can hold.
+    let binding_digest: [u8; 32] = blake3::hash(call_binding_sig).into();
+    let skew_ns = MAX_TOKEN_CLOCK_SKEW_SECS.saturating_mul(1_000_000_000);
+    let retain_until_wall_ns = expires_ns.saturating_add(skew_ns);
+    let expires_at = clock.monotonic_deadline_for(retain_until_wall_ns);
+    // §5 — the quota principal. `acting_org` here is the VERIFIED one: it was
+    // taken from the org-signed membership certificate at step 5 and
+    // cross-checked against the dispatcher grant, so it is not a wire claim
+    // and not the (attacker-choosable) certificate issuer. That is what makes
+    // the aggregate quota meaningful — identities are free to mint, a trusted
+    // acting org is not.
+    let principal = ReplayPrincipal {
+        caller: ctx.authenticated_caller,
+        acting_org: &acting_org,
+        provider_owner_org: &ctx.provider_owner_org,
+    };
+    match replay.admit(
+        principal,
+        ctx.call_id,
+        binding_digest,
+        expires_at,
+        clock.monotonic,
+    ) {
+        ReplayOutcome::Admitted => {}
+        ReplayOutcome::Replay => return Err(AdmissionDenied::Replay),
+        ReplayOutcome::CallIdCollision => return Err(AdmissionDenied::CallIdCollision),
+        ReplayOutcome::CapacityExhausted => return Err(AdmissionDenied::ReplayCapacity),
+        ReplayOutcome::PerCallerCapacityExhausted => {
+            return Err(AdmissionDenied::PerCallerReplayCapacity)
+        }
+        ReplayOutcome::PerOrganizationCapacityExhausted => {
+            return Err(AdmissionDenied::PerOrganizationReplayCapacity)
+        }
+        ReplayOutcome::ExternalPoolCapacityExhausted => {
+            return Err(AdmissionDenied::ExternalPoolReplayCapacity)
+        }
+    }
+
+    // 11. Provider-local policy LAST (Locked #6): the application
+    //     veto. Fold state / decrypted announcements are never
+    //     consulted here — the closure gets only the verified proof
+    //     (for a streaming call, its five unary prefix fields as an
+    //     `OrgCallProof` view: `OrgProviderPolicy` keeps its unary
+    //     signature; `kind`/`session_binding` are shape/session
+    //     facts, not credentials).
+    let policy_view;
+    let policy_proof: &OrgCallProof = match &proof {
+        DecodedProof::Unary(p) => p,
+        DecodedProof::Stream(p) => {
+            policy_view = p.unary_prefix();
+            &policy_view
+        }
+    };
+    if !provider_policy(policy_proof) {
+        return Err(AdmissionDenied::ProviderPolicyRejected);
+    }
+
+    Ok(Admitted {
+        caller: membership.member.clone(),
+        acting_org,
+        provider_org: ctx.provider_owner_org,
+        provider: ctx.provider.clone(),
+        capability: ctx.invoked_capability,
+    })
+}
+
+/// A proof under its registered shape's decoder.
+enum DecodedProof {
+    Unary(OrgCallProof),
+    Stream(OrgStreamCallProof),
+}
+
+impl DecodedProof {
+    #[allow(clippy::type_complexity)]
+    fn parts(
+        &self,
+    ) -> (
+        &super::org::OrgMembershipCert,
+        &super::org_grant::OrgDispatcherGrant,
+        &Option<super::org_grant::OrgCapabilityGrant>,
+        u64,
+        &[u8; 64],
+    ) {
+        match self {
+            DecodedProof::Unary(p) => (
+                &p.caller_membership,
+                &p.dispatcher_grant,
+                &p.capability_grant,
+                p.proof_expires_at_unix_ns,
+                &p.call_binding_sig,
+            ),
+            DecodedProof::Stream(p) => (
+                &p.caller_membership,
+                &p.dispatcher_grant,
+                &p.capability_grant,
+                p.proof_expires_at_unix_ns,
+                &p.call_binding_sig,
+            ),
+        }
+    }
+}
+
+/// Refuse early a call that [`verify_org_admission`] would refuse whatever its
+/// body turns out to be: steps 1 to 8, which `ctx.request_digest` has no part
+/// in. For a request larger than one packet, whose headers are here and whose
+/// body is not.
+///
+/// Passing admits nothing. The caller's signature over the call is not checked
+/// and no replay slot is taken; the whole verification still has to run over
+/// the whole request.
+pub fn precheck_org_admission(
+    ctx: &AdmissionContext,
+    admission_headers: &[&[u8]],
+    clock: ClockSample,
+) -> Result<(), AdmissionDenied> {
+    verify_credentials(ctx, admission_headers, clock).map(|_| ())
+}
+
+/// Steps 1 to 8 of [`verify_org_admission`]: everything but the call binding,
+/// the replay guard and the provider's policy.
+fn verify_credentials(
+    ctx: &AdmissionContext,
+    admission_headers: &[&[u8]],
+    clock: ClockSample,
+) -> Result<DecodedProof, AdmissionDenied> {
     // 1. Only org-protected modes reach the engine.
     match ctx.mode {
         OrgAdmission::OwnerDelegated
@@ -560,10 +799,6 @@ pub fn verify_org_admission(
     //    registration requires the FULL streaming value — strict
     //    full-consumption, so unknown kinds, truncated suffixes and
     //    trailing bytes all refuse `MalformedProof`.
-    enum DecodedProof {
-        Unary(OrgCallProof),
-        Stream(OrgStreamCallProof),
-    }
     let proof = match ctx.registered_shape {
         RpcCallShape::Unary => DecodedProof::Unary(
             OrgCallProof::decode(header).map_err(|_| AdmissionDenied::MalformedProof)?,
@@ -574,22 +809,7 @@ pub fn verify_org_admission(
             )
         }
     };
-    let (membership, dispatcher, cap_grant, expires_ns, call_binding_sig) = match &proof {
-        DecodedProof::Unary(p) => (
-            &p.caller_membership,
-            &p.dispatcher_grant,
-            &p.capability_grant,
-            p.proof_expires_at_unix_ns,
-            &p.call_binding_sig,
-        ),
-        DecodedProof::Stream(p) => (
-            &p.caller_membership,
-            &p.dispatcher_grant,
-            &p.capability_grant,
-            p.proof_expires_at_unix_ns,
-            &p.call_binding_sig,
-        ),
-    };
+    let (membership, dispatcher, cap_grant, _, _) = proof.parts();
 
     // 4. Shape coherence (§1.5, replacing the old unary-only check).
     //    (a) unary registration + streaming flags ⇒ `StreamingUnsupported`
@@ -783,180 +1003,7 @@ pub fn verify_org_admission(
     }
     .map_err(|_| AdmissionDenied::ProofExpired)?;
 
-    // 9. Call binding: the caller ENTITY signed THIS exact call.
-    //    The provider supplies its own owner org, identity,
-    //    call_id, the invoked capability, and the request digest —
-    //    a proof minted for another call/callee/capability fails.
-    //    Unary verifies the 11-field `"net-org-call-v1"` transcript
-    //    (byte-for-byte unchanged); streaming verifies the 13-field
-    //    `"net-org-stream-call-v1"` transcript (§1.2), so a
-    //    unary-domain signature can never authorize a streaming
-    //    opening and vice versa.
-    match &proof {
-        DecodedProof::Unary(p) => {
-            let binding = p.binding_for_verify(
-                ctx.provider_owner_org,
-                ctx.provider.clone(),
-                ctx.call_id,
-                ctx.invoked_capability,
-                ctx.request_digest,
-            );
-            binding
-                .verify(call_binding_sig)
-                .map_err(|_| AdmissionDenied::BindingInvalid)?;
-        }
-        DecodedProof::Stream(p) => {
-            let binding = p.binding_for_stream_verify(
-                ctx.provider_owner_org,
-                ctx.provider.clone(),
-                ctx.call_id,
-                ctx.invoked_capability,
-                ctx.request_digest,
-            );
-            binding
-                .verify(call_binding_sig)
-                .map_err(|_| AdmissionDenied::BindingInvalid)?;
-            // 9b. Session binding (§1.3): the opening is admitted only
-            //     on the ONE session its proof binds — the RECEIVING
-            //     session's full Noise handshake hash must equal
-            //     `proof.session_binding`. A hand-built session (`None`)
-            //     can never admit a protected stream; a captured opening
-            //     replayed on any later session fails here, BEFORE the
-            //     replay insert (so the typed reason is
-            //     `SessionBindingMismatch`, not `Replay`).
-            match ctx.session_binding {
-                Some(resolved) if resolved == p.session_binding => {}
-                _ => return Err(AdmissionDenied::SessionBindingMismatch),
-            }
-        }
-    }
-
-    // 9.5. Stability linearization (E1.4, verdict §6). Steps 1–9
-    //      verified the proof against a floor snapshot + authority
-    //      captured by the gate BEFORE this call. A floor raise, an
-    //      authority swap, or a store poison DURING verification
-    //      would make that view stale. Recheck it HERE — before the
-    //      replay insert — so a stale decision neither runs the
-    //      handler nor consumes the `(caller, call_id)` slot. On a
-    //      changed view the gate retries from a fresh snapshot; a
-    //      persistent change denies `AuthorityChanged`.
-    if !stability_recheck() {
-        return Err(AdmissionDenied::AuthorityChanged);
-    }
-
-    // 10. Replay guard: atomic insert-or-deny BEFORE the handler.
-    //     Keyed on (caller, call_id); the binding signature
-    //     distinguishes replay from call-id collision.
-    //
-    //     Retention derives from the SAME `clock` sample (Kyra E1
-    //     audit): the wall deadline is the proof's expiry PLUS a skew
-    //     allowance (a proof admitted within skew is still live, so it
-    //     must be retained that far), translated onto the sample's
-    //     monotonic instant. Using `clock.monotonic` as `now` keeps
-    //     insertion and expiry on one monotonic timeline — a wall-clock
-    //     jump cannot evict a just-admitted proof.
-    //
-    //     §5 — that allowance is the HARD CEILING, not `ctx.skew_secs`.
-    //     Retention must dominate every acceptance window the freshness
-    //     check could ever apply, and freshness re-reads the LIVE skew
-    //     on every call (`facts.skew_secs`, resolved from the installed
-    //     authority in `verify_provider_authority`). Retaining to
-    //     `expiry + ctx.skew_secs` ties the two to the same mutable
-    //     value read at different TIMES, which is not the same thing as
-    //     tying them together:
-    //
-    //       P runs at skew 0 (the serde default). Caller S issues a
-    //       protected call at T, proof expiry T+30; the guard entry is
-    //       retained to monotonic M+30. S keeps the frame and re-sends
-    //       it periodically — all denied ProofExpired. An operator then
-    //       runs `net node adopt --skew-secs 300` after a clock-drift
-    //       incident and calls install_node_authority: a supported
-    //       same-org renewal, runtime-installable, no restart, guard not
-    //       cleared. S's next resend at T+200 finds an EXPIRED guard
-    //       entry (so `admit` takes the reusable-key branch and returns
-    //       Admitted), passes freshness (T+200 < T+30+300), passes the
-    //       TTL ceiling, and passes every credential check — the grants
-    //       run days-to-weeks and nothing else changed. The handler runs
-    //       a SECOND time on one signed proof. The fold's duplicate
-    //       -REQUEST guard covers only in-flight calls, so the first
-    //       call having COMPLETED is the enabling condition.
-    //
-    //     The same shape has a second, non-attacker-controlled trigger:
-    //     retention is anchored on `Instant` while freshness reads wall
-    //     time, so a backward wall step (NTP correcting a fast clock)
-    //     makes monotonic elapse more than wall and expires the entry
-    //     while the proof is still fresh. `admission_clock` closes the
-    //     INTRA-admission case; this closes the inter-admission one.
-    //
-    //     `MAX_TOKEN_CLOCK_SKEW_SECS` is the ceiling `check_expiry_at`
-    //     enforces on `skew_secs` (org_call.rs), so no future skew can
-    //     produce an acceptance window wider than this retention. The
-    //     cost is bounded: entries live at most 5 minutes past expiry
-    //     rather than `ctx.skew_secs`, and the per-caller ceiling
-    //     already bounds how many a caller can hold.
-    let binding_digest: [u8; 32] = blake3::hash(call_binding_sig).into();
-    let skew_ns = MAX_TOKEN_CLOCK_SKEW_SECS.saturating_mul(1_000_000_000);
-    let retain_until_wall_ns = expires_ns.saturating_add(skew_ns);
-    let expires_at = clock.monotonic_deadline_for(retain_until_wall_ns);
-    // §5 — the quota principal. `acting_org` here is the VERIFIED one: it was
-    // taken from the org-signed membership certificate at step 5 and
-    // cross-checked against the dispatcher grant, so it is not a wire claim
-    // and not the (attacker-choosable) certificate issuer. That is what makes
-    // the aggregate quota meaningful — identities are free to mint, a trusted
-    // acting org is not.
-    let principal = ReplayPrincipal {
-        caller: ctx.authenticated_caller,
-        acting_org: &acting_org,
-        provider_owner_org: &ctx.provider_owner_org,
-    };
-    match replay.admit(
-        principal,
-        ctx.call_id,
-        binding_digest,
-        expires_at,
-        clock.monotonic,
-    ) {
-        ReplayOutcome::Admitted => {}
-        ReplayOutcome::Replay => return Err(AdmissionDenied::Replay),
-        ReplayOutcome::CallIdCollision => return Err(AdmissionDenied::CallIdCollision),
-        ReplayOutcome::CapacityExhausted => return Err(AdmissionDenied::ReplayCapacity),
-        ReplayOutcome::PerCallerCapacityExhausted => {
-            return Err(AdmissionDenied::PerCallerReplayCapacity)
-        }
-        ReplayOutcome::PerOrganizationCapacityExhausted => {
-            return Err(AdmissionDenied::PerOrganizationReplayCapacity)
-        }
-        ReplayOutcome::ExternalPoolCapacityExhausted => {
-            return Err(AdmissionDenied::ExternalPoolReplayCapacity)
-        }
-    }
-
-    // 11. Provider-local policy LAST (Locked #6): the application
-    //     veto. Fold state / decrypted announcements are never
-    //     consulted here — the closure gets only the verified proof
-    //     (for a streaming call, its five unary prefix fields as an
-    //     `OrgCallProof` view: `OrgProviderPolicy` keeps its unary
-    //     signature; `kind`/`session_binding` are shape/session
-    //     facts, not credentials).
-    let policy_view;
-    let policy_proof: &OrgCallProof = match &proof {
-        DecodedProof::Unary(p) => p,
-        DecodedProof::Stream(p) => {
-            policy_view = p.unary_prefix();
-            &policy_view
-        }
-    };
-    if !provider_policy(policy_proof) {
-        return Err(AdmissionDenied::ProviderPolicyRejected);
-    }
-
-    Ok(Admitted {
-        caller: membership.member.clone(),
-        acting_org,
-        provider_org: ctx.provider_owner_org,
-        provider: ctx.provider.clone(),
-        capability: ctx.invoked_capability,
-    })
+    Ok(proof)
 }
 
 #[cfg(test)]

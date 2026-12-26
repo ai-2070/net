@@ -53,11 +53,11 @@ use crate::adapter::net::cortex::{
     RpcInboundEvent, RpcRequestChunkPayload, RpcRequestGrantEmitter, RpcRequestPayload,
     RpcResponseEmitter, RpcResponsePayload, RpcServerFold, RpcServerStreamingFold, RpcStatus,
     RpcStreamingHandler, RpcStreamingRequestFold, StreamItem, TraceContext, DISPATCH_RPC_CANCEL,
-    DISPATCH_RPC_REQUEST, DISPATCH_RPC_REQUEST_CHUNK, DISPATCH_RPC_REQUEST_GRANT,
-    DISPATCH_RPC_STREAM_GRANT, EVENT_META_SIZE, FLAG_RPC_CLIENT_STREAMING_REQUEST,
-    FLAG_RPC_PROPAGATE_TRACE, FLAG_RPC_REQUEST_END, FLAG_RPC_STREAMING_RESPONSE,
-    HEADER_NRPC_REQUEST_WINDOW_INITIAL, HEADER_NRPC_STREAM_WINDOW_INITIAL, RPC_FRAME_BODY_OFFSET,
-    RPC_ROUTE_V1_SIZE,
+    DISPATCH_RPC_FRAGMENT, DISPATCH_RPC_REQUEST, DISPATCH_RPC_REQUEST_CHUNK,
+    DISPATCH_RPC_REQUEST_GRANT, DISPATCH_RPC_STREAM_GRANT, EVENT_META_SIZE,
+    FLAG_RPC_CLIENT_STREAMING_REQUEST, FLAG_RPC_PROPAGATE_TRACE, FLAG_RPC_REQUEST_END,
+    FLAG_RPC_STREAMING_RESPONSE, HEADER_NRPC_REQUEST_WINDOW_INITIAL,
+    HEADER_NRPC_STREAM_WINDOW_INITIAL, MAX_RPC_BODY_LEN, RPC_FRAME_BODY_OFFSET, RPC_ROUTE_V1_SIZE,
 };
 use crate::error::AdapterError;
 
@@ -617,6 +617,9 @@ pub(super) fn inbound_dispatcher(
     let service: Arc<str> = Arc::from(service);
     let metrics = Arc::clone(metrics);
     Arc::new(move |ev| {
+        let Some(ev) = reassemble(&mesh, &service, &tx, ev) else {
+            return;
+        };
         let Err(mpsc::error::TrySendError::Full(ev)) = tx.try_send(ev) else {
             return;
         };
@@ -669,6 +672,106 @@ pub(super) fn inbound_dispatcher(
     })
 }
 
+/// Put the frames of a large request or item together before the bridge sees
+/// them. Returns the event to queue: `ev` itself for an ordinary frame, the
+/// whole frame once its last fragment is here, or a large request's headers
+/// ([`Step::Head`]), so that the bridge can refuse the call before its body
+/// arrives.
+///
+/// A fragment that cannot be used ends its call: the caller is told why, and
+/// the bridge is given a CANCEL, since a handler would wait for the item.
+///
+/// [`Step::Head`]: crate::adapter::net::cortex::rpc::fragments::Step::Head
+fn reassemble(
+    mesh: &std::sync::Weak<MeshNode>,
+    service: &Arc<str>,
+    tx: &mpsc::Sender<RpcInboundEvent>,
+    ev: RpcInboundEvent,
+) -> Option<RpcInboundEvent> {
+    use crate::adapter::net::cortex::rpc::fragments::Step;
+    let dispatch = ev.payload.first().copied();
+    if !matches!(
+        dispatch,
+        Some(DISPATCH_RPC_FRAGMENT) | Some(DISPATCH_RPC_CANCEL)
+    ) {
+        return Some(ev);
+    }
+    let Some(meta) = ev
+        .payload
+        .get(..EVENT_META_SIZE)
+        .and_then(EventMeta::from_bytes)
+    else {
+        return Some(ev);
+    };
+    let node = mesh.upgrade()?;
+    // The bridge refuses a frame that names another origin than its packet.
+    let call = (ev.from_node, ev.origin_hash, meta.seq_or_ts);
+    if dispatch == Some(DISPATCH_RPC_CANCEL) {
+        if meta.origin_hash == ev.origin_hash {
+            node.rpc_fragments().forget(call);
+        }
+        return Some(ev);
+    }
+    if meta.origin_hash != ev.origin_hash || !node.may_send_large_rpc(ev.from_node) {
+        return None;
+    }
+    let (busy, why) =
+        match node
+            .rpc_fragments()
+            .accept(call, ev.session_id, &ev.payload, Instant::now())
+        {
+            Step::Wait => return None,
+            Step::Head(payload) => return Some(RpcInboundEvent { payload, ..ev }),
+            Step::Whole(payload, held) => {
+                return Some(RpcInboundEvent {
+                    payload,
+                    held: Some(held),
+                    ..ev
+                })
+            }
+            Step::Refused { busy, why } => (busy, why),
+        };
+    tracing::warn!(
+        service = %service,
+        from_node = format!("{:#x}", ev.from_node),
+        call_id = meta.seq_or_ts,
+        why,
+        "nrpc: a large request or item was refused"
+    );
+    let mut cancel = ev.payload[..RPC_FRAME_BODY_OFFSET].to_vec();
+    cancel[0] = DISPATCH_RPC_CANCEL;
+    let cancel = RpcInboundEvent {
+        payload: Bytes::from(cancel),
+        ..ev
+    };
+    let Ok(permit) = node.rpc_not_found_permits().try_acquire_owned() else {
+        let _ = tx.try_send(cancel);
+        return None;
+    };
+    let (service, tx) = (Arc::clone(service), tx.clone());
+    tokio::spawn(async move {
+        let _permit = permit;
+        // First, so that the caller learns this and not that the call was
+        // cancelled.
+        emit_terminal_refusal(
+            &node,
+            &service,
+            if busy {
+                RpcStatus::Backpressure
+            } else {
+                RpcStatus::Internal
+            },
+            Bytes::from(why),
+            meta.origin_hash,
+            meta.seq_or_ts,
+            cancel.from_node,
+        )
+        .await;
+        let _ = tx.send(cancel).await;
+    });
+    None
+}
+
 /// OA2-E0.2 P0 — cross-service confused-deputy guard for the serve
 /// bridges.
 ///
@@ -701,7 +804,8 @@ fn is_cross_service_request(frame: &[u8], expected: &str) -> bool {
     }) else {
         return false;
     };
-    if meta.dispatch != DISPATCH_RPC_REQUEST {
+    // A fragment here is the head of a large REQUEST; see `reassemble`.
+    if !matches!(meta.dispatch, DISPATCH_RPC_REQUEST | DISPATCH_RPC_FRAGMENT) {
         return false;
     }
     match peek_request_service(frame) {
@@ -1019,6 +1123,8 @@ async fn emit_capability_denial(
     call_id: u64,
     from_node: u64,
 ) {
+    mesh.rpc_fragments()
+        .forget((from_node, claimed_origin, call_id));
     emit_terminal_refusal(
         mesh,
         service,
@@ -1148,6 +1254,9 @@ fn emit_admission_denial(
     from_node: u64,
     coarse: crate::adapter::net::behavior::org_admission::CoarseAdmissionReason,
 ) {
+    // The rest of a large request that was refused on its headers.
+    mesh.rpc_fragments()
+        .forget((from_node, claimed_origin, call_id));
     let resp = crate::adapter::net::cortex::RpcResponsePayload {
         status: RpcStatus::AdmissionDenied,
         headers: vec![],
@@ -1254,6 +1363,7 @@ fn strip_public_admission_header(inbound: &RpcInboundEvent) -> Option<RpcInbound
     let mut buf = inbound.payload[..RPC_FRAME_BODY_OFFSET].to_vec();
     req.encode_into(&mut buf);
     Some(RpcInboundEvent {
+        held: inbound.held.clone(),
         session_id: inbound.session_id,
         channel_hash: inbound.channel_hash,
         origin_hash: inbound.origin_hash,
@@ -1411,6 +1521,7 @@ fn normalize_omitted_stream_flags(
     let mut buf = inbound.payload[..RPC_FRAME_BODY_OFFSET].to_vec();
     req.encode_into(&mut buf);
     RpcInboundEvent {
+        held: inbound.held.clone(),
         session_id: inbound.session_id,
         channel_hash: inbound.channel_hash,
         origin_hash: inbound.origin_hash,
@@ -1763,7 +1874,9 @@ async fn admit_and_dispatch_protected(
     // Only the initial REQUEST is admitted; a CANCEL (or any control frame) for
     // an already-admitted call reaches the fold WITHOUT re-admission — the fold
     // keys it on the authenticated session peer + call id.
-    if meta.dispatch != DISPATCH_RPC_REQUEST {
+    // The head of a large one is only checked, to refuse it early.
+    let head = meta.dispatch == DISPATCH_RPC_FRAGMENT;
+    if meta.dispatch != DISPATCH_RPC_REQUEST && !head {
         if let Err(e) = fold.lock().apply_inbound(inbound) {
             tracing::warn!(error = %e, "rpc serve_rpc_protected: fold apply error");
         }
@@ -1841,6 +1954,21 @@ async fn admit_and_dispatch_protected(
     // Relayed revocation material lands FIRST, so the snapshot this
     // admission verifies against already holds it.
     ingest_relayed_org_revocations(mesh, inbound).await;
+    if head {
+        precheck_protected_opening(
+            mesh,
+            inbound,
+            call_id,
+            &caller,
+            tag,
+            service,
+            metrics,
+            reg,
+            crate::adapter::net::behavior::org_call::RpcCallShape::Unary,
+            resp_tx,
+        );
+        return;
+    }
     let clock = crate::adapter::net::behavior::admission_clock::ClockSample::now();
     // WIRE-1: ONE atomic snapshot of the peer's live session (the streaming
     // twin's verbatim clause): the record's `(session_id, establishment)`
@@ -1953,6 +2081,113 @@ async fn admit_and_dispatch_protected(
             );
         }
     }
+}
+
+/// Refuse a protected call on the headers of its request, before a body larger
+/// than one packet has arrived. Until a caller is admitted it holds memory
+/// here, and one whose credentials are gone should not.
+///
+/// This only ever refuses. A call it lets pass is admitted, or not, by
+/// [`admit_protected_opening`] over the whole request, against the authority
+/// and the floors of that time.
+#[allow(clippy::too_many_arguments)]
+fn precheck_protected_opening(
+    mesh: &Arc<MeshNode>,
+    head: &RpcInboundEvent,
+    call_id: u64,
+    caller: &crate::adapter::net::identity::EntityId,
+    tag: &str,
+    service: &str,
+    metrics: &ServiceMetricsAtomic,
+    reg: &crate::adapter::net::org_admission_gate::RegisteredRpcService,
+    registered_shape: crate::adapter::net::behavior::org_call::RpcCallShape,
+    resp_tx: &mpsc::Sender<RpcResponseJob>,
+) {
+    use crate::adapter::net::behavior::org_admission::{
+        precheck_org_admission, AdmissionContext, AdmissionDenied, CoarseAdmissionReason,
+    };
+    use crate::adapter::net::org_admission_gate as gate;
+    let clock = crate::adapter::net::behavior::admission_clock::ClockSample::now();
+    let check = || -> Result<(), OpeningRefusal> {
+        let payload = RpcRequestPayload::decode(head.payload.slice(RPC_FRAME_BODY_OFFSET..))
+            .map_err(|_| AdmissionDenied::MalformedProof)?;
+        let headers: Vec<&[u8]> = payload
+            .headers
+            .iter()
+            .filter(|(name, _)| name == ORG_ADMISSION_HEADER)
+            .map(|(_, value)| value.as_slice())
+            .collect();
+        if let Some(binding) = reg.subnet_export() {
+            gate::verify_subnet_export(mesh, binding, &clock)?;
+        }
+        let facts = gate::verify_provider_authority(mesh, &clock)?;
+        #[cfg(test)]
+        if reg.red_witness_admission_disabled() {
+            return Ok(());
+        }
+        if !mesh
+            .admission_rate_limiter()
+            .may_attempt(head.from_node, clock.monotonic)
+        {
+            return Err(OpeningRefusal::Throttled);
+        }
+        let freshness = |org: &crate::adapter::net::behavior::org::OrgId, now: u64| -> bool {
+            mesh.org_revocations_fresh(org, now)
+        };
+        let ctx = AdmissionContext {
+            mode: reg.admission(),
+            authenticated_caller: caller,
+            provider: &facts.provider,
+            provider_owner_org: facts.provider_owner_org,
+            invoked_capability:
+                crate::adapter::net::behavior::org_grant::CapabilityAuthorityId::for_tag(tag),
+            call_id,
+            // Not known yet, and not looked at.
+            request_digest: [0; 32],
+            shape: RpcCallShape::from_streaming_flags(
+                payload.flags & FLAG_RPC_CLIENT_STREAMING_REQUEST != 0,
+                payload.flags & FLAG_RPC_STREAMING_RESPONSE != 0,
+            ),
+            registered_shape,
+            session_binding: None,
+            floors: facts.floors.as_ref(),
+            skew_secs: facts.skew_secs,
+            revocation_freshness: None,
+        }
+        .with_revocation_freshness(&freshness);
+        precheck_org_admission(&ctx, &headers, clock)?;
+        Ok(())
+    };
+    let reason = match check() {
+        Ok(()) => return,
+        Err(OpeningRefusal::Throttled) => {
+            metrics
+                .capability_denied_total
+                .fetch_add(1, Ordering::Relaxed);
+            CoarseAdmissionReason::Unavailable
+        }
+        Err(OpeningRefusal::Denied(denied)) => {
+            if denied.counts_as_failed_admission() {
+                mesh.admission_rate_limiter()
+                    .on_failure(head.from_node, clock.monotonic);
+            }
+            tracing::warn!(
+                service = service,
+                reason = ?denied,
+                "nrpc: org admission denied before the request's body arrived"
+            );
+            denied.coarse()
+        }
+    };
+    emit_admission_denial(
+        mesh,
+        resp_tx,
+        service,
+        head.origin_hash,
+        call_id,
+        head.from_node,
+        reason,
+    );
 }
 
 /// The fold seam the bridge's protected arm drives (contracts 4/5) — the
@@ -2092,7 +2327,9 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
     // Only the initial REQUEST is admitted; a CANCEL (or any control frame)
     // for an already-admitted call reaches the fold WITHOUT re-admission —
     // the fold keys it on the authenticated session peer + call id.
-    if meta.dispatch != DISPATCH_RPC_REQUEST {
+    // The head of a large one is only checked, to refuse it early.
+    let head = meta.dispatch == DISPATCH_RPC_FRAGMENT;
+    if meta.dispatch != DISPATCH_RPC_REQUEST && !head {
         if let Err(e) = fold.lock().drive_control_frame(inbound) {
             tracing::warn!(error = %e, "rpc serve_rpc_streaming: fold apply error");
         }
@@ -2150,6 +2387,21 @@ async fn admit_and_dispatch_protected_stream<F: ProtectedStreamFold>(
     // required to equal `proof.session_binding` at step 9b (a hand-built
     // session with `None` can never admit a protected stream).
     ingest_relayed_org_revocations(mesh, inbound).await;
+    if head {
+        precheck_protected_opening(
+            mesh,
+            inbound,
+            call_id,
+            &caller,
+            tag,
+            service,
+            metrics,
+            reg,
+            registered_shape,
+            resp_tx,
+        );
+        return;
+    }
     let clock = crate::adapter::net::behavior::admission_clock::ClockSample::now();
     // WIRE-1: ONE atomic snapshot of the peer's live session. The record's
     // `(session_id, establishment)` must BOTH come from the exact
@@ -2473,6 +2725,16 @@ impl ReplyChannels {
 /// `EventMeta ‖ response`, with room for [`prepare_response_to_caller`] to
 /// insert the route without allocating again.
 fn response_frame(server_origin: u64, call_id: u64, response: &RpcResponsePayload) -> Bytes {
+    // Told to the caller here: nothing further down could send it.
+    let too_large;
+    let response = if response.body.len() > MAX_RPC_BODY_LEN {
+        too_large = crate::adapter::net::cortex::rpc::large_response::error(
+            "the response exceeds the 4 MiB limit",
+        );
+        &too_large
+    } else {
+        response
+    };
     let meta = EventMeta::new(
         crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE,
         0,
@@ -2925,6 +3187,15 @@ async fn publish_request_chunk(
     chunk: &RpcRequestChunkPayload,
     call: UploadCall<'_>,
 ) -> Result<UploadPublish, RpcError> {
+    if chunk.body.len() > MAX_RPC_BODY_LEN {
+        return Err(RpcError::Codec {
+            direction: CodecDirection::Encode,
+            message: format!(
+                "a stream item of {} bytes exceeds the {MAX_RPC_BODY_LEN}-byte limit",
+                chunk.body.len()
+            ),
+        });
+    }
     let meta = EventMeta::new(DISPATCH_RPC_REQUEST_CHUNK, 0, self_origin, chunk.call_id, 0);
     let mut buf = Vec::with_capacity(EVENT_META_SIZE + RPC_ROUTE_V1_SIZE + chunk.encoded_len());
     buf.extend_from_slice(&meta.to_bytes());
@@ -2981,6 +3252,15 @@ fn time_to_unix_deadline(deadline_ns: u64) -> Option<std::time::Duration> {
     ))
 }
 
+/// Refuse a request that the codec cannot carry, before it is encoded: past a
+/// limit the encoder truncates lengths, or panics in a debug build.
+fn check_wire_bounds(req: &RpcRequestPayload) -> Result<(), RpcError> {
+    req.validate_wire_bounds().map_err(|e| RpcError::Codec {
+        direction: CodecDirection::Encode,
+        message: e.to_string(),
+    })
+}
+
 /// Publish one caller-to-server frame — the REQUEST of any call, or a
 /// REQUEST_CHUNK or the REQUEST_END of a client-streaming or duplex one —
 /// waiting out a full request-stream window instead of failing on it.
@@ -2994,6 +3274,9 @@ fn time_to_unix_deadline(deadline_ns: u64) -> Option<std::time::Duration> {
 /// a transport error mid-upload. Without the wait, an upload that outran the
 /// server's acknowledgements — a thousand chunks on a loaded host — failed
 /// on a window that was about to refill.
+///
+/// A frame larger than one packet is cut (`net_wire::rpc_fragment`), and each
+/// packet waits like this on its own.
 ///
 /// The wait ends when the frame is sent; when the call gets its terminal
 /// ([`UploadPublish::CallEnded`], nothing sent); at the call's deadline
@@ -3010,20 +3293,102 @@ async fn publish_upload_frame(
     payload: &Bytes,
     call: UploadCall<'_>,
 ) -> Result<UploadPublish, RpcError> {
+    use net_wire::rpc_fragment;
+    if !rpc_fragment::needs_split(payload) {
+        return publish_upload_packet(
+            mesh,
+            target,
+            request_channel_hash,
+            request_stream_id,
+            payload,
+            None,
+            call,
+        )
+        .await;
+    }
+    let pieces = rpc_fragment::split(payload.clone(), mesh.next_rpc_item()).map_err(|e| {
+        RpcError::Codec {
+            direction: CodecDirection::Encode,
+            message: e.to_string(),
+        }
+    })?;
+    // A successor session's provider never saw the start of this frame.
+    let session = mesh
+        .peer_session_id(target)
+        .ok_or_else(|| RpcError::NoRoute {
+            target,
+            reason: "no session".into(),
+        })?;
+    for piece in &pieces {
+        // Refused on its headers, for one.
+        if call.terminal.is_some_and(|t| t.get().is_some()) {
+            return Ok(UploadPublish::CallEnded);
+        }
+        let sent = publish_upload_packet(
+            mesh,
+            target,
+            request_channel_hash,
+            request_stream_id,
+            piece,
+            Some(session),
+            call,
+        )
+        .await?;
+        if sent == UploadPublish::CallEnded {
+            return Ok(sent);
+        }
+    }
+    Ok(UploadPublish::Sent)
+}
+
+/// One packet of [`publish_upload_frame`]. `session` binds a fragment to the
+/// session that its frame began on.
+async fn publish_upload_packet(
+    mesh: &MeshNode,
+    target: u64,
+    request_channel_hash: ChannelHash,
+    request_stream_id: u64,
+    payload: &Bytes,
+    session: Option<u64>,
+    call: UploadCall<'_>,
+) -> Result<UploadPublish, RpcError> {
     const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
     let give_up = tokio::time::Instant::now() + RESPONSE_WINDOW_WAIT;
     let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
     loop {
-        let refused = match mesh
-            .publish_to_peer(
-                target,
-                request_channel_hash,
-                request_stream_id,
-                /* reliable */ true,
-                std::slice::from_ref(payload),
-            )
-            .await
-        {
+        let events = std::slice::from_ref(payload);
+        let published = match session {
+            None => {
+                mesh.publish_to_peer(
+                    target,
+                    request_channel_hash,
+                    request_stream_id,
+                    /* reliable */ true,
+                    events,
+                )
+                .await
+            }
+            Some(session) => {
+                match mesh
+                    .try_publish_to_peer_bound(
+                        target,
+                        request_channel_hash,
+                        request_stream_id,
+                        /* reliable */ true,
+                        events,
+                        Some(session),
+                    )
+                    .await
+                {
+                    PeerPublishOutcome::Sent => Ok(()),
+                    PeerPublishOutcome::SendFailed(e) => Err(e),
+                    PeerPublishOutcome::NoSession => Err(AdapterError::Connection(
+                        "the session ended while a large frame was being sent".into(),
+                    )),
+                }
+            }
+        };
+        let refused = match published {
             Ok(()) => return Ok(UploadPublish::Sent),
             Err(e) if super::mesh::is_publish_backpressure(&e) => e,
             Err(e) => return Err(RpcError::Transport(e)),
@@ -3555,6 +3920,7 @@ impl ClientStreamCallRaw {
         &self,
         req: &RpcRequestPayload,
     ) -> Result<UploadPublish, RpcError> {
+        check_wire_bounds(req)?;
         let meta = EventMeta::new(DISPATCH_RPC_REQUEST, 0, self.self_origin, self.call_id, 0);
         let mut buf = Vec::with_capacity(EVENT_META_SIZE + RPC_ROUTE_V1_SIZE + req.encoded_len());
         buf.extend_from_slice(&meta.to_bytes());
@@ -3894,6 +4260,7 @@ impl DuplexSink {
         &self,
         req: &RpcRequestPayload,
     ) -> Result<UploadPublish, RpcError> {
+        check_wire_bounds(req)?;
         let meta = EventMeta::new(
             DISPATCH_RPC_REQUEST,
             0,
@@ -4882,12 +5249,13 @@ async fn send_prepared_waiting(
     reply_stream_id: u64,
     prepared: &PreparedResponse,
     fallback: ResponseRouteFallback,
-    deadline: tokio::time::Instant,
+    mut deadline: tokio::time::Instant,
 ) -> Result<(), AdapterError> {
+    let mut sent = prepared.sent.load(Ordering::Relaxed);
     const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
     let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
     loop {
-        match send_prepared_response(
+        let result = send_prepared_response(
             mesh,
             caller_origin,
             receiving_session_id,
@@ -4898,8 +5266,14 @@ async fn send_prepared_waiting(
             prepared,
             fallback,
         )
-        .await
-        {
+        .await;
+        // The wait is for each packet of a large response, not all of it.
+        let now_sent = prepared.sent.load(Ordering::Relaxed);
+        if now_sent != sent {
+            sent = now_sent;
+            deadline = tokio::time::Instant::now() + RESPONSE_WINDOW_WAIT;
+        }
+        match result {
             Err(e)
                 if super::mesh::is_publish_backpressure(&e)
                     && tokio::time::Instant::now() < deadline
@@ -4918,8 +5292,8 @@ async fn send_prepared_waiting(
 }
 
 /// The most responses of one service that may wait for a full reply window,
-/// in total and for one caller. Each is at most one packet, so this is up to
-/// about 32 MiB and 8 MiB.
+/// in total and for one caller. At one packet each this is up to about 32 MiB
+/// and 8 MiB; larger ones are counted by `MeshNode::hold_large_response` too.
 const MAX_WAITING_RESPONSES: usize = 4096;
 const MAX_WAITING_RESPONSES_PER_CALLER: usize = 1024;
 
@@ -4987,6 +5361,8 @@ struct WaitingResponse {
     job: RpcResponseJob,
     prepared: PreparedResponse,
     deadline: tokio::time::Instant,
+    /// Room for a large response.
+    _held: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// The per-service response drainer (§8a): publish each job of `jobs` to its
@@ -5027,6 +5403,7 @@ async fn drain_responses(
                 job,
                 prepared,
                 deadline,
+                _held,
             } = &response;
             let result = send_prepared_waiting(
                 mesh,
@@ -5057,6 +5434,19 @@ async fn drain_responses(
                     open = false;
                     continue;
                 };
+                let mut held = None;
+                if net_wire::rpc_fragment::needs_split(&job.payload) {
+                    held = mesh.hold_large_response(job.payload.len());
+                    if held.is_none() {
+                        let mut refusal =
+                            crate::adapter::net::cortex::rpc::large_response::error(
+                                "sender capacity exhausted; nothing was sent",
+                            );
+                        refusal.status = RpcStatus::Backpressure;
+                        job.payload =
+                            response_frame(mesh.identity_origin_hash(), job.call_id, &refusal);
+                    }
+                }
                 let prepared = match prepare_response_to_caller(
                     &mesh,
                     job.caller_origin,
@@ -5075,7 +5465,9 @@ async fn drain_responses(
                     }
                 };
                 let stream = stream_of(&job);
-                if !waiting.is_busy(&stream) {
+                // A large one waits for its window as it goes, so it is not
+                // sent from here, where it would hold up the others.
+                if !prepared.is_large() && !waiting.is_busy(&stream) {
                     match send_prepared_response(
                         &mesh,
                         job.caller_origin,
@@ -5101,6 +5493,7 @@ async fn drain_responses(
                     job,
                     prepared,
                     deadline: tokio::time::Instant::now() + RESPONSE_WINDOW_WAIT,
+                    _held: held,
                 };
                 match waiting.push(stream, response) {
                     Ok(Some(response)) => sending.push(send_waiting(response)),
@@ -5168,14 +5561,32 @@ async fn publish_response_to_caller(
     .await
 }
 
-/// A server->caller frame made ready to send: bounded to one packet, the
-/// RpcRouteV1 discriminator inserted, and its enrollment side effects
-/// applied. Built once per frame; [`send_prepared_response`] may then be
-/// retried without redoing any of that.
+/// A server->caller frame made ready to send: the RpcRouteV1 discriminator
+/// inserted, its enrollment side effects applied, and cut if it is larger than
+/// one packet. Built once per frame; [`send_prepared_response`] may then be
+/// retried without redoing any of that, and goes on where it stopped.
 struct PreparedResponse {
+    /// The frame, when it fits one packet.
     payload: Bytes,
-    /// A large-response fragment: session-bound, never roster-routed.
-    fragmented: bool,
+    /// Its packets, when it does not. These are session-bound and never
+    /// roster-routed.
+    pieces: Vec<Bytes>,
+    /// How many packets have been sent.
+    sent: std::sync::atomic::AtomicUsize,
+}
+
+impl PreparedResponse {
+    fn is_large(&self) -> bool {
+        !self.pieces.is_empty()
+    }
+
+    /// The next packet to send.
+    fn next(&self) -> Option<&Bytes> {
+        match self.sent.load(Ordering::Relaxed) {
+            0 if self.pieces.is_empty() => Some(&self.payload),
+            sent => self.pieces.get(sent),
+        }
+    }
 }
 
 /// Where a response to `caller_origin` goes. A `DirectOnly` frame trusts
@@ -5222,14 +5633,6 @@ fn prepare_response_to_caller(
     payload: Bytes,
     fallback: ResponseRouteFallback,
 ) -> Result<PreparedResponse, AdapterError> {
-    let payload = bound_response_packet(payload)?;
-    #[cfg_attr(not(feature = "webrtc"), allow(unused_mut))]
-    let mut fragmented = EventMeta::from_bytes(&payload)
-        .is_some_and(|meta| meta.dispatch == crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE)
-        && crate::adapter::net::cortex::rpc::response_names_header(
-            &payload[EVENT_META_SIZE..],
-            crate::adapter::net::cortex::rpc::large_response::HEADER,
-        );
     // OA2-E0.2: every server→caller frame (RESPONSE / DEADLINE /
     // REQUEST_GRANT / STREAM_GRANT built for the reply channel)
     // funnels through here, so insert the RpcRouteV1 discriminator —
@@ -5336,7 +5739,6 @@ fn prepare_response_to_caller(
                                         .into(),
                                 )
                             })?;
-                            fragmented = false;
                         }
                         Promotion::NotPromoted => {}
                     },
@@ -5390,9 +5792,16 @@ fn prepare_response_to_caller(
         }
     }
 
+    let pieces = if net_wire::rpc_fragment::needs_split(&payload) {
+        net_wire::rpc_fragment::split(std::mem::take(&mut payload), mesh.next_rpc_item())
+            .map_err(|e| AdapterError::Connection(e.to_string()))?
+    } else {
+        Vec::new()
+    };
     Ok(PreparedResponse {
         payload,
-        fragmented,
+        pieces,
+        sent: std::sync::atomic::AtomicUsize::new(0),
     })
 }
 
@@ -5410,9 +5819,36 @@ async fn send_prepared_response(
     prepared: &PreparedResponse,
     fallback: ResponseRouteFallback,
 ) -> Result<(), AdapterError> {
-    let payload = &prepared.payload;
-    let fragmented = prepared.fragmented;
     let resolved = resolve_response_target(mesh, caller_origin, target_hint, fallback);
+    if prepared.is_large() {
+        let gone = || AdapterError::Connection("RPC response session retired".into());
+        let target = resolved.ok_or_else(gone)?;
+        // The route cache may have dropped the call's session. The caller's
+        // side takes no fragment of a session the call is not on.
+        let session = match receiving_session_id {
+            0 => mesh.peer_session_id(target).ok_or_else(gone)?,
+            session => session,
+        };
+        while let Some(piece) = prepared.next() {
+            match mesh
+                .try_publish_to_peer_bound(
+                    target,
+                    reply_channel_hash,
+                    reply_stream_id,
+                    /* reliable */ true,
+                    std::slice::from_ref(piece),
+                    Some(session),
+                )
+                .await
+            {
+                PeerPublishOutcome::Sent => prepared.sent.fetch_add(1, Ordering::Relaxed),
+                PeerPublishOutcome::SendFailed(e) => return Err(e),
+                PeerPublishOutcome::NoSession => return Err(gone()),
+            };
+        }
+        return Ok(());
+    }
+    let payload = &prepared.payload;
     // R2-6: attempt the direct send and branch on the ATOMIC typed
     // outcome, eliminating the `has_peer_session`-then-`publish` TOCTOU
     // that AV-5 used. `try_publish_to_peer` makes the session-existence
@@ -5431,18 +5867,13 @@ async fn send_prepared_response(
                 reply_stream_id,
                 /* reliable */ true,
                 std::slice::from_ref(payload),
-                fragmented.then_some(receiving_session_id),
+                None,
             )
             .await
         {
             PeerPublishOutcome::Sent => return Ok(()),
             PeerPublishOutcome::SendFailed(e) => return Err(e),
             PeerPublishOutcome::NoSession => {
-                if fragmented {
-                    return Err(AdapterError::Connection(
-                        "RPC response session retired".into(),
-                    ));
-                }
                 if fallback == ResponseRouteFallback::DirectOnly {
                     // The authenticated peer's session vanished. Drop the
                     // frame — a denial must never reflect onto a claimed
@@ -5487,37 +5918,6 @@ async fn send_prepared_response(
         },
     );
     mesh.publish(&publisher, payload.clone()).await.map(|_| ())
-}
-
-/// Preserve the call identity while replacing a response this publish path
-/// cannot transport with a small, old-peer-compatible terminal error. Never
-/// echo application bytes or invite a retry: the handler may have committed.
-fn bound_response_packet(payload: Bytes) -> Result<Bytes, AdapterError> {
-    let event_size = payload.len().saturating_add(RPC_ROUTE_V1_SIZE);
-    let limit = net_wire::protocol::MAX_EVENT_SIZE;
-    if event_size <= limit {
-        return Ok(payload);
-    }
-    let meta = payload
-        .get(..EVENT_META_SIZE)
-        .and_then(EventMeta::from_bytes);
-    if !meta.is_some_and(|meta| meta.dispatch == crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE)
-    {
-        return Err(AdapterError::Connection(format!(
-            "RPC control event of {event_size} bytes exceeds the {limit}-byte single-packet limit; nothing was sent"
-        )));
-    }
-    let response = RpcResponsePayload {
-        status: RpcStatus::Internal,
-        headers: Vec::new(),
-        body: Bytes::from(format!(
-            "RPC response event of {event_size} bytes exceeds the {limit}-byte single-packet limit; large-response transport is not supported on this path. The handler may have completed; do not automatically retry."
-        )),
-    };
-    let mut bounded = Vec::with_capacity(EVENT_META_SIZE + response.encoded_len());
-    bounded.extend_from_slice(&payload[..EVENT_META_SIZE]);
-    response.encode_into(&mut bounded);
-    Ok(Bytes::from(bounded))
 }
 
 /// One handler-owned pump per admitted logical response. No individual fragment
@@ -5591,51 +5991,67 @@ async fn deliver_large_response(
         }
     };
     // Bounds the memory that waiting responses hold.
-    let Ok(_held) = mesh.rpc_large_responses_held().try_acquire_owned() else {
+    let Some(_held) = mesh.hold_large_response(transfer.response.encoded_len()) else {
         drop(transfer.response);
         // Review finding 9: a capacity refusal, not a handler failure —
         // surface `Backpressure` so the caller can tell the two apart instead
         // of the generic `Internal`.
         refuse(
             RpcStatus::Backpressure,
-            "sender capacity exhausted; no fragments sent",
+            "sender capacity exhausted; nothing was sent",
         )
         .await;
         return;
     };
-    let mut pieces = Vec::new();
-    large_response::emit(transfer.response, true, |piece| pieces.push(piece));
+    let frame = response_frame(
+        mesh.identity_origin_hash(),
+        transfer.call_id,
+        &transfer.response,
+    );
+    drop(transfer.response);
+    let prepared = match prepare_response_to_caller(
+        mesh,
+        transfer.caller_origin,
+        transfer.call_id,
+        session_id,
+        Some(from_node),
+        &channel,
+        hash,
+        frame,
+        ResponseRouteFallback::DirectOnly,
+    ) {
+        Ok(prepared) => prepared,
+        Err(_) => {
+            refuse(RpcStatus::Internal, "the response cannot be sent").await;
+            return;
+        }
+    };
     let send = async {
         // Never closed.
         let slots = mesh.rpc_large_response_slots();
         let mut slot = slots.acquire().await.ok();
-        for piece in pieces {
-            let mut frame = meta.to_bytes().to_vec();
-            piece.encode_into(&mut frame);
-            let frame = Bytes::from(frame);
-            // Each attempt waits up to a second for the window. The deadline
-            // and the end of the session or the call stop this from outside.
-            while let Err(e) = publish_response_to_caller(
-                mesh,
-                transfer.caller_origin,
-                transfer.call_id,
-                session_id,
-                Some(from_node),
-                &channel,
-                hash,
-                stream,
-                frame.clone(),
-                ResponseRouteFallback::DirectOnly,
-            )
-            .await
-            {
-                if !super::mesh::is_publish_backpressure(&e) {
-                    return Err("fragment send failed");
-                }
-                // Let another response use the slot meanwhile.
-                drop(slot.take());
-                slot = slots.acquire().await.ok();
+        // Each attempt goes on where the last stopped, and waits up to a
+        // second for the window. The deadline and the end of the session or
+        // the call stop this from outside.
+        while let Err(e) = send_prepared_response(
+            mesh,
+            transfer.caller_origin,
+            session_id,
+            Some(from_node),
+            &channel,
+            hash,
+            stream,
+            &prepared,
+            ResponseRouteFallback::DirectOnly,
+        )
+        .await
+        {
+            if !super::mesh::is_publish_backpressure(&e) {
+                return Err("fragment send failed");
             }
+            // Let another response use the slot meanwhile.
+            drop(slot.take());
+            slot = slots.acquire().await.ok();
         }
         Ok(())
     };
@@ -6270,16 +6686,9 @@ impl MeshNode {
         let resp_tx_for_denials = resp_tx.clone();
         let emit: RpcResponseEmitter =
             Arc::new(move |from_node, session_id, caller_origin, call_id, resp| {
-                let fragmented = resp.headers.iter().any(|(name, _)| {
-                    name == crate::adapter::net::cortex::rpc::large_response::HEADER
-                });
-                let target_hint = if fragmented {
-                    Some(from_node)
-                } else {
-                    origin_node_cache_for_emit
-                        .get((from_node, caller_origin, call_id))
-                        .map(|(node, _session)| node)
-                };
+                let target_hint = origin_node_cache_for_emit
+                    .get((from_node, caller_origin, call_id))
+                    .map(|(node, _session)| node);
                 let Some(reply) = reply_channels.get(caller_origin) else {
                     return;
                 };
@@ -6302,9 +6711,7 @@ impl MeshNode {
                         "rpc serve_rpc: response drainer at capacity; dropping response"
                     );
                 }
-                // Retire the cached route on first emission. Negotiated
-                // fragments use the authenticated from_node directly, so
-                // subsequent pieces do not depend on this cache entry.
+                // One response per call: retire the cached route.
                 origin_node_cache_for_emit.remove((from_node, caller_origin, call_id));
             });
 
@@ -8629,6 +9036,10 @@ impl MeshNode {
             headers,
             body: payload.clone(),
         };
+        if let Err(e) = check_wire_bounds(&req) {
+            pending.cancel(call_id);
+            return Err(e);
+        }
         // C11 (slice 1.6): `call_streaming` accepts an `org_proof_intent` and
         // mints a STREAMING call proof (kind = server-streaming) bound to the
         // exact session this call rides (§1.3) — through the shared
@@ -9381,10 +9792,11 @@ impl MeshNode {
         let mut req = RpcRequestPayload {
             service: service.to_string(),
             deadline_ns: opts.deadline.map(instant_to_unix_nanos).unwrap_or(0),
-            flags: flags | crate::adapter::net::cortex::rpc::large_response::FLAG,
+            flags,
             headers,
             body: payload.clone(),
         };
+        check_wire_bounds(&req)?;
         // E2.1 / Kyra #47 B3: finalize a protected call ATOMICALLY and validate
         // the FINAL wire before registering the pending oneshot, so a local
         // construction failure cannot leak a pending entry and an over-cap
@@ -10693,7 +11105,7 @@ impl PendingRelay {
 }
 
 /// Sign the admission proof over the finalized `req`, append it, and check
-/// the final wire: the field bounds and the one-packet budget.
+/// the final wire's field bounds.
 fn finalize_signed_admission(
     intent: &OrgProofIntent,
     call_id: u64,
@@ -10707,26 +11119,6 @@ fn finalize_signed_admission(
         direction: CodecDirection::Encode,
         message: format!("org admission: finalized request exceeds wire bounds: {e}"),
     })?;
-    // Field ceilings are not the packet. One nRPC frame rides ONE mesh
-    // packet, and a frame that does not fit is neither delivered nor refused
-    // — it disappears, and the caller waits out its deadline for an answer
-    // nobody could send. The signed proof is request bytes like any others,
-    // so a request a caller sized against the accepted budget can be pushed
-    // over it by an addition made HERE, after every caller-side check has
-    // already passed. Measure what will actually be sent, and refuse it
-    // locally.
-    let finalized = request_wire_size(req);
-    if finalized > crate::adapter::net::protocol::MAX_PAYLOAD_SIZE {
-        let budget = crate::adapter::net::protocol::MAX_PAYLOAD_SIZE;
-        return Err(RpcError::Codec {
-            direction: CodecDirection::Encode,
-            message: format!(
-                "org admission: the finalized request is {finalized} bytes with the \
-                 signed admission proof on it, over the {budget}-byte per-packet \
-                 budget; a frame that large is never delivered, so it is refused here"
-            ),
-        });
-    }
     Ok(())
 }
 
@@ -10760,11 +11152,15 @@ fn attach_relayed_org_revocations(
         return None;
     }
     let material = store.relay_material(&intent.acting_org);
-    // Leave room for the proof (about a kilobyte) and the rest of the frame.
-    let room = crate::adapter::net::protocol::MAX_PAYLOAD_SIZE
-        .saturating_sub(request_wire_size(req))
-        .saturating_sub(2048);
-    let value = encode_relay_header(&material, room.min(MAX_RELAY_HEADER_BYTES))?;
+    // Keep a small request to one packet: leave room for the proof (about a
+    // kilobyte) and the rest of the frame. A larger one takes more anyway.
+    let size = request_wire_size(req) + 2048;
+    let packet = crate::adapter::net::protocol::MAX_PAYLOAD_SIZE;
+    let room = match packet.checked_sub(size) {
+        Some(room) => room.min(MAX_RELAY_HEADER_BYTES),
+        None => MAX_RELAY_HEADER_BYTES,
+    };
+    let value = encode_relay_header(&material, room)?;
     req.headers
         .push((ORG_REVOCATIONS_HEADER.to_string(), value));
     Some(set_digest)
@@ -11341,45 +11737,6 @@ fn _ensure_send_sync() {
 
 #[cfg(test)]
 mod reply_subscribe_retry_tests {
-    #[cfg(test)]
-    mod large_response_compat_tests {
-        use super::super::*;
-
-        #[test]
-        fn old_caller_receives_one_bounded_error_with_original_call_identity() {
-            let original = EventMeta::new(
-                crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE,
-                0,
-                42,
-                99,
-                0,
-            );
-            let mut output = Vec::new();
-            crate::adapter::net::cortex::rpc::large_response::emit(
-                RpcResponsePayload {
-                    status: crate::adapter::net::cortex::RpcStatus::Ok,
-                    headers: vec![],
-                    body: Bytes::from(vec![b'x'; 22_000]),
-                },
-                false,
-                |response| {
-                    let mut frame = original.to_bytes().to_vec();
-                    response.encode_into(&mut frame);
-                    output.push(bound_response_packet(Bytes::from(frame)).unwrap());
-                },
-            );
-            assert_eq!(output.len(), 1);
-            let frame = &output[0];
-            assert!(frame.len() + RPC_ROUTE_V1_SIZE <= net_wire::protocol::MAX_EVENT_SIZE);
-            assert_eq!(&frame[..EVENT_META_SIZE], original.to_bytes());
-            let response = RpcResponsePayload::decode(frame.slice(EVENT_META_SIZE..)).unwrap();
-            assert_eq!(
-                response.status,
-                crate::adapter::net::cortex::RpcStatus::Internal
-            );
-            assert!(String::from_utf8_lossy(&response.body).contains("single-packet limit"));
-        }
-    }
     /// The retry condition and the corrective-announce latch are two
     /// separate decisions, and re-fusing them is a silent regression:
     /// the loop still compiles, still retries once, and only misbehaves
@@ -12090,6 +12447,7 @@ mod roster_fallback_tests {
                      dispatch: u8,
                      window: Option<&[u8]>| {
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash: chan,
                 origin_hash: claimed_origin,
@@ -12278,6 +12636,7 @@ mod roster_fallback_tests {
                      call_id: u64,
                      window: Option<&[u8]>| {
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: packet_origin,
@@ -12475,6 +12834,7 @@ mod roster_fallback_tests {
                      call_id: u64,
                      window: Option<&[u8]>| {
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: packet_origin,
@@ -12747,6 +13107,7 @@ mod roster_fallback_tests {
             encode_rpc_route(&mut f, 0);
             f.extend_from_slice(&req.encode());
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: caller_origin,
@@ -12883,6 +13244,7 @@ mod roster_fallback_tests {
             encode_rpc_route(&mut f, 0);
             f.extend_from_slice(&req.encode());
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: caller_origin,
@@ -12992,6 +13354,7 @@ mod roster_fallback_tests {
             encode_rpc_route(&mut f, 0);
             f.extend_from_slice(&req.encode());
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash: 0,
                 origin_hash: 0,
@@ -13087,6 +13450,7 @@ mod roster_fallback_tests {
         // `from_node == 0` is the loopback/local exemption, so the origin bind
         // and the capability gate both pass — this test is about the strip.
         let inbound = RpcInboundEvent {
+            held: None,
             session_id: 0,
             channel_hash: 0,
             origin_hash: 0,
@@ -13129,6 +13493,7 @@ mod roster_fallback_tests {
         encode_rpc_route(&mut payload, 0);
         payload.extend_from_slice(&clean.encode());
         let inbound = RpcInboundEvent {
+            held: None,
             session_id: 0,
             channel_hash: 0,
             origin_hash: 0,
@@ -13534,114 +13899,38 @@ mod roster_fallback_tests {
         ));
     }
 
-    /// A protected call measures the **finalized** envelope — the signed
-    /// admission proof included — against one packet, and refuses it
-    /// locally before the pending oneshot is registered.
-    ///
-    /// Field ceilings are not the packet. A request can pass every
-    /// caller-side bound (the A2A payment-proof budget, the per-field
-    /// `MAX_RPC_*` caps) and still be pushed past `MAX_PAYLOAD_SIZE` by
-    /// the proof header appended HERE, after those checks have already
-    /// run. One nRPC frame rides one mesh packet: an over-budget frame
-    /// is neither delivered nor refused by the wire — it disappears, and
-    /// the caller burns its deadline waiting for an answer nobody can
-    /// send.
-    ///
-    /// The cliff is what makes this a witness rather than a description:
-    /// a body sized to fill the packet exactly is accepted unprotected
-    /// (it reaches the network and times out) and refused once the proof
-    /// rides with it, naming both numbers. Inverse checked by deleting
-    /// the finalized measurement: the over-budget protected call is
-    /// accepted and times out instead, i.e. it was sent.
+    /// A protected call larger than one packet is signed and sent like any
+    /// other: with nothing at the target to answer it, it times out. Past the
+    /// field limits it is refused here, before a pending call is registered.
     #[tokio::test]
-    async fn a_protected_call_refuses_a_finalized_frame_over_one_packet() {
+    async fn a_protected_call_is_bounded_by_the_field_limits_and_not_the_packet() {
         use crate::adapter::net::behavior::org::OrgKeypair;
-        use crate::adapter::net::protocol::MAX_PAYLOAD_SIZE;
         const TARGET: u64 = 0xDEAD_BEEF;
-        const SERVICE: &str = "svc";
 
         let server = build_server().await;
         let org_b = OrgKeypair::from_bytes([0x42u8; 32]);
         let provider = crate::adapter::net::identity::EntityId::from_bytes([0x99u8; 32]);
         server.test_pin_peer_entity(TARGET, provider.clone());
-        let pending = server.rpc_client_pending();
-
-        // Exactly one packet with no headers: the frame prefix, the
-        // service name, the deadline, the flags, the header count and the
-        // body's own length prefix.
-        let fixed = RPC_FRAME_BODY_OFFSET + 1 + SERVICE.len() + 8 + 2 + 1 + 4;
-        let body = Bytes::from(vec![0x5au8; MAX_PAYLOAD_SIZE - fixed]);
-        let at_budget = RpcRequestPayload {
-            service: SERVICE.to_string(),
-            deadline_ns: 0,
-            flags: 0,
-            headers: Vec::new(),
-            body: body.clone(),
+        let call = |size: usize| {
+            let options = CallOptions {
+                org_proof_intent: Some(owner_delegated_intent(
+                    EntityKeypair::generate(),
+                    &org_b,
+                    provider.clone(),
+                )),
+                deadline: Some(Instant::now() + std::time::Duration::from_millis(250)),
+                ..Default::default()
+            };
+            server.call(TARGET, "svc", Bytes::from(vec![0x5a; size]), options)
         };
-        assert_eq!(
-            request_wire_size(&at_budget),
-            MAX_PAYLOAD_SIZE,
-            "the fixture body fills the packet exactly"
-        );
-
-        let intent = || CallOptions {
-            org_proof_intent: Some(owner_delegated_intent(
-                EntityKeypair::generate(),
-                &org_b,
-                provider.clone(),
-            )),
-            deadline: Some(Instant::now() + std::time::Duration::from_millis(250)),
-            ..Default::default()
-        };
-
-        let refused = server
-            .call(TARGET, SERVICE, body.clone(), intent())
-            .await
-            .expect_err("a finalized frame over one packet must be refused");
-        match &refused {
-            RpcError::Codec { message, .. } => {
-                assert!(
-                    message.contains(&MAX_PAYLOAD_SIZE.to_string())
-                        && message.contains("per-packet"),
-                    "the refusal must name the budget it exceeded: {message}"
-                );
-            }
-            other => panic!("expected a local codec refusal, got {other:?}"),
-        }
-        assert_eq!(
-            pending.pending_count(),
-            0,
-            "the refusal must precede pending-call registration",
-        );
-
-        // Control 1: the SAME body, unprotected, passes every local bound
-        // and is actually sent — it times out rather than being refused.
-        let sent = server
-            .call(
-                TARGET,
-                SERVICE,
-                body,
-                CallOptions {
-                    deadline: Some(Instant::now() + std::time::Duration::from_millis(250)),
-                    ..Default::default()
-                },
-            )
-            .await;
+        let sent = call(20_000).await;
+        assert!(!matches!(sent, Err(RpcError::Codec { .. })), "{sent:?}");
+        let refused = call(MAX_RPC_BODY_LEN + 1).await;
         assert!(
-            !matches!(sent, Err(RpcError::Codec { .. })),
-            "a packet-sized body is deliverable without the proof; got {sent:?}"
+            matches!(refused, Err(RpcError::Codec { .. })),
+            "{refused:?}"
         );
-
-        // Control 2: a protected call with room to spare is not refused
-        // either, so the arm above is about the finalized size and not
-        // about protected calls failing.
-        let small = server
-            .call(TARGET, SERVICE, Bytes::from_static(b"ping"), intent())
-            .await;
-        assert!(
-            !matches!(small, Err(RpcError::Codec { .. })),
-            "a small protected call must finalize; got {small:?}"
-        );
+        assert_eq!(server.rpc_client_pending().pending_count(), 0);
     }
 
     /// Kyra #47 tail (caller/API): the requested proof TTL must be an honest,
@@ -14014,6 +14303,7 @@ mod roster_fallback_tests {
         encode_rpc_route(&mut frame, 0);
         frame.extend_from_slice(&payload.encode());
         let event = RpcInboundEvent {
+            held: None,
             session_id: 0,
             channel_hash,
             origin_hash: caller_origin,
@@ -14161,6 +14451,7 @@ mod roster_fallback_tests {
         frame.extend_from_slice(&payload.encode());
         let frame = Bytes::from(frame);
         let event = |payload: Bytes| RpcInboundEvent {
+            held: None,
             session_id: 0,
             channel_hash,
             origin_hash: caller_origin,
@@ -14339,6 +14630,7 @@ mod roster_fallback_tests {
             encode_rpc_route(&mut frame, 0);
             frame.extend_from_slice(&payload.encode());
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: caller_origin,
@@ -14471,6 +14763,7 @@ mod roster_fallback_tests {
         assert!(server.deliver_rpc_inbound_for_test(
             channel_hash,
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: caller_origin,
@@ -14605,6 +14898,7 @@ mod roster_fallback_tests {
         assert!(server.deliver_rpc_inbound_for_test(
             channel_hash,
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: caller_origin,
@@ -14764,6 +15058,7 @@ mod roster_fallback_tests {
             encode_rpc_route(&mut frame, 0);
             frame.extend_from_slice(&payload.encode());
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: caller_origin,
@@ -15166,6 +15461,7 @@ mod roster_fallback_tests {
             encode_rpc_route(&mut frame, 0);
             frame.extend_from_slice(&payload.encode());
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: caller_origin,
@@ -15570,6 +15866,7 @@ mod roster_fallback_tests {
             encode_rpc_route(&mut frame, 0);
             frame.extend_from_slice(&payload.encode());
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash: ch,
                 origin_hash: caller_origin,
@@ -15844,6 +16141,7 @@ mod roster_fallback_tests {
             encode_rpc_route(&mut f, 0);
             f.extend_from_slice(&req.encode());
             RpcInboundEvent {
+                held: None,
                 session_id: 0,
                 channel_hash,
                 origin_hash: frame_origin,
@@ -16194,6 +16492,7 @@ mod roster_fallback_tests {
         encode_rpc_route(&mut f, 0);
         f.extend_from_slice(&req.encode());
         RpcInboundEvent {
+            held: None,
             session_id: 0,
             channel_hash: 0,
             origin_hash: 0x1,

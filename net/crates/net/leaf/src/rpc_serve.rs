@@ -43,8 +43,8 @@ use bytes::Bytes;
 
 use crate::control_plane::NodeId;
 use crate::org::admission::{
-    verify_org_admission, AdmissionContext, AdmissionDenied, Admitted, CoarseAdmissionReason,
-    OrgAdmission,
+    precheck_org_admission, verify_org_admission, AdmissionContext, AdmissionDenied, Admitted,
+    CoarseAdmissionReason, OrgAdmission,
 };
 use crate::org::cert::OrgId;
 use crate::org::digest::org_request_digest;
@@ -586,6 +586,117 @@ impl ServeRegistry {
         self.calls.len()
     }
 
+    /// The checks of an opening that need neither its body nor a signature:
+    /// what the carrier serves, the flags, the windows, and that the call id
+    /// is free. Any refusal has been answered.
+    fn check_opening(
+        &mut self,
+        from: &ServePeer,
+        served_service: &str,
+        call_id: u64,
+        payload: &RpcRequestPayload,
+        now_mono_ms: u64,
+    ) -> core::result::Result<ServeOptions, OpenOutcome> {
+        let Some(opts) = self.services.get(served_service).cloned() else {
+            return Err(self.refuse_malformed(from, served_service, call_id, "no registration"));
+        };
+        if payload.service != served_service {
+            return Err(self.refuse_malformed(
+                from,
+                served_service,
+                call_id,
+                "the request names a different service than its carrier serves",
+            ));
+        }
+        let flags = payload.flags;
+        if !request_flags_ok(opts.shape, flags) {
+            // The flags claim a shape this registration does not serve.
+            // The typed reason is the CORE mapping, exactly (§1.5 step
+            // 4 + the folds' contract-4 flag checks): only a UNARY
+            // registration's streaming flags read the preserved
+            // `StreamingUnsupported`, while a streaming registration's
+            // wrong flags are `ShapeMismatch` (coarse `Denied`) — the
+            // two are never conflated.
+            let reason = if opts.shape == RpcCallShape::Unary {
+                AdmissionDenied::StreamingUnsupported
+            } else {
+                AdmissionDenied::ShapeMismatch
+            };
+            return Err(self.refuse_denied(from, served_service, call_id, now_mono_ms, reason));
+        }
+        // Parse the opt-in windows. Malformed values parse as `None`
+        // (no flow control), exactly as the core's parsers behave.
+        let output_window = parse_window(&payload.headers, HEADER_NRPC_STREAM_WINDOW_INITIAL);
+        let request_window = parse_window(&payload.headers, HEADER_NRPC_REQUEST_WINDOW_INITIAL);
+        if output_window == Some(0) || request_window == Some(0) {
+            // `Some(0)` means the pump would await a credit that can
+            // never arrive; refused at admission.
+            return Err(self.refuse_denied(
+                from,
+                served_service,
+                call_id,
+                now_mono_ms,
+                AdmissionDenied::ProviderPolicyRejected,
+            ));
+        }
+
+        // §3 step 1 — RESERVE the active key before any signature
+        // work. A live key (or one already opening) is refused
+        // `ActiveCallOwned` with NO wire frame (`key_is_live`), so the
+        // live call keeps its own single terminal.
+        let key = (from.peer, from.incarnation, call_id);
+        if self.calls.contains_key(&key) || self.openings.contains(&key) {
+            return Err(self.refuse_denied(
+                from,
+                served_service,
+                call_id,
+                now_mono_ms,
+                AdmissionDenied::ActiveCallOwned,
+            ));
+        }
+        Ok(opts)
+    }
+
+    /// Check an opening request larger than one packet on its headers, before
+    /// its body is here: until a caller is admitted it holds memory, and one
+    /// whose credentials are gone should not. `head` is the request with an
+    /// empty body.
+    ///
+    /// `Some` is a refusal, already answered; the caller drops what it holds.
+    /// `None` admits nothing: [`Self::on_request`] decides over the whole
+    /// request, against the facts of that time.
+    pub fn on_request_head(
+        &mut self,
+        from: &ServePeer,
+        served_service: &str,
+        call_id: u64,
+        head: &RpcRequestPayload,
+        now_unix_ns: u64,
+        admission: &ServeAdmission<'_>,
+    ) -> Option<OpenOutcome> {
+        let now_mono_ms = now_unix_ns / 1_000_000;
+        let opts = match self.check_opening(from, served_service, call_id, head, now_mono_ms) {
+            Ok(opts) => opts,
+            Err(refused) => return Some(refused),
+        };
+        if !self.failure_limiter.may_attempt(from.peer, now_mono_ms) {
+            return Some(self.refuse_throttled(from, served_service, call_id));
+        }
+        // The digest is not known yet, and not looked at.
+        let ctx = admission_context(
+            &opts,
+            from,
+            served_service,
+            call_id,
+            head.flags,
+            [0; 32],
+            admission,
+        );
+        precheck_org_admission(&ctx, &proof_headers(head), now_unix_ns)
+            .err()
+            .map(|reason| self.refuse_denied(from, served_service, call_id, now_mono_ms, reason))
+    }
+
     /// An inbound opening `REQUEST` on a served carrier. `call_id`
     /// comes from `EventMeta::seq_or_ts` (a REQUEST carries no
     /// in-payload call id). Reserves the active key BEFORE any
@@ -602,68 +713,17 @@ impl ServeRegistry {
         now_unix_ns: u64,
         admission: &ServeAdmission<'_>,
     ) -> OpenOutcome {
-        let Some(opts) = self.services.get(served_service).cloned() else {
-            return self.refuse_malformed(from, served_service, call_id, "no registration");
-        };
-        if payload.service != served_service {
-            return self.refuse_malformed(
-                from,
-                served_service,
-                call_id,
-                "the request names a different service than its carrier serves",
-            );
-        }
-        let flags = payload.flags;
-        let client_streaming = flags & FLAG_RPC_CLIENT_STREAMING_REQUEST != 0;
-        let streaming_response = flags & FLAG_RPC_STREAMING_RESPONSE != 0;
         // One supplied clock for the whole admission: the paired
         // sample's monotonic millis (see `verify_org_admission`).
         let now_mono_ms = now_unix_ns / 1_000_000;
-        if !request_flags_ok(opts.shape, flags) {
-            // The flags claim a shape this registration does not serve.
-            // The typed reason is the CORE mapping, exactly (§1.5 step
-            // 4 + the folds' contract-4 flag checks): only a UNARY
-            // registration's streaming flags read the preserved
-            // `StreamingUnsupported`, while a streaming registration's
-            // wrong flags are `ShapeMismatch` (coarse `Denied`) — the
-            // two are never conflated.
-            let reason = if opts.shape == RpcCallShape::Unary {
-                AdmissionDenied::StreamingUnsupported
-            } else {
-                AdmissionDenied::ShapeMismatch
-            };
-            return self.refuse_denied(from, served_service, call_id, now_mono_ms, reason);
-        }
-        // Parse the opt-in windows. Malformed values parse as `None`
-        // (no flow control), exactly as the core's parsers behave.
+        let opts = match self.check_opening(from, served_service, call_id, &payload, now_mono_ms) {
+            Ok(opts) => opts,
+            Err(refused) => return refused,
+        };
+        let flags = payload.flags;
         let output_window = parse_window(&payload.headers, HEADER_NRPC_STREAM_WINDOW_INITIAL);
         let request_window = parse_window(&payload.headers, HEADER_NRPC_REQUEST_WINDOW_INITIAL);
-        if output_window == Some(0) || request_window == Some(0) {
-            // `Some(0)` means the pump would await a credit that can
-            // never arrive; refused at admission.
-            return self.refuse_denied(
-                from,
-                served_service,
-                call_id,
-                now_mono_ms,
-                AdmissionDenied::ProviderPolicyRejected,
-            );
-        }
-
-        // §3 step 1 — RESERVE the active key before any signature
-        // work. A live key (or one already opening) is refused
-        // `ActiveCallOwned` with NO wire frame (`key_is_live`), so the
-        // live call keeps its own single terminal.
         let key = (from.peer, from.incarnation, call_id);
-        if self.calls.contains_key(&key) || self.openings.contains(&key) {
-            return self.refuse_denied(
-                from,
-                served_service,
-                call_id,
-                now_mono_ms,
-                AdmissionDenied::ActiveCallOwned,
-            );
-        }
         let Ok(reply_name) =
             crate::channel::reply_channel(served_service, from.caller.origin_hash())
         else {
@@ -674,12 +734,7 @@ impl ServeRegistry {
 
         // §3 step 2 — VERIFY (credentials → binding → stability →
         // replay insert → provider policy).
-        let proof_headers: Vec<&[u8]> = payload
-            .headers
-            .iter()
-            .filter(|(name, _)| name == ORG_ADMISSION_HEADER)
-            .map(|(_, value)| value.as_slice())
-            .collect();
+        let proof_headers = proof_headers(&payload);
         let request_digest = match org_request_digest(&payload) {
             Ok(digest) => digest,
             Err(_) => {
@@ -693,20 +748,14 @@ impl ServeRegistry {
                 );
             }
         };
-        let ctx = AdmissionContext::new(
-            opts.access.org_mode(),
-            &from.caller,
-            admission.provider,
-            opts.provider_owner_org,
-            CapabilityAuthorityId::for_tag(&format!("nrpc:{served_service}")),
+        let ctx = admission_context(
+            &opts,
+            from,
+            served_service,
             call_id,
+            flags,
             request_digest,
-            opts.shape,
-            client_streaming,
-            streaming_response,
-            from.session_binding,
-            admission.facts,
-            opts.skew_secs,
+            admission,
         );
         let epoch_at_reserve = admission.facts.epoch;
         let poisoned_at_reserve = admission.facts.poisoned;
@@ -1421,6 +1470,42 @@ impl CallGrantKeys {
             facts.is_grant_revoked(&org, RevokedGrantKind::Capability, &id)
         })
     }
+}
+
+/// Every value under the admission header.
+fn proof_headers(request: &RpcRequestPayload) -> Vec<&[u8]> {
+    request
+        .headers
+        .iter()
+        .filter(|(name, _)| name == ORG_ADMISSION_HEADER)
+        .map(|(_, value)| value.as_slice())
+        .collect()
+}
+
+fn admission_context<'a>(
+    opts: &ServeOptions,
+    from: &'a ServePeer,
+    service: &str,
+    call_id: u64,
+    flags: u16,
+    request_digest: [u8; 32],
+    admission: &ServeAdmission<'a>,
+) -> AdmissionContext<'a> {
+    AdmissionContext::new(
+        opts.access.org_mode(),
+        &from.caller,
+        admission.provider,
+        opts.provider_owner_org,
+        CapabilityAuthorityId::for_tag(&format!("nrpc:{service}")),
+        call_id,
+        request_digest,
+        opts.shape,
+        flags & FLAG_RPC_CLIENT_STREAMING_REQUEST != 0,
+        flags & FLAG_RPC_STREAMING_RESPONSE != 0,
+        from.session_binding,
+        admission.facts,
+        opts.skew_secs,
+    )
 }
 
 fn extract_proof_facts(shape: RpcCallShape, proof: Option<&[u8]>) -> Option<ProofFacts> {

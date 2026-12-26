@@ -40,6 +40,8 @@
 //!   the sans-IO receiver state of
 //!   `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`,
 //!   shared by the core and the leaf. Entry bodies stay opaque bytes.
+//! - [`rpc_fragment`] — nRPC frames larger than one packet: how they are cut
+//!   and put together, shared by the core and the leaf.
 //! - `test_vectors` (feature `test-vectors`) — the golden vectors the
 //!   crate's own tests and the core's `cross_lang_wire` test share,
 //!   carried inside the package so an unpacked `.crate` still builds.
@@ -69,6 +71,7 @@ pub mod protocol;
 pub mod reliability;
 pub mod route_codec;
 pub mod route_hop;
+pub mod rpc_fragment;
 pub mod session;
 pub mod stream;
 pub mod stream_window;

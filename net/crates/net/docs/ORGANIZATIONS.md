@@ -87,6 +87,13 @@ The checks run in a fixed order, and the order is the security argument:
 Step 5 is what stops a replayed proof from a different peer: the proof's caller
 must be the peer on the channel it arrived on.
 
+A request larger than one packet is checked twice. Once its headers have
+arrived, the provider runs every check up to the credentials (signatures,
+windows, floors, withdrawn grants) and refuses a caller that fails them, before
+it holds the body. That check admits nothing. The whole order above, with the
+call binding and the replay guard, runs when the body is complete
+([large frames](NRPC_LARGE_RESPONSES.md#protected-services)).
+
 ## Private discovery
 
 A `ScopedCapabilityAnnouncement` carries a capability descriptor to **exactly

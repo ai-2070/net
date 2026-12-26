@@ -458,6 +458,59 @@ async fn live_two_node_owner_delegated_admit() {
     );
 }
 
+/// A request larger than one packet is admitted once, over all of it: the
+/// proof's digest covers the body that arrived in pieces.
+#[tokio::test]
+async fn live_two_node_large_protected_request_is_admitted() {
+    struct SizeHandler(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl RpcHandler for SizeHandler {
+        async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            assert!(ctx.org_admission.is_some());
+            Ok(RpcResponsePayload {
+                status: RpcStatus::Ok,
+                headers: vec![],
+                body: ctx.payload.body,
+            })
+        }
+    }
+    const CALLER_SEED: [u8; 32] = [0x07u8; 32];
+    let server = build_node_with(EntityKeypair::generate()).await;
+    let caller = build_node_with(EntityKeypair::from_bytes(CALLER_SEED)).await;
+    bring_up(&caller, &server).await;
+    let (org_b, _dir) = install_authority(&server, "large");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _serve = server
+        .serve_rpc_protected(
+            "svc",
+            Arc::new(SizeHandler(calls.clone())),
+            OrgAdmission::OwnerDelegated,
+            Arc::new(|_| true),
+        )
+        .expect("serve protected");
+    let sizes = [22_000, net::adapter::net::cortex::MAX_RPC_BODY_LEN];
+    for size in sizes {
+        let body: Bytes = (0..size).map(|i| (i % 251) as u8).collect();
+        let opts = CallOptions {
+            org_proof_intent: Some(owner_delegated_intent(
+                EntityKeypair::from_bytes(CALLER_SEED),
+                &org_b,
+                server.entity_id().clone(),
+                "svc",
+            )),
+            deadline: Some(Instant::now() + Duration::from_secs(20)),
+            ..Default::default()
+        };
+        let reply = caller
+            .call(server.node_id(), "svc", body.clone(), opts)
+            .await
+            .expect("admitted");
+        assert!(reply.body == body, "{size} bytes come back as sent");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), sizes.len());
+}
+
 /// A handler that holds its call until the gate opens.
 struct HoldHandler {
     running: Arc<AtomicUsize>,

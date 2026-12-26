@@ -247,7 +247,7 @@ async fn metadata_failures_do_not_publish_or_retry() {
                             "missing_input" => descriptor.input_schema = None,
                             "bad_schema" => descriptor.input_schema = Some("not json".into()),
                             "oversized_response" => {
-                                descriptor.input_schema = Some("x".repeat(1024 * 1024))
+                                descriptor.input_schema = Some("x".repeat(4 * 1024 * 1024))
                             }
                             _ => {}
                         }
@@ -284,7 +284,7 @@ async fn metadata_failures_do_not_publish_or_retry() {
                 "wrong_id" | "wrong_version" => "metadata mismatch",
                 "missing_input" => "no input schema",
                 "bad_schema" => "unusable input schema",
-                "oversized_response" => "1048576-byte limit",
+                "oversized_response" => "4 MiB limit",
                 _ => "exceeded --timeout",
             };
             assert!(

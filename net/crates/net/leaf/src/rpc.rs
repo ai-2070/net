@@ -189,6 +189,19 @@ impl CallTable {
         Ok((call_id, receiver))
     }
 
+    #[cfg(test)]
+    pub(crate) fn only_call_for_test(&self) -> u64 {
+        assert_eq!(self.pending.len(), 1);
+        *self.pending.keys().next().expect("one")
+    }
+
+    /// Whether `presented` may answer the call `call_id`.
+    pub(crate) fn owns(&self, presented: CallOwner, call_id: u64) -> bool {
+        self.pending
+            .get(&call_id)
+            .is_some_and(|pending| pending.owner == presented)
+    }
+
     /// Cancel a registered call locally without delivering anything.
     ///
     /// Returns the peer it was addressed to, so the caller can emit

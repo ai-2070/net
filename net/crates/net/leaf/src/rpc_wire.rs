@@ -340,6 +340,34 @@ impl RpcRequestPayload {
         Ok(())
     }
 
+    /// The request with an empty body, once `received` has all of its headers:
+    /// for one whose body is still arriving. `Ok(None)` until then.
+    pub(crate) fn decode_head(received: &[u8]) -> Result<Option<Self>> {
+        // More than the service name and the most headers a request may have.
+        const MAX_HEAD: usize = 160 * 1024;
+        let data = &received[..received.len().min(MAX_HEAD)];
+        let end = || -> Option<usize> {
+            // Service, deadline, flags, header count.
+            let count_at = 1 + *data.first()? as usize + 8 + 2;
+            let mut at = count_at + 1;
+            for _ in 0..*data.get(count_at)? {
+                at += 1 + *data.get(at)? as usize;
+                let len = data.get(at..at + 2)?;
+                at += 2 + u16::from_le_bytes([len[0], len[1]]) as usize;
+            }
+            (at <= data.len()).then_some(at)
+        };
+        let Some(end) = end() else {
+            if data.len() == MAX_HEAD {
+                return Err(malformed("the headers do not end"));
+            }
+            return Ok(None);
+        };
+        let mut head = data[..end].to_vec();
+        head.extend_from_slice(&0u32.to_le_bytes());
+        Self::decode(Bytes::from(head)).map(Some)
+    }
+
     /// Decode the bytes that follow the `EventMeta` prefix and the
     /// route discriminator — the mirror of [`Self::encode_into`] and
     /// of core's `RpcRequestPayload::decode`, refusing exactly what

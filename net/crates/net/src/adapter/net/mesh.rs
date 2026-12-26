@@ -15437,10 +15437,16 @@ pub struct MeshNode {
     /// of them), with no fragment queue.
     #[cfg(feature = "cortex")]
     rpc_large_response_slots: Arc<tokio::sync::Semaphore>,
-    /// [`Self::LARGE_RESPONSES_HELD`] permits, one for each large response
-    /// this node holds.
+    /// [`Self::LARGE_RESPONSES_HELD_KIB`] permits, one for each KiB of the
+    /// large responses this node holds.
     #[cfg(feature = "cortex")]
     rpc_large_responses_held: Arc<tokio::sync::Semaphore>,
+    /// The large requests and items this node's services are receiving.
+    #[cfg(feature = "cortex")]
+    rpc_fragments: Arc<super::cortex::rpc::fragments::InboundFragments>,
+    /// Numbers the frames this node cuts; see `net_wire::rpc_fragment`.
+    #[cfg(feature = "cortex")]
+    rpc_next_item: AtomicU32,
     /// Test-only publish park (review finding 1): when armed for a
     /// `stream_id`, `publish_to_peer` signals `arrived` and parks forever,
     /// so a test can deterministically drop a call future INSIDE its
@@ -18445,8 +18451,12 @@ impl MeshNode {
             )),
             #[cfg(feature = "cortex")]
             rpc_large_responses_held: Arc::new(tokio::sync::Semaphore::new(
-                Self::LARGE_RESPONSES_HELD,
+                Self::LARGE_RESPONSES_HELD_KIB,
             )),
+            #[cfg(feature = "cortex")]
+            rpc_fragments: Default::default(),
+            #[cfg(feature = "cortex")]
+            rpc_next_item: AtomicU32::new(0),
             #[cfg(test)]
             publish_park: parking_lot::Mutex::new(None),
             #[cfg(feature = "cortex")]
@@ -25488,6 +25498,10 @@ impl MeshNode {
             .retire_unary(|node, session| self.rpc_session_is_live(node, session));
         self.rpc_client_pending
             .fail_lost_sessions(|node, session| self.rpc_session_is_live(node, session));
+        self.rpc_fragments
+            .sweep(std::time::Instant::now(), |node, session| {
+                self.rpc_session_is_live(node, session)
+            });
     }
 
     /// Where the public streaming calls this node serves are recorded.
@@ -38689,6 +38703,7 @@ impl MeshNode {
                             continue;
                         }
                         disp(crate::adapter::net::cortex::RpcInboundEvent {
+                            held: None,
                             // R2: the incarnation that carried this
                             // request, not whatever is installed
                             // when the bridge drains it.
@@ -38717,6 +38732,7 @@ impl MeshNode {
                                 (matching.next(), matching.next())
                             {
                                 disp(crate::adapter::net::cortex::RpcInboundEvent {
+                                    held: None,
                                     session_id: session.session_id(),
                                     channel_hash: *canonical,
                                     origin_hash,
@@ -38729,6 +38745,7 @@ impl MeshNode {
                             // the legacy fan-out to every candidate.
                             for (canonical, disp) in &pairs {
                                 disp(crate::adapter::net::cortex::RpcInboundEvent {
+                                    held: None,
                                     session_id: session.session_id(),
                                     channel_hash: *canonical,
                                     origin_hash,
@@ -39585,6 +39602,7 @@ impl MeshNode {
     fn spawn_rpc_pending_loop(&self) -> JoinHandle<()> {
         let pending = self.rpc_client_pending.clone();
         let public_streams = self.rpc_public_streams.clone();
+        let fragments = self.rpc_fragments.clone();
         let quiet_after = self.session_rotation_defer_window();
         // What a WebRTC peer is evicted after. A UDP peer's session is kept
         // ten times as long, in case the path heals, but its calls have ended
@@ -39606,6 +39624,9 @@ impl MeshNode {
                 pending
                     .retire_unary(|node, session| Self::holds_live_session(&peers, node, session));
                 pending.fail_lost_sessions(|node, session| {
+                    Self::holds_live_session(&peers, node, session)
+                });
+                fragments.sweep(std::time::Instant::now(), |node, session| {
                     Self::holds_live_session(&peers, node, session)
                 });
                 public_streams.retire_lost(|peer, session| {
@@ -41446,15 +41467,50 @@ impl MeshNode {
     #[cfg(feature = "cortex")]
     pub(crate) const LARGE_RESPONSE_PUMP_SLOTS: usize = 8;
 
-    /// The most large unary responses held at once, sent or waiting for one
-    /// of [`Self::LARGE_RESPONSE_PUMP_SLOTS`]: up to 64 MiB. Past it a
-    /// response is dropped and its caller told so.
+    /// The most KiB of large responses held at once, being sent or waiting
+    /// for one of [`Self::LARGE_RESPONSE_PUMP_SLOTS`]. Past it a response is
+    /// dropped and its caller told so.
     #[cfg(feature = "cortex")]
-    pub(crate) const LARGE_RESPONSES_HELD: usize = 64;
+    pub(crate) const LARGE_RESPONSES_HELD_KIB: usize = 256 * 1024;
 
+    /// Room for a large response of `bytes`, until the permit is dropped.
     #[cfg(feature = "cortex")]
-    pub(super) fn rpc_large_responses_held(&self) -> Arc<tokio::sync::Semaphore> {
-        self.rpc_large_responses_held.clone()
+    pub(super) fn hold_large_response(
+        &self,
+        bytes: usize,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.rpc_large_responses_held)
+            .try_acquire_many_owned((bytes / 1024 + 1) as u32)
+            .ok()
+    }
+
+    /// The large requests and items this node's services are receiving.
+    #[cfg(feature = "cortex")]
+    pub(super) fn rpc_fragments(&self) -> &super::cortex::rpc::fragments::InboundFragments {
+        &self.rpc_fragments
+    }
+
+    /// A number for the next frame to cut.
+    #[cfg(feature = "cortex")]
+    pub(super) fn next_rpc_item(&self) -> u32 {
+        self.rpc_next_item.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether `node` may send a frame larger than one packet. A browser that
+    /// has not enrolled may not: its enrollment call has its own, smaller
+    /// bound.
+    #[cfg(feature = "cortex")]
+    pub(super) fn may_send_large_rpc(&self, node: u64) -> bool {
+        #[cfg(feature = "webrtc")]
+        if self
+            .peers
+            .get(&node)
+            .is_some_and(|peer| peer.value().admission.is_provisional())
+        {
+            return false;
+        }
+        let _ = node;
+        true
     }
 
     /// Permits for answering a REQUEST that reached no handler.
@@ -43523,12 +43579,14 @@ impl MeshNode {
         claimed_origin: u64,
         ctx: &DispatchCtx,
     ) -> Vec<Bytes> {
-        use crate::adapter::net::cortex::{EventMeta, DISPATCH_RPC_REQUEST, EVENT_META_SIZE};
+        use crate::adapter::net::cortex::{
+            EventMeta, DISPATCH_RPC_FRAGMENT, DISPATCH_RPC_REQUEST, EVENT_META_SIZE,
+        };
         let is_request = |frame: &Bytes| {
             frame
                 .get(..EVENT_META_SIZE)
                 .and_then(EventMeta::from_bytes)
-                .is_some_and(|m| m.dispatch == DISPATCH_RPC_REQUEST)
+                .is_some_and(|m| matches!(m.dispatch, DISPATCH_RPC_REQUEST | DISPATCH_RPC_FRAGMENT))
         };
         // Nearly every packet here is application data: one header
         // read per event and out, before any allocation.
@@ -79283,14 +79341,30 @@ mod unresolvable_endpoint_gate_tests {
 #[cfg(feature = "cortex")]
 fn unserved_rpc_request(frame: &[u8], served: impl FnOnce(u64) -> bool) -> Option<(&str, u64)> {
     use crate::adapter::net::cortex::{
-        decode_rpc_route, peek_request_service, EventMeta, DISPATCH_RPC_REQUEST, EVENT_META_SIZE,
+        decode_rpc_route, peek_request_service, EventMeta, DISPATCH_RPC_FRAGMENT,
+        DISPATCH_RPC_REQUEST, EVENT_META_SIZE, RPC_FRAME_BODY_OFFSET,
     };
+    use net_wire::rpc_fragment::FRAGMENT_HEADER_SIZE;
     let meta = frame
         .get(..EVENT_META_SIZE)
-        .and_then(EventMeta::from_bytes)
-        .filter(|m| m.dispatch == DISPATCH_RPC_REQUEST)?;
+        .and_then(EventMeta::from_bytes)?;
     let route = decode_rpc_route(frame)?;
-    let service = peek_request_service(frame)?;
+    let service = match meta.dispatch {
+        DISPATCH_RPC_REQUEST => peek_request_service(frame)?,
+        // The first piece of a large REQUEST: its dispatch code is the
+        // original's, its offset (the last four bytes) is 0, and the service
+        // name follows the fragment header.
+        DISPATCH_RPC_FRAGMENT => {
+            let header = frame
+                .get(RPC_FRAME_BODY_OFFSET..)?
+                .get(..FRAGMENT_HEADER_SIZE)?;
+            if header[0] != DISPATCH_RPC_REQUEST || header[FRAGMENT_HEADER_SIZE - 4..] != [0; 4] {
+                return None;
+            }
+            peek_request_service(&frame[FRAGMENT_HEADER_SIZE..])?
+        }
+        _ => return None,
+    };
     let requests = ChannelName::new(&format!("{service}.requests")).ok()?;
     if requests.hash() != route || served(route) {
         return None;
@@ -79327,6 +79401,19 @@ mod unserved_rpc_request_tests {
             .encode(),
         );
         buf
+    }
+
+    #[test]
+    fn the_first_piece_of_a_large_request_is_answered_and_the_rest_is_not() {
+        let mut large = frame(DISPATCH_RPC_REQUEST, route_of("svc.a"), "svc.a", 77);
+        large.resize(20_000, 0);
+        let pieces = net_wire::rpc_fragment::split(Bytes::from(large), 1).unwrap();
+        assert_eq!(
+            unserved_rpc_request(&pieces[0], |_| false),
+            Some(("svc.a", 77))
+        );
+        assert_eq!(unserved_rpc_request(&pieces[0], |_| true), None);
+        assert_eq!(unserved_rpc_request(&pieces[1], |_| false), None);
     }
 
     #[test]

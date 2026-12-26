@@ -154,7 +154,7 @@ async fn calls_wait_for_room_in_the_request_window() {
 }
 
 #[tokio::test]
-async fn rpc_large_response_preserves_packet_boundary_and_rejects_over_limit() {
+async fn a_response_of_any_size_up_to_the_limit_arrives() {
     struct SizedResponse(Arc<AtomicUsize>);
     #[async_trait::async_trait]
     impl RpcHandler for SizedResponse {
@@ -184,7 +184,7 @@ async fn rpc_large_response_preserves_packet_boundary_and_rejects_over_limit() {
         - net::adapter::net::cortex::EVENT_META_SIZE
         - net::adapter::net::cortex::RPC_ROUTE_V1_SIZE
         - empty.encoded_len();
-    let maximum = 1024 * 1024 - empty.encoded_len();
+    let maximum = net::adapter::net::cortex::MAX_RPC_BODY_LEN;
     for size in [boundary, boundary + 1, 22_000, maximum, maximum + 1] {
         let result = caller
             .call(
@@ -205,7 +205,7 @@ async fn rpc_large_response_preserves_packet_boundary_and_rejects_over_limit() {
                     status, message, ..
                 } => {
                     assert_eq!(status, RpcStatus::Internal.to_wire());
-                    assert!(message.contains("1048576-byte limit"), "{message}");
+                    assert!(message.contains("4 MiB limit"), "{message}");
                     assert!(message.contains("handler may have completed"), "{message}");
                     assert!(
                         !message.contains("xxxxx"),
@@ -219,46 +219,46 @@ async fn rpc_large_response_preserves_packet_boundary_and_rejects_over_limit() {
     assert_eq!(calls.load(Ordering::SeqCst), 5, "no automatic retries");
 }
 
+/// A request larger than one packet reaches its handler once and whole. One
+/// over the limit is refused here, and the service goes on.
 #[tokio::test]
-async fn rpc_oversized_request_refuses_before_handler_and_next_small_call_works() {
+async fn a_request_of_any_size_up_to_the_limit_arrives() {
+    use net::adapter::net::cortex::MAX_RPC_BODY_LEN;
     let server = build_node().await;
     let caller = build_node().await;
     handshake_pair(&caller, &server).await;
     let calls = Arc::new(AtomicUsize::new(0));
-    let _serve = server
-        .serve_rpc(
-            "bounded_request",
-            Arc::new(CountingHandler {
-                count: calls.clone(),
-            }),
-        )
-        .unwrap();
-    let error = caller
-        .call(
-            server.node_id(),
-            "bounded_request",
-            Bytes::from(vec![b'x'; 22_000]),
-            CallOptions {
-                deadline: Some(Instant::now() + Duration::from_secs(3)),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("single-packet limit"), "{error}");
-    assert!(error.to_string().contains("nothing was sent"));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let reply = caller
-        .call(
-            server.node_id(),
-            "bounded_request",
-            Bytes::from_static(b"small"),
-            CallOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(reply.body, Bytes::from_static(b"small"));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let handler = Arc::new(CountingHandler {
+        count: calls.clone(),
+    });
+    let _serve = server.serve_rpc("sized_request", handler).unwrap();
+    for (done, size) in [8_000, 8_200, 22_000, MAX_RPC_BODY_LEN]
+        .into_iter()
+        .enumerate()
+    {
+        let body: Bytes = (0..size).map(|i| (i % 251) as u8).collect();
+        let options = || CallOptions {
+            deadline: Some(Instant::now() + Duration::from_secs(20)),
+            ..Default::default()
+        };
+        let reply = caller
+            .call(server.node_id(), "sized_request", body.clone(), options())
+            .await
+            .unwrap();
+        assert!(reply.body == body, "{size} bytes come back as sent");
+        assert_eq!(calls.load(Ordering::SeqCst), done + 1);
+        let error = caller
+            .call(
+                server.node_id(),
+                "sized_request",
+                Bytes::from(vec![0; MAX_RPC_BODY_LEN + 1]),
+                options(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RpcError::Codec { .. }), "{error}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]

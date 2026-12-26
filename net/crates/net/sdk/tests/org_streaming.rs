@@ -1992,6 +1992,7 @@ fn s3r_request_frame(origin: u64, call_id: u64, req: &RpcRequestPayload) -> Byte
 
 fn s3r_inbound(session_id: u64, from_node: u64, origin: u64, payload: Bytes) -> RpcInboundEvent {
     RpcInboundEvent {
+        held: None,
         session_id,
         channel_hash: 0,
         origin_hash: origin,
