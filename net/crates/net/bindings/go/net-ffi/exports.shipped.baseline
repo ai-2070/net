@@ -21,6 +21,7 @@
 # edited: net_fetch_blob_ref added by hand (intended C-ABI addition: fetching a blob of several chunks by its encoded ref)
 # edited: net_compute_runtime_set_migration_limits and net_compute_set_chunk_dispatcher added by hand (intended C-ABI addition, LARGE_DAEMON_MIGRATION_PLAN.md phase 5: large daemon moves)
 # edited: net_compute_frozen_daemons_json and net_compute_bring_back added by hand (intended C-ABI addition: the frozen copy of a daemon that has been handed over)
+# edited: net_org_prepare added by hand (intended C-ABI addition: subscribing to replies ahead of the first call; mirrors exports.baseline)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -440,6 +441,7 @@ net_org_credentials_new
 net_org_free_cstring
 net_org_install_authority
 net_org_install_provider_grant_audience
+net_org_prepare
 net_org_reserve_cancel_token
 net_org_reserve_handler_id
 net_org_response_free
