@@ -11,5 +11,6 @@
 //! - [`spend`] — the spend-policy vocabulary and decision engine.
 
 pub(crate) mod file_mode;
+mod ledger;
 pub mod spend;
 pub mod store;

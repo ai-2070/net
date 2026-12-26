@@ -6,6 +6,14 @@
 //! never an input to verification.
 
 use serde::{Deserialize, Serialize};
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. What they say and how to check them is in
+// `../../proof/README.md`.
+#[cfg(verus_only)]
+include!("../../proof/src/amount.rs");
 
 /// Errors from amount parsing and arithmetic.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -25,56 +33,104 @@ pub enum AmountError {
 /// - must fit in u128
 ///
 /// Serializes as the canonical digit string.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AtomicAmount(u128);
 
+#[cfg_attr(verus_only, verus_verify)]
 impl AtomicAmount {
     /// Parse an atomic-unit string under the strict grammar.
+    ///
+    /// THEOREM. Accepts exactly the grammar above: ASCII digits, at least one,
+    /// no leading zero unless it is the only digit, and not above `u128::MAX`.
+    /// The value is the one the digits say.
+    #[cfg_attr(verus_only, verus_spec(r => ensures match r { Ok(a) => amount(s@) == Some(a@), Err(_) => amount(s@) is None }))]
     pub fn parse(s: &str) -> Result<Self, AmountError> {
-        let err = |reason| AmountError::Malformed(s.to_string(), reason);
+        let err = |reason: &'static str| AmountError::Malformed(s.to_string(), reason);
         if s.is_empty() {
             return Err(err("empty"));
         }
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
+        if !all_ascii_digits(s) {
             return Err(err("non-digit character"));
         }
-        if s.len() > 1 && s.starts_with('0') {
+        if s.len() > 1 && s.as_bytes()[0] == b'0' {
             return Err(err("leading zero"));
         }
-        s.parse::<u128>().map(Self).map_err(|_| err("exceeds u128"))
+        #[cfg(verus_only)]
+        proof! { if s@.len() > 1 && s@[0] == '0' { assert(s.spec_bytes()[0] == s@[0] as u8); } }
+        match parse_digits(s) {
+            Some(value) => Ok(Self(value)),
+            None => Err(err("exceeds u128")),
+        }
     }
 
     /// Construct from a raw integer (authoring side).
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == v))]
     pub fn from_u128(v: u128) -> Self {
         Self(v)
     }
 
     /// The numeric value.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self@))]
     pub fn value(&self) -> u128 {
         self.0
     }
 
     /// The canonical wire string.
+    ///
+    /// The contract is what the standard library's `u128: Display` is taken
+    /// to do: the decimal digits, without a sign or a leading zero.
+    #[cfg_attr(verus_only, verifier::external_body, verus_spec(r => ensures r@ == decimal(self@ as nat)))]
     pub fn to_canonical_string(&self) -> String {
         self.0.to_string()
     }
 
     /// Checked addition — spend counters use this; overflow is an error,
     /// never a wrap.
+    ///
+    /// THEOREM. The sum, or an error if it does not fit in a `u128`.
+    #[cfg_attr(verus_only, verus_spec(r => ensures match r { Ok(a) => a@ == self@ + other@, Err(_) => self@ + other@ > u128::MAX }))]
     pub fn checked_add(&self, other: &Self) -> Result<Self, AmountError> {
-        self.0
-            .checked_add(other.0)
-            .map(Self)
-            .ok_or(AmountError::Overflow)
+        match self.0.checked_add(other.0) {
+            Some(value) => Ok(Self(value)),
+            None => Err(AmountError::Overflow),
+        }
     }
 
     /// Checked subtraction.
+    ///
+    /// THEOREM. The difference, or an error if it is below zero.
+    #[cfg_attr(verus_only, verus_spec(r => ensures match r { Ok(a) => a@ == self@ - other@, Err(_) => self@ < other@ }))]
     pub fn checked_sub(&self, other: &Self) -> Result<Self, AmountError> {
-        self.0
-            .checked_sub(other.0)
-            .map(Self)
-            .ok_or(AmountError::Overflow)
+        match self.0.checked_sub(other.0) {
+            Some(value) => Ok(Self(value)),
+            None => Err(AmountError::Overflow),
+        }
     }
+}
+
+/// Whether every byte is an ASCII digit.
+#[cfg_attr(verus_only, verus_spec(r => ensures r == all_digits(s@), r ==> same_bytes(s), s.spec_bytes().len() <= usize::MAX))]
+fn all_ascii_digits(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let digits = bytes.iter().all(
+        #[cfg_attr(verus_only, verus_spec(r: bool => ensures r == vstd::std_specs::ascii::u8_is_ascii_digit(*b)))]
+        |b: &u8| b.is_ascii_digit(),
+    );
+    #[cfg(verus_only)]
+    proof! { digits_of_bytes(s, bytes@, digits); assert(bytes.len() == bytes@.len()); }
+    digits
+}
+
+/// The value of a string of ASCII digits, if it fits.
+///
+/// The contract is what the standard library's `u128: FromStr` is taken to
+/// do, on such strings alone.
+#[cfg_attr(verus_only, verifier::external_body, verus_spec(r =>
+    requires all_digits(s@), s@.len() > 0,
+    ensures r == if value(s@) <= u128::MAX { Some(value(s@) as u128) } else { None }))]
+fn parse_digits(s: &str) -> Option<u128> {
+    s.parse().ok()
 }
 
 impl std::fmt::Display for AtomicAmount {
