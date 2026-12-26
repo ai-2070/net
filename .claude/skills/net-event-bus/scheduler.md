@@ -7,7 +7,7 @@ Read this when the user wants to **atomically win a contended exclusive resource
 | **Gang-claim scheduler** | *which of N contending jobs atomically wins a contended island, right now, without double-booking across a partition* | the **mesh / node** surface (peer-aware, live folds) |
 | **Task lifecycle** (workflow) | *what happens after it is held* — task state, the step cursor, retries, fan-out, dependencies | the **cortex** surface (a local RedEX chain) |
 
-This is **not** capability routing (`capabilities.md`). `find_nodes` answers "who *can* do X" — an advisory read with no exclusivity. The gang scheduler answers "who *gets* X" — a contended commit where exactly one winner is guaranteed. Use `capabilities.md` to discover candidates; use this to arbitrate the contended grab.
+This is **not** capability routing (`capabilities.md`). `find_nodes` answers "who *can* do X" — an advisory read with no exclusivity. The gang scheduler answers "who *gets* X" — a contended claim. On the SDK surface two nodes that claim before they hear of each other both win; exactly one winner is guaranteed only by the quorum `Active` commit (core, Rust only). Use `capabilities.md` to discover candidates; use this to arbitrate the contended grab.
 
 It is also **not** a workflow engine. There is no DAG DSL, no controller loop, no Airflow. Dependencies, branches, shards, and DAGs *emerge* from a handful of primitives (leases, cursors, triggers, shard groups) over RedEX.
 
@@ -19,11 +19,11 @@ It is also **not** a workflow engine. There is no DAG DSL, no controller loop, n
 
 2. **Match narrows, CAS commits.** `match_islands` is a pure, read-only narrowing over two folds (capability + live island topology). It returns a *claim-order candidate list* — advisory, safe to re-run on a reject. It holds nothing. The actual exclusive grab is a **single CAS against the reservation fold** (`reserve_island` / `claim_island`). Never treat a match result as a hold.
 
-3. **Reserve is AP-optimistic; the `Active` commit is the one CP edge.** `reserve_island` is each node's local optimistic CAS (this node's view) plus a broadcast — fast, available, may race. Transitioning a reservation to `Active` (start irreversible work) is the only strongly-consistent step: it requires a **quorum** of the island's replica set and a **fencing epoch**, so the minority side of a partition can never start compute and a stale ex-leader is fenced out. That guarantee lives in the core; the SDK surface exposes the AP reserve/claim. A single-island `claim_island` is one CAS — atomic and deadlock-free because the island *is* the resource id.
+3. **Reserve is AP-optimistic; the `Active` commit is the one CP edge.** `reserve_island` is each node's local optimistic CAS (this node's view) plus a broadcast — fast, available, may race. If two nodes race, both win, neither is told, and both keep the island while they renew in time: there is no tie-break, by design. Transitioning a reservation to `Active` (start irreversible work) is the only strongly-consistent step: it requires a **quorum** of the island's replica set and a **fencing epoch**, so the minority side of a partition can never start compute and a stale ex-leader is fenced out. That guarantee lives in the core; the SDK surface exposes the AP reserve/claim. A single-island `claim_island` is one CAS — atomic and deadlock-free because the island *is* the resource id.
 
 4. **A task is a single-writer RedEX chain.** The lifecycle layer is a deterministic fold of transition events into a `TaskState { step, status, attempts }`. The single writer is the lease holder; reopening the chain replays history exactly (failover-resume). Semantics emerge — `after_task` is a dependency edge, a shard group is a set of ids plus a join predicate, a capability-bearing step routes through the gang seam.
 
-If the user says "the scheduler queues my job and a controller assigns it" — stop. There is no central queue or controller. Each contender runs the same local match→CAS; arbitration falls out of the reservation chain's total order.
+If the user says "the scheduler queues my job and a controller assigns it" — stop. There is no central queue or controller. Each contender runs the same local match→CAS against its own view.
 
 ---
 
@@ -103,7 +103,8 @@ let crit = MatchCriteria {
 
 let until = now_micros() + 60_000_000;
 if let Some(island) = mesh.claim_island(&crit, until).await? {
-    // exclusive hold on `island` until `until` (or release). Run the job,
+    // held until `until` (or release), as far as this node knows: another node
+    // that claimed at the same time can hold it too. Run the job,
     // then mesh.release_island(island).await?;
 }
 ```
@@ -194,9 +195,9 @@ Semantics worth knowing before you reach for them:
 
 ## Gotchas
 
-- **A match is advisory; the CAS is the arbiter.** Two nodes can both match the same island. Exactly one wins the `reserve`/`claim` CAS; the loser gets `"lost"` / walks to the next candidate. Don't gate exclusivity on the match.
+- **A match is advisory; the CAS is the arbiter.** Two nodes can both match the same island. A node that has heard of the other's claim gets `"lost"` / walks to the next candidate. Don't gate exclusivity on the match.
 - **`claim_island` is single-island.** It reserves the first available candidate. Multi-island *gang* acquisition (all-or-none across several islands, deadlock-free via ascending-id ordered-acquire) is a core primitive not yet on the flat SDK; build over `reserve_island` in id order, or ask for the gang surface.
-- **Reserve is per-node-optimistic.** `"won"` means "won in *this node's* view" + broadcast. Cross-node exclusivity converges through the reservation fold; the strong guarantee is the quorum `Active` commit, which the flat SDK does not yet drive on-wire (the logic is tested in-process).
+- **Reserve is per-node-optimistic.** `"won"` means "won in *this node's* view" + broadcast. It is not a lock: two nodes that claim before they hear of each other both hold the island, and it does not converge until one releases it or lets it lapse. The strong guarantee is the quorum `Active` commit (`acquire_step`, core Rust only), which no SDK wraps.
 - **Re-publish to stay live.** Island `load` / `p50_latency_us` are live axes on a 30s TTL. A host that stops heartbeating drops out of the topology; re-publish each heartbeat.
 - **Don't reach for `find_best_node`.** That's capability *placement* (advisory, `capabilities.md`). For a contended exclusive grab, `match_islands` + `claim_island`.
 - **Terminal is terminal.** A `Done`/`Failed` task is immutable; `retry` is the only `Failed → Running` exit, and a fresh `submit` of the same id resets it.
