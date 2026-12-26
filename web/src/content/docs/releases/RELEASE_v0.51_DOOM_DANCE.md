@@ -109,6 +109,7 @@ New on the Rust `OrgClient`:
 - **A lost handshake reply is repeated before `start()` too**, for as long as the peer keeps asking. Packets read before `start()` are kept in order instead of dropped.
 - **Keep-attached in Go and C**, with a `peer_store` that redials after a restart.
 - **The point-to-point adapter** acknowledges, resends and orders reliable streams, and bounds what it holds. A slow reader holds the sender back instead of losing the connection.
+- **A file sender that gives up says so.** If it closed the stream right after giving up, the receiver was never told and waited 15 seconds before it could retry.
 - **Removed capabilities stay removed.** When a node held as many entries of one origin as it may, a removal could be forgotten, and an older announcement arriving late brought the entry back. An expired entry could also stay for a moment after the clock stepped back.
 
 ---
