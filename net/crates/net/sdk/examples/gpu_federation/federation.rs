@@ -1049,6 +1049,11 @@ impl Site {
         }
         self.serves.lock().remove(model);
         self.shared.readiness.lock().remove(model);
+        self.announce().await
+    }
+
+    /// Publish what this site offers now.
+    pub async fn announce(&self) -> Result<(), Error> {
         self.mesh
             .announce_capabilities(self.public_capabilities())
             .await?;

@@ -762,7 +762,7 @@ async fn a_provider_that_drops_the_registration_stays_in_sight() {
     let ready = [(true, Duration::from_millis(1))];
     let cell = Cell::stand_up_with("dropped", true, &ready, timeout, ttl).await;
     let _armed = cell.call().await;
-    // The last announcement of the setup puts it out of sight for one update.
+    // Let the setup's announcements and first updates settle.
     tokio::time::sleep(Duration::from_secs(2)).await;
     cell.await_projection(&[cell.id(0)], &[]).await;
 
