@@ -387,6 +387,31 @@ def test_peer_sync_rate_reaches_the_channel_config():
         mesh.shutdown()
 
 
+def test_on_behind_retention_reaches_the_channel_config():
+    mesh = net.NetMesh("127.0.0.1:0", "7c" * 32)
+    r = Redex()
+    try:
+        r.enable_replication(mesh)
+        kwargs = dict(
+            replication=True,
+            replication_placement="pinned",
+            replication_pinned_nodes=[mesh.node_id],
+        )
+        policy = "replication_on_behind_retention"
+        with pytest.raises(net.RedexError, match="expected 'hold' or 'reset'"):
+            r.open_file("py/behind", **{policy: "discard"}, **kwargs)
+        r.open_file("py/behind", **{policy: "reset"}, **kwargs)
+        with pytest.raises(net.RedexError, match="different"):
+            r.open_file("py/behind", **{policy: "hold"}, **kwargs)
+        r.open_file("py/behind-default", **kwargs)
+        r.open_file("py/behind-default", **{policy: "hold"}, **kwargs)
+        with pytest.raises(net.RedexError, match=policy):
+            r.open_file("py/behind-stray", **{policy: "reset"})
+    finally:
+        r.disable_replication()
+        mesh.shutdown()
+
+
 def test_quiet_when_idle_reaches_the_channel_config():
     """A reopen must bring the config the channel was opened with, so a
     dropped switch would make the two configs the same."""

@@ -37,9 +37,10 @@ use ::net::adapter::net::cortex::workflow::{
 };
 use ::net::adapter::net::cortex::WaitForTokenError as InnerWaitForTokenError;
 use ::net::adapter::net::redex::{
-    FsyncPolicy as InnerFsyncPolicy, PlacementStrategy as InnerPlacementStrategy,
-    Redex as InnerRedex, RedexError as InnerRedexError, RedexEvent as InnerRedexEvent,
-    RedexFile as InnerRedexFile, RedexFileConfig, ReplicationConfig as InnerReplicationConfig,
+    BehindRetention as InnerBehindRetention, FsyncPolicy as InnerFsyncPolicy,
+    PlacementStrategy as InnerPlacementStrategy, Redex as InnerRedex,
+    RedexError as InnerRedexError, RedexEvent as InnerRedexEvent, RedexFile as InnerRedexFile,
+    RedexFileConfig, ReplicationConfig as InnerReplicationConfig,
     UnderCapacity as InnerUnderCapacity, WriteToken as InnerWriteToken,
 };
 use bytes::Bytes;
@@ -372,6 +373,7 @@ impl PyRedex {
         replication_placement_metadata = None,
         replication_quiet_when_idle = None,
         replication_peer_sync_bytes_per_s = None,
+        replication_on_behind_retention = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn open_file(
@@ -396,6 +398,7 @@ impl PyRedex {
         replication_placement_metadata: Option<std::collections::HashMap<String, String>>,
         replication_quiet_when_idle: Option<bool>,
         replication_peer_sync_bytes_per_s: Option<u64>,
+        replication_on_behind_retention: Option<String>,
     ) -> PyResult<PyRedexFile> {
         let channel = ChannelName::new(name).map_err(|e| RedexError::new_err(format!("{}", e)))?;
         let mut cfg = RedexFileConfig {
@@ -469,6 +472,10 @@ impl PyRedex {
                     "replication_peer_sync_bytes_per_s",
                     replication_peer_sync_bytes_per_s.is_some(),
                 ),
+                (
+                    "replication_on_behind_retention",
+                    replication_on_behind_retention.is_some(),
+                ),
             ];
             let first_set = stray.iter().find(|(_, set)| *set).map(|(n, _)| *n);
             if let Some(name) = first_set {
@@ -490,6 +497,7 @@ impl PyRedex {
                 replication_placement_metadata,
                 replication_quiet_when_idle,
                 replication_peer_sync_bytes_per_s,
+                replication_on_behind_retention,
             )?);
         }
         // Opening can spawn: a replicated channel's runtime, or an
@@ -887,6 +895,7 @@ fn build_replication_config(
     placement_metadata: Option<std::collections::HashMap<String, String>>,
     quiet_when_idle: Option<bool>,
     peer_sync_bytes_per_s: Option<u64>,
+    on_behind_retention: Option<String>,
 ) -> PyResult<InnerReplicationConfig> {
     let mut out = InnerReplicationConfig::new();
     if let Some(f) = factor {
@@ -964,6 +973,15 @@ fn build_replication_config(
     if let Some(rate) = peer_sync_bytes_per_s {
         out = out.with_peer_sync_bytes_per_s(rate);
     }
+    out = out.with_on_behind_retention(match on_behind_retention.as_deref() {
+        None | Some("hold") => InnerBehindRetention::Hold,
+        Some("reset") => InnerBehindRetention::Reset,
+        Some(other) => {
+            return Err(RedexError::new_err(format!(
+                "unknown replication_on_behind_retention {other:?}; expected 'hold' or 'reset'"
+            )));
+        }
+    });
     out.validate()
         .map_err(|e| RedexError::new_err(format!("replication config invalid: {e}")))?;
     Ok(out)

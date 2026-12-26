@@ -85,6 +85,20 @@ const (
 	UnderCapacityEvictOldest UnderCapacityPolicy = "evict_oldest"
 )
 
+// BehindRetentionPolicy is what a persistent replica that holds events does
+// when its leader has trimmed the ones that come next.
+type BehindRetentionPolicy string
+
+const (
+	// BehindRetentionHold keeps the log as it is. The replica gets no
+	// further events. The default.
+	BehindRetentionHold BehindRetentionPolicy = "hold"
+	// BehindRetentionReset starts again at the first event the leader still
+	// has. The old events are set aside in the channel's directory, where
+	// the next reset replaces them.
+	BehindRetentionReset BehindRetentionPolicy = "reset"
+)
+
 // RedexReplicationConfig opts a channel into cross-node replication when set
 // on RedexFileConfig.Replication. Every field is optional: a zero value is
 // left out of the JSON and the core default applies (factor 3, heartbeat
@@ -103,6 +117,9 @@ type RedexReplicationConfig struct {
 	LeaderPinned *uint64 `json:"leader_pinned,omitempty"`
 	// OnUnderCapacity is the disk-pressure policy.
 	OnUnderCapacity UnderCapacityPolicy `json:"on_under_capacity,omitempty"`
+	// OnBehindRetention is what a persistent replica does whose leader has
+	// trimmed events it still needs.
+	OnBehindRetention BehindRetentionPolicy `json:"on_behind_retention,omitempty"`
 	// ReplicationBudgetFraction is the sync I/O budget as a fraction of
 	// NIC peak, in (0, 1].
 	ReplicationBudgetFraction float32 `json:"replication_budget_fraction,omitempty"`

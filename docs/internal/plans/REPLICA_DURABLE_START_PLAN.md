@@ -2,7 +2,7 @@
 
 ## Status
 
-**Being built since 2026-12-26.** The user asked for the gap to be fixed without
+**Built 2026-12-26.** The user asked for the gap to be fixed without
 answering the four decisions at the end, so each was **taken as recommended**.
 
 | Slice | State |
@@ -10,8 +10,8 @@ answering the four decisions at the end, so each was **taken as recommended**.
 | 1. Folds notice a hole | Built |
 | 2. `skip_to` for an empty persistent file | Built |
 | 3. The runtime uses it | Built |
-| 4. The reset of a file with entries | Built, Rust only |
-| 5. Bindings and docs | Open |
+| 4. The reset of a file with entries | Built |
+| 5. Bindings and docs | Built |
 
 It answers issue 177 of
 [`PERF_AUDIT_2026_12_23_FAILURE_MODES.md`](../misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md)
@@ -119,7 +119,7 @@ flip the manifest, move the handles, then rename the old directory.
 | Before the flip | the old generation, and an orphan | Resumes as it was, sweeps the orphan, asks again, resets again. A retry in the same process writes to the same directory, so the optional sidecars are removed first |
 | After the flip, before the rename (B) | the new generation, and the old one as `v<N>`, marked `set-aside` | Resumes at `f`, and renames the marked directory instead of sweeping it |
 | After the rename, before the first chunk | the new generation, empty | Resumes at `f`; the digest is adopted with the first chunk |
-| After the digest is written, before the events | `chain` for `f`, no entry | The next chunk is checked against it |
+| After the digest is written, before the events | `chain` for `f`, no entry | The next chunk is checked against it. If another leader's differs, the replica starts over at 0 |
 | After some events | an ordinary short log | An ordinary replica that lags |
 
 An older version that opens the directory in the second state sweeps the old
@@ -129,9 +129,9 @@ once, and is accepted.
 On Windows a directory with open handles cannot be renamed. The handles to the
 old generation are dropped at the flip, but a scanner or a backup may hold one
 still. So may a handle to the channel that was closed and not dropped. (Tail
-readers do not: they read from memory.) The rename is then left to
-the next reset or open. The mark stays with the directory, so any number of
-compactions in between leave it alone.
+readers do not: they read from memory.) The rename is then left to the next reset
+or open. The mark stays with the directory, so any number of compactions in
+between leave it alone.
 
 A `seq` file that fails its checksum reads as 0 today, with a warning. For an
 empty log that means starting again at 0 and issuing old sequences if the node
@@ -212,8 +212,8 @@ retention.
 
 - **Pad the gap with empty events.** It keeps sequences dense, but it forges
   history that the digest chain would then vouch for.
-- **A `start` file of its own.** It says the same as `seq`, and older versions
-  would ignore it and start again at 0.
+- **A `start` file in place of `seq`.** Older versions would ignore it and start
+  again at 0. (There is one now, but beside `seq`.)
 - **Copy the leader's directory.** This works today by hand, with the leader's
   file closed. As a protocol it is the snapshot transfer again, for whole logs.
 - **The leader keeps what its slowest replica needs.** One dead replica would
@@ -258,6 +258,8 @@ Each is a commit that stands on its own.
 Slices 1 to 3 need only decision 3. Slice 4 waits for 1 and 2.
 
 ## Decisions for the owner
+
+All four were taken as recommended (see "Status").
 
 1. **Is a replica with data reset by itself?** Recommended: only if the channel
    says so, with a setting like `on_behind_retention: Hold | Reset`, and `Hold`

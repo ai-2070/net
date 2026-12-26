@@ -267,6 +267,10 @@ store whose checkpoint ends before the log begins refuses to open.
 On Windows a directory cannot be renamed while a file in it is open. The
 old events then stay in `v<number>` until the next open of the channel.
 
+Bindings: `onBehindRetention` (Node), `replication_on_behind_retention`
+(Python), `OnBehindRetention` (Go), `on_behind_retention` (C JSON), each
+`"hold"` or `"reset"`.
+
 ### `replication_budget_fraction: f32`
 
 Fraction of measured NIC peak that replication-sync I/O may
