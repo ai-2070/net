@@ -328,9 +328,14 @@ answers the constraint with the same number above.
    - The registry keeps one generation per
      `(authority, topology epoch, path, subject, right bit)`. It is **never
      lowered**.
-   - A fact applies only with a strictly higher revision for its
-     `(scope, subject)`. A replayed or reordered fact is an `applied: false`
-     no-op.
+   - Facts for one `(scope, subject)` add up: each right keeps the highest
+     generation any of them asked for. A replayed fact is an `applied: false`
+     no-op; a reordered one still removes what it names. (Changed 2026-12-26.
+     Until then a fact applied only with a strictly higher revision, so a
+     ROUTE removal overtaken by a newer ATTACH removal was dropped and ROUTE
+     stayed usable. One fact cannot restate the others, since it carries one
+     generation for all the rights it names. The highest revision seen is
+     kept, for readback.)
    - Accepted floors of both kinds (subtree and subject) are persisted in a
      node-owned protected store (`EnrollmentStorage`: atomic replace, exclusive
      owner). The store holds the latest signed bytes per key.

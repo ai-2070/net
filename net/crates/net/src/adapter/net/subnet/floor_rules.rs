@@ -21,9 +21,10 @@ use vstd::prelude::*;
 #[cfg_attr(verus_only, verus_verify(external_derive))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FloorAcceptance {
-    /// The fact was accepted into the registry: it created its key or
-    /// advanced the key's revision watermark. Everything accepted must
-    /// be durably logged for a restart to reproduce the registry.
+    /// The fact changed what the registry holds: it created its key,
+    /// advanced the key's revision watermark, or raised a generation (an
+    /// older subject floor can do that alone). Everything accepted must be
+    /// durably logged for a restart to reproduce the registry.
     pub accepted: bool,
     /// Enforceable state changed (some generation rose), so live
     /// authority it covers must be invalidated. Implies `accepted`.
@@ -153,14 +154,19 @@ impl SubjectFloorEntry {
         )
     }
 
-    /// [`FloorEntry::advance`] for each right `named`.
+    /// Raise each right `named`, whatever the revision. A fact names only
+    /// the rights it removes and says nothing of the others, so a newer
+    /// one never stands for an older one that it overtook: that one still
+    /// applies when it arrives. The entry is the highest generation asked
+    /// for each right and the highest revision seen, in any order. A fact
+    /// that raises neither is a repeat, or has nothing to add.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
-            r.accepted == (revision > old(self).revision),
-            r.changed == (r.accepted && exists|i: int| 0 <= i < 3 && #[trigger] named[i] && minimum_generation > old(self).generations[i]),
-            final(self).revision == if r.accepted { revision } else { old(self).revision },
+            r.accepted == (r.changed || revision > old(self).revision),
+            r.changed == exists|i: int| 0 <= i < 3 && #[trigger] named[i] && minimum_generation > old(self).generations[i],
+            final(self).revision == if revision > old(self).revision { revision } else { old(self).revision },
             forall|i: int| 0 <= i < 3 ==> #[trigger] final(self).generations[i]
-                == if r.accepted && named[i] && minimum_generation > old(self).generations[i] { minimum_generation } else { old(self).generations[i] },
+                == if named[i] && minimum_generation > old(self).generations[i] { minimum_generation } else { old(self).generations[i] },
     ))]
     pub(super) fn advance(
         &mut self,
@@ -168,12 +174,11 @@ impl SubjectFloorEntry {
         minimum_generation: u32,
         revision: u64,
     ) -> FloorAcceptance {
-        let mut accepted = false;
-        let mut changed = false;
+        let changed = raise(&mut self.generations, named, minimum_generation);
+        let mut accepted = changed;
         if revision > self.revision {
             self.revision = revision;
             accepted = true;
-            changed = raise(&mut self.generations, named, minimum_generation);
         }
         FloorAcceptance { accepted, changed }
     }

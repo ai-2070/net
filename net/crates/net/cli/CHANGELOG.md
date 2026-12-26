@@ -8,6 +8,14 @@ full per-release story for the whole system lives in the release notes; this
 is the subset that reaches this binary's command surface — flags, exit codes,
 and output shape.
 
+## Unreleased — subject floors add up
+
+- `subnet remove` and `issue-control-fact subject-floor`: removals of
+  different rights of one subject take effect in whatever order they reach a
+  verifier. One with a lower `--revision` than a verifier already holds used
+  to be ignored there, and its rights stayed usable; `subnet remove` reported
+  that as `not_applied`.
+
 ## Unreleased — capability announcements as signed parts
 
 - `cap announce --parts-dir DIR` writes the set as one file per signed

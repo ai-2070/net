@@ -384,9 +384,9 @@ async fn rights_are_exact_and_generations_never_lower() {
     admit(&v, &b_kp, &both, S, SubnetRights::ROUTE)
         .expect("ROUTE was not named, so it is not removed");
 
-    // Replay / reorder: an older revision is a no-op even if it asks more.
+    // Replay / reorder: an older fact that asks for nothing more is a no-op.
     assert!(!v
-        .apply_subnet_subject_floor(&subject_floor(&b_kp, SubnetRights::ALL, 9, 4))
+        .apply_subnet_subject_floor(&subject_floor(&b_kp, SubnetRights::ATTACH, 2, 4))
         .unwrap());
     admit(&v, &b_kp, &both, S, SubnetRights::ROUTE).expect("the stale fact changed nothing");
     // A newer revision with a LOWER generation cannot lower ATTACH's floor.
@@ -397,6 +397,57 @@ async fn rights_are_exact_and_generations_never_lower() {
         admit(&v, &b_kp, &both, S, SubnetRights::ATTACH),
         Err(SubnetAuthError::Revoked)
     );
+}
+
+/// Two removals of different rights, signed at revisions 1 and 2, remove
+/// both rights whichever arrives first: the later arrival drops the live
+/// context too, and a restart on the same log keeps both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_overtaken_by_a_newer_one_for_another_right_still_applies() {
+    let b_kp = EntityKeypair::generate();
+    let route = subject_floor(&b_kp, SubnetRights::ROUTE, 2, 1);
+    let attach = subject_floor(&b_kp, SubnetRights::ATTACH, 3, 2);
+    let both = direct(&b_kp, S, SubnetRights::ATTACH.union(SubnetRights::ROUTE), 1);
+    for order in [[&route, &attach], [&attach, &route]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("subnet-floors");
+        let v = verifier(Some(&store)).await;
+        let b = node(&b_kp).await;
+        handshake(&b, &v).await;
+        for floor in order {
+            admit(&v, &b_kp, &both, S, floor.rights).expect("not removed yet");
+            let fact = SubnetControlFact::SubjectFloor(floor.clone()).to_bytes();
+            assert!(
+                v.apply_subnet_control_fact(&fact).unwrap().applied,
+                "revision {} removes a right that is still held",
+                floor.revision
+            );
+            assert!(v.subnet_context_for(b_kp.node_id()).is_none());
+            // The same bytes again change nothing.
+            assert!(!v.apply_subnet_control_fact(&fact).unwrap().applied);
+        }
+        let held = |v: &Arc<MeshNode>| {
+            v.subnet_floor_registry().subject_floor_state(
+                root().entity_id(),
+                0,
+                TopologySubnetId::new(S),
+                b_kp.entity_id(),
+            )
+        };
+        assert_eq!(held(&v), (2, [3, 2, 0]));
+
+        v.shutdown().await.expect("verifier shutdown");
+        drop(v);
+        let v = verifier(Some(&store)).await;
+        assert_eq!(held(&v), (2, [3, 2, 0]), "the log replays to the same");
+        reconnect(&b, &v).await;
+        for right in [SubnetRights::ATTACH, SubnetRights::ROUTE] {
+            assert_eq!(
+                admit(&v, &b_kp, &both, S, right),
+                Err(SubnetAuthError::Revoked)
+            );
+        }
+    }
 }
 
 /// Trust and wire strictness: a non-root signer is refused, the fact
@@ -602,8 +653,8 @@ async fn readback_reports_each_verifier_separately_and_cannot_be_forged() {
 }
 
 /// SUBNET-07: a newer revision that raises no generation is still a
-/// revision watermark, and it survives a restart — so an older signed
-/// fact that was stale before the restart is still stale after it.
+/// revision watermark, and it survives a restart. An older signed fact
+/// that asks for nothing more is stale before the restart and after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_non_raising_revision_watermark_survives_restart() {
     let tmp = tempfile::tempdir().unwrap();
@@ -617,10 +668,10 @@ async fn a_non_raising_revision_watermark_survives_restart() {
     assert!(!v
         .apply_subnet_subject_floor(&subject_floor(&b_kp, SubnetRights::ATTACH, 2, 3))
         .unwrap());
-    let older = subject_floor(&b_kp, SubnetRights::ALL, 5, 2);
+    let older = subject_floor(&b_kp, SubnetRights::ATTACH, 1, 2);
     assert!(
         !v.apply_subnet_subject_floor(&older).unwrap(),
-        "revision 2 is stale behind the held watermark 3"
+        "revision 2 asks for nothing that is not held"
     );
 
     v.shutdown().await.expect("verifier shutdown");
@@ -628,7 +679,7 @@ async fn a_non_raising_revision_watermark_survives_restart() {
     let v = verifier(Some(&store)).await;
     assert!(
         !v.apply_subnet_subject_floor(&older).unwrap(),
-        "after a restart the watermark still makes revision 2 stale"
+        "nor does it after a restart"
     );
     let authority = root().entity_id().clone();
     assert_eq!(

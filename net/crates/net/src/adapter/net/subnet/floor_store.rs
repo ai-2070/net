@@ -3,12 +3,12 @@
 //! A verifier that forgets an accepted revocation floor on restart would
 //! re-admit the credentials it revoked. This store keeps every floor fact
 //! (subtree [`SubnetRevocationFloor`] and [`SubnetSubjectFloor`]) the
-//! registry **accepted** — every fact that created its key or advanced its
-//! revision watermark, whether or not it raised a generation (SUBNET-07) —
-//! in acceptance order, as the exact signed wire bytes. Replaying the log
-//! in that order through the same root-anchored verifiers reproduces the
-//! registry exactly — per-right subject generations set by different
-//! facts, and the revision watermarks that make older facts stale.
+//! registry **accepted** — every fact that changed what it holds, whether
+//! or not that raised a generation (SUBNET-07) — in acceptance order, as
+//! the exact signed wire bytes. Replaying the log in that order through
+//! the same root-anchored verifiers reproduces the registry exactly —
+//! per-right subject generations set by different facts, and the revision
+//! watermarks that make older subtree floors stale.
 //!
 //! # One owner for acceptance order and durable order (SUBNET-03)
 //!
@@ -16,8 +16,8 @@
 //! the fact for the log under ONE lock, and the queue is only ever written
 //! front to back. Were they independent, two concurrent facts could be
 //! accepted in one order and logged in the other, and a replay would then
-//! reject the earlier-accepted fact as stale — losing an acknowledged
-//! revocation on restart.
+//! reject the earlier-accepted subtree floor as stale — losing an
+//! acknowledged revocation on restart.
 //!
 //! # The disk is never waited for while accepting
 //!

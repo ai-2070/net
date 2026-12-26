@@ -17,6 +17,9 @@ floor-goes-down|floor_rules|s/if minimum_generation > self.minimum_generation {/
 first-floor-unreported|floor_rules|s/changed: minimum_generation > 0,/changed: false,/
 unnamed-right-raised|floor_rules|s/if named\[i\] && minimum_generation > generations\[i\] {/if minimum_generation > generations[i] {/
 right-goes-down|floor_rules|s/if named\[i\] && minimum_generation > generations\[i\] {/if named[i] {/
+overtaken-removal-dropped|floor_rules|s/let changed = raise(&mut self.generations/let changed = revision > self.revision \&\& raise(\&mut self.generations/
+overtaken-removal-not-logged|floor_rules|s/let mut accepted = changed;/let mut accepted = false;/
+older-fact-lowers-watermark|floor_rules|/let mut accepted = changed;/,/^    }$/s/if revision > self.revision {/if changed || revision > self.revision {/
 last-right-forgotten|floor_rules|s/while i < 3 {/while i < 2 {/
 delegated-leaf-passes|floor_rules|s/if requested\[i\] && floor > 0 && (one_hop ||/if requested[i] \&\& floor > 0 \&\& (/
 leaf-at-floor-refused|floor_rules|s/leaf_generation < floor)/leaf_generation <= floor)/
@@ -42,6 +45,8 @@ all-pending-cleared|floor_queue|s/self.pending = self.pending.split_off(written)
 landed-not-counted|floor_queue|s/self.logged = logged;/{}/
 log-over-its-cap|floor_queue|s/self.logged + self.pending.len() < MAX_LOGGED_FLOORS/self.logged + self.pending.len() <= MAX_LOGGED_FLOORS/
 theorem-any-order|floors|s/, cumulative(a), cumulative(b), / , /
+theorem-any-order-of-a-subtree|floors|/fn any_order_removes_the_same_rights/,/ensures/s/ n is Subject,//
+theorem-floor-met-refuses|floors|/fn a_floor_that_arrived_refuses/,/ensures/s/ q.one_hop || q.leaf.generation < facts\[x\].generation,//
 theorem-other-names|floors|s/requires forall|n: Name| #.trigger. of(a, n) == of(b, n)$/requires a.len() == b.len()/
 theorem-log-without-order|floors|s/{ log.push(f) } else { log }/{ seq![f] + log } else { log }/
 theorem-one-reading|grants|s/0 <= a < b < calls.len() && i < b ==> ((/0 <= a < b < calls.len() \&\& i < a ==> ((/
