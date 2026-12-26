@@ -484,6 +484,7 @@ impl Handovers {
     }
 
     /// Note that the target comes further with what it fetches from here.
+    #[cfg(feature = "dataforts")]
     pub(crate) fn touch(&self, daemon_origin: u64) {
         if let Some(frozen) = self.frozen.lock().get_mut(&daemon_origin) {
             frozen.progress_at = Instant::now();
