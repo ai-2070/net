@@ -94,6 +94,11 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
    a stated reason. Proved by: `cargo nocap check`, 37 theorems, and 108 broken versions. Old and new
    streams gave the same results on 3,000 random runs of 500 steps.
 
+9. **The small wire formats**, a sixth pull request, 2026-12-26: the packet header and the other fixed
+   payloads of `protocol.rs`, the routing header, the stream control messages and the nRPC fragments.
+   Every decoder takes any bytes, and reads back what the encoder wrote. Proved by: `cargo nocap check`,
+   62 theorems, and 152 broken versions. Old and new code agreed on 400,000 random inputs.
+
 ## Risks
 
 - **A change to `cap_part` breaks the proof and its author does not know Verus.** `wire/proof/README.md`

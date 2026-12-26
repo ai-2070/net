@@ -2,35 +2,23 @@
 // the envelope are on `parse_prefix` and `open`. `route_hop.rs` includes this file, so that both are
 // one module: the specifications are about private fields.
 use crate::lemmas::*;
+use crate::route_codec::formats::routing_header;
 
 use vstd::std_specs::convert::TryIntoSpec;
 use vstd::bytes::{spec_u16_from_le_bytes, spec_u64_from_le_bytes};
 
 verus! {
-// What the envelope takes from code that is not checked here.
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExRoutingHeader(RoutingHeader);
-/// What `RoutingHeader::from_bytes` makes of these bytes.
-pub uninterp spec fn routing_header(bytes: Seq<u8>) -> Option<RoutingHeader>;
-// ASSUMPTION: it is a function of the bytes, and does not panic: it checks the length first.
-pub assume_specification [RoutingHeader::from_bytes] (buf: &[u8]) -> (r: Option<RoutingHeader>) ensures r == routing_header(buf@);
-
 /// The tag `compute_tag` gives. Only that it is a function of these, not that it is hard to forge.
 pub uninterp spec fn hop_tag(key: Seq<u8>, session: u64, sequence: u64, header: Seq<u8>, inner: Seq<u8>) -> Seq<u8>;
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExTryFromSliceError(core::array::TryFromSliceError);
-// ASSUMPTION, from the standard library's documentation: a slice converts to an array of 8 if and
-// only if it has 8 elements, and to the same ones. Stated on the specification that Verus gives to
-// `try_into`, since it does not look up what a contract on `try_from` says.
-pub axiom fn slice_to_eight()
+/// `slice_to_array` for 8 bytes.
+pub proof fn slice_to_eight()
     ensures <&[u8] as TryIntoSpec<[u8; 8]>>::obeys_try_into_spec(),
         forall|s: &[u8]| match #[trigger] <&[u8] as TryIntoSpec<[u8; 8]>>::try_into_spec(s) {
             Ok(a) => s@.len() == 8 && a@ == s@,
             Err(_) => s@.len() != 8,
-        };
+        }
+{ crate::formats::slice_to_array::<8>(); }
 
 #[verifier::external_type_specification]
 #[verifier::external_body]

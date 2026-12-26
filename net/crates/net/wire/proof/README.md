@@ -1,8 +1,10 @@
 # Proofs about `net-mesh-wire`
 
 [Verus](https://github.com/verus-lang/verus) proves the statements below about the
-capability parts in [`../src/cap_part`](../src/cap_part), about the two replay windows and about what
-reliable streams keep count of, for every input and not only for those a test tries. `cargo nocap check` runs it and lists what the proofs take for granted.
+capability parts in [`../src/cap_part`](../src/cap_part), about the two replay windows, about what
+reliable streams keep count of, and about the packet header, the routing header, the stream control
+messages and the nRPC fragments, for every input and not only for those a test tries. `cargo nocap check`
+runs it and lists what the proofs take for granted.
 
 ## What is proved
 
@@ -81,6 +83,26 @@ those up to 66 below `u64::MAX`.
   reserved are those that callers still hold, and packets and slots together stay within the limit, or
   one above it if a packet was ever sent without a slot.
 
+### The small wire formats
+
+- **Any bytes** can be given to `NetHeader::from_bytes`, `EventFrame::read_events`,
+  `NackPayload::from_bytes`, `RoutingHeader::from_bytes` and `read_from`, the five `decode`s of
+  `stream_window` and `FragmentHeader::decode`: they do not panic, do not read out of bounds, and
+  accept exactly the documented layout.
+- **Round trips.** Each of them reads what the encoder wrote, for every value that keeps the rules of
+  its type; the others are refused: a header with another magic than that of Net, and ranges that are
+  too many, empty, out of order or not merged. Up to 65535 events, none over 4 GiB.
+- **The packet header.** `validate` accepts exactly the right magic and version, a payload that fits a
+  packet, and as many events as that has room for. `aad` covers every field but the nonce and the hop
+  count.
+- **Relays** (`at_most_ttl_relays` in [`src/formats_route.rs`](src/formats_route.rs)). Relays that call
+  `forward` pass a packet on at most as often as its TTL says, and change nothing after byte 5. Only
+  the low nibble of the flags is read.
+- **Fragments** ([`src/formats_fragment.rs`](src/formats_fragment.rs)). `split` accepts every frame
+  within the limit that is not itself a fragment; each piece fits a packet, and an `Assembly` puts them
+  together to the same frame. Whatever fragments arrive in whatever order, it does not panic, holds no
+  more than was announced, and is complete only when every byte is there.
+
 ## What is not
 
 - That a removed entry stays removed once the record that replaced the removal has expired. If
@@ -97,7 +119,12 @@ those up to 66 below `u64::MAX`.
 - Of reliable streams: when a packet is sent again, the congestion window, and the marks on a packet
   that decide both. That what `on_receive` took in is delivered, and that the caller does not take in
   what it has no room for. That what a peer says it has is true. That an acknowledged packet leaves at once if it is behind 32 others
-  that are not acknowledged. The bytes of a NACK and of the ranges.
+  that are not acknowledged.
+- That a relay calls `forward`, or that a caller asks `validate`: `from_bytes` does not look at the
+  version, the lengths or the flags.
+- `PacketFlags` but for its byte, and which error is given.
+- `Assembly::open` with a header that `decode` did not give. How much memory the allocator gives for an
+  `Assembly`: what is asked for is at most the prefix and the total.
 - That a jump forward of the packet window is bounded: `is_valid` bounds it, `commit` does not.
 
 ## What it takes for granted
@@ -110,11 +137,12 @@ those up to 66 below `u64::MAX`.
   runs and the unit tests cover; `bump`, which counts and is taken not to overflow a `u64`;
   `sort_keys` and `sort_by_key`, which are taken to keep the elements; `compute_tag`, of which only
   that its result depends on nothing but its arguments; `entry_key`, the same; `signature_of`, of which nothing is taken; `forget_partial`, which
-  takes an id out of a queue; and two that are taken not to panic.
-- Contracts for `subtle`, `RoutingHeader::from_bytes` and byte conversions, in `src/replay.rs` and
-  `src/repair.rs`.
+  takes an id out of a queue; and four that are taken not to panic.
+- Contracts for `subtle` and byte conversions, in `src/replay.rs` and `src/repair.rs`.
 - That `VecDeque::swap` swaps, and that a packet's sequence number does not change, in
   `src/reliable_window.rs`.
+- Contracts for the crate `bytes` in [`src/formats.rs`](src/formats.rs): what the `get_*` and `put_*`
+  methods read and write, and that they panic only if too few bytes are left.
 - That the profile leaves room in a `usize`, which `NATIVE`, `BROWSER` and `EMBEDDED` do.
 
 ## Run it
@@ -124,7 +152,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 108 broken versions, each of which has to be refused
+    ./mutants.sh                   # 152 broken versions, each of which has to be refused
 
 ## When you change the code
 
@@ -143,6 +171,7 @@ same files.
   retransmit window in `Call` in `src/reliable_window.rs`, and one that changes what a stream has
   received in `Event` in `src/reliable_received.rs`. Nothing checks that it is there.
 
+The `formats_*.rs` are child modules of the files they are about; `formats.rs` has what they share.
 `invariant.rs`, `wants.rs`, `emit.rs`, `replay.rs`, `replay_packet.rs` and `reliable_*.rs` in `src` are included into the modules
 they are about, because they are about private fields.
 

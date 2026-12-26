@@ -23,6 +23,16 @@
 
 use bytes::{Buf, BufMut};
 
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. See `../proof/README.md`.
+#[cfg(verus_only)]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+#[path = "../proof/src/formats_window.rs"]
+pub(crate) mod formats;
+#[cfg(verus_only)]
+use formats::*;
+
 /// Subprotocol ID for stream-window credit grants.
 pub const SUBPROTOCOL_STREAM_WINDOW: u16 = 0x0B00;
 
@@ -47,20 +57,25 @@ pub const SUBPROTOCOL_STREAM_ACK: u16 = 0x0B03;
 pub const SUBPROTOCOL_STREAM_RESET_ACK: u16 = 0x0B04;
 
 /// Fixed wire size of a [`StreamReset`] and a [`StreamResetAck`] in bytes.
+#[cfg_attr(verus_only, verus_verify)]
 pub const STREAM_RESET_SIZE: usize = 16;
 
 /// Fixed wire size in bytes (`stream_id` + `total_consumed` + `ack_seq`).
+#[cfg_attr(verus_only, verus_verify)]
 pub const STREAM_WINDOW_SIZE: usize = 24;
 
 /// Fixed wire size of a [`StreamNack`] in bytes.
+#[cfg_attr(verus_only, verus_verify)]
 pub const STREAM_NACK_SIZE: usize = 24;
 
 /// Fixed header size of a [`StreamAckRanges`] (`stream_id` + `ack_seq`);
 /// each range adds [`STREAM_ACK_RANGE_SIZE`] bytes.
+#[cfg_attr(verus_only, verus_verify)]
 pub const STREAM_ACK_HEADER_SIZE: usize = 16;
 
 /// Wire size of one half-open `[start, end)` range in a
 /// [`StreamAckRanges`].
+#[cfg_attr(verus_only, verus_verify)]
 pub const STREAM_ACK_RANGE_SIZE: usize = 16;
 
 /// Max ranges carried per [`StreamAckRanges`] message. 16 ranges is
@@ -68,6 +83,7 @@ pub const STREAM_ACK_RANGE_SIZE: usize = 16;
 /// frame. The receiver's range index truncates newest-first to this
 /// cap; the dropped oldest ranges are exactly the ones the next
 /// cumulative-ack advance covers first.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_ACK_RANGES: usize = 16;
 
 /// Receiver → sender credit grant. Authoritative: `total_consumed`
@@ -90,6 +106,7 @@ pub const MAX_ACK_RANGES: usize = 16;
 /// future consumer of this codec must do the same. The codec
 /// layer cannot do the clamp itself because it doesn't know the
 /// sender's local state.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamWindow {
     /// Stream the grant applies to.
@@ -109,6 +126,7 @@ pub struct StreamWindow {
 /// Errors produced by the codec. Shared by all three fixed-size
 /// messages in this module, so the expected size is carried per
 /// error rather than hardcoded in the message.
+#[cfg_attr(verus_only, verus_verify(external_derive))]
 #[derive(Debug, thiserror::Error)]
 pub enum StreamWindowCodecError {
     /// Buffer shorter than the fixed wire size.
@@ -144,6 +162,7 @@ pub enum StreamWindowCodecError {
 /// literal from drifting out of sync with the wire size (the pre-fix
 /// "need 16" message that outlived the 24-byte grant growth).
 #[inline]
+#[cfg_attr(verus_only, verus_spec(r => ensures r is Ok <==> data@.len() == need))]
 fn require_exact_len(data: &[u8], need: usize) -> Result<(), StreamWindowCodecError> {
     match data.len() {
         n if n < need => Err(StreamWindowCodecError::Truncated { got: n, need }),
@@ -152,25 +171,42 @@ fn require_exact_len(data: &[u8], need: usize) -> Result<(), StreamWindowCodecEr
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl StreamWindow {
     /// Encode to a fixed 16-byte buffer.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == self.wire()))]
     pub fn encode(&self) -> [u8; STREAM_WINDOW_SIZE] {
+        #[cfg(verus_only)]
+        proof! { broadcast use {crate::formats::le_lens, crate::formats::slice_as_ref}; }
         let mut buf = [0u8; STREAM_WINDOW_SIZE];
         (&mut buf[..8]).put_u64_le(self.stream_id);
         (&mut buf[8..16]).put_u64_le(self.total_consumed);
         (&mut buf[16..]).put_u64_le(self.ack_seq);
+        #[cfg(verus_only)]
+        proof! { assert(buf@ =~= self.wire()); }
         buf
     }
 
     /// Decode a fixed-size message. Returns an error on truncated or
     /// oversize input.
+    ///
+    /// THEOREM. This accepts any 24 bytes and no others, and gives the message whose
+    /// little-endian integers they are. It does not panic.
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r is Ok <==> data@.len() == 24,
+        r matches Ok(message) ==> message.wire() == data@,
+    ))]
     pub fn decode(data: &[u8]) -> Result<Self, StreamWindowCodecError> {
         require_exact_len(data, STREAM_WINDOW_SIZE)?;
+        #[cfg(verus_only)]
+        proof! { broadcast use {crate::formats::le_lens, crate::formats::slice_as_ref}; }
         let mut cur = std::io::Cursor::new(data);
         let stream_id = cur.get_u64_le();
         let total_consumed = cur.get_u64_le();
         let ack_seq = cur.get_u64_le();
+        #[cfg(verus_only)]
+        proof! { assert(three(stream_id, total_consumed, ack_seq) =~= data@); }
         Ok(Self {
             stream_id,
             total_consumed,
@@ -187,6 +223,7 @@ impl StreamWindow {
 /// descriptors. Carries `stream_id` itself (rides `CONTROL_STREAM_ID`
 /// like the window grant), so the sender doesn't depend on the packet
 /// header's stream field.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamNack {
     /// Stream the NACK applies to.
@@ -197,24 +234,41 @@ pub struct StreamNack {
     pub missing_bitmap: u64,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl StreamNack {
     /// Encode to a fixed 24-byte buffer.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == self.wire()))]
     pub fn encode(&self) -> [u8; STREAM_NACK_SIZE] {
+        #[cfg(verus_only)]
+        proof! { broadcast use {crate::formats::le_lens, crate::formats::slice_as_ref}; }
         let mut buf = [0u8; STREAM_NACK_SIZE];
         (&mut buf[..8]).put_u64_le(self.stream_id);
         (&mut buf[8..16]).put_u64_le(self.next_expected);
         (&mut buf[16..]).put_u64_le(self.missing_bitmap);
+        #[cfg(verus_only)]
+        proof! { assert(buf@ =~= self.wire()); }
         buf
     }
 
     /// Decode a 24-byte message. Errors on truncated / oversize input.
+    ///
+    /// THEOREM. This accepts any 24 bytes and no others, and gives the message whose
+    /// little-endian integers they are. It does not panic.
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r is Ok <==> data@.len() == 24,
+        r matches Ok(message) ==> message.wire() == data@,
+    ))]
     pub fn decode(data: &[u8]) -> Result<Self, StreamWindowCodecError> {
         require_exact_len(data, STREAM_NACK_SIZE)?;
+        #[cfg(verus_only)]
+        proof! { broadcast use {crate::formats::le_lens, crate::formats::slice_as_ref}; }
         let mut cur = std::io::Cursor::new(data);
         let stream_id = cur.get_u64_le();
         let next_expected = cur.get_u64_le();
         let missing_bitmap = cur.get_u64_le();
+        #[cfg(verus_only)]
+        proof! { assert(three(stream_id, next_expected, missing_bitmap) =~= data@); }
         Ok(Self {
             stream_id,
             next_expected,
@@ -243,6 +297,7 @@ impl StreamNack {
 /// The sender feeds this to `ReliableStream::on_ack_ranges`, which
 /// removes SACKed packets from the retransmit window so one lost
 /// head packet no longer RTO-floods everything behind it.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamAckRanges {
     /// Stream the ack applies to.
@@ -255,6 +310,7 @@ pub struct StreamAckRanges {
     pub ranges: Vec<(u64, u64)>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl StreamAckRanges {
     /// Minimum wire size: header + one range. A rangeless message is
     /// meaningless (the grant's `ack_seq` already covers the
@@ -265,15 +321,37 @@ impl StreamAckRanges {
     pub const MAX_SIZE: usize = STREAM_ACK_HEADER_SIZE + MAX_ACK_RANGES * STREAM_ACK_RANGE_SIZE;
 
     /// Encode to `16 + 16·n` bytes.
+    // What it requires holds for every list of ranges that there can be:
+    // `ack_ranges_round_trip` shows it from the size of an allocation.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.ranges@.len() * 16 <= isize::MAX,
+        ensures r@ == self.wire(),
+    ))]
     pub fn encode(&self) -> Vec<u8> {
         let mut buf =
             Vec::with_capacity(STREAM_ACK_HEADER_SIZE + self.ranges.len() * STREAM_ACK_RANGE_SIZE);
         buf.put_u64_le(self.stream_id);
         buf.put_u64_le(self.ack_seq);
+        #[cfg(verus_only)]
+        proof! { assert(buf@ =~= two(self.stream_id, self.ack_seq) + ranges_wire(self.ranges@.take(0))); }
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                it.seq().len() == self.ranges@.len(), forall|i: int| 0 <= i < it.seq().len() ==> *#[trigger] it.seq()[i] == self.ranges@[i],
+                buf@ == two(self.stream_id, self.ack_seq) + ranges_wire(self.ranges@.take(it.index())),
+        ))]
         for &(start, end) in &self.ranges {
             buf.put_u64_le(start);
             buf.put_u64_le(end);
+            #[cfg(verus_only)]
+            proof! {
+                let done = self.ranges@.take(it.index());
+                assert(self.ranges@.take(it.index() + 1) =~= done.push((start, end)));
+                ranges_push(done, (start, end));
+                assert(buf@ =~= two(self.stream_id, self.ack_seq) + ranges_wire(self.ranges@.take(it.index() + 1)));
+            }
         }
+        #[cfg(verus_only)]
+        proof! { assert(self.ranges@.take(self.ranges@.len() as int) =~= self.ranges@); }
         buf
     }
 
@@ -283,7 +361,21 @@ impl StreamAckRanges {
     /// ordering that is not strictly-descending / merged (overlap or
     /// adjacency means the producer failed to merge — treat as
     /// malformed rather than guessing).
+    ///
+    /// THEOREM. This accepts bytes if and only if they are the encoding of a message
+    /// with 1 to 16 ranges, none empty, all above `ack_seq`, each ending before the one
+    /// before it begins with a gap between the two; and gives that message. It does not
+    /// panic.
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r matches Ok(message) ==> message.valid() && message.wire() == data@,
+        r is Err ==> forall|message: StreamAckRanges| message.valid() ==> #[trigger] message.wire() != data@,
+    ))]
     pub fn decode(data: &[u8]) -> Result<Self, StreamWindowCodecError> {
+        #[cfg(verus_only)]
+        proof! {
+            broadcast use {crate::formats::le_lens, crate::formats::slice_as_ref};
+            assert forall|m: StreamAckRanges| #[trigger] m.wire() == data@ implies data@.len() == 16 + 16 * m.ranges@.len() by { ranges_len(m.ranges@); }
+        }
         if data.len() < Self::MIN_SIZE {
             return Err(StreamWindowCodecError::Truncated {
                 got: data.len(),
@@ -302,17 +394,57 @@ impl StreamAckRanges {
                 reason: "range count exceeds MAX_ACK_RANGES",
             });
         }
+        #[cfg(verus_only)]
+        proof! { broadcast use {crate::formats::le_lens, crate::formats::slice_as_ref}; }
         let mut cur = std::io::Cursor::new(data);
         let stream_id = cur.get_u64_le();
         let ack_seq = cur.get_u64_le();
+        #[cfg(verus_only)]
+        proof! {
+            assert(data@.take(16) =~= two(stream_id, ack_seq));
+            assert(crate::formats::cursor_left(cur) =~= data@.skip(16));
+            assert(data@.take(16) =~= two(stream_id, ack_seq) + ranges_wire(Seq::empty()));
+        }
         let mut ranges = Vec::with_capacity(n);
         // Descending, merged: each range must end strictly below the
         // previous (newer) range's start — `end == prev_start` would
         // be adjacency the producer should have merged.
         let mut prev_start: Option<u64> = None;
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                1 <= n <= 16, data@.len() == 16 + 16 * n, ranges@.len() == it.index(),
+                data@.take(16) == two(stream_id, ack_seq),
+                crate::formats::cursor_left(cur) == data@.skip(16 + 16 * it.index()),
+                data@.take(16 + 16 * it.index()) == two(stream_id, ack_seq) + ranges_wire(ranges@),
+                descending(ranges@, ack_seq),
+                prev_start == (if it.index() == 0 { None } else { Some(ranges@[it.index() - 1].0) }),
+                forall|m: StreamAckRanges| #[trigger] m.wire() == data@ ==> m.ranges@.len() == n && m.ranges@.take(it.index()) == ranges@,
+        ))]
         for _ in 0..n {
+            #[cfg(verus_only)]
+            proof! { broadcast use {crate::formats::le_lens, crate::formats::slice_as_ref}; }
             let start = cur.get_u64_le();
             let end = cur.get_u64_le();
+            #[cfg(verus_only)]
+            proof_decl! {
+                let ghost (i, done) = (it.index() as int, ranges@);
+                let ghost left = data@.skip(16 + 16 * i);
+                assert(left =~= two(start, end) + crate::formats::cursor_left(cur));
+                assert(left.skip(16) =~= crate::formats::cursor_left(cur));
+                assert(left.skip(16) =~= data@.skip(16 + 16 * (i + 1)));
+                assert(data@.subrange(16 + 16 * i, 32 + 16 * i) =~= left.take(16));
+                assert(left.take(16) =~= two(start, end));
+                ranges_push(done, (start, end));
+                assert(data@.take(16 + 16 * (i + 1)) =~= data@.take(16 + 16 * i) + two(start, end));
+                assert(data@.take(16 + 16 * (i + 1)) =~= two(stream_id, ack_seq) + ranges_wire(done.push((start, end))));
+                assert forall|m: StreamAckRanges| #[trigger] m.wire() == data@ implies m.ranges@[i] == (start, end) && m.ack_seq == ack_seq
+                    && m.ranges@.take(i + 1) == done.push((start, end)) && (i > 0 ==> m.ranges@[i - 1] == done[i - 1]) by {
+                    reads_head(m, data@, stream_id, ack_seq);
+                    reads_range(m, data@, i, (start, end));
+                    assert(m.ranges@.take(i + 1) =~= m.ranges@.take(i).push((start, end)));
+                    if i > 0 { assert(m.ranges@.take(i)[i - 1] == done[i - 1]); }
+                }
+            }
             if start >= end {
                 return Err(StreamWindowCodecError::InvalidRanges {
                     reason: "empty or inverted range",
@@ -333,6 +465,8 @@ impl StreamAckRanges {
             prev_start = Some(start);
             ranges.push((start, end));
         }
+        #[cfg(verus_only)]
+        proof! { assert(data@.take(data@.len() as int) =~= data@); }
         Ok(Self {
             stream_id,
             ack_seq,
@@ -350,6 +484,7 @@ impl StreamAckRanges {
 /// comes back. Naming the sequence is what makes a repeat harmless: a receiver
 /// already at or past it changes nothing, and packets from before the failure
 /// that arrive late fall below it.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamReset {
     /// Stream the reset applies to.
@@ -359,6 +494,7 @@ pub struct StreamReset {
 }
 
 /// Receiver → sender: the [`StreamReset`] with these fields was applied.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamResetAck {
     /// Stream that was reset.
@@ -367,20 +503,34 @@ pub struct StreamResetAck {
     pub resume_at: u64,
 }
 
+#[cfg_attr(verus_only, verus_spec(r => ensures r@ == two(first, second)))]
 fn encode_pair(first: u64, second: u64) -> [u8; STREAM_RESET_SIZE] {
+    #[cfg(verus_only)]
+    proof! { broadcast use crate::formats::le_lens; }
     let mut out = [0u8; STREAM_RESET_SIZE];
     out[..8].copy_from_slice(&first.to_le_bytes());
     out[8..].copy_from_slice(&second.to_le_bytes());
+    #[cfg(verus_only)]
+    proof! { assert(out@ =~= two(first, second)); }
     out
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl StreamResetAck {
     /// Encode to a fixed 16-byte buffer.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == self.wire()))]
     pub fn encode(&self) -> [u8; STREAM_RESET_SIZE] {
         encode_pair(self.stream_id, self.resume_at)
     }
 
     /// Decode a 16-byte message. Errors on truncated / oversize input.
+    ///
+    /// THEOREM. This accepts any 16 bytes and no others, and gives the message whose
+    /// little-endian integers they are. It does not panic.
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r is Ok <==> data@.len() == 16,
+        r matches Ok(message) ==> message.wire() == data@,
+    ))]
     pub fn decode(data: &[u8]) -> Result<Self, StreamWindowCodecError> {
         let StreamReset {
             stream_id,
@@ -393,21 +543,35 @@ impl StreamResetAck {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl StreamReset {
     /// Encode to a fixed 16-byte buffer.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == self.wire()))]
     pub fn encode(&self) -> [u8; STREAM_RESET_SIZE] {
         encode_pair(self.stream_id, self.resume_at)
     }
 
     /// Decode a 16-byte message. Errors on truncated / oversize input.
+    ///
+    /// THEOREM. This accepts any 16 bytes and no others, and gives the message whose
+    /// little-endian integers they are. It does not panic.
+    #[cfg_attr(verus_only, verus_spec(r => ensures
+        r is Ok <==> data@.len() == 16,
+        r matches Ok(message) ==> message.wire() == data@,
+    ))]
     pub fn decode(data: &[u8]) -> Result<Self, StreamWindowCodecError> {
         require_exact_len(data, STREAM_RESET_SIZE)?;
+        #[cfg(verus_only)]
+        proof! { broadcast use {crate::formats::le_lens, crate::formats::slice_as_ref}; }
         let mut cur = std::io::Cursor::new(data);
-        Ok(Self {
+        let reset = Self {
             stream_id: cur.get_u64_le(),
             resume_at: cur.get_u64_le(),
-        })
+        };
+        #[cfg(verus_only)]
+        proof! { assert(reset.wire() =~= data@); }
+        Ok(reset)
     }
 }
 
