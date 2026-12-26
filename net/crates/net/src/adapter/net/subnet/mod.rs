@@ -20,6 +20,8 @@ mod assignment;
 pub mod auth;
 pub mod control;
 mod error;
+mod floor_queue;
+mod floor_rules;
 pub mod floor_status;
 pub mod floor_store;
 mod gateway;

@@ -42,6 +42,7 @@
 use ed25519_dalek::Signature;
 
 use super::org::{current_timestamp, OrgError, OrgId, OrgKeypair};
+use super::org_revocation_rules::grant_window_closed;
 use crate::adapter::net::identity::{EntityId, MAX_TOKEN_CLOCK_SKEW_SECS};
 
 /// blake3 `derive_key` context for [`CapabilityAuthorityId`]
@@ -1301,7 +1302,7 @@ fn check_time_bounds_at(
     if now < not_before.saturating_sub(skew_secs) {
         return Err(OrgError::NotYetValid);
     }
-    if now >= not_after.saturating_add(skew_secs) {
+    if grant_window_closed(not_after, now, skew_secs) {
         return Err(OrgError::Expired);
     }
     Ok(())

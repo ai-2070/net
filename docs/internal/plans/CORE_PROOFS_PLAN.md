@@ -25,6 +25,9 @@ about rules in `net-mesh` where a mistake lets somebody in who should not get in
 3. **The call replay guards** of the core and the leaf, `proofs/replay-guard`, 2026-12-26. Both satisfy one
    specification: a call that was admitted is not admitted again while its record stands. 15 theorems,
    44 broken versions. Old and new guards agreed on 2,768,000 random calls.
+4. **Revocations**, `proofs/revocation`, 2026-12-26. Floors only rise, what is refused stays refused, and a
+   revoked grant is refused while it could verify, as long as the node's clock is right. 16 theorems, 40
+   broken versions. The rules of the leaf are not proved.
 
 ## Risks
 

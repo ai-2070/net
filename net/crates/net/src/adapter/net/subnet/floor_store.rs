@@ -50,16 +50,13 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use super::auth::{FloorAcceptance, SubnetAuthError};
+pub use super::floor_queue::MAX_LOGGED_FLOORS;
+use super::floor_queue::{Queue, MAX_FACT_BYTES};
 use crate::adapter::net::behavior::enrollment_storage::{EnrollmentStorage, StorageError};
 
 const MAGIC: [u8; 4] = *b"NMSF";
 const VERSION: u16 = 1;
 const CHECKSUM_CONTEXT: &str = "net-mesh subnet floor store v1";
-/// Upper bound on logged floor facts. Floors are rare operator actions;
-/// a full log refuses further persistence rather than growing unbounded.
-pub const MAX_LOGGED_FLOORS: usize = 65_536;
-/// Largest single logged fact (tag + the larger floor artifact).
-const MAX_FACT_BYTES: usize = 1 + 190;
 
 /// Why the floor store could not be opened.
 #[derive(Debug, thiserror::Error)]
@@ -81,23 +78,6 @@ pub struct SubnetFloorStore {
     log: Mutex<Log>,
 }
 
-struct Queue {
-    /// How many facts are durably logged: the length of `Log::facts`.
-    logged: usize,
-    /// Accepted facts whose write has not landed yet, in acceptance
-    /// order after the logged ones, each with whether it changed
-    /// enforceable state.
-    pending: Vec<PendingFact>,
-    /// An accepted fact could not even be queued (the log is at
-    /// [`MAX_LOGGED_FLOORS`], or the fact is oversized), so the registry
-    /// holds state no replay of this log reproduces. Sticky: the store
-    /// never again claims to be durable.
-    lost: bool,
-    /// [`SubnetFloorStore::commit_in_background`] owes a write that has
-    /// not started. The next write clears it, whoever runs it.
-    write_owed: bool,
-}
-
 struct Log {
     storage: EnrollmentStorage,
     /// Durably logged facts, in acceptance order.
@@ -105,11 +85,6 @@ struct Log {
     /// Test-only fault injection: refuse every snapshot write.
     #[cfg(any(test, feature = "fixtures"))]
     fail_writes: bool,
-}
-
-struct PendingFact {
-    bytes: Vec<u8>,
-    enforceable: bool,
 }
 
 /// What one [`SubnetFloorStore::commit`] did on the durable side.
@@ -136,46 +111,6 @@ impl std::fmt::Debug for SubnetFloorStore {
             .field("lost", &queue.lost)
             .finish()
     }
-}
-
-impl Queue {
-    /// Run `accept` for `fact` and queue the fact if it was accepted.
-    fn accept(
-        &mut self,
-        fact: &[u8],
-        accept: impl FnOnce() -> Result<FloorAcceptance, SubnetAuthError>,
-    ) -> Result<Accepted, SubnetAuthError> {
-        let acceptance = accept()?;
-        let prior = self.pending.iter().find(|p| p.bytes == fact);
-        let was_pending = prior.is_some();
-        let was_pending_enforceable = prior.is_some_and(|p| p.enforceable);
-        if acceptance.accepted {
-            if self.logged + self.pending.len() >= MAX_LOGGED_FLOORS || fact.len() > MAX_FACT_BYTES
-            {
-                self.lost = true;
-            } else {
-                self.pending.push(PendingFact {
-                    bytes: fact.to_vec(),
-                    enforceable: acceptance.changed,
-                });
-            }
-        }
-        Ok(Accepted {
-            acceptance,
-            was_pending,
-            was_pending_enforceable,
-            through: self.logged + self.pending.len(),
-        })
-    }
-}
-
-/// One acceptance under the queue lock.
-struct Accepted {
-    acceptance: FloorAcceptance,
-    was_pending: bool,
-    was_pending_enforceable: bool,
-    /// The log length at which this fact and all before it are durable.
-    through: usize,
 }
 
 impl Log {
@@ -248,16 +183,16 @@ impl SubnetFloorStore {
         // queued so far and before anything accepted later.
         let mut log = self.log.lock();
         let mut queue = self.queue.lock();
-        if queue.logged + queue.pending.len() >= MAX_LOGGED_FLOORS || fact.len() > MAX_FACT_BYTES {
+        if !queue.has_room_for(fact) {
             return Err(SubnetAuthError::StateNotPersisted);
         }
-        let mut added: Vec<Vec<u8>> = queue.pending.iter().map(|p| p.bytes.clone()).collect();
+        let mut added = queue.pending_facts();
         added.push(fact.to_vec());
         if !log.append(added) {
             return Err(SubnetAuthError::StateNotPersisted);
         }
-        queue.logged = log.facts.len();
         queue.pending.clear();
+        queue.logged = log.facts.len();
         queue.write_owed = false;
         Ok(())
     }
@@ -344,7 +279,7 @@ impl SubnetFloorStore {
         let added: Vec<Vec<u8>> = {
             let mut queue = self.queue.lock();
             queue.write_owed = false;
-            queue.pending.iter().map(|p| p.bytes.clone()).collect()
+            queue.pending_facts()
         };
         // Acceptance goes on during the write; only a writer removes from
         // the front, and `log` admits one writer at a time.
@@ -353,8 +288,7 @@ impl SubnetFloorStore {
             return;
         }
         let mut queue = self.queue.lock();
-        queue.pending.drain(..written);
-        queue.logged = log.facts.len();
+        queue.landed(written, log.facts.len());
     }
 
     /// Whether every accepted fact is durably logged — what a readback
@@ -369,7 +303,7 @@ impl SubnetFloorStore {
             drop(self.log.lock());
         }
         let queue = self.queue.lock();
-        queue.pending.is_empty() && !queue.lost
+        queue.all_logged()
     }
 
     /// Test-only fault injection: while set, every snapshot write fails
@@ -666,7 +600,8 @@ mod tests {
         let (store, _) = SubnetFloorStore::open_or_create(&dir).unwrap();
         {
             let mut queue = store.queue.lock();
-            queue.accept(&[4, 1], || Ok(ENFORCING)).unwrap();
+            let accept = || Ok::<_, SubnetAuthError>(ENFORCING);
+            queue.accept(&[4, 1], accept).unwrap();
             queue.write_owed = true;
         }
         drop(store);

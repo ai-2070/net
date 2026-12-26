@@ -73,11 +73,11 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 
 use super::org::{current_timestamp, OrgError, OrgId, OrgRevocationBundle};
-use super::org_grant::MAX_ORG_GRANT_TTL_SECS;
 use super::org_grant_revocation::{
     revocation_entry_expired, OrgGrantRevocationBundle, RevokedGrantKind,
 };
 use super::org_revocation_relay::{RetainedMaterial, RevocationMaterial, VerifiedMaterial};
+use super::org_revocation_rules::{merge_grant_entry, raise_floor, retire_expired_grants};
 use crate::adapter::net::identity::EntityId;
 
 /// Format version of `revocation-state.json`. Bump requires an
@@ -306,31 +306,16 @@ impl OrgRevocationState {
         now_secs: u64,
     ) -> usize {
         let mut changed = 0;
-        // No genuine grant can be valid past now + the grant TTL ceiling
-        // (plus skew), so an entry claiming a later `not_after` is clamped:
-        // it revokes exactly as much, but cannot pin state indefinitely.
-        let horizon = now_secs
-            .saturating_add(MAX_ORG_GRANT_TTL_SECS)
-            .saturating_add(crate::adapter::net::identity::MAX_TOKEN_CLOCK_SKEW_SECS);
         for entry in bundle.entries() {
-            if revocation_entry_expired(entry.not_after, now_secs) {
-                continue;
-            }
-            let entry_not_after = entry.not_after.min(horizon);
             let key = (bundle.org_id, entry.kind, entry.grant_id);
-            match self.revoked_grants.get_mut(&key) {
-                Some(not_after) if *not_after >= entry_not_after => {}
-                Some(not_after) => {
-                    *not_after = entry_not_after;
-                    // A later horizon restarts the entry's life: an expiry
-                    // observed for the old horizon says nothing about the new.
-                    self.expired_seen.remove(&key);
-                    changed += 1;
-                }
-                None => {
-                    self.revoked_grants.insert(key, entry_not_after);
-                    changed += 1;
-                }
+            if merge_grant_entry(
+                &mut self.revoked_grants,
+                &mut self.expired_seen,
+                key,
+                entry.not_after,
+                now_secs,
+            ) {
+                changed += 1;
             }
         }
         changed + self.prune_expired_grants(now_secs)
@@ -352,28 +337,8 @@ impl OrgRevocationState {
     /// it is corrected. A stepped clock left uncorrected for longer than the
     /// grace is the documented residual.
     pub fn prune_expired_grants(&mut self, now_secs: u64) -> usize {
-        let mut changed = 0;
-        let mut dropped = Vec::new();
-        for (key, not_after) in &self.revoked_grants {
-            if !revocation_entry_expired(*not_after, now_secs) {
-                continue;
-            }
-            match self.expired_seen.get(key) {
-                None => {
-                    self.expired_seen.insert(*key, now_secs);
-                    changed += 1;
-                }
-                Some(seen) if now_secs > seen.saturating_add(GRANT_REVOCATION_CLOCK_GRACE_SECS) => {
-                    dropped.push(*key);
-                }
-                Some(_) => {}
-            }
-        }
-        for key in &dropped {
-            self.revoked_grants.remove(key);
-            self.expired_seen.remove(key);
-            changed += 1;
-        }
+        let changed =
+            retire_expired_grants(&mut self.revoked_grants, &mut self.expired_seen, now_secs);
         // A mark is meaningful only beside its entry.
         let revoked_grants = &self.revoked_grants;
         self.expired_seen
@@ -438,8 +403,7 @@ impl OrgRevocationState {
                 .floors
                 .entry((bundle.org_id, member.clone()))
                 .or_insert(0);
-            if *floor > *entry {
-                *entry = *floor;
+            if raise_floor(entry, *floor) {
                 raised += 1;
             }
         }
