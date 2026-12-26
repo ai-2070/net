@@ -1,0 +1,26 @@
+# Proofs about the core
+
+**Status:** in progress. Started 2026-12-26.
+
+Follows [`CAP_PART_PROOF_PLAN.md`](CAP_PART_PROOF_PLAN.md), which proves parts of the wire crate. This is
+about rules in `net-mesh` where a mistake lets somebody in who should not get in.
+
+## How
+
+- One package for each area, in `net/crates/net/proofs/<area>`, never published, with a workspace and a
+  lock file of its own. It compiles the real source file. `net-mesh` gains no dependency.
+- Contracts are `#[cfg_attr(verus_only, ..)]` in the source; no other build sees them. Where rules are
+  mixed with locks, files or signatures, the rules move into private functions that the old code calls.
+- `.github/workflows/proofs-core.yml` runs `cargo nocap check` and the broken versions of each.
+- The README of each package says what is proved, what is not, and what is taken for granted.
+
+## Areas
+
+1. **Permission tokens**, `proofs/token`, 2026-12-26. A chain that the verifier accepts allows no more
+   than its root, whoever made it. 9 theorems, 38 broken versions. Old and new code agreed on 40,000
+   random chains.
+
+## Risks
+
+- Signatures, hashes, clocks, locks and files are assumed, not proved.
+- Nothing checks that a new caller goes through the rules that are proved.

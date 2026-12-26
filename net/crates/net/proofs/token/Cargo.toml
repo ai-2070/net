@@ -1,0 +1,31 @@
+# Proofs about `src/adapter/net/identity/token.rs`, checked by Verus. See README.md.
+#
+# A package and a workspace of its own: nothing in Net depends on it, it is never published, and
+# `net-mesh` gains no dependency from it. It compiles the same source files.
+[package]
+name = "net-mesh-token-proof"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+blake2 = "0.11"
+blake3 = "1"
+dashmap = "6"
+ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
+getrandom = "0.4.2"
+hex = "0.4"
+parking_lot = "0.13"
+serde = { version = "1", features = ["derive", "rc"] }
+tracing = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# The library of the Verus release that CI pins: the two move together.
+vstd = "=0.0.0-2026-12-20-0236"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(nocap_canary)", "cfg(nocap_run, values(any()))", "cfg(feature, values(\"fixtures\"))"] }

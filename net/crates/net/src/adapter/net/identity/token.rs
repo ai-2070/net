@@ -15,22 +15,37 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::entity::{EntityId, EntityKeypair};
 use crate::adapter::net::channel::ChannelHash;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. See `proofs/token/README.md` in the crate's directory.
+#[cfg(verus_only)]
+include!("../../../../proofs/token/src/token.rs");
+
 /// Actions a token can authorize.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenScope {
     bits: u32,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl TokenScope {
     /// No permissions.
+    #[cfg_attr(verus_only, verus_spec(ensures Self::NONE.mask() == 0))]
     pub const NONE: Self = Self { bits: 0 };
     /// Publish events to a channel.
+    #[cfg_attr(verus_only, verus_spec(ensures Self::PUBLISH.mask() == 1))]
     pub const PUBLISH: Self = Self { bits: 0b0001 };
     /// Subscribe to events from a channel.
+    #[cfg_attr(verus_only, verus_spec(ensures Self::SUBSCRIBE.mask() == 2))]
     pub const SUBSCRIBE: Self = Self { bits: 0b0010 };
     /// Administrative access (create/delete channels, manage tokens).
+    #[cfg_attr(verus_only, verus_spec(ensures Self::ADMIN.mask() == 4))]
     pub const ADMIN: Self = Self { bits: 0b0100 };
     /// Can delegate this token to other entities.
+    #[cfg_attr(verus_only, verus_spec(ensures Self::DELEGATE.mask() == 8))]
     pub const DELEGATE: Self = Self { bits: 0b1000 };
     /// Wildcard over channels: authorizes the token's actions on *every*
     /// channel, regardless of the token's `channel_hash` field. Must be
@@ -38,20 +53,24 @@ impl TokenScope {
     /// means wildcard" overload is no longer honored, so a legitimate
     /// channel whose xxh3-truncated [`ChannelHash`] happens to hash to 0
     /// cannot accidentally be authorized as a universal grant.
+    #[cfg_attr(verus_only, verus_spec(ensures Self::WILDCARD.mask() == 16))]
     pub const WILDCARD: Self = Self { bits: 0b1_0000 };
     /// Full access (all actions on a single channel). Does NOT include
     /// [`Self::WILDCARD`] — callers that want cross-channel access
     /// must opt in explicitly.
+    #[cfg_attr(verus_only, verus_spec(ensures Self::ALL.mask() == 15))]
     pub const ALL: Self = Self { bits: 0b1111 };
 
     /// Create a scope from raw bits.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r.mask() == bits))]
     pub const fn from_bits(bits: u32) -> Self {
         Self { bits }
     }
 
     /// Get the raw bits.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.mask()))]
     pub const fn bits(self) -> u32 {
         self.bits
     }
@@ -67,6 +86,7 @@ impl TokenScope {
     /// caller's "do they have permission X" question rejects the
     /// no-op action.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == has(self.mask(), other.mask())))]
     pub const fn contains(self, other: Self) -> bool {
         if other.bits == 0 {
             return false;
@@ -76,6 +96,7 @@ impl TokenScope {
 
     /// Restrict this scope to only include permissions in `other`.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r.mask() == self.mask() & other.mask()))]
     pub const fn intersect(self, other: Self) -> Self {
         Self {
             bits: self.bits & other.bits,
@@ -84,6 +105,7 @@ impl TokenScope {
 
     /// Combine with another scope.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r.mask() == self.mask() | other.mask()))]
     pub const fn union(self, other: Self) -> Self {
         Self {
             bits: self.bits | other.bits,
@@ -92,6 +114,7 @@ impl TokenScope {
 
     /// Optional channel hash filter. If set, token only applies to
     /// channels matching this canonical [`ChannelHash`].
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn with_channel(self, channel_hash: ChannelHash) -> ScopedToken {
         ScopedToken {
             scope: self,
@@ -138,6 +161,7 @@ pub struct ScopedToken {
 /// because [`TokenChain`]'s verification checks every link against the
 /// floor for that link's own issuer: revoking the root breaks the
 /// root-issued link, which is the one the root actually signed.
+#[cfg_attr(verus_only, verus_verify(external_derive))]
 #[derive(Clone, PartialEq, Eq)]
 pub struct PermissionToken {
     /// Who issued this token.
@@ -169,6 +193,7 @@ pub struct PermissionToken {
 
 impl PermissionToken {
     /// Size of the signed payload (everything before the signature).
+    #[cfg_attr(verus_only, verus_verify)]
     const SIGNED_PAYLOAD_SIZE: usize = 32 + 32 + 4 + 8 + 4 + 8 + 8 + 1 + 8; // 105 bytes
 
     /// Total serialized size.
@@ -312,20 +337,7 @@ impl PermissionToken {
             return Err(TokenError::TtlTooLong);
         }
         let now = current_timestamp();
-        // Abort on `getrandom` failure rather than
-        // panic-unwinding through the FFI boundary. Token nonces
-        // need uniqueness (replay-distinct re-issues), and a
-        // predictable nonce + signed payload would let an attacker
-        // re-mint identical-looking tokens — termination is the
-        // only safe response.
-        let mut nonce_bytes = [0u8; 8];
-        if let Err(e) = getrandom::fill(&mut nonce_bytes) {
-            eprintln!(
-                "FATAL: PermissionToken nonce getrandom failure ({e:?}); aborting to avoid predictable token nonce"
-            );
-            std::process::abort();
-        }
-        let nonce = u64::from_le_bytes(nonce_bytes);
+        let nonce = fresh_nonce();
 
         let mut token = Self {
             issuer: issuer_keypair.entity_id().clone(),
@@ -351,12 +363,16 @@ impl PermissionToken {
     }
 
     /// Verify the token's signature against the issuer's public key.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok <==> self.signed(),
+    ))]
     pub fn verify(&self) -> Result<(), TokenError> {
         let payload = self.signed_payload();
         let sig = Signature::from_bytes(&self.signature);
         self.issuer
             .verify(&payload, &sig)
-            .map_err(|_| TokenError::InvalidSignature)
+            .map_err(|_e| TokenError::InvalidSignature)
     }
 
     /// Check if the token is currently valid (signature + time bounds).
@@ -373,6 +389,10 @@ impl PermissionToken {
     /// off-by-one and makes the token lifetime exactly
     /// `duration_secs` seconds as `issue()` promises.
     ///
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> self.signed() && self.was_live(0),
+    ))]
     pub fn is_valid(&self) -> Result<(), TokenError> {
         self.is_valid_with_skew(0)
     }
@@ -383,6 +403,11 @@ impl PermissionToken {
     /// [`TokenCache::check`] uses this via the cache's configured
     /// `clock_skew_secs` (default 0); direct FFI / UI callers stick
     /// with [`Self::is_valid`].
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> self.signed() && self.was_live(skew_secs),
+            r is Err ==> !self.signed() || self.was_not_live(skew_secs),
+    ))]
     pub fn is_valid_with_skew(&self, skew_secs: u64) -> Result<(), TokenError> {
         self.verify()?;
         self.check_time_bounds(skew_secs)
@@ -394,7 +419,29 @@ impl PermissionToken {
     /// signature can re-check only the time window on a hot path —
     /// the signature can never change, but expiry must be re-evaluated
     /// against the current clock on every use.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> self.was_live(skew_secs),
+            r is Err ==> self.was_not_live(skew_secs),
+    ))]
     fn check_time_bounds(&self, skew_secs: u64) -> Result<(), TokenError> {
+        self.check_time_bounds_at(current_timestamp(), skew_secs)
+    }
+
+    /// [`Self::check_time_bounds`] when the clock says `now`.
+    ///
+    /// THEOREM. For any clock value, tolerance and window: accepted if and only if
+    /// `not_before - skew <= now < not_after + skew`, both computed without overflow, with the
+    /// upper bound cut at `u64::MAX`, and the window is no wider than `MAX_TOKEN_TTL_SECS`. Of the
+    /// reasons to refuse, too early comes before expired, and expired before too wide.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok <==> self.live_at(now, skew_secs),
+            r == Err::<(), _>(TokenError::NotYetValid) <==> now < self.not_before - skew_secs,
+            r == Err::<(), _>(TokenError::Expired) <==> now >= self.not_before - skew_secs
+                && (now >= self.not_after + skew_secs || now == u64::MAX),
+    ))]
+    fn check_time_bounds_at(&self, now: u64, skew_secs: u64) -> Result<(), TokenError> {
         // Validity-WINDOW width, enforced on receipt.
         //
         // `try_issue` bounds `duration_secs` at [`MAX_TOKEN_TTL_SECS`],
@@ -426,7 +473,7 @@ impl PermissionToken {
         // `not_after` boundary. Width is the interesting question only
         // for a token that is currently live, which is exactly the one
         // this check exists to reject.
-        let now = current_timestamp();
+        //
         // Lower bound: accept tokens whose `not_before` is up to
         // `skew_secs` in our future. `saturating_sub` pins the
         // comparison at 0 if a token's `not_before` is smaller
@@ -457,6 +504,11 @@ impl PermissionToken {
     /// The validity window's WIDTH rule alone (see [`Self::check_time_bounds`]):
     /// no wider than [`MAX_TOKEN_TTL_SECS`]. Independent of the clock, so
     /// [`TokenChain::verify_integrity`] keeps it.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok <==> self.not_after - self.not_before <= MAX_TOKEN_TTL_SECS,
+            r is Err ==> r->Err_0 == TokenError::TtlTooLong,
+    ))]
     fn check_window_width(&self) -> Result<(), TokenError> {
         if self.not_after.saturating_sub(self.not_before) > MAX_TOKEN_TTL_SECS {
             return Err(TokenError::TtlTooLong);
@@ -512,6 +564,7 @@ impl PermissionToken {
     /// accidentally turn a narrowly-scoped token into a universal
     /// grant, which an attacker able to register channel names could
     /// brute-force since xxh3 is non-cryptographic.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.allows(action, channel)))]
     pub fn authorizes(&self, action: TokenScope, channel: ChannelHash) -> bool {
         if !self.scope.contains(action) {
             return false;
@@ -542,6 +595,10 @@ impl PermissionToken {
     /// **signer generation zero**, not the parent's generation. See
     /// [`Self::delegate_with_generation`] for why inheriting was
     /// wrong, and use it whenever the signer maintains issuer state.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(child) ==> child.delegated_from(*self, restricted_scope) && child.subject == new_subject,
+    ))]
     pub fn delegate(
         &self,
         signer: &EntityKeypair,
@@ -582,6 +639,10 @@ impl PermissionToken {
     /// machine -> gateway     machine's generation
     /// gateway -> subagent    gateway's generation
     /// ```
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(child) ==> child.delegated_from(*self, restricted_scope) && child.subject == new_subject,
+    ))]
     pub fn delegate_with_generation(
         &self,
         signer: &EntityKeypair,
@@ -600,7 +661,7 @@ impl PermissionToken {
             return Err(TokenError::DelegationNotAllowed);
         }
         // Verify the signer is the subject of this token
-        if signer.entity_id() != &self.subject {
+        if signer.entity_id().as_bytes() != self.subject.as_bytes() {
             return Err(TokenError::NotAuthorized);
         }
 
@@ -614,20 +675,7 @@ impl PermissionToken {
         // clock read instead of two. Avoids the near-zero-lifetime
         // bug when the parent is near expiry.
         let now = current_timestamp();
-        // Abort on `getrandom` failure rather than
-        // panic-unwinding through the FFI boundary. Token nonces
-        // need uniqueness (replay-distinct re-issues), and a
-        // predictable nonce + signed payload would let an attacker
-        // re-mint identical-looking tokens — termination is the
-        // only safe response.
-        let mut nonce_bytes = [0u8; 8];
-        if let Err(e) = getrandom::fill(&mut nonce_bytes) {
-            eprintln!(
-                "FATAL: PermissionToken nonce getrandom failure ({e:?}); aborting to avoid predictable token nonce"
-            );
-            std::process::abort();
-        }
-        let nonce = u64::from_le_bytes(nonce_bytes);
+        let nonce = fresh_nonce();
 
         let mut child = Self {
             issuer: signer.entity_id().clone(),
@@ -652,7 +700,7 @@ impl PermissionToken {
         // the new variant without an API change.
         let sig = signer
             .try_sign(&payload)
-            .map_err(|_| TokenError::ReadOnly)?;
+            .map_err(|_e| TokenError::ReadOnly)?;
         child.signature = sig.to_bytes();
         Ok(child)
     }
@@ -674,6 +722,7 @@ impl PermissionToken {
     /// only ships via [`Self::issue`] / [`Self::try_issue`] /
     /// [`Self::delegate`]. Test harnesses and key-rotation flows
     /// stay in-crate (or use a `pub` wrapper that enforces invariants).
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == self.payload()))]
     pub(crate) fn signed_payload(&self) -> [u8; Self::SIGNED_PAYLOAD_SIZE] {
         let mut buf = [0u8; Self::SIGNED_PAYLOAD_SIZE];
         let mut off = 0;
@@ -696,6 +745,8 @@ impl PermissionToken {
         buf[off] = self.delegation_depth;
         off += 1;
         buf[off..off + 8].copy_from_slice(&self.nonce.to_le_bytes());
+        #[cfg(verus_only)]
+        proof! { assert(buf@ =~= self.payload()); }
         buf
     }
 
@@ -795,6 +846,7 @@ pub const MAX_CHAIN_DEPTH: usize = 8;
 /// is only honored when its root link is signed by an issuer the
 /// channel config names as authoritative (see
 /// `ChannelConfig::token_roots`).
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenChain {
     /// Root-to-leaf delegation links. Invariant (enforced by
@@ -884,6 +936,14 @@ impl TokenChain {
     ///    or channel an ancestor (including the root) didn't grant —
     ///    this is what makes delegation strictly narrowing for both
     ///    scope bits and channel binding.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> chain_grants(self.tokens@, action, channel_hash, *presenter, roots@)
+                && chain_signed(self.tokens@)
+                && chain_live(self.tokens@, *revocation, skew_secs),
+            r is Err ==> !chain_grants(self.tokens@, action, channel_hash, *presenter, roots@)
+                || chain_has_bad_link(self.tokens@, Some(revocation), skew_secs),
+    ))]
     pub fn verify_authorizes(
         &self,
         action: TokenScope,
@@ -914,6 +974,13 @@ impl TokenChain {
     /// a roots change still reject. Used on the publish fan-out hot
     /// path so a high-fanout channel doesn't pay N × up-to-8 ed25519
     /// verifies per packet for chains it already verified at subscribe.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> chain_grants(self.tokens@, action, channel_hash, *presenter, roots@)
+                && chain_live(self.tokens@, *revocation, skew_secs),
+            r is Err ==> !chain_grants(self.tokens@, action, channel_hash, *presenter, roots@)
+                || chain_has_bad_link(self.tokens@, Some(revocation), skew_secs),
+    ))]
     pub fn verify_authorizes_presigned(
         &self,
         action: TokenScope,
@@ -949,6 +1016,14 @@ impl TokenChain {
     /// decoded with the present-validity check, so a membership whose
     /// channel chain had expired read as Corrupt: the node could not start
     /// with it, and an offline `leave` could not open the store to erase it.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> chain_grants(self.tokens@, action, channel_hash, *presenter, roots@)
+                && chain_signed(self.tokens@)
+                && chain_windows_open(self.tokens@),
+            r is Err ==> !chain_grants(self.tokens@, action, channel_hash, *presenter, roots@)
+                || chain_has_bad_link(self.tokens@, None, 0),
+    ))]
     pub fn verify_integrity(
         &self,
         action: TokenScope,
@@ -960,6 +1035,14 @@ impl TokenChain {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> chain_grants(self.tokens@, action, channel_hash, *presenter, roots@)
+                && (check_signatures ==> chain_signed(self.tokens@))
+                && chain_live(self.tokens@, *revocation, skew_secs),
+            r is Err ==> !chain_grants(self.tokens@, action, channel_hash, *presenter, roots@)
+                || chain_has_bad_link(self.tokens@, Some(revocation), skew_secs),
+    ))]
     fn verify_inner(
         &self,
         action: TokenScope,
@@ -985,6 +1068,17 @@ impl TokenChain {
     /// ([`Self::verify_integrity`]): no wall-clock window and no revocation,
     /// everything else unchanged.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> chain_grants(self.tokens@, action, channel_hash, *presenter, roots@),
+            r is Ok && (check_signatures || revocation is None) ==> chain_signed(self.tokens@),
+            r is Ok ==> match revocation {
+                Some(revocation) => chain_live(self.tokens@, *revocation, skew_secs),
+                None => chain_windows_open(self.tokens@),
+            },
+            r is Err ==> !chain_grants(self.tokens@, action, channel_hash, *presenter, roots@)
+                || chain_has_bad_link(self.tokens@, revocation, skew_secs),
+    ))]
     fn verify_links(
         &self,
         action: TokenScope,
@@ -999,10 +1093,10 @@ impl TokenChain {
         let last = self.tokens.last().ok_or(TokenError::InvalidFormat)?;
 
         // 1. Root anchor.
-        if !roots
-            .iter()
-            .any(|r| r.as_bytes() == first.issuer.as_bytes())
-        {
+        if !roots.iter().any(
+            #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (*r == first.issuer)))]
+            |r| r.as_bytes() == first.issuer.as_bytes(),
+        ) {
             return Err(TokenError::NotAuthorized);
         }
 
@@ -1013,6 +1107,15 @@ impl TokenChain {
 
         // 3 + 5. Per-link validity, revocation, and monotonic
         // authority. Done in one pass over every link.
+        #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                forall|i: int| 0 <= i < it.index@ ==> (#[trigger] self.tokens@[i]).allows(action, channel_hash),
+                check_signatures || revocation is None ==> forall|i: int| 0 <= i < it.index@ ==> (#[trigger] self.tokens@[i]).signed(),
+                forall|i: int| 0 <= i < it.index@ ==> match revocation {
+                    Some(revocation) => (#[trigger] self.tokens@[i]).was_live(skew_secs) && self.tokens@[i].was_not_revoked(*revocation),
+                    None => self.tokens@[i].window_open(),
+                },
+        ))]
         for t in &self.tokens {
             // Signature (unless already verified for this immutable
             // chain) + time bounds.
@@ -1055,8 +1158,13 @@ impl TokenChain {
         }
 
         // 4. Link continuity between adjacent (parent, child) pairs.
-        for pair in self.tokens.windows(2) {
-            let (parent, child) = (&pair[0], &pair[1]);
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                1 <= i, self.tokens@.len() >= 1,
+                forall|j: int| 1 <= j < i ==> (#[trigger] self.tokens@[j]).continues(self.tokens@[j - 1]),
+        ))]
+        for i in 1..self.tokens.len() {
+            let (parent, child) = (&self.tokens[i - 1], &self.tokens[i]);
             // The child must be issued by the party the parent
             // delegated to — no splicing in an unrelated token.
             if child.issuer.as_bytes() != parent.subject.as_bytes() {
@@ -1161,6 +1269,7 @@ pub const TOKEN_CLOCK_SKEW_SECS_RECOMMENDED: u64 = 60;
 /// bounds are evaluated first, so the more specific answer wins and
 /// `is_valid` / `is_expired` continue to agree at the `not_after`
 /// boundary.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_TOKEN_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 
 /// Hard upper bound on [`TokenCache`] clock-skew tolerance (5
@@ -1186,13 +1295,17 @@ pub const MAX_TOKEN_CLOCK_SKEW_SECS: u64 = 5 * 60;
 /// A token stored by [`TokenCache::insert`] was verified on the way in. One
 /// stored by [`TokenCache::insert_unchecked`] is verified the first time a
 /// lookup reaches it, and the answer is kept, either way.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug)]
 struct CachedToken {
     token: PermissionToken,
     signature_ok: std::sync::OnceLock<bool>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl CachedToken {
+    #[cfg_attr(verus_only, verus_spec(r => requires token.signed(), ensures r.token == token))]
+    #[cfg_attr(verus_only, verifier::external_body)]
     fn verified(token: PermissionToken) -> Self {
         Self {
             token,
@@ -1200,6 +1313,8 @@ impl CachedToken {
         }
     }
 
+    #[cfg_attr(verus_only, verus_spec(r => ensures r.token == token))]
+    #[cfg_attr(verus_only, verifier::external_body)]
     fn unverified(token: PermissionToken) -> Self {
         Self {
             token,
@@ -1209,11 +1324,18 @@ impl CachedToken {
 
     /// [`PermissionToken::is_valid_with_skew`], with the signature half
     /// decided once.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r ==> self.token.signed() && self.token.was_live(skew_secs)))]
     fn is_valid_with_skew(&self, skew_secs: u64) -> bool {
+        self.signature_verifies() && self.token.check_time_bounds(skew_secs).is_ok()
+    }
+
+    /// [`PermissionToken::verify`], decided once.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.token.signed()))]
+    #[cfg_attr(verus_only, verifier::external_body)]
+    fn signature_verifies(&self) -> bool {
         *self
             .signature_ok
             .get_or_init(|| self.token.verify().is_ok())
-            && self.token.check_time_bounds(skew_secs).is_ok()
     }
 }
 
@@ -1234,6 +1356,7 @@ impl CachedToken {
 ///
 /// Capacity is bounded by [`MAX_TOKEN_SLOTS`] (slot count) and
 /// [`MAX_TOKENS_PER_SLOT`] (tokens-with-distinct-scope per slot).
+#[cfg_attr(verus_only, verus_verify)]
 pub struct TokenCache {
     tokens: DashMap<([u8; 32], ChannelHash), Vec<CachedToken>>,
     /// Per-issuer revocation floor. A token whose
@@ -1348,6 +1471,8 @@ impl RevocationRegistry {
     }
 
     /// Current floor for an issuer (0 if unset).
+    #[cfg_attr(verus_only, verus_spec(f => ensures floor_read(*self, *issuer, f)))]
+    #[cfg_attr(verus_only, verifier::external_body)]
     pub fn floor(&self, issuer: &EntityId) -> u32 {
         self.floors
             .get(issuer.as_bytes())
@@ -1363,6 +1488,8 @@ impl RevocationRegistry {
     }
 
     /// Whether `subject` has been revoked via [`Self::revoke_subject`].
+    #[cfg_attr(verus_only, verus_spec(b => ensures subject_read(*self, *subject, b)))]
+    #[cfg_attr(verus_only, verifier::external_body)]
     pub fn is_subject_revoked(&self, subject: &EntityId) -> bool {
         self.has_subjects.load(AtomicOrdering::Acquire)
             && self.subjects.contains_key(subject.as_bytes())
@@ -1371,6 +1498,7 @@ impl RevocationRegistry {
     /// Returns true if `token` is below its issuer's floor, or was issued
     /// to a revoked subject.
     #[inline]
+    #[cfg_attr(verus_only, verus_spec(r => ensures if r { token.was_revoked(*self) } else { token.was_not_revoked(*self) }))]
     pub fn is_revoked(&self, token: &PermissionToken) -> bool {
         token.issuer_generation < self.floor(&token.issuer)
             || self.is_subject_revoked(&token.subject)
@@ -1474,6 +1602,7 @@ impl TokenCache {
     /// A new token with the same scope as an existing entry
     /// **replaces** the existing one — latest-issued wins so
     /// refreshing via re-issue doesn't leak growth.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r is Ok ==> token.signed()))]
     pub fn insert(&self, token: PermissionToken) -> Result<(), TokenError> {
         token.verify()?;
         self.insert_cached(CachedToken::verified(token));
@@ -1504,6 +1633,8 @@ impl TokenCache {
         self.insert_cached(CachedToken::unverified(token));
     }
 
+    #[cfg_attr(verus_only, verus_spec(ensures true))]
+    #[cfg_attr(verus_only, verifier::external_body)]
     fn insert_cached(&self, cached: CachedToken) {
         let token = &cached.token;
         let is_wildcard = token.scope.contains(TokenScope::WILDCARD);
@@ -1580,6 +1711,30 @@ impl TokenCache {
         not_after.saturating_add(self.clock_skew_secs) <= now
     }
 
+    /// Whether this cached token lets `subject` do `action` on the channel now:
+    /// valid signature, within its time bounds (with this cache's skew), not
+    /// revoked, issued to `subject`, and carrying `action` there.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r ==> self.may_grant(cached.token, *subject, action, channel_hash)))]
+    fn grants(
+        &self,
+        cached: &CachedToken,
+        subject: &EntityId,
+        action: TokenScope,
+        channel_hash: ChannelHash,
+    ) -> bool {
+        let t = &cached.token;
+        cached.is_valid_with_skew(self.clock_skew_secs)
+            && !self.revocation.is_revoked(t)
+            // Defence-in-depth: cross-check the token's signed `subject`
+            // field matches the lookup key. Inserts already key by
+            // `token.subject.as_bytes()`, so this is strictly redundant
+            // today — but a future refactor that ever inserts under a
+            // derived or aliased key would silently authorize the wrong
+            // entity here without this check.
+            && t.subject.as_bytes() == subject.as_bytes()
+            && t.authorizes(action, channel_hash)
+    }
+
     /// Check if an entity is authorized for an action on a channel.
     ///
     /// Returns `Ok(())` if any cached token for this subject grants
@@ -1588,6 +1743,10 @@ impl TokenCache {
     /// any valid token that authorizes the requested action wins —
     /// an expired or otherwise-invalid token in the same slot is
     /// ignored, not blocking.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> exists|t: PermissionToken| #[trigger] self.may_grant(t, *subject, action, channel_hash),
+    ))]
     pub fn check(
         &self,
         subject: &EntityId,
@@ -1596,21 +1755,10 @@ impl TokenCache {
     ) -> Result<(), TokenError> {
         // Try exact channel match first
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), channel_hash)) {
-            if slot.value().iter().any(|cached| {
-                let t = &cached.token;
-                cached.is_valid_with_skew(self.clock_skew_secs)
-                        && !self.revocation.is_revoked(t)
-                        // Defence-in-depth: cross-check the token's
-                        // signed `subject` field matches the lookup
-                        // key. Inserts already key by
-                        // `token.subject.as_bytes()`, so this is
-                        // strictly redundant today — but a future
-                        // refactor that ever inserts under a derived
-                        // or aliased key would silently authorize the
-                        // wrong entity here without this check.
-                        && t.subject.as_bytes() == subject.as_bytes()
-                        && t.authorizes(action, channel_hash)
-            }) {
+            if slot.value().iter().any(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b ==> self.may_grant(cached.token, *subject, action, channel_hash)))]
+                |cached| self.grants(cached, subject, action, channel_hash),
+            ) {
                 return Ok(());
             }
         }
@@ -1624,13 +1772,10 @@ impl TokenCache {
         }
         // Try wildcard (channel_hash = 0)
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), 0)) {
-            if slot.value().iter().any(|cached| {
-                let t = &cached.token;
-                cached.is_valid_with_skew(self.clock_skew_secs)
-                    && !self.revocation.is_revoked(t)
-                    && t.subject.as_bytes() == subject.as_bytes()
-                    && t.authorizes(action, channel_hash)
-            }) {
+            if slot.value().iter().any(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b ==> self.may_grant(cached.token, *subject, action, channel_hash)))]
+                |cached| self.grants(cached, subject, action, channel_hash),
+            ) {
                 return Ok(());
             }
         }
@@ -1671,21 +1816,21 @@ impl TokenCache {
     /// the chain would then fail `authorizes(action, …)` even though a
     /// correctly-scoped token is present. Honors the wildcard slot
     /// (`channel_hash = 0`) the same way [`Self::check`] does.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Some(t) ==> self.may_grant(t, *subject, action, channel_hash),
+    ))]
     pub fn get_for_action(
         &self,
         subject: &EntityId,
         action: TokenScope,
         channel_hash: ChannelHash,
     ) -> Option<PermissionToken> {
-        let authorizes = |cached: &CachedToken| {
-            let t = &cached.token;
-            cached.is_valid_with_skew(self.clock_skew_secs)
-                && !self.revocation.is_revoked(t)
-                && t.subject.as_bytes() == subject.as_bytes()
-                && t.authorizes(action, channel_hash)
-        };
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), channel_hash)) {
-            if let Some(t) = slot.value().iter().find(|t| authorizes(t)) {
+            if let Some(t) = slot.value().iter().find(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b ==> self.may_grant(cached.token, *subject, action, channel_hash)))]
+                |cached| self.grants(cached, subject, action, channel_hash),
+            ) {
                 return Some(t.token.clone());
             }
         }
@@ -1695,7 +1840,10 @@ impl TokenCache {
             return None;
         }
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), 0)) {
-            if let Some(t) = slot.value().iter().find(|t| authorizes(t)) {
+            if let Some(t) = slot.value().iter().find(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b ==> self.may_grant(cached.token, *subject, action, channel_hash)))]
+                |cached| self.grants(cached, subject, action, channel_hash),
+            ) {
                 return Some(t.token.clone());
             }
         }
@@ -1724,13 +1872,7 @@ impl TokenCache {
         action: TokenScope,
         channel_hash: ChannelHash,
     ) -> Vec<PermissionToken> {
-        let authorizes = |cached: &&CachedToken| {
-            let t = &cached.token;
-            cached.is_valid_with_skew(self.clock_skew_secs)
-                && !self.revocation.is_revoked(t)
-                && t.subject.as_bytes() == subject.as_bytes()
-                && t.authorizes(action, channel_hash)
-        };
+        let authorizes = |cached: &&CachedToken| self.grants(cached, subject, action, channel_hash);
         let mut out = Vec::new();
         if let Some(slot) = self.tokens.get(&(*subject.as_bytes(), channel_hash)) {
             out.extend(
@@ -1836,6 +1978,7 @@ impl std::fmt::Debug for TokenCache {
 }
 
 /// Errors from token operations.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenError {
     /// Token signature is invalid.
@@ -1902,7 +2045,29 @@ impl std::fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
+/// A random token nonce.
+#[cfg_attr(verus_only, verus_spec(ensures true))]
+#[cfg_attr(verus_only, verifier::external_body)]
+fn fresh_nonce() -> u64 {
+    // Abort on `getrandom` failure rather than
+    // panic-unwinding through the FFI boundary. Token nonces
+    // need uniqueness (replay-distinct re-issues), and a
+    // predictable nonce + signed payload would let an attacker
+    // re-mint identical-looking tokens — termination is the
+    // only safe response.
+    let mut nonce_bytes = [0u8; 8];
+    if let Err(e) = getrandom::fill(&mut nonce_bytes) {
+        eprintln!(
+            "FATAL: PermissionToken nonce getrandom failure ({e:?}); aborting to avoid predictable token nonce"
+        );
+        std::process::abort();
+    }
+    u64::from_le_bytes(nonce_bytes)
+}
+
 /// Current unix timestamp in seconds.
+#[cfg_attr(verus_only, verus_spec(t => ensures clock_read(t)))]
+#[cfg_attr(verus_only, verifier::external_body)]
 fn current_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
