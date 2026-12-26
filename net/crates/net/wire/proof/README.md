@@ -28,6 +28,18 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
   hold of the revisions it tracks, and for the first 64 of each it does not track yet. No part is
   asked for twice, and every `Want` is within its bounds.
 
+### The emitter
+
+- **Any sequence of calls** (`any_requests` in [`src/emit.rs`](src/emit.rs)). Whatever is announced and
+  whatever the clock does below 2^63, the era and revision do not go back, one version stands for one
+  set of entries, and no two parts handed out for one place differ in more than hop count, expiry and
+  signature.
+- **One peer** (`any_visits`). A peer that is given what `catch_up` returns for its last mark has every
+  part of the era held then, but for expiries.
+- **One call** (`sync`, `renew_held`, `catch_up`, `lookup`). A revision's records turn the old set of
+  entries into the new one; held parts are renewed to the latest refresh; a `Want` is answered with
+  the parts it asks for and no others.
+
 ### The codecs
 
 - **Any bytes** can be given to `Part::decode`, `decode_records`, `EntryRecord::decode_prefix`,
@@ -35,6 +47,7 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
   bounds, and accept exactly the bytes that have the documented layout.
 - **Round trips.** Headers, slice framings, records, whole parts and repair messages decode to what
   was encoded.
+- **`pack_records`** lays records out in at most 65,535 parts, as documented.
 
 ### The replay windows
 
@@ -54,7 +67,8 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - Anything about a stream after it was evicted, forgotten, or idle until it lapsed.
 - That a part is what its origin signed: the caller checks signatures.
 - That the loop in `receive_inner` that evicts streams ends.
-- Completeness, the limits per peer, and the emitter.
+- Completeness, and the limits per peer.
+- Anything about expiries in what `catch_up` gives a peer, or in what the emitter announces over time.
 - That a tag or a signature is hard to forge, that comparing it takes constant time, and anything
   about `SharedHopReplayWindow`, which uses atomics.
 - That a jump forward of the packet window is bounded: `is_valid` bounds it, `commit` does not.
@@ -68,8 +82,8 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - A few functions whose bodies are not checked, only their contracts used: `extend`, which a refresh
   runs and the unit tests cover; `bump`, which counts and is taken not to overflow a `u64`;
   `sort_keys` and `sort_by_key`, which are taken to keep the elements; `compute_tag`, of which only
-  that its result depends on nothing but its arguments; `key_of`, the same; `forget_partial`, which
-  takes an id out of a queue; and three that are taken not to panic.
+  that its result depends on nothing but its arguments; `entry_key`, the same; `signature_of`, of which nothing is taken; `forget_partial`, which
+  takes an id out of a queue; and two that are taken not to panic.
 - Contracts for `subtle`, `RoutingHeader::from_bytes` and byte conversions, in `src/replay.rs` and
   `src/repair.rs`.
 - That the profile leaves room in a `usize`, which `NATIVE`, `BROWSER` and `EMBEDDED` do.
@@ -81,7 +95,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 63 broken versions, each of which has to be refused
+    ./mutants.sh                   # 81 broken versions, each of which has to be refused
 
 ## When you change the code
 
@@ -99,7 +113,7 @@ same files.
 - A new method that changes the receiver belongs in `Call` in `src/fencing.rs`. Nothing checks
   that it is there.
 
-`invariant.rs`, `wants.rs`, `replay.rs` and `replay_packet.rs` in `src` are included into the modules
+`invariant.rs`, `wants.rs`, `emit.rs`, `replay.rs` and `replay_packet.rs` in `src` are included into the modules
 they are about, because they are about private fields.
 
 Before you add an assumption, try to prove `false` from it, with every opaque definition behind it

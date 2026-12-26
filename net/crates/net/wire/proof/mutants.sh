@@ -40,6 +40,24 @@ first-window-too-long|receiver|s/MAX_WANT_PARTS as u16 - 1)/MAX_WANT_PARTS as u1
 want-any-total|repair|s/if total > MAX_WANT_PARTS/if false/
 want-trailing-bytes|repair|s/if rest.len() > n . 4 {/if false {/
 want-scope-swapped|repair|s/\[target\[8\], target\[9\]\]/[target[9], target[8]]/
+pack-loses-the-last-part|record|/^pub fn pack_records/,/^}/s/^    if !current.is_empty() {/    if false {/
+pack-slice-index-0|record|/^pub fn pack_records/,/^}/s/^ *slice_index,$/slice_index: 0,/
+renew-wrong-field|header|s/\[EXPIRY_OFFSET..EXPIRY_OFFSET + 4\]/[EXPIRY_OFFSET - 4..EXPIRY_OFFSET]/
+emit-era-follows-clock|emit|s/self.era_clock.saturating_add(1).max(now_unix_ms)/now_unix_ms.max(1)/
+emit-era-reused|emit|s/self.era_clock.saturating_add(1).max/self.era_clock.max/
+emit-withdraw-resets-clock|emit|/pub fn withdraw/,/^    }/s/self.state = None;/self.state = None; self.era_clock = 0;/
+emit-revision-reused|emit|s/let revision = state.revision + 1;/let revision = state.revision;/
+emit-no-compaction|emit|s/state.revision >= COMPACT_AFTER_REVISIONS$/false/
+emit-removals-forgotten|emit|s/if upserts.is_empty() && tombstones.is_empty() {/if upserts.is_empty() {/
+emit-tombstones-not-sent|emit|/^    for key in tombstones/,/^    }/s/records.push(EntryRecord::tombstone(key.0, &key.1));/{}/
+emit-same-body-only-by-key|emit|s/let same = held.as_slice() == e.body.as_slice();/let same = true;/
+emit-catch-up-skips-one|emit|/pub fn catch_up/,/^    }/s/mark.revision as usize + 1/mark.revision as usize + 2/
+emit-catch-up-ignores-era|emit|s/Some(mark) if mark.era == state.era => mark.revision as usize/Some(mark) => mark.revision as usize/
+emit-lookup-any-era|emit|s/ || want.target.era != state.era {/ {/
+emit-lookup-any-number|emit|s/if range.contains(number as u16) {/if true {/
+emit-renew-forgets-a-part|emit|/fn renew_parts/,/^}/s/let mut number = 0;/let mut number = 1;/
+emit-refresh-of-revision-0|emit|/fn make_refresh/,/^    }/s/revision: state.revision,/revision: 0,/
+emit-theorem-too-strong|emission|s/a.0 == b.0 \&\& a.1 <= b.1/a.0 == b.0 \&\& a.1 < b.1/
 theorem-without-lapse|fencing|s/==> !(#.trigger. calls.i.).reopens(states.i., s)$/==> (#[trigger] calls[i]) == calls[i]/
 theorem-too-strong|fencing|s/version_of(k).0 >= b.streams/version_of(k).0 > b.streams/
 header-field-misplaced|header|s/part_count: u16_at(bytes, 51)/part_count: u16_at(bytes, 49)/
@@ -88,6 +106,7 @@ run() {
     case $file in
       fencing | removal | codec | replay | replay_packet) file=$dir/proof/src/$file.rs ;;
       route_hop | crypto) file=$dir/src/$file.rs ;;
+      emission) file=$dir/proof/src/emit.rs ;;
       *) file=$dir/src/cap_part/$file.rs ;;
     esac
     cp "$file" "$dir/before"
