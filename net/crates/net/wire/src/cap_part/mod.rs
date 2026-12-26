@@ -146,9 +146,11 @@ pub const RECORD_FIXED_SIZE: usize = 7;
 pub const MAX_ENTRY_ID_LEN: usize = u8::MAX as usize;
 
 /// The most ranges one `Want` names.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_WANT_RANGES: usize = 16;
 
 /// The most parts one `Want` names, over all its ranges.
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_WANT_PARTS: usize = 64;
 
 const _: () = assert!(MAX_PART_BYTES == 1_144);
@@ -223,6 +225,7 @@ pub enum PartError {
 }
 
 /// Why a repair message was refused.
+#[cfg_attr(verus_only, verus_verify(external_derive))]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RepairError {
     /// Shorter than its fields.

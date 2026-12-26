@@ -30,6 +30,16 @@ tick-drops-stream-in-use|receiver|s/&& !self.partials.keys().any(/\&\& self.part
 forgotten-partials-stay|receiver|/fn forget_origin/,$s/^            self.remove_partial(id);/            {}/
 part-number-unchecked|header|s/ || header.part_number >= header.part_count//
 slice-index-unchecked|header|s/if self.slice_index >= self.slice_count/if false/
+missing-word-inverted|receiver|s/(word == u64::MAX, 64)/(word == 0, 64)/
+missing-run-too-long|receiver|s/first as u16, (part - 1) as u16)/first as u16, part as u16)/
+want-over-part-limit|receiver|s/ || parts == MAX_WANT_PARTS {/ {/
+want-over-range-limit|receiver|s/if ranges.len() == MAX_WANT_RANGES/if ranges.len() > MAX_WANT_RANGES/
+want-loses-parts|receiver|s/first = last + 1;/first = range.last;/
+last-revision-not-asked|receiver|s/in 0..=state.highest_revision/in 0..state.highest_revision/
+first-window-too-long|receiver|s/MAX_WANT_PARTS as u16 - 1)/MAX_WANT_PARTS as u16)/
+want-any-total|repair|s/if total > MAX_WANT_PARTS/if false/
+want-trailing-bytes|repair|s/if rest.len() > n . 4 {/if false {/
+want-scope-swapped|repair|s/\[target\[8\], target\[9\]\]/[target[9], target[8]]/
 theorem-without-lapse|fencing|s/==> !(#.trigger. calls.i.).reopens(states.i., s)$/==> (#[trigger] calls[i]) == calls[i]/
 theorem-too-strong|fencing|s/version_of(k).0 >= b.streams/version_of(k).0 > b.streams/
 header-field-misplaced|header|s/part_count: u16_at(bytes, 51)/part_count: u16_at(bytes, 49)/

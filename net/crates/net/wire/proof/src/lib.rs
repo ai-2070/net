@@ -8,6 +8,8 @@ pub mod cap_part;
 mod lemmas;
 #[cfg(verus_only)]
 mod models;
+#[cfg(verus_only)]
+mod repair;
 
 /// The three sizes `cap_part` takes from `net_wire::protocol`. If one differs from the real one,
 /// so does `MAX_PART_BYTES`, and the assertion on it in `cap_part` fails in one of the two builds.
