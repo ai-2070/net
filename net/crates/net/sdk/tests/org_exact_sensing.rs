@@ -898,8 +898,8 @@ async fn a_provider_that_announces_anew_stays_in_sight() {
 /// not answer before its next scheduled update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn updates_lost_after_a_new_announcement_are_asked_for_again() {
-    // Two frames, the second with a few updates only: an unoptimized build takes
-    // 35 ms to author one registration.
+    // Two frames, one of them with a few updates only: an unoptimized build
+    // takes 35 ms to author one registration.
     const SERVICES: usize = 15;
     let ready = [(true, Duration::from_millis(1))];
     let cell = Cell::stand_up("reasked", true, &ready).await;
@@ -984,7 +984,7 @@ async fn updates_lost_after_a_new_announcement_are_asked_for_again() {
     announce().await;
     assert_eq!(asked(), before, "nothing was lost, so nothing is asked for");
 
-    // Let the first frame of the new announcement through and lose the second.
+    // Lose the small frame of the new announcement, whichever comes first.
     let (frames, lost) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let current = provider.node.capability_announce_version();
     let losing = Arc::clone(&lost);
@@ -995,7 +995,8 @@ async fn updates_lost_after_a_new_announcement_are_asked_for_again() {
             }
             let updates = decode_attestations(payload).expect("updates");
             let lose = updates[0].capability_generation > current
-                && frames.fetch_add(1, Ordering::SeqCst) == 1;
+                && updates.len() < SERVICES / 2
+                && frames.fetch_add(1, Ordering::SeqCst) == 0;
             if lose {
                 losing.store(updates.len(), Ordering::SeqCst);
             }
