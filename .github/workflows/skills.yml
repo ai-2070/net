@@ -264,7 +264,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       # The scratch crates build outside `net/crates/net`, so its
       # `rust-toolchain.toml` does not reach them, and the runner's own Rust may
