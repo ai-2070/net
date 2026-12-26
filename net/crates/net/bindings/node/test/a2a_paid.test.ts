@@ -257,7 +257,7 @@ describe.skipIf(!HAS_PAID_A2A)('paid a2a — provider (WS-B)', () => {
       expect(
         await serve({
           [PAID]: offer(terms, {
-            bounds: { ...offer().bounds, maxPromptBytes: 1n << 20n },
+            bounds: { ...offer().bounds, maxPromptBytes: 4n << 20n },
           }),
         }),
       ).toMatch(/^a2a:invalid_argument: serveA2aConfigured refused to start/)
@@ -766,7 +766,7 @@ describe.skipIf(!HAS_PAID_A2A)('paid a2a — requester raw verbs (WS-C)', () => 
         classifyError(await rejected(mesh.submitTaskPaid(fakePrepared(mesh.nodeId(), 'p', 'x'), 'nope'))),
       ).toBeInstanceOf(A2aInvalidArgumentError)
       // Past the encoded-brief limit: refused before any packet.
-      const huge = fakePrepared(mesh.nodeId(), 'big', 'x'.repeat(256 * 1024))
+      const huge = fakePrepared(mesh.nodeId(), 'big', 'x'.repeat(4 * 1024 * 1024))
       expect(await rejection(mesh.submitTaskPaid(huge, proof))).toMatch(
         /^a2a:invalid_argument: submitTaskPaid: /,
       )

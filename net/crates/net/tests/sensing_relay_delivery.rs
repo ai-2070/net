@@ -58,12 +58,12 @@ use net::adapter::Adapter;
 const STRICT_D: Duration = Duration::from_millis(100);
 const LOOSE_D: Duration = Duration::from_millis(500);
 const TTL: Duration = Duration::from_millis(1500);
-/// The plan's ttl/2 refresh discipline — deliberately NOT faster:
-/// every registration re-sends the cached latest as §4.4
-/// anti-entropy, so an over-eager refresh loop would dominate a
-/// loose watcher's delivery schedule and blur the down-sampling
-/// measurement below.
-const REFRESH: Duration = Duration::from_millis(750);
+/// Later than half the ttl, when a renewal is due, and deliberately so. A
+/// registration that arrives sooner than that is taken for a consumer that
+/// missed an update, and is answered with an extra one. At exactly half, one
+/// slow datagram on a busy machine was enough for that, and the extra update
+/// blurred the down-sampling measurement below.
+const REFRESH: Duration = Duration::from_millis(900);
 
 fn base_config() -> MeshNodeConfig {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -236,7 +236,11 @@ async fn flagship_two_watchers_one_stream_and_the_hop_rule() {
     //    P1 warm-start discipline sends them only for NEW rows.) ──
     let mut seqs_a: HashSet<u64> = HashSet::new();
     let mut b_change_times: Vec<std::time::Instant> = Vec::new();
-    let mut last_b_seq: Option<u64> = None;
+    // The one it holds already came at an unknown time. Counting it as delivered
+    // now made the first gap as short as what was left until the next.
+    let mut last_b_seq = b
+        .sensing_latest_attestation(&branch)
+        .map(|latest| latest.seq);
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(20)).await;
         if let Some(latest) = a.sensing_latest_attestation(&branch) {
