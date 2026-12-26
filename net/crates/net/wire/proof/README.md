@@ -68,8 +68,7 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - That a part is what its origin signed: the caller checks signatures.
 - That the loop in `receive_inner` that evicts streams ends.
 - Completeness, and the limits per peer.
-- That a peer hears of every extension: a refresh that a revision replaced before `catch_up` ran for the
-  peer is not given to it.
+- Anything about expiries in what `catch_up` gives a peer, or in what the emitter announces over time.
 - That a tag or a signature is hard to forge, that comparing it takes constant time, and anything
   about `SharedHopReplayWindow`, which uses atomics.
 - That a jump forward of the packet window is bounded: `is_valid` bounds it, `commit` does not.

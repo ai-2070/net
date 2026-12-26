@@ -203,4 +203,16 @@ pub assume_specification [<bytes::Bytes as core::convert::From<Vec<u8>>>::from] 
 pub assume_specification [<bytes::Bytes as core::ops::Deref>::deref] (b: &bytes::Bytes) -> (s: &[u8]) ensures s@ == bytes_view(b);
 pub assume_specification<T: Clone> [<[T]>::to_vec] (s: &[T]) -> (v: Vec<T>)
     ensures v@.len() == s@.len(), forall|i: int| 0 <= i < s@.len() ==> cloned(s@[i], #[trigger] v@[i]);
+
+// Must FAIL to verify, like the one in `invariant.rs`, which is about the keys of the receiver. This one
+// is about what is assumed of the library for the emitter.
+#[cfg(nocap_canary)]
+proof fn canary() ensures false {
+    broadcast use {strings_order, collected_into_btree_map};
+    keys_clone();
+    reveal(vstd::laws_eq::obeys_eq_spec_properties); reveal(vstd::laws_cmp::obeys_partial_cmp_spec_properties);
+    reveal(vstd::laws_cmp::obeys_cmp_partial_ord); reveal(vstd::laws_cmp::obeys_cmp_ord);
+    assert(vstd::laws_cmp::obeys_cmp::<String>()); assert(vstd::laws_cmp::obeys_cmp_concrete_eq::<String>());
+    assert(vstd::laws_cmp::obeys_cmp::<(EntryKind, String)>());
+}
 }

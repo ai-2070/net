@@ -83,6 +83,11 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
    stream says that it is complete. It needs an origin that shortens its expiry between revisions.
    Not fixed here.
 
+7. **The emitter**, a fourth pull request, 2026-12-26: its versions go forward, one version stands for one
+   set of entries, and it answers what is asked. `pack_records`, `renew_part` and `PackedPart::encode` are
+   proved with it. Proved by: `cargo nocap check`, 33 theorems, and 81 broken versions. Old and new
+   emitter gave the same results on 8,000 random traces (880,046 calls).
+
 ## Risks
 
 - **A change to `cap_part` breaks the proof and its author does not know Verus.** `wire/proof/README.md`
