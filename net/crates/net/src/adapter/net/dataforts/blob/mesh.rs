@@ -7557,12 +7557,29 @@ mod tests {
     /// Reading a chunk from disk, and repairing a blob, leave the caller's
     /// worker free: another task on a one-thread runtime gets its turn.
     #[cfg(feature = "redex-disk")]
-    #[tokio::test]
-    async fn reading_and_repairing_do_not_hold_the_worker() {
+    #[test]
+    fn reading_and_repairing_do_not_hold_the_worker() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(reading_and_repairing_leave_the_worker_free());
+    }
+
+    #[cfg(feature = "redex-disk")]
+    async fn reading_and_repairing_leave_the_worker_free() {
+        // The only blocking thread is taken until the other task has run, so
+        // work done there cannot finish before it, however fast it is.
         async fn yields(work: impl std::future::Future<Output = ()>) -> bool {
             let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flag = Arc::clone(&ran);
-            tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+            let (release, taken) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || taken.recv());
+            tokio::spawn(async move {
+                flag.store(true, Ordering::SeqCst);
+                drop(release);
+            });
             work.await;
             ran.load(Ordering::SeqCst)
         }

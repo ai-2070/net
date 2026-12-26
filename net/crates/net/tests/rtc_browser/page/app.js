@@ -672,7 +672,16 @@ async function execute(step) {
         } catch (e) {
           return { ok: false, error: e.message || String(e) };
         }
-        const head = JSON.parse(s.ep.peek(pkt));
+        // The anchor also sends datagrams that are not session packets, such
+        // as pingwaves. One that lands before the awaited frame is not it.
+        let head;
+        try {
+          head = JSON.parse(s.ep.peek(pkt));
+        } catch (e) {
+          await log('[page] skipping an inbound datagram (' + pkt.length + ' bytes, starts ' +
+            hex(pkt.subarray(0, 4)) + '): ' + (e.message || e));
+          continue;
+        }
         if (head.handshake) continue;
         // A membership Ack and an nRPC RESPONSE both arrive on this
         // channel; only the one the runner asked for counts.
