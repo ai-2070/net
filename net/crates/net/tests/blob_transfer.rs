@@ -16,13 +16,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use net::adapter::net::behavior::capability::CapabilitySet;
 use net::adapter::net::dataforts::blob::{BlobAdapter, BlobRef, MeshBlobAdapter};
 use net::adapter::net::redex::Redex;
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, SocketBufferConfig};
 
 const PSK: [u8; 32] = [0x42u8; 32];
-const SOCKET_BUF: usize = 8 * 1024 * 1024;
+/// macOS refuses 8 MiB.
+const SOCKET_BUF: usize = 4 * 1024 * 1024;
 
 fn test_config() -> MeshNodeConfig {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -522,28 +524,44 @@ async fn slow_pair(delay_ms: &Arc<AtomicU64>) -> (Arc<MeshNode>, Arc<MeshNode>) 
     (node_a, node_b)
 }
 
-/// The path gets 30 ms longer in the middle of a transfer. Nothing is lost, so
+/// A steady path gets 20 ms longer while packets are on it. Nothing is lost, so
 /// nothing is sent again.
+///
+/// The packets are few and small. A blob comes in bursts of up to a window,
+/// and where the system allows a socket less buffer than it asks for, a burst
+/// does lose packets. It also varies the round trip so much that the timeout
+/// is long enough for the step by chance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_step_in_the_delay_is_not_taken_for_loss() {
+    use net::adapter::net::{Reliability, StreamConfig};
+
+    const STREAM: u64 = 0x4000_0000_0000_0123;
     let one_way = Arc::new(AtomicU64::new(50));
     let (node_a, node_b) = slow_pair(&one_way).await;
-    let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
-    node_a.serve_blob_transfer(adapter_a.clone());
-    node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
-    let bytes = payload(2 * 1024 * 1024);
-    let (hash, blob_ref) = small_ref(&bytes);
-    adapter_a.store(&blob_ref, &bytes).await.expect("A store");
+    let inbox = node_b.open_stream_inbox(STREAM, 1024).expect("inbox");
+    let config = StreamConfig::new().with_reliability(Reliability::Reliable);
+    let stream = node_a
+        .open_stream(node_b.node_id(), STREAM, config)
+        .expect("stream");
 
     let stats = node_a.control_plane_stats();
     let resent = || stats.retransmit_packets_sent.load(Ordering::Relaxed);
     let before = resent();
-    let step = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        one_way.store(65, Ordering::Relaxed);
-    };
-    let (got, ()) = tokio::join!(node_b.transfer_fetch_chunk(node_a.node_id(), hash), step);
-    assert_eq!(got.expect("fetch").as_ref(), bytes.as_slice());
+    for n in 0..300u32 {
+        if n == 200 {
+            one_way.store(60, Ordering::Relaxed);
+        }
+        let event = Bytes::copy_from_slice(&n.to_le_bytes());
+        node_a
+            .send_on_stream(&stream, &[event])
+            .await
+            .expect("send");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Until the last acknowledgement had time to arrive, or to be missed.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let arrived = std::iter::from_fn(|| inbox.try_recv()).count();
+    assert_eq!(arrived, 300);
     assert_eq!(resent(), before);
 }
 
