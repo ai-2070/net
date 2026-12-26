@@ -1085,6 +1085,9 @@ pub(crate) struct CapabilityParts {
     /// that predates parts would (it reads `0x0C00` only).
     #[cfg(any(test, feature = "fixtures"))]
     ignore_inbound: std::sync::atomic::AtomicBool,
+    /// Test seam: send no `Want` for parts this node lacks.
+    #[cfg(any(test, feature = "fixtures"))]
+    withhold_wants: std::sync::atomic::AtomicBool,
     /// Test seam: the probability, in parts per million, that an inbound
     /// part or repair message is lost before this node sees it (link loss
     /// on every link into the node, for the soak).
@@ -1249,6 +1252,8 @@ impl CapabilityParts {
             forward_drops: parking_lot::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "fixtures"))]
             ignore_inbound: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "fixtures"))]
+            withhold_wants: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "fixtures"))]
             loss_per_million: std::sync::atomic::AtomicU32::new(0),
             #[cfg(any(test, feature = "fixtures"))]
@@ -2825,6 +2830,9 @@ impl MeshNode {
             Self::reconcile_sensing_leader_fold(ctx, Instant::now());
         }
         for (peer, want) in pass.wants {
+            if parts.withholds_wants() {
+                break;
+            }
             let Ok(bytes) = RepairMessage::Want(want).encode() else {
                 continue;
             };
@@ -3079,6 +3087,17 @@ impl MeshNode {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Test seam: make this node ask no peer for the parts it lacks, so
+    /// that it gets only what is sent to it unasked. The wants still count
+    /// in [`CapabilityPartStats::wants_sent`].
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn withhold_capability_wants_for_test(&self) {
+        self.capability_parts
+            .withhold_wants
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Test seam: lose each inbound capability part and repair message
     /// with probability `per_million` / 1,000,000 before this node sees
     /// it — uniform link loss on every link into this node. 0 turns it
@@ -3130,6 +3149,18 @@ impl CapabilityParts {
 
     #[cfg(not(any(test, feature = "fixtures")))]
     fn ignores_inbound(&self) -> bool {
+        false
+    }
+
+    /// Whether the test seam keeps this node's wants from going out.
+    #[cfg(any(test, feature = "fixtures"))]
+    fn withholds_wants(&self) -> bool {
+        self.withhold_wants
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(not(any(test, feature = "fixtures")))]
+    fn withholds_wants(&self) -> bool {
         false
     }
 
