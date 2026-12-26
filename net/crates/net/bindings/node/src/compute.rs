@@ -248,6 +248,19 @@ pub struct StateChunkJs {
     pub total: f64,
 }
 
+/// A stopped daemon that a node keeps after it has handed it over.
+#[napi(object)]
+pub struct FrozenDaemonJs {
+    /// The daemon.
+    pub origin_hash: BigInt,
+    /// The node that has the daemon now, if it still exists.
+    pub other_node: BigInt,
+    /// `'target-silent' | 'target-waiting' | 'target-lost-it' | 'taken-back'`.
+    pub reason: String,
+    /// Since how long. It is dropped after an hour.
+    pub age_ms: f64,
+}
+
 /// How large a daemon a node lets move, and what it spends on that. All sizes
 /// are in bytes. What is absent has its default.
 #[napi(object)]
@@ -1105,6 +1118,34 @@ impl DaemonRuntime {
         self.inner
             .register_migration_target_identity(&kind, sdk_identity, sdk_config)
             .map_err(|e| daemon_err(e.to_string()))
+    }
+
+    /// The daemons that this node keeps frozen: handed over, and not known to
+    /// be live on their target. Empty unless something is wrong.
+    #[napi]
+    pub fn frozen_daemons(&self) -> Vec<FrozenDaemonJs> {
+        let frozen = self.inner.frozen_daemons().into_iter();
+        frozen
+            .map(|it| FrozenDaemonJs {
+                origin_hash: BigInt::from(it.origin_hash),
+                other_node: BigInt::from(it.other_node),
+                reason: it.reason.as_str().to_string(),
+                age_ms: it.age.as_millis() as f64,
+            })
+            .collect()
+    }
+
+    /// Have a frozen daemon go on here, because its target is gone for good.
+    /// Returns `false` if the target still answers: it then has to drop its copy
+    /// first, and the daemon goes on by itself. Only call this if the target is
+    /// down and stays down, as it can start a second copy.
+    #[napi]
+    pub async fn bring_back(&self, origin_hash: BigInt) -> Result<bool> {
+        let origin = daemon_bigint_u64("originHash", origin_hash)?;
+        self.inner
+            .bring_back(origin)
+            .await
+            .map_err(daemon_err_from_sdk)
     }
 
     /// Query the orchestrator's current migration phase for

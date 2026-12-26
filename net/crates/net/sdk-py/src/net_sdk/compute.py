@@ -55,6 +55,9 @@ MigrationPhase = Literal["snapshot", "transfer", "restore", "replay", "cutover",
 :meth:`MigrationHandle.phase` report. Exactly the strings the wheel's
 ``migration_phase_str`` produces."""
 
+FrozenReason = Literal["target-silent", "target-waiting", "target-lost-it", "taken-back"]
+"""Why a daemon is frozen (:class:`FrozenDaemon`)."""
+
 MigrationErrorKind = Literal[
     # A target's refusal (`MigrationFailureReason`).
     "not-ready",
@@ -78,6 +81,18 @@ MigrationErrorKind = Literal[
 Taken from the wheel's ``format_migration_failure_reason`` and
 ``format_migration_error``. Only ``"not-ready"`` is retriable; the source
 retries it by default."""
+
+
+class FrozenDaemon(TypedDict):
+    """A stopped daemon that a node keeps after it has handed it over. See
+    :meth:`DaemonRuntime.frozen_daemons`."""
+
+    origin_hash: int
+    other_node: int
+    """The node that has the daemon now, if it still exists."""
+    reason: FrozenReason
+    age_ms: int
+    """Since how long. It is dropped after an hour."""
 
 
 class MeshDaemon(Protocol):
@@ -260,6 +275,24 @@ class DaemonRuntime:
         (``transport_identity=False``)."""
         self._native.register_migration_target_identity(kind, identity, config)
 
+    def frozen_daemons(self) -> List[FrozenDaemon]:
+        """The daemons that this node keeps frozen: handed over, and not known
+        to be live on their target. Empty unless something is wrong.
+
+        One whose target says that it does not have the daemon goes on here by
+        itself. If the target is silent, that proves nothing, and the copy stays
+        frozen for an hour. See :meth:`bring_back`."""
+        return self._native.frozen_daemons()
+
+    def bring_back(self, origin_hash: int) -> bool:
+        """Have a frozen daemon go on here, because its target is gone for good.
+        It is as it was at the cutover, without what the target accepted later.
+
+        ``False`` if the target still answers: it then has to drop its copy
+        first, and the daemon goes on by itself. Only call this if the target is
+        down and stays down, as it can start a second copy."""
+        return self._native.bring_back(origin_hash)
+
     def migration_phase(self, origin_hash: int) -> Optional[MigrationPhase]:
         return self._native.migration_phase(origin_hash)
 
@@ -288,6 +321,8 @@ __all__ = [
     "DaemonHandle",
     "DaemonHostConfig",
     "DaemonRuntime",
+    "FrozenDaemon",
+    "FrozenReason",
     "MeshDaemon",
     "MigrationError",
     "MigrationErrorKind",

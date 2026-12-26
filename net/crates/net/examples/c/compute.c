@@ -386,6 +386,8 @@ int main(void) {
         CLM_FN(net_compute_set_dispatcher),
         CLM_FN(net_compute_set_chunk_dispatcher),
         CLM_FN(net_compute_runtime_set_migration_limits),
+        CLM_FN(net_compute_frozen_daemons_json),
+        CLM_FN(net_compute_bring_back),
         CLM_FN(net_compute_spawn),
         CLM_FN(net_compute_runtime_deliver),
         CLM_FN(net_compute_runtime_snapshot),
@@ -480,6 +482,17 @@ int main(void) {
     err = NULL;
     CU_CHECK_RC("net_compute_runtime_start", rc, 0);
     CU_CHECK_RC("net_compute_runtime_is_ready: after start", net_compute_runtime_is_ready(rt), 1);
+
+    {
+        uint8_t goes_on = 1;
+        char *frozen = net_compute_frozen_daemons_json(rt);
+        CU_CHECK("net_compute_frozen_daemons_json: none", frozen != NULL && strcmp(frozen, "[]") == 0);
+        net_compute_free_cstring(frozen);
+        CU_CHECK("net_compute_frozen_daemons_json: NULL is NULL", net_compute_frozen_daemons_json(NULL) == NULL);
+        rc = net_compute_bring_back(rt, 0xDEAD, &goes_on, &err);
+        CU_CHECK("net_compute_bring_back: an unknown daemon", error_mentions(rc, err, "daemon-not-found"));
+        err = NULL;
+    }
 
     if (daemons(rt) || groups(rt)) {
         return 1;

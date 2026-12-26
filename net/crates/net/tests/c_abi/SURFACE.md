@@ -10,7 +10,7 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 233 | 108 | 125 |
+| `net.go.h` | 235 | 110 | 127 |
 | `net.h` | 43 | 28 | 34 |
 | `net_cortex.h` | 117 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
@@ -39,6 +39,7 @@ both.
 | `net_capability_aggregate` | – | – | – |
 | `net_capability_capacity_ranking` | – | – | – |
 | `net_channel_hash` | – | – | – |
+| `net_compute_bring_back` | compute | – | – |
 | `net_compute_daemon_handle_entity_id` | compute | – | – |
 | `net_compute_daemon_handle_free` | compute | – | – |
 | `net_compute_daemon_handle_origin_hash` | compute | – | – |
@@ -55,6 +56,7 @@ both.
 | `net_compute_fork_group_spawn` | compute | – | – |
 | `net_compute_fork_group_verify_lineage` | compute | – | – |
 | `net_compute_free_cstring` | compute | – | – |
+| `net_compute_frozen_daemons_json` | compute | – | – |
 | `net_compute_has_placement_filter` | – | – | – |
 | `net_compute_migration_handle_cancel` | – | – | – |
 | `net_compute_migration_handle_free` | – | – | – |

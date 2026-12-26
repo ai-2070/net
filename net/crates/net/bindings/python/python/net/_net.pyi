@@ -3132,6 +3132,16 @@ class DaemonRuntime:
         identity: Identity,
         config: Optional[Dict[str, Any]] = None,
     ) -> None: ...
+    def frozen_daemons(self) -> List[Dict[str, Any]]:
+        """The daemons that this node keeps frozen: handed over, and not known
+        to be live on their target. Each is a dict with ``origin_hash``,
+        ``other_node``, ``reason`` and ``age_ms``."""
+        ...
+    def bring_back(self, origin_hash: int) -> bool:
+        """Have a frozen daemon go on here, because its target is gone for
+        good. ``False`` if the target still answers and has to drop its copy
+        first."""
+        ...
     def migration_phase(self, origin_hash: int) -> Optional[str]:
         """``snapshot`` | ``transfer`` | ``restore`` | ``replay`` |
         ``cutover`` | ``complete``, or ``None`` when none is in flight."""
@@ -4734,6 +4744,8 @@ class AsyncDaemonRuntime:
         identity: Identity,
         config: Optional[Dict[str, Any]] = None,
     ) -> None: ...
+    def frozen_daemons(self) -> List[Dict[str, Any]]: ...
+    async def bring_back(self, origin_hash: int) -> bool: ...
     def migration_phase(self, origin_hash: int) -> Optional[str]: ...
 
 # ----- T2: blob -----

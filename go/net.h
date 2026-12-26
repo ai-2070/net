@@ -1781,6 +1781,27 @@ char*                   net_compute_migration_phase(
     net_compute_runtime_t* runtime,
     uint64_t origin_hash);
 
+/* The daemons that this node keeps frozen: handed over, and not known
+ * to be live on their target. A JSON array of objects with
+ * `origin_hash`, `other_node`, `reason` ("target-silent",
+ * "target-waiting", "target-lost-it" or "taken-back") and `age_ms`.
+ * NULL on a NULL handle. Free via `net_compute_free_cstring`. */
+char*                   net_compute_frozen_daemons_json(
+    net_compute_runtime_t* runtime);
+
+/* Have a frozen daemon go on here, because its target is gone for
+ * good. Sets `*out_goes_on` to 1 if it does, and to 0 if the target
+ * still answers: it then has to drop its copy first, and the daemon
+ * goes on by itself. Only call this if the target is down and stays
+ * down, as it can start a second copy. Returns NET_COMPUTE_OK,
+ * NET_COMPUTE_ERR_NULL on a NULL handle or `out_goes_on`, or
+ * NET_COMPUTE_ERR_CALL_FAILED with a detail in `*err_out`. */
+int                     net_compute_bring_back(
+    net_compute_runtime_t* runtime,
+    uint64_t origin_hash,
+    uint8_t* out_goes_on,
+    char** err_out);
+
 /* Free a migration handle. Does NOT cancel the migration. */
 void                    net_compute_migration_handle_free(
     net_compute_migration_handle_t* handle);

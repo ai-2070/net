@@ -446,6 +446,19 @@ def test_migration_limits_are_checked_and_set_before_start() -> None:
         mesh.shutdown()
 
 
+def test_nothing_is_frozen_without_a_move() -> None:
+    mesh = _mesh()
+    rt = DaemonRuntime(mesh)
+    try:
+        rt.start()
+        assert rt.frozen_daemons() == []
+        with pytest.raises(DaemonError, match="not-found"):
+            rt.bring_back(0xDEAD)
+    finally:
+        rt.shutdown()
+        mesh.shutdown()
+
+
 def test_snapshot_of_stateless_daemon_returns_none() -> None:
     mesh = _mesh()
     rt = DaemonRuntime(mesh)

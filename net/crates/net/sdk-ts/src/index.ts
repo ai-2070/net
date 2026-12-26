@@ -300,6 +300,8 @@ export type {
   DaemonFactory,
   DaemonHostConfig,
   DaemonStats,
+  FrozenDaemon,
+  FrozenReason,
   MigrationPhase,
   MigrationLimits,
   MigrationOptions,

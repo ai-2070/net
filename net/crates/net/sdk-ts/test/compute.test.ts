@@ -640,6 +640,8 @@ describe('DaemonRuntime (Stage 3 sub-step 4: snapshot + restore round-trip)', ()
     rt.setMigrationLimits({});
     await rt.start();
     expect(() => rt.setMigrationLimits({})).toThrow(/before start/);
+    expect(rt.frozenDaemons()).toEqual([]);
+    await expect(rt.bringBack(0xdeadn)).rejects.toThrow(/daemon-not-found/);
 
     const id = Identity.generate();
     const handle = await rt.spawn('chunked', id);

@@ -99,6 +99,14 @@ def test_compute_names_are_exported() -> None:
         assert name in net_sdk.__all__, name
 
 
+def test_frozen_daemons_forward(rt) -> None:
+    wrapper, native_rt, _, _ = rt
+    native_rt.bring_back.return_value = False
+    assert wrapper.bring_back(7) is False
+    native_rt.bring_back.assert_called_once_with(7)
+    assert wrapper.frozen_daemons() is native_rt.frozen_daemons.return_value
+
+
 def test_migration_limits_forward_as_keywords(rt) -> None:
     wrapper, native_rt, _, _ = rt
     wrapper.set_migration_limits(max_snapshot_bytes=1 << 30, chunk_dir="/moves")

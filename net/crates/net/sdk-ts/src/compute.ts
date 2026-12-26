@@ -75,9 +75,9 @@ export class DaemonError extends Error {
  * - `not-ready-timeout` — source exhausted its NotReady-retry
  *   budget. Terminal. `attempts` is the retry count.
  * - `outcome-unknown` — the source was told to hand over and nobody has
- *   confirmed the result since. The daemon may be live on the target, or
- *   nowhere; it is not started again on the source. Terminal. `detail`
- *   names both nodes.
+ *   confirmed the result since. The daemon may be live on the target, or its
+ *   source keeps it frozen ({@link DaemonRuntime.frozenDaemons}). Terminal.
+ *   `detail` names both nodes.
  * - `daemon-not-found` — orchestrator couldn't locate the daemon
  *   on the source node. Carries `originHash`.
  * - `target-unavailable` — target node ID isn't in the source's
@@ -424,6 +424,34 @@ export interface StateChunk {
   readonly offset: number;
   /** How many bytes the whole state has. */
   readonly total: number;
+}
+
+/**
+ * Why a daemon is frozen.
+ *
+ * - `target-silent`: the target has not said what has become of it.
+ * - `target-waiting`: the target answers, and its copy is not live yet.
+ * - `target-lost-it`: the target does not have it, and this node does not take
+ *   it back by itself, because too much time has passed.
+ * - `taken-back`: it was live here, and the node it came from has taken it back.
+ */
+export type FrozenReason =
+  | 'target-silent'
+  | 'target-waiting'
+  | 'target-lost-it'
+  | 'taken-back';
+
+/**
+ * A stopped daemon that a node keeps after it has handed it over. See
+ * {@link DaemonRuntime.frozenDaemons}.
+ */
+export interface FrozenDaemon {
+  readonly originHash: bigint;
+  /** The node that has the daemon now, if it still exists. */
+  readonly otherNode: bigint;
+  readonly reason: FrozenReason;
+  /** Since how long. It is dropped after an hour. */
+  readonly ageMs: number;
 }
 
 /**
@@ -1232,6 +1260,34 @@ export class DaemonRuntime {
       );
     } catch (e) {
       toDaemonError(e);
+    }
+  }
+
+  /**
+   * The daemons that this node keeps frozen: handed over, and not known to be
+   * live on their target. Empty unless something is wrong.
+   *
+   * One whose target says that it does not have the daemon goes on here by
+   * itself. If the target is silent, that proves nothing, and the copy stays
+   * frozen for an hour. See {@link bringBack}.
+   */
+  frozenDaemons(): FrozenDaemon[] {
+    return this.inner.frozenDaemons() as FrozenDaemon[];
+  }
+
+  /**
+   * Have a frozen daemon go on here, because its target is gone for good. It is
+   * as it was at the cutover, without what the target accepted later.
+   *
+   * Resolves to `false` if the target still answers: it then has to drop its
+   * copy first, and the daemon goes on by itself. Only call this if the target
+   * is down and stays down, as it can start a second copy.
+   */
+  async bringBack(originHash: bigint): Promise<boolean> {
+    try {
+      return await this.inner.bringBack(originHash);
+    } catch (e) {
+      return toDaemonError(e);
     }
   }
 
