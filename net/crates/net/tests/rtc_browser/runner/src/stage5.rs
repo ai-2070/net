@@ -39,6 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 use net::adapter::net::behavior::capability::{CapabilityFilter, CapabilityRequirement};
 use net::adapter::net::cortex::{
     EventMeta, RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload, RpcStatus,
+    MAX_RPC_BODY_LEN,
 };
 use net::adapter::net::{MeshNode, Reliability, StreamConfig, StreamError, MAX_EVENT_SIZE};
 // `poll_shard` — the anchor's own application queue, which is where
@@ -174,7 +175,7 @@ const ABI_RELIABLE_EVENTS: usize = 40;
 const ABI_RELIABLE_DROP_EVERY: u64 = 5;
 const ABI_RELIABLE_REORDER_EVERY: u64 = 3;
 
-/// The three sizes the large-message witness uses, and why each is
+/// The sizes the large-message witness uses, and why each is
 /// the size it is.
 ///
 /// `MAX_EVENT_SIZE` is 8 104 B (`MAX_PAYLOAD_SIZE` minus the event
@@ -195,19 +196,19 @@ const ABI_RELIABLE_REORDER_EVERY: u64 = 3;
 /// asserted there: native → leaf is witness 15, leaf → native is
 /// witness 16.
 const ABI_CEILING_SIZE: usize = 7_800;
-/// Past 64 832 B, where the leaf attempts nothing and returns a
-/// typed `LeafError::Wire` naming streams (`frame::split_payload`,
-/// and the ceiling `ABI_LEAF_FRAG_CEILING` derives below). The
-/// witness asserts the refusal is typed and that nothing truncated
-/// reaches the far side — which is the contract, where "96 KiB
-/// works" is not.
-const ABI_OVER_LIMIT_SIZE: usize = 96 * 1024;
+/// A call past the 64 832 B that one leaf fragment group holds. nRPC cuts
+/// such a request into pieces of its own, and the reply likewise
+/// (`net_wire::rpc_fragment`), so it crosses whole both ways.
+const ABI_LARGE_CALL_SIZE: usize = 96 * 1024;
+/// One byte past what nRPC carries. The leaf refuses it before anything
+/// leaves: the witness asserts that the refusal names the limit and that
+/// the far side gets nothing.
+const ABI_OVER_LIMIT_SIZE: usize = MAX_RPC_BODY_LEN + 1;
 /// The leaf's fragmentation ceiling, DERIVED rather than restated:
 /// `net_leaf::frame::MAX_FRAGMENTED_PAYLOAD` is `MAX_FRAGMENT_PAYLOAD`
 /// (= `MAX_EVENT_SIZE`) times `MAX_FRAGMENTS`. The runner does not
 /// depend on the leaf crate, so the eight is the one number written
-/// here; if either factor moves, this moves with it and leg 2's
-/// classifier below follows.
+/// here; if either factor moves, this moves with it.
 const ABI_LEAF_MAX_FRAGMENTS: usize = 8;
 const ABI_LEAF_FRAG_CEILING: usize = MAX_EVENT_SIZE * ABI_LEAF_MAX_FRAGMENTS;
 /// Native → leaf on a stream, over `MAX_EVENT_SIZE` and under the
@@ -2463,28 +2464,18 @@ pub async fn run(cx: Cx<'_>, ledger: &mut Ledger) -> Result<(), String> {
 
         // ---- large messages, both directions ---------------------
         //
-        // WHAT THIS MEASURES, AND WHY IT IS NOT "96 KiB WORKS".
+        // Calls and streams have different limits. nRPC cuts a request or a
+        // reply of up to `MAX_RPC_BODY_LEN` into pieces and puts it
+        // together again; a raw stream carries one event, or a fragment
+        // group where the peer has announced that it reassembles. The
+        // five legs are the contracts:
         //
-        // §9.2 of the report states the payload-size interoperability
-        // this stage has and the two it does NOT: no native node
-        // reassembles leaf fragments, so a leaf → native payload
-        // above `MAX_EVENT_SIZE` (8 104 B) arrives as N partial
-        // events and is not put back together; and above 64 832 B
-        // the leaf does not even attempt it, returning a typed
-        // `LeafError::Wire` that names streams as the way out —
-        // never a truncation and never a silent drop.
-        //
-        // A witness that asserted a 96 KiB `call()` round trip would
-        // therefore be asserting a property the stage explicitly
-        // disclaims — measuring the wrong layer, and failing for a
-        // reason that is documentation rather than defect. So the
-        // four legs here are the four things that ARE contracts:
-        //
-        //   1. at the ceiling, the round trip is byte-exact in both
+        //   1. within one event, the round trip is byte-exact in both
         //      directions through the public `call()`;
-        //   2. past the hard limit, the refusal is TYPED and the
-        //      anchor's handler is never entered — no truncation,
-        //      no partial delivery, no silence;
+        //   2. so is one larger than a leaf fragment group; and past
+        //      nRPC's limit the refusal is TYPED and the anchor's
+        //      handler is never entered — no truncation, no partial
+        //      delivery, no silence;
         //   3. native → leaf on a stream AT the ceiling, byte-exact
         //      on both of the package's consumers;
         //   4. native → leaf on a stream ABOVE `MAX_EVENT_SIZE`, the
@@ -2532,10 +2523,42 @@ pub async fn run(cx: Cx<'_>, ledger: &mut Ledger) -> Result<(), String> {
         let request_up = got_request == Some(want_request) && handler_got_ceiling;
         let reply_down = got_reply == Some(want_reply);
 
-        // Leg 2: past the hard limit. A TYPED refusal, and the
-        // handler must not have run — a truncated body reaching it
-        // is the outcome §9.2 says can never happen, and it would
-        // show up here as an extra echo-log entry.
+        // Leg 2a: larger than a leaf fragment group, whole both ways.
+        echo_log.lock().expect("echo log").clear();
+        let large_seed = 0x4600 ^ (rand_u64() & 0xFFFF);
+        let large_body = gen_bytes(large_seed, ABI_LARGE_CALL_SIZE);
+        let large_echo = [b"echo:".as_slice(), &large_body].concat();
+        let large_call = script
+            .run(
+                "a",
+                Step5::CallSized {
+                    id: 0,
+                    session: "main".into(),
+                    service: ECHO_SERVICE.into(),
+                    seed: large_seed,
+                    size: ABI_LARGE_CALL_SIZE,
+                    timeout_ms: 60_000,
+                },
+            )
+            .await;
+        let large_reply = large_call
+            .stats
+            .as_ref()
+            .and_then(|s| s.get("reply"))
+            .and_then(|v| serde_json::from_value::<Mark>(v.clone()).ok());
+        // Exactly one entry, so that a body delivered in parts fails.
+        let large_marks: Vec<Mark> = echo_log
+            .lock()
+            .expect("echo log")
+            .iter()
+            .map(|b| Mark::of(b))
+            .collect();
+        let large_call_whole = large_call.ok
+            && large_marks == [Mark::of(&large_body)]
+            && large_reply == Some(Mark::of(&large_echo));
+
+        // Leg 2b: past nRPC's limit. The refusal is the leaf's own, made
+        // when it encodes the request, so the handler must not have run.
         echo_log.lock().expect("echo log").clear();
         let over_seed = 0x4800 ^ (rand_u64() & 0xFFFF);
         let oversized = script
@@ -2557,43 +2580,14 @@ pub async fn run(cx: Cx<'_>, ledger: &mut Ledger) -> Result<(), String> {
         // truncated would have arrived by now.
         tokio::time::sleep(Duration::from_secs(2)).await;
         let handler_untouched = echo_log.lock().expect("echo log").is_empty();
-        // The EXACT refusal, not "some error happened".
-        //
-        // `!over_kind.is_empty()` was satisfied by ANY failure that
-        // reached the page before dispatch — a deadline, a session
-        // replacement, a leader loss — and every one of those also
-        // leaves the handler untouched, so this leg could stay green
-        // while the over-cap refusal it names had stopped happening
-        // altogether. The no-delivery half was never the weak half;
-        // the classifier was.
-        //
-        // The leaf-side identity of this refusal is
-        // `LeafError::Wire` (kind `"wire"`, the browser package's
-        // `WireError`) raised by `frame::split_payload`, whose text
-        // names the framed length and the fragmentation ceiling.
-        // Note it is NOT the `EventTooLarge` kind: that is the
-        // NATIVE sender's `StreamError` variant, measured against
-        // `MAX_EVENT_SIZE`, and leg 3b below requires it by value.
-        // The leaf refuses EARLIER and for a different reason — at
-        // `ABI_LEAF_FRAG_CEILING`, past which it will not even
-        // attempt the eight-fragment split — so there is no
-        // `EventTooLarge` kind on the leaf boundary to require here.
-        // Requiring the ceiling clause is the equivalent exactness.
-        //
-        // The named byte count must also be OUR payload's: a
-        // refusal about some smaller body would name a smaller
-        // number, and the framed length is the request body plus its
-        // nRPC framing, hence `>=` rather than `==` (pinning the
-        // framing overhead would make this leg fail on an unrelated
-        // header change).
-        let over_named_bytes = refused_payload_bytes(&over_message);
+        // The EXACT refusal, not "some error happened": a deadline, a
+        // session replacement or a leader loss would also leave the
+        // handler untouched. It names our size and the limit.
         let refused_typed = !oversized.ok
-            && over_kind == "wire"
+            && over_kind == "rpc-malformed"
             && over_message.contains(&format!(
-                "exceeds the {ABI_LEAF_FRAG_CEILING}-byte fragmentation ceiling"
+                "body is {ABI_OVER_LIMIT_SIZE} bytes, over the {MAX_RPC_BODY_LEN}-byte wire limit"
             ))
-            && over_message.contains("use a stream")
-            && over_named_bytes.is_some_and(|n| n >= ABI_OVER_LIMIT_SIZE)
             && handler_untouched;
 
         // Leg 3a, GATED: native → leaf on a stream at the same
@@ -2821,6 +2815,7 @@ pub async fn run(cx: Cx<'_>, ledger: &mut Ledger) -> Result<(), String> {
             sized.ok
                 && request_up
                 && reply_down
+                && large_call_whole
                 && refused_typed
                 && stream_down
                 && over_cap_refused,
@@ -2829,8 +2824,8 @@ pub async fn run(cx: Cx<'_>, ledger: &mut Ledger) -> Result<(), String> {
                  the interoperability contract as RULED in round 5 (§14.4, owner \
                  2026-09-16), which is no longer §9.2's. (The contract: a native node \
                  REASSEMBLES leaf fragment groups, so leaf → native above MAX_EVENT_SIZE = \
-                 {MAX_EVENT_SIZE} B is put back together, and above 64 832 B the leaf \
-                 attempts nothing and returns a typed `LeafError::Wire` naming streams; \
+                 {MAX_EVENT_SIZE} B is put back together, and nRPC carries a call of up to \
+                 {MAX_RPC_BODY_LEN} B in pieces of its own; on a raw stream, \
                  native → leaf, the native sender FRAGMENTS above the same \
                  {MAX_EVENT_SIZE} B for a peer that HAS ADVERTISED \
                  `net.stream.fragment_reassembly@1`, and refuses typed for one that has \
@@ -2845,24 +2840,15 @@ pub async fn run(cx: Cx<'_>, ledger: &mut Ledger) -> Result<(), String> {
                  synthesised round trip cannot pass this. DOWN the same way: the echo \
                  service answers `echo:` + that body, {} B, and the page received \
                  {got_reply:?} against the expected {want_reply:?}={reply_down}. \
-                 LEG 2, PAST THE HARD LIMIT: `call(<{ABI_OVER_LIMIT_SIZE} B>)` was refused \
-                 with kind={over_kind:?} Display={over_message:?}, naming \
-                 {over_named_bytes:?} framed bytes, and the anchor's handler was entered \
-                 ZERO times afterwards={handler_untouched} (refused_typed={refused_typed}). \
-                 The classifier is EXACT, not `some error`: kind must be `\"wire\"` — the \
-                 leaf's `LeafError::Wire` from `frame::split_payload`, not the native \
-                 sender's `EventTooLarge`; leg 3b no longer produces that refusal at all \
-                 since the sender fragments for this leaf, and it is precisely because \
-                 these are two DIFFERENT limits that this leg still has one to hit — \
-                 the text must name the {ABI_LEAF_FRAG_CEILING}-byte \
-                 fragmentation ceiling ({ABI_LEAF_MAX_FRAGMENTS} fragments of \
-                 {MAX_EVENT_SIZE}) and the stream it points at, and the byte count it \
-                 names must be at least the {ABI_OVER_LIMIT_SIZE} B we sent. It used to \
-                 accept ANY nonempty kind, which a deadline, a session replacement or a \
-                 leader loss would each have satisfied while also leaving the handler \
-                 untouched — a green leg with the refusal gone. A silent drop, a \
-                 truncation, a partial body dispatched to the handler, or a refusal for \
-                 the wrong reason each fail this leg. \
+                 LEG 2a, LARGER THAN A LEAF FRAGMENT GROUP: `call(<{ABI_LARGE_CALL_SIZE} B>)` \
+                 crossed whole both ways={large_call_whole} (the page reported ok={}, reply \
+                 {large_reply:?}; the anchor's handler recorded {large_marks:?}, which must be \
+                 exactly the one body that was sent). \
+                 LEG 2b, PAST nRPC's LIMIT: `call(<{ABI_OVER_LIMIT_SIZE} B>)` was refused \
+                 with kind={over_kind:?} Display={over_message:?}, and the anchor's handler \
+                 was entered ZERO times afterwards={handler_untouched} \
+                 (refused_typed={refused_typed}). The refusal must be the leaf's own and name \
+                 both sizes; a deadline or a lost session does not pass. \
                  LEG 3a, GATED, NATIVE → LEAF ON A STREAM at the same ceiling \
                  ({ABI_CEILING_SIZE} B), so `both directions` covers the stream API and \
                  not only nRPC. Both stream legs ride a stream of their OWN \
@@ -2922,6 +2908,7 @@ pub async fn run(cx: Cx<'_>, ledger: &mut Ledger) -> Result<(), String> {
                     .map(|e| format!("; error: {e}"))
                     .unwrap_or_default(),
                 ceiling_reply.len(),
+                large_call.ok,
                 peer_state(cx.anchor, node_id),
             ),
         );
@@ -5301,8 +5288,9 @@ pub async fn run(cx: Cx<'_>, ledger: &mut Ledger) -> Result<(), String> {
                 // never a substring. The Display states the
                 // observation, not a cause (dual-stack plan, slice 3).
                 let typed = kind == "udp-blocked"
-                    && message
-                        .starts_with("rtc: no UDP response from the anchor's advertised endpoints:")
+                    && message.starts_with(
+                        "rtc: no UDP response from the anchor's advertised endpoints:",
+                    )
                     && !blocked.test_error.unwrap_or(false);
                 let prompt = elapsed.is_finite() && elapsed < 45_000.0;
                 // The control: with the profile gone the same connect
@@ -5766,25 +5754,6 @@ fn piece_offset(payload: &[u8], event: &[u8]) -> Option<usize> {
         .find(|&off| {
             payload.len() - off >= event.len() && &payload[off..off + event.len()] == event
         })
-}
-
-/// The byte count a leaf over-cap refusal names, read out of its
-/// `Display` text: `"wire: payload of <N> bytes exceeds the …"`.
-///
-/// `None` when the message is not that refusal at all, which is
-/// exactly the discrimination leg 2 of the large-message witness
-/// needs: a deadline or session error carries no such number, so it
-/// cannot satisfy the predicate by accident. Split-based rather than
-/// prefix-based so the `wire: ` the browser package prepends does
-/// not have to be spelled here twice.
-fn refused_payload_bytes(message: &str) -> Option<usize> {
-    message
-        .split("payload of ")
-        .nth(1)?
-        .split(" bytes")
-        .next()?
-        .parse()
-        .ok()
 }
 
 /// A `stats` field read as a string, for the ledger text.
