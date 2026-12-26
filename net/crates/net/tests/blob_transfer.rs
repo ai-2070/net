@@ -567,9 +567,12 @@ async fn a_step_in_the_delay_is_not_taken_for_loss() {
 
 /// The window of a transfer's stream grows while it is what holds the holder
 /// back, once the requester has said that it makes room for that.
+///
+/// The blob is small, so that no burst of it is larger than the 208 KiB of
+/// buffer that Linux allows a socket by default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chunk_fetch_outgrows_the_default_window_on_a_slow_link() {
-    let (node_a, node_b) = slow_pair(&Arc::new(AtomicU64::new(10))).await;
+    let (node_a, node_b) = slow_pair(&Arc::new(AtomicU64::new(30))).await;
     let a_id = node_a.node_id();
 
     let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
@@ -589,11 +592,11 @@ async fn a_chunk_fetch_outgrows_the_default_window_on_a_slow_link() {
     for n in 0..5 {
         round_trip = round_trip.min(fetch(vec![n; 100]).await);
     }
-    let elapsed = fetch(payload(1024 * 1024)).await;
-    // 17 windows of 64 KiB, or 5 that double each time.
+    let elapsed = fetch(payload(320 * 1024)).await;
+    // 5 windows of 64 KiB, or 3 that double each time, and the timers of each.
     let round_trips = elapsed.as_secs_f64() / round_trip.as_secs_f64();
     assert!(
-        round_trips < 11.0,
+        round_trips < 5.0,
         "{round_trips:.1} round trips of {round_trip:?}"
     );
 }
