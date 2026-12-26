@@ -1849,6 +1849,43 @@ fn a_removal_remembered_past_the_cap_yields_to_a_newer_record_and_expires() {
     assert_eq!(rx.streams().count(), 0, "nothing is left of the stream");
 }
 
+/// A refresh extends a removal remembered past the cap, like any tombstone:
+/// an older record that arrives after the first expiry does not bring the
+/// entry back either.
+#[test]
+fn a_refresh_extends_a_removal_remembered_past_the_cap() {
+    let profile = ReceiverProfile {
+        max_entries_per_stream: 1,
+        ..ReceiverProfile::NATIVE
+    };
+    let mut rx = CapPartReceiver::new(profile);
+    let c = body("c", 30);
+    let (has_a, has_c, gone) = (
+        [EntryRecord::upsert(EntryKind::TOOL, "a", &c)],
+        [EntryRecord::upsert(EntryKind::TOOL, "c", &c)],
+        [EntryRecord::tombstone(EntryKind::TOOL, "c")],
+    );
+    for (revision, records) in [(0, &has_a), (2, &gone)] {
+        for part in emit(ERA, revision, records, EXPIRY) {
+            assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+        }
+    }
+    let part = refresh(ERA, 2, 1, EXPIRY + 600);
+    assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+    // Revision 3 removes `a`, which makes room, and the first expiry passes.
+    let gone = [EntryRecord::tombstone(EntryKind::TOOL, "a")];
+    for part in emit(ERA, 3, &gone, EXPIRY) {
+        assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+    }
+    let past = later(now(), u64::from(EXPIRY) * 1_000 - now().unix_ms + 1_000);
+    rx.tick(past);
+    assert!(held_ids(&rx).is_empty());
+    for part in emit(ERA, 1, &has_c, EXPIRY + 600) {
+        assert_eq!(deliver(&mut rx, &part, past), PartVerdict::Accepted);
+    }
+    assert!(held_ids(&rx).is_empty(), "revision 2 removed it");
+}
+
 /// What is remembered is bounded: past the cap a removal is not, and the
 /// stream says that it may be wrong instead.
 #[test]

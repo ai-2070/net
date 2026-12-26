@@ -47,17 +47,32 @@
 //!   until a newer record of the key is held, or its era is swept or it
 //!   expires. The native profile sets the core store's per-origin budgets.
 
+// Verus reads `.map(|x| *x)` and does not read `.copied()`.
+#![allow(clippy::map_clone)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 use super::{
     EntryKey, EntryKind, EntryRecord, Part, PartPayload, PartRange, RevisionId, SliceFraming, Want,
     MAX_WANT_PARTS, MAX_WANT_RANGES,
 };
 
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. What they say and how to check them is in
+// `../../proof/README.md`.
+#[cfg(verus_only)]
+include!("../../proof/src/invariant.rs");
+#[cfg(verus_only)]
+#[path = "../../proof/src/fencing.rs"]
+mod fencing;
+
 /// The local budgets of one receiver (rule 7, decision 9). Compile-time
 /// constants per profile; a receiver is built with one.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReceiverProfile {
     /// Concurrent partial (multi-part) entries one delivering peer may
@@ -113,6 +128,7 @@ const PARTS_PER_STREAM: usize = 32_768;
 /// day covers any re-announce interval up to 12 hours.
 const MAX_TTL_SECS: u32 = 86_400;
 
+#[cfg_attr(verus_only, verus_verify)]
 impl ReceiverProfile {
     /// A native node: 16 partials per peer, 1 MiB entries, a 5 s window.
     /// Per stream, the core's per-origin entry store budgets
@@ -121,6 +137,7 @@ impl ReceiverProfile {
     /// `meta` costing a tag, with as many again for `meta` entries and
     /// tombstones). At most 2^20 streams: the capability fold's operating
     /// point is a million publishers (`CAPABILITY_FOLD_SCALE_PLAN.md`).
+    #[cfg_attr(verus_only, verifier::external)]
     pub const NATIVE: Self = Self {
         max_partials_per_peer: 16,
         max_entry_bytes: 1024 * 1024,
@@ -138,6 +155,7 @@ impl ReceiverProfile {
     /// origin at most 8,192 entries (`MAX_CAPABILITY_TAGS`: every entry
     /// but a `meta` costs a tag) and 8 MiB of bodies (the native
     /// per-origin body budget); 1,024 streams (the leaf's `MAX_ORIGINS`).
+    #[cfg_attr(verus_only, verifier::external)]
     pub const BROWSER: Self = Self {
         max_partials_per_peer: 8,
         max_entry_bytes: 256 * 1024,
@@ -156,6 +174,7 @@ impl ReceiverProfile {
     /// at most 32 entries and 16 KiB of bodies, so an anchor's `node`
     /// entry (always first in an era) lands and a large tool set does
     /// not take the heap; 4 streams (the leaf's `MAX_ORIGINS`).
+    #[cfg_attr(verus_only, verifier::external)]
     pub const EMBEDDED: Self = Self {
         max_partials_per_peer: 4,
         max_entry_bytes: 16 * 1024,
@@ -171,6 +190,7 @@ impl ReceiverProfile {
 
     /// `expiry` (unix seconds) held to at most
     /// [`Self::max_ttl_secs`] from `now`.
+    #[cfg_attr(verus_only, verus_spec())]
     pub fn clamp_expiry(&self, expiry: u32, now: Now) -> u32 {
         let latest = now
             .unix_secs()
@@ -182,6 +202,7 @@ impl ReceiverProfile {
 
 /// The time, passed in. `mono_ms` is a monotonic clock (windows);
 /// `unix_ms` is wall-clock time (part expiries, era skew).
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Now {
     /// Monotonic milliseconds, from any fixed origin.
@@ -190,7 +211,9 @@ pub struct Now {
     pub unix_ms: u64,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Now {
+    #[cfg_attr(verus_only, verus_spec(s => ensures s == self.secs()))]
     fn unix_secs(self) -> u64 {
         self.unix_ms / 1000
     }
@@ -199,14 +222,18 @@ impl Now {
 /// The kinds a receiver keeps. Entries of other kinds are skipped
 /// silently (rule 7), multi-part ones without being buffered past their
 /// first slice.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KindInterest([u64; 4]);
 
+#[cfg_attr(verus_only, verus_verify)]
 impl KindInterest {
     /// Every kind, known or not.
+    #[cfg_attr(verus_only, verifier::external)]
     pub const ALL: Self = Self([u64::MAX; 4]);
 
     /// Only `kinds`.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn only(kinds: &[EntryKind]) -> Self {
         let mut mask = [0u64; 4];
         for kind in kinds {
@@ -216,18 +243,22 @@ impl KindInterest {
     }
 
     /// Whether `kind` is kept.
+    #[cfg_attr(verus_only, verus_spec())]
     pub fn contains(&self, kind: EntryKind) -> bool {
         self.0[usize::from(kind.0 / 64)] & (1 << (kind.0 % 64)) != 0
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Default for KindInterest {
+    #[cfg_attr(verus_only, verifier::external_body)]
     fn default() -> Self {
         Self::ALL
     }
 }
 
 /// One announce stream: an origin (its node id) and a scope.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StreamId {
     /// The origin's node id.
@@ -237,6 +268,7 @@ pub struct StreamId {
 }
 
 /// A materialized entry.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// Its kind.
@@ -255,6 +287,7 @@ pub struct Entry {
 }
 
 /// Why an entry left.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalReason {
     /// A tombstone record removed it.
@@ -275,6 +308,7 @@ pub enum RemovalReason {
 }
 
 /// What the receiver tells its caller, in order.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReceiverEvent {
     /// An entry landed or changed. Each is one whole fact: a multi-part
@@ -314,6 +348,7 @@ pub enum ReceiverEvent {
 }
 
 /// What became of one part.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartVerdict {
     /// Taken in: its records applied (or were older than what is held,
@@ -337,6 +372,7 @@ pub enum PartVerdict {
 }
 
 /// Counters, all monotonic.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReceiverCounters {
     /// Parts taken in.
@@ -382,6 +418,7 @@ pub struct ReceiverCounters {
 /// is a pause in its flow, not its pace: [`MissingRevision::overdue`]
 /// times the flow on the shorter gaps. The repair clients' shortest
 /// quiet period (§7).
+#[cfg_attr(verus_only, verus_verify)]
 pub const FLOW_PAUSE_MS: u64 = 500;
 
 /// One revision whose parts are not all present.
@@ -463,6 +500,7 @@ impl MissingRevision {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Debug)]
 struct Bitmap {
     part_count: u16,
@@ -475,9 +513,11 @@ struct Bitmap {
     highest_arrived: Option<u16>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl Bitmap {
+    #[cfg_attr(verus_only, verus_spec(b => ensures b.wf(), b.part_count == part_count, b.have == 0))]
     fn new(part_count: u16) -> Self {
-        Self {
+        let bitmap = Self {
             part_count,
             bits: vec![0; usize::from(part_count).div_ceil(64)],
             have: 0,
@@ -486,17 +526,34 @@ impl Bitmap {
             flowing_ms: 0,
             arrivals: 0,
             highest_arrived: None,
-        }
+        };
+        #[cfg(verus_only)]
+        proof! { zeros_none(bitmap.bits@, part_count as nat); }
+        bitmap
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.wf(), part < self.part_count,
+        ensures r == bit(self.bits@, part as int),
+    ))]
     fn get(&self, part: u16) -> bool {
         let i = usize::from(part);
         self.bits[i / 64] & (1 << (i % 64)) != 0
     }
 
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(), part < old(self).part_count,
+        ensures final(self).wf(), *final(self) == (Bitmap { bits: final(self).bits, have: final(self).have, ..*old(self) }),
+    ))]
     fn set(&mut self, part: u16) {
         let i = usize::from(part);
         if self.bits[i / 64] & (1 << (i % 64)) == 0 {
+            #[cfg(verus_only)]
+            proof! {
+                let new = self.bits@.update(i as int / 64, self.bits@[i as int / 64] | (1u64 << ((i % 64) as u64)));
+                bit_written(self.bits@, new, i as int, true);
+                count_add(bits_of(self.bits@), bits_of(new), self.part_count as nat, i as int);
+            }
             self.bits[i / 64] |= 1 << (i % 64);
             self.have += 1;
         }
@@ -504,6 +561,10 @@ impl Bitmap {
 
     /// Part `part` arrived at `now_ms`: held, and counted in the
     /// revision's flow (a part already held only moves the last arrival).
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(), part < old(self).part_count,
+        ensures final(self).wf(), final(self).part_count == old(self).part_count,
+    ))]
     fn arrive(&mut self, part: u16, now_ms: u64) {
         let had = self.have;
         self.set(part);
@@ -520,20 +581,33 @@ impl Bitmap {
         self.last_arrival_ms = Some(now_ms);
     }
 
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(), part < old(self).part_count,
+        ensures final(self).wf(), final(self).part_count == old(self).part_count, final(self).full() ==> old(self).full(),
+    ))]
     fn clear(&mut self, part: u16) {
         let i = usize::from(part);
         if self.bits[i / 64] & (1 << (i % 64)) != 0 {
+            #[cfg(verus_only)]
+            proof! {
+                count_le(bits_of(self.bits@), self.part_count as nat);
+                let new = self.bits@.update(i as int / 64, self.bits@[i as int / 64] & !(1u64 << ((i % 64) as u64)));
+                bit_written(self.bits@, new, i as int, false);
+                count_add(bits_of(new), bits_of(self.bits@), self.part_count as nat, i as int);
+            }
             self.bits[i / 64] &= !(1 << (i % 64));
             self.have -= 1;
         }
     }
 
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.full()))]
     fn is_full(&self) -> bool {
         self.have == u32::from(self.part_count)
     }
 
     /// The runs of missing parts, ascending. Whole words that are all
     /// held or all missing are stepped over at once.
+    #[cfg_attr(verus_only, verifier::external)]
     fn missing_ranges(&self) -> Vec<PartRange> {
         let count = u32::from(self.part_count);
         let mut ranges = Vec::new();
@@ -564,6 +638,7 @@ impl Bitmap {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug)]
 struct Tombstone {
     era: u64,
@@ -571,6 +646,21 @@ struct Tombstone {
     expiry: u32,
 }
 
+/// Whether `known` has `key` at `version` or later.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires hash_map_inv(known),
+    ensures r == (known@.contains_key(*key) && !newer(version, (known@[*key].era, known@[*key].revision))),
+))]
+fn knows(known: &HashMap<EntryKey, Tombstone>, key: &EntryKey, version: (u64, u32)) -> bool {
+    #[cfg(verus_only)]
+    proof! { broadcast use all_keys; }
+    known.get(key).is_some_and(
+        #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == !newer(version, (t.era, t.revision))))]
+        |t: &Tombstone| (t.era, t.revision) >= version,
+    )
+}
+
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug)]
 struct StreamState {
     era: u64,
@@ -618,8 +708,25 @@ struct StreamState {
 /// one that does, then the least recently touched first.
 type Rank = (bool, u64);
 
+/// Count one more. A `u64` that goes up by one at a time does not overflow.
+#[cfg_attr(verus_only, verus_spec(ensures true))]
+#[cfg_attr(verus_only, verifier::external_body)]
+fn bump(counter: &mut u64) {
+    *counter += 1;
+}
+
+#[cfg_attr(verus_only, verus_verify)]
 impl StreamState {
+    #[cfg_attr(verus_only, verus_spec(s =>
+        ensures
+            s.era == era, s.maps_ok(), s.revisions_ok(*profile), s.eras_ok(), s.settled(), !s.swept, s.era_seen_until == 0,
+            s.revisions@ == Map::<u32, Bitmap>::empty(), s.entries@ == Map::<EntryKey, Entry>::empty(), s.held_bytes == 0,
+            s.tombstones@ == Map::<EntryKey, Tombstone>::empty(), s.refused@ == Map::<EntryKey, Tombstone>::empty(),
+            s.removed_unheld@ == Map::<EntryKey, Tombstone>::empty(),
+    ))]
     fn new(era: u64, now: Now, profile: &ReceiverProfile) -> Self {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         Self {
             era,
             era_from_future: era > now.unix_ms.saturating_add(profile.future_skew_ms),
@@ -642,17 +749,45 @@ impl StreamState {
 
     /// Whether nothing of the current era is held any more: every entry,
     /// tombstone and part of it has expired.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.maps_ok(),
+        ensures r == self.has_lapsed(now.secs()),
+    ))]
     fn lapsed(&self, now: Now) -> bool {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let secs = now.unix_secs();
+        let (mut entries, mut tombstones) = (self.entries.values(), self.tombstones.values());
+        #[cfg(verus_only)]
+        proof! {
+            values_refs(self.entries@, IteratorSpec::remaining(&entries));
+            values_refs(self.tombstones@, IteratorSpec::remaining(&tombstones));
+        }
         u64::from(self.era_seen_until) <= secs
-            && self.entries.values().all(|e| u64::from(e.expiry) <= secs)
-            && self
-                .tombstones
-                .values()
-                .all(|t| u64::from(t.expiry) <= secs)
+            && entries.all(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (e.expiry <= secs)))]
+                |e: &Entry| u64::from(e.expiry) <= secs,
+            )
+            && tombstones.all(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (t.expiry <= secs)))]
+                |t: &Tombstone| u64::from(t.expiry) <= secs,
+            )
     }
 
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).maps_ok(), old(self).held_bytes == total(old(self).entries@), old(self).held_bytes + len(entry) <= usize::MAX,
+        ensures
+            *final(self) == (StreamState { entries: final(self).entries, held_bytes: final(self).held_bytes, ..*old(self) }),
+            final(self).maps_ok(), final(self).entries@ == old(self).entries@.insert(key, entry), final(self).held_bytes == total(final(self).entries@),
+            final(self).held_bytes == old(self).held_bytes + len(entry) - (if old(self).entries@.contains_key(key) { len(old(self).entries@[key]) } else { 0 }),
+    ))]
     fn insert_entry(&mut self, key: EntryKey, entry: Entry) -> bool {
+        #[cfg(verus_only)]
+        proof! {
+            broadcast use all_keys;
+            total_insert(self.entries@, key, entry); total_nonneg(self.entries@); total_nonneg(self.entries@.remove(key));
+            if self.entries@.contains_key(key) { total_remove(self.entries@, key); }
+        }
         self.held_bytes += entry.body.len();
         match self.entries.insert(key, entry) {
             Some(old) => {
@@ -663,7 +798,20 @@ impl StreamState {
         }
     }
 
+    #[cfg_attr(verus_only, verus_spec(gone =>
+        requires old(self).maps_ok(), old(self).held_bytes == total(old(self).entries@),
+        ensures
+            *final(self) == (StreamState { entries: final(self).entries, held_bytes: final(self).held_bytes, ..*old(self) }),
+            final(self).maps_ok(), final(self).entries@ == old(self).entries@.remove(*key), final(self).held_bytes == total(final(self).entries@),
+            final(self).held_bytes <= old(self).held_bytes, gone is Some <==> old(self).entries@.contains_key(*key),
+    ))]
     fn remove_entry(&mut self, key: &EntryKey) -> Option<Entry> {
+        #[cfg(verus_only)]
+        proof! {
+            broadcast use all_keys;
+            total_nonneg(self.entries@.remove(*key));
+            if self.entries@.contains_key(*key) { total_remove(self.entries@, *key); } else { assert(self.entries@.remove(*key) =~= self.entries@); }
+        }
         let old = self.entries.remove(key)?;
         self.held_bytes -= old.body.len();
         Some(old)
@@ -671,30 +819,73 @@ impl StreamState {
 
     /// Whether a record of `key` at `version` is no news: a tombstone,
     /// entry, refusal or removal at that version or later is held.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.maps_ok(),
+        ensures r == self.stale(*key, version),
+    ))]
     fn is_stale(&self, key: &EntryKey, version: (u64, u32)) -> bool {
-        let at_or_after = |t: &Tombstone| (t.era, t.revision) >= version;
-        self.tombstones.get(key).is_some_and(at_or_after)
-            || self.refused.get(key).is_some_and(at_or_after)
-            || self.removed_unheld.get(key).is_some_and(at_or_after)
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
+        knows(&self.tombstones, key, version)
+            || knows(&self.refused, key, version)
+            || knows(&self.removed_unheld, key, version)
             || self
                 .entries
                 .get(key)
-                .is_some_and(|e| (e.era, e.revision) >= version)
+                .is_some_and(
+                    #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == !newer(version, (e.era, e.revision))))]
+                    |e: &Entry| (e.era, e.revision) >= version,
+                )
     }
 
     /// Whether one more refusal or removal of a key can be remembered.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.maps_ok(), self.refused@.len() + self.removed_unheld@.len() <= profile.max_entries_per_stream,
+        ensures r == (self.refused@.len() + self.removed_unheld@.len() < profile.max_entries_per_stream),
+    ))]
     fn may_remember(&self, profile: &ReceiverProfile) -> bool {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         self.refused.len() + self.removed_unheld.len() < profile.max_entries_per_stream
     }
 
+    /// A refresh of `(era, revision)`: every entry of that era up to that
+    /// revision, and what is remembered of others, is held until `expiry`. A
+    /// refusal is extended like the entry it stands for: the origin still
+    /// asserts it.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).maps_ok(),
+        ensures final(self).refreshed(*old(self), (era, revision), expiry),
+    ))]
+    #[cfg_attr(verus_only, verifier::external_body)]
+    fn extend(&mut self, era: u64, revision: u32, expiry: u32) {
+        for entry in self.entries.values_mut() {
+            if entry.era == era && entry.revision <= revision {
+                entry.expiry = entry.expiry.max(expiry);
+            }
+        }
+        for tombstone in self
+            .tombstones
+            .values_mut()
+            .chain(self.refused.values_mut())
+            .chain(self.removed_unheld.values_mut())
+        {
+            if tombstone.era == era && tombstone.revision <= revision {
+                tombstone.expiry = tombstone.expiry.max(expiry);
+            }
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec())]
     fn compute_complete(&self) -> bool {
         self.refused.is_empty()
             && self.refused_overflow.is_none()
             && (0..=self.highest_revision)
-                .all(|r| self.revisions.get(&r).is_some_and(Bitmap::is_full))
+                .all(|r: u32| self.revisions.get(&r).is_some_and(Bitmap::is_full))
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PartialId {
     stream: StreamId,
@@ -703,6 +894,7 @@ struct PartialId {
     revision: u32,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug)]
 struct Partial {
     owner: u64,
@@ -717,6 +909,7 @@ struct Partial {
 
 /// The receiver: every announce stream this node hears, and the partial
 /// multi-part entries in flight from every peer. See the module docs.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug)]
 pub struct CapPartReceiver {
     profile: ReceiverProfile,
@@ -737,12 +930,19 @@ pub struct CapPartReceiver {
     swept_secs: Option<u64>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl CapPartReceiver {
     /// A receiver under `profile`, keeping every kind.
+    #[cfg_attr(verus_only, verus_spec(rx =>
+        requires profile.fits_usize(),
+        ensures rx.wf(),
+    ))]
     pub fn new(profile: ReceiverProfile) -> Self {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         Self {
             profile,
-            interest: KindInterest::ALL,
+            interest: KindInterest::default(),
             streams: HashMap::new(),
             order: BTreeSet::new(),
             incomplete: BTreeSet::new(),
@@ -757,38 +957,51 @@ impl CapPartReceiver {
     }
 
     /// Keep only the kinds in `interest`.
+    #[cfg_attr(verus_only, verus_spec(rx =>
+        requires self.wf(),
+        ensures rx.wf(), rx.thinner(self),
+    ))]
     pub fn with_interest(mut self, interest: KindInterest) -> Self {
         self.interest = interest;
         self
     }
 
     /// The profile.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn profile(&self) -> &ReceiverProfile {
         &self.profile
     }
 
     /// The counters.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn counters(&self) -> ReceiverCounters {
         self.counters
     }
 
     /// Drain the queued events, oldest first.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(),
+        ensures final(self).wf(), final(self).thinner(*old(self)),
+    ))]
     pub fn take_events(&mut self) -> Vec<ReceiverEvent> {
         core::mem::take(&mut self.events)
     }
 
     /// The streams held.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn streams(&self) -> impl Iterator<Item = StreamId> + '_ {
         self.streams.keys().copied()
     }
 
     /// The held streams that are not complete (§5), in order: the only
     /// ones [`Self::missing`] can name anything of.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn incomplete_streams(&self) -> impl Iterator<Item = StreamId> + '_ {
         self.incomplete.iter().copied()
     }
 
     /// The stream's current era and the highest revision of it named.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn era(&self, stream: StreamId) -> Option<(u64, u32)> {
         self.streams
             .get(&stream)
@@ -796,16 +1009,19 @@ impl CapPartReceiver {
     }
 
     /// Whether the stream is complete (§5).
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn is_complete(&self, stream: StreamId) -> bool {
         self.streams.get(&stream).is_some_and(|s| s.complete)
     }
 
     /// One materialized entry.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn entry(&self, stream: StreamId, key: EntryKey) -> Option<&Entry> {
         self.streams.get(&stream)?.entries.get(&key)
     }
 
     /// The stream's materialized entries.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn entries(&self, stream: StreamId) -> impl Iterator<Item = (&EntryKey, &Entry)> + '_ {
         self.streams
             .get(&stream)
@@ -817,6 +1033,7 @@ impl CapPartReceiver {
     /// received (refreshes are never "held": each carries its own
     /// expiry). A caller may drop such a part before verifying it — the
     /// held copy was verified — which is the per-part dedup of §3.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn holds_part(&self, stream: StreamId, era: u64, revision: u32, part_number: u16) -> bool {
         self.streams.get(&stream).is_some_and(|s| {
             s.era == era
@@ -827,6 +1044,7 @@ impl CapPartReceiver {
     }
 
     /// Entry body bytes `stream` holds.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn stream_bytes(&self, stream: StreamId) -> usize {
         self.streams.get(&stream).map_or(0, |s| s.held_bytes)
     }
@@ -837,6 +1055,7 @@ impl CapPartReceiver {
     }
 
     /// Bytes buffered in partial entries, over every peer.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn partial_bytes(&self) -> usize {
         self.partials
             .values()
@@ -847,11 +1066,31 @@ impl CapPartReceiver {
 
     /// Take in one **verified** part, delivered by session peer `peer`,
     /// from the origin whose node id is `origin`.
+    ///
+    /// THEOREM. While anything held of a stream has not expired, a part of an
+    /// older era changes nothing known of it. Otherwise an entry held afterwards
+    /// was held before at the same version, or has the version of the part, and
+    /// that is newer than what was known of the entry. This does not panic, and
+    /// it keeps the invariant.
+    #[cfg_attr(verus_only, verus_spec(verdict =>
+        requires old(self).wf(), part.in_range(),
+        ensures
+            final(self).wf(),
+            final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
+                (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
+    ))]
     pub fn receive(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
         self.expire_partials(now);
         // The clock stepped back: this part may expire by the second last
         // swept, which has to be swept again when it comes round.
-        self.swept_secs.take_if(|swept| *swept > now.unix_secs());
+        if self
+            .swept_secs
+            .is_some_and(|swept: u64| swept > now.unix_secs())
+        {
+            self.swept_secs = None;
+        }
+        #[cfg(verus_only)]
+        proof_decl! { let ghost calm = *self; }
         let verdict = self.receive_inner(peer, origin, part, now);
         let counter = match verdict {
             PartVerdict::Accepted => &mut self.counters.parts_accepted,
@@ -861,11 +1100,27 @@ impl CapPartReceiver {
             PartVerdict::Inconsistent => &mut self.counters.parts_inconsistent,
             PartVerdict::OverBudget => &mut self.counters.parts_over_budget,
         };
-        *counter += 1;
+        bump(counter);
+        #[cfg(verus_only)]
+        proof! { self.received_calm(calm, *old(self), StreamId { origin, scope: part.header.scope }, (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted); }
         verdict
     }
 
+    #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause)]
+    #[cfg_attr(verus_only, verifier::spinoff_prover)]
+    #[cfg_attr(verus_only, verifier::rlimit(40))]
+    #[cfg_attr(verus_only, verus_spec(verdict =>
+        requires old(self).wf(), part.in_range(),
+        ensures
+            final(self).wf(),
+            final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
+                (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
+    ))]
     fn receive_inner(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
+        #[cfg(verus_only)]
+        proof_decl! { let ghost version = (part.header.era, part.header.revision); let ghost secs = now.secs(); }
         let header = part.header;
         let stream = StreamId {
             origin,
@@ -883,8 +1138,20 @@ impl CapPartReceiver {
         let expiry = self.profile.clamp_expiry(header.expiry, now);
 
         // Eras (§4, rule 5).
-        match self.streams.get(&stream).map(|s| (s.era, s.lapsed(now))) {
+        let standing = self.streams.get(&stream).map(
+            #[cfg_attr(verus_only, verus_spec(r: (u64, bool) =>
+                requires s.maps_ok(),
+                ensures r == (s.era, s.has_lapsed(now.secs())),
+            ))]
+            |s: &StreamState| (s.era, s.lapsed(now)),
+        );
+        match standing {
             None => {
+                #[cfg_attr(verus_only, verus_spec(
+                        invariant
+                            self.wf(), !self.streams@.contains_key(stream), self.profile == old(self).profile,
+                            forall|x: StreamId| #[trigger] self.streams@.contains_key(x) ==> old(self).streams@.contains_key(x) && self.streams@[x] == old(self).streams@[x],
+                ))]
                 while self.streams.len() >= self.profile.max_streams.max(1) {
                     let Some(&(_, victim)) = self.order.first() else {
                         break;
@@ -892,7 +1159,7 @@ impl CapPartReceiver {
                     self.evict_stream(victim);
                 }
                 let mut state = StreamState::new(header.era, now, &self.profile);
-                self.touches += 1;
+                bump(&mut self.touches);
                 state.rank = (false, self.touches);
                 self.order.insert((state.rank, stream));
                 self.streams.insert(stream, state);
@@ -906,6 +1173,15 @@ impl CapPartReceiver {
                 self.start_era(stream, header.era, now);
             }
             Some(_) => {}
+        }
+
+        // From here on the stream is held, in the part's era.
+        #[cfg(verus_only)]
+        proof_decl! { let ghost begun = *self; }
+        #[cfg(verus_only)]
+        proof! {
+            assert(begun.wf() && begun.streams@.contains_key(stream) && begun.streams@[stream].era == header.era);
+            assert(begun.received(*old(self), stream, version, secs, true));
         }
 
         // The revision's bitmap, and whether this part is news.
@@ -946,48 +1222,69 @@ impl CapPartReceiver {
                 }
             }
         }
+        #[cfg(verus_only)]
+        proof! { assert(self.streams@ =~= begun.streams@); }
         let Some(state) = self.streams.get_mut(&stream) else {
             return PartVerdict::Inconsistent;
         };
         state.era_seen_until = state.era_seen_until.max(expiry);
         state.highest_revision = state.highest_revision.max(header.revision);
-        let tracked = &mut state.tracked_parts;
-        let bitmap = state.revisions.entry(header.revision).or_insert_with(|| {
-            *tracked += usize::from(header.part_count);
-            Bitmap::new(header.part_count)
-        });
+        if !state.revisions.contains_key(&header.revision) {
+            state.tracked_parts += usize::from(header.part_count);
+            state
+                .revisions
+                .insert(header.revision, Bitmap::new(header.part_count));
+        }
+        let Some(bitmap) = state.revisions.get_mut(&header.revision) else {
+            return PartVerdict::Inconsistent;
+        };
         if !part.is_refresh() {
             bitmap.arrive(header.part_number, now.mono_ms);
         }
 
+        #[cfg(verus_only)]
+        proof_decl! { let ghost noted = *state; let ghost profile = self.profile; }
+        #[cfg(verus_only)]
+        proof! {
+            assert(noted.wf(profile));
+            assert(noted.advance(begun.streams@[stream], version));
+        }
         match &part.payload {
             PartPayload::Refresh => {
                 if !state.era_from_future {
-                    for entry in state.entries.values_mut() {
-                        if entry.era == header.era && entry.revision <= header.revision {
-                            entry.expiry = entry.expiry.max(expiry);
-                        }
-                    }
-                    // A refusal is extended like the entry it stands for:
-                    // the origin still asserts it.
-                    for tombstone in state
-                        .tombstones
-                        .values_mut()
-                        .chain(state.refused.values_mut())
-                        .chain(state.removed_unheld.values_mut())
-                    {
-                        if tombstone.era == header.era && tombstone.revision <= header.revision {
-                            tombstone.expiry = tombstone.expiry.max(expiry);
-                        }
+                    state.extend(header.era, header.revision, expiry);
+                    #[cfg(verus_only)]
+                    proof! {
+                        state.refreshed_advance(noted, version, expiry, version, profile);
+                        state.advance_advance(noted, begun.streams@[stream], version);
                     }
                 }
             }
             PartPayload::Records(records) => {
+                #[cfg(verus_only)]
+                proof_decl! { let ghost start = *self; }
+                #[cfg(verus_only)]
+                proof! { assert(start.grown(begun, stream, version)); }
+                #[cfg_attr(verus_only, verus_spec(
+                        invariant
+                            self.sound(), self.moved(start, stream, version), version == (header.era, header.revision),
+                            start.streams@.contains_key(stream), start.streams@[stream].era == header.era,
+                ))]
                 for record in records {
+                    #[cfg(verus_only)]
+                    proof_decl! { let ghost before = *self; }
                     self.apply_record(stream, record, header.era, header.revision, expiry);
+                    #[cfg(verus_only)]
+                    proof! { self.took_moved(before, stream, version); self.moved_moved(before, start, stream, version); }
                 }
+                #[cfg(verus_only)]
+                proof! { self.grown_moved(start, begun, stream, version); }
             }
             PartPayload::Slice { framing, data } => {
+                #[cfg(verus_only)]
+                proof_decl! { let ghost start = *self; }
+                #[cfg(verus_only)]
+                proof! { assert(start.grown(begun, stream, version)); }
                 self.apply_slice(
                     peer,
                     stream,
@@ -997,21 +1294,49 @@ impl CapPartReceiver {
                     (header.era, header.revision, expiry),
                     now,
                 );
+                #[cfg(verus_only)]
+                proof! { self.grown_moved(start, begun, stream, version); }
             }
         }
+        #[cfg(verus_only)]
+        proof_decl! { let ghost applied = *self; }
+        #[cfg(verus_only)]
+        proof! {
+            assert(applied.sound());
+            assert(applied.grown(begun, stream, version));
+        }
         self.update_completeness(stream);
+        #[cfg(verus_only)]
+        proof_decl! { let ghost settled = *self; }
+        #[cfg(verus_only)]
+        proof! {
+            self.calm_moved(applied, stream, version);
+            self.grown_moved(applied, begun, stream, version);
+        }
         self.touch(stream, true);
+        #[cfg(verus_only)]
+        proof! {
+            self.reranked_moved(settled, stream, version);
+            self.grown_moved(settled, begun, stream, version);
+            self.received_grown(begun, *old(self), stream, version, secs);
+        }
         PartVerdict::Accepted
     }
 
     /// Re-rank `stream` in the eviction order: whether it holds an entry
-    /// now, and (with `bump`) that it took a part just now.
-    fn touch(&mut self, stream: StreamId, bump: bool) {
+    /// now, and (with `took_part`) that it took a part just now.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).sound(),
+        ensures final(self).sound(), final(self).profile == old(self).profile, final(self).partials == old(self).partials, final(self).reranked(*old(self)),
+    ))]
+    fn touch(&mut self, stream: StreamId, took_part: bool) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let Some(state) = self.streams.get_mut(&stream) else {
             return;
         };
-        let seq = if bump {
-            self.touches += 1;
+        let seq = if took_part {
+            bump(&mut self.touches);
             self.touches
         } else {
             state.rank.1
@@ -1028,24 +1353,66 @@ impl CapPartReceiver {
     /// ([`ReceiverProfile::max_streams`]): its partials go without a
     /// trace, its entries leave ([`RemovalReason::Evicted`]), and a
     /// complete stream reports that it no longer is.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(),
+        ensures final(self).wf(), final(self).profile == old(self).profile, final(self).streams@ == old(self).streams@.remove(stream),
+    ))]
     fn evict_stream(&mut self, stream: StreamId) {
-        let ids: Vec<PartialId> = self
-            .partials
-            .keys()
-            .filter(|id| id.stream == stream)
-            .copied()
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
+        let of_stream = self.partials.keys().filter(
+            #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (id.stream == stream)))]
+            |id: &&PartialId| id.stream == stream,
+        );
+        let ids: Vec<PartialId> = of_stream
+            .map(
+                #[cfg_attr(verus_only, verus_spec(id: PartialId => ensures id == *x))]
+                |x: &PartialId| *x,
+            )
             .collect();
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) && id.stream == stream implies ids@.contains(id) by {
+                let keys = IteratorSpec::remaining(&filter_iter(of_stream));
+                refs_index(keys);
+                assert(keys.unref().to_set().contains(id));
+                let i = choose|i: int| 0 <= i < keys.len() && *#[trigger] keys[i] == id;
+                kept_is_there(keys, filter_keep(of_stream), IteratorSpec::remaining(&of_stream), i);
+                let k = choose|k: int| 0 <= k < IteratorSpec::remaining(&of_stream).len() && IteratorSpec::remaining(&of_stream)[k] == keys[i];
+                assert(ids@[k] == id);
+            }
+        }
+        #[cfg_attr(verus_only, verus_spec(it =>
+                invariant
+                    self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)), it.seq() == ids@,
+                    forall|i: int| 0 <= i < it.index() ==> !self.partials@.contains_key(#[trigger] ids@[i]),
+        ))]
         for id in ids {
             self.remove_partial(id);
         }
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) implies id.stream != stream by {
+                if id.stream == stream { assert(old(self).partials@.contains_key(id)); assert(ids@.contains(id)); }
+            }
+        }
+        #[cfg(verus_only)]
+        proof! { assert(!self.streams@.contains_key(stream) ==> self.streams@.remove(stream) =~= self.streams@); }
         let Some(state) = self.streams.remove(&stream) else {
             return;
         };
         self.order.remove(&(state.rank, stream));
         self.incomplete.remove(&stream);
-        self.counters.streams_evicted += 1;
+        bump(&mut self.counters.streams_evicted);
         let mut gone: Vec<(EntryKey, Entry)> = state.entries.into_iter().collect();
-        gone.sort_by_key(|(key, _)| *key);
+        gone.sort_by_key(
+            #[cfg_attr(verus_only, verus_spec(key: EntryKey => ensures key == x.0))]
+            |x: &(EntryKey, Entry)| x.0,
+        );
+        #[cfg(verus_only)]
+        proof_decl! { let ghost left = *self; }
+        #[cfg_attr(verus_only, verus_spec(invariant *self == (CapPartReceiver { events: self.events, ..left }),
+        ))]
         for (key, entry) in gone {
             self.events.push(ReceiverEvent::EntryRemoved {
                 stream,
@@ -1069,16 +1436,49 @@ impl CapPartReceiver {
     /// until the new era's revision 0 is complete (decision 3) — unless
     /// the new era is LOWER, which is accepted only once everything held
     /// has expired, so whatever is still stored goes now.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(), old(self).streams@.contains_key(stream), old(self).streams@[stream].era != era,
+        ensures final(self).wf(), final(self).only(*old(self), stream), final(self).streams@[stream].started_from(old(self).streams@[stream], era),
+    ))]
     fn start_era(&mut self, stream: StreamId, era: u64, now: Now) {
-        let fenced: Vec<PartialId> = self
-            .partials
-            .keys()
-            .filter(|id| id.stream == stream && id.era != era)
-            .copied()
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
+        let of_stream = self.partials.keys().filter(
+            #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (id.stream == stream && id.era != era)))]
+            |id: &&PartialId| id.stream == stream && id.era != era,
+        );
+        let fenced: Vec<PartialId> = of_stream
+            .map(
+                #[cfg_attr(verus_only, verus_spec(id: PartialId => ensures id == *x))]
+                |x: &PartialId| *x,
+            )
             .collect();
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) && id.stream == stream implies fenced@.contains(id) by {
+                let keys = IteratorSpec::remaining(&filter_iter(of_stream));
+                refs_index(keys);
+                assert(keys.unref().to_set().contains(id));
+                let i = choose|i: int| 0 <= i < keys.len() && *#[trigger] keys[i] == id;
+                kept_is_there(keys, filter_keep(of_stream), IteratorSpec::remaining(&of_stream), i);
+                let k = choose|k: int| 0 <= k < IteratorSpec::remaining(&of_stream).len() && IteratorSpec::remaining(&of_stream)[k] == keys[i];
+                assert(fenced@[k] == id);
+            }
+        }
+        #[cfg_attr(verus_only, verus_spec(it =>
+                invariant
+                    self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)), it.seq() == fenced@,
+                    forall|i: int| 0 <= i < it.index() ==> !self.partials@.contains_key(#[trigger] fenced@[i]),
+        ))]
         for id in fenced {
             self.drop_partial(id, false);
-            self.counters.partials_fenced += 1;
+            bump(&mut self.counters.partials_fenced);
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) implies id.stream != stream by {
+                if id.stream == stream { assert(old(self).partials@.contains_key(id)); assert(fenced@.contains(id)); }
+            }
         }
         let Some(state) = self.streams.get_mut(&stream) else {
             return;
@@ -1103,8 +1503,12 @@ impl CapPartReceiver {
             state.held_bytes = 0;
             state.refused.clear();
             state.refused_overflow = None;
-            let mut gone: Vec<(EntryKey, Entry)> = state.entries.drain().collect();
-            gone.sort_by_key(|(key, _)| *key);
+            let entries = core::mem::take(&mut state.entries);
+            let mut gone: Vec<(EntryKey, Entry)> = entries.into_iter().collect();
+            gone.sort_by_key(
+                #[cfg_attr(verus_only, verus_spec(key: EntryKey => ensures key == x.0))]
+                |x: &(EntryKey, Entry)| x.0,
+            );
             for (key, entry) in gone {
                 self.events.push(ReceiverEvent::EntryRemoved {
                     stream,
@@ -1125,6 +1529,10 @@ impl CapPartReceiver {
     }
 
     /// Apply one whole record at `(era, revision)` (§6).
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).sound(), old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era,
+        ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials_from(*old(self)),
+    ))]
     fn apply_record(
         &mut self,
         stream: StreamId,
@@ -1133,10 +1541,12 @@ impl CapPartReceiver {
         revision: u32,
         expiry: u32,
     ) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let key = record.entry_key(stream.scope);
         self.supersede_partials(stream, key, (era, revision));
         if !self.interest.contains(record.kind) {
-            self.counters.records_skipped_interest += 1;
+            bump(&mut self.counters.records_skipped_interest);
             return;
         }
         let Some(state) = self.streams.get_mut(&stream) else {
@@ -1144,7 +1554,7 @@ impl CapPartReceiver {
         };
         let version = (era, revision);
         if state.is_stale(&key, version) {
-            self.counters.records_stale += 1;
+            bump(&mut self.counters.records_stale);
             return;
         }
         // A newer record of a key this receiver refused, or knows to be
@@ -1162,7 +1572,7 @@ impl CapPartReceiver {
             // nothing to remove, but an older record of the key may still be
             // on its way.
             None if at_cap => {
-                self.counters.records_over_stream_budget += 1;
+                bump(&mut self.counters.records_over_stream_budget);
                 if state.may_remember(&self.profile) {
                     let removal = Tombstone {
                         era,
@@ -1191,20 +1601,39 @@ impl CapPartReceiver {
                         reason: RemovalReason::Tombstone,
                     });
                 }
+                #[cfg(verus_only)]
+                proof! {
+                    assert(state.maps_ok()); assert(state.held_bytes == total(state.entries@)); assert(state.held_bytes <= self.profile.max_stream_bytes);
+                    assert(state.entries@.len() + state.tombstones@.len() <= self.profile.max_entries_per_stream);
+                }
             }
             Some(body) => {
                 state.tombstones.remove(&key);
+                #[cfg(verus_only)]
+                proof! {
+                    total_nonneg(state.entries@.remove(key));
+                    if state.entries@.contains_key(key) { total_remove(state.entries@, key); }
+                }
                 // The stream's local caps (slice 7): a new entry past the
                 // entry cap, or any upsert past the byte cap, is skipped
                 // silently — and the version it supersedes leaves, since
                 // the origin no longer asserts it.
-                let held = state.entries.get(&key).map(|e| e.body.len());
+                let held = state.entries.get(&key).map(
+                    #[cfg_attr(verus_only, verus_spec(n: usize => ensures n == len(*e)))]
+                    |e: &Entry| e.body.len(),
+                );
                 let over_count = at_cap;
                 let over_bytes = (state.held_bytes - held.unwrap_or(0)).saturating_add(body.len())
                     > self.profile.max_stream_bytes;
                 if over_count || over_bytes {
-                    self.counters.records_over_stream_budget += 1;
+                    bump(&mut self.counters.records_over_stream_budget);
+                    #[cfg(verus_only)]
+                    proof_decl! { let ghost mid = *self; }
+                    #[cfg(verus_only)]
+                    proof! { assert(mid.took(*old(self), stream, version)); }
                     self.refuse_record(stream, key, (era, revision, expiry));
+                    #[cfg(verus_only)]
+                    proof! { self.took_took(mid, *old(self), stream, version); }
                     return;
                 }
                 let entry = Entry {
@@ -1216,6 +1645,11 @@ impl CapPartReceiver {
                     expiry,
                 };
                 let replaced = state.insert_entry(key, entry.clone());
+                #[cfg(verus_only)]
+                proof! {
+                    assert(state.maps_ok()); assert(state.held_bytes == total(state.entries@)); assert(state.held_bytes <= self.profile.max_stream_bytes);
+                    assert(state.entries@.len() + state.tombstones@.len() <= self.profile.max_entries_per_stream);
+                }
                 self.events.push(ReceiverEvent::EntryUpserted {
                     stream,
                     key,
@@ -1229,6 +1663,15 @@ impl CapPartReceiver {
     /// Buffer one slice of a multi-part entry, folding the entry when it
     /// is whole (rules 7, 9).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause)]
+    #[cfg_attr(verus_only, verus_spec(requires
+            old(self).sound(), old(self).streams@.contains_key(stream), old(self).streams@[stream].era == era,
+            old(self).streams@[stream].revisions@.contains_key(revision), part_number < old(self).streams@[stream].revisions@[revision].part_count,
+            framing.slice_index < framing.slice_count,
+            old(self).partials@.contains_key(PartialId { stream, key: framing.entry_key, era, revision })
+                ==> old(self).partials@[PartialId { stream, key: framing.entry_key, era, revision }].slice_count == framing.slice_count,
+        ensures final(self).sound(), final(self).moved(*old(self), stream, (era, revision)),
+    ))]
     fn apply_slice(
         &mut self,
         peer: u64,
@@ -1239,6 +1682,8 @@ impl CapPartReceiver {
         (era, revision, expiry): (u64, u32, u32),
         now: Now,
     ) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let key = framing.entry_key;
         let version = (era, revision);
         // Rule 7: an entry over the local maximum is never buffered. It
@@ -1246,15 +1691,18 @@ impl CapPartReceiver {
         // and one inside the interest keeps the stream incomplete while
         // it stands (one outside it is skipped for that, as always).
         if framing.entry_len as usize > self.profile.max_entry_bytes {
-            self.counters.slices_skipped_oversize += 1;
+            bump(&mut self.counters.slices_skipped_oversize);
             let wanted = framing.slice_index == 0
                 && data
                     .first()
-                    .is_some_and(|kind| self.interest.contains(EntryKind(*kind)));
-            let fresh = self
-                .streams
-                .get(&stream)
-                .is_some_and(|state| !state.is_stale(&key, version));
+                    .is_some_and(|kind: &u8| self.interest.contains(EntryKind(*kind)));
+            let fresh = self.streams.get(&stream).is_some_and(
+                #[cfg_attr(verus_only, verus_spec(r: bool =>
+                        requires state.maps_ok(),
+                        ensures r == !state.stale(key, version),
+                    ))]
+                |state: &StreamState| !state.is_stale(&key, version),
+            );
             if wanted && fresh {
                 self.refuse_record(stream, key, (era, revision, expiry));
             }
@@ -1265,11 +1713,11 @@ impl CapPartReceiver {
                 return;
             };
             if state.skipped.contains(&(key, revision)) {
-                self.counters.records_skipped_interest += 1;
+                bump(&mut self.counters.records_skipped_interest);
                 return;
             }
             if state.is_stale(&key, version) {
-                self.counters.records_stale += 1;
+                bump(&mut self.counters.records_stale);
                 return;
             }
         }
@@ -1294,21 +1742,33 @@ impl CapPartReceiver {
                     if let Some(state) = self.streams.get_mut(&stream) {
                         state.skipped.insert((key, revision));
                     }
-                    self.counters.records_skipped_interest += 1;
+                    bump(&mut self.counters.records_skipped_interest);
                     return;
                 }
             }
         }
         if !self.partials.contains_key(&id) {
             // Rule 7: the peer's oldest partial makes room.
+            #[cfg_attr(verus_only, verus_spec(
+                    invariant
+                        self.sound(), self.moved(*old(self), stream, version), !self.partials@.contains_key(id),
+                        old(self).streams@.contains_key(stream), old(self).streams@[stream].era == era, version == (era, revision),
+            ))]
             while self.partial_count(peer) >= self.profile.max_partials_per_peer {
+                #[cfg(verus_only)]
+                proof_decl! { let ghost before = *self; }
                 let Some(oldest) = self.by_peer.get(&peer).and_then(|q| q.front().copied()) else {
                     break;
                 };
                 self.drop_partial(oldest, true);
-                self.counters.partials_evicted += 1;
+                #[cfg(verus_only)]
+                proof! {
+                    self.calm_moved(before, stream, version);
+                    self.moved_moved(before, *old(self), stream, version);
+                }
+                bump(&mut self.counters.partials_evicted);
             }
-            self.next_seq += 1;
+            bump(&mut self.next_seq);
             self.partials.insert(
                 id,
                 Partial {
@@ -1322,14 +1782,22 @@ impl CapPartReceiver {
                     min_expiry: expiry,
                 },
             );
+            #[cfg(verus_only)]
+            proof! { count_none(filled(self.partials@[id].slices@), framing.slice_count as nat); }
             self.by_peer.entry(peer).or_default().push_back(id);
         }
+        #[cfg(verus_only)]
+        proof! { assert(self.sound()); }
         let Some(partial) = self.partials.get_mut(&id) else {
             return;
         };
         let index = usize::from(framing.slice_index);
         if partial.slices[index].is_none() {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost before = partial.slices@; }
             partial.slices[index] = Some((part_number, Bytes::copy_from_slice(data)));
+            #[cfg(verus_only)]
+            proof! { count_add(filled(before), filled(partial.slices@), partial.slice_count as nat, index as int); }
             partial.received += 1;
             partial.min_expiry = partial.min_expiry.min(expiry);
         }
@@ -1342,14 +1810,29 @@ impl CapPartReceiver {
         };
         let min_expiry = partial.min_expiry;
         let mut bytes = Vec::with_capacity(partial.entry_len as usize);
-        for (_, slice) in partial.slices.iter().flatten() {
+        #[cfg(verus_only)]
+        proof_decl! { let ghost whole = *self; }
+        let slices = partial
+            .slices
+            .iter()
+            .filter_map(|s: &Option<(u16, Bytes)>| s.as_ref());
+        #[cfg_attr(verus_only, verus_spec(invariant *self == whole,
+        ))]
+        for (_, slice) in slices {
             bytes.extend_from_slice(slice);
         }
         match EntryRecord::decode_exact(&bytes) {
             Ok(record) if record.entry_key(stream.scope) == key => {
+                #[cfg(verus_only)]
+                proof! { assert(whole.moved(*old(self), stream, version)); }
                 self.apply_record(stream, &record, era, revision, min_expiry);
+                #[cfg(verus_only)]
+                proof! {
+                    self.took_moved(whole, stream, version);
+                    self.moved_moved(whole, *old(self), stream, version);
+                }
             }
-            _ => self.counters.entries_key_mismatch += 1,
+            _ => bump(&mut self.counters.entries_key_mismatch),
         }
     }
 
@@ -1358,12 +1841,19 @@ impl CapPartReceiver {
     /// origin no longer asserts it — and the refusal is remembered, so
     /// the stream is not complete while it stands and an older record of
     /// the key cannot come back in its place.
+    #[cfg_attr(verus_only, verus_spec(requires
+            old(self).sound(),
+            old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era && !old(self).streams@[stream].stale(key, (era, revision)),
+        ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials == old(self).partials,
+    ))]
     fn refuse_record(
         &mut self,
         stream: StreamId,
         key: EntryKey,
         (era, revision, expiry): (u64, u32, u32),
     ) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let Some(state) = self.streams.get_mut(&stream) else {
             return;
         };
@@ -1391,23 +1881,45 @@ impl CapPartReceiver {
     }
 
     /// Drop every partial of `key` on `stream` older than `version`.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).sound(),
+        ensures final(self).streams == old(self).streams, final(self).profile == old(self).profile, final(self).sound(), final(self).partials_from(*old(self)),
+    ))]
     fn supersede_partials(&mut self, stream: StreamId, key: EntryKey, version: (u64, u32)) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let older: Vec<PartialId> = self
             .partials
             .keys()
-            .filter(|id| id.stream == stream && id.key == key && (id.era, id.revision) < version)
-            .copied()
+            .filter(|id: &&PartialId| {
+                id.stream == stream && id.key == key && (id.era, id.revision) < version
+            })
+            .map(|x: &PartialId| *x)
             .collect();
+        #[cfg_attr(verus_only, verus_spec(invariant self.sound(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)),
+        ))]
         for id in older {
             self.drop_partial(id, false);
-            self.counters.partials_superseded += 1;
+            bump(&mut self.counters.partials_superseded);
         }
     }
 
+    #[cfg_attr(verus_only, verus_spec(gone =>
+        requires old(self).sound(),
+        ensures
+            final(self).streams == old(self).streams, final(self).profile == old(self).profile, final(self).sound(),
+            final(self).partials@ == old(self).partials@.remove(id), gone is Some <==> old(self).partials@.contains_key(id),
+            gone is Some ==> gone->0 == old(self).partials@[id],
+    ))]
     fn remove_partial(&mut self, id: PartialId) -> Option<Partial> {
+        #[cfg(verus_only)]
+        proof! {
+            broadcast use all_keys;
+            assert(!self.partials@.contains_key(id) ==> self.partials@.remove(id) =~= self.partials@);
+        }
         let partial = self.partials.remove(&id)?;
         if let Some(queue) = self.by_peer.get_mut(&partial.owner) {
-            queue.retain(|other| *other != id);
+            queue.retain(|other: &PartialId| *other != id);
             if queue.is_empty() {
                 self.by_peer.remove(&partial.owner);
             }
@@ -1418,7 +1930,15 @@ impl CapPartReceiver {
     /// Drop a partial. With `unreceive`, the parts it held are marked
     /// missing again — an evicted or expired partial is as if never
     /// received, so a re-request can fetch its parts again (rules 6, 10).
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).sound(),
+        ensures
+            final(self).sound(), final(self).calm(*old(self)), final(self).partials@ == old(self).partials@.remove(id),
+            !unreceive ==> final(self).streams == old(self).streams,
+    ))]
     fn drop_partial(&mut self, id: PartialId, unreceive: bool) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let Some(partial) = self.remove_partial(id) else {
             return;
         };
@@ -1432,36 +1952,84 @@ impl CapPartReceiver {
             return;
         }
         if let Some(bitmap) = state.revisions.get_mut(&id.revision) {
-            for (part_number, _) in partial.slices.iter().flatten() {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost part_count = bitmap.part_count; let ghost was_full = bitmap.full(); }
+            let slices = partial.slices.iter().filter_map(
+                #[cfg_attr(verus_only, verus_spec(r => ensures r is Some ==> *s == Some(*r->0)))]
+                |s: &Option<(u16, Bytes)>| -> Option<&(u16, Bytes)> { s.as_ref() },
+            );
+            #[cfg_attr(verus_only, verus_spec(it =>
+                    invariant
+                        bitmap.wf(), bitmap.part_count == part_count, bitmap.full() ==> was_full,
+                        forall|i: int| 0 <= i < it.seq().len() && it.snapshot@.produces()[i] ==> (#[trigger] it.seq()[i]).0 < part_count,
+            ))]
+            for (part_number, _) in slices {
                 bitmap.clear(*part_number);
             }
         }
         // A part made missing again can only make the stream incomplete.
+        #[cfg(verus_only)]
+        proof_decl! { let ghost cleared = *self; }
+        #[cfg(verus_only)]
+        proof! {
+            assert(cleared.sound());
+            assert(cleared.calm(*old(self)));
+        }
         self.update_completeness(id.stream);
+        #[cfg(verus_only)]
+        proof! { self.calm_calm(cleared, *old(self)); }
     }
 
     /// Returns how many partials were dropped.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).sound(),
+        ensures final(self).sound(), final(self).calm(*old(self)), final(self).partials_from(*old(self)),
+    ))]
     fn expire_partials(&mut self, now: Now) -> usize {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let window = self.profile.multipart_window_ms;
         let mut expired: Vec<(u64, PartialId)> = self
             .partials
             .iter()
-            .filter(|(_, p)| now.mono_ms >= p.opened_ms.saturating_add(window))
-            .map(|(id, p)| (p.seq, *id))
+            .filter(|x: &(&PartialId, &Partial)| {
+                now.mono_ms >= x.1.opened_ms.saturating_add(window)
+            })
+            .map(|x: (&PartialId, &Partial)| (x.1.seq, *x.0))
             .collect();
-        expired.sort_by_key(|(seq, _)| *seq);
+        expired.sort_by_key(
+            #[cfg_attr(verus_only, verus_spec(seq: u64 => ensures seq == x.0))]
+            |x: &(u64, PartialId)| x.0,
+        );
         let dropped = expired.len();
+        #[cfg_attr(verus_only, verus_spec(invariant self.sound(), self.calm(*old(self)), self.partials_from(*old(self)),
+        ))]
         for (_, id) in expired {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost before = *self; }
             self.drop_partial(id, true);
-            self.counters.partials_expired += 1;
+            #[cfg(verus_only)]
+            proof! { self.calm_calm(before, *old(self)); }
+            bump(&mut self.counters.partials_expired);
         }
         dropped
     }
 
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).sound(),
+        ensures
+            final(self).sound(), final(self).calm(*old(self)), final(self).partials == old(self).partials,
+            old(self).streams@.contains_key(stream) ==> final(self).streams@[stream].settled(),
+            forall|s: StreamId| #[trigger] old(self).streams@.contains_key(s) && s != stream ==> final(self).streams@[s] == old(self).streams@[s],
+    ))]
     fn update_completeness(&mut self, stream: StreamId) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let Some(state) = self.streams.get_mut(&stream) else {
             return;
         };
+        #[cfg(verus_only)]
+        proof_decl! { let ghost profile = self.profile; let ghost was = *state; }
         // §5: the era sweep, once per era, when revision 0 is complete.
         if !state.swept && state.revisions.get(&0).is_some_and(Bitmap::is_full) {
             state.swept = true;
@@ -1469,10 +2037,32 @@ impl CapPartReceiver {
             let mut gone: Vec<EntryKey> = state
                 .entries
                 .iter()
-                .filter(|(_, e)| e.era < era)
-                .map(|(key, _)| *key)
+                .filter(
+                    #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (x.1.era < era)))]
+                    |x: &(&EntryKey, &Entry)| x.1.era < era,
+                )
+                .map(
+                    #[cfg_attr(verus_only, verus_spec(k: EntryKey => ensures k == *x.0))]
+                    |x: (&EntryKey, &Entry)| *x.0,
+                )
                 .collect();
+            #[cfg(verus_only)]
+            proof_decl! { let ghost found = gone@; }
+            #[cfg(verus_only)]
+            proof! { assert forall|i: int| 0 <= i < found.len() implies was.entries@.contains_key(#[trigger] found[i]) && was.entries@[found[i]].era < era by {} }
             gone.sort();
+            #[cfg(verus_only)]
+            proof! {
+                same_elements(gone@, found);
+                assert forall|i: int| 0 <= i < gone@.len() implies was.entries@.contains_key(#[trigger] gone@[i]) && was.entries@[gone@[i]].era < era by { assert(gone@.contains(gone@[i])); }
+            }
+            #[cfg_attr(verus_only, verus_spec(it =>
+                    invariant
+                        forall|i: int| 0 <= i < it.seq().len() ==> was.entries@.contains_key(#[trigger] it.seq()[i]) && was.entries@[it.seq()[i]].era < era,
+                        era == was.era, was.wf(profile), state.wf(profile), state.swept,
+                        *state == (StreamState { entries: state.entries, held_bytes: state.held_bytes, swept: true, ..was }),
+                        state.swept_from(was),
+            ))]
             for key in gone {
                 if let Some(entry) = state.remove_entry(&key) {
                     self.events.push(ReceiverEvent::EntryRemoved {
@@ -1485,8 +2075,13 @@ impl CapPartReceiver {
             }
             // Refusals of older eras the current one did not re-assert
             // leave with them.
-            state.refused.retain(|_, t| t.era >= era);
-            if state.refused_overflow.is_some_and(|at| at < era) {
+            state.refused.retain(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (old(t).era >= era), *final(t) == *old(t)))]
+                |_key: &EntryKey, t: &mut Tombstone| t.era >= era,
+            );
+            #[cfg(verus_only)]
+            proof! { vstd::set_lib::lemma_len_subset(state.refused@.dom(), was.refused@.dom()); }
+            if state.refused_overflow.is_some_and(|at: u64| at < era) {
                 state.refused_overflow = None;
             }
         }
@@ -1516,26 +2111,45 @@ impl CapPartReceiver {
     /// walk over every stream runs once per second (a clock step either way
     /// included), and when a dropped partial may have emptied a stream.
     /// Walking it on every 50 ms tick cost 15 ms at 20,000 origins.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(),
+        ensures final(self).wf(), final(self).thinner(*old(self)),
+    ))]
     pub fn tick(&mut self, now: Now) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
         let dropped = self.expire_partials(now);
         let secs = now.unix_secs();
         if dropped == 0 && self.swept_secs == Some(secs) {
             return;
         }
         self.swept_secs = Some(secs);
-        let mut ids: Vec<StreamId> = self.streams.keys().copied().collect();
+        let mut ids: Vec<StreamId> = self.streams.keys().map(|x: &StreamId| *x).collect();
         ids.sort();
+        #[cfg_attr(verus_only, verus_spec(invariant self.wf(), self.thinner(*old(self)),
+        ))]
         for stream in ids {
+            #[cfg(verus_only)]
+            proof! { broadcast use all_keys; }
+            #[cfg(verus_only)]
+            proof_decl! { let ghost before = *self; let ghost profile = self.profile; }
             let Some(state) = self.streams.get_mut(&stream) else {
                 continue;
             };
+            #[cfg(verus_only)]
+            proof_decl! { let ghost was = *state; }
             let mut gone: Vec<EntryKey> = state
                 .entries
                 .iter()
-                .filter(|(_, e)| u64::from(e.expiry) <= secs)
-                .map(|(key, _)| *key)
+                .filter(|x: &(&EntryKey, &Entry)| u64::from(x.1.expiry) <= secs)
+                .map(|x: (&EntryKey, &Entry)| *x.0)
                 .collect();
             gone.sort();
+            #[cfg_attr(verus_only, verus_spec(
+                    invariant
+                        state.wf(profile), state.settled(), state.thinned(was),
+                        *state == (StreamState { entries: state.entries, held_bytes: state.held_bytes, ..was }),
+            ))]
             for key in gone {
                 if let Some(entry) = state.remove_entry(&key) {
                     self.events.push(ReceiverEvent::EntryRemoved {
@@ -1546,19 +2160,43 @@ impl CapPartReceiver {
                     });
                 }
             }
-            state.tombstones.retain(|_, t| u64::from(t.expiry) > secs);
+            #[cfg(verus_only)]
+            proof_decl! { let ghost buried = state.tombstones@; let ghost refused = state.refused@; let ghost removed = state.removed_unheld@; }
+            state.tombstones.retain(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures *final(t) == *old(t)))]
+                |_key: &EntryKey, t: &mut Tombstone| u64::from(t.expiry) > secs,
+            );
             let refusals = state.refused.len();
-            state.refused.retain(|_, t| u64::from(t.expiry) > secs);
-            state
-                .removed_unheld
-                .retain(|_, t| u64::from(t.expiry) > secs);
+            state.refused.retain(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures *final(t) == *old(t)))]
+                |_key: &EntryKey, t: &mut Tombstone| u64::from(t.expiry) > secs,
+            );
+            state.removed_unheld.retain(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures *final(t) == *old(t)))]
+                |_key: &EntryKey, t: &mut Tombstone| u64::from(t.expiry) > secs,
+            );
+            #[cfg(verus_only)]
+            proof! {
+                vstd::set_lib::lemma_len_subset(state.tombstones@.dom(), buried.dom());
+                vstd::set_lib::lemma_len_subset(state.refused@.dom(), refused.dom());
+                vstd::set_lib::lemma_len_subset(state.removed_unheld@.dom(), removed.dom());
+            }
             let refusals_lapsed = state.refused.len() != refusals;
+            #[cfg(verus_only)]
+            proof! { assert(state.wf(profile)); assert(state.settled()); assert(state.thinned(was)); }
             let idle = state.entries.is_empty()
                 && state.tombstones.is_empty()
                 && state.refused.is_empty()
                 && state.removed_unheld.is_empty()
                 && u64::from(state.era_seen_until) <= secs
-                && !self.partials.keys().any(|id| id.stream == stream);
+                && !self.partials.keys().any(
+                    #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (id.stream == stream)))]
+                    |id: &PartialId| id.stream == stream,
+                );
+            #[cfg(verus_only)]
+            proof_decl! { let ghost mid = *self; }
+            #[cfg(verus_only)]
+            proof! { assert(mid.wf() && mid.thinner(before)); }
             if idle {
                 if let Some(state) = self.streams.remove(&stream) {
                     self.order.remove(&(state.rank, stream));
@@ -1570,12 +2208,18 @@ impl CapPartReceiver {
                     self.update_completeness(stream);
                 }
             }
+            #[cfg(verus_only)]
+            proof! {
+                self.thinner_thinner(mid, before);
+                self.thinner_thinner(before, *old(self));
+            }
         }
     }
 
     /// Expire everything held without telling [`Self::tick`], so a test can
     /// see which ticks walk the streams.
     #[cfg(test)]
+    #[cfg_attr(verus_only, verifier::external)]
     pub(super) fn age_entries_for_test(&mut self) {
         for state in self.streams.values_mut() {
             for entry in state.entries.values_mut() {
@@ -1586,6 +2230,7 @@ impl CapPartReceiver {
 
     /// What `stream` is missing of its current era, revision by revision
     /// (§7). Empty when it is complete or unknown.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn missing(&self, stream: StreamId) -> Vec<MissingRevision> {
         let Some(state) = self.streams.get(&stream) else {
             return Vec::new();
@@ -1622,6 +2267,7 @@ impl CapPartReceiver {
     /// [`Self::missing`] as `Want` messages within the bounds of §7: each
     /// names at most [`MAX_WANT_RANGES`] ranges and [`MAX_WANT_PARTS`]
     /// parts, a long run split across several.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn wants(&self, stream: StreamId) -> Vec<Want> {
         self.missing(stream)
             .iter()
@@ -1631,37 +2277,96 @@ impl CapPartReceiver {
 
     /// Drop every partial `peer` opened (its session ended). Their parts
     /// are marked missing again.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(),
+        ensures final(self).wf(), final(self).thinner(*old(self)),
+    ))]
     pub fn forget_peer(&mut self, peer: u64) {
         let ids: Vec<PartialId> = self
             .by_peer
             .get(&peer)
-            .map(|q| q.iter().copied().collect())
+            .map(|q: &VecDeque<PartialId>| q.iter().map(|x: &PartialId| *x).collect())
             .unwrap_or_default();
+        #[cfg_attr(verus_only, verus_spec(invariant self.wf(), self.thinner(*old(self)),
+        ))]
         for id in ids {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost before = *self; }
             self.drop_partial(id, true);
+            #[cfg(verus_only)]
+            proof! { self.thinner_thinner(before, *old(self)); }
         }
     }
 
     /// Forget every stream of `origin`, and its partials, without events.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(),
+        ensures final(self).wf(), final(self).thinner(*old(self)),
+    ))]
     pub fn forget_origin(&mut self, origin: u64) {
-        let ids: Vec<PartialId> = self
-            .partials
-            .keys()
-            .filter(|id| id.stream.origin == origin)
-            .copied()
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
+        let of_origin = self.partials.keys().filter(
+            #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (id.stream.origin == origin)))]
+            |id: &&PartialId| id.stream.origin == origin,
+        );
+        let ids: Vec<PartialId> = of_origin
+            .map(
+                #[cfg_attr(verus_only, verus_spec(id: PartialId => ensures id == *x))]
+                |x: &PartialId| *x,
+            )
             .collect();
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) && id.stream.origin == origin implies ids@.contains(id) by {
+                let keys = IteratorSpec::remaining(&filter_iter(of_origin));
+                refs_index(keys);
+                assert(keys.unref().to_set().contains(id));
+                let i = choose|i: int| 0 <= i < keys.len() && *#[trigger] keys[i] == id;
+                kept_is_there(keys, filter_keep(of_origin), IteratorSpec::remaining(&of_origin), i);
+                let k = choose|k: int| 0 <= k < IteratorSpec::remaining(&of_origin).len() && IteratorSpec::remaining(&of_origin)[k] == keys[i];
+                assert(ids@[k] == id);
+            }
+        }
+        #[cfg_attr(verus_only, verus_spec(it =>
+                invariant
+                    self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)), it.seq() == ids@,
+                    forall|i: int| 0 <= i < it.index() ==> !self.partials@.contains_key(#[trigger] ids@[i]),
+        ))]
         for id in ids {
             self.remove_partial(id);
         }
-        let (order, incomplete) = (&mut self.order, &mut self.incomplete);
-        self.streams.retain(|stream, state| {
-            let keep = stream.origin != origin;
-            if !keep {
-                order.remove(&(state.rank, *stream));
-                incomplete.remove(stream);
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) implies id.stream.origin != origin by {
+                if id.stream.origin == origin { assert(old(self).partials@.contains_key(id)); assert(ids@.contains(id)); }
             }
-            keep
-        });
+        }
+        let gone: Vec<StreamId> = self
+            .streams
+            .keys()
+            .filter(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (s.origin == origin)))]
+                |s: &&StreamId| s.origin == origin,
+            )
+            .map(
+                #[cfg_attr(verus_only, verus_spec(s: StreamId => ensures s == *x))]
+                |x: &StreamId| *x,
+            )
+            .collect();
+        #[cfg_attr(verus_only, verus_spec(it =>
+                invariant
+                    self.wf(), self.thinner(*old(self)), forall|i: int| 0 <= i < it.seq().len() ==> (#[trigger] it.seq()[i]).origin == origin,
+                    forall|id: PartialId| #[trigger] self.partials@.contains_key(id) ==> id.stream.origin != origin,
+        ))]
+        for stream in gone {
+            #[cfg(verus_only)]
+            proof! { broadcast use all_keys; }
+            if let Some(state) = self.streams.remove(&stream) {
+                self.order.remove(&(state.rank, stream));
+                self.incomplete.remove(&stream);
+            }
+        }
     }
 }
 
