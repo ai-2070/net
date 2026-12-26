@@ -1124,12 +1124,12 @@ struct RedexFileConfigJson {
 /// the core. All fields are optional — omitted ones fall back to
 /// the core's defaults (`factor=3`, `heartbeat_ms=500`,
 /// `placement=Standard`, `on_under_capacity=Withdraw`,
-/// `replication_budget_fraction=0.5`).
+/// `on_behind_retention=Hold`, `replication_budget_fraction=0.5`).
 ///
 /// `placement` rides as a tagged enum so the Go side serializes a
 /// flat JSON object rather than choosing between a nested form and
-/// an enum string per-strategy. `on_under_capacity` is a flat
-/// string.
+/// an enum string per-strategy. `on_under_capacity` and
+/// `on_behind_retention` are flat strings.
 #[derive(Deserialize, Default)]
 struct RedexReplicationConfigJson {
     factor: Option<u8>,
@@ -1141,6 +1141,9 @@ struct RedexReplicationConfigJson {
     leader_pinned: Option<u64>,
     /// `"withdraw"` (default), `"evict_oldest"`.
     on_under_capacity: Option<String>,
+    /// `"hold"` (default), `"reset"`
+    /// (`ReplicationConfig::on_behind_retention`).
+    on_behind_retention: Option<String>,
     replication_budget_fraction: Option<f32>,
     /// Placement hints for `"standard"` / `"colocation_strict"`:
     /// `colocate-with`, `colocate-with-strict` (required by
@@ -1157,7 +1160,9 @@ struct RedexReplicationConfigJson {
 
 impl RedexReplicationConfigJson {
     fn into_config(self) -> Result<crate::adapter::net::redex::ReplicationConfig, &'static str> {
-        use crate::adapter::net::redex::{PlacementStrategy, ReplicationConfig, UnderCapacity};
+        use crate::adapter::net::redex::{
+            BehindRetention, PlacementStrategy, ReplicationConfig, UnderCapacity,
+        };
         let mut cfg = ReplicationConfig::new();
         if let Some(f) = self.factor {
             cfg = cfg.with_factor(f);
@@ -1191,6 +1196,12 @@ impl RedexReplicationConfigJson {
             Some(_) => return Err("unknown on_under_capacity policy"),
         };
         cfg = cfg.with_on_under_capacity(policy);
+        let behind = match self.on_behind_retention.as_deref() {
+            None | Some("hold") => BehindRetention::Hold,
+            Some("reset") => BehindRetention::Reset,
+            Some(_) => return Err("unknown on_behind_retention policy"),
+        };
+        cfg = cfg.with_on_behind_retention(behind);
         if let Some(fr) = self.replication_budget_fraction {
             cfg = cfg.with_replication_budget_fraction(fr);
         }
@@ -6288,7 +6299,30 @@ mod tests {
         let rc = open_file(r, "ffi/repl_invalid_policy", Some(cfg));
         assert_eq!(rc, NET_ERR_REDEX);
 
+        // Unknown on_behind_retention.
+        let cfg = r#"{"replication":{"on_behind_retention":"impossible"}}"#;
+        let rc = open_file(r, "ffi/repl_invalid_behind", Some(cfg));
+        assert_eq!(rc, NET_ERR_REDEX);
+
         unsafe { net_redex_free(r) };
+    }
+
+    #[test]
+    fn on_behind_retention_reaches_the_config() {
+        use crate::adapter::net::redex::BehindRetention;
+        let parse = |json: &str| {
+            let config: RedexReplicationConfigJson = serde_json::from_str(json).unwrap();
+            config.into_config().unwrap().on_behind_retention
+        };
+        assert_eq!(parse("{}"), BehindRetention::Hold);
+        assert_eq!(
+            parse(r#"{"on_behind_retention":"hold"}"#),
+            BehindRetention::Hold
+        );
+        assert_eq!(
+            parse(r#"{"on_behind_retention":"reset"}"#),
+            BehindRetention::Reset
+        );
     }
 
     /// NULL `redex` to the replication functions surfaces 0 /

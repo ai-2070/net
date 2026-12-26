@@ -44,9 +44,10 @@ use ::net::adapter::net::cortex::workflow::{
 };
 use ::net::adapter::net::cortex::WaitForTokenError as InnerWaitForTokenError;
 use ::net::adapter::net::redex::{
-    FsyncPolicy as InnerFsyncPolicy, PlacementStrategy as InnerPlacementStrategy,
-    Redex as InnerRedex, RedexError as InnerRedexError, RedexEvent as InnerRedexEvent,
-    RedexFile as InnerRedexFile, RedexFileConfig, ReplicationConfig as InnerReplicationConfig,
+    BehindRetention as InnerBehindRetention, FsyncPolicy as InnerFsyncPolicy,
+    PlacementStrategy as InnerPlacementStrategy, Redex as InnerRedex,
+    RedexError as InnerRedexError, RedexEvent as InnerRedexEvent, RedexFile as InnerRedexFile,
+    RedexFileConfig, ReplicationConfig as InnerReplicationConfig,
     UnderCapacity as InnerUnderCapacity, WriteToken as InnerWriteToken,
 };
 use bytes::Bytes;
@@ -687,6 +688,11 @@ pub struct ReplicationConfigJs {
     /// replica role; `"evict-oldest"` calls retention sweep and
     /// retries.
     pub on_under_capacity: Option<String>,
+    /// What a persistent replica that holds events does when its leader has
+    /// trimmed the next ones. `"hold"` (default) keeps its log and gets no
+    /// further events; `"reset"` starts again at the first event the leader
+    /// still has, and sets the old ones aside on disk.
+    pub on_behind_retention: Option<String>,
     /// Bandwidth budget for replication-sync I/O as a fraction of
     /// measured NIC peak. Range `(0.0, 1.0]`. Defaults to `0.5`
     /// when omitted.
@@ -857,6 +863,17 @@ fn resolve_under_capacity(s: Option<String>) -> Result<InnerUnderCapacity> {
     }
 }
 
+fn resolve_behind_retention(s: Option<String>) -> Result<InnerBehindRetention> {
+    match s.as_deref() {
+        None | Some("hold") => Ok(InnerBehindRetention::Hold),
+        Some("reset") => Ok(InnerBehindRetention::Reset),
+        Some(other) => Err(redex_err(
+            "replication.on_behind_retention",
+            format!("unknown policy {other:?}; expected 'hold' or 'reset'"),
+        )),
+    }
+}
+
 fn resolve_replication_config(cfg: ReplicationConfigJs) -> Result<InnerReplicationConfig> {
     let mut out = InnerReplicationConfig::new();
     if let Some(f) = cfg.factor {
@@ -883,6 +900,7 @@ fn resolve_replication_config(cfg: ReplicationConfigJs) -> Result<InnerReplicati
         out = out.with_leader_pinned(Some(redex_bigint_u64("replication.leader_pinned", leader)?));
     }
     out = out.with_on_under_capacity(resolve_under_capacity(cfg.on_under_capacity)?);
+    out = out.with_on_behind_retention(resolve_behind_retention(cfg.on_behind_retention)?);
     if let Some(fraction) = cfg.replication_budget_fraction {
         out = out.with_replication_budget_fraction(fraction as f32);
     }

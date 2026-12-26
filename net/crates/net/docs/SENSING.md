@@ -258,6 +258,17 @@ A new announcement or a restart travels at once too. Its first update voids what
 a consumer holds from that provider, so the consumer takes it without waiting for
 its interval, and the provider sends every live stream's update together.
 
+Those updates fill several datagrams, and one of them may be lost. The consumer
+then holds nothing for the streams in it. For its retained demand it notices:
+once no first update has arrived for one measured round trip (at least the
+cadence floor), it registers again for each stream still missing, and again
+after twice as long each time. For three updates after a new announcement the
+provider answers such a registration with an extra update, at the cadence floor
+at most. When nothing is lost nothing is asked for. An older provider takes the
+repeat as an ordinary refresh, and the stream is back with its next scheduled
+update. A stream watched through an organization leader, or by a caller that
+keeps its own leases, also waits for that update.
+
 The state edge is a **wake, never a value**. A woken beat carries
 whatever the evaluator reads at beat time, so publish the new state
 *before* announcing the edge — an edge announced first simply re-signs

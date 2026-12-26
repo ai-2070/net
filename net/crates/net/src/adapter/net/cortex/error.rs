@@ -54,4 +54,19 @@ pub enum CortexAdapterError {
     /// `state` had never seen them.
     #[error("StartPosition::{0} requires open_from_snapshot, not open")]
     InvalidStartPosition(&'static str),
+
+    /// A checkpoint or snapshot ends before its log begins. The events
+    /// between them are gone: retention dropped them, or a replica skipped
+    /// what its leader had already dropped. Folding the rest of the log onto
+    /// that state would hide the hole, so the open is refused.
+    #[error(
+        "the saved state ends at seq {state_ends_at}, but its log begins at seq {log_starts_at}: \
+         the events between them are gone"
+    )]
+    StateBehindLog {
+        /// The last event the state contains.
+        state_ends_at: u64,
+        /// The first event the log can still give.
+        log_starts_at: u64,
+    },
 }

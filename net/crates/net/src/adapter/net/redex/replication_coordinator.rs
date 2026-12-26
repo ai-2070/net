@@ -429,6 +429,12 @@ impl ReplicationCoordinator {
         }
     }
 
+    /// Forget the recorded tail: the log below it is no longer here. For a
+    /// replica that skipped to what its leader still has.
+    pub(super) fn restart_tail_seq(&self) {
+        self.tail_seq.store(0, Ordering::Relaxed);
+    }
+
     /// Channel identity (read-only — fixed at construction time).
     pub fn channel(&self) -> &ChannelIdentity {
         &self.channel

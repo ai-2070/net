@@ -1335,6 +1335,99 @@ mod network_tests {
         }
     }
 
+    /// Its state is a hash over all it has processed, in order.
+    struct Digest(Bytes);
+
+    impl MeshDaemon for Digest {
+        fn name(&self) -> &str {
+            "digest"
+        }
+        fn requirements(&self) -> CapabilityFilter {
+            CapabilityFilter::default()
+        }
+        fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+            let mut state = blake3::Hasher::new();
+            state.update(&self.0);
+            state.update(&event.link.to_bytes());
+            state.update(&event.received_at.to_le_bytes());
+            state.update(&event.payload);
+            self.0 = Bytes::copy_from_slice(state.finalize().as_bytes());
+            Ok(vec![])
+        }
+        fn snapshot(&self) -> Option<Bytes> {
+            Some(self.0.clone())
+        }
+        fn restore(&mut self, state: Bytes) -> Result<(), DaemonError> {
+            self.0 = state;
+            Ok(())
+        }
+    }
+
+    /// Events that arrive during a move go with the daemon whatever their size,
+    /// in their place among the others, in messages and as a log on disk. One
+    /// over 7,000 bytes used to break the move off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_daemon_takes_its_large_events_with_it() {
+        const MOST: usize = wire::MAX_BUFFERED_EVENT_PAYLOAD;
+        let sizes = [
+            10,
+            MOST - 1,
+            MOST,
+            20,
+            MOST + 1,
+            30,
+            wire::MAX_MIGRATION_MESSAGE_BYTES + 1,
+            2 * MOST,
+            2 * MOST + 1,
+            0,
+            3 << 20,
+            40,
+        ];
+        for on_disk in [false, true] {
+            if on_disk && !cfg!(feature = "dataforts") {
+                continue;
+            }
+            let large_from = on_disk.then_some(64 << 10);
+            let ([a, b], _) = connected::<2>(0, true, large_from).await;
+            let keypair = EntityKeypair::generate();
+            let origin = keypair.origin_hash();
+            let config = DaemonHostConfig::default();
+            let new = || Box::new(Digest(Bytes::new())) as Box<dyn MeshDaemon>;
+            let host = DaemonHost::new(new(), keypair.clone(), config.clone());
+            a.daemons.register(host).unwrap();
+            let handler = b.mesh.migration_handler.load_full().unwrap();
+            let factories = handler.target_handler().factories();
+            factories.register(keypair, config, new).unwrap();
+            let lost = a.lose_every(50);
+
+            // The snapshot is taken by this, so the events come after it.
+            let (source, target) = (a.mesh.node_id(), b.mesh.node_id());
+            let first = a.orchestrator.start_migration(origin, source, target);
+            for (seq, size) in sizes.into_iter().enumerate() {
+                let event = CausalEvent {
+                    link: crate::adapter::net::state::causal::CausalLink {
+                        origin_hash: 9,
+                        horizon_encoded: 1,
+                        sequence: seq as u64,
+                        parent_hash: 2,
+                    },
+                    payload: (0..size).map(|i| (i / 7 + i + seq) as u8).collect(),
+                    received_at: 3,
+                };
+                a.daemons.deliver(origin, &event).unwrap();
+            }
+            let expected = a.state(origin).unwrap();
+            for message in first.unwrap() {
+                let sent = a.mesh.send_migration_message(target, &message);
+                sent.await.unwrap();
+            }
+            until("the migration", || !a.orchestrator.is_migrating(origin)).await;
+            assert!(!a.daemons.contains(origin), "on disk: {on_disk}");
+            assert_eq!(b.state(origin), Some(expected), "on disk: {on_disk}");
+            assert!(on_disk || lost.load(Ordering::Relaxed) > 0);
+        }
+    }
+
     /// A daemon that writes its state as a stream is never asked for all of it,
     /// at either end. One whose state is too large stays.
     #[cfg(feature = "dataforts")]

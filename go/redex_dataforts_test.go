@@ -167,6 +167,44 @@ func TestRedexReplicationPeerSyncRateReachesTheConfig(t *testing.T) {
 	}
 }
 
+// OnBehindRetention reaches the channel's config, and an unknown policy is
+// refused.
+func TestRedexReplicationBehindRetentionReachesTheConfig(t *testing.T) {
+	a, _, cleanup := meshHandshakePair(t)
+	defer cleanup()
+	r := NewRedex("")
+	defer r.Free()
+	if err := r.EnableReplication(a); err != nil {
+		t.Fatalf("EnableReplication: %v", err)
+	}
+	defer r.DisableReplication()
+
+	open := func(name string, policy BehindRetentionPolicy) error {
+		f, err := r.OpenFile(name, &RedexFileConfig{
+			Replication: &RedexReplicationConfig{Factor: 1, OnBehindRetention: policy},
+		})
+		if err == nil {
+			t.Cleanup(func() { f.Close() })
+		}
+		return err
+	}
+	if err := open("go/repl/unknown", "discard"); err == nil {
+		t.Fatal("an unknown policy was accepted")
+	}
+	if err := open("go/repl/behind", BehindRetentionReset); err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	if err := open("go/repl/behind", BehindRetentionHold); err == nil {
+		t.Fatal("a reopen with another policy was accepted: the setting was dropped")
+	}
+	if err := open("go/repl/default", BehindRetentionHold); err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	if err := open("go/repl/default", ""); err != nil {
+		t.Fatalf("Hold is not the default: %v", err)
+	}
+}
+
 // The data-arrival witness: written on A, read back on B.
 func TestRedexReplicationCarriesDataBetweenNodes(t *testing.T) {
 	a, b, cleanup := meshHandshakePair(t)

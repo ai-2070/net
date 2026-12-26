@@ -1402,3 +1402,68 @@ async fn a_reclaimed_candidacy_is_released_when_its_resolver_drops() {
     )
     .await;
 }
+
+/// Audit issue 177: the leader of a persistent channel has trimmed its log,
+/// and a new, empty persistent replica joins. It gets what the leader still
+/// has, and goes on from there after a restart.
+#[cfg(feature = "redex-disk")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_persistent_replica_joins_a_trimmed_channel() {
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_a, &node_b).await;
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let manager = |node: &Arc<MeshNode>, dir: &tempfile::TempDir| {
+        let redex = Arc::new(Redex::new().with_persistent_dir(dir.path()));
+        redex.enable_replication(node.clone());
+        redex
+    };
+    let name = cn("repl/late-joiner");
+    let cfg = RedexFileConfig::default()
+        .with_persistent(true)
+        .with_replication(Some(
+            ReplicationConfig::new()
+                .with_heartbeat_ms(100)
+                .with_placement(PlacementStrategy::Pinned(vec![
+                    node_a.node_id(),
+                    node_b.node_id(),
+                ]))
+                .with_leader_pinned(Some(node_a.node_id())),
+        ));
+    let redex_a = manager(&node_a, &dirs[0]);
+    let trimmed = cfg.clone().with_retention_max_events(5);
+    let leader = redex_a.open_file(&name, trimmed).unwrap();
+    let coord = redex_a.replication_coordinator_for(&name).unwrap();
+    wait_until(5, "A never led", || coord.role() == ReplicaRole::Leader).await;
+    for i in 0..20u32 {
+        leader.append(format!("event-{i}").as_bytes()).unwrap();
+    }
+    leader.try_sweep_retention().unwrap();
+
+    let redex_b = manager(&node_b, &dirs[1]);
+    let replica = redex_b.open_file(&name, cfg.clone()).unwrap();
+    wait_until(10, "the new replica never joined", || {
+        replica.next_seq() == 20
+    })
+    .await;
+    assert_eq!(replica.lowest_retained_seq(), Some(15));
+    redex_b.disable_replication_and_wait().await;
+    redex_b.close_file(&name).unwrap();
+    drop((replica, redex_b));
+    leader.append(b"while it was away").unwrap();
+
+    let redex_b = manager(&node_b, &dirs[1]);
+    let replica = redex_b.open_file(&name, cfg).unwrap();
+    assert_eq!(replica.lowest_retained_seq(), Some(15));
+    wait_until(10, "it never caught up again", || replica.next_seq() == 21).await;
+    let events = replica.read_range(15, 21);
+    assert_eq!(events.len(), 6);
+    assert_eq!(events[0].payload.as_ref(), b"event-15");
+    assert_eq!(events[5].payload.as_ref(), b"while it was away");
+    assert_eq!(
+        replica.chain_digest_before(21),
+        leader.chain_digest_before(21)
+    );
+    redex_a.disable_replication_and_wait().await;
+    redex_b.disable_replication_and_wait().await;
+}

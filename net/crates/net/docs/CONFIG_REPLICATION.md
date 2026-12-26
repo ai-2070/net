@@ -237,6 +237,40 @@ persistent-tier write fail).
 policy, so the operator-facing counter reflects every disk-pressure
 event.
 
+### `on_behind_retention: BehindRetention`
+
+What a persistent replica that holds events does when its leader has
+trimmed the ones that come next: it was away for longer than the leader
+keeps events. There is a gap between its log and all the leader still
+has, so it cannot catch up. A replica that is empty or in memory skips
+the gap whatever this says.
+
+- **`Hold`** (default) — keep the log as it is and get no further
+  events. The replica asks again at growing intervals up to 30 s, and
+  counts each refusal in `behind_retention_total`.
+- **`Reset`** — start again at the first event the leader still has.
+  The old events may be the only copy, as nobody else is asked, so
+  they are kept: their directory is renamed to `behind@<first>-<end>`
+  inside the channel's directory (`<end>` is the sequence after the
+  last). To read them, rename it to `v0000000001` in the directory of
+  another, new channel and open that one. One such directory is kept
+  per channel; the next reset replaces it, and closing and unlinking
+  the channel deletes it. It can take as much disk again as the
+  channel's log.
+
+A reset does not happen on any doubt: while a typed store (tasks,
+memories) is open on the channel, while the replica is quarantined
+because its log contradicts the leader's, or if the leader does not say
+where its log begins. The replica then holds, and is counted. A typed
+store whose checkpoint ends before the log begins refuses to open.
+
+On Windows a directory cannot be renamed while a file in it is open. The
+old events then stay in `v<number>` until the next open of the channel.
+
+Bindings: `onBehindRetention` (Node), `replication_on_behind_retention`
+(Python), `OnBehindRetention` (Go), `on_behind_retention` (C JSON), each
+`"hold"` or `"reset"`.
+
 ### `replication_budget_fraction: f32`
 
 Fraction of measured NIC peak that replication-sync I/O may
@@ -377,7 +411,7 @@ the `ReplicationMetricsRegistry`. Prometheus shapes:
 | `dataforts_replication_skip_ahead_total{channel}` | counter | `BadRange` NACKs received (gap exceeded `skip_threshold`). |
 | `dataforts_replication_election_thrash_total{channel}` | counter | `MissedHeartbeats` transitions; > 1/30s indicates instability. |
 | `dataforts_replication_candidacy_refused_total{channel}` | counter | This node could not advertise itself as a replica, because its capability set is full (8,192 tags). Retried every 30 s. |
-| `dataforts_replication_behind_retention_total{channel}` | counter | A persistent replica asked for events its leader has trimmed. It is stuck, and gets no further events, while this rises. |
+| `dataforts_replication_behind_retention_total{channel}` | counter | A replica asked for events its leader has trimmed and could not catch up: its file is persistent and holds events, or the leader trims faster than it gets one. It gets no events while this rises. |
 | `dataforts_replication_witness_withdrawals_total{channel}` | counter | Reserved for Phase E witness coordination. |
 
 Render via `ReplicationMetricsRegistry::snapshot().prometheus_text()`.
@@ -396,7 +430,7 @@ Option<Arc<ReplicationCoordinator>>` returns the coordinator handle.
 | `skip_ahead_total` > 0 | Replica fell more than `skip_threshold` behind; leader's retained range trimmed past replica's tail | Either accept the data loss or bump leader's retention caps |
 | `election_thrash_total` rising | Two replicas oscillating leadership under flaky connectivity | Investigate the proximity graph; partition-detector should fire if pathology is partition-shaped |
 | `candidacy_refused_total` rising | The node's capability set is full. Every replicated channel, and so every replicated blob chunk, adds a tag | The channel has no replica here. Spread channels or blobs over more nodes, or serve fewer tools from this one |
-| `behind_retention_total` rising | The leader's retention trimmed events a persistent replica still needed, or the replica is new. A persistent file cannot skip ahead | Keep the replica in memory, or give it a copy of the leader's channel directory, taken while the leader has the file closed. Raise the leader's retention caps so that a replica that was away can still catch up |
+| `behind_retention_total` rising | The leader's retention trimmed events a persistent replica still needed. A persistent file that holds events does not skip ahead. (Or the leader trims each event before the replica gets it) | Set `on_behind_retention` to `Reset`, or close the channel on the replica, move its directory away and open it again: either way it starts at what the leader still has. Raise the leader's retention caps so that a replica that was away can still catch up |
 
 ## Limits + non-goals
 
@@ -406,14 +440,15 @@ Option<Arc<ReplicationCoordinator>>` returns the coordinator handle.
 - **Replication is best-effort under pressure** — the leader's
   replication factor is a hard guarantee, but individual replicas
   fall back to `UnderCapacity` policy when local storage saturates.
-- **Skip-ahead is heap-only** — when the leader's `SyncResponse`
-  carries `first_seq` above the replica's local tail (the leader
-  trimmed past the replica's retained range), the replica calls
-  `RedexFile::skip_to(first_seq)` and retries the apply. Persistent
-  files (`redex-disk`) reject `skip_to` with a typed error; affected
-  replicas stay at their tail, ask again at growing intervals up to
-  30 s, and count each refusal in `behind_retention_total`, while the
-  persistent-tier truncate+rebuild path waits for v2.
+- **Skip-ahead leaves a gap** — when the leader has trimmed what a
+  replica needs next, the replica goes on at the first event the
+  leader still has. A replica in memory drops what it holds. A
+  persistent one skips only while it holds no event, as a new one
+  does; with events, `on_behind_retention` decides. A persistent file with a typed store open
+  on it never skips: the store would miss events.
+- **A replica that skipped claims nothing yet** — until its first event
+  is durable it reports tail 0, and leaves an election to a peer that
+  has events.
 - **DST coverage is partial** — pure-logic pieces (state machine,
   election, catch-up helpers, runtime tick) have unit tests; the
   full deterministic-simulation harness for partition + retention-

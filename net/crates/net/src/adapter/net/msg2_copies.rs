@@ -97,6 +97,18 @@ impl Msg2Copies {
             next_hop: copy.next_hop,
         })
     }
+
+    /// Until when a msg2 held at `now` may still be asked for again. `None`
+    /// when none may.
+    pub(super) fn open_until(&self, now: Instant) -> Option<Instant> {
+        let copies = self.copies.lock();
+        copies
+            .values()
+            .filter(|c| c.resends < MAX_RESENDS)
+            .map(|c| c.sent_at + COPY_LIFETIME)
+            .filter(|until| *until > now)
+            .max()
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +142,11 @@ mod tests {
             assert_eq!(again.session_id, 7);
         }
         assert!(copies.take_resend(&ephemeral(1), now).is_none(), "bounded");
+        assert_eq!(copies.open_until(now), None, "nothing left to say");
+
+        copies.keep(ephemeral(3), sent(8), now);
+        assert_eq!(copies.open_until(now), Some(now + COPY_LIFETIME));
+        assert_eq!(copies.open_until(now + COPY_LIFETIME), None);
     }
 
     #[test]

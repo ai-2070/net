@@ -214,7 +214,8 @@ type MigrationLimits struct {
 	MaxLogBytes uint64
 	// ChunkDir is where the encrypted chunks of large snapshots are kept while
 	// a daemon moves. A directory for this alone. Large moves need one on the
-	// source and on the target.
+	// source and on the target. A target also records there which daemons it
+	// has restored, of any size, to know it after a restart.
 	ChunkDir string
 }
 

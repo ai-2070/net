@@ -117,6 +117,10 @@ pub(super) struct RecoveredSegment {
     /// validate. The file layer checks that its `seq` matches the first
     /// retained position before trusting it.
     pub chain_anchor: Option<ChainAnchor>,
+    /// Whether the file was moved to where it starts and has held no event
+    /// since (the generation's `start` sidecar). Not so for a file that
+    /// retention emptied: that one held everything below its next sequence.
+    pub awaits_first_event: bool,
 }
 
 /// File name of a generation's chain-anchor sidecar (REPL-07).
@@ -145,13 +149,7 @@ fn read_chain_anchor(gen_dir: &Path) -> Result<Option<ChainAnchor>, RedexError> 
 
 /// Write `anchor` as `dir`'s chain-anchor sidecar and sync it.
 fn write_chain_anchor_file(path: &Path, anchor: ChainAnchor) -> std::io::Result<()> {
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-    f.write_all(&encode_anchor(anchor))?;
-    f.sync_all()
+    write_synced(path, &encode_anchor(anchor))
 }
 
 /// File name of a generation's sequence-floor sidecar (PERSIST-01).
@@ -168,17 +166,21 @@ fn encode_seq_floor(floor: u64) -> [u8; 16] {
     buf
 }
 
-/// Read a generation's sequence-floor sidecar. `0` when it is missing
-/// (older generations) or does not validate (logged).
-fn read_seq_floor(gen_dir: &Path) -> u64 {
-    let path = gen_dir.join(SEQ_FLOOR_FILE);
-    let bytes = match std::fs::read(&path) {
+/// What a generation's sequence-floor sidecar says.
+enum SeqFloor {
+    /// There is none: an older generation, or one never compacted.
+    Missing,
+    Floor(u64),
+    /// It is there and cannot be read or does not validate. Why.
+    Damaged(String),
+}
+
+/// Read a generation's sequence-floor sidecar.
+fn read_seq_floor(gen_dir: &Path) -> SeqFloor {
+    let bytes = match std::fs::read(gen_dir.join(SEQ_FLOOR_FILE)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "redex: unreadable seq-floor sidecar; ignoring");
-            return 0;
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SeqFloor::Missing,
+        Err(e) => return SeqFloor::Damaged(e.to_string()),
     };
     let valid = bytes.len() == 16 && {
         let floor_bytes: [u8; 8] = bytes[0..8].try_into().unwrap_or_default();
@@ -186,10 +188,90 @@ fn read_seq_floor(gen_dir: &Path) -> u64 {
         claimed == xxhash_rust::xxh3::xxh3_64(&floor_bytes)
     };
     if !valid {
-        tracing::warn!(path = %path.display(), "redex: corrupt seq-floor sidecar; ignoring");
-        return 0;
+        return SeqFloor::Damaged("its checksum does not match".into());
     }
-    u64::from_le_bytes(bytes[0..8].try_into().unwrap_or_default())
+    SeqFloor::Floor(u64::from_le_bytes(
+        bytes[0..8].try_into().unwrap_or_default(),
+    ))
+}
+
+/// The lowest sequence the recovered log may resume at. `holds_events` says
+/// whether it has any, and `starts_late` whether it has a `start` sidecar.
+///
+/// A log with events resumes after the last one at least, so a damaged
+/// sidecar is only logged. For an empty log the sidecar is all there is:
+/// without it the file would start again at 0 and give out sequences that
+/// cursors, checkpoints and other replicas already name. So the open fails.
+fn seq_floor(gen_dir: &Path, holds_events: bool, starts_late: bool) -> Result<u64, RedexError> {
+    let problem = match read_seq_floor(gen_dir) {
+        SeqFloor::Floor(floor) => return Ok(floor),
+        SeqFloor::Missing if holds_events || !starts_late => return Ok(0),
+        SeqFloor::Missing => "it is missing".to_string(),
+        SeqFloor::Damaged(why) => why,
+    };
+    let path = gen_dir.join(SEQ_FLOOR_FILE);
+    if holds_events {
+        tracing::warn!(path = %path.display(), problem, "redex: damaged seq-floor sidecar; ignoring");
+        return Ok(0);
+    }
+    Err(RedexError::Io(format!(
+        "redex: this log holds no event, and {}, which says where it goes on, is damaged: \
+         {problem}. Starting again at 0 would give out sequences twice. To start over, move the \
+         channel's directory away",
+        path.display()
+    )))
+}
+
+/// File name of the sidecar of a generation that starts at the sequence in
+/// `seq` and not where an earlier log ended: a replica's, moved to the first
+/// event its leader still has. It counts only while the log is empty. The
+/// contents repeat the sequence; an older version ignores the file.
+const START_FILE: &str = "start";
+
+/// File name of the sidecar that says a generation is not to be deleted once
+/// another replaces it, but set aside: a replica gave its events up to follow
+/// a leader that no longer has them, and this may be the only copy. Holds the
+/// first sequence and the one after the last, and a checksum. It is written
+/// before the manifest is flipped, so it counts only in a generation that is
+/// not the live one.
+const SET_ASIDE_FILE: &str = "set-aside";
+
+/// What the directory of a generation that was set aside is called, before its
+/// range of sequences. No channel can be: `@` is not allowed in a name.
+const SET_ASIDE_PREFIX: &str = "behind@";
+
+fn encode_set_aside(held: std::ops::Range<u64>) -> [u8; 24] {
+    let mut buf = [0u8; 24];
+    buf[0..8].copy_from_slice(&held.start.to_le_bytes());
+    buf[8..16].copy_from_slice(&held.end.to_le_bytes());
+    let checksum = xxhash_rust::xxh3::xxh3_64(&buf[0..16]);
+    buf[16..24].copy_from_slice(&checksum.to_le_bytes());
+    buf
+}
+
+fn decode_set_aside(bytes: &[u8]) -> Option<std::ops::Range<u64>> {
+    let bytes: &[u8; 24] = bytes.try_into().ok()?;
+    let word = |i: usize| Some(u64::from_le_bytes(bytes[i..i + 8].try_into().ok()?));
+    (word(16)? == xxhash_rust::xxh3::xxh3_64(&bytes[0..16])).then_some(word(0)?..word(8)?)
+}
+
+/// Create or replace the file at `path` with `bytes`, and sync it.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Remove the file at `path`, if it is there.
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Disk-backed durability segment: append-only idx + dat files,
@@ -323,6 +405,13 @@ pub(super) struct DiskSegment {
     /// untouched so reopen replays a consistent picture.
     #[cfg(test)]
     fail_next_compact: AtomicBool,
+    /// Test-only injection: the next `publish` that gets to this step stops
+    /// there, as a crash would.
+    #[cfg(test)]
+    fail_at_step: Mutex<Option<PublishStep>>,
+    /// Test-only: `fail_at_step` was reached.
+    #[cfg(test)]
+    stopped: AtomicBool,
     /// Test-only injection: when set, the next `idx.metadata()`
     /// call inside an append path returns `RedexError::Io`. Used
     /// to exercise the append rollback path — that an idx
@@ -344,6 +433,31 @@ pub(super) struct DiskSegment {
     /// fsync cadence without racing real I/O.
     #[cfg(test)]
     sync_count: AtomicU64,
+}
+
+/// What [`DiskSegment::publish`] writes.
+struct Generation<'a> {
+    index: &'a [RedexEntry],
+    timestamps: &'a [u64],
+    /// Copy the live generation's payload from this byte on. `None` for none
+    /// of it.
+    dat_from: Option<u64>,
+    next_seq_floor: u64,
+    chain_anchor: Option<ChainAnchor>,
+    /// See [`RecoveredSegment::awaits_first_event`].
+    awaits_first_event: bool,
+}
+
+/// Test-only: where a [`DiskSegment::publish`] can be made to stop.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublishStep {
+    /// The new directory is written and synced.
+    Written,
+    /// Its files are open, and the manifest is about to be flipped.
+    Opened,
+    /// The manifest names the new generation, and the old one is still there.
+    Flipped,
 }
 
 impl DiskSegment {
@@ -674,8 +788,11 @@ impl DiskSegment {
                 let _ = file.set_len((index.len() * 8) as u64);
             }
         }
-        let recovered_seq_floor = read_seq_floor(&live_dir);
+        let start_sidecar = live_dir.join(START_FILE).try_exists();
+        let start_sidecar = start_sidecar.map_err(RedexError::io)?;
+        let recovered_seq_floor = seq_floor(&live_dir, !index.is_empty(), start_sidecar)?;
         let recovered_chain_anchor = read_chain_anchor(&live_dir)?;
+        let awaits_first_event = start_sidecar && index.is_empty();
 
         let idx_file = OpenOptions::new()
             .create(true)
@@ -744,6 +861,10 @@ impl DiskSegment {
             #[cfg(test)]
             fail_next_compact: AtomicBool::new(false),
             #[cfg(test)]
+            fail_at_step: Mutex::new(None),
+            #[cfg(test)]
+            stopped: AtomicBool::new(false),
+            #[cfg(test)]
             fail_next_idx_metadata: AtomicBool::new(false),
             #[cfg(test)]
             fail_next_ts_metadata: AtomicBool::new(false),
@@ -771,7 +892,14 @@ impl DiskSegment {
             // file layer trusts it only if its seq still names the first
             // retained entry, and a mid-file entry recovery dropped shows
             // up as a chain that no longer matches the leader's.
-            disk.compact_to(&index, &ts, 0, next_seq_floor, recovered_chain_anchor)?;
+            disk.publish(Generation {
+                index: &index,
+                timestamps: &ts,
+                dat_from: Some(0),
+                next_seq_floor,
+                chain_anchor: recovered_chain_anchor,
+                awaits_first_event,
+            })?;
             tracing::warn!(
                 entries = index.len(),
                 generation = disk.live_gen.load(Ordering::Acquire),
@@ -779,6 +907,13 @@ impl DiskSegment {
                  as a fresh generation"
             );
             timestamps = Some(ts);
+        }
+
+        // A mark in the live generation is from an attempt to replace it that
+        // did not get as far as the manifest.
+        let mark = gen_dir(&disk.dir, disk.live_gen.load(Ordering::Acquire)).join(SET_ASIDE_FILE);
+        if let Err(error) = remove_if_there(&mark) {
+            tracing::warn!(%error, path = %mark.display(), "redex: could not remove a mark");
         }
 
         // Sweep any orphan generation directories left behind by a
@@ -796,6 +931,7 @@ impl DiskSegment {
             timestamps,
             next_seq_floor: recovered_seq_floor,
             chain_anchor: recovered_chain_anchor,
+            awaits_first_event,
         })
     }
 
@@ -1496,6 +1632,25 @@ impl DiskSegment {
         self.fail_next_compact.store(true, Ordering::Release);
     }
 
+    /// Test-only: stop the next `publish` at `step`. Before the flip it
+    /// fails there; after it, the old generation stays where it was.
+    #[cfg(test)]
+    pub(super) fn arm_publish_failure(&self, step: PublishStep) {
+        *self.fail_at_step.lock() = Some(step);
+        self.stopped.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn fail_if_armed(&self, step: PublishStep) -> Result<(), RedexError> {
+        let mut armed = self.fail_at_step.lock();
+        if *armed != Some(step) {
+            return Ok(());
+        }
+        *armed = None;
+        self.stopped.store(true, Ordering::Release);
+        Err(RedexError::Io(format!("test-injected failure at {step:?}")))
+    }
+
     /// Test-only: arm a one-shot failure on the next idx
     /// `metadata()` call inside an append path. Used to exercise
     /// the append rollback path — verifies that a metadata error
@@ -1557,6 +1712,89 @@ impl DiskSegment {
         next_seq_floor: u64,
         chain_anchor: Option<ChainAnchor>,
     ) -> Result<(), RedexError> {
+        self.publish(Generation {
+            index: surviving_index,
+            timestamps: surviving_timestamps,
+            dat_from: Some(dat_base),
+            next_seq_floor,
+            chain_anchor,
+            awaits_first_event: false,
+        })
+    }
+
+    /// Replace a log that holds no event with an empty one that goes on at
+    /// `start`, by the same atomic flip as [`Self::compact_to`]. On disk that
+    /// is what retention leaves when it evicts everything, so any version
+    /// that knows the `seq` sidecar resumes at `start`.
+    pub(super) fn restart_empty_at(&self, start: u64) -> Result<(), RedexError> {
+        let gen = self.live_gen.load(Ordering::Acquire);
+        let published = self.publish(Generation {
+            index: &[],
+            timestamps: &[],
+            dat_from: None,
+            next_seq_floor: start,
+            chain_anchor: None,
+            // At 0 it is a new file like any other.
+            awaits_first_event: start > 0,
+        });
+        // An open that finds no manifest takes the newest generation that is
+        // complete. That must not be an empty one that was given up.
+        if published.is_err() && !self.stopped_by_test() {
+            delete_generation(&self.dir, gen.saturating_add(1));
+        }
+        published
+    }
+
+    /// Whether an injected failure stands for a crash, after which nothing is
+    /// cleaned up.
+    fn stopped_by_test(&self) -> bool {
+        #[cfg(test)]
+        return self.stopped.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Replace a log that holds the events `held` with an empty one that goes
+    /// on at `start`. The events are kept: their generation is renamed to
+    /// `behind@<first>-<end>`, in place of the one set aside before it.
+    ///
+    /// A crash leaves the old log, or the new one with the old generation next
+    /// to it, which the next open sets aside. So it does when the directory
+    /// cannot be renamed now, because something has a file in it open (on
+    /// Windows).
+    pub(super) fn set_aside_and_restart_at(
+        &self,
+        held: std::ops::Range<u64>,
+        start: u64,
+    ) -> Result<(), RedexError> {
+        // A generation that is about to be kept has to be whole.
+        self.sync()?;
+        let gen = self.live_gen.load(Ordering::Acquire);
+        let mark = gen_dir(&self.dir, gen).join(SET_ASIDE_FILE);
+        let marked = write_synced(&mark, &encode_set_aside(held))
+            .and_then(|()| fsync_dir(&gen_dir(&self.dir, gen)))
+            .map_err(RedexError::io);
+        let published = marked.and_then(|()| self.restart_empty_at(start));
+        // Still the live one, so the mark says nothing.
+        if self.live_gen.load(Ordering::Acquire) == gen && !self.stopped_by_test() {
+            if let Err(error) = remove_if_there(&mark) {
+                tracing::warn!(%error, path = %mark.display(), "redex: could not remove a mark");
+            }
+        }
+        published
+    }
+
+    /// Write `new` as the next generation and make it the live one.
+    fn publish(&self, new: Generation<'_>) -> Result<(), RedexError> {
+        let Generation {
+            index: surviving_index,
+            timestamps: surviving_timestamps,
+            dat_from,
+            next_seq_floor,
+            chain_anchor,
+            awaits_first_event,
+        } = new;
+        let dat_base = dat_from.unwrap_or(0);
         // Refuse compact against a poisoned segment. The flag
         // is set by the partial-write rollback paths when they
         // can't restore on-disk state to match in-memory; running
@@ -1657,16 +1895,22 @@ impl DiskSegment {
         // which entries survive, so a compaction that evicts everything
         // does not reset `next_seq` on the next open. Written and synced
         // with the other three files, before the manifest flip.
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(next_dir.join(SEQ_FLOOR_FILE))
-                .map_err(RedexError::io)?;
-            f.write_all(&encode_seq_floor(next_seq_floor))
-                .map_err(RedexError::io)?;
-            f.sync_all().map_err(RedexError::io)?;
+        write_synced(
+            &next_dir.join(SEQ_FLOOR_FILE),
+            &encode_seq_floor(next_seq_floor),
+        )
+        .map_err(RedexError::io)?;
+        // The optional sidecars: an earlier attempt that failed may have left
+        // its own in this directory.
+        for optional in [CHAIN_ANCHOR_FILE, START_FILE] {
+            remove_if_there(&next_dir.join(optional)).map_err(RedexError::io)?;
+        }
+        if awaits_first_event {
+            write_synced(
+                &next_dir.join(START_FILE),
+                &encode_seq_floor(next_seq_floor),
+            )
+            .map_err(RedexError::io)?;
         }
         // REPL-07: the chain digest of the entries this compaction
         // evicts, so the surviving entries' digests can be rebuilt on
@@ -1695,7 +1939,10 @@ impl DiskSegment {
                 .truncate(true)
                 .open(&next_dat_path)
                 .map_err(RedexError::io)?;
-            let copied = copy_payload_from(&cur_dat_path, dat_base, &mut f)?;
+            let copied = match dat_from {
+                Some(from) => copy_payload_from(&cur_dat_path, from, &mut f)?,
+                None => 0,
+            };
             f.sync_all().map_err(RedexError::io)?;
             copied
         };
@@ -1710,6 +1957,8 @@ impl DiskSegment {
             f.sync_all().map_err(RedexError::io)?;
         }
         fsync_dir(&next_dir).map_err(RedexError::io)?;
+        #[cfg(test)]
+        self.fail_if_armed(PublishStep::Written)?;
 
         // Open the new generation's append + worker handles ahead
         // of the manifest flip. If any open fails, we abort the
@@ -1759,6 +2008,8 @@ impl DiskSegment {
         // `cur_dir`. After the rename, recovery sees the new
         // manifest and uses `next_dir`. The rename is the single
         // linearizing event of the compact.
+        #[cfg(test)]
+        self.fail_if_armed(PublishStep::Opened)?;
         if let Err(e) = write_manifest_atomic(&self.dir, next_gen) {
             // Manifest write failed BEFORE the flip — the live
             // state is unchanged, the next_gen directory is
@@ -1818,7 +2069,16 @@ impl DiskSegment {
         drop(idx_guard);
         drop(dat_guard);
 
-        delete_generation(&self.dir, cur_gen);
+        #[cfg(test)]
+        if self.fail_if_armed(PublishStep::Flipped).is_err() {
+            return Ok(());
+        }
+        // Earlier ones that could not be renamed get another try with it.
+        if is_set_aside(&self.dir, cur_gen) {
+            retire_generations(&self.dir, next_gen);
+        } else {
+            delete_generation(&self.dir, cur_gen);
+        }
 
         Ok(())
     }
@@ -2194,11 +2454,64 @@ fn delete_generation(channel_dir: &Path, gen: u32) {
     }
 }
 
-/// Sweep every generation directory under `channel_dir` other than
-/// `keep`. Called at the end of `open` (to clean up orphans from a
-/// crashed prior compact) and at the end of `compact_to` (to clean up
-/// the just-superseded prior generation).
-fn sweep_orphan_generations(channel_dir: &Path, keep: u32) {
+/// Whether generation `gen` is to be set aside and not deleted. If that cannot
+/// be told, it is.
+fn is_set_aside(channel_dir: &Path, gen: u32) -> bool {
+    let mark = gen_dir(channel_dir, gen).join(SET_ASIDE_FILE);
+    mark.try_exists().unwrap_or(true)
+}
+
+/// Rename generation `gen` to say which events it holds, and delete the one
+/// that was set aside before it. What cannot be renamed stays where it is, for
+/// the next open.
+fn set_aside(channel_dir: &Path, gen: u32) {
+    let dir = gen_dir(channel_dir, gen);
+    let held = std::fs::read(dir.join(SET_ASIDE_FILE));
+    let label = match held.ok().as_deref().and_then(decode_set_aside) {
+        Some(held) => format!("{}-{}", held.start, held.end),
+        None => gen_dir_name(gen),
+    };
+    let mut target = channel_dir.join(format!("{SET_ASIDE_PREFIX}{label}"));
+    // The same events twice: the log was rebuilt in between.
+    let mut copy = 1;
+    while target.exists() {
+        copy += 1;
+        target = channel_dir.join(format!("{SET_ASIDE_PREFIX}{label}.{copy}"));
+    }
+    if let Err(error) = durable_rename(&dir, &target).and_then(|()| fsync_dir(channel_dir)) {
+        tracing::warn!(
+            %error,
+            path = %dir.display(),
+            "redex: the events a replica gave up are not set aside yet; the next open tries again"
+        );
+        return;
+    }
+    tracing::warn!(
+        path = %target.display(),
+        "redex: the events a replica gave up are kept here; delete them once they are not needed"
+    );
+    let Ok(entries) = std::fs::read_dir(channel_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let earlier = name.to_string_lossy().starts_with(SET_ASIDE_PREFIX);
+        if !earlier || entry.path() == target || !entry.path().is_dir() {
+            continue;
+        }
+        let deleted = std::fs::remove_dir_all(entry.path());
+        tracing::warn!(
+            path = %entry.path().display(),
+            ?deleted,
+            "redex: deleted the events that were set aside before these"
+        );
+    }
+}
+
+/// Clear away every generation directory under `channel_dir` other than
+/// `keep`: set aside those that are marked for it, oldest first, and delete
+/// the others.
+fn retire_generations(channel_dir: &Path, keep: u32) {
     let gens = match enumerate_generations(channel_dir) {
         Ok(gs) => gs,
         Err(e) => {
@@ -2210,12 +2523,20 @@ fn sweep_orphan_generations(channel_dir: &Path, keep: u32) {
             return;
         }
     };
-    for gen in gens {
-        if gen == keep {
-            continue;
+    for gen in gens.into_iter().rev().filter(|&gen| gen != keep) {
+        if is_set_aside(channel_dir, gen) {
+            set_aside(channel_dir, gen);
+        } else {
+            delete_generation(channel_dir, gen);
         }
-        delete_generation(channel_dir, gen);
     }
+}
+
+/// Sweep every generation directory under `channel_dir` other than
+/// `keep`. Called at the end of `open` (to clean up orphans from a
+/// crashed prior compact).
+fn sweep_orphan_generations(channel_dir: &Path, keep: u32) {
+    retire_generations(channel_dir, keep);
     // Best-effort manifest.tmp cleanup — a crash between
     // `manifest.tmp` write and the rename leaves a stale
     // manifest.tmp behind. Removing it is harmless on success

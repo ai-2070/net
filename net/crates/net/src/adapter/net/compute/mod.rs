@@ -20,6 +20,7 @@ pub mod migration_target;
 pub mod orchestrator;
 mod registry;
 pub mod replica_group;
+pub(crate) mod restored;
 mod scheduler;
 pub(crate) mod snapshot_proof;
 pub mod standby_group;
@@ -39,11 +40,12 @@ pub use large_snapshot::SnapshotRef;
 pub use migration::{
     MigrationError, MigrationFailureReason, MigrationPhase, MigrationState, SUBPROTOCOL_MIGRATION,
 };
-pub use migration_source::{Handover, MigrationSourceHandler};
+pub use migration_source::{Handover, MigrationSourceHandler, Replays};
 pub use migration_target::MigrationTargetHandler;
 pub use orchestrator::{
-    chunk_snapshot, MigrationCheck, MigrationMessage, MigrationOrchestrator, SnapshotReassembler,
-    DEFAULT_PROGRESS_TIMEOUT, MAX_SNAPSHOT_CHUNK_SIZE, MAX_SNAPSHOT_SIZE,
+    chunk_snapshot, EventPart, MigrationCheck, MigrationMessage, MigrationOrchestrator,
+    SnapshotReassembler, DEFAULT_PROGRESS_TIMEOUT, MAX_LOGGED_EVENT_PAYLOAD,
+    MAX_SNAPSHOT_CHUNK_SIZE, MAX_SNAPSHOT_SIZE,
 };
 pub use registry::DaemonRegistry;
 pub use replica_group::{ReplicaGroup, ReplicaGroupConfig, SUBPROTOCOL_REPLICA_GROUP};

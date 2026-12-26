@@ -15,7 +15,7 @@ use super::bindings::{DaemonBindings, MoveEntry, SubscriptionBinding, Subscripti
 use super::daemon::{DaemonError, DaemonHostConfig, DaemonStats, MeshDaemon};
 use super::large_log::{FinalLog, LogRoom, LogWriter};
 use super::large_moves::{MoveRoom, StateWriter};
-use super::migration_source::TakenSnapshot;
+use super::migration_source::{Replays, TakenSnapshot};
 use crate::adapter::net::behavior::capability::CapabilityFilter;
 use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::identity::EntityKeypair;
@@ -104,6 +104,9 @@ struct MoveLog {
     writer: Option<LogWriter>,
     /// How many of them are events, for those who do not hold the host.
     count: Arc<AtomicUsize>,
+    /// The size of the first event that is too large for one message. Only a
+    /// target that takes events in parts can replay it.
+    large_event: Option<usize>,
     /// Why the log no longer leads to the daemon's state.
     broken: Option<String>,
 }
@@ -114,16 +117,17 @@ impl MoveLog {
             return;
         }
         let bytes = entry.size();
-        let max = super::orchestrator::wire::MAX_BUFFERED_EVENT_PAYLOAD;
-        let what = match &entry {
-            MoveEntry::Event(_) => "an event",
-            MoveEntry::Subscription(_) => "a subscription",
+        let in_message = super::orchestrator::wire::MAX_BUFFERED_EVENT_PAYLOAD;
+        let (what, max) = match &entry {
+            MoveEntry::Event(_) => ("an event", super::orchestrator::MAX_LOGGED_EVENT_PAYLOAD),
+            MoveEntry::Subscription(_) => ("a subscription", in_message),
         };
         if bytes > max {
-            self.break_off(format!(
-                "{what} of {bytes} bytes arrived during the move, and at most {max} can be sent on"
-            ));
+            self.break_off(too_large(what, bytes, max));
         } else {
+            if bytes > in_message {
+                self.large_event.get_or_insert(bytes);
+            }
             let event = match &entry {
                 MoveEntry::Event(_) => true,
                 MoveEntry::Subscription(change) => {
@@ -175,6 +179,10 @@ impl MoveLog {
         self.count.store(0, Ordering::Relaxed);
         self.broken = Some(why);
     }
+}
+
+fn too_large(what: &str, bytes: usize, max: usize) -> String {
+    format!("{what} of {bytes} bytes arrived during the move, and at most {max} can be sent on")
 }
 
 /// What a daemon has done since its snapshot, when it stops.
@@ -454,6 +462,7 @@ impl DaemonHost {
             room: room.log.filter(|_| !self.keypair.is_read_only()),
             writer: None,
             count: count.clone(),
+            large_event: None,
             broken: None,
         });
         Ok(Some((taken, count)))
@@ -479,8 +488,8 @@ impl DaemonHost {
     ///
     /// Fails, and the daemon goes on here, if the target could not reach this
     /// daemon's state: the log broke off, or it has entries and the target
-    /// `replays` none.
-    pub(super) fn hand_over(&mut self, replays: bool) -> Result<FinalEntries, String> {
+    /// does not replay them.
+    pub(super) fn hand_over(&mut self, replays: Replays) -> Result<FinalEntries, String> {
         let Some(log) = self.moving.get_mut().take() else {
             return Err("the daemon was replaced during the move".into());
         };
@@ -488,10 +497,17 @@ impl DaemonHost {
             return Err(why);
         }
         let count = log.len;
-        if count > 0 && !replays {
+        if count > 0 && !replays.events {
             return Err(format!(
                 "{count} events or subscription changes arrived during the move, and the target's \
                  version cannot replay them"
+            ));
+        }
+        if let Some(bytes) = log.large_event.filter(|_| !replays.event_parts) {
+            let max = super::orchestrator::wire::MAX_BUFFERED_EVENT_PAYLOAD;
+            return Err(format!(
+                "{} to the target, as it or the orchestrator runs an older version",
+                too_large("an event", bytes, max)
             ));
         }
         // Before the daemon stops, as it goes on here if this fails.

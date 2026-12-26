@@ -325,6 +325,7 @@ class Redex:
         replication_placement_metadata: Optional[Dict[str, str]] = None,
         replication_quiet_when_idle: Optional[bool] = None,
         replication_peer_sync_bytes_per_s: Optional[int] = None,
+        replication_on_behind_retention: Optional[str] = None,
     ) -> "RedexFile":
         """Open (or get) a raw RedEX file for domain-agnostic persistent
         logging. Bypasses the CortEX fold layer — use when you want an
@@ -363,6 +364,12 @@ class Redex:
         node sends one peer, in bytes per second, for all its channels with
         the same value together: at least 262144, by default 125000000
         (1 Gbit/s).
+
+        `replication_on_behind_retention` says what a persistent replica that
+        holds events does when its leader has trimmed the next ones. `"hold"`
+        (the default) keeps its log and gets no further events; `"reset"`
+        starts again at the first event the leader still has, and sets the
+        old ones aside in the channel's directory.
         """
         ...
     def enable_replication(self, mesh: "NetMesh") -> None:

@@ -92,7 +92,7 @@ The daemon goes on working at its source until the cutover, and callers get its 
 
 Channels that the daemon subscribes to or leaves through `DaemonRuntime` during the move are logged with the events, and the target brings the publishers in line when it goes live. Before the source stops the daemon, it has the target join the channels that were added, and waits up to ten seconds for that, so that nothing published meanwhile is missed. A target or orchestrator that runs version 0.50 or older does not do this: it joins when the daemon is live there.
 
-If the target could not reach the daemon's state that way, the source refuses the cutover: the migration fails and the daemon stays where it was. That happens when an event over 7,000 bytes or more than 64 MiB of events (`max_log_bytes`, see [Large daemons](#large-daemons)) arrived during the move, when a standby group replaced the daemon's state meanwhile, or when events arrived and the target runs a version that cannot replay them.
+If the target could not reach the daemon's state that way, the source refuses the cutover: the migration fails and the daemon stays where it was. That happens when more than 64 MiB of events (`max_log_bytes`, see [Large daemons](#large-daemons)) or a single event of more than that arrived during the move, when an event over 7,000 bytes arrived and the target or the orchestrator runs version 0.50 or older, when a standby group replaced the daemon's state meanwhile, or when events arrived and the target runs a version that cannot replay them.
 
 ### Migration Orchestrator
 
@@ -130,7 +130,9 @@ An empty allowlist means "no remote orchestrators", not "all" — the unconfigur
 
 Anything else is refused before a byte of it is kept. An older source does not sign, or (version 0.50) does not say when, and an orchestrator that runs 0.50 passes the snapshot on without its date. A source that runs the daemon without its private key does not sign either. A target takes these snapshots only from an orchestrator that it has named itself, in its own `MigrationOrchestratorPolicy` or with `DaemonFactoryRegistry::bind_expected_orchestrator`. So upgrade sources and orchestrators before targets, or name the orchestrator on both.
 
-The clocks of the source and the target must agree to within ten minutes, less the time that the move waits for its first chunk. A target remembers what it has restored until it restarts, so for ten minutes at most, a restarted target could take the snapshot of an earlier migration again from the node that orchestrated it.
+The clocks of the source and the target must agree to within ten minutes, less the time that the move waits for its first chunk. A target remembers each snapshot it has restored until the snapshot is too old to be taken. With a `chunk_dir` (see [Large daemons](#large-daemons)) it writes this to a file `restored` there before it answers the restore, for daemons of any size, and so knows it after a restart too. Without one it is only in memory: for ten minutes at most, a restarted target that expects the daemon again could take the snapshot of an earlier migration once more from the node that orchestrated it.
+
+If the file cannot be written, the migration fails and the daemon stays at its source. If it is there and cannot be read, the target takes no daemon for ten minutes, as any snapshot may be one that it has restored. The same goes for a target that has restored 10,000 daemons within those minutes, until some of the records have expired.
 
 This is a deployment control, not a transferable authority: it cannot express delegation, expiry, or per-daemon scope. An issuer-signed migration entitlement binding subject, source origin, target, permitted phases and validity remains the complete design.
 
@@ -219,7 +221,7 @@ A daemon with more than 64 MiB of state can move if the operators of both nodes 
 | `max_snapshot_bytes` | 64 MiB | The largest snapshot this node accepts, up to 4 GiB |
 | `max_inflight_bytes` | one full snapshot | The most that all large snapshots on their way to this node add up to |
 | `max_log_bytes` | 64 MiB | The most that the log of what a daemon does during its move may take, up to 4 GiB. The smaller of the source's and the target's counts |
-| `chunk_dir` | none | A directory for large moves alone. Needed on the source and on the target |
+| `chunk_dir` | none | A directory for the moves of one node alone. Large moves need it on the source and on the target. A target also records there which snapshots it has restored |
 
 The bindings have the same method (`setMigrationLimits`, `set_migration_limits`, `SetMigrationLimits`, `net_compute_runtime_set_migration_limits`). It needs the `dataforts` feature on both nodes.
 

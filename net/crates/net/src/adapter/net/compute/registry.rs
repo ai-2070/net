@@ -396,7 +396,7 @@ impl DaemonRegistry {
     pub(super) fn hand_over(
         &self,
         origin_hash: u64,
-        replays: bool,
+        replays: super::migration_source::Replays,
     ) -> Result<super::host::FinalEntries, String> {
         let gone = || "the daemon was removed during the move".to_string();
         let arc = self.get_arc(origin_hash).ok_or_else(gone)?;

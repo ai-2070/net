@@ -445,7 +445,9 @@ export interface MigrationLimits {
   readonly maxLogBytes?: bigint;
   /**
    * Where the encrypted chunks of large snapshots are kept while a daemon
-   * moves. A directory for this alone. Large moves need one on both nodes.
+   * moves. A directory for this alone. Large moves need one on both nodes. A
+   * target also records there which daemons it has restored, of any size, to
+   * know it after a restart.
    */
   readonly chunkDir?: string;
 }

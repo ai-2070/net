@@ -204,7 +204,8 @@ impl<S: StoredState> Checkpointer<S> {
         self.facts
             .checkpoint_at
             .store(CHECKPOINT_EVERY_BYTES.max(state_bytes), Ordering::Release);
-        // A persistent replica cannot skip what its leader has dropped.
+        // A persistent replica with a store on it does not skip what its leader
+        // has dropped.
         if self.redex_file.config().replication.is_none() {
             self.redex_file.trim_folded_below(last_seq + 1)?;
         }

@@ -828,6 +828,133 @@ async fn a_provider_that_announces_anew_stays_in_sight() {
     cell.cleanup();
 }
 
+/// The updates of a new announcement travel in several frames, and the first to
+/// arrive voids what the consumer holds of the others. When one is lost, the
+/// consumer asks for what was in it at once. It used to wait for the next
+/// scheduled update, here a second later. When nothing is lost it asks nothing.
+///
+/// RED against a consumer that does not ask, and against a provider that does
+/// not answer before its next scheduled update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn updates_lost_after_a_new_announcement_are_asked_for_again() {
+    // Two frames, the second with a few updates only: an unoptimized build takes
+    // 35 ms to author one registration.
+    const SERVICES: usize = 15;
+    let ready = [(true, Duration::from_millis(1))];
+    let cell = Cell::stand_up("reasked", true, &ready).await;
+    let (provider, consumer) = (&cell.providers[0], &cell.consumer);
+    let names: Vec<String> = (0..SERVICES)
+        .map(|i| format!("internal.many-{i}"))
+        .collect();
+    let mut held = Vec::new();
+    for name in &names {
+        let handler = |_caller: OrgCaller, _req: Ping| async {
+            Ok(Pong {
+                served_by: "many".into(),
+            })
+        };
+        let served = provider.mesh.serve_org(name, OrgAccess::SameOrg, handler);
+        let id = CapabilityId::new(format!("nrpc:{name}"));
+        let start = Duration::from_millis(1);
+        let answer = Arc::new(Answer { ready: true, start });
+        let sensing = provider.mesh.sensing().expect("sensing");
+        held.push((
+            served.expect("serve"),
+            sensing.provide(id, answer).expect("provide"),
+        ));
+    }
+    let authorities: Vec<_> = names
+        .iter()
+        .map(|name| CapabilityAuthorityId::for_tag(&format!("nrpc:{name}")))
+        .collect();
+    let in_sight = || {
+        let budget = ConsumerLatencyBudget::default();
+        let now = Instant::now();
+        let seen = |id: &CapabilityAuthorityId| cell.client.sensing_projection(id, now, &budget);
+        let viable = |id: &&CapabilityAuthorityId| {
+            seen(id).is_some_and(|seen| seen.viable() == [cell.id(0)])
+        };
+        authorities.iter().filter(viable).count()
+    };
+    // The first call to each service subscribes to it.
+    let end = Instant::now() + SETTLE;
+    for name in &names {
+        while cell
+            .client
+            .call::<Ping, Pong>(name, &Ping { n: 1 })
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < end, "{name} was never callable");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    until("not every service came into sight", SETTLE, || {
+        in_sight() == SERVICES
+    })
+    .await;
+    // Let the setup's own announcements settle.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let asked = || {
+        let state = consumer.node.org_sensing_demand_state_for_test();
+        state.refresh_renewed
+    };
+    // How many went out of sight after an announcement, and for how long.
+    let announce = || async {
+        let announced = provider.node.announce_capabilities(CapabilitySet::new());
+        announced.await.expect("announce");
+        let (mut fewest, mut out) = (SERVICES, Duration::ZERO);
+        let started = Instant::now();
+        let mut last = started;
+        while started.elapsed() < Duration::from_millis(2_500) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let seen = in_sight();
+            if seen < SERVICES {
+                out += last.elapsed();
+            }
+            last = Instant::now();
+            fewest = fewest.min(seen);
+        }
+        (SERVICES - fewest, out)
+    };
+
+    let before = asked();
+    announce().await;
+    assert_eq!(asked(), before, "nothing was lost, so nothing is asked for");
+
+    // Let the first frame of the new announcement through and lose the second.
+    let (frames, lost) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let current = provider.node.capability_announce_version();
+    let losing = Arc::clone(&lost);
+    provider
+        .node
+        .set_sensing_update_loss_for_test(Some(Arc::new(move |updates| {
+            let lose = updates[0].capability_generation > current
+                && frames.fetch_add(1, Ordering::SeqCst) == 1;
+            if lose {
+                losing.store(updates.len(), Ordering::SeqCst);
+            }
+            lose
+        })));
+    let (hidden, out) = announce().await;
+    let (lost, asked) = (lost.load(Ordering::SeqCst), asked() - before);
+    println!("{lost} updates lost, {hidden} out of sight for {out:?}, {asked} asked for");
+    assert!(
+        lost > 0 && hidden >= lost,
+        "nothing was lost: {lost}, {hidden}"
+    );
+    assert!(
+        out < Duration::from_millis(500),
+        "out of sight for {out:?}, as long as until the next update"
+    );
+    assert!(
+        (lost..=3 * lost).contains(&(asked as usize)),
+        "asked {asked} times for {lost} lost updates"
+    );
+    cell.cleanup();
+}
+
 /// Both providers viable, differing only in the estimate they report. The call
 /// follows the RANK — so treating the ranked list as an unordered set fails
 /// here even though the pruning witness above would still pass.

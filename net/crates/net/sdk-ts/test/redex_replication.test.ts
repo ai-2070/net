@@ -107,6 +107,24 @@ describe('Redex replication', () => {
     await n.shutdown();
   });
 
+  it('onBehindRetention reaches the channel config, and is checked', async () => {
+    const n = await node();
+    const redex = new Redex();
+    redex.enableReplication(n);
+    try {
+      const replication = { placement: 'pinned', pinnedNodes: [n.nodeId()] };
+      const at = (onBehindRetention: string) => ({ replication: { ...replication, onBehindRetention } });
+      expect(() => redex.openFile('sdk/repl-behind', at('discard'))).toThrow(/expected 'hold' or 'reset'/);
+      redex.openFile('sdk/repl-behind', at('reset'));
+      expect(() => redex.openFile('sdk/repl-behind', at('hold'))).toThrow(/different/);
+      redex.openFile('sdk/repl-behind-default', { replication });
+      redex.openFile('sdk/repl-behind-default', at('hold'));
+    } finally {
+      await redex.disableReplication();
+      await n.shutdown();
+    }
+  });
+
   it('peerSyncBytesPerS reaches the channel config, and is checked', async () => {
     const n = await node();
     const redex = new Redex();

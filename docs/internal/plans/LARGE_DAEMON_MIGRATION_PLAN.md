@@ -113,6 +113,17 @@ same node, it signs the snapshot it has written already again. A daemon that has
 done something since, or that does not encode the same state to the same bytes,
 is sent anew.
 
+*Added 2026-12-26:* the target's record of which snapshots it has restored was in
+memory alone. A target that restarted and expected the daemon again restored the
+same snapshot once more if it was delivered again within ten minutes: an old copy
+of a daemon that had moved on or still ran at its source, which the orchestrator
+could make live. The record is now in the file `restored` beside the chunks
+(`compute/restored.rs`), also for small daemons. It is synced and renamed into
+place before the target answers the restore. A record expires when its snapshot
+is too old to be taken, and there are at most 10,000. A repeat is refused, and a
+retry, which is signed anew, is not. A target without `chunk_dir` forgets as
+before.
+
 ## A larger event log
 
 *Worked out in phase 4.* What a daemon does after its snapshot is sent to the
@@ -191,8 +202,14 @@ Set with `MigrationLimits`, on `DaemonRuntime::set_migration_limits`.
 - Timeouts count progress, a chunk that arrived or an event that was replayed,
   and not the time since the start.
 
-One event of more than about 7 KB still breaks a move off. That is a limit of
-the message format, not of the state, and is not part of this.
+One event of more than 7,000 bytes used to break a move off, as it does not fit
+in a `BufferedEvents` message. *Fixed 2026-12-26:* it is cut into parts of that
+size (`EventPart`), and the target puts it together in its place among the
+others. In a log on disk it is an entry like any other. The limit for one event
+is 64 MiB, what a target holds of events that wait. A target says with a bit of
+its `ReplayComplete` that it takes these, and the orchestrator passes the bit on
+to the source in the cutover. If either runs an older version the bit is
+missing, and the source refuses the cutover as before: the daemon stays.
 
 ## Phases
 

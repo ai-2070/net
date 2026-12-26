@@ -136,6 +136,26 @@ pub enum UnderCapacity {
     EvictOldest,
 }
 
+/// What a persistent replica that holds events does when its leader has
+/// trimmed the ones that come next. It cannot catch up: there is a gap between
+/// its log and all the leader still has. A replica that holds no event, or is
+/// in memory, skips the gap whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BehindRetention {
+    /// Keep the log as it is, get no further events, and count it in
+    /// `behind_retention_total` until an operator decides. **Default.**
+    #[default]
+    Hold,
+    /// Start again at the first event the leader still has. The old events are
+    /// set aside on disk, in `behind@<first>-<end>` in the channel's
+    /// directory, until an operator deletes them or the next reset replaces
+    /// them. That can take as much disk again as the channel's log.
+    ///
+    /// Not done while a typed store is open on the channel, or while the
+    /// replica is quarantined because its log contradicts the leader's.
+    Reset,
+}
+
 /// Per-channel replication opt-in. The default-when-set
 /// [`ReplicationConfig::new`] gives sensible values (factor 3,
 /// 500 ms heartbeat, standard placement, withdraw-under-capacity,
@@ -171,6 +191,9 @@ pub struct ReplicationConfig {
     /// requirement due to local disk pressure. Default
     /// [`UnderCapacity::Withdraw`].
     pub on_under_capacity: UnderCapacity,
+    /// Behavior of a persistent replica whose leader has trimmed events it
+    /// still needs. Default [`BehindRetention::Hold`].
+    pub on_behind_retention: BehindRetention,
     /// Bandwidth budget for replication-sync I/O, as a fraction of
     /// measured NIC peak. Must lie in `(0.0, 1.0]` and be finite.
     /// Default [`REPLICATION_BUDGET_FRACTION_DEFAULT`].
@@ -252,6 +275,7 @@ impl ReplicationConfig {
             heartbeat_ms: HEARTBEAT_MS_DEFAULT,
             leader_pinned: None,
             on_under_capacity: UnderCapacity::default(),
+            on_behind_retention: BehindRetention::default(),
             replication_budget_fraction: REPLICATION_BUDGET_FRACTION_DEFAULT,
             default_bandwidth_class: super::bandwidth::BandwidthClass::Foreground,
             background_fraction: BACKGROUND_FRACTION_DEFAULT,
@@ -312,6 +336,12 @@ impl ReplicationConfig {
     /// Set the under-capacity policy.
     pub fn with_on_under_capacity(mut self, on_under_capacity: UnderCapacity) -> Self {
         self.on_under_capacity = on_under_capacity;
+        self
+    }
+
+    /// Set [`Self::on_behind_retention`].
+    pub fn with_on_behind_retention(mut self, on_behind_retention: BehindRetention) -> Self {
+        self.on_behind_retention = on_behind_retention;
         self
     }
 

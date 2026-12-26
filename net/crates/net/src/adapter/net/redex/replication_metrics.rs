@@ -115,7 +115,8 @@ pub struct ChannelMetricsAtomic {
     /// replicated here meanwhile.
     pub candidacy_refused_total: AtomicU64,
     /// Cumulative times this replica asked for events its leader no longer
-    /// keeps and could not skip them, because its own file is persistent.
+    /// keeps, and could not skip them (its own file is persistent and holds
+    /// events), or skipped again before a single event had arrived.
     pub behind_retention_total: AtomicU64,
 }
 
@@ -204,7 +205,7 @@ impl ChannelMetricsAtomic {
     }
 
     /// Count one more time this replica found itself behind what its leader
-    /// keeps, with no way to skip there.
+    /// keeps, with no way to skip there, or no event since the last skip.
     pub fn incr_behind_retention(&self) {
         self.behind_retention_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -394,8 +395,9 @@ pub struct ChannelMetrics {
     /// it rises, the channel is not replicated here.
     pub candidacy_refused_total: u64,
     /// Cumulative times this replica asked for events its leader no longer
-    /// keeps and could not skip them, because its own file is persistent.
-    /// While it rises the replica is stuck: it gets no further events.
+    /// keeps, and could not skip them (its own file is persistent and holds
+    /// events), or skipped again before a single event had arrived. While it
+    /// rises the replica gets no events.
     pub behind_retention_total: u64,
 }
 
@@ -545,8 +547,8 @@ const COUNTER_DESCRIPTORS: &[(&str, &str, CounterGetter)] = &[
         |c| c.candidacy_refused_total,
     ),
     (
-        "Times a persistent replica asked for events its leader no longer keeps; it is stuck, and \
-         gets no further events, while this rises.",
+        "Times a replica asked for events its leader no longer keeps and could not catch up; it \
+         gets no events while this rises.",
         "dataforts_replication_behind_retention_total",
         |c| c.behind_retention_total,
     ),

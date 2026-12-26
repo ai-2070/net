@@ -142,6 +142,11 @@ pub const MAX_STREAM_SLOTS: usize = 8192;
 /// re-trigger the sweep on every insert.
 pub const STREAM_SLOTS_LOW_WATER: usize = 6144;
 
+/// For how many updates after a new generation a stream answers a consumer
+/// that registers again. A consumer that heard none of so many counts the
+/// provider as lost anyway.
+const ANSWERED_UPDATES: u32 = 3;
+
 /// Overflow park (closure item 4): a schedule whose checked add
 /// overflows re-arms this far out instead — effectively "never",
 /// without panicking and without an immediately-due hot loop.
@@ -199,6 +204,12 @@ struct LiveStream {
     due_at: Instant,
     /// Last emission instant — the edge min-gap reference.
     last_emitted_at: Option<Instant>,
+    /// When the first update of the current generation went out. `None` for a
+    /// stream that has not lived through a change of generation.
+    turned_at: Option<Instant>,
+    /// An extra beat, between the scheduled ones, for a consumer that asked
+    /// again ([`OriginEmitter::register`]).
+    answer_at: Option<Instant>,
     /// Monotonic stamp of the most recent (re-)registration —
     /// [`OriginEmitter::retire_if_stale`] refuses to kill a stream
     /// registered after the caller's snapshot (closure item 7).
@@ -371,6 +382,10 @@ impl OriginEmitter {
     ///   refresh only moves the schedule when the CADENCE moved (a
     ///   ttl/2 refresh must never starve the cadence by pushing
     ///   `due_at` forever forward).
+    /// - Shortly after a new generation, a refresh gets an extra beat: its
+    ///   sender may have lost the update that voided what it held. The beat
+    ///   keeps the floor and leaves the schedule alone. It waits a tenth of
+    ///   the floor, so that several streams asked for together share a frame.
     pub fn register(
         &mut self,
         spec: &InterestSpec,
@@ -410,6 +425,17 @@ impl OriginEmitter {
                         None => now,
                     };
                 }
+                let answers = stream.turned_at.is_some_and(|turned| {
+                    let updates = promised_cadence.saturating_mul(ANSWERED_UPDATES);
+                    now < schedule_after(turned, updates)
+                });
+                if let (true, None, Some(last)) =
+                    (answers, stream.answer_at, stream.last_emitted_at)
+                {
+                    let gathered = schedule_after(now, self.cadence_floor / 10);
+                    let rested = schedule_after(last, self.cadence_floor);
+                    stream.answer_at = Some(gathered.max(rested));
+                }
             }
             None => {
                 slot.live = Some(LiveStream {
@@ -423,6 +449,8 @@ impl OriginEmitter {
                     promised_cadence,
                     due_at: now,
                     last_emitted_at: None,
+                    turned_at: None,
+                    answer_at: None,
                     registered_stamp: stamp,
                 });
                 self.live_count += 1;
@@ -503,7 +531,12 @@ impl OriginEmitter {
     pub fn next_due(&self) -> Option<Instant> {
         self.slots
             .values()
-            .filter_map(|slot| slot.live.as_ref().map(|stream| stream.due_at))
+            .filter_map(|slot| slot.live.as_ref())
+            .map(|stream| {
+                stream
+                    .answer_at
+                    .map_or(stream.due_at, |at| at.min(stream.due_at))
+            })
             .min()
     }
 
@@ -541,6 +574,7 @@ impl OriginEmitter {
                 for slot in self.slots.values_mut() {
                     if let Some(stream) = &mut slot.live {
                         stream.due_at = rested;
+                        stream.answer_at = None;
                     }
                 }
                 return due;
@@ -556,14 +590,23 @@ impl OriginEmitter {
             let rested = stream
                 .last_emitted_at
                 .is_some_and(|last| schedule_after(last, floor) <= now);
-            if !turnover && stream.due_at > now && !(rested && stream.due_at <= soon) {
+            let scheduled = turnover || stream.due_at <= now || (rested && stream.due_at <= soon);
+            if !scheduled && !(rested && stream.answer_at.is_some()) {
                 continue;
+            }
+            stream.answer_at = None;
+            if turnover {
+                stream.turned_at = Some(now);
             }
             let seq = slot.next_seq;
             slot.next_seq += 1;
             slot.touched = stamp;
             stream.last_emitted_at = Some(now);
-            stream.due_at = schedule_after(now, stream.promised_cadence);
+            stream.due_at = if scheduled {
+                schedule_after(now, stream.promised_cadence)
+            } else {
+                stream.due_at.max(schedule_after(now, floor))
+            };
             due.push(DueBeat {
                 key: stream.key.clone(),
                 predicate: stream.predicate.clone(),
@@ -821,6 +864,46 @@ mod tests {
         assert!(emitter.collect_due(at(1510), 3).is_empty());
         assert_eq!(emitter.next_due(), Some(at(1550)));
         assert_eq!(emitter.collect_due(at(1550), 3).len(), 2);
+    }
+
+    /// A consumer that lost the first update of a new generation registers
+    /// again and gets another one, not only at the next scheduled beat.
+    ///
+    /// RED against a refresh that never moves a beat.
+    #[test]
+    fn a_registration_after_a_new_generation_is_answered_between_beats() {
+        let mut emitter = OriginEmitter::new(1, Incarnation::new(1), Duration::from_millis(50));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (a, b) = (spec("a", "x"), spec("b", "x"));
+        let interval = Duration::from_secs(2);
+        for spec in [&a, &b] {
+            emitter.register(spec, interval, start).unwrap();
+        }
+        assert_eq!(emitter.collect_due(at(0), 1).len(), 2);
+        // Without a new generation a refresh stays a refresh.
+        emitter.register(&a, interval, at(100)).unwrap();
+        assert_eq!(emitter.next_due(), Some(at(1000)));
+
+        assert_eq!(emitter.collect_due(at(1000), 2).len(), 2);
+        // However often it is asked, a stream keeps the floor.
+        for ms in [1001, 1002, 1003] {
+            emitter.register(&a, interval, at(ms)).unwrap();
+        }
+        assert_eq!(emitter.next_due(), Some(at(1050)));
+        assert_eq!(emitter.collect_due(at(1050), 2).len(), 1);
+        // Streams asked for together answer together.
+        emitter.register(&a, interval, at(1200)).unwrap();
+        emitter.register(&b, interval, at(1203)).unwrap();
+        assert_eq!(emitter.next_due(), Some(at(1205)));
+        assert_eq!(emitter.collect_due(at(1205), 2).len(), 2);
+        // The schedule stands, and in the end a refresh is one again.
+        assert_eq!(emitter.next_due(), Some(at(2000)));
+        assert_eq!(emitter.collect_due(at(2000), 2).len(), 2);
+        assert_eq!(emitter.collect_due(at(3000), 2).len(), 2);
+        assert_eq!(emitter.collect_due(at(4000), 2).len(), 2);
+        emitter.register(&a, interval, at(4100)).unwrap();
+        assert_eq!(emitter.next_due(), Some(at(5000)));
     }
 
     #[test]

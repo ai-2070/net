@@ -14,8 +14,7 @@ use parking_lot::Mutex;
 use super::bindings::{MoveEntry, SubscriptionChange};
 use super::large_snapshot::{ChunkWriter, SnapshotRef};
 use super::migration::{MigrationError, MigrationFailureReason, MigrationPhase, MigrationState};
-use super::migration_source::MigrationSourceHandler;
-use super::migration_source::TakenSnapshot;
+use super::migration_source::{MigrationSourceHandler, Replays, TakenSnapshot};
 use super::registry::DaemonRegistry;
 use super::snapshot_proof::SnapshotProof;
 use crate::adapter::net::continuity::superposition::SuperpositionState;
@@ -186,6 +185,9 @@ pub enum MigrationMessage {
         /// Whether the target answers [`Self::JoinChannel`]. A second bit of
         /// the byte that has `replays`; older nodes drop it.
         joins: bool,
+        /// Whether the target takes [`Self::EventPart`], and a large event in
+        /// a [`Self::LogByRef`]. A third bit of that byte.
+        event_parts: bool,
     },
 
     /// Phase 4: Source stops accepting writes, routing switches.
@@ -198,6 +200,9 @@ pub enum MigrationMessage {
         replays: bool,
         /// Likewise.
         joins: bool,
+        /// Likewise. An orchestrator that predates it drops it, and the source
+        /// then does not send any.
+        event_parts: bool,
     },
 
     /// Phase 5: Source cleaned up.
@@ -238,6 +243,16 @@ pub enum MigrationMessage {
         /// without events that follows a restore. The target takes entries to
         /// replay from that node only. Trailing on the wire, after `first`.
         source: Option<u64>,
+    },
+
+    /// Part of an event that is too large for [`Self::BufferedEvents`], for
+    /// replay on the target. Ordered among the other events by its position.
+    /// Only sent to a target that takes `event_parts`.
+    EventPart {
+        /// Origin hash of daemon being migrated.
+        daemon_origin: u64,
+        /// The part.
+        part: EventPart,
     },
 
     /// A subscription that the daemon took or left at its source after the
@@ -294,6 +309,66 @@ pub enum MigrationMessage {
     },
 }
 
+/// One of the parts that a large event is cut into. Each says what event it is
+/// of, as they may arrive in any order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventPart {
+    /// The event's place, counted as `first` is in
+    /// [`MigrationMessage::BufferedEvents`].
+    pub position: u64,
+    /// How long the event's whole payload is.
+    pub payload_len: u32,
+    /// Which part this is. Each but the last has [`MAX_SNAPSHOT_CHUNK_SIZE`]
+    /// bytes.
+    pub index: u32,
+    /// The event's link.
+    pub link: CausalLink,
+    /// The event's `received_at`.
+    pub received_at: u64,
+    /// This part of the payload.
+    pub bytes: bytes::Bytes,
+}
+
+impl EventPart {
+    /// Cut `event` into parts.
+    fn cut(position: u64, event: &CausalEvent) -> impl Iterator<Item = Self> + '_ {
+        let len = event.payload.len();
+        (0..len.div_ceil(MAX_SNAPSHOT_CHUNK_SIZE)).map(move |index| {
+            let from = index * MAX_SNAPSHOT_CHUNK_SIZE;
+            let to = len.min(from + MAX_SNAPSHOT_CHUNK_SIZE);
+            Self {
+                position,
+                payload_len: len as u32,
+                index: index as u32,
+                link: event.link,
+                received_at: event.received_at,
+                bytes: event.payload.slice(from..to),
+            }
+        })
+    }
+
+    /// How many bytes part `index` of a payload has, or `None` if there is no
+    /// such part, or no source would cut such a payload.
+    fn len_of(payload_len: u32, index: u32) -> Option<usize> {
+        let len = payload_len as usize;
+        if !(wire::MAX_BUFFERED_EVENT_PAYLOAD + 1..=MAX_LOGGED_EVENT_PAYLOAD).contains(&len) {
+            return None;
+        }
+        let from = (index as usize).checked_mul(MAX_SNAPSHOT_CHUNK_SIZE)?;
+        let rest = len.checked_sub(from).filter(|rest| *rest > 0)?;
+        Some(rest.min(MAX_SNAPSHOT_CHUNK_SIZE))
+    }
+
+    /// Whether this is a part that a source may have cut.
+    pub(crate) fn is_valid(&self) -> bool {
+        Self::len_of(self.payload_len, self.index) == Some(self.bytes.len())
+    }
+}
+
+/// The largest payload of an event that a daemon takes with it: as much as all
+/// that a source keeps in memory of a move, and that a target holds.
+pub const MAX_LOGGED_EVENT_PAYLOAD: usize = 64 * 1024 * 1024;
+
 // ── Wire format ─────────────────────────────────────────────────────────────
 
 /// Wire format encode/decode for migration messages.
@@ -333,11 +408,14 @@ pub mod wire {
     pub const MSG_SNAPSHOT_PROGRESS: u8 = 14;
     /// Wire type: a log for the target to fetch.
     pub const MSG_LOG_BY_REF: u8 = 15;
+    /// Wire type: part of a large event for replay.
+    pub const MSG_EVENT_PART: u8 = 16;
 
     /// Bits of the byte that says what the target can do. Older nodes send 1
     /// for `REPLAYS`, and take any value but 0 for it.
     const REPLAYS: u8 = 1;
     const JOINS: u8 = 2;
+    const EVENT_PARTS: u8 = 4;
 
     /// Whether an encoded message makes the ones sent before it for the same
     /// daemon pointless: it begins an attempt, or it ends one.
@@ -354,7 +432,7 @@ pub mod wire {
     /// cutover: events, or a change of subscription.
     pub(crate) fn hands_over(message: &[u8]) -> bool {
         match message.first() {
-            Some(&MSG_SUBSCRIPTION_CHANGED) => true,
+            Some(&MSG_SUBSCRIPTION_CHANGED | &MSG_EVENT_PART) => true,
             // The number of events follows the origin. Without any it is a
             // message of the orchestrator.
             Some(&MSG_BUFFERED_EVENTS) => message.get(9..13).is_some_and(|n| n != [0; 4]),
@@ -383,9 +461,9 @@ pub mod wire {
         crate::adapter::net::state::causal::CAUSAL_LINK_SIZE + 4 + 8;
 
     /// The largest event payload a `BufferedEvents` message can carry on
-    /// its own (SUBP-04). The source refuses to buffer anything larger,
-    /// at acceptance, rather than drain it at cutover with no way to
-    /// ship it.
+    /// its own (SUBP-04). A larger one goes in `EventPart`s. If the target
+    /// does not take those, the source refuses the cutover rather than stop
+    /// the daemon with an event it has no way to ship.
     ///
     /// The smaller of what one packet holds and what the decoder accepts
     /// for one buffered payload (`MAX_SNAPSHOT_CHUNK_SIZE`): above the
@@ -411,10 +489,9 @@ pub mod wire {
     /// exceeded the packet ceiling and the target could never receive
     /// them, while the source unregistered itself. The target orders
     /// pending entries by position, so the messages may arrive in any
-    /// order. An entry above [`MAX_BUFFERED_EVENT_PAYLOAD`] still gets
-    /// a message of its own; a daemon that logged one stays at its
-    /// source, so one arriving here is a bug, and the send backstop drops
-    /// it loudly.
+    /// order. An event above [`MAX_BUFFERED_EVENT_PAYLOAD`] is cut into
+    /// `EventPart`s. A daemon that logged one for a target that does not take
+    /// those stays at its source, and does not come here.
     pub fn handover_messages(
         daemon_origin: u64,
         first: u64,
@@ -425,7 +502,7 @@ pub mod wire {
         let mut events = Vec::new();
         let mut events_from = first;
         let mut bytes = BUFFERED_EVENTS_FIXED_BYTES;
-        let mut send = |events: &mut Vec<CausalEvent>, first, change: Option<MigrationMessage>| {
+        let mut send = |events: &mut Vec<CausalEvent>, first, then: Vec<MigrationMessage>| {
             if !events.is_empty() {
                 out.push(MigrationMessage::BufferedEvents {
                     daemon_origin,
@@ -434,15 +511,23 @@ pub mod wire {
                     source: None,
                 });
             }
-            out.extend(change);
+            out.extend(then);
         };
         for (i, entry) in entries.into_iter().enumerate() {
             let position = first.saturating_add(i as u64);
             match entry {
+                MoveEntry::Event(event) if event.payload.len() > MAX_BUFFERED_EVENT_PAYLOAD => {
+                    let parts = EventPart::cut(position, &event);
+                    let parts = parts.map(|part| MigrationMessage::EventPart {
+                        daemon_origin,
+                        part,
+                    });
+                    send(&mut events, events_from, parts.collect());
+                }
                 MoveEntry::Event(event) => {
                     let cost = BUFFERED_EVENT_OVERHEAD_BYTES + event.payload.len();
                     if bytes + cost > MAX_MIGRATION_MESSAGE_BYTES {
-                        send(&mut events, events_from, None);
+                        send(&mut events, events_from, Vec::new());
                     }
                     if events.is_empty() {
                         events_from = position;
@@ -457,11 +542,11 @@ pub mod wire {
                         position,
                         change,
                     };
-                    send(&mut events, events_from, Some(change));
+                    send(&mut events, events_from, vec![change]);
                 }
             }
         }
-        send(&mut events, events_from, None);
+        send(&mut events, events_from, Vec::new());
         out
     }
 
@@ -480,10 +565,12 @@ pub mod wire {
         }
 
         // A flag added to a message is a trailing byte, left out when unset.
-        fn put_flags(buf: &mut Vec<u8>, replays: bool, joins: bool) {
-            // A target that joins also replays.
+        fn put_flags(buf: &mut Vec<u8>, replays: bool, joins: bool, event_parts: bool) {
+            // A target that does any of the others also replays.
             if replays {
-                buf.put_u8(if joins { REPLAYS | JOINS } else { REPLAYS });
+                let joins = if joins { JOINS } else { 0 };
+                let event_parts = if event_parts { EVENT_PARTS } else { 0 };
+                buf.put_u8(REPLAYS | joins | event_parts);
             }
         }
 
@@ -553,23 +640,25 @@ pub mod wire {
                 target_head,
                 replays,
                 joins,
+                event_parts,
             } => {
                 buf.put_u8(MSG_REPLAY_COMPLETE);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*replayed_seq);
                 buf.extend_from_slice(&target_head.to_bytes());
-                put_flags(&mut buf, *replays, *joins);
+                put_flags(&mut buf, *replays, *joins, *event_parts);
             }
             MigrationMessage::CutoverNotify {
                 daemon_origin,
                 target_node,
                 replays,
                 joins,
+                event_parts,
             } => {
                 buf.put_u8(MSG_CUTOVER_NOTIFY);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*target_node);
-                put_flags(&mut buf, *replays, *joins);
+                put_flags(&mut buf, *replays, *joins, *event_parts);
             }
             MigrationMessage::CleanupComplete {
                 daemon_origin,
@@ -640,6 +729,28 @@ pub mod wire {
                 if let Some(source) = source {
                     buf.put_u64_le(*source);
                 }
+            }
+            MigrationMessage::EventPart {
+                daemon_origin,
+                part,
+            } => {
+                if !part.is_valid() {
+                    return Err(MigrationError::StateFailed(format!(
+                        "part {} of an event of {} bytes cannot have {}",
+                        part.index,
+                        part.payload_len,
+                        part.bytes.len()
+                    )));
+                }
+                buf.put_u8(MSG_EVENT_PART);
+                buf.put_u64_le(*daemon_origin);
+                buf.put_u64_le(part.position);
+                buf.put_u32_le(part.payload_len);
+                buf.put_u32_le(part.index);
+                buf.extend_from_slice(&part.link.to_bytes());
+                buf.put_u64_le(part.received_at);
+                // Its length follows from the two numbers.
+                buf.extend_from_slice(&part.bytes);
             }
             MigrationMessage::ActivateTarget {
                 daemon_origin,
@@ -831,6 +942,7 @@ pub mod wire {
                     target_head,
                     replays: flags != 0,
                     joins: flags & JOINS != 0,
+                    event_parts: flags & EVENT_PARTS != 0,
                 })
             }
             MSG_CUTOVER_NOTIFY => {
@@ -847,6 +959,7 @@ pub mod wire {
                     target_node,
                     replays: flags != 0,
                     joins: flags & JOINS != 0,
+                    event_parts: flags & EVENT_PARTS != 0,
                 })
             }
             MSG_CLEANUP_COMPLETE => {
@@ -965,6 +1078,33 @@ pub mod wire {
                     events,
                     first: trailing(),
                     source: trailing(),
+                })
+            }
+            MSG_EVENT_PART => {
+                let malformed = || MigrationError::StateFailed("malformed EventPart".into());
+                let mut link = [0; crate::adapter::net::state::causal::CAUSAL_LINK_SIZE];
+                if cur.remaining() < 8 + 8 + 4 + 4 + link.len() + 8 {
+                    return Err(malformed());
+                }
+                let daemon_origin = cur.get_u64_le();
+                let position = cur.get_u64_le();
+                let payload_len = cur.get_u32_le();
+                let index = cur.get_u32_le();
+                cur.copy_to_slice(&mut link);
+                let link = CausalLink::from_bytes(&link).ok_or_else(malformed)?;
+                let received_at = cur.get_u64_le();
+                let len = EventPart::len_of(payload_len, index).ok_or_else(malformed)?;
+                let bytes = cur.chunk().get(..len).ok_or_else(malformed)?;
+                Ok(MigrationMessage::EventPart {
+                    daemon_origin,
+                    part: EventPart {
+                        position,
+                        payload_len,
+                        index,
+                        link,
+                        received_at,
+                        bytes: bytes::Bytes::copy_from_slice(bytes),
+                    },
                 })
             }
             MSG_ACTIVATE_TARGET => {
@@ -1582,9 +1722,8 @@ struct MigrationRecord {
     final_through: Option<u64>,
     /// How far the target has said it has replayed.
     replayed: u64,
-    /// Whether the target can replay events and join channels early (see
-    /// `ReplayComplete`).
-    replays: bool,
+    /// What the target can do (see `ReplayComplete`).
+    replays: Replays,
     joins: bool,
     /// How far the snapshot that this migration sends reaches, once known.
     snapshot_through: Option<u64>,
@@ -1612,7 +1751,7 @@ impl MigrationRecord {
             confirmed: false,
             final_through: None,
             replayed: 0,
-            replays: false,
+            replays: Replays::default(),
             joins: false,
             ended: false,
         }
@@ -2256,17 +2395,23 @@ impl MigrationOrchestrator {
         Ok(MigrationMessage::CutoverNotify {
             daemon_origin,
             target_node,
-            replays: record.replays,
+            replays: record.replays.events,
             joins: record.joins,
+            event_parts: record.replays.event_parts,
         })
     }
 
-    /// Note whether the target can replay events, and join channels before it
+    /// Note what the target can replay, and whether it can join channels before it
     /// is live, for the cutover that [`Self::on_replay_complete`] sends.
-    pub fn set_target_abilities(&self, daemon_origin: u64, replays: bool, joins: bool) {
+    pub fn set_target_abilities(
+        &self,
+        daemon_origin: u64,
+        replays: impl Into<Replays>,
+        joins: bool,
+    ) {
         if let Some(entry) = self.migrations.get(&daemon_origin) {
             let mut record = entry.lock();
-            record.replays = replays;
+            record.replays = replays.into();
             record.joins = joins;
         }
     }
@@ -2472,8 +2617,9 @@ impl MigrationOrchestrator {
                     message: MigrationMessage::CutoverNotify {
                         daemon_origin,
                         target_node: target,
-                        replays: record.replays,
+                        replays: record.replays.events,
                         joins: record.joins,
+                        event_parts: record.replays.event_parts,
                     },
                 });
                 // And if the source is gone by now, this alone can finish it.
@@ -3308,12 +3454,14 @@ mod tests {
                 target_head: CausalLink::genesis(1, 0),
                 replays: true,
                 joins: true,
+                event_parts: true,
             },
             MigrationMessage::CutoverNotify {
                 daemon_origin,
                 target_node: 1,
                 replays: true,
                 joins: true,
+                event_parts: true,
             },
             MigrationMessage::CleanupComplete {
                 daemon_origin,
@@ -3407,6 +3555,7 @@ mod tests {
             target_node: 0,
             replays: true,
             joins: true,
+            event_parts: true,
         }));
         assert!(!wire::starts_over(&[]));
     }
@@ -4153,12 +4302,14 @@ mod tests {
                     target_head: CausalLink::genesis(1, 0),
                     replays: flag,
                     joins: false,
+                    event_parts: false,
                 },
                 MigrationMessage::CutoverNotify {
                     daemon_origin: 1,
                     target_node: 2,
                     replays: flag,
                     joins: false,
+                    event_parts: false,
                 },
             ];
             for (message, old_len) in messages.iter().zip([49, 17]) {
@@ -4170,6 +4321,45 @@ mod tests {
         }
     }
 
+    /// A large event goes in parts, each of which says where it belongs.
+    #[test]
+    fn a_part_of_an_event_is_checked_when_it_is_decoded() {
+        let event = CausalEvent {
+            link: CausalLink::genesis(1, 0),
+            payload: (0..15_000).map(|i| i as u8).collect(),
+            received_at: 5,
+        };
+        let messages = wire::handover_messages(1, 8, vec![MoveEntry::Event(event.clone())]);
+        assert_eq!(messages.len(), 3);
+        let mut payload = Vec::new();
+        for (i, message) in messages.iter().enumerate() {
+            let encoded = wire::encode(message).unwrap();
+            assert!(encoded.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES);
+            assert!(wire::hands_over(&encoded) && !wire::starts_over(&encoded));
+            assert_eq!(wire::daemon_origin(&encoded), Some(1));
+            let MigrationMessage::EventPart { part, .. } = wire::decode(&encoded).unwrap() else {
+                panic!("another message");
+            };
+            assert_eq!((part.position, part.index as usize), (8, i));
+            assert_eq!((part.link, part.received_at), (event.link, 5));
+            payload.extend_from_slice(&part.bytes);
+            for cut in [1, 20, encoded.len() - 1] {
+                assert!(wire::decode(&encoded[..cut]).is_err());
+            }
+            // The payload's length, then the part's index.
+            let with = |at: usize, value: u32| {
+                let mut changed = encoded.clone();
+                changed[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                wire::decode(&changed)
+            };
+            for len in [0, 7000, MAX_LOGGED_EVENT_PAYLOAD as u32 + 1, u32::MAX] {
+                assert!(with(17, len).is_err(), "{len}");
+            }
+            assert!(with(21, 3).is_err() && with(21, u32::MAX).is_err());
+        }
+        assert_eq!(payload, event.payload);
+    }
+
     /// A version that knows only `replays` reads any value but 0 as that, and
     /// sends 1.
     #[test]
@@ -4179,13 +4369,17 @@ mod tests {
             target_node: 2,
             replays: true,
             joins: true,
+            event_parts: true,
         };
         let mut encoded = wire::encode(&message).unwrap();
         let flags = encoded.pop().unwrap();
         assert!(flags != 0 && flags != 1);
         encoded.push(1);
-        if let MigrationMessage::CutoverNotify { joins, .. } = &mut message {
-            *joins = false;
+        if let MigrationMessage::CutoverNotify {
+            joins, event_parts, ..
+        } = &mut message
+        {
+            (*joins, *event_parts) = (false, false);
         }
         assert_eq!(
             format!("{:?}", wire::decode(&encoded).unwrap()),
