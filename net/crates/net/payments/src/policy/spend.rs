@@ -34,15 +34,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::ledger::{self, Attempt, Verdict};
+pub use super::ledger::{Reservation, SpendLimits};
 use super::store::{load_json, mutate_json, mutate_json_if_changed, StoreError};
 use crate::core::quote::PaymentQuote;
 use crate::core::registry::AssetRegistry;
 use crate::core::units::AtomicAmount;
 
 const NS_PER_DAY: u64 = 86_400_000_000_000;
-/// Counter housekeeping horizon: entries older than this many days are
-/// pruned on write.
-const COUNTER_RETAIN_DAYS: u64 = 2;
 
 /// Errors from the spend engine (store I/O / malformed state).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -51,29 +50,6 @@ pub enum SpendError {
     Store(#[from] StoreError),
     #[error("spend state malformed: {0}")]
     Malformed(String),
-}
-
-/// Per-scope spend limits. All amounts are atomic units of a specific
-/// allowed asset; cross-asset budgets are out of scope for P0 (one mock
-/// asset exists).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct SpendLimits {
-    /// Require approval for any single call above this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_per_call: Option<AtomicAmount>,
-    /// Require approval once the per-day total would exceed this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_per_day: Option<AtomicAmount>,
-    /// CAIP-2 networks spending is allowed on. For the mock network an
-    /// empty list defers to the profile gate; a **real** network spends
-    /// only when explicitly listed here — network enablement has no
-    /// approval path around it.
-    #[serde(default)]
-    pub allowed_networks: Vec<String>,
-    /// CAIP-19 asset ids spending is allowed in. Empty defers to the
-    /// profile gate for mock assets, same as networks.
-    #[serde(default)]
-    pub allowed_assets: Vec<String>,
 }
 
 /// Runtime posture. There is deliberately no ambient detection — the
@@ -242,77 +218,11 @@ pub struct ApprovalRecord {
 /// fetch redeems it.
 pub const APPROVAL_CLAIM_TTL_NS: u64 = 300_000_000_000;
 
-/// One outstanding reservation, keyed by the quote that took it.
-///
-/// The per-day counters are aggregate — `{day}|{network}|{asset}` — so on
-/// their own they record *how much* was reserved and nothing about *by
-/// whom*. Release then had to be told the amount and the day again, and
-/// had no way to tell a first release from a second: two releases for one
-/// quote subtracted twice, and an over-large release saturated the whole
-/// day's counter to zero, erasing every other reservation for that pair.
-///
-/// This record is the ownership the counter lacks. Release looks up the
-/// exact reservation, decrements what it actually reserved, and removes
-/// it — so a second release finds nothing and is a no-op, and the
-/// caller's clock stops being part of the correctness argument.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Reservation {
-    /// The day bucket the reservation landed in, so release finds the
-    /// same counter regardless of when it runs.
-    pub day: u64,
-    pub network: String,
-    /// The x402 asset locator, as it appears in the counter key.
-    pub asset: String,
-    /// Atomic units reserved.
-    pub amount: AtomicAmount,
-    /// How many attempts currently hold this reservation.
-    ///
-    /// A reservation is an **in-flight claim**, not merely a record that
-    /// one was taken once. Two attempts at the same quote — a retry
-    /// racing the original, two flows sharing the policy file — both see
-    /// the reservation and are both allowed, because the budget for that
-    /// quote is already committed. Releasing on the first failure would
-    /// then hand back budget the other attempt is still spending
-    /// against, and remove the record that makes it a retry at all: the
-    /// next attempt reserves afresh and `max_per_day` has been reopened
-    /// by an attempt that failed.
-    ///
-    /// So the count rises on each attempt and falls on each release, and
-    /// only the last release returns the amount to the counter. A
-    /// process that dies mid-attempt leaks a claim, which holds budget —
-    /// the fail-closed direction.
-    ///
-    /// Defaulted to 1 for stores written before this field existed: one
-    /// recorded reservation, one holder.
-    #[serde(default = "one_holder")]
-    pub holders: u32,
-    /// The payload signed for this quote (base64), once there is one, for a
-    /// scheme whose wallet signs a different transfer every time it is asked.
-    ///
-    /// The budget is committed once per quote, so at most one transfer may
-    /// be signed per quote: every later attempt re-presents this one. The
-    /// provider chooses which quote it answers with, so without the record
-    /// it could repeat one quote and collect a new transfer for every
-    /// purchase, each of them a "retry" that costs the day's budget nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload_b64: Option<String>,
-}
-
-fn one_holder() -> u32 {
-    1
-}
-
 fn decode_payload(b64: &str) -> Result<Vec<u8>, SpendError> {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| SpendError::Malformed(format!("signed payload on file: {e}")))
-}
-
-impl Reservation {
-    fn counter_key(&self) -> String {
-        format!("{}|{}|{}", self.day, self.network, self.asset)
-    }
 }
 
 /// On-disk shape. Struct wrapper (not a bare map) for schema headroom,
@@ -402,7 +312,6 @@ impl SpendPolicyEngine {
                 });
             }
         };
-        let is_mock = network.starts_with("mock:");
         let profile_admits_mock =
             matches!(self.profile, SpendProfile::DevTest) || self.unsafe_mock_auto_allow;
 
@@ -410,7 +319,6 @@ impl SpendPolicyEngine {
         let capability = quote.capability.clone();
         let day = now_ns / NS_PER_DAY;
         let requirements_asset = requirements.asset.clone();
-        let counter_key = format!("{day}|{network}|{requirements_asset}");
         // The quote's canonical bytes are held with a pending approval so a
         // post-approval retry redeems this exact provider-signed quote. They
         // are computed lazily inside `require` (below) — see the note there.
@@ -431,25 +339,6 @@ impl SpendPolicyEngine {
         //     already-pending record is a no-op → clean);
         //   * a reservation landed in the day counter (always dirty).
         let decision = mutate_json_if_changed::<SpendPolicyFile, _, _>(&self.path, |s| {
-            // Housekeeping: drop counters beyond the retention horizon,
-            // and the reservations that pointed at them.
-            //
-            // Reservations are only removed by an explicit release, and a
-            // *successful* payment never releases — it has nothing to give
-            // back. So without this the map would grow with lifetime
-            // payment volume, on a file every payment parses and rewrites
-            // under a lock. Once a reservation's counter has aged out it
-            // can no longer be released meaningfully, so it is dead.
-            //
-            // `retain` only ever removes, so a shrink means we pruned.
-            let counters_before = s.counters.len();
-            s.counters
-                .retain(|k, _| counter_day(k).is_some_and(|d| within_retention(d, day)));
-            let reservations_before = s.reservations.len();
-            s.reservations.retain(|_, r| within_retention(r.day, day));
-            let mut dirty =
-                s.counters.len() != counters_before || s.reservations.len() != reservations_before;
-
             let approved = s
                 .approvals
                 .get(&quote_id)
@@ -521,146 +410,76 @@ impl SpendPolicyEngine {
                 }
             };
 
-            let decision: SpendDecision = 'decision: {
-                // Real networks are config-enabled, never ambient — the
-                // network must be EXPLICITLY listed in the effective limits'
-                // allowed_networks (an empty allowlist enables nothing real),
-                // and neither profiles, unsafe flags, nor approvals bypass
-                // network enablement itself. This replaced P0's hard deny:
-                // config, not code — but default remains deny-all.
-                if !is_mock && !limits.allowed_networks.contains(&network) {
-                    break 'decision SpendDecision::Denied {
-                        policy_reason: format!(
-                            "real network `{network}` is not enabled for `{capability}` — add it \
-                             to allowed_networks (plus a signer + facilitator config) to enable; \
-                             the default is deny"
-                        ),
-                    };
+            // Housekeeping, the decision and the reservation: `ledger::reserve`,
+            // which is pure and proved. What is left here is the wording and the
+            // approval record.
+            let (verdict, mut dirty) = ledger::reserve(
+                &mut s.counters,
+                &mut s.reservations,
+                &limits,
+                Attempt {
+                    quote_id: &quote_id,
+                    network: &network,
+                    asset: &requirements_asset,
+                    asset_id: &asset_caip,
+                    amount: amount.clone(),
+                    approved,
+                    mock_auto_allowed: profile_admits_mock,
+                    day,
+                },
+            );
+            let policy_reason = match verdict {
+                Verdict::Allowed => return (SpendDecision::Allowed, dirty),
+                Verdict::NetworkNotEnabled => {
+                    return (
+                        SpendDecision::Denied {
+                            policy_reason: format!(
+                                "real network `{network}` is not enabled for `{capability}` — add it \
+                                 to allowed_networks (plus a signer + facilitator config) to enable; \
+                                 the default is deny"
+                            ),
+                        },
+                        dirty,
+                    )
                 }
-
-                if !approved {
-                    if is_mock {
-                        if !profile_admits_mock {
-                            break 'decision require(
-                                s,
-                                &mut dirty,
-                                &mut canonical_failure,
-                                "mock-network auto-allow requires a dev/test profile or the \
-                                 explicit unsafe flag; production profile requires approval per \
-                                 spend"
-                                    .to_string(),
-                            );
-                        }
-                        if !limits.allowed_networks.is_empty()
-                            && !limits.allowed_networks.contains(&network)
-                        {
-                            break 'decision require(
-                                s,
-                                &mut dirty,
-                                &mut canonical_failure,
-                                format!("network `{network}` is not in allowed_networks"),
-                            );
-                        }
-                    }
-                    if !limits.allowed_assets.is_empty()
-                        && !limits.allowed_assets.contains(&asset_caip)
-                    {
-                        break 'decision require(
-                            s,
-                            &mut dirty,
-                            &mut canonical_failure,
-                            format!("asset `{asset_caip}` is not in allowed_assets"),
-                        );
-                    }
-                    if let Some(cap) = &limits.max_per_call {
-                        if amount > *cap {
-                            break 'decision require(
-                                s,
-                                &mut dirty,
-                                &mut canonical_failure,
-                                format!(
-                                    "amount {amount} exceeds max_per_call {cap} for `{capability}`"
-                                ),
-                            );
-                        }
-                    }
+                Verdict::CounterCorrupt(e) => {
+                    return (
+                        SpendDecision::Denied {
+                            policy_reason: format!("spend counter corrupt: {e}"),
+                        },
+                        dirty,
+                    )
                 }
-
-                // Ownership first: a reservation already on file for this
-                // quote means this is a retry, not a second spend.
-                //
-                // This has to come BEFORE the per-day cap. Checking it
-                // after would re-evaluate `max_per_day` against a total
-                // that already includes this very reservation, so a retry
-                // of the payment that happened to reach the cap would be
-                // told it needs approval — for spending it had already
-                // been allowed. The record is what lets us tell a retry
-                // from a second spend, so it gets consulted first.
-                //
-                // The holder count rises here and falls in
-                // `release_reservation`. See `Reservation::holders`: the
-                // claim has to outlive every attempt holding it, or one
-                // attempt's failure frees budget another is still
-                // spending against.
-                if let Some(existing) = s.reservations.get_mut(&quote_id) {
-                    existing.holders = existing.holders.saturating_add(1);
-                    dirty = true;
-                    break 'decision SpendDecision::Allowed;
-                }
-
-                // Per-day counter: read, check, reserve — all under this lock.
-                let spent = match s.counters.get(&counter_key) {
-                    Some(raw) => match AtomicAmount::parse(raw) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            break 'decision SpendDecision::Denied {
-                                policy_reason: format!("spend counter corrupt: {e}"),
-                            }
-                        }
-                    },
-                    None => AtomicAmount::from_u128(0),
-                };
-                let new_total = match spent.checked_add(&amount) {
-                    Ok(t) => t,
-                    Err(_) => {
-                        break 'decision SpendDecision::Denied {
+                Verdict::CounterOverflow => {
+                    return (
+                        SpendDecision::Denied {
                             policy_reason: "per-day counter overflow".to_string(),
-                        }
-                    }
-                };
-                if !approved {
-                    if let Some(cap) = &limits.max_per_day {
-                        if new_total > *cap {
-                            break 'decision require(
-                                s,
-                                &mut dirty,
-                                &mut canonical_failure,
-                                format!(
-                                    "spending {amount} would take today's `{}` total on \
-                                     `{network}` to {new_total}, over max_per_day {cap}",
-                                    counter_key.split('|').nth(2).unwrap_or("?")
-                                ),
-                            );
-                        }
-                    }
+                        },
+                        dirty,
+                    )
                 }
-                // Approved spend is still spending: it lands in the counter.
-                s.counters
-                    .insert(counter_key.clone(), new_total.to_canonical_string());
-                s.reservations.insert(
-                    quote_id.clone(),
-                    Reservation {
-                        day,
-                        network: network.clone(),
-                        asset: requirements_asset.clone(),
-                        amount: amount.clone(),
-                        holders: 1,
-                        payload_b64: None,
-                    },
-                );
-                dirty = true;
-                SpendDecision::Allowed
+                Verdict::MockNeedsApproval => {
+                    "mock-network auto-allow requires a dev/test profile or the \
+                     explicit unsafe flag; production profile requires approval per \
+                     spend"
+                        .to_string()
+                }
+                Verdict::NetworkNotListed => {
+                    format!("network `{network}` is not in allowed_networks")
+                }
+                Verdict::AssetNotListed => {
+                    format!("asset `{asset_caip}` is not in allowed_assets")
+                }
+                Verdict::OverPerCall { cap } => {
+                    format!("amount {amount} exceeds max_per_call {cap} for `{capability}`")
+                }
+                Verdict::OverPerDay { total, cap } => format!(
+                    "spending {amount} would take today's `{}` total on \
+                     `{network}` to {total}, over max_per_day {cap}",
+                    requirements_asset.split('|').next().unwrap_or("?")
+                ),
             };
+            let decision = require(s, &mut dirty, &mut canonical_failure, policy_reason);
             (decision, dirty)
         })
         .await?;
@@ -709,43 +528,9 @@ impl SpendPolicyEngine {
         let quote_id = quote.quote_id.clone();
         let today = now_ns / NS_PER_DAY;
         mutate_json_if_changed::<SpendPolicyFile, _, _>(&self.path, move |s| {
-            // Housekeeping: a reservation whose counter has aged past the
-            // retention horizon can never be released meaningfully again.
-            let before = s.reservations.len();
-            s.reservations.retain(|_, r| within_retention(r.day, today));
-            let mut dirty = s.reservations.len() != before;
-
-            // One holder drops. Only when the last one does is the amount
-            // returned to the counter and the record forgotten — while
-            // another attempt still holds the claim, this quote's budget
-            // stays committed and the record stays, so that attempt keeps
-            // reading as a retry rather than a fresh spend.
-            //
-            // Taken out and put back rather than borrowed and then
-            // removed: the removal is what lets the counter decrement
-            // read the record by value, and doing it up front means
-            // there is no "it must still be there" step in between.
-            if let Some(mut reservation) = s.reservations.remove(&quote_id) {
-                dirty = true;
-                reservation.holders = reservation.holders.saturating_sub(1);
-                if reservation.holders > 0 {
-                    s.reservations.insert(quote_id.clone(), reservation);
-                } else {
-                    let key = reservation.counter_key();
-                    if let Some(raw) = s.counters.get(&key) {
-                        if let Ok(current) = AtomicAmount::parse(raw) {
-                            // Saturating only as a floor: the reservation
-                            // record means the amount is the one that went
-                            // in, so an underflow here would be corruption
-                            // rather than a mismatched caller.
-                            let reduced = current
-                                .checked_sub(&reservation.amount)
-                                .unwrap_or_else(|_| AtomicAmount::from_u128(0));
-                            s.counters.insert(key, reduced.to_canonical_string());
-                        }
-                    }
-                }
-            }
+            // The housekeeping and the arithmetic: `ledger::release`, pure and
+            // proved.
+            let dirty = ledger::release(&mut s.counters, &mut s.reservations, quote_id, today);
             ((), dirty)
         })
         .await?;
@@ -1054,36 +839,12 @@ impl SpendPolicyEngine {
         now_ns: u64,
     ) -> Result<AtomicAmount, SpendError> {
         let state: SpendPolicyFile = load_json(&self.path).await?;
-        let key = format!("{}|{network}|{asset}", now_ns / NS_PER_DAY);
+        let key = ledger::counter_key(now_ns / NS_PER_DAY, network, asset);
         match state.counters.get(&key) {
             Some(raw) => AtomicAmount::parse(raw).map_err(|e| SpendError::Malformed(e.to_string())),
             None => Ok(AtomicAmount::from_u128(0)),
         }
     }
-}
-
-fn counter_day(key: &str) -> Option<u64> {
-    key.split('|').next()?.parse().ok()
-}
-
-/// Is a record stamped `day` still inside the retention horizon that
-/// ends at `today`?
-///
-/// Subtraction on `today`, never addition on `day`. `day` comes off
-/// disk — a counter key, or a persisted reservation — so a corrupt or
-/// hostile policy file can put `u64::MAX` there, and `day +
-/// COUNTER_RETAIN_DAYS` then panics in debug and wraps in release. The
-/// wrap is the worse half: it lands on a small number, the record reads
-/// as ancient, and the pruning pass drops live counters along with it.
-///
-/// A day this can't interpret is retained rather than dropped.
-/// Housekeeping's job is to remove what is provably past the horizon;
-/// anything else is the audit trail's problem, not the sweeper's.
-///
-/// One function for all three call sites so the comparison cannot drift
-/// between the two pruning passes and the release path.
-fn within_retention(day: u64, today: u64) -> bool {
-    day >= today.saturating_sub(COUNTER_RETAIN_DAYS)
 }
 
 #[cfg(test)]
@@ -1095,37 +856,6 @@ mod tests {
         let d = SpendLimits::default();
         assert!(d.max_per_call.is_none());
         assert!(d.allowed_networks.is_empty());
-    }
-
-    #[test]
-    fn counter_keys_parse_their_day() {
-        assert_eq!(counter_day("11574|mock:net|musd"), Some(11_574));
-        assert_eq!(counter_day("garbage"), None);
-    }
-
-    /// The retention horizon is a subtraction on today, so a day read
-    /// off disk can be anything at all without arithmetic deciding the
-    /// outcome.
-    #[test]
-    fn retention_holds_at_the_edges_of_the_day_range() {
-        let today = 11_574;
-        // The horizon itself is inclusive; one day past it is not.
-        assert!(within_retention(today, today));
-        assert!(within_retention(today - COUNTER_RETAIN_DAYS, today));
-        assert!(!within_retention(today - COUNTER_RETAIN_DAYS - 1, today));
-
-        // A corrupt or hostile policy file. `day + COUNTER_RETAIN_DAYS`
-        // panicked in debug and wrapped in release here — and the wrap
-        // was the dangerous half, because it read as ancient and took
-        // every live counter with it. Retained instead: housekeeping
-        // removes what is provably past the horizon and nothing else.
-        assert!(within_retention(u64::MAX, today));
-        assert!(within_retention(today + 1, today));
-
-        // Early epoch, where the horizon would underflow.
-        assert!(within_retention(0, 0));
-        assert!(within_retention(0, COUNTER_RETAIN_DAYS));
-        assert!(!within_retention(0, COUNTER_RETAIN_DAYS + 1));
     }
 
     #[test]

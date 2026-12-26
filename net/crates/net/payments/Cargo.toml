@@ -17,6 +17,10 @@ categories = ["network-programming", "cryptography"]
 [lib]
 name = "net_payments"
 
+[lints.rust]
+# `verus_only`: contracts that only the proof build in `proof/` reads.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
+
 [lints.clippy]
 # Same panic-hygiene posture as the core crate (see the root
 # Cargo.toml for the warn-vs-deny rationale — CI enforces deny on

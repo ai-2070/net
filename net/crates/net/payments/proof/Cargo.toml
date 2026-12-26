@@ -1,0 +1,23 @@
+# Proofs about `src/policy/ledger.rs` and `src/core/units.rs`, checked by Verus. See README.md.
+#
+# A package and a workspace of its own: nothing in Net depends on it, it is never published, and
+# `net-payments` gains no dependency from it. It compiles the same source files.
+[package]
+name = "net-payments-proof"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+# The library of the Verus release that CI pins: the two move together.
+vstd = "=0.0.0-2026-12-20-0236"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(nocap_canary)", "cfg(nocap_run, values(any()))"] }
