@@ -821,8 +821,13 @@ mod unit {
     }
 }
 
-/// A UDP path to `to` that loses every `lose`-th datagram, both ways, once
-/// the handshake is through. `0` loses none. The flag cuts it altogether.
+/// A UDP path to `to` that loses one datagram in `lose`, both ways, once the
+/// handshake is through. `0` loses none. The flag cuts it altogether.
+///
+/// Which ones follows from their number, but without a rhythm. When exactly
+/// every tenth was lost, a stalled stream could fall into step with it: eight
+/// heartbeats, a resend and its acknowledgement make ten, so the same
+/// acknowledgement was lost each time until the sender gave up.
 async fn lossy_path(to: SocketAddr, lose: u64) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -843,7 +848,9 @@ async fn lossy_path(to: SocketAddr, lose: u64) -> (SocketAddr, Arc<std::sync::at
                 else => continue,
             };
             seen += 1;
-            if is_cut.load(Ordering::Relaxed) || (lose > 0 && seen > 6 && seen % lose == 0) {
+            if is_cut.load(Ordering::Relaxed)
+                || (lose > 0 && seen > 6 && scattered(seen) % lose == 0)
+            {
                 continue;
             }
             if up_len > 0 {
@@ -854,6 +861,14 @@ async fn lossy_path(to: SocketAddr, lose: u64) -> (SocketAddr, Arc<std::sync::at
         }
     });
     (addr, cut)
+}
+
+/// `n` as a number that looks random (SplitMix64).
+fn scattered(n: u64) -> u64 {
+    let n = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let n = (n ^ (n >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let n = (n ^ (n >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    n ^ (n >> 31)
 }
 
 /// Two connected adapters, the first sending to the second over a
