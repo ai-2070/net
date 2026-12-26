@@ -788,6 +788,46 @@ async fn a_provider_that_drops_the_registration_stays_in_sight() {
     cell.cleanup();
 }
 
+/// A provider that announces anew stays in sight. The first update under the
+/// new announcement voids what the consumer holds, so the consumer must take
+/// that update at once. Updates come every second and are taken every two, so
+/// one of two announcements a second apart catches an update not yet due.
+///
+/// RED against taking an update of a new announcement only when it is due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_that_announces_anew_stays_in_sight() {
+    let ready = [(true, Duration::from_millis(1))];
+    let cell = Cell::stand_up("announces", true, &ready).await;
+    let _armed = cell.call().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    cell.await_projection(&[cell.id(0)], &[]).await;
+
+    let (mut lost, mut longest) = (None, Duration::ZERO);
+    for _ in 0..5 {
+        let node = &cell.providers[0].node;
+        let announced = node.announce_capabilities(CapabilitySet::new()).await;
+        announced.expect("announce");
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1_100) {
+            let budget = ConsumerLatencyBudget::default();
+            let seen = cell
+                .client
+                .sensing_projection(&capability(), Instant::now(), &budget);
+            if seen.is_some_and(|seen| seen.viable() == [cell.id(0)]) {
+                lost = None;
+            } else {
+                longest = longest.max(lost.get_or_insert_with(Instant::now).elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert!(
+        longest < Duration::from_millis(400),
+        "out of sight for {longest:?}"
+    );
+    cell.cleanup();
+}
+
 /// Both providers viable, differing only in the estimate they report. The call
 /// follows the RANK — so treating the ranked list as an unordered set fails
 /// here even though the pruning witness above would still pass.

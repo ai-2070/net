@@ -8692,8 +8692,8 @@ const MAX_SENSING_OBSERVATIONS: usize = 4096;
 
 /// SI-4a: one downstream's delivery schedule on one branch — the
 /// SI-0f `DeliverySlot` semantics on real sessions: edges
-/// (`sensing::DeliveredReadiness::is_edge_after`: the status, or a
-/// materially moved estimate) flush immediately; other beats travel at the
+/// (`sensing::DeliveredReadiness::is_edge_after`: the status, a
+/// materially moved estimate, or a new epoch) flush immediately; other beats travel at the
 /// downstream's own D; `pending` marks a newer-than-delivered beat
 /// waiting for the schedule (flushed by the sweep's poll).
 #[derive(Clone, Copy)]
@@ -46242,8 +46242,8 @@ impl MeshNode {
 
     /// SI-4a: per-downstream forwarding of one admitted beat (the
     /// frozen SI-0f `SensingRelay::on_attestation` scheduling on the
-    /// mesh's own state). Edges (status, or a materially moved
-    /// estimate) flush to every live PEER
+    /// mesh's own state). Edges (status, a materially moved
+    /// estimate, or a new epoch) flush to every live PEER
     /// downstream immediately; other beats go only to
     /// downstreams whose schedule is due; the rest mark `pending`
     /// for the sweep's poll. `Local` rows are the SI-4b consumer
