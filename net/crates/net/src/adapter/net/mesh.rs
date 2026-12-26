@@ -3600,6 +3600,8 @@ struct DispatchCtx {
     /// and no read: the plane still ships dark.
     #[cfg(any(test, feature = "fixtures"))]
     sensing_dark_drop_observer: SensingDarkDropSlot,
+    #[cfg(any(test, feature = "fixtures"))]
+    sensing_frame_loss: SensingFrameLossHook,
     /// SI-2a: local cap on accepted soft-state lifetimes. See the
     /// matching `MeshNodeConfig` field.
     sensing_interest_ttl: Duration,
@@ -4061,6 +4063,14 @@ struct DispatchCtx {
 }
 
 impl DispatchCtx {
+    /// Whether a test loses this arriving sensing frame
+    /// ([`MeshNode::set_sensing_frame_loss_for_test`]).
+    #[cfg(any(test, feature = "fixtures"))]
+    fn loses_sensing_frame(&self, from_node: u64, subprotocol: u16, payload: &[u8]) -> bool {
+        let lose = self.sensing_frame_loss.lock().clone();
+        lose.is_some_and(|lose| lose(from_node, subprotocol, payload))
+    }
+
     /// The inbound-admission currentness-fence seam, if a witness installed
     /// one. Mirrors `MeshNode::sensing_fence_seam_hook`, so the production
     /// dispatch fence takes the same shape as the local-lease fence.
@@ -8506,13 +8516,13 @@ fn expire_and_publish_consumer_cells(
     moved
 }
 
-/// Whether to lose a frame with these updates
-/// ([`MeshNode::set_sensing_update_loss_for_test`]).
+/// Whether to lose a sensing frame that arrived, given its sender, its
+/// subprotocol and its payload ([`MeshNode::set_sensing_frame_loss_for_test`]).
 #[cfg(any(test, feature = "fixtures"))]
 #[doc(hidden)]
-pub type SensingUpdateLoss = Arc<dyn Fn(&[sensing::ReadinessAttestation]) -> bool + Send + Sync>;
+pub type SensingFrameLoss = Arc<dyn Fn(u64, u16, &[u8]) -> bool + Send + Sync>;
 #[cfg(any(test, feature = "fixtures"))]
-type SensingUpdateLossHook = Arc<parking_lot::Mutex<Option<SensingUpdateLoss>>>;
+type SensingFrameLossHook = Arc<parking_lot::Mutex<Option<SensingFrameLoss>>>;
 
 /// An evaluated beat on its way to being signed.
 struct SensingBeat {
@@ -11298,27 +11308,46 @@ struct ArmedRefresh {
     /// Updates that arrived before this do not count as an answer: they belong
     /// to a session that is gone, and the provider may have restarted since.
     heard_since: Option<Instant>,
-    /// The provider announced anew, which voided what was held from it, and
-    /// this many registrations were sent since to get the update under the new
-    /// announcement. `None`: nothing is missing that is known of.
-    missed: Option<u32>,
 }
 
-/// What a caller of [`MeshNode::arm_sensing_refresh_after`] knows about how the
-/// provider has been answering.
-#[derive(Clone, Copy, Default)]
-struct Answering {
-    /// See [`ArmedRefresh::unanswered`].
-    unanswered: u32,
-    /// See [`ArmedRefresh::heard_since`].
-    heard_since: Option<Instant>,
-    /// See [`ArmedRefresh::missed`], and how long to wait for an answer.
-    missed: Option<(u32, Duration)>,
+/// What this node waits for an update of.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SensingAskKey {
+    /// One installation of a lease on one provider.
+    Lease(sensing::SensingLeaseKey, sensing::LeaseToken),
 }
 
-/// How long the first registration of an installation may go unanswered before
-/// it is sent again. Well above a round trip plus an evaluation, so a provider
-/// that answers is not asked twice.
+/// An update that must have arrived by `at`. If it has not, it was lost, or the
+/// registration it answers was. The registration is then sent again
+/// ([`MeshNode::check_sensing_ask`]).
+#[derive(Clone, Copy)]
+struct SensingAsk {
+    at: Instant,
+    seq: u64,
+    /// When the registration went out, or the update was found missing.
+    since: Instant,
+    /// Whether it is the update under a new announcement that is missing. The
+    /// ones it was sent with then tell when it counts as lost.
+    anew: bool,
+    /// Registrations sent for it so far, not counting the first.
+    asked: u32,
+    /// How long the last registration has to be answered.
+    wait: Duration,
+}
+
+/// What a consumer hears of a stream it watches.
+enum SensingHearing {
+    /// Live updates are arriving, since then.
+    Live(Instant),
+    /// A relay passed on what it had cached. The registration has reached it,
+    /// and live updates follow.
+    Reached,
+    Nothing,
+}
+
+/// When the ordinary schedule repeats an unanswered registration, whatever the
+/// path. Up to then the wait follows the path ([`SensingAsk`]). Well above a
+/// round trip plus an evaluation, so a provider that answers is not asked twice.
 const SENSING_RESEND_AFTER: Duration = Duration::from_secs(1);
 
 /// How long to wait for an answer after `unanswered` earlier registrations went
@@ -11609,6 +11638,16 @@ struct SensingRefreshState {
     /// than accumulates.
     armed: HashMap<sensing::SensingLeaseKey, ArmedRefresh>,
     next_seq: u64,
+    /// The updates this node waits for. Each entry leaves after a few checks,
+    /// also when the demand behind it is gone.
+    asks: HashMap<SensingAskKey, SensingAsk>,
+    asks_due: std::collections::BTreeMap<(Instant, u64), SensingAskKey>,
+    /// Providers that announced anew. The worker has yet to look which of their
+    /// updates are missing.
+    turned: Vec<u64>,
+    /// How long a provider took to answer a first registration. It holds what a
+    /// round trip does not: relays on the way, and a slow evaluator.
+    answered_in: HashMap<u64, Duration>,
     /// Refused retirement releases this node still OWNS, and when the worker
     /// should next attempt them. The worker drives both this and `due`.
     refused: Vec<RefusedRelease>,
@@ -11636,6 +11675,27 @@ impl SensingRefreshState {
         Some(previous)
     }
 
+    /// Wait for an update. Replaces an earlier wait for the same one.
+    fn ask(&mut self, key: SensingAskKey, mut ask: SensingAsk) {
+        ask.seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.asks_due.insert((ask.at, ask.seq), key.clone());
+        if let Some(before) = self.asks.insert(key, ask) {
+            self.asks_due.remove(&(before.at, before.seq));
+        }
+    }
+
+    /// Take out a wait that has run out.
+    fn take_due_ask(&mut self, now: Instant) -> Option<(SensingAskKey, SensingAsk)> {
+        let entry = self.asks_due.first_entry()?;
+        if entry.key().0 > now {
+            return None;
+        }
+        let key = entry.remove();
+        let ask = self.asks.remove(&key)?;
+        Some((key, ask))
+    }
+
     /// The earliest armed deadline, if any.
     fn earliest(&self) -> Option<(Instant, u64, sensing::SensingLeaseKey)> {
         self.due
@@ -11654,16 +11714,15 @@ impl SensingRefreshState {
     }
 
     /// The next instant the worker must wake for ANY reason — the earliest
-    /// renewal deadline or the retention set's retry, whichever comes first.
-    /// `None` means "nothing to do at all".
+    /// renewal deadline, the retention set's retry or an update that is due,
+    /// whichever comes first. `None` means "nothing to do at all".
     fn next_wake(&self) -> Option<Instant> {
-        match (
-            self.earliest().map(|(deadline, _, _)| deadline),
-            self.refused_due(),
-        ) {
-            (Some(armed), Some(refused)) => Some(armed.min(refused)),
-            (armed, refused) => armed.or(refused),
-        }
+        let armed = self.earliest().map(|(deadline, _, _)| deadline);
+        let asked = self.asks_due.keys().next().map(|(at, _)| *at);
+        [armed, self.refused_due(), asked]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
@@ -11700,7 +11759,6 @@ impl RetainedSensing {
                     renew_at: now,
                     unanswered: None,
                     heard_since: Some(now),
-                    missed: None,
                     ..record
                 },
             );
@@ -11709,29 +11767,17 @@ impl RetainedSensing {
         self.wake.notify_one();
     }
 
-    /// `peer` announced anew, which voided every update held from it. Look
-    /// whether the ones under the new announcement arrive, and ask for those
-    /// that do not ([`ArmedRefresh::missed`]).
+    /// `peer` announced anew, which voided every update held from it. The worker
+    /// looks whether the ones under the new announcement arrive, and asks for
+    /// those that do not ([`MeshNode::await_updates_anew`]).
     fn on_provider_epoch(&self, peer: u64) {
-        let now = Instant::now();
         let mut schedule = self.schedule.lock();
-        let to_peer = |key: &sensing::SensingLeaseKey| matches!(key, sensing::SensingLeaseKey::ExactProvider { provider, .. } if *provider == peer);
-        let keys: Vec<_> = schedule.armed.keys().copied().filter(to_peer).collect();
-        if keys.is_empty() {
+        // Without a worker nothing is watched through it.
+        if schedule.worker.is_none() || schedule.terminal {
             return;
         }
-        for key in keys {
-            let Some(record) = schedule.remove(&key) else {
-                continue;
-            };
-            schedule.insert(
-                key,
-                ArmedRefresh {
-                    deadline: now,
-                    missed: Some(0),
-                    ..record
-                },
-            );
+        if !schedule.turned.contains(&peer) {
+            schedule.turned.push(peer);
         }
         drop(schedule);
         self.wake.notify_one();
@@ -16736,10 +16782,10 @@ pub struct MeshNode {
     /// publication. Absent from production builds.
     #[cfg(any(test, feature = "fixtures"))]
     sensing_commit_pause_hook: SensingObserverHook,
-    /// Fixtures-only loss of sensing updates; see
-    /// [`Self::set_sensing_update_loss_for_test`].
+    /// Fixtures-only loss of arriving sensing frames; see
+    /// [`Self::set_sensing_frame_loss_for_test`].
     #[cfg(any(test, feature = "fixtures"))]
-    sensing_update_loss: SensingUpdateLossHook,
+    sensing_frame_loss: SensingFrameLossHook,
     /// SI-3c: §4.6 strictly-newer admission over what each origin
     /// SIGNED — the [`sensing::IncarnationSeqGate`] (SI-1c) getting
     /// its first live consumer. Keys on the transcript digest, so
@@ -18561,6 +18607,10 @@ impl MeshNode {
                 due: std::collections::BTreeMap::new(),
                 armed: HashMap::new(),
                 next_seq: 0,
+                asks: HashMap::new(),
+                asks_due: std::collections::BTreeMap::new(),
+                turned: Vec::new(),
+                answered_in: HashMap::new(),
                 refused: Vec::new(),
                 refused_retry_at: None,
                 worker: None,
@@ -18694,7 +18744,7 @@ impl MeshNode {
             #[cfg(any(test, feature = "fixtures"))]
             sensing_commit_pause_hook: Arc::new(parking_lot::Mutex::new(None)),
             #[cfg(any(test, feature = "fixtures"))]
-            sensing_update_loss: Arc::new(parking_lot::Mutex::new(None)),
+            sensing_frame_loss: Arc::new(parking_lot::Mutex::new(None)),
             sensing_observer_gate: Arc::new(parking_lot::Mutex::new(
                 sensing::IncarnationSeqGate::new(),
             )),
@@ -21105,19 +21155,24 @@ impl MeshNode {
         // nothing. Ignored by every other provenance, which derive their own.
         carried_expiry: Option<Instant>,
     ) -> bool {
-        Self::arm_sensing_refresh_after(
+        let armed = Self::arm_sensing_refresh_after(
             node,
             key,
             installation_id,
             period,
             provenance,
             carried_expiry,
-            Answering::default(),
-        )
+            (0, None),
+        );
+        if armed && provenance == SensingArmProvenance::Established {
+            Self::await_first_update(node, key, installation_id);
+        }
+        armed
     }
 
     /// [`Self::arm_sensing_refresh`], for a caller that knows how the provider
-    /// has been answering.
+    /// has been answering: `unanswered` is how many registrations before this
+    /// one went without an answer.
     fn arm_sensing_refresh_after(
         node: &Arc<MeshNode>,
         key: sensing::SensingLeaseKey,
@@ -21125,7 +21180,7 @@ impl MeshNode {
         period: Duration,
         provenance: SensingArmProvenance,
         carried_expiry: Option<Instant>,
-        answering: Answering,
+        (unanswered, heard_since): (u32, Option<Instant>),
     ) -> bool {
         let now = Instant::now();
         let mut schedule = node.sensing_refresh.lock();
@@ -21182,12 +21237,7 @@ impl MeshNode {
         };
         // Only a registration that just went out can be waiting for an answer.
         let deadline = match provenance {
-            SensingArmProvenance::Established => {
-                let resend = resend_delay(answering.unanswered, period);
-                now + answering
-                    .missed
-                    .map_or(resend, |(_, wait)| wait.min(resend))
-            }
+            SensingArmProvenance::Established => now + resend_delay(unanswered, period),
             _ => renew_at,
         };
         match schedule.armed.get(&key) {
@@ -21230,9 +21280,8 @@ impl MeshNode {
                 installation_id,
                 period,
                 renew_at,
-                unanswered: Some(answering.unanswered),
-                heard_since: answering.heard_since,
-                missed: answering.missed.map(|(asked, _)| asked),
+                unanswered: Some(unanswered),
+                heard_since,
             },
         );
         Self::ensure_sensing_refresh_worker(node, &mut schedule);
@@ -21312,7 +21361,6 @@ impl MeshNode {
                 deadline: record.renew_at.min(until),
                 unanswered: None,
                 heard_since: None,
-                missed: None,
                 ..record
             },
         );
@@ -21342,6 +21390,222 @@ impl MeshNode {
         cadence.map_or(SENSING_RESEND_AFTER, |cadence| (cadence / 2).max(floor))
     }
 
+    /// How long the first registration with `provider` may take to be answered:
+    /// what the path was measured to take, plus the cadence floor, which a
+    /// provider may let pass before it answers. Not below the gap this node
+    /// keeps between two registrations for one stream.
+    ///
+    /// Half of `interval` when nothing was measured: by then the provider's next
+    /// scheduled update is due.
+    fn sensing_first_wait(&self, provider: u64, interval: Duration) -> Duration {
+        let floor = self.config.attestation_cadence_floor;
+        let answered_in = self
+            .sensing_refresh
+            .lock()
+            .answered_in
+            .get(&provider)
+            .copied();
+        match self.direct_round_trip(provider).max(answered_in) {
+            Some(path) => path.saturating_add(floor).max(SENSING_UPSTREAM_MIN_GAP),
+            None => (interval / 2).max(floor),
+        }
+    }
+
+    /// Note how long `provider` took to answer. As with a round trip, a shorter
+    /// time is taken whole and a longer one counts a quarter: a loss on the way
+    /// only ever adds to it.
+    fn note_sensing_answered(&self, provider: u64, took: Duration) {
+        const MAX_PROVIDERS: usize = 4096;
+        let mut schedule = self.sensing_refresh.lock();
+        let answered_in = &mut schedule.answered_in;
+        if answered_in.len() >= MAX_PROVIDERS && !answered_in.contains_key(&provider) {
+            answered_in.clear();
+        }
+        answered_in
+            .entry(provider)
+            .and_modify(|before| {
+                *before = if took < *before {
+                    took
+                } else {
+                    *before - *before / 4 + took / 4
+                }
+            })
+            .or_insert(took);
+    }
+
+    /// What this node's own consumer hears of `branch`.
+    fn sensing_hearing(&self, branch: &sensing::ProviderInterestKey) -> SensingHearing {
+        let observations = self.lock_sensing_observations();
+        let Some(cell) = observations.consumer_cells.get(branch) else {
+            return SensingHearing::Nothing;
+        };
+        if let Some(since) = cell.live_since(Instant::now()) {
+            return SensingHearing::Live(since);
+        }
+        let epoch = observations.provider_epochs.get(&branch.provider);
+        let seen = cell.observation();
+        let seen = seen.map(|seen| (seen.source_incarnation, seen.capability_generation));
+        if seen.is_some() && seen.as_ref() == epoch {
+            SensingHearing::Reached
+        } else {
+            SensingHearing::Nothing
+        }
+    }
+
+    /// Wait for `ask`, and have the worker check it.
+    fn await_sensing_update(node: &Arc<MeshNode>, key: SensingAskKey, ask: SensingAsk) {
+        let mut schedule = node.sensing_refresh.lock();
+        if schedule.terminal || schedule.asks.contains_key(&key) {
+            return;
+        }
+        let wake_before = schedule.next_wake();
+        let at = ask.at;
+        schedule.ask(key, ask);
+        Self::ensure_sensing_refresh_worker(node, &mut schedule);
+        drop(schedule);
+        if wake_before.is_none_or(|before| at < before) {
+            node.sensing_refresh_wake.notify_one();
+        }
+    }
+
+    /// The first registration of an installation just went out: see to it that
+    /// it is answered. One datagram carries it and one the answer, and either
+    /// may be lost.
+    fn await_first_update(
+        node: &Arc<MeshNode>,
+        key: sensing::SensingLeaseKey,
+        installation_id: sensing::LeaseToken,
+    ) {
+        let Some((view, branch)) = node.leased_sensing_branch(&key, installation_id) else {
+            return;
+        };
+        let live = matches!(node.sensing_hearing(&branch), SensingHearing::Live(_));
+        if live || branch.provider == node.node_id {
+            return;
+        }
+        let wait = node.sensing_first_wait(branch.provider, view.installed_interval());
+        let now = Instant::now();
+        let ask = SensingAsk {
+            at: now + wait,
+            seq: 0,
+            since: now,
+            anew: false,
+            asked: 0,
+            wait,
+        };
+        Self::await_sensing_update(node, SensingAskKey::Lease(key, installation_id), ask);
+    }
+
+    /// `provider` announced anew: see to it that every stream leased from it is
+    /// heard again. Its updates were sent together, so one still missing a
+    /// round trip after the others is lost.
+    fn await_updates_anew(&self, provider: u64) {
+        let now = Instant::now();
+        let leased = self.sensing_interest_leases.installations_of(provider);
+        let asks: Vec<_> = leased
+            .into_iter()
+            .map(|(key, installation_id)| {
+                let wait = self.sensing_loss_wait(&key, provider);
+                let at = self.sensing_loss_known_at(provider, wait);
+                let ask = SensingAsk {
+                    at: at.unwrap_or(now + wait),
+                    seq: 0,
+                    since: now,
+                    anew: true,
+                    asked: 0,
+                    wait,
+                };
+                (key, installation_id, ask)
+            })
+            .collect();
+        let mut schedule = self.sensing_refresh.lock();
+        if schedule.terminal {
+            return;
+        }
+        for (key, installation_id, ask) in asks {
+            // What it held before is void, so the ordinary schedule must not
+            // rely on it. It takes over where the asking ends.
+            let latest = now + SENSING_RESEND_AFTER;
+            if schedule
+                .armed
+                .get(&key)
+                .is_some_and(|armed| armed.deadline > latest)
+            {
+                if let Some(record) = schedule.remove(&key) {
+                    let deadline = latest;
+                    schedule.insert(key, ArmedRefresh { deadline, ..record });
+                }
+            }
+            let key = SensingAskKey::Lease(key, installation_id);
+            // One that waits for its very first update goes on doing so.
+            if schedule.asks.get(&key).is_none_or(|before| before.anew) {
+                schedule.ask(key, ask);
+            }
+        }
+    }
+
+    /// `key`'s installation, if it is still the live one, and its stream.
+    fn leased_sensing_branch(
+        &self,
+        key: &sensing::SensingLeaseKey,
+        installation_id: sensing::LeaseToken,
+    ) -> Option<(sensing::RefreshView, sensing::ProviderInterestKey)> {
+        let sensing::SensingLeaseKey::ExactProvider { provider, .. } = key else {
+            return None;
+        };
+        let view = self.sensing_interest_leases.refresh_view(key)?;
+        if view.installation_id() != installation_id {
+            return None;
+        }
+        let interest = sensing::CapabilityInterestKey::for_spec(view.spec());
+        Some((view, sensing::ProviderInterestKey::new(interest, *provider)))
+    }
+
+    /// The update waited for should have arrived. If it has not, register again
+    /// and wait twice as long. Returns the next check, if there is one: a
+    /// provider that never answers is asked a few times, and then only by the
+    /// ordinary schedule.
+    fn check_sensing_ask(&self, key: &SensingAskKey, ask: SensingAsk) -> Option<SensingAsk> {
+        let SensingAskKey::Lease(lease, installation_id) = key;
+        let (_, branch) = self.leased_sensing_branch(lease, *installation_id)?;
+        match self.sensing_hearing(&branch) {
+            SensingHearing::Live(since) => {
+                if !ask.anew && since > ask.since {
+                    self.note_sensing_answered(branch.provider, since - ask.since);
+                }
+                return None;
+            }
+            SensingHearing::Reached => return None,
+            SensingHearing::Nothing => {}
+        }
+        let now = Instant::now();
+        let mut since = ask.since;
+        if ask.anew && ask.asked == 0 {
+            // Its siblings may still be arriving.
+            let known = self.sensing_loss_known_at(branch.provider, ask.wait);
+            if let Some(at) = known.filter(|at| now < *at) {
+                return Some(SensingAsk { at, ..ask });
+            }
+            since = now;
+        }
+        if now.duration_since(since) >= SENSING_RESEND_AFTER {
+            return None;
+        }
+        if self.refresh_sensing_interest_lease(lease, *installation_id)
+            != SensingRefreshOutcome::Renewed
+        {
+            return None;
+        }
+        let wait = ask.wait.saturating_mul(2);
+        Some(SensingAsk {
+            at: Instant::now() + wait,
+            since,
+            asked: ask.asked + 1,
+            wait,
+            ..ask
+        })
+    }
+
     /// When an update that `provider` sent with its first ones under a new
     /// announcement counts as lost: `wait` after the last of them arrived. They
     /// may trickle in, because an evaluator can take its time.
@@ -21349,27 +21613,6 @@ impl MeshNode {
         let observations = self.lock_sensing_observations();
         let last = observations.epoch_updates.get(&provider)?;
         last.checked_add(wait)
-    }
-
-    /// Put a record the worker took out back until `until`, unless another was
-    /// armed for the key meanwhile.
-    fn postpone_sensing_refresh(
-        &self,
-        key: sensing::SensingLeaseKey,
-        record: ArmedRefresh,
-        until: Instant,
-    ) {
-        let mut schedule = self.sensing_refresh.lock();
-        if schedule.terminal || schedule.armed.contains_key(&key) {
-            return;
-        }
-        schedule.insert(
-            key,
-            ArmedRefresh {
-                deadline: until,
-                ..record
-            },
-        );
     }
 
     /// SETTLE `key`'s schedule after releasing the holder that `released`
@@ -21679,6 +21922,10 @@ impl MeshNode {
             /// These refused releases are due for another attempt; they have
             /// been taken out of the retention set.
             Retry(Vec<RefusedRelease>),
+            /// These providers announced anew.
+            Turned(Vec<u64>),
+            /// This update should have arrived.
+            Ask(SensingAskKey, SensingAsk),
             /// Park until this absolute deadline, or until an earlier arm.
             Park(Instant),
             /// Nothing armed and nothing retained; park until something is.
@@ -21698,6 +21945,10 @@ impl MeshNode {
                     // installed, so discharging it outranks one renewal tick.
                     schedule.refused_retry_at = None;
                     Step::Retry(std::mem::take(&mut schedule.refused))
+                } else if !schedule.turned.is_empty() {
+                    Step::Turned(std::mem::take(&mut schedule.turned))
+                } else if let Some((key, ask)) = schedule.take_due_ask(now) {
+                    Step::Ask(key, ask)
                 } else {
                     match schedule.earliest() {
                         Some((deadline, _, key)) if deadline <= now => {
@@ -21733,6 +21984,24 @@ impl MeshNode {
                     drop(live);
                     wake.notified().await;
                 }
+                Step::Turned(providers) => {
+                    for provider in providers {
+                        live.await_updates_anew(provider);
+                    }
+                }
+                Step::Ask(key, ask) => {
+                    // As before a renewal below: nothing is sent for a node
+                    // that is going away.
+                    let terminal = live.sensing_refresh.lock().terminal;
+                    if terminal {
+                        return;
+                    }
+                    if let Some(next) = live.check_sensing_ask(&key, ask) {
+                        MeshNode::await_sensing_update(&live, key, next);
+                    }
+                    drop(live);
+                    tokio::task::yield_now().await;
+                }
                 Step::Fire(key, record) => {
                     // Re-read TERMINAL immediately before the effect: shutdown
                     // publishes it and then joins this task, so a decision made
@@ -21756,29 +22025,6 @@ impl MeshNode {
                         tokio::task::yield_now().await;
                         continue;
                     }
-                    // An update went missing under a new announcement. Its
-                    // siblings may still be arriving; once they are not, ask.
-                    let missed = match (record.missed, &key) {
-                        (Some(asked), sensing::SensingLeaseKey::ExactProvider { provider, .. })
-                            if heard.is_none() =>
-                        {
-                            let wait = live.sensing_loss_wait(&key, *provider);
-                            let known = live.sensing_loss_known_at(*provider, wait);
-                            if let Some(at) = known.filter(|at| asked == 0 && Instant::now() < *at)
-                            {
-                                live.postpone_sensing_refresh(key, record, at);
-                                drop(live);
-                                tokio::task::yield_now().await;
-                                continue;
-                            }
-                            // Twice as long after every one, until the ordinary
-                            // resend takes over.
-                            let factor = 1u32.checked_shl(asked + 1).unwrap_or(u32::MAX);
-                            let wait = wait.saturating_mul(factor);
-                            (wait < SENSING_RESEND_AFTER).then_some((asked + 1, wait))
-                        }
-                        _ => None,
-                    };
                     // OFF the schedule lock: the effect takes sensing locks and
                     // may emit.
                     let outcome = live.refresh_sensing_interest_lease(&key, record.installation_id);
@@ -21826,20 +22072,12 @@ impl MeshNode {
                             record.period,
                             provenance,
                             record.expires_at,
-                            match (heard, missed) {
-                                (Some(_), _) => Answering::default(),
-                                (None, Some(_)) => Answering {
-                                    unanswered: 0,
-                                    heard_since: record.heard_since,
-                                    missed,
-                                },
-                                (None, None) => Answering {
-                                    unanswered: record
-                                        .unanswered
-                                        .map_or(0, |n| n.saturating_add(1)),
-                                    heard_since: record.heard_since,
-                                    missed: None,
-                                },
+                            if heard.is_some() {
+                                (0, None)
+                            } else {
+                                let before = record.unanswered;
+                                let unanswered = before.map_or(0, |n| n.saturating_add(1));
+                                (unanswered, record.heard_since)
                             },
                         );
                     }
@@ -21964,6 +22202,9 @@ impl MeshNode {
         schedule.terminal = true;
         schedule.due.clear();
         schedule.armed.clear();
+        schedule.asks.clear();
+        schedule.asks_due.clear();
+        schedule.turned.clear();
         schedule.refused.clear();
         schedule.refused_retry_at = None;
         schedule.worker.clone()
@@ -23870,14 +24111,14 @@ impl MeshNode {
         *self.sensing_commit_pause_hook.lock() = hook;
     }
 
-    /// Lose frames of sensing updates this node sends as a provider: every one
-    /// `lose` says `true` for, given the updates in it.
+    /// Lose sensing frames that arrive at this node: every one `lose` says
+    /// `true` for. They are gone as if the network had dropped them.
     ///
     /// Unstable fixtures-only test bridge; not supported core API.
     #[cfg(any(test, feature = "fixtures"))]
     #[doc(hidden)]
-    pub fn set_sensing_update_loss_for_test(&self, lose: Option<SensingUpdateLoss>) {
-        *self.sensing_update_loss.lock() = lose;
+    pub fn set_sensing_frame_loss_for_test(&self, lose: Option<SensingFrameLoss>) {
+        *self.sensing_frame_loss.lock() = lose;
     }
 
     /// Install (or clear) the fixtures-only ownership-mutex CONTENTION
@@ -32649,8 +32890,6 @@ impl MeshNode {
         let evaluators = self.sensing_evaluators.clone();
         #[cfg(any(test, feature = "fixtures"))]
         let commit_pause = self.sensing_commit_pause_hook.clone();
-        #[cfg(any(test, feature = "fixtures"))]
-        let update_loss = self.sensing_update_loss.clone();
         let table = self.sensing_interest_table.clone();
         #[cfg(feature = "redex")]
         let sensing_leader = self.sensing_leader.clone();
@@ -32806,13 +33045,6 @@ impl MeshNode {
                 if downstreams.is_empty() {
                     return;
                 }
-                #[cfg(any(test, feature = "fixtures"))]
-                {
-                    let lose = update_loss.lock().clone();
-                    if lose.is_some_and(|lose| lose(&signed)) {
-                        return;
-                    }
-                }
                 let Ok(bytes) = sensing::encode_attestations(&signed) else {
                     return;
                 };
@@ -32887,6 +33119,7 @@ impl MeshNode {
                     let mut leader_row = false;
                     let peer_downstreams: Vec<u64> = downstreams
                         .into_iter()
+                        .filter(|downstream| beat.is_for(*downstream))
                         .filter_map(|downstream| match downstream {
                             sensing::DownstreamId::Peer(node) => Some(node),
                             // SI-4 review P1 (self-provider watch):
@@ -32908,6 +33141,10 @@ impl MeshNode {
                             }
                         })
                         .collect();
+                    // An answer to a peer that is gone meanwhile.
+                    if peer_downstreams.is_empty() && !local && !leader_row {
+                        continue;
+                    }
                     // Phase 2a (NO lock): snapshot the OWNING
                     // registration together with its evaluator.
                     // `installed` clones the `Arc` out of the slot so
@@ -33097,6 +33334,8 @@ impl MeshNode {
             enable_sensing_coalescing: self.config.enable_sensing_coalescing,
             #[cfg(any(test, feature = "fixtures"))]
             sensing_dark_drop_observer: self.sensing_dark_drop_observer.clone(),
+            #[cfg(any(test, feature = "fixtures"))]
+            sensing_frame_loss: self.sensing_frame_loss.clone(),
             sensing_interest_ttl: self.config.sensing_interest_ttl,
             sensing_interest_table: self.sensing_interest_table.clone(),
             sensing_counters: self.sensing_counters.clone(),
@@ -37875,6 +38114,10 @@ impl MeshNode {
             }
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
+                #[cfg(any(test, feature = "fixtures"))]
+                if ctx.loses_sensing_frame(from_node, parsed.header.subprotocol_id, &payload) {
+                    continue;
+                }
                 Self::handle_sensing_interest_frame(&payload, from_node, ctx);
             }
             return;
@@ -37915,6 +38158,10 @@ impl MeshNode {
             };
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
+                #[cfg(any(test, feature = "fixtures"))]
+                if ctx.loses_sensing_frame(from_node, parsed.header.subprotocol_id, &payload) {
+                    continue;
+                }
                 let Ok(batch) = sensing::decode_attestations(&payload) else {
                     ctx.sensing_counters
                         .protocol_invalid
@@ -45502,6 +45749,8 @@ impl MeshNode {
         let ttl = soft_state_ttl.min(ctx.sensing_interest_ttl);
         let spec = admitted.spec();
         let key = sensing::ProviderInterestKey::new(spec.key(), target);
+        let peer = sensing::DownstreamId::Peer(from_node);
+        let joined;
         // Acquire the interest-table guard FIRST, then bind the admitted authority
         // to its currentness evidence and — for an org admission — perform the FINAL
         // currency comparison and the row mutation INSIDE ONE PUBLICATION FENCE
@@ -45536,10 +45785,13 @@ impl MeshNode {
         // reverse edge exists and this cannot deadlock.)
         let outcome = {
             let mut table = ctx.sensing_interest_table.lock();
+            joined = table
+                .downstream_entry(&key, peer)
+                .is_none_or(|row| row.expires_at <= now);
             let register = |table: &mut sensing::InterestTable| {
                 table.register(
                     &key,
-                    sensing::DownstreamId::Peer(from_node),
+                    peer,
                     requested_sample_interval,
                     ttl,
                     admitted.proven_root(),
@@ -45618,13 +45870,12 @@ impl MeshNode {
                                 .fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    Self::feed_sensing_origin(
-                        ctx,
-                        &key,
-                        spec,
-                        sensing::DownstreamId::Peer(from_node),
-                        now,
-                    );
+                    Self::feed_sensing_origin(ctx, &key, spec, peer, now);
+                    // The stream may be running for others already.
+                    if let Some(emitter) = ctx.sensing_emitter.lock().as_mut() {
+                        emitter.answer(&key.interest.interest_digest, from_node, joined, now);
+                    }
+                    ctx.sensing_emitter_notify.notify_one();
                     return;
                 }
                 if action == sensing::UpstreamAction::Deregister {

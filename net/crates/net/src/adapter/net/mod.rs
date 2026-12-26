@@ -237,14 +237,14 @@ pub use identity::{
 /// D-LS16), returned by `MeshNode::org_coalesced_metrics`.
 #[cfg(feature = "redex")]
 pub use mesh::OrgCoalescedMetrics;
+/// Exported so `set_sensing_frame_loss_for_test` has a nameable type.
+#[cfg(any(test, feature = "fixtures"))]
+pub use mesh::SensingFrameLoss;
 /// Exported for the same reason: the sensed-projection off-lock observations
 /// need a nameable type in the projection witnesses. `#[doc(hidden)]` and
 /// fixtures-gated at its definition.
 #[cfg(any(test, feature = "fixtures"))]
 pub use mesh::SensingOffLockObservation;
-/// Exported so `set_sensing_update_loss_for_test` has a nameable type.
-#[cfg(any(test, feature = "fixtures"))]
-pub use mesh::SensingUpdateLoss;
 /// Exported only so `upgrade_try_acquire_for_test` has a nameable
 /// return type in integration tests; `#[doc(hidden)]` at the definition.
 #[cfg(feature = "nat-traversal")]

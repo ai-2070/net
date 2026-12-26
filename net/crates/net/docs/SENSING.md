@@ -258,16 +258,37 @@ A new announcement or a restart travels at once too. Its first update voids what
 a consumer holds from that provider, so the consumer takes it without waiting for
 its interval, and the provider sends every live stream's update together.
 
-Those updates fill several datagrams, and one of them may be lost. The consumer
-then holds nothing for the streams in it. For its retained demand it notices:
-once no first update has arrived for one measured round trip (at least the
-cadence floor), it registers again for each stream still missing, and again
-after twice as long each time. For three updates after a new announcement the
-provider answers such a registration with an extra update, at the cadence floor
-at most. When nothing is lost nothing is asked for. An older provider takes the
-repeat as an ordinary refresh, and the stream is back with its next scheduled
-update. A stream watched through an organization leader, or by a caller that
-keeps its own leases, also waits for that update.
+### Lost updates
+
+Registrations and updates are single unacknowledged datagrams. For its retained
+demand a consumer notices two losses that would leave it without readiness, and
+registers again:
+
+- **The first answer.** Either the first registration or the first update was
+  lost. The wait is the measured round trip plus the cadence floor, which a
+  provider may let pass before it answers. It is never below 100 ms, the least
+  gap between two registrations for one stream. A provider that took longer to
+  answer before gets that long.
+- **An update of a new announcement.** The updates fill several datagrams. The
+  first to arrive voids what the consumer holds from that provider, so it holds
+  nothing for the streams in one that was lost. They count as lost once no other
+  has arrived for one measured round trip (at least the cadence floor).
+
+It asks for each stream still missing, waits twice as long after each time, and
+stops after a second. Then the ordinary resend below takes over, or the next
+scheduled update has arrived. When nothing is lost nothing is asked for. Without
+a measured round trip the wait is half the requested interval.
+
+The provider answers such a registration with an extra update, at the cadence
+floor at most and only to the peers that asked. It does so for three updates
+after the peer first registered, after the stream began and after a new
+announcement. A peer that joins a stream which already runs for others gets such
+an update too, instead of waiting for the next scheduled one. An older provider
+takes the repeat as an ordinary refresh, and the stream is back with its next
+scheduled update.
+
+A stream watched through an organization leader or a relay, or by a caller that
+keeps its own leases, waits for that update.
 
 The state edge is a **wake, never a value**. A woken beat carries
 whatever the evaluator reads at beat time, so publish the new state
@@ -377,8 +398,10 @@ cannot author this audience under makes a refresh refuse rather than
 downgrade.
 
 A registration is a single unacknowledged datagram, so a lost one is sent
-again without waiting for that renewal. If no live update has arrived 1 s
-after a registration, the worker repeats it, then waits 2 s, 4 s and so on
+again without waiting for that renewal. The first ones are repeated as the path
+allows (see "Lost updates"). If no live update has arrived 1 s
+after a registration, the worker repeats it every second, three times, then
+waits 2 s, 4 s and so on
 up to `ttl/2`. Once updates arrive, only the ordinary renewal is left. A new
 session with a provider starts this over: the provider may have restarted
 and forgotten every registration, and what it sent before does not count

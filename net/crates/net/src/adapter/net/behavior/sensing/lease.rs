@@ -974,6 +974,17 @@ impl SensingInterestLeases {
     /// The authority plane a live lease was ESTABLISHED under, if the key is
     /// still held. Reads recorded metadata; derives nothing from current
     /// authority.
+    /// Every live installation on `provider`.
+    pub(crate) fn installations_of(&self, wanted: u64) -> Vec<(SensingLeaseKey, LeaseToken)> {
+        let entries = self.lock_entries();
+        let on_provider = |key: &SensingLeaseKey| matches!(key, SensingLeaseKey::ExactProvider { provider, .. } if *provider == wanted);
+        entries
+            .iter()
+            .filter(|(key, _)| on_provider(key))
+            .map(|(key, entry)| (*key, entry.installation_id))
+            .collect()
+    }
+
     pub(crate) fn plane_for(&self, key: &SensingLeaseKey) -> Option<LeasePlane> {
         self.lock_entries().get(key).map(|entry| entry.plane)
     }
