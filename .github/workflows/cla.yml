@@ -9,12 +9,18 @@ name: CLA
 # write access to comments and commit statuses, which the read-only token on
 # fork PRs does not carry. This workflow checks out no PR code and runs no
 # contributor-supplied scripts, so the elevated token is not exposed to it.
+#
+# Since 2 December 2026 GitHub blocks `pull_request_target` on public
+# repositories unless an Actions policy allows it, and such a run ends as a
+# `startup_failure` that no check on the PR shows. The policy is a repository
+# setting (Settings > Actions > Policies), not part of this file: "CLA check"
+# allows `pull_request_target` and `issue_comment` for this workflow alone.
 
 on:
   issue_comment:
     types: [created]
   pull_request_target:
-    types: [opened, closed, synchronize]
+    types: [opened, synchronize]
 
 # Explicit rather than inherited: the action writes the signature file via the
 # PAT, but uses GITHUB_TOKEN for the PR comment and the commit status.
@@ -27,17 +33,19 @@ permissions:
 jobs:
   cla:
     name: CLA signature
+    # Only react to the signature phrase and to `recheck`, on a PR. On the job
+    # and not on the step, so that no other comment takes a runner.
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request &&
+      (github.event.comment.body == 'recheck' ||
+      github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check or record CLA signature
-        # Only react to the signature phrase and to `recheck` — every other
-        # comment on every issue in the repo would otherwise spawn a run.
-        if: >-
-          (github.event.comment.body == 'recheck' ||
-          github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA') ||
-          github.event_name == 'pull_request_target'
-        uses: contributor-assistant/github-action@v2.6.1
+        # By commit, since it is handed a token that can write.
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Repo-scoped PAT with `contents: write`. GITHUB_TOKEN cannot be used
