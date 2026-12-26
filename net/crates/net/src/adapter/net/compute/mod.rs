@@ -10,6 +10,7 @@ mod daemon;
 pub mod daemon_factory;
 pub mod fork_group;
 pub mod group_coord;
+pub mod handover;
 mod host;
 pub(crate) mod large_log;
 pub mod large_moves;
@@ -34,6 +35,9 @@ pub use daemon::{
 pub use daemon_factory::{DaemonFactoryRegistry, FactoryEntry};
 pub use fork_group::{ForkGroup, ForkGroupConfig, ForkInfo};
 pub use group_coord::{GroupCoordinator, GroupError, GroupHealth, MemberInfo};
+pub use handover::{
+    FrozenDaemon, FrozenReason, HandoverClaim, HandoverStatus, HeldCopy, FROZEN_TTL, MAX_FROZEN,
+};
 pub use host::DaemonHost;
 pub use large_moves::{LargeMoves, MigrationLimits, MAX_LARGE_SNAPSHOT_SIZE};
 pub use large_snapshot::SnapshotRef;

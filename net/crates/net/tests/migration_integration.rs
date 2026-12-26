@@ -534,6 +534,7 @@ fn test_subprotocol_handler_cutover_notify_dispatch() {
         replays: true,
         joins: false,
         event_parts: false,
+        reports: false,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cutover_msg).unwrap(), 0x1111)
@@ -595,6 +596,7 @@ fn cutover_final_events_are_chunked_to_fit_one_packet() {
         replays: true,
         joins: false,
         event_parts: false,
+        reports: false,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cutover).unwrap(), 0x1111)
@@ -645,6 +647,7 @@ fn test_subprotocol_handler_cleanup_complete_dispatch() {
     let cleanup_msg = MigrationMessage::CleanupComplete {
         daemon_origin: origin,
         final_through: None,
+        held: None,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cleanup_msg).unwrap(), 0x1111)
@@ -703,6 +706,7 @@ fn test_regression_dispatch_arms_reject_unrelated_from_node() {
     let forged = MigrationMessage::CleanupComplete {
         daemon_origin: origin,
         final_through: None,
+        held: None,
     };
     match handler.handle_message(&wire::encode(&forged).unwrap(), 0x9999) {
         Err(MigrationError::WrongPeer {
@@ -1158,6 +1162,7 @@ fn test_wire_roundtrip_all_message_types() {
             replays: true,
             joins: false,
             event_parts: false,
+            reports: false,
         },
         MigrationMessage::CutoverNotify {
             daemon_origin: 0x6666,
@@ -1165,14 +1170,17 @@ fn test_wire_roundtrip_all_message_types() {
             replays: true,
             joins: false,
             event_parts: false,
+            reports: false,
         },
         MigrationMessage::CleanupComplete {
             daemon_origin: 0x8888,
             final_through: None,
+            held: None,
         },
         MigrationMessage::CleanupComplete {
             daemon_origin: 0x8889,
             final_through: Some(42),
+            held: None,
         },
         MigrationMessage::MigrationFailed {
             daemon_origin: 0x9999,
@@ -1302,6 +1310,7 @@ fn test_regression_cutover_routed_to_source_not_target() {
         replays: true,
         joins: false,
         event_parts: false,
+        reports: false,
     };
     let outbound = handler
         .handle_message(&wire::encode(&replay_msg).unwrap(), target_node)
@@ -1546,6 +1555,7 @@ fn test_regression_full_handler_routing_chain() {
         replays: true,
         joins: false,
         event_parts: false,
+        reports: false,
     };
     let outbound = handler
         .handle_message(&wire::encode(&replay_msg).unwrap(), target_node)
@@ -1680,6 +1690,7 @@ fn test_regression_cleanup_complete_prefers_recorded_orchestrator() {
         replays: true,
         joins: false,
         event_parts: false,
+        reports: false,
     };
     let cutover = wire::encode(&cutover).unwrap();
     let refused = handler.handle_message(&cutover, other_node);
@@ -3376,6 +3387,7 @@ fn test_activate_target_without_prior_restore_errors_gracefully() {
     let msg = MigrationMessage::ActivateTarget {
         daemon_origin: 0xDEADBEEF,
         final_through: None,
+        held: None,
     };
     let payload = net::adapter::net::compute::orchestrator::wire::encode(&msg).unwrap();
     let result = target.handler.handle_message(&payload, 0x1111);
@@ -3526,25 +3538,27 @@ fn cleanup_and_activate_carry_the_final_frontier_and_decode_without_it() {
             &wire::encode(&MigrationMessage::CleanupComplete {
                 daemon_origin: 7,
                 final_through: through,
+                held: None,
             })
             .unwrap(),
         )
         .unwrap();
         assert!(matches!(
             cleanup,
-            MigrationMessage::CleanupComplete { daemon_origin: 7, final_through } if final_through == through
+            MigrationMessage::CleanupComplete { daemon_origin: 7, final_through, held: None } if final_through == through
         ));
         let activate = wire::decode(
             &wire::encode(&MigrationMessage::ActivateTarget {
                 daemon_origin: 7,
                 final_through: through,
+                held: None,
             })
             .unwrap(),
         )
         .unwrap();
         assert!(matches!(
             activate,
-            MigrationMessage::ActivateTarget { daemon_origin: 7, final_through } if final_through == through
+            MigrationMessage::ActivateTarget { daemon_origin: 7, final_through, held: None } if final_through == through
         ));
     }
     // A peer from before the field sends the tag and the origin only.
@@ -3553,7 +3567,8 @@ fn cleanup_and_activate_carry_the_final_frontier_and_decode_without_it() {
         wire::decode(&legacy).unwrap(),
         MigrationMessage::CleanupComplete {
             daemon_origin: 7,
-            final_through: None
+            final_through: None,
+            held: None,
         }
     ));
 }

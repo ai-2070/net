@@ -479,6 +479,13 @@ impl LargeMoves {
         })
     }
 
+    /// Whether this node has a session with `peer`. Without a node, whoever
+    /// carries the messages decides whom they reach.
+    pub(crate) fn reaches(&self, peer: u64) -> bool {
+        let node = self.node.read().clone();
+        node.is_none_or(|node| node.has_session(peer))
+    }
+
     /// Tell `orchestrator` that a snapshot or a log has come to `done` bytes.
     pub(crate) fn tell(&self, orchestrator: u64, daemon_origin: u64, done: u64) {
         let node = self.node.read().clone();

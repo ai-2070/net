@@ -12,9 +12,11 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use super::bindings::{MoveEntry, SubscriptionChange};
+use super::handover::{HandoverStatus, HeldCopy};
 use super::large_snapshot::{ChunkWriter, SnapshotRef};
 use super::migration::{MigrationError, MigrationFailureReason, MigrationPhase, MigrationState};
 use super::migration_source::{MigrationSourceHandler, Replays, TakenSnapshot};
+use super::migration_target::SnapshotId;
 use super::registry::DaemonRegistry;
 use super::snapshot_proof::SnapshotProof;
 use crate::adapter::net::continuity::superposition::SuperpositionState;
@@ -188,6 +190,8 @@ pub enum MigrationMessage {
         /// Whether the target takes [`Self::EventPart`], and a large event in
         /// a [`Self::LogByRef`]. A third bit of that byte.
         event_parts: bool,
+        /// Whether the target knows [`Self::HandoverStatus`]. A fourth bit.
+        reports: bool,
     },
 
     /// Phase 4: Source stops accepting writes, routing switches.
@@ -203,6 +207,8 @@ pub enum MigrationMessage {
         /// Likewise. An orchestrator that predates it drops it, and the source
         /// then does not send any.
         event_parts: bool,
+        /// Likewise. Without it the source keeps no frozen copy.
+        reports: bool,
     },
 
     /// Phase 5: Source cleaned up.
@@ -217,6 +223,9 @@ pub enum MigrationMessage {
         /// source before this field (an optional trailing `u64` on the
         /// wire, ignored by older decoders): no barrier.
         final_through: Option<u64>,
+        /// The frozen copy that the source keeps. Trailing on the wire, after
+        /// `final_through`, and not sent without that.
+        held: Option<HeldCopy>,
     },
 
     /// Any phase: Abort migration.
@@ -298,6 +307,9 @@ pub enum MigrationMessage {
         /// The source's final frontier, from `CleanupComplete`: the target
         /// defers activation until it has received events through it.
         final_through: Option<u64>,
+        /// The source's frozen copy, from `CleanupComplete`: the target tells
+        /// the source once the daemon is live.
+        held: Option<HeldCopy>,
     },
 
     /// Phase 6: Target has activated and is now authoritative.
@@ -306,6 +318,18 @@ pub enum MigrationMessage {
         daemon_origin: u64,
         /// Sequence number the target is authoritative through.
         replayed_seq: u64,
+    },
+
+    /// Between the source and the target after the cutover, and from the
+    /// orchestrator to the source: what has become of the daemon, and of the
+    /// frozen copy that the source keeps. Only sent if both know it.
+    HandoverStatus {
+        /// Origin hash of the daemon.
+        daemon_origin: u64,
+        /// The handover ([`HeldCopy::handover`]).
+        handover: u64,
+        /// What is asked or told.
+        status: HandoverStatus,
     },
 }
 
@@ -410,12 +434,15 @@ pub mod wire {
     pub const MSG_LOG_BY_REF: u8 = 15;
     /// Wire type: part of a large event for replay.
     pub const MSG_EVENT_PART: u8 = 16;
+    /// Wire type: what has become of a handover.
+    pub const MSG_HANDOVER_STATUS: u8 = 17;
 
     /// Bits of the byte that says what the target can do. Older nodes send 1
     /// for `REPLAYS`, and take any value but 0 for it.
     const REPLAYS: u8 = 1;
     const JOINS: u8 = 2;
     const EVENT_PARTS: u8 = 4;
+    const REPORTS: u8 = 8;
 
     /// Whether an encoded message makes the ones sent before it for the same
     /// daemon pointless: it begins an attempt, or it ends one.
@@ -565,12 +592,22 @@ pub mod wire {
         }
 
         // A flag added to a message is a trailing byte, left out when unset.
-        fn put_flags(buf: &mut Vec<u8>, replays: bool, joins: bool, event_parts: bool) {
+        fn put_flags(buf: &mut Vec<u8>, replays: bool, others: [(bool, u8); 3]) {
             // A target that does any of the others also replays.
             if replays {
-                let joins = if joins { JOINS } else { 0 };
-                let event_parts = if event_parts { EVENT_PARTS } else { 0 };
-                buf.put_u8(REPLAYS | joins | event_parts);
+                let others = others.iter().filter(|(does, _)| *does);
+                buf.put_u8(others.fold(REPLAYS, |flags, (_, bit)| flags | bit));
+            }
+        }
+
+        // A frozen copy has its place after the sequence that comes before it.
+        fn put_final(buf: &mut Vec<u8>, through: &Option<u64>, held: &Option<HeldCopy>) {
+            if let Some(through) = through {
+                buf.put_u64_le(*through);
+                if let Some(held) = held {
+                    buf.put_u64_le(held.handover);
+                    buf.put_u8(u8::from(held.settle));
+                }
             }
         }
 
@@ -641,12 +678,18 @@ pub mod wire {
                 replays,
                 joins,
                 event_parts,
+                reports,
             } => {
                 buf.put_u8(MSG_REPLAY_COMPLETE);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*replayed_seq);
                 buf.extend_from_slice(&target_head.to_bytes());
-                put_flags(&mut buf, *replays, *joins, *event_parts);
+                let others = [
+                    (*joins, JOINS),
+                    (*event_parts, EVENT_PARTS),
+                    (*reports, REPORTS),
+                ];
+                put_flags(&mut buf, *replays, others);
             }
             MigrationMessage::CutoverNotify {
                 daemon_origin,
@@ -654,21 +697,26 @@ pub mod wire {
                 replays,
                 joins,
                 event_parts,
+                reports,
             } => {
                 buf.put_u8(MSG_CUTOVER_NOTIFY);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*target_node);
-                put_flags(&mut buf, *replays, *joins, *event_parts);
+                let others = [
+                    (*joins, JOINS),
+                    (*event_parts, EVENT_PARTS),
+                    (*reports, REPORTS),
+                ];
+                put_flags(&mut buf, *replays, others);
             }
             MigrationMessage::CleanupComplete {
                 daemon_origin,
                 final_through,
+                held,
             } => {
                 buf.put_u8(MSG_CLEANUP_COMPLETE);
                 buf.put_u64_le(*daemon_origin);
-                if let Some(through) = final_through {
-                    buf.put_u64_le(*through);
-                }
+                put_final(&mut buf, final_through, held);
             }
             MigrationMessage::MigrationFailed {
                 daemon_origin,
@@ -755,12 +803,11 @@ pub mod wire {
             MigrationMessage::ActivateTarget {
                 daemon_origin,
                 final_through,
+                held,
             } => {
                 buf.put_u8(MSG_ACTIVATE_TARGET);
                 buf.put_u64_le(*daemon_origin);
-                if let Some(through) = final_through {
-                    buf.put_u64_le(*through);
-                }
+                put_final(&mut buf, final_through, held);
             }
             MigrationMessage::ActivateAck {
                 daemon_origin,
@@ -769,6 +816,16 @@ pub mod wire {
                 buf.put_u8(MSG_ACTIVATE_ACK);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*replayed_seq);
+            }
+            MigrationMessage::HandoverStatus {
+                daemon_origin,
+                handover,
+                status,
+            } => {
+                buf.put_u8(MSG_HANDOVER_STATUS);
+                buf.put_u64_le(*daemon_origin);
+                buf.put_u64_le(*handover);
+                buf.extend_from_slice(&status.to_bytes());
             }
             MigrationMessage::SubscriptionChanged {
                 daemon_origin,
@@ -799,6 +856,14 @@ pub mod wire {
         }
 
         Ok(buf)
+    }
+
+    /// The frozen copy at the end of a message, if there is one.
+    fn get_held(cur: &mut std::io::Cursor<&[u8]>) -> Option<HeldCopy> {
+        (cur.remaining() >= 9).then(|| HeldCopy {
+            handover: cur.get_u64_le(),
+            settle: cur.get_u8() != 0,
+        })
     }
 
     /// Decode a migration message from bytes.
@@ -943,6 +1008,7 @@ pub mod wire {
                     replays: flags != 0,
                     joins: flags & JOINS != 0,
                     event_parts: flags & EVENT_PARTS != 0,
+                    reports: flags & REPORTS != 0,
                 })
             }
             MSG_CUTOVER_NOTIFY => {
@@ -960,6 +1026,7 @@ pub mod wire {
                     replays: flags != 0,
                     joins: flags & JOINS != 0,
                     event_parts: flags & EVENT_PARTS != 0,
+                    reports: flags & REPORTS != 0,
                 })
             }
             MSG_CLEANUP_COMPLETE => {
@@ -970,9 +1037,11 @@ pub mod wire {
                 }
                 let daemon_origin = cur.get_u64_le();
                 let final_through = (cur.remaining() >= 8).then(|| cur.get_u64_le());
+                let held = get_held(&mut cur);
                 Ok(MigrationMessage::CleanupComplete {
                     daemon_origin,
                     final_through,
+                    held,
                 })
             }
             MSG_FAILED => {
@@ -1115,9 +1184,11 @@ pub mod wire {
                 }
                 let daemon_origin = cur.get_u64_le();
                 let final_through = (cur.remaining() >= 8).then(|| cur.get_u64_le());
+                let held = get_held(&mut cur);
                 Ok(MigrationMessage::ActivateTarget {
                     daemon_origin,
                     final_through,
+                    held,
                 })
             }
             MSG_ACTIVATE_ACK => {
@@ -1127,6 +1198,20 @@ pub mod wire {
                 Ok(MigrationMessage::ActivateAck {
                     daemon_origin: cur.get_u64_le(),
                     replayed_seq: cur.get_u64_le(),
+                })
+            }
+            MSG_HANDOVER_STATUS => {
+                let malformed = || MigrationError::StateFailed("malformed HandoverStatus".into());
+                if cur.remaining() < 16 {
+                    return Err(malformed());
+                }
+                let daemon_origin = cur.get_u64_le();
+                let handover = cur.get_u64_le();
+                let status = HandoverStatus::from_bytes(cur.chunk()).ok_or_else(malformed)?;
+                Ok(MigrationMessage::HandoverStatus {
+                    daemon_origin,
+                    handover,
+                    status,
                 })
             }
             MSG_SUBSCRIPTION_CHANGED => {
@@ -1720,6 +1805,8 @@ struct MigrationRecord {
     confirmed: bool,
     /// The source's final sequence, once it has reported it.
     final_through: Option<u64>,
+    /// The frozen copy that the source has said it keeps.
+    held: Option<HeldCopy>,
     /// How far the target has said it has replayed.
     replayed: u64,
     /// What the target can do (see `ReplayComplete`).
@@ -1750,6 +1837,7 @@ impl MigrationRecord {
             repeated: false,
             confirmed: false,
             final_through: None,
+            held: None,
             replayed: 0,
             replays: Replays::default(),
             joins: false,
@@ -1934,11 +2022,18 @@ impl MigrationOrchestrator {
         let written = on_disk.as_ref().map_or(0, ChunkWriter::len);
         let size = snapshot.encoded_len().saturating_add(written);
         self.large.check_size(size, target_node)?;
+        // For the frozen copy: which snapshot the target is not to take again.
+        let note = |id| {
+            if let Some(source) = &self.source_handler {
+                source.note_snapshot(daemon_origin, id);
+            }
+        };
         if on_disk.is_some() || self.large.is_large(size) {
             let keypair = self.daemon_registry.daemon_keypair(daemon_origin);
             let keypair = keypair.ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
             let route = (self.local_node_id, target_node, orchestrator_node);
             let snapshot = self.large.write_out(&snapshot, on_disk, &keypair, route)?;
+            note(Some(SnapshotId::of_large(&snapshot)));
             return Ok(vec![MigrationMessage::SnapshotByRef {
                 daemon_origin,
                 snapshot: Box::new(snapshot),
@@ -1951,6 +2046,7 @@ impl MigrationOrchestrator {
         if let Some(keypair) = self.daemon_registry.daemon_keypair(daemon_origin) {
             SnapshotProof::sign(&mut chunks, &keypair, target_node, orchestrator_node)?;
         }
+        note(SnapshotId::of_chunks(&chunks));
         Ok(chunks)
     }
 
@@ -2148,10 +2244,13 @@ impl MigrationOrchestrator {
         target_node: u64,
         chunks: &mut [MigrationMessage],
     ) -> Result<(), MigrationError> {
-        match self.daemon_registry.daemon_keypair(daemon_origin) {
-            Some(keypair) => SnapshotProof::sign(chunks, &keypair, target_node, self.local_node_id),
-            None => Ok(()),
+        if let Some(keypair) = self.daemon_registry.daemon_keypair(daemon_origin) {
+            SnapshotProof::sign(chunks, &keypair, target_node, self.local_node_id)?;
         }
+        if let Some(source) = &self.source_handler {
+            source.note_snapshot(daemon_origin, SnapshotId::of_chunks(chunks));
+        }
+        Ok(())
     }
 
     /// Initiate a migration with automatic target selection.
@@ -2398,6 +2497,7 @@ impl MigrationOrchestrator {
             replays: record.replays.events,
             joins: record.joins,
             event_parts: record.replays.event_parts,
+            reports: record.replays.reports,
         })
     }
 
@@ -2453,17 +2553,19 @@ impl MigrationOrchestrator {
         &self,
         daemon_origin: u64,
     ) -> Result<MigrationMessage, MigrationError> {
-        self.on_cleanup_complete_through(daemon_origin, None)
+        self.on_cleanup_complete_through(daemon_origin, None, None)
     }
 
     /// [`Self::on_cleanup_complete`], carrying the source's final frontier
     /// (`CleanupComplete::final_through`) into the `ActivateTarget` it
     /// returns, so the target cannot activate ahead of the source's final
-    /// events (BUG_AUDIT_2026_11_14 SUBP-05).
+    /// events (BUG_AUDIT_2026_11_14 SUBP-05), and with it the frozen copy that
+    /// the source has `held` back.
     pub fn on_cleanup_complete_through(
         &self,
         daemon_origin: u64,
         final_through: Option<u64>,
+        held: Option<HeldCopy>,
     ) -> Result<MigrationMessage, MigrationError> {
         let entry = self
             .migrations
@@ -2486,6 +2588,7 @@ impl MigrationOrchestrator {
             return Err(MigrationError::DaemonNotFound(daemon_origin));
         }
         record.final_through = final_through;
+        record.held = held.or(record.held);
         record.confirmed = true;
         record.sent_at = Instant::now();
         // Also resolve `SuperpositionState` here, mirroring
@@ -2505,7 +2608,14 @@ impl MigrationOrchestrator {
         Ok(MigrationMessage::ActivateTarget {
             daemon_origin,
             final_through,
+            held: record.held,
         })
+    }
+
+    /// The frozen copy that the source of `daemon_origin` has said it keeps. Then
+    /// the source tells this node if the target has lost the daemon.
+    pub(crate) fn held_copy(&self, daemon_origin: u64) -> Option<HeldCopy> {
+        self.migrations.get(&daemon_origin)?.lock().held
     }
 
     /// Handle activation acknowledgement from target (phase 6 terminus).
@@ -2593,9 +2703,17 @@ impl MigrationOrchestrator {
             if record.handed_over() {
                 if stopped {
                     record.ended = true;
+                    let or = match record.held {
+                        Some(_) => {
+                            "or lost with it; its source keeps a frozen copy, which goes on \
+                             there if the target answers that it does not have the daemon. If the \
+                             target is gone for good, bring that copy back"
+                        }
+                        None => "or nowhere",
+                    };
                     let reason = MigrationFailureReason::OutcomeUnknown(format!(
-                        "no answer for {secs} s in phase {phase:?}; daemon {daemon_origin:#x} \
-                         may be live on target {target:#x}, or nowhere; source was {source:#x}"
+                        "no answer for {secs} s in phase {phase:?}; source was {source:#x}; \
+                         daemon {daemon_origin:#x} may be live on target {target:#x}, {or}"
                     ));
                     found.push(MigrationCheck::Failed {
                         daemon_origin,
@@ -2620,6 +2738,7 @@ impl MigrationOrchestrator {
                         replays: record.replays.events,
                         joins: record.joins,
                         event_parts: record.replays.event_parts,
+                        reports: record.replays.reports,
                     },
                 });
                 // And if the source is gone by now, this alone can finish it.
@@ -2631,6 +2750,7 @@ impl MigrationOrchestrator {
                         message: MigrationMessage::ActivateTarget {
                             daemon_origin,
                             final_through: record.final_through,
+                            held: record.held,
                         },
                     });
                 }
@@ -3455,6 +3575,7 @@ mod tests {
                 replays: true,
                 joins: true,
                 event_parts: true,
+                reports: true,
             },
             MigrationMessage::CutoverNotify {
                 daemon_origin,
@@ -3462,10 +3583,12 @@ mod tests {
                 replays: true,
                 joins: true,
                 event_parts: true,
+                reports: true,
             },
             MigrationMessage::CleanupComplete {
                 daemon_origin,
                 final_through: Some(1),
+                held: None,
             },
             MigrationMessage::MigrationFailed {
                 daemon_origin,
@@ -3480,6 +3603,7 @@ mod tests {
             MigrationMessage::ActivateTarget {
                 daemon_origin,
                 final_through: None,
+                held: None,
             },
             MigrationMessage::ActivateAck {
                 daemon_origin,
@@ -3556,6 +3680,7 @@ mod tests {
             replays: true,
             joins: true,
             event_parts: true,
+            reports: true,
         }));
         assert!(!wire::starts_over(&[]));
     }
@@ -4303,6 +4428,7 @@ mod tests {
                     replays: flag,
                     joins: false,
                     event_parts: false,
+                    reports: false,
                 },
                 MigrationMessage::CutoverNotify {
                     daemon_origin: 1,
@@ -4310,6 +4436,7 @@ mod tests {
                     replays: flag,
                     joins: false,
                     event_parts: false,
+                    reports: false,
                 },
             ];
             for (message, old_len) in messages.iter().zip([49, 17]) {
@@ -4360,6 +4487,50 @@ mod tests {
         assert_eq!(payload, event.payload);
     }
 
+    /// The frozen copy comes after the last sequence, where an older node does
+    /// not look, and a message from one decodes without it.
+    #[test]
+    fn a_frozen_copy_is_named_at_the_end() {
+        let held = |bytes: &[u8]| match wire::decode(bytes).unwrap() {
+            MigrationMessage::CleanupComplete {
+                final_through,
+                held,
+                ..
+            }
+            | MigrationMessage::ActivateTarget {
+                final_through,
+                held,
+                ..
+            } => (final_through, held),
+            other => panic!("{other:?}"),
+        };
+        for settle in [false, true] {
+            let copy = Some(HeldCopy {
+                handover: 0x0102_0304_0506_0708,
+                settle,
+            });
+            let messages = [
+                MigrationMessage::CleanupComplete {
+                    daemon_origin: 1,
+                    final_through: Some(9),
+                    held: copy,
+                },
+                MigrationMessage::ActivateTarget {
+                    daemon_origin: 1,
+                    final_through: Some(9),
+                    held: copy,
+                },
+            ];
+            for message in messages {
+                let encoded = wire::encode(&message).unwrap();
+                assert_eq!(encoded.len(), 1 + 8 + 8 + 9);
+                assert_eq!(held(&encoded), (Some(9), copy));
+                assert_eq!(held(&encoded[..17]), (Some(9), None));
+                assert_eq!(held(&encoded[..25]), (Some(9), None), "cut short");
+            }
+        }
+    }
+
     /// A version that knows only `replays` reads any value but 0 as that, and
     /// sends 1.
     #[test]
@@ -4370,16 +4541,20 @@ mod tests {
             replays: true,
             joins: true,
             event_parts: true,
+            reports: true,
         };
         let mut encoded = wire::encode(&message).unwrap();
         let flags = encoded.pop().unwrap();
         assert!(flags != 0 && flags != 1);
         encoded.push(1);
         if let MigrationMessage::CutoverNotify {
-            joins, event_parts, ..
+            joins,
+            event_parts,
+            reports,
+            ..
         } = &mut message
         {
-            (*joins, *event_parts) = (false, false);
+            (*joins, *event_parts, *reports) = (false, false, false);
         }
         assert_eq!(
             format!("{:?}", wire::decode(&encoded).unwrap()),
@@ -4495,7 +4670,8 @@ mod tests {
         };
         assert_eq!(activations(), []);
 
-        orch.on_cleanup_complete_through(origin, Some(241)).unwrap();
+        orch.on_cleanup_complete_through(origin, Some(241), None)
+            .unwrap();
         assert_eq!(activations(), [Some(241)]);
     }
 }

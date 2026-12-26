@@ -73,8 +73,9 @@ pub enum MigrationFailureReason {
         attempts: u8,
     },
     /// The source was told to hand over and nobody has confirmed the result
-    /// since. The daemon may be live on the target, or nowhere; the source's
-    /// copy is not revived, because that could run it twice. **Terminal**;
+    /// since. The daemon may be live on the target, or lost with it. The source
+    /// keeps a frozen copy, which goes on only if the target says that it does
+    /// not have the daemon, or if the caller brings it back. **Terminal**;
     /// the detail names both nodes. The orchestrator reaches this on its own
     /// and never sends it.
     OutcomeUnknown(String),

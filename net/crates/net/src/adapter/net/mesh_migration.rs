@@ -442,6 +442,16 @@ impl MeshNode {
         Ok(())
     }
 
+    /// Have a daemon that is frozen on this node go on here: see
+    /// [`MigrationSubprotocolHandler::bring_back`]. Call it on a tokio runtime.
+    pub fn bring_back_daemon(&self, daemon_origin: u64) -> Result<bool, MigrationError> {
+        let handler = self.migration_handler.load_full();
+        let handler = handler.ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
+        let (goes_on, messages) = handler.bring_back(daemon_origin)?;
+        self.queue_migration(messages, 0);
+        Ok(goes_on)
+    }
+
     async fn send_migration_datagram(&self, to: u64, message: &[u8]) {
         let sent = self.send_subprotocol_to_node(to, SUBPROTOCOL_MIGRATION, message);
         if let Err(e) = sent.await {
@@ -1106,6 +1116,10 @@ mod network_tests {
             }
         }
 
+        fn drives(&self, origin: u64) -> bool {
+            self.orchestrator.is_migrating(origin)
+        }
+
         fn state(&self, origin: u64) -> Option<Bytes> {
             let snapshot = self.daemons.snapshot(origin).ok()??;
             Some(snapshot.state.clone())
@@ -1203,6 +1217,136 @@ mod network_tests {
         assert_eq!(lost.load(Ordering::Relaxed), 0);
     }
 
+    /// A target that has restarted in the handover, before it was live, does not
+    /// have the daemon, and it goes on at its source. The orchestrator hears why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_target_that_restarts_in_the_handover_gives_the_daemon_back() {
+        for driver in 0..3 {
+            let (peers, origin) = peers::<3>(20_000, true).await;
+            let [a, b, c] = &peers;
+            // From the cutover on nothing gets from the source or the
+            // orchestrator to the target.
+            let handler = a.mesh.migration_handler.load_full().unwrap();
+            let cut = [Arc::downgrade(&a.mesh), Arc::downgrade(&c.mesh)];
+            let hooks = MigrationHandlerHooks {
+                orchestrator_policy: MigrationOrchestratorPolicy::AnyAdmittedPeer,
+                pre_cleanup: Some(Arc::new(move |_| {
+                    for mesh in cut.iter().filter_map(Weak::upgrade) {
+                        let hook: StreamDeliverHook = Arc::new(move |stream, _, _| {
+                            let ours = stream >> 48 == u64::from(SUBPROTOCOL_MIGRATION);
+                            let verdict = match ours {
+                                true => StreamDeliverVerdict::Lose,
+                                false => StreamDeliverVerdict::Deliver,
+                            };
+                            Box::pin(async move { verdict })
+                        });
+                        mesh.set_stream_deliver_hook_for_test(Some(hook));
+                    }
+                })),
+                ..Default::default()
+            };
+            a.mesh
+                .set_migration_handler(Arc::new(MigrationSubprotocolHandler::with_hooks(
+                    a.orchestrator.clone(),
+                    handler.source_handler().clone(),
+                    handler.target_handler().clone(),
+                    a.mesh.node_id(),
+                    hooks,
+                )));
+            let driver = &peers[driver];
+            let source = handler.source_handler();
+            driver.migrate(origin, a, b).await;
+            until("the handover", || !source.frozen_daemons().is_empty()).await;
+            assert!(!a.daemons.contains(origin));
+            // The target's process starts anew.
+            let daemons = Arc::new(DaemonRegistry::new());
+            let orchestrator = MigrationOrchestrator::new(daemons.clone(), b.mesh.node_id());
+            b.mesh
+                .set_migration_handler(Arc::new(MigrationSubprotocolHandler::new(
+                    Arc::new(orchestrator),
+                    Arc::new(MigrationSourceHandler::new(daemons.clone())),
+                    Arc::new(MigrationTargetHandler::new(daemons.clone())),
+                    b.mesh.node_id(),
+                )));
+            for mesh in [&a.mesh, &c.mesh] {
+                mesh.set_stream_deliver_hook_for_test(None);
+            }
+            until("the daemon to go on", || a.daemons.contains(origin)).await;
+            assert!(!daemons.contains(origin) && source.frozen_daemons().is_empty());
+            assert_eq!(a.state(origin), Some(state(20_000)));
+            if b.mesh.node_id() != driver.mesh.node_id() {
+                until("the end", || !driver.drives(origin)).await;
+            }
+        }
+    }
+
+    /// What the frozen copy costs a move that goes well: how long the move takes,
+    /// and how long the daemon is on neither node, next to a target of an older
+    /// version, with which there is no frozen copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "measures"]
+    async fn a_frozen_copy_does_not_slow_a_move_down() {
+        let moves: usize = std::env::var("NET_TEST_MOVES").map_or(150, |n| n.parse().unwrap());
+        for (third, len) in [(false, 1_000), (true, 1_000), (false, 4 << 20)] {
+            // By the version of the target: how long, and how long on neither.
+            let mut took = [Vec::new(), Vec::new()];
+            let (peers, _) = peers::<3>(1, true).await;
+            let [a, b, c] = &peers;
+            let handler = b.mesh.migration_handler.load_full().unwrap();
+            let target = handler.target_handler();
+            let driver = if third { c } else { a };
+            let moves = if len > 1 << 20 { moves / 5 } else { moves };
+            for i in 0..2 * moves {
+                // The two in turn, and each first as often as the other.
+                let which = (i + i / 2) % 2;
+                handler.older.store(which == 0, Ordering::Relaxed);
+                let keypair = EntityKeypair::generate();
+                let origin = keypair.origin_hash();
+                let config = DaemonHostConfig::default();
+                let daemon = Box::new(Blob(state(len)));
+                let host = DaemonHost::new(daemon, keypair.clone(), config.clone());
+                a.daemons.register(host).unwrap();
+                let new = || Box::new(Blob(Bytes::new())) as Box<dyn MeshDaemon>;
+                target.factories().register(keypair, config, new).unwrap();
+                let (at_source, at_target) = (a.daemons.clone(), b.daemons.clone());
+                let target_side = target.clone();
+                let watch = std::thread::spawn(move || {
+                    while at_source.contains(origin) {
+                        std::hint::spin_loop();
+                    }
+                    let gone = Instant::now();
+                    while !at_target.contains(origin) || target_side.is_migrating(origin) {
+                        std::hint::spin_loop();
+                    }
+                    gone.elapsed()
+                });
+                let started = Instant::now();
+                driver.migrate(origin, a, b).await;
+                while driver.drives(origin) {
+                    tokio::time::sleep(Duration::from_micros(50)).await;
+                }
+                let whole = started.elapsed();
+                let pause = tokio::task::spawn_blocking(|| watch.join().unwrap());
+                took[which].push((whole, pause.await.unwrap()));
+                b.daemons.unregister(origin).unwrap();
+            }
+            for (which, took) in ["without", "with"].iter().zip(&took) {
+                let sorted = |of: fn(&(Duration, Duration)) -> Duration| {
+                    let mut all: Vec<_> = took.iter().map(of).collect();
+                    all.sort();
+                    (all[all.len() / 2], all[all.len() * 9 / 10])
+                };
+                println!(
+                    "{len} bytes, orchestrator {}, {which} a frozen copy: move {:?}, pause {:?} \
+                     (median, 90th percentile)",
+                    if third { "third" } else { "source" },
+                    sorted(|it| it.0),
+                    sorted(|it| it.1),
+                );
+            }
+        }
+    }
+
     /// The receiver has room for all that the sender may have on its way. With
     /// less, one lost packet cost everything behind it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1255,10 +1399,6 @@ mod network_tests {
             let moves = ["out", "in"].map(|kind| self.dir.path().join(kind));
             let dirs = moves.iter().filter_map(|dir| std::fs::read_dir(dir).ok());
             dirs.flatten().map(|dir| count(dir.unwrap().path())).sum()
-        }
-
-        fn drives(&self, origin: u64) -> bool {
-            self.orchestrator.is_migrating(origin)
         }
     }
 

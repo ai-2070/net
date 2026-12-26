@@ -53,8 +53,8 @@ pub struct DaemonRegistry {
 /// events can carry it without locking a host that may be busy (or
 /// held by the caller, inside a `with_host` closure).
 #[derive(Clone)]
-struct Slot {
-    host: Arc<Mutex<DaemonHost>>,
+pub(crate) struct Slot {
+    pub(super) host: Arc<Mutex<DaemonHost>>,
     name: Arc<str>,
 }
 
@@ -65,6 +65,11 @@ impl Slot {
             host: Arc::new(Mutex::new(host)),
             name,
         }
+    }
+
+    /// Have the daemon take no more events, once it is done with the one it has.
+    pub(super) fn stop(&self) {
+        self.host.lock().stop();
     }
 }
 
@@ -232,6 +237,41 @@ impl DaemonRegistry {
             .ok_or(DaemonError::NotFound(origin_hash))?;
         let name = slot.name.to_string();
         self.fire(DaemonLifecycleEvent::Unregistered {
+            id: origin_hash,
+            name,
+            at: Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// [`Self::unregister`], and keep the daemon.
+    pub(crate) fn take(&self, origin_hash: u64) -> Option<Slot> {
+        let (_, slot) = self.daemons.remove(&origin_hash)?;
+        self.fire(DaemonLifecycleEvent::Unregistered {
+            id: origin_hash,
+            name: slot.name.to_string(),
+            at: Instant::now(),
+        });
+        Some(slot)
+    }
+
+    /// Register a daemon from [`Self::take`] again, as one that is not moving.
+    /// Fails if another has its place.
+    pub(crate) fn put_back(&self, origin_hash: u64, slot: Slot) -> Result<(), DaemonError> {
+        let name = slot.name.to_string();
+        // Before it can be reached: from then on it processes events.
+        slot.host.lock().end_move();
+        match self.daemons.entry(origin_hash) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                return Err(DaemonError::ProcessFailed(format!(
+                    "daemon {origin_hash:#x} already registered"
+                )));
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(slot);
+            }
+        }
+        self.fire(DaemonLifecycleEvent::Registered {
             id: origin_hash,
             name,
             at: Instant::now(),
