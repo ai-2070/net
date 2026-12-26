@@ -572,13 +572,13 @@ struct Link {
     seen: SocketAddr,
     target: SocketAddr,
     faces_target: Arc<tokio::net::UdpSocket>,
-    msg1: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-    msg2: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    msg1: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+    msg2: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Link {
     fn msg2_count(&self) -> usize {
-        self.msg2.lock().unwrap().len()
+        self.msg2.lock().len()
     }
 
     /// Send the first `msg1` to `target` once more, as anyone could who saw
@@ -587,7 +587,7 @@ impl Link {
         // Longer than two copies of one msg2 are kept apart.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let before = self.msg2_count();
-        let msg1 = self.msg1.lock().unwrap()[0].clone();
+        let msg1 = self.msg1.lock()[0].clone();
         self.faces_target.send_to(&msg1, self.target).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         self.msg2_count() - before
@@ -647,7 +647,7 @@ async fn link_that_loses(
                     NetHeader::from_bytes(&buf[..n]).is_some_and(|h| h.flags.is_handshake());
                 if handshake {
                     let earlier = {
-                        let mut log = log.lock().unwrap();
+                        let mut log = log.lock();
                         log.push(buf[..n].to_vec());
                         log.len() - 1
                     };
@@ -832,6 +832,32 @@ async fn a_connect_to_the_next_peer_says_a_lost_msg2_again() {
     assert_session_is_real(&a, &b).await;
 }
 
+/// Send the events `numbers` from `from` to `to`.
+async fn send_events(from: &Arc<MeshNode>, to: &Arc<MeshNode>, numbers: std::ops::Range<u64>) {
+    for n in numbers {
+        let event = InternalEvent::from_value(serde_json::json!({ "n": n }), n, 0);
+        let batch = Batch::new(0, vec![event], n);
+        from.send_to_peer(to.local_addr(), &batch)
+            .await
+            .expect("send");
+    }
+}
+
+/// `node` receives the events up to `sent`, each of them once and in order.
+async fn assert_receives_events(node: &Arc<MeshNode>, sent: u64) {
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while got.len() < sent as usize && Instant::now() < deadline {
+        for shard in 0..node.received_shards().expect("a mesh reports its shards") {
+            let polled = node.poll_shard(shard, None, 64).await.expect("poll");
+            got.extend(polled.events.into_iter().map(|e| e.raw));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sent: Vec<_> = (0..sent).map(|n| format!("{{\"n\":{n}}}")).collect();
+    assert_eq!(got, sent);
+}
+
 /// What peers send between `accept()` and `start()` reaches the node once it
 /// starts, in order. The sender never starts, so nothing here is sent twice:
 /// a datagram lost in between would be missing.
@@ -842,26 +868,91 @@ async fn what_arrives_between_accept_and_start_is_received_in_order() {
     connect_with_late_accept(&b, &a, Duration::ZERO)
         .await
         .expect("connect");
-    const SENT: u64 = 20;
-    for n in 0..SENT {
-        let event = InternalEvent::from_value(serde_json::json!({ "n": n }), n, 0);
-        let batch = Batch::new(0, vec![event], n);
-        b.send_to_peer(a.local_addr(), &batch).await.expect("send");
-    }
+    send_events(&b, &a, 0..20).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     a.start();
+    assert_receives_events(&a, 20).await;
+}
 
-    let mut got = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while got.len() < SENT as usize && Instant::now() < deadline {
-        for shard in 0..a.received_shards().expect("a mesh reports its shards") {
-            let polled = a.poll_shard(shard, None, 64).await.expect("poll");
-            got.extend(polled.events.into_iter().map(|e| e.raw));
+/// The same for what a connected peer sends before, while and after the node
+/// accepts another one, or connects to it. Also with the batched receive loop,
+/// which only Linux has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_arrives_during_the_next_accept_or_connect_is_received_in_order() {
+    for (seed, connects, batched) in [
+        (0x51, false, false),
+        (0x54, true, false),
+        (0x5A, false, true),
+    ] {
+        let config = one_long_attempt().with_batched_ingress(batched);
+        let a = build_node_with_config([seed; 32], config).await;
+        let b = build_node_with_config([seed + 1; 32], one_long_attempt()).await;
+        let c = build_node_with_config([seed + 2; 32], one_long_attempt()).await;
+        connect_with_late_accept(&b, &a, Duration::ZERO)
+            .await
+            .expect("b connects");
+        let settle = || tokio::time::sleep(Duration::from_millis(50));
+        send_events(&b, &a, 0..10).await;
+        settle().await;
+        let handshake = {
+            let (a, c) = (a.clone(), c.clone());
+            tokio::spawn(async move {
+                if connects {
+                    a.connect(c.local_addr(), c.public_key(), c.node_id())
+                        .await
+                        .map(drop)
+                } else {
+                    a.accept(c.node_id()).await.map(drop)
+                }
+            })
+        };
+        settle().await;
+        send_events(&b, &a, 10..20).await;
+        settle().await;
+        assert!(!handshake.is_finished(), "c has done nothing yet");
+        if connects {
+            c.accept(a.node_id()).await.expect("c accepts");
+        } else {
+            c.connect(a.local_addr(), a.public_key(), a.node_id())
+                .await
+                .expect("c connects");
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        handshake.await.unwrap().expect("a's side");
+        send_events(&b, &a, 20..30).await;
+        settle().await;
+        a.start();
+        assert_receives_events(&a, 30).await;
     }
-    let sent: Vec<_> = (0..SENT).map(|n| format!("{{\"n\":{n}}}")).collect();
-    assert_eq!(got, sent);
+}
+
+/// An `accept()` that reads the `msg1` of a peer it does not wait for leaves
+/// it for the `accept()` that does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_msg1_that_an_accept_for_another_peer_read_is_kept_for_its_own() {
+    let a = build_node_with_config([0x57; 32], one_long_attempt()).await;
+    let c = build_node_with_config([0x58; 32], one_long_attempt()).await;
+    let connecting = {
+        let (a, c) = (a.clone(), c.clone());
+        tokio::spawn(async move {
+            c.connect(a.local_addr(), a.public_key(), a.node_id())
+                .await
+                .map(|_| Instant::now())
+        })
+    };
+    // Until after the resends at 250 ms and 750 ms. The next is at 1,750 ms.
+    let nobody = a.accept(0x0000_dead_beef);
+    tokio::time::timeout(Duration::from_millis(900), nobody)
+        .await
+        .expect_err("nobody else connects");
+    assert!(a.responder_handshakes_drained() > 0, "it read c's msg1");
+    let accepting = Instant::now();
+    a.accept(c.node_id()).await.expect("accept c");
+    let connected = connecting.await.unwrap().expect("c connects");
+    assert!(
+        connected.duration_since(accepting) < Duration::from_millis(500),
+        "answered from what had arrived, not from the next resend",
+    );
+    assert_session_is_real(&a, &c).await;
 }
 
 /// A `msg1` that arrives while nobody accepts is answered by the `accept()`

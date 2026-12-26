@@ -31622,8 +31622,9 @@ impl MeshNode {
     ///
     /// The peer may not have heard the reply when this returns. Until
     /// `start()`, or the next `accept()`, a short-lived task repeats the
-    /// reply when the peer asks again, and sets every other datagram
-    /// aside for them (see `early_ingress`).
+    /// reply when the peer asks again. It sets every other datagram aside
+    /// for them, and so does this call with what peers send that are
+    /// connected already (see `early_ingress`).
     pub async fn accept(&self, peer_node_id: u64) -> Result<(SocketAddr, u64), AdapterError> {
         use std::sync::atomic::Ordering as AtOrd;
 
@@ -31696,11 +31697,11 @@ impl MeshNode {
         if self.shutdown.load(AtOrd::Acquire) {
             return Err(shut_down());
         }
-        let reading = early_ingress::EarlyIngress::read_by_caller(self);
+        let mut reading = early_ingress::EarlyIngress::read_by_caller(self);
         let (keys, handshake_hash, peer_endpoint, peer_flags) = tokio::select! {
             biased;
             _ = &mut shutdown_signal => return Err(shut_down()),
-            responded = self.handshake_responder(peer_node_id) => responded?,
+            responded = self.handshake_responder(peer_node_id, &mut reading) => responded?,
         };
 
         // The responder side of a handshake is the SAME lifecycle
@@ -35250,8 +35251,8 @@ impl MeshNode {
         let batched_ingress = self.config.batched_ingress;
 
         let ctx = self.dispatch_ctx();
-        // What arrived since the last `accept` or `connect`, older than
-        // anything still in the socket.
+        // What arrived before now and no `accept` or `connect` used, older
+        // than anything still in the socket.
         let mut early = self.early_ingress.close();
         // The RTC input, when this node is configured for it. A second
         // input, not a replacement: a node can carry UDP and RTC peers
@@ -36719,7 +36720,7 @@ impl MeshNode {
         initiator_ephemeral.copy_from_slice(&parsed.payload[..32]);
         // Slice 8: another copy of a msg1 this node has answered. Say the
         // same msg2 again, before any Noise work.
-        if Self::repeat_msg2(&parsed, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
+        if Self::repeat_msg2(parsed, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
             return;
         }
         let msg1_payload = match noise.read_message(&parsed.payload) {
@@ -61826,13 +61827,18 @@ impl MeshNode {
         let mut builder = PacketBuilder::new(&[0u8; 32], 0);
         let packet = builder.build_handshake(&msg1);
 
-        let _reading = early_ingress::EarlyIngress::read_by_caller(self);
+        let mut reading = early_ingress::EarlyIngress::read_by_caller(self);
         let mut attempt = 0;
         loop {
             attempt += 1;
             let answered = tokio::select! {
                 biased;
-                answered = self.try_handshake_initiator(peer_addr, &packet, &mut handshake) => answered,
+                answered = self.try_handshake_initiator(
+                    peer_addr,
+                    &packet,
+                    &mut handshake,
+                    &mut reading,
+                ) => answered,
                 never = self.resend_msg1(peer_addr, &packet) => match never {},
             };
             match answered {
@@ -61877,7 +61883,10 @@ impl MeshNode {
         peer_addr: PeerAddr,
         packet: &Bytes,
         handshake: &mut NoiseHandshake,
+        reading: &mut early_ingress::ReaderGuard,
     ) -> Result<Option<u8>, AdapterError> {
+        use early_ingress::Verdict;
+
         let timeout = self.config.handshake_timeout;
 
         // Tokio dispatches a UDP datagram to exactly one waiter, so
@@ -61982,7 +61991,6 @@ impl MeshNode {
                 inbox: Arc::clone(&inbox),
             };
 
-            let socket_arc = self.socket.socket_arc();
             if let Err(e) = self.sink.send(packet, peer_addr).await {
                 return Err(AdapterError::Connection(format!("send failed: {}", e)));
             }
@@ -62003,44 +62011,28 @@ impl MeshNode {
                                 ))
                             }
                         },
-                        read = self.early_ingress.recv_from(&socket_arc, &mut recv_buf) => {
-                            let (data, source) = read.map_err(|e| {
-                                AdapterError::Connection(format!("recv failed: {}", e))
-                            })?;
-                            // Receive boundary: the socket tuple becomes
-                            // the peer endpoint here.
-                            let source = PeerAddr::Udp(source);
-
-                            let Some(p) = ParsedPacket::parse(data, source) else {
-                                continue;
-                            };
-                            if !p.header.flags.is_handshake() {
-                                continue;
+                        read = reading.next_handshake(&mut recv_buf, |candidate| {
+                            let p = candidate.packet;
+                            if p.source == peer_addr {
+                                return Verdict::Use(p.payload.clone());
                             }
-                            // A peer accepted earlier that did not hear
-                            // the answer.
-                            if Self::repeat_msg2(
-                                &p,
-                                &self.msg2_copies,
-                                &self.peers,
-                                &self.sink,
-                            ) {
-                                continue;
+                            // Someone else's handshake. Hand it over
+                            // rather than drop it: this is the only
+                            // copy, and so is every retransmit we
+                            // would swallow next.
+                            let forwarded = forward_to_direct_initiator(
+                                &self.pending_direct_initiators,
+                                p.source,
+                                p.payload.clone(),
+                            );
+                            if forwarded {
+                                Verdict::Drop
+                            } else {
+                                Verdict::Leave
                             }
-                            if source != peer_addr {
-                                // Someone else's handshake reply. Hand
-                                // it over rather than drop it: this is
-                                // the only copy, and so is every
-                                // retransmit we would swallow next.
-                                forward_to_direct_initiator(
-                                    &self.pending_direct_initiators,
-                                    source,
-                                    p.payload,
-                                );
-                                continue;
-                            }
-                            p.payload
-                        }
+                        }) => read.map_err(|e| {
+                            AdapterError::Connection(format!("recv failed: {}", e))
+                        })?,
                     };
 
                     // A handshake-flagged datagram that does not
@@ -62094,6 +62086,7 @@ impl MeshNode {
     async fn handshake_responder(
         &self,
         peer_node_id: u64,
+        reading: &mut early_ingress::ReaderGuard,
     ) -> Result<(SessionKeys, [u8; 32], PeerAddr, Option<u8>), AdapterError> {
         // Rejection state for the WHOLE accept, not for one attempt.
         // The case that matters is a genuine key mismatch whose `msg1`
@@ -62111,6 +62104,7 @@ impl MeshNode {
             match self
                 .try_handshake_responder(
                     peer_node_id,
+                    reading,
                     &mut last_decrypt_reject,
                     &mut last_paced_source,
                 )
@@ -62206,11 +62200,13 @@ impl MeshNode {
     async fn try_handshake_responder(
         &self,
         peer_node_id: u64,
+        reading: &mut early_ingress::ReaderGuard,
         last_decrypt_reject: &mut Option<String>,
         last_paced_source: &mut Option<PeerAddr>,
     ) -> Result<(SessionKeys, [u8; 32], PeerAddr, Option<u8>), AdapterError> {
+        use early_ingress::Verdict;
+
         let timeout = self.config.handshake_timeout;
-        let socket_arc = self.socket.socket_arc();
 
         // Direct responder: mirror the initiator's `routing_id`-based
         // prologue so direct and routed share one convention.
@@ -62253,24 +62249,11 @@ impl MeshNode {
         // INSIDE the wait (see the doc above): a datagram that isn't
         // this pairing's `msg1` costs one loop iteration, not one
         // attempt.
-        let waited = tokio::time::timeout(timeout, async {
-            loop {
-                let (data, source) = self
-                    .early_ingress
-                    .recv_from(&socket_arc, &mut recv_buf)
-                    .await
-                    .map_err(|e| AdapterError::Connection(format!("recv failed: {}", e)))?;
-
-                // Receive boundary: the socket tuple becomes the peer
-                // endpoint here.
-                let source = PeerAddr::Udp(source);
-
-                let Some(p) = ParsedPacket::parse(data, source) else {
-                    continue;
-                };
-                if !p.header.flags.is_handshake() {
-                    continue;
-                }
+        let waited = tokio::time::timeout(
+            timeout,
+            reading.next_handshake(&mut recv_buf, |candidate| {
+                let p = candidate.packet;
+                let source = p.source;
 
                 // Someone else's `msg2` can land here: pre-`start()`
                 // a sibling `connect()` polls this same socket, and
@@ -62286,12 +62269,7 @@ impl MeshNode {
                     source,
                     p.payload.clone(),
                 ) {
-                    continue;
-                }
-
-                // A peer accepted earlier that did not hear the answer.
-                if Self::repeat_msg2(&p, &self.msg2_copies, &self.peers, &self.sink) {
-                    continue;
+                    return Verdict::Drop;
                 }
 
                 // Pace BEFORE the Noise read: the point is to bound
@@ -62309,7 +62287,13 @@ impl MeshNode {
                         %source,
                         "handshake responder: dropping packet from rate-limited source"
                     );
-                    continue;
+                    return Verdict::Drop;
+                }
+
+                // The peer has dialed anew since. After the pacer, which
+                // bounds how often this is looked up.
+                if candidate.is_outdated() {
+                    return Verdict::Drop;
                 }
 
                 let msg1_payload = match handshake.read_message(&p.payload) {
@@ -62323,21 +62307,23 @@ impl MeshNode {
                             error = %e,
                             "skipping handshake datagram that is not this pairing's msg1"
                         );
-                        continue;
+                        return Verdict::Leave;
                     }
                 };
 
-                return Ok::<_, AdapterError>((
+                Verdict::Use((
                     source,
                     super::handshake_payload::decode_flags(&msg1_payload),
                     msg1_ephemeral(&p.payload),
-                ));
-            }
-        })
+                ))
+            }),
+        )
         .await;
 
         let (source, peer_flags, ephemeral) = match waited {
-            Ok(inner) => inner?,
+            Ok(inner) => {
+                inner.map_err(|e| AdapterError::Connection(format!("recv failed: {}", e)))?
+            }
             Err(_) => {
                 // A decrypt failure outranks a paced drop: it is the
                 // one that names a misconfiguration.
