@@ -43,3 +43,14 @@ old = "fn(*net_memories_adapter_t, u64, u64, u32) -> i32"
 new = "fn(*net_memories_adapter_t, u64, u64, u64, u32) -> i32"
 release = "0.40.0"
 reason = "#1167: a token is (origin, channel, seq); callers rebuild"
+
+# net_org_prepare is new. The stamp is compared for equality, so a caller
+# built against the 0.50 header has to be rebuilt; no signature changed.
+
+[[break]]
+symbol = "NET_ORG_ABI_VERSION"
+baseline = "v0.50.0"
+old = "2"
+new = "3"
+release = "0.51.0"
+reason = "net_org_prepare is added; callers that check the version rebuild"
