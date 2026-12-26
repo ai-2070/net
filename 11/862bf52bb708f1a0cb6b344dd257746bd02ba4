@@ -1,0 +1,24 @@
+net/crates/net/bindings/python/tests/test_a2a_paid.py
+  s_77756dea984ca7::t_eabb64f96971a5 469
+net/crates/net/bindings/node/test/a2a_paid.test.ts
+  s_77756dea984ca7::t_eabb64f96971a5 260,769
+net/crates/net/tests/rtc_browser/runner/src/stage5.rs
+  s_77756dea984ca7::t_884a631f618140 178,199-206,211,2467-2471,2473,2475-2478,2526-2561,2583-2585,2587,2589,2818,2827-2828,2843-2851
+  s_77756dea984ca7::t_95da524528f4ab 42,2911,5291-5293
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "11862bf52bb708f1a0cb6b344dd257746bd02ba4",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
