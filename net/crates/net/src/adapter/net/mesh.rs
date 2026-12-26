@@ -18406,6 +18406,11 @@ impl MeshNode {
             })
         });
 
+        let msg2_patience = msg2_copies::patience(
+            config.handshake_retries,
+            config.handshake_timeout,
+            config.session_timeout,
+        );
         let node = Self {
             identity: Arc::new(identity),
             static_keypair,
@@ -18831,7 +18836,7 @@ impl MeshNode {
             redial,
             restart_gate: Arc::new(redial::RestartGate::new()),
             first_inbound_push: Arc::new(redial::FirstInboundPush::new()),
-            msg2_copies: Default::default(),
+            msg2_copies: Arc::new(msg2_copies::Msg2Copies::new(msg2_patience)),
             early_ingress: Default::default(),
             boot_incarnation,
             announce_mu: parking_lot::Mutex::new(()),
@@ -35886,7 +35891,7 @@ impl MeshNode {
             //
             // An `accept`ed peer that did not hear the msg2 sends its msg1
             // again, and is told the same again.
-            if !Self::repeat_msg2(&parsed.payload, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
+            if !Self::repeat_msg2(&parsed, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
                 forward_to_direct_initiator(&ctx.pending_direct_initiators, source, parsed.payload);
             }
             return;
@@ -36372,7 +36377,7 @@ impl MeshNode {
         initiator_ephemeral.copy_from_slice(&parsed.payload[..32]);
         // Slice 8: another copy of a msg1 this node has answered. Say the
         // same msg2 again, before any Noise work.
-        if Self::repeat_msg2(&parsed.payload, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
+        if Self::repeat_msg2(&parsed, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
             return;
         }
         let msg1_payload = match noise.read_message(&parsed.payload) {
@@ -36950,8 +36955,9 @@ impl MeshNode {
                 session_id: registered_session_id,
                 datagram: payload.clone(),
                 next_hop,
+                asked_from: None,
             },
-            std::time::Instant::now(),
+            tokio::time::Instant::now(),
         );
         let guard = PeerRegistrationGuard {
             peer_node_id,
@@ -37054,41 +37060,53 @@ impl MeshNode {
         });
     }
 
-    /// Say again the msg2 that answered `msg1`, if one was
-    /// sent lately and the session it belongs to is still installed. Sent
-    /// where the first one went, never to the copy's own source, which nothing
-    /// has authenticated. Returns whether one was held for a live session.
+    /// Say again the msg2 that answered `msg1`, if one is held and the
+    /// session it belongs to is still installed and has carried nothing from
+    /// the peer yet. Sent where the first one went, never to the copy's own
+    /// source, which nothing has authenticated. Returns whether `msg1` is a
+    /// copy of an answered one, and so needs nothing more, whether or not the
+    /// msg2 was due again.
     ///
     /// The ephemeral alone names the handshake: it is in the clear, so anyone
     /// who saw the msg1 can ask, and all they get is what replaying the whole
     /// msg1 would give them (see [`msg2_copies`]).
     fn repeat_msg2(
-        msg1: &[u8],
+        msg1: &ParsedPacket,
         copies: &msg2_copies::Msg2Copies,
         peers: &DashMap<u64, PeerInfo>,
         sink: &PeerSink,
     ) -> bool {
-        let Some(again) = msg1_ephemeral(msg1)
-            .and_then(|ephemeral| copies.take_resend(&ephemeral, std::time::Instant::now()))
-        else {
+        use msg2_copies::{Answer, SessionState};
+        let Some(ephemeral) = msg1_ephemeral(&msg1.payload) else {
             return false;
         };
-        let installed = peers
-            .get(&again.peer_node_id)
-            .is_some_and(|p| p.session.session_id() == again.session_id);
-        if !installed {
-            return false;
+        let session = |peer_node_id: u64, session_id: u64| match peers.get(&peer_node_id) {
+            Some(p) if p.session.session_id() == session_id => {
+                if p.session.rx_cipher().has_admitted_any() {
+                    SessionState::Confirmed
+                } else {
+                    SessionState::Unconfirmed
+                }
+            }
+            _ => SessionState::Gone,
+        };
+        let now = tokio::time::Instant::now();
+        match copies.asked_again(&ephemeral, msg1.source, now, session) {
+            Answer::NotHeld => false,
+            Answer::Nothing => true,
+            Answer::Again(datagram, next_hop) => {
+                // Shed rather than queue, like every reply an unauthenticated
+                // datagram can ask for.
+                if let Err(e) = sink.try_send(&datagram, next_hop) {
+                    tracing::debug!(
+                        %next_hop,
+                        reason = %e,
+                        "handshake: msg2 copy not sent, egress socket not ready"
+                    );
+                }
+                true
+            }
         }
-        // Shed rather than queue, like every reply an unauthenticated
-        // datagram can ask for.
-        if let Err(e) = sink.try_send(&again.datagram, again.next_hop) {
-            tracing::debug!(
-                peer_node_id = again.peer_node_id,
-                reason = %e,
-                "handshake: msg2 copy not sent, egress socket not ready"
-            );
-        }
-        true
     }
 
     /// Hold an unproven routed handshake and probe the session it would
@@ -61584,7 +61602,7 @@ impl MeshNode {
                             // A peer accepted earlier that did not hear
                             // the answer.
                             if Self::repeat_msg2(
-                                &p.payload,
+                                &p,
                                 &self.msg2_copies,
                                 &self.peers,
                                 &self.sink,
@@ -61854,7 +61872,7 @@ impl MeshNode {
                 }
 
                 // A peer accepted earlier that did not hear the answer.
-                if Self::repeat_msg2(&p.payload, &self.msg2_copies, &self.peers, &self.sink) {
+                if Self::repeat_msg2(&p, &self.msg2_copies, &self.peers, &self.sink) {
                     continue;
                 }
 
@@ -61952,8 +61970,9 @@ impl MeshNode {
                     session_id: keys.session_id,
                     datagram: packet,
                     next_hop: source,
+                    asked_from: Some(source),
                 },
-                std::time::Instant::now(),
+                tokio::time::Instant::now(),
             );
         }
 
@@ -69895,8 +69914,12 @@ mod routed_replacement_tests {
         let first = heard(&home).await.expect("the msg2");
         let session = session_of(&node, PEER).expect("installed");
 
+        // No initiator asks again this soon. The wait in `heard` is longer.
+        deliver(&home);
+        assert!(heard(&home).await.is_none(), "too soon for another one");
         deliver(&home);
         assert_eq!(heard(&home).await.as_ref(), Some(&first), "the same msg2");
+        assert!(heard(&home).await.is_none());
         deliver(&elsewhere);
         assert_eq!(
             heard(&home).await.as_ref(),

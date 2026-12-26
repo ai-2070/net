@@ -13,100 +13,186 @@
 //! replayed by someone else buys a bounded number of small datagrams to the
 //! genuine initiator, and nothing at the replayer's own address.
 
+//!
+//! When to stop is up to the initiator, whose settings this node cannot know.
+//! So a msg2 is held until one of these says that nobody needs it:
+//!
+//! - **The session carried a packet from the peer.** The peer has the keys, so
+//!   it has the msg2.
+//! - **The session is gone or replaced.**
+//! - **The peer went silent**: no copy of its msg1 for [`patience`]. Each copy
+//!   starts that wait anew, so a peer that dials for longer than this node
+//!   would is still answered.
+//!
+//! What a stranger who saw a msg1 can get out of this is small. It has to send
+//! one datagram for each it causes, and no more than one per [`RESEND_GAP`]
+//! goes out. It cannot add a msg2 to the store or keep one from making room
+//! for a newer one.
+
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::time::Instant;
 
-use super::PeerAddr;
+use super::{PeerAddr, MSG1_RESEND_FIRST};
 
-/// How long a sent msg2 can be said again: one default initiator attempt
-/// (5 s), with room for a slow path.
-const COPY_LIFETIME: Duration = Duration::from_secs(10);
+/// Least time between two sends of one msg2. An initiator waits at least
+/// [`MSG1_RESEND_FIRST`] between copies of its msg1. Half of that lets two
+/// copies through that the network moved closer together.
+const RESEND_GAP: Duration = Duration::from_millis(MSG1_RESEND_FIRST.as_millis() as u64 / 2);
 
-/// Most times one msg2 is said again. An initiator resends its msg1 six times
-/// in a 5 s attempt.
-const MAX_RESENDS: u8 = 8;
-
-/// Most msg2 held at once (about 600 bytes each). Past it a new one is not
-/// kept, and losing it costs the initiator its next attempt, as it did before
-/// copies were kept.
+/// Most msg2 held at once (about 600 bytes each). Past it the oldest makes
+/// room. Losing that one costs its initiator the next attempt.
 const MAX_COPIES: usize = 1024;
 
+/// How long a msg2 is held without another copy of its msg1.
+///
+/// The longer of two waits this node knows. One is what a dial of its own
+/// takes: a peer with the same settings has given up by then, even if none of
+/// its copies got through. The other is `session_timeout`, the silence after
+/// which this node takes any peer for gone.
+pub(super) fn patience(retries: usize, timeout: Duration, session_timeout: Duration) -> Duration {
+    let attempts = u32::try_from(retries).unwrap_or(u32::MAX).max(1);
+    // `handshake_initiator` waits 100 ms more after each failed attempt.
+    let pauses = u64::from(attempts) * u64::from(attempts - 1) / 2;
+    let dial = timeout
+        .saturating_mul(attempts)
+        .saturating_add(Duration::from_millis(pauses.saturating_mul(100)));
+    dial.max(session_timeout)
+}
+
 struct Copy {
-    peer_node_id: u64,
-    session_id: u64,
-    /// The whole routed datagram, and where it went.
-    datagram: Bytes,
-    next_hop: PeerAddr,
-    sent_at: Instant,
-    resends: u8,
+    sent: Resend,
+    /// Nobody needs it any more: the peer has it.
+    done: bool,
+    kept_at: Instant,
+    last_sent: Instant,
+    last_asked: Instant,
 }
 
 /// A msg2 to say again, and the session it must still belong to.
 pub(super) struct Resend {
     pub(super) peer_node_id: u64,
     pub(super) session_id: u64,
+    /// The whole datagram, and where it went.
     pub(super) datagram: Bytes,
     pub(super) next_hop: PeerAddr,
+    /// Where a copy of the msg1 must come from. `None` for a routed msg1,
+    /// whose copies may take another path through the mesh.
+    pub(super) asked_from: Option<PeerAddr>,
+}
+
+/// What this node knows of the session a msg2 belongs to.
+pub(super) enum SessionState {
+    /// Not installed, or replaced.
+    Gone,
+    /// Installed, and nothing has come from the peer on it.
+    Unconfirmed,
+    /// The peer has used it.
+    Confirmed,
+}
+
+/// The answer to a msg1 that may be a copy.
+#[derive(Debug, PartialEq)]
+pub(super) enum Answer {
+    /// No msg2 is held for it.
+    NotHeld,
+    /// It is a copy, and there is nothing to say now.
+    Nothing,
+    /// Say this again, to this address.
+    Again(Bytes, PeerAddr),
 }
 
 /// The msg2 this node sent lately, by the ephemeral key of the msg1 each one
 /// answered. That key is fresh per handshake, so it names exactly one.
-#[derive(Default)]
 pub(super) struct Msg2Copies {
     copies: parking_lot::Mutex<HashMap<[u8; 32], Copy>>,
+    patience: Duration,
 }
 
 impl Msg2Copies {
+    /// See [`patience`].
+    pub(super) fn new(patience: Duration) -> Self {
+        Self {
+            copies: Default::default(),
+            patience,
+        }
+    }
+
     /// Keep the msg2 that answered the msg1 with `ephemeral`.
     pub(super) fn keep(&self, ephemeral: [u8; 32], sent: Resend, now: Instant) {
         let mut copies = self.copies.lock();
-        copies.retain(|_, c| now.duration_since(c.sent_at) < COPY_LIFETIME);
+        copies.retain(|_, c| !c.done && now.duration_since(c.last_asked) < self.patience);
         if copies.len() >= MAX_COPIES {
-            return;
+            // By when it was kept, which no stranger's copy can change.
+            let oldest = copies
+                .iter()
+                .min_by_key(|(_, c)| c.kept_at)
+                .map(|(e, _)| *e);
+            if let Some(oldest) = oldest {
+                copies.remove(&oldest);
+            }
         }
         copies.insert(
             ephemeral,
             Copy {
-                peer_node_id: sent.peer_node_id,
-                session_id: sent.session_id,
-                datagram: sent.datagram,
-                next_hop: sent.next_hop,
-                sent_at: now,
-                resends: 0,
+                sent,
+                done: false,
+                kept_at: now,
+                last_sent: now,
+                last_asked: now,
             },
         );
     }
 
-    /// The msg2 to say again for another copy of the msg1 with `ephemeral`,
-    /// counted as said. `None` when none is held, or it is too old, or it has
-    /// been said often enough. The caller checks that the session it belongs
-    /// to is still the installed one.
-    pub(super) fn take_resend(&self, ephemeral: &[u8; 32], now: Instant) -> Option<Resend> {
+    /// What to answer a msg1 with `ephemeral` that came from `from`.
+    /// `session` looks up a node id and a session id.
+    pub(super) fn asked_again(
+        &self,
+        ephemeral: &[u8; 32],
+        from: PeerAddr,
+        now: Instant,
+        session: impl FnOnce(u64, u64) -> SessionState,
+    ) -> Answer {
         let mut copies = self.copies.lock();
-        let copy = copies.get_mut(ephemeral)?;
-        if copy.resends >= MAX_RESENDS || now.duration_since(copy.sent_at) >= COPY_LIFETIME {
-            return None;
+        let Some(copy) = copies.get_mut(ephemeral) else {
+            return Answer::NotHeld;
+        };
+        if now.duration_since(copy.last_asked) >= self.patience {
+            return Answer::NotHeld;
         }
-        copy.resends += 1;
-        Some(Resend {
-            peer_node_id: copy.peer_node_id,
-            session_id: copy.session_id,
-            datagram: copy.datagram.clone(),
-            next_hop: copy.next_hop,
-        })
+        match session(copy.sent.peer_node_id, copy.sent.session_id) {
+            SessionState::Gone => return Answer::NotHeld,
+            SessionState::Confirmed => {
+                copy.done = true;
+                return Answer::Nothing;
+            }
+            SessionState::Unconfirmed => {}
+        }
+        if copy.sent.asked_from.is_some_and(|asked| asked != from) {
+            return Answer::Nothing;
+        }
+        copy.last_asked = now;
+        if now.duration_since(copy.last_sent) < RESEND_GAP {
+            return Answer::Nothing;
+        }
+        copy.last_sent = now;
+        Answer::Again(copy.sent.datagram.clone(), copy.sent.next_hop)
     }
 
-    /// Until when a msg2 held at `now` may still be asked for again. `None`
-    /// when none may.
-    pub(super) fn open_until(&self, now: Instant) -> Option<Instant> {
+    /// How long from `now` a held msg2 may still be asked for, if nobody asks
+    /// before that. `None` when none may.
+    pub(super) fn open_for(&self, now: Instant) -> Option<Duration> {
         let copies = self.copies.lock();
         copies
             .values()
-            .filter(|c| c.resends < MAX_RESENDS)
-            .map(|c| c.sent_at + COPY_LIFETIME)
-            .filter(|until| *until > now)
+            .filter(|c| !c.done)
+            .map(|c| {
+                self.patience
+                    .saturating_sub(now.duration_since(c.last_asked))
+            })
+            .filter(|left| !left.is_zero())
             .max()
     }
 }
@@ -115,13 +201,24 @@ impl Msg2Copies {
 mod tests {
     use super::*;
 
+    const PATIENCE: Duration = Duration::from_secs(3);
+
+    fn at(port: u16) -> PeerAddr {
+        PeerAddr::Udp(([127, 0, 0, 1], port).into())
+    }
+
     fn sent(session_id: u64) -> Resend {
         Resend {
             peer_node_id: 0x1111,
             session_id,
             datagram: Bytes::from_static(b"msg2"),
-            next_hop: PeerAddr::Udp("127.0.0.1:4001".parse().unwrap()),
+            next_hop: at(4001),
+            asked_from: Some(at(4001)),
         }
+    }
+
+    fn again() -> Answer {
+        Answer::Again(Bytes::from_static(b"msg2"), at(4001))
     }
 
     fn ephemeral(i: usize) -> [u8; 32] {
@@ -130,42 +227,114 @@ mod tests {
         e
     }
 
-    #[test]
-    fn a_msg2_is_said_again_only_for_its_own_msg1_and_only_so_often() {
-        let copies = Msg2Copies::default();
-        let now = Instant::now();
-        copies.keep(ephemeral(1), sent(7), now);
-        assert!(copies.take_resend(&ephemeral(2), now).is_none());
-        for _ in 0..MAX_RESENDS {
-            let again = copies.take_resend(&ephemeral(1), now).expect("said again");
-            assert_eq!(&again.datagram[..], b"msg2");
-            assert_eq!(again.session_id, 7);
-        }
-        assert!(copies.take_resend(&ephemeral(1), now).is_none(), "bounded");
-        assert_eq!(copies.open_until(now), None, "nothing left to say");
+    fn unconfirmed(_: u64, _: u64) -> SessionState {
+        SessionState::Unconfirmed
+    }
 
-        copies.keep(ephemeral(3), sent(8), now);
-        assert_eq!(copies.open_until(now), Some(now + COPY_LIFETIME));
-        assert_eq!(copies.open_until(now + COPY_LIFETIME), None);
+    impl Msg2Copies {
+        fn ask(&self, i: usize, now: Instant) -> Answer {
+            self.asked_again(&ephemeral(i), at(4001), now, unconfirmed)
+        }
+    }
+
+    /// However long the initiator goes on, and however often it asks: it is
+    /// answered as long as it is not silent for the whole patience.
+    #[test]
+    fn a_msg2_is_said_again_for_as_long_as_the_peer_asks() {
+        let copies = Msg2Copies::new(PATIENCE);
+        let mut now = Instant::now();
+        copies.keep(ephemeral(1), sent(7), now);
+        assert_eq!(copies.ask(2, now), Answer::NotHeld, "another msg1");
+        for _ in 0..100 {
+            now += Duration::from_secs(1);
+            assert_eq!(copies.ask(1, now), again());
+        }
+        assert_eq!(copies.open_for(now), Some(PATIENCE));
+        now += PATIENCE;
+        assert_eq!(copies.open_for(now), None);
+        assert_eq!(copies.ask(1, now), Answer::NotHeld, "it went silent");
+    }
+
+    /// Copies that come faster than an initiator sends them get no more out.
+    #[test]
+    fn a_flood_of_copies_gets_one_msg2_per_gap() {
+        let copies = Msg2Copies::new(PATIENCE);
+        let start = Instant::now();
+        copies.keep(ephemeral(1), sent(7), start);
+        let flood = (1..=1000).map(|ms| copies.ask(1, start + Duration::from_millis(ms)));
+        let answers: Vec<_> = flood.collect();
+        assert!(!answers.contains(&Answer::NotHeld), "all are copies");
+        let said = answers.iter().filter(|a| **a == again()).count();
+        assert_eq!(said, 1000 / RESEND_GAP.as_millis() as usize);
+    }
+
+    /// Only for the session it made, only until the peer has used that, and
+    /// only when asked from where the first msg1 came.
+    #[test]
+    fn a_msg2_is_said_again_only_while_the_peer_may_lack_it() {
+        let copies = Msg2Copies::new(PATIENCE);
+        let start = Instant::now();
+        copies.keep(ephemeral(1), sent(7), start);
+        let now = start + Duration::from_secs(1);
+
+        let elsewhere = copies.asked_again(&ephemeral(1), at(4002), now, unconfirmed);
+        assert_eq!(elsewhere, Answer::Nothing);
+        assert_eq!(
+            copies.open_for(now),
+            Some(PATIENCE - Duration::from_secs(1)),
+            "nor does that keep it longer"
+        );
+        let gone = |peer, session| {
+            assert_eq!((peer, session), (0x1111, 7));
+            SessionState::Gone
+        };
+        let replaced = copies.asked_again(&ephemeral(1), at(4001), now, gone);
+        assert_eq!(replaced, Answer::NotHeld);
+        assert_eq!(copies.ask(1, now), again());
+
+        let later = now + Duration::from_secs(1);
+        let used = copies.asked_again(&ephemeral(1), at(4001), later, |_, _| {
+            SessionState::Confirmed
+        });
+        assert_eq!(used, Answer::Nothing);
+        assert_eq!(copies.open_for(later), None);
+
+        let routed = Resend {
+            asked_from: None,
+            ..sent(8)
+        };
+        copies.keep(ephemeral(2), routed, start);
+        let other_path = copies.asked_again(&ephemeral(2), at(4002), now, unconfirmed);
+        assert_eq!(other_path, again(), "to where the first one went");
+    }
+
+    /// Copies of the oldest msg1 do not keep its msg2 from making room.
+    #[test]
+    fn the_oldest_msg2_makes_room_for_a_new_one() {
+        let copies = Msg2Copies::new(PATIENCE);
+        let start = Instant::now();
+        let kept_at = |i: usize| start + Duration::from_micros(i as u64);
+        for i in 0..MAX_COPIES {
+            copies.keep(ephemeral(i), sent(i as u64), kept_at(i));
+        }
+        let now = start + Duration::from_secs(1);
+        assert_eq!(copies.ask(0, now), again());
+        copies.keep(ephemeral(MAX_COPIES), sent(1), now);
+        assert_eq!(copies.copies.lock().len(), MAX_COPIES);
+        assert_eq!(copies.ask(0, now), Answer::NotHeld);
+        assert_eq!(copies.ask(1, now), again());
+
+        let later = now + PATIENCE;
+        copies.keep(ephemeral(0), sent(1), later);
+        assert_eq!(copies.copies.lock().len(), 1, "the silent ones are gone");
     }
 
     #[test]
-    fn a_msg2_is_forgotten_after_its_lifetime_and_the_map_is_bounded() {
-        let copies = Msg2Copies::default();
-        let now = Instant::now();
-        for i in 0..MAX_COPIES + 1 {
-            copies.keep(ephemeral(i), sent(i as u64), now);
-        }
-        assert_eq!(copies.copies.lock().len(), MAX_COPIES);
-        assert!(copies.take_resend(&ephemeral(MAX_COPIES), now).is_none());
-
-        let later = now + COPY_LIFETIME;
-        assert!(
-            copies.take_resend(&ephemeral(0), later).is_none(),
-            "too old"
-        );
-        copies.keep(ephemeral(MAX_COPIES), sent(1), later);
-        assert_eq!(copies.copies.lock().len(), 1, "the old ones made room");
-        assert!(copies.take_resend(&ephemeral(MAX_COPIES), later).is_some());
+    fn patience_follows_this_nodes_own_settings() {
+        let s = Duration::from_secs;
+        assert_eq!(patience(3, s(5), s(1)), Duration::from_millis(15_300));
+        assert_eq!(patience(3, s(5), s(30)), s(30));
+        assert_eq!(patience(0, s(5), s(1)), s(5), "one attempt at least");
+        assert_eq!(patience(usize::MAX, Duration::MAX, s(1)), Duration::MAX);
     }
 }

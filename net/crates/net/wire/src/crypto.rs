@@ -1109,6 +1109,12 @@ impl PacketCipher {
         w.commit(received)
     }
 
+    /// Whether any packet has been admitted. The far end then holds this
+    /// session's keys.
+    pub fn has_admitted_any(&self) -> bool {
+        self.rx_window.lock().rx_counter > 0
+    }
+
     /// Whether `received` is older than the replay window reaches back. Such a
     /// packet is refused whether or not it was seen before: so many others
     /// overtook it, or it is a replay.

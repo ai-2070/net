@@ -559,36 +559,107 @@ async fn a_wrong_psk_initiator_is_reported_as_a_decrypt_failure_not_a_bare_timeo
     );
 }
 
+/// The handshake datagram that `target` gets, or the one it sends.
+#[derive(Clone, Copy, PartialEq)]
+enum Message {
+    Msg1,
+    Msg2,
+}
+
+/// A link to `target`, and the handshake datagrams it saw, lost ones too.
+struct Link {
+    /// Where the initiator finds `target`.
+    seen: SocketAddr,
+    target: SocketAddr,
+    faces_target: Arc<tokio::net::UdpSocket>,
+    msg1: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    msg2: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Link {
+    fn msg2_count(&self) -> usize {
+        self.msg2.lock().unwrap().len()
+    }
+
+    /// Send the first `msg1` to `target` once more, as anyone could who saw
+    /// it. Returns how many `msg2` came back.
+    async fn replay_msg1(&self) -> usize {
+        // Longer than two copies of one msg2 are kept apart.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = self.msg2_count();
+        let msg1 = self.msg1.lock().unwrap()[0].clone();
+        self.faces_target.send_to(&msg1, self.target).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.msg2_count() - before
+    }
+}
+
 /// A link to `target` that loses the first `msg1` and the first `msg2`.
 /// Returns where the initiator finds `target`.
 async fn link_that_loses_each_first_handshake(
     initiator: SocketAddr,
     target: SocketAddr,
 ) -> SocketAddr {
+    let link = link_that_loses(initiator, target, |_, earlier| earlier == 0);
+    link.await.seen
+}
+
+/// A link to `target`. `loses` says whether it loses a handshake datagram,
+/// by what it is and how many of those came before it.
+async fn link_that_loses(
+    initiator: SocketAddr,
+    target: SocketAddr,
+    loses: impl Fn(Message, usize) -> bool + Clone + Send + 'static,
+) -> Link {
     let bind = async || Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let (faces_initiator, faces_target) = (bind().await, bind().await);
-    let seen = faces_initiator.local_addr().unwrap();
-    for (from, to, dest) in [
-        (faces_initiator.clone(), faces_target.clone(), target),
-        (faces_target, faces_initiator, initiator),
+    let link = Link {
+        seen: faces_initiator.local_addr().unwrap(),
+        target,
+        faces_target: faces_target.clone(),
+        msg1: Arc::default(),
+        msg2: Arc::default(),
+    };
+    for (from, to, dest, message, log) in [
+        (
+            faces_initiator.clone(),
+            faces_target.clone(),
+            target,
+            Message::Msg1,
+            link.msg1.clone(),
+        ),
+        (
+            faces_target,
+            faces_initiator,
+            initiator,
+            Message::Msg2,
+            link.msg2.clone(),
+        ),
     ] {
+        let loses = loses.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65_536];
-            let mut lost = false;
             loop {
                 let Ok((n, _)) = from.recv_from(&mut buf).await else {
                     continue;
                 };
                 let handshake =
                     NetHeader::from_bytes(&buf[..n]).is_some_and(|h| h.flags.is_handshake());
-                if handshake && !std::mem::replace(&mut lost, true) {
-                    continue;
+                if handshake {
+                    let earlier = {
+                        let mut log = log.lock().unwrap();
+                        log.push(buf[..n].to_vec());
+                        log.len() - 1
+                    };
+                    if loses(message, earlier) {
+                        continue;
+                    }
                 }
                 let _ = to.send_to(&buf[..n], dest).await;
             }
         });
     }
-    seen
+    link
 }
 
 /// One long attempt, so that only resending within it can connect in time.
@@ -619,6 +690,63 @@ async fn a_started_responder_says_a_lost_msg2_again() {
     accepting.await.unwrap();
     b.start();
     assert_session_is_real(&a, &b).await;
+}
+
+/// A peer may be set to dial for longer than the responder would itself. As
+/// long as it asks, it is answered: the link is down for longer than the
+/// responder waits for a silent peer. Both before `start()` and after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_dials_for_longer_than_the_responder_would_is_answered() {
+    /// How long the responder keeps a `msg2` that nobody asks for. More than
+    /// the second between two copies of a `msg1`.
+    const PATIENCE: Duration = Duration::from_millis(1_500);
+    const DOWN: Duration = Duration::from_secs(3);
+    let answered = async |seed: u8, start: bool| {
+        let short = test_config()
+            .with_handshake(1, Duration::from_secs(1))
+            .with_session_timeout(PATIENCE);
+        let a = build_node_with_config([seed; 32], short).await;
+        let b = build_node_with_config([seed + 1; 32], one_long_attempt()).await;
+        let up_at = Instant::now() + DOWN;
+        let loses = move |message, _| message == Message::Msg2 && Instant::now() < up_at;
+        let link = link_that_loses(b.local_addr(), a.local_addr(), loses).await;
+        let accepting = {
+            let (a, b_id) = (a.clone(), b.node_id());
+            tokio::spawn(async move {
+                a.accept(b_id).await.expect("accept");
+                if start {
+                    a.start();
+                }
+            })
+        };
+        b.connect(link.seen, a.public_key(), a.node_id())
+            .await
+            .expect("the responder still holds the session, and says so");
+        assert!(Instant::now() > up_at);
+        accepting.await.unwrap();
+        assert_session_is_real(&a, &b).await;
+    };
+    tokio::join!(answered(0xD1, false), answered(0xD3, true));
+}
+
+/// Once the peer has used the session it has the `msg2`, and nobody who
+/// repeats its `msg1` gets another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_msg2_is_not_said_again_to_a_peer_that_used_the_session() {
+    let a = build_node([0xD5; 32]).await;
+    let b = build_node([0xD6; 32]).await;
+    let link = link_that_loses(b.local_addr(), a.local_addr(), |_, _| false).await;
+    let accepting = {
+        let (a, b_id) = (a.clone(), b.node_id());
+        tokio::spawn(async move { a.accept(b_id).await })
+    };
+    b.connect(link.seen, a.public_key(), a.node_id())
+        .await
+        .expect("connect");
+    accepting.await.unwrap().expect("accept");
+    assert_eq!(link.replay_msg1().await, 1, "b may not have heard it");
+    assert_session_is_real(&a, &b).await;
+    assert_eq!(link.replay_msg1().await, 0, "b has shown that it did");
 }
 
 /// The same while the responder waits for its next peer and has not started.

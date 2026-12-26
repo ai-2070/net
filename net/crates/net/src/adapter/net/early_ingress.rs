@@ -14,10 +14,11 @@
 //! - **One reader.** The task reads and sets aside under one lock, and a
 //!   later reader first retires it under the same lock. Nothing is lost
 //!   between the two, and nothing arrives out of order.
-//! - **Bounded.** The task ends when no kept msg2 can be said again, which is
-//!   at most the lifetime of the newest. It also ends when it has set aside
-//!   as much as the socket's own receive buffer holds. The rest then waits in
-//!   the socket, as it did before this task existed.
+//! - **Bounded.** The task ends when no kept msg2 may be asked for any more:
+//!   the peers that lack one have been silent for the node's
+//!   [`patience`](super::msg2_copies::patience). It also ends when it has set
+//!   aside as much as the socket's own receive buffer holds. The rest then
+//!   waits in the socket, as it did before this task existed.
 //! - **Nothing outlives the node.** The task holds only [`EarlyIngress`]. What
 //!   it reads with, the socket included, belongs to the lock's state and is
 //!   dropped there when the task is retired.
@@ -30,12 +31,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::Duration;
 
 use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
+use tokio::time::Instant;
 
 use super::super::protocol::MAX_PACKET_SIZE;
 use super::super::transport::{ParsedPacket, PeerAddr, PeerSink};
@@ -130,9 +132,9 @@ impl EarlyIngress {
             return;
         }
         let sources = sources();
-        let Some(until) = sources.copies.open_until(Instant::now()) else {
+        if sources.copies.open_for(Instant::now()).is_none() {
             return;
-        };
+        }
         // A caller's future can be dropped outside a runtime. Then nobody
         // reads until the next caller does.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -141,9 +143,7 @@ impl EarlyIngress {
         state.last_id += 1;
         let id = state.last_id;
         // It cannot read before the lock is released, with `watch` set.
-        let task = runtime
-            .spawn(Arc::clone(self).run(id, until))
-            .abort_handle();
+        let task = runtime.spawn(Arc::clone(self).run(id)).abort_handle();
         state.watch = Some(Watch {
             id,
             sources,
@@ -183,14 +183,28 @@ impl EarlyIngress {
         Some(datagram)
     }
 
-    async fn run(self: Arc<Self>, id: u64, until: Instant) {
-        let expiry = tokio::time::sleep_until(until.into());
+    /// How long the task still has a msg2 to repeat, if nobody asks before.
+    fn open_for(&self, id: u64) -> Option<Duration> {
+        let state = self.state.lock();
+        let watch = state.watch.as_ref().filter(|w| w.id == id)?;
+        watch.sources.copies.open_for(Instant::now())
+    }
+
+    async fn run(self: Arc<Self>, id: u64) {
+        // Looked at again at least once a day, so that no setting can
+        // overflow the clock.
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let expiry = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(expiry);
         std::future::poll_fn(|cx| {
             // First, so that a flood cannot use up the task's budget before
             // the timer is looked at.
-            if expiry.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(());
+            while expiry.as_mut().poll(cx).is_ready() {
+                // Each copy of a msg1 moves the end.
+                let Some(left) = self.open_for(id) else {
+                    return Poll::Ready(());
+                };
+                expiry.as_mut().reset(Instant::now() + left.min(DAY));
             }
             self.poll_read(id, cx)
         })
@@ -234,12 +248,10 @@ impl EarlyIngress {
             let data = Bytes::copy_from_slice(buf.filled());
             let repeated = ParsedPacket::parse(data.clone(), PeerAddr::Udp(source))
                 .filter(|p| p.header.flags.is_handshake())
-                .is_some_and(|p| MeshNode::repeat_msg2(&p.payload, copies, peers, sink));
+                .is_some_and(|p| MeshNode::repeat_msg2(&p, copies, peers, sink));
             if !repeated {
                 *held += cost(&data);
                 set_aside.push_back((data, source));
-            } else if copies.open_until(Instant::now()).is_none() {
-                break;
             }
         }
         Poll::Ready(())
@@ -248,11 +260,11 @@ impl EarlyIngress {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use super::super::msg2_copies::Resend;
+    use super::super::msg2_copies::{Resend, SessionState};
     use super::super::NetSocket;
     use super::*;
+
+    const PATIENCE: Duration = Duration::from_secs(10);
 
     /// A node's socket, and an `EarlyIngress` with one msg2 to repeat.
     struct Fixture {
@@ -265,12 +277,13 @@ mod tests {
     impl Fixture {
         async fn new() -> Self {
             let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-            let copies = Arc::new(Msg2Copies::default());
+            let copies = Arc::new(Msg2Copies::new(PATIENCE));
             let sent = Resend {
                 peer_node_id: 1,
                 session_id: 1,
                 datagram: Bytes::from_static(b"msg2"),
                 next_hop: PeerAddr::Udp(any),
+                asked_from: None,
             };
             copies.keep([1; 32], sent, Instant::now());
             Self {
@@ -378,20 +391,27 @@ mod tests {
         assert!(!f.watching(), "closed for good");
     }
 
-    /// No task without a msg2 to repeat, and none after its lifetime.
+    /// No task without a msg2 to repeat, and none once nobody asks for it. A
+    /// copy of the msg1 moves that end.
     #[tokio::test(start_paused = true)]
     async fn the_task_lives_only_as_long_as_a_msg2_can_be_repeated() {
         let f = Fixture::new().await;
         let held_elsewhere = Arc::strong_count(&f.socket);
         f.read_once(usize::MAX);
         assert!(f.watching());
-        let lifetime = f.copies.open_until(Instant::now()).unwrap() - Instant::now();
-        tokio::time::sleep(lifetime + Duration::from_secs(1)).await;
+        tokio::time::sleep(PATIENCE / 2).await;
+        let from = PeerAddr::Udp(f.from.local_addr().unwrap());
+        let unconfirmed = |_, _| SessionState::Unconfirmed;
+        f.copies
+            .asked_again(&[1; 32], from, Instant::now(), unconfirmed);
+        tokio::time::sleep(PATIENCE - Duration::from_secs(1)).await;
+        assert!(f.watching(), "asked for half way");
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!f.watching());
         assert_eq!(Arc::strong_count(&f.socket), held_elsewhere);
 
         let nothing_sent = Fixture {
-            copies: Arc::default(),
+            copies: Arc::new(Msg2Copies::new(PATIENCE)),
             ..Fixture::new().await
         };
         nothing_sent.read_once(usize::MAX);
