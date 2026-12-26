@@ -2451,13 +2451,8 @@ mod tests {
     /// re-emitting the row under a legacy frame.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_authority_rotation_renews_and_a_foreign_owner_refuses() {
-        // A THIRTY-SECOND horizon, deliberately. The damper's minimum gap is
-        // `min(SENSING_UPSTREAM_MIN_GAP, ttl/2)` = 100 ms here, so a live
-        // refresh still has to step outside it for the emission control to
-        // mean anything — but the node's own worker is not due for 15 s, so it
-        // cannot renew first and leave this call's direct refresh legitimately
-        // damped. Exact-head CI failed on precisely that race (a 200 ms horizon
-        // armed the worker at 100 ms, inside the test's own sleeps).
+        // The damper's minimum gap is 100 ms here, so a live refresh has to
+        // step outside it for the emission control to mean anything.
         let node = demand_node("refresh-authority", Duration::from_secs(30)).await;
         let family = OrgSensingFamily::mint(&node).expect("mint");
         let provider = node.node_id().wrapping_add(1);
@@ -2471,13 +2466,15 @@ mod tests {
         let demand = family.reconcile(TAG, &[provider]).expect("retain");
         let key = lease_key_for(&node, provider);
         let installation = node.sensing_refresh_installation(&key).expect("installed");
+        // Nobody answers, so the node's own worker would ask again after a
+        // second. Every frame counted below is to be one this test caused.
+        node.close_sensing_refresh_for_test().await;
         assert!(demand.authority_is_current(), "precondition");
         assert_eq!(
             emissions.load(AtomicOrdering::SeqCst),
             1,
             "the retention itself must author exactly one organization frame"
         );
-        let armed = node.sensing_refresh_arm_for_test(&key).expect("armed");
 
         // (a) REPLACE the live authority with a same-organization rotation.
         node.install_node_authority(adopt(&node, &org(), "refresh-authority-rotated"))
@@ -2497,12 +2494,6 @@ mod tests {
             emissions.load(AtomicOrdering::SeqCst),
             2,
             "and it must author exactly one more frame"
-        );
-        assert_eq!(
-            node.sensing_refresh_arm_for_test(&key),
-            Some(armed),
-            "precondition for the counts above: the node's own worker never fired \
-             during this test, so every emission is one this test caused"
         );
         // (b) A FOREIGN owner organization. Reachable only by relinquishing
         // first — the one-owner rule refuses a direct cross-org install.

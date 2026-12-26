@@ -1267,8 +1267,9 @@ async fn a_chain_that_published_once_is_still_gated_on_every_publish() {
     node.registry.insert(roots(entity.clone()));
     assert!(publishes().await);
 
-    // It expires.
-    node.mesh.set_publish_chain(&name, issue(1));
+    // It expires. Lifetimes end on a whole second, so one of 1 s could be over
+    // at once.
+    node.mesh.set_publish_chain(&name, issue(2));
     assert!(publishes().await);
     tokio::time::sleep(Duration::from_millis(2_100)).await;
     assert!(!publishes().await, "an expired chain must refuse");
