@@ -35,6 +35,9 @@ crate-type = ["cdylib", "rlib"]
 # — is a reviewer's file landed VERBATIM, so a crate-level doc
 # comment cannot be added to it without editing her probe file.
 missing_docs = "warn"
+# `verus_only`: the contracts in `org/replay.rs` and `org/window.rs`, which only Verus sees
+# (`../proofs/replay-guard/README.md`).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
 
 [features]
 default = ["precomputed-tables"]

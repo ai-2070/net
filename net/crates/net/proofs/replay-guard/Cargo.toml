@@ -1,0 +1,23 @@
+[package]
+name = "net-mesh-replay-guard-proof"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+blake2 = "0.11"
+ed25519-dalek = { version = "3", default-features = false, features = ["rand_core", "zeroize"] }
+getrandom = "0.4"
+hex = "0.4"
+parking_lot = "0.13"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+vstd = "=0.0.0-2026-12-20-0236"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(nocap_canary)", "cfg(nocap_run, values(any()))"] }
