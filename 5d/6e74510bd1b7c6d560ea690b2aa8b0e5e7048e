@@ -1,0 +1,26 @@
+net/crates/net/src/adapter/net/mesh_rpc_large_response_tests.rs
+  s_77756dea984ca7::t_55ae2058900156 5-6,1012-1027,1034,1123-1125,1127,1131,1140-1148,1181-1298,1301
+  s_77756dea984ca7::t_5b8ba88a26fa87 1299-1300
+net/crates/net/src/adapter/net/mesh_rpc.rs
+  s_77756dea984ca7::t_46390954dc30f7 980,983
+  s_77756dea984ca7::t_735853a9396573 724,1007-1008,1025-1029,1107-1123,1141,1143-1144,1271,1274-1275,1919,1943,2047,2074,2095,2204,2368,2389,2507,2542,2559,6976,7564,8087,8739
+  s_77756dea984ca7::t_53399ca3cc2cde 6673-6674,7065
+net/crates/net/src/adapter/net/cortex/rpc_fragments.rs
+  s_77756dea984ca7::t_735853a9396573 17,63-70,95-96,98-114,136,260,266,278-282,427
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5d6e74510bd1b7c6d560ea690b2aa8b0e5e7048e",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
