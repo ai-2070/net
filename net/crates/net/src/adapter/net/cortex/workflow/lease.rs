@@ -24,7 +24,15 @@ use crate::adapter::net::identity::EntityKeypair;
 
 use super::types::TaskId;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+// The contracts below, `cfg_attr(verus_only, ..)`, are for Verus alone: no
+// other build sees them. See `proofs/reservation/README.md` of this crate.
+#[cfg(verus_only)]
+include!("../../../../../proofs/reservation/src/lease.rs");
+
 /// Outcome of [`TaskLease::acquire`].
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskLeaseOutcome {
     /// We now hold the lease — it was free, its previous deadline had
@@ -37,6 +45,7 @@ pub enum TaskLeaseOutcome {
 
 /// Error from a lease op: signing/encoding or a fold-runtime apply
 /// failure (distinct from a clean [`TaskLeaseOutcome::Contended`]).
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug)]
 pub enum TaskLeaseError {
     /// Signing / encoding the reservation announcement failed.
@@ -56,13 +65,17 @@ impl std::fmt::Display for TaskLeaseError {
 
 impl std::error::Error for TaskLeaseError {}
 
+#[cfg_attr(verus_only, verus_verify)]
 impl From<WireError> for TaskLeaseError {
+    #[cfg_attr(verus_only, verus_spec())]
     fn from(e: WireError) -> Self {
         TaskLeaseError::Sign(e)
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl From<FoldError> for TaskLeaseError {
+    #[cfg_attr(verus_only, verus_spec())]
     fn from(e: FoldError) -> Self {
         TaskLeaseError::Apply(e)
     }
@@ -71,6 +84,7 @@ impl From<FoldError> for TaskLeaseError {
 /// A task-lease holder bound to a reservation fold + identity. The
 /// task id is used directly as the
 /// [`ResourceId`](crate::adapter::net::behavior::fold::ResourceId).
+#[cfg_attr(verus_only, verus_verify)]
 pub struct TaskLease<'a> {
     reservations: &'a Fold<ReservationFold>,
     keypair: &'a EntityKeypair,
@@ -78,11 +92,15 @@ pub struct TaskLease<'a> {
     generation: u64,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl<'a> TaskLease<'a> {
     /// Bind a lease actor to a reservation fold. Generation starts at
     /// 1 (the fold treats a first announcement as the baseline, then
     /// requires strict-monotonic growth — so renew/release stay
     /// anti-reorder-correct).
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r.fold() == *reservations, r.node() == node_id, r.next_generation() == 1,
+    ))]
     pub fn new(
         reservations: &'a Fold<ReservationFold>,
         keypair: &'a EntityKeypair,
@@ -97,6 +115,7 @@ impl<'a> TaskLease<'a> {
     }
 
     /// This actor's node id.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.node()))]
     pub fn node_id(&self) -> NodeId {
         self.node_id
     }
@@ -106,6 +125,13 @@ impl<'a> TaskLease<'a> {
     /// it after the CAS; [`TaskLeaseOutcome::Contended`] if a live
     /// foreign lease refused us. Renewing (re-acquiring our own live
     /// lease) returns `Acquired`.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires old(self).next_generation() < u64::MAX,
+        ensures final(self).went_on(*old(self)),
+            r matches Ok(outcome) ==> exists|taken: ApplyOutcome|
+                #[trigger] old(self).offered(lease(task, old(self).node(), old(self).next_generation(), until_unix_us), taken)
+                && (outcome is Acquired <==> !(taken is Rejected)),
+    ))]
     pub fn acquire(
         &mut self,
         task: TaskId,
@@ -127,6 +153,13 @@ impl<'a> TaskLease<'a> {
     /// Release the lease for `task`. Returns `true` if we were the
     /// holder and freed it; `false` if the fold refused (we weren't
     /// the holder — a foreign release is rejected).
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires old(self).next_generation() < u64::MAX,
+        ensures final(self).went_on(*old(self)),
+            r matches Ok(freed) ==> exists|taken: ApplyOutcome|
+                #[trigger] old(self).offered(freeing(task, old(self).node(), old(self).next_generation()), taken)
+                && (freed <==> !(taken is Rejected)),
+    ))]
     pub fn release(&mut self, task: TaskId) -> Result<bool, TaskLeaseError> {
         let outcome = self.apply(task, ReservationState::Free)?;
         Ok(matches!(
@@ -137,6 +170,7 @@ impl<'a> TaskLease<'a> {
 
     /// The node currently holding `task`'s lease, if any (a `Reserved`
     /// holder). `None` if free / unheld.
+    #[cfg_attr(verus_only, verifier::external)]
     pub fn current_holder(&self, task: TaskId) -> Option<NodeId> {
         self.reservations
             .query(ReservationQuery::State(task))
@@ -144,6 +178,13 @@ impl<'a> TaskLease<'a> {
             .and_then(|(_, state)| state.holder())
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires old(self).next_generation() < u64::MAX,
+        ensures final(self).went_on(*old(self)),
+            r matches Ok(taken) ==> old(self).offered(Claim {
+                publisher: old(self).node(), generation: old(self).next_generation(), about: ReservationAnnouncement { resource_id: task, state },
+            }, taken),
+    ))]
     fn apply(
         &mut self,
         task: TaskId,

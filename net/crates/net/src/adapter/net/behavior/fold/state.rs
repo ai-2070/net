@@ -131,6 +131,7 @@ pub type NodeIdSet = HashSet<NodeId, BuildU64Hasher>;
 /// `K::Payload` is owned, not borrowed — folds are eventually
 /// consistent state caches, not view layers over a foreign
 /// authority.
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 #[derive(Debug, Clone)]
 pub struct FoldEntry<K: FoldKind> {
     /// Domain-specific payload accepted at this key.
@@ -654,6 +655,7 @@ impl<K: FoldKind> Default for FoldState<K> {
 /// side (the apply path passes `&SignedAnnouncement` into
 /// `merge`); this enum is the *decision* shape, so it doesn't
 /// embed the payload again — the runtime already has it.
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeAction {
     /// No existing entry at this key. Runtime inserts the
@@ -847,6 +849,7 @@ impl<K: FoldKind> FoldIndex<K> for NoIndex {
 /// [`MergeAction`] but carries the entry that produced the
 /// audit event (if any) so the runtime can hand it to
 /// [`FoldKind::audit_event`] without re-locking.
+#[cfg_attr(verus_only, vstd::prelude::verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOutcome {
     /// New entry was created at the key.

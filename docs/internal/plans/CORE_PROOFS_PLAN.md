@@ -19,6 +19,9 @@ about rules in `net-mesh` where a mistake lets somebody in who should not get in
 1. **Permission tokens**, `proofs/token`, 2026-12-26. A chain that the verifier accepts allows no more
    than its root, whoever made it. 9 theorems, 38 broken versions. Old and new code agreed on 40,000
    random chains.
+2. **Reservations and the task lease**, `proofs/reservation`, 2026-12-26. Entries change only as the
+   documented table allows, nobody takes a resource from its holder before the deadline, and what a lease
+   guarantees. 10 theorems, 32 broken versions. Old and new code agreed on 3,000,000 random inputs.
 
 ## Risks
 
