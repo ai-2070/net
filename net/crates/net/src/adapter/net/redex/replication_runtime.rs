@@ -37,7 +37,7 @@
 //! `ReplicationDispatcher`) lands in a separate slice — this
 //! commit covers the runtime task itself + the trait.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -778,6 +778,9 @@ struct RuntimeState {
     /// Set for a tick that ran late: it may not take the leader's silence
     /// for a failure ([`judge_silence`]).
     hold_election: AtomicBool,
+    /// Elections in a row that this node left to a peer with more
+    /// ([`leave_it_to_a_peer`]).
+    conceded: AtomicU32,
     /// What this channel shares with the others of its node.
     limits: Arc<NodeLimits>,
 }
@@ -1069,6 +1072,7 @@ pub(super) fn spawn_limited_replication_runtime(
         pull: Arc::new(Mutex::new(None)),
         quiet: Default::default(),
         hold_election: AtomicBool::new(false),
+        conceded: AtomicU32::new(0),
         limits,
         placement: inputs.replica_resolver.as_ref().map(|_| PlacementState {
             set: Mutex::new(inputs.replica_set.clone()),
@@ -1496,6 +1500,18 @@ fn pinned_leader_outcome(
     })
 }
 
+/// Elections in a row a node with no events leaves to a peer that has some.
+const MAX_CONCESSIONS: u32 = 3;
+
+/// Whether a node that holds nothing lets a healthy peer that holds events win
+/// this election. Every node ranks itself first, so without this the first one
+/// to notice that the leader is gone would lead, and the others would follow
+/// it into an empty log. The peer elects itself a moment later; one that does
+/// not, [`MAX_CONCESSIONS`] times in a row, is not waited for any longer.
+fn leave_it_to_a_peer(conceded: &AtomicU32) -> bool {
+    conceded.fetch_add(1, AtomicOrdering::AcqRel) < MAX_CONCESSIONS
+}
+
 fn clear_leader_belief_and_tokens(
     tracker: &Arc<Mutex<HeartbeatTracker>>,
     outstanding: &Arc<Mutex<OutstandingRequests>>,
@@ -1536,6 +1552,7 @@ async fn on_tick(
         pull,
         quiet,
         hold_election,
+        conceded,
         limits: _,
     } = state;
     let hold_election = hold_election.swap(false, AtomicOrdering::AcqRel);
@@ -1580,6 +1597,14 @@ async fn on_tick(
             react_to_disk_failure(inputs, coordinator, state, &detail, leader).await;
             Some(durable)
         }
+    };
+    // A replica that skipped to where its leader's log begins holds nothing
+    // until the first event lands. Claiming that position would let it outrank
+    // a replica that still has the events below it.
+    let floor = if inputs.file.awaits_first_event() {
+        Some(0)
+    } else {
+        floor
     };
     // Bump the coordinator's cached tail at every tick so the next
     // transition's announce_chain advertises the real tip. The
@@ -1767,20 +1792,39 @@ async fn on_tick(
             // Include self explicitly so the election filter
             // doesn't accidentally exclude us.
             let is_healthy = |peer| peer == inputs.self_node_id || healthy.contains(&peer);
-            let elect = pinned_leader_outcome(
-                inputs.self_node_id,
-                &replica_set,
-                inputs.leader_pinned,
-                is_healthy,
-            )
-            .or_else(|| {
-                election_outcome(
+            let own_tail = floor.map_or(tail_seq, |f| tail_seq.min(f));
+            let reported = |node| {
+                if node == inputs.self_node_id {
+                    return own_tail;
+                }
+                tracker.lock().peer_state(node).map_or(0, |p| p.tail_seq)
+            };
+            let somebody_has_events = replica_set
+                .iter()
+                .any(|&node| is_healthy(node) && reported(node) > 0);
+            let holds_nothing = |node| somebody_has_events && reported(node) == 0;
+            let elect = if holds_nothing(inputs.self_node_id) && leave_it_to_a_peer(conceded) {
+                Some(super::replication_step::PendingTransition {
+                    target: ReplicaRole::Replica,
+                    signal: super::replication_state::TransitionSignal::ElectionLost,
+                })
+            } else {
+                // Nor is a pinned leader followed into an empty log.
+                pinned_leader_outcome(
                     inputs.self_node_id,
                     &replica_set,
-                    inputs.rtt_lookup.as_ref(),
-                    is_healthy,
+                    inputs.leader_pinned,
+                    |node| is_healthy(node) && !holds_nothing(node),
                 )
-            });
+                .or_else(|| {
+                    election_outcome(
+                        inputs.self_node_id,
+                        &replica_set,
+                        inputs.rtt_lookup.as_ref(),
+                        is_healthy,
+                    )
+                })
+            };
             if let Some(pt) = elect {
                 match coordinator.transition_to(pt.target, pt.signal).await {
                     Ok(_) => {
@@ -1967,6 +2011,7 @@ async fn on_inbound(
         pull,
         quiet: _,
         hold_election: _,
+        conceded: _,
         limits,
     } = state;
     // Peer-auth gate. Every inbound replication message must come
@@ -2032,6 +2077,9 @@ async fn on_inbound(
                 );
                 t.record_features(from, msg.features);
             }
+            if msg.role == ReplicaRole::Leader {
+                state.conceded.store(0, AtomicOrdering::Release);
+            }
             // Dual-leader convergence. A symmetric-RTT election or
             // a partition heal can leave two peers both believing
             // they are Leader for the same channel. Without
@@ -2050,7 +2098,13 @@ async fn on_inbound(
                 && coordinator.role() == ReplicaRole::Leader
                 && from != inputs.self_node_id
             {
-                let local_tail = (inputs.tail_provider)();
+                // As it is reported: a file that awaits its first event
+                // yields to one with events.
+                let local_tail = if inputs.file.awaits_first_event() {
+                    0
+                } else {
+                    (inputs.tail_provider)()
+                };
                 let peer_tail = msg.tail_seq;
                 let local_wins = local_tail > peer_tail
                     || (local_tail == peer_tail && inputs.self_node_id < from);
@@ -2411,7 +2465,11 @@ async fn on_inbound(
                     } else {
                         msg.since_seq.saturating_add(1)
                     };
-                    match inputs.file.skip_to(target) {
+                    // Skipped to where the leader began, and no event has
+                    // landed since: the leader has trimmed that too.
+                    let again = inputs.file.awaits_first_event();
+                    match skip_ahead(inputs, coordinator, target).await {
+                        Ok(()) if again => lost_the_race(coordinator, state, from, target),
                         Ok(()) => tracing::warn!(
                             from = from,
                             since_seq = msg.since_seq,
@@ -2429,7 +2487,7 @@ async fn on_inbound(
                         detail = %msg.detail,
                         "replication: NACK Diverged — the local log disagrees with the leader's below since_seq; nothing appended"
                     );
-                    quarantine_diverged(inputs, coordinator, state, from, msg.since_seq).await;
+                    on_divergence(inputs, coordinator, state, from, msg.since_seq).await;
                 }
                 SyncNackError::Backpressure => {
                     tracing::trace!(
@@ -2513,6 +2571,9 @@ async fn apply_chunk(
     // (tail advanced). Drives the R-28 catchup-backoff
     // accounting below.
     let pre_apply_tail = inputs.file.next_seq();
+    // Until its first event is durable a file that skipped holds nothing, so
+    // nothing may be claimed, not even where it starts.
+    let first_event = inputs.file.awaits_first_event();
     // PERF_AUDIT §5.5 — offload the blocking append_batch +
     // fsync to the blocking pool so the per-channel select
     // loop stays responsive to heartbeats / other inbound
@@ -2539,7 +2600,7 @@ async fn apply_chunk(
                 inputs,
                 coordinator,
                 floor,
-                appended.then_some(msg.first_seq),
+                appended.then_some(if first_event { 0 } else { msg.first_seq }),
                 new_tail,
             );
             // R-28 catchup-backoff accounting. If the
@@ -2615,7 +2676,7 @@ async fn apply_chunk(
                 below_seq = below_seq,
                 "replication: the leader's chain digest differs from the local log's; nothing appended"
             );
-            quarantine_diverged(inputs, coordinator, state, from, below_seq).await;
+            on_divergence(inputs, coordinator, state, from, below_seq).await;
         }
         Err(super::replication_catchup::ApplyError::GapBeforeChunk {
             first_seq,
@@ -2627,10 +2688,10 @@ async fn apply_chunk(
             // strictly above local_next. Skip the local
             // sequence forward to first_seq and retry the
             // apply (the chunk's events line up with the
-            // new tail). A persistent file refuses the skip,
-            // and the replica stays where it is.
+            // new tail). A persistent file that holds events
+            // refuses the skip, and the replica stays where it is.
             coordinator.metrics().incr_skip_ahead();
-            match inputs.file.skip_to(first_seq) {
+            match skip_ahead(inputs, coordinator, first_seq).await {
                 Ok(()) => {
                     // R-13: `first_seq > local_next` is the
                     // `GapBeforeChunk` invariant; use
@@ -2672,7 +2733,8 @@ async fn apply_chunk(
                     .await;
                     match retry_outcome {
                         Ok(new_tail) => {
-                            let from_seq = (new_tail > first_seq).then_some(first_seq);
+                            // Nothing is claimed until this is durable.
+                            let from_seq = (new_tail > first_seq).then_some(0);
                             note_applied(inputs, coordinator, floor, from_seq, new_tail);
                             tracing::trace!(
                                 from = from,
@@ -2715,6 +2777,81 @@ async fn apply_chunk(
             );
         }
     }
+}
+
+/// Run `work` on the local file, off this task: on a persistent file it writes
+/// and syncs.
+async fn on_file<T: Send + 'static>(
+    file: &RedexFile,
+    work: impl FnOnce(&RedexFile) -> Result<T, super::RedexError> + Send + 'static,
+) -> Result<T, super::RedexError> {
+    let file = file.clone();
+    tokio::task::spawn_blocking(move || work(&file))
+        .await
+        .unwrap_or_else(|e| Err(super::RedexError::Io(format!("file task: {e}"))))
+}
+
+/// Move the local file to `target`, the first event the leader still has.
+async fn skip_ahead(
+    inputs: &RuntimeInputs,
+    coordinator: &ReplicationCoordinator,
+    target: u64,
+) -> Result<(), super::RedexError> {
+    on_file(&inputs.file, move |file| file.skip_to(target)).await?;
+    if inputs.file.awaits_first_event() {
+        coordinator.restart_tail_seq();
+    }
+    Ok(())
+}
+
+/// The leader trimmed the event this replica skipped to before it arrived.
+/// The replica has moved on again, but a leader that trims faster than it
+/// serves would keep it at that for ever: count it, and ask less often.
+fn lost_the_race(
+    coordinator: &ReplicationCoordinator,
+    state: &RuntimeState,
+    leader: NodeId,
+    first_kept: u64,
+) {
+    coordinator.metrics().incr_behind_retention();
+    let now = tokio::time::Instant::now().into_std();
+    state.backoff.lock().record_empty(leader, now);
+    tracing::warn!(
+        leader = format!("{leader:#x}"),
+        first_kept,
+        "replication: the leader trims its log faster than this replica gets its first event"
+    );
+}
+
+/// `leader` says that the local log contradicts its own below `below_seq`. One
+/// that awaits its first event holds nothing that could: it skipped for
+/// another leader, which had more, or whose log was another. It starts over,
+/// and this leader says where. Any other log is quarantined.
+async fn on_divergence(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    state: &RuntimeState,
+    leader: NodeId,
+    below_seq: u64,
+) {
+    match on_file(&inputs.file, RedexFile::start_over).await {
+        Ok(false) => {
+            return quarantine_diverged(inputs, coordinator, state, leader, below_seq).await
+        }
+        Ok(true) => tracing::warn!(
+            leader = format!("{leader:#x}"),
+            below_seq,
+            "replication: this replica holds no event yet; starting over with its new leader"
+        ),
+        Err(error) => tracing::warn!(
+            leader = format!("{leader:#x}"),
+            below_seq,
+            %error,
+            "replication: this replica holds no event yet, and could not start over"
+        ),
+    }
+    let now = tokio::time::Instant::now().into_std();
+    state.backoff.lock().record_empty(leader, now);
 }
 
 /// The local file refused to skip to `first_kept`, the oldest event `leader`
@@ -3536,6 +3673,7 @@ mod tests {
             pull: Arc::new(Mutex::new(None)),
             quiet: Default::default(),
             hold_election: AtomicBool::new(false),
+            conceded: AtomicU32::new(0),
             limits: Arc::new(NodeLimits::new()),
         }
     }
@@ -4426,6 +4564,7 @@ mod tests {
                 pull: Arc::new(Mutex::new(None)),
                 quiet: Default::default(),
                 hold_election: AtomicBool::new(false),
+                conceded: AtomicU32::new(0),
                 limits: Arc::new(NodeLimits::new()),
             },
             event,
@@ -4472,6 +4611,7 @@ mod tests {
                     pull: Arc::new(Mutex::new(None)),
                     quiet: Default::default(),
                     hold_election: AtomicBool::new(false),
+                    conceded: AtomicU32::new(0),
                     limits: Arc::new(NodeLimits::new()),
                 },
                 event,
@@ -5412,6 +5552,7 @@ mod tests {
                 pull: Arc::new(Mutex::new(None)),
                 quiet: Default::default(),
                 hold_election: AtomicBool::new(false),
+                conceded: AtomicU32::new(0),
                 limits: Arc::new(NodeLimits::new()),
             },
             event,
@@ -5494,6 +5635,7 @@ mod tests {
                 pull: Arc::new(Mutex::new(None)),
                 quiet: Default::default(),
                 hold_election: AtomicBool::new(false),
+                conceded: AtomicU32::new(0),
                 limits: Arc::new(NodeLimits::new()),
             },
             event,
@@ -6794,6 +6936,247 @@ mod tests {
         assert!(replica_round(&replica, &leader, &coord, &state)
             .await
             .is_some());
+    }
+
+    // ── A replica that starts late (REPLICA_DURABLE_START_PLAN.md) ──
+
+    #[cfg(feature = "redex-disk")]
+    fn disk_file(dir: &tempfile::TempDir, config: super::super::RedexFileConfig) -> RedexFile {
+        super::super::Redex::new()
+            .with_persistent_dir(dir.path())
+            .open_file(
+                &ChannelName::new("test/runtime").unwrap(),
+                config.with_persistent(true),
+            )
+            .unwrap()
+    }
+
+    fn fresh_state() -> RuntimeState {
+        let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
+        build_state(tracker, build_budget())
+    }
+
+    /// One tick of the node `self_id` over `file`, whose leader has been
+    /// silent for too long, and whose peer 0x20 or 0x10 is alive with
+    /// `peer_tail`. Returns the role it ends in, and the tail it reported.
+    async fn leaderless_tick(
+        self_id: NodeId,
+        file: &RedexFile,
+        peer_tail: u64,
+        pinned: Option<NodeId>,
+        state: &RuntimeState,
+        coord: &ReplicationCoordinatorHandle,
+    ) -> (ReplicaRole, u64) {
+        let mut inputs = inputs_over(self_id, vec![0x10, 0x20], file.clone());
+        inputs.leader_pinned = pinned;
+        let now = tokio::time::Instant::now().into_std();
+        {
+            let mut tracker = state.tracker.lock();
+            let peer = 0x30 - self_id;
+            tracker.clear_believed_leader();
+            tracker.record_heartbeat(peer, ReplicaRole::Replica, peer_tail, now);
+            tracker.arm_leader_wait(now.checked_sub(Duration::from_secs(1)).unwrap());
+        }
+        let out = Arc::new(RecorderDispatcher::default());
+        let dispatcher = out.clone() as Arc<dyn ReplicationDispatcher>;
+        on_tick(&inputs, coord, &dispatcher, state).await;
+        let reported = out.heartbeats.lock()[0].1.tail_seq;
+        (coord.role(), reported)
+    }
+
+    type ReplicationCoordinatorHandle = Arc<ReplicationCoordinator>;
+
+    /// The leader dies before a replica that skipped to where its log began
+    /// got its first event. The replica that still has the events below wins,
+    /// whoever is pinned, and the other one starts over with it.
+    #[tokio::test]
+    async fn a_replica_that_holds_nothing_yields_to_one_with_events() {
+        let events: Vec<String> = (0..40).map(|i| format!("event-{i}")).collect();
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        for pinned in [None, Some(0x10)] {
+            let empty = heap_file("start/empty", &[]);
+            empty.skip_to(50).unwrap();
+            let full = heap_file("start/full", &events);
+
+            let (state, coord) = (fresh_state(), replica_coordinator().await);
+            let ended = leaderless_tick(0x10, &empty, 40, pinned, &state, &coord).await;
+            assert_eq!(ended, (ReplicaRole::Replica, 0));
+            let (other_state, other) = (fresh_state(), replica_coordinator().await);
+            let ended = leaderless_tick(0x20, &full, 0, pinned, &other_state, &other).await;
+            assert_eq!(ended, (ReplicaRole::Leader, 40));
+
+            // Position 50 is past the new leader's tail: not a divergence, as
+            // nothing was ever held there.
+            let round = || replica_round(&empty, &full, &coord, &state);
+            let (request, nack) = round().await.unwrap();
+            assert_eq!(request.since_seq, 50);
+            assert_eq!(nack.unwrap().error_code, SyncNackError::Diverged);
+            assert_eq!(coord.divergence(), None);
+            assert_eq!(empty.next_seq(), 0);
+            round().await.unwrap();
+            assert_eq!(empty.len_and_next_seq(), (40, 40));
+        }
+    }
+
+    /// A peer that never takes the lead is not waited for without end.
+    #[tokio::test]
+    async fn a_replica_that_holds_nothing_leads_if_nobody_else_does() {
+        let empty = heap_file("start/alone", &[]);
+        empty.skip_to(50).unwrap();
+        let (state, coord) = (fresh_state(), replica_coordinator().await);
+        for _ in 0..MAX_CONCESSIONS {
+            let ended = leaderless_tick(0x10, &empty, 40, None, &state, &coord).await;
+            assert_eq!(ended.0, ReplicaRole::Replica);
+        }
+        let ended = leaderless_tick(0x10, &empty, 40, None, &state, &coord).await;
+        assert_eq!(ended, (ReplicaRole::Leader, 0));
+    }
+
+    /// Two that hold nothing: one of them has to lead.
+    #[tokio::test]
+    async fn an_election_among_empty_replicas_has_a_winner() {
+        let empty = heap_file("start/both", &[]);
+        empty.skip_to(50).unwrap();
+        let (state, coord) = (fresh_state(), replica_coordinator().await);
+        let ended = leaderless_tick(0x10, &empty, 0, None, &state, &coord).await;
+        assert_eq!(ended.0, ReplicaRole::Leader);
+    }
+
+    /// A leader that itself awaits its first event has nothing to hold
+    /// against a replica, behind it or ahead of it.
+    #[tokio::test]
+    async fn a_leader_without_events_makes_nobody_skip() {
+        let leader = heap_file("start/leader", &[]);
+        leader.skip_to(2).unwrap();
+        for held in [&["a"][..], &["a", "b", "c"][..]] {
+            let replica = heap_file("start/follower", held);
+            let (state, coord) = (fresh_state(), replica_coordinator().await);
+            let (_, nack) = replica_round(&replica, &leader, &coord, &state)
+                .await
+                .unwrap();
+            assert_eq!(nack.unwrap().error_code, SyncNackError::Backpressure);
+            assert_eq!(coord.divergence(), None);
+            assert_eq!(replica.len(), held.len());
+        }
+    }
+
+    /// A leader that trims each event before the replica gets it. The replica
+    /// follows, counts, and asks less and less often.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_replica_slower_than_retention_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let replica = disk_file(&dir, Default::default());
+        let trimming = super::super::RedexFileConfig::default().with_retention_max_events(0);
+        let leader = super::super::Redex::new()
+            .open_file(&ChannelName::new("start/fast").unwrap(), trimming)
+            .unwrap();
+        let (state, coord) = (fresh_state(), replica_coordinator().await);
+        let mut asked = 0;
+        for _ in 0..10 {
+            leader.append(b"gone").unwrap();
+            leader.sweep_retention();
+            // The replica hears of one more event than there is to get.
+            leader.append(b"about to go").unwrap();
+            let tail = leader.next_seq();
+            leader.sweep_retention();
+            let inputs = inputs_over(0x10, vec![0x10, 0x20], replica.clone());
+            let now = tokio::time::Instant::now().into_std();
+            state
+                .tracker
+                .lock()
+                .record_heartbeat(0x20, ReplicaRole::Leader, tail, now);
+            let out = Arc::new(RecorderDispatcher::default());
+            let dispatcher = out.clone() as Arc<dyn ReplicationDispatcher>;
+            on_tick(&inputs, &coord, &dispatcher, &state).await;
+            let Some((_, request)) = out.sync_requests.lock().first().cloned() else {
+                continue;
+            };
+            asked += 1;
+            // It answers after two more were appended and trimmed.
+            leader.append(b"and gone").unwrap();
+            leader.sweep_retention();
+            let answer = handle_sync_request(&leader, &request, request.channel_id);
+            let SyncRequestOutcome::Nack {
+                error_code,
+                leader_first_retained_seq,
+                detail,
+            } = answer
+            else {
+                panic!("{answer:?}");
+            };
+            let msg = SyncNack {
+                channel_id: request.channel_id,
+                since_seq: request.since_seq,
+                error_code,
+                leader_first_retained_seq,
+                request_id: request.request_id,
+                detail,
+            };
+            let event = Inbound::SyncNack { from: 0x20, msg };
+            on_inbound(&inputs, &coord, &dispatcher, &state, event).await;
+            assert_eq!(replica.next_seq(), leader.next_seq());
+        }
+        // The first skip is no race lost, and three are let off.
+        assert_eq!(asked, 2 + CATCHUP_BACKOFF_THRESHOLD);
+        let lost = &coord.metrics().behind_retention_total;
+        assert_eq!(lost.load(AtomicOrdering::Relaxed), u64::from(asked - 1));
+        // Once an event arrives it is an ordinary replica.
+        state.backoff.lock().record_progress(0x20);
+        leader.append(b"kept").unwrap();
+        replica_round(&replica, &leader, &coord, &state)
+            .await
+            .unwrap();
+        assert_eq!(replica.len(), 1);
+    }
+
+    /// The position a file starts at is not claimed until its first event is
+    /// on disk.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_first_chunk_is_claimed_once_it_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let replica = disk_file(&dir, Default::default());
+        let keep_two = super::super::RedexFileConfig::default().with_retention_max_events(2);
+        let leader = super::super::Redex::new()
+            .open_file(&ChannelName::new("start/durable").unwrap(), keep_two)
+            .unwrap();
+        for i in 0..10 {
+            leader.append(format!("event-{i}").as_bytes()).unwrap();
+        }
+        leader.sweep_retention();
+        let (state, coord) = (fresh_state(), replica_coordinator().await);
+        replica_round(&replica, &leader, &coord, &state)
+            .await
+            .unwrap();
+        assert_eq!(replica.len_and_next_seq(), (2, 10));
+        assert_eq!(coord.tail_seq(), 0);
+
+        replica.fail_next_syncs_for_test(1);
+        let inputs = inputs_over(0x10, vec![0x10, 0x20], replica.clone());
+        for expected in [0, 10] {
+            // A failed sync is disk trouble, and withdraws the role.
+            if coord.role() == ReplicaRole::Idle {
+                coord
+                    .transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+                    .await
+                    .unwrap();
+            }
+            let out = Arc::new(RecorderDispatcher::default());
+            let dispatcher = out.clone() as Arc<dyn ReplicationDispatcher>;
+            on_tick(&inputs, &coord, &dispatcher, &state).await;
+            assert_eq!(coord.tail_seq(), expected);
+            assert!(out
+                .heartbeats
+                .lock()
+                .iter()
+                .all(|(_, hb)| hb.tail_seq == expected));
+        }
+        // The digest was adopted, so the replica is checked from here on.
+        assert_eq!(
+            replica.chain_digest_before(10),
+            leader.chain_digest_before(10)
+        );
     }
 
     // ── REPL-07 (R7c): quarantine ──────────────────────────────────

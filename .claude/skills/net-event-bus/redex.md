@@ -337,7 +337,8 @@ Per-channel introspection (current role, manual transition for recovery) is `Red
 
 - **One writer per channel.** The leader is the single writer; RedEX is append-only and monotonic on `seq`. Multi-writer topologies are out of scope — don't design around one.
 - **The replication factor is a hard guarantee; individual replicas are best-effort under pressure**, falling back to their `UnderCapacity` policy when local storage saturates.
-- **Skip-ahead is heap-only.** When the leader trims past a replica's local tail, in-memory replicas can `skip_to(first_seq)` and retry; **persistent files reject `skip_to` with a typed error** and fall back to NACK + heartbeat-cycle recovery while the persistent-tier rebuild path is still in development.
+- **Skip-ahead leaves a gap.** When the leader has trimmed what a replica needs next, the replica goes on at the first event the leader still has. A replica in memory drops what it holds. A persistent one skips only while it holds no event, as a new one does; with events it stays at its tail, asks again at growing intervals up to 30 s, and counts each refusal in `behind_retention_total`. A persistent file with a typed store open on it never skips: the store would miss events.
+- **A replica that skipped claims nothing yet.** Until its first event is durable it reports tail 0, and leaves an election to a peer that has events.
 
 For the wire codec and the full election rules, read `net/crates/net/src/adapter/net/redex/`.
 

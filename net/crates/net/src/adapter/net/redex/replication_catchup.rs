@@ -226,6 +226,9 @@ pub(super) fn leader_first_retained(file: &RedexFile) -> u64 {
 /// will issue those sequences with our own payloads. Otherwise, without a
 /// digest (the replica cannot vouch for its prefix, or predates the field), or
 /// when we cannot vouch for ours, there is nothing to compare.
+///
+/// A leader that awaits its own first event refuses with `Backpressure`, on
+/// which the replica changes nothing and asks again.
 pub(super) fn check_join(
     file: &RedexFile,
     channel_id: ChannelId,
@@ -237,6 +240,15 @@ pub(super) fn check_join(
         (
             SyncNackError::ChannelClosed,
             format!("channel mismatch: request {channel_id:?} vs expected {expected_channel:?}"),
+        )
+    } else if file.awaits_first_event() && since_seq != file.next_seq() {
+        // This leader skipped to where its own leader began, and has had no
+        // event since. It has nothing to send, and nothing to hold against a
+        // log that has more: neither BadRange nor Diverged, which would make
+        // the replica give up what may be the only copy.
+        (
+            SyncNackError::Backpressure,
+            "this leader holds no event yet".into(),
         )
     } else {
         let local_next = file.next_seq();

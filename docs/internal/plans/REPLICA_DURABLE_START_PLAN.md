@@ -9,7 +9,7 @@ answering the four decisions at the end, so each was **taken as recommended**.
 |---|---|
 | 1. Folds notice a hole | Built |
 | 2. `skip_to` for an empty persistent file | Built |
-| 3. The runtime uses it | Open |
+| 3. The runtime uses it | Built |
 | 4. The reset of a file with entries | Open |
 | 5. Bindings and docs | Open |
 
@@ -25,8 +25,10 @@ corrected and says so.
 ## The problem
 
 A leader trims its log by retention. When a replica asks for events that are
-gone, the leader answers `BadRange` with the first sequence it still has, `f`,
-and the replica calls `RedexFile::skip_to(f)`. An in-memory file moves there. A
+gone, the leader answers with the chunk that begins at the first event it still
+has, `f`; only when it has none left from there on, or for a range request, does
+it answer `BadRange` and name `f`. (The plan first said `BadRange` always.) Either
+way the replica calls `RedexFile::skip_to(f)`. An in-memory file moves there. A
 persistent one refuses, so:
 
 1. **A new, empty persistent replica cannot join** a channel whose leader has
@@ -156,20 +158,36 @@ keeps the evidence. The operator's rebuild (close, delete the directory, reopen,
 `clear_divergence`) stays; after A it works on a trimmed channel, where today it
 leads straight into problem 1.
 
-**Elections.** The higher tail wins. A replica that has just started at `f`
-reports tail `f` and holds nothing. If the leader dies now, it beats a replica
-that still holds events up to `f - 1`, and that one is then behind the new
-leader and is reset in its turn. What is lost is older than the old leader's
-retention, but the copies may have had longer retention on purpose. So a file
-that is empty and does not start at 0 **reports tail 0 until its first chunk is
-durable**. The runtime can already hold the reported tail below the file's
-(`durable_floor`), and requests use the real one.
+**Elections.** The plan first said that the higher tail wins. That is only so
+between two leaders that hear each other. An election itself looks at no tail:
+every node ranks itself first, so whoever notices first that the leader is gone
+leads, and a node that hears it before its own election follows it, whatever it
+holds. A replica that has just started at `f` holds nothing. If it leads, or
+claims `f` against another leader, a replica that still holds events up to
+`f - 1` is made to give them up. What is lost is older than the old leader's
+retention, but the copies may have had longer retention on purpose. So, for a
+file that was moved to its start and has had no event since:
+
+- It **reports tail 0 until its first chunk is durable**, in heartbeats, in the
+  chain advertisement and between two leaders. Requests use the real position.
+  A file that retention emptied is not such a file: it held everything below its
+  position, and reports it as before.
+- A node that reports 0 **leaves an election to a healthy peer that reports
+  more**, three times in a row at most, in case the peer does not take it. A
+  pinned leader that reports 0 is passed over in the same case.
+- As a leader, it answers any other position with `Backpressure`. `BadRange` or
+  `Diverged` would make replicas give up events for a log that has none.
+- As a replica, it is not quarantined when its new leader's log is shorter than
+  `f`, or another. It holds nothing that could contradict it. It **goes back to
+  0**, and the new leader says where to start. Without this the rule above would
+  have quarantined it as soon as the replica with events won.
 
 **A replica slower than retention.** The leader may trim past `f` before the
 first chunk arrives. Then there is another `BadRange` and another reset, of an
 empty or nearly empty file. That is cheap, but it can go on for ever. The
-catch-up backoff must count resets without a durable chunk between them, and
-`behind_retention_total` keeps rising, so it is reported like today.
+catch-up backoff counts skips without an event between them, and so does
+`behind_retention_total`. As built, any event that lands ends the count, durable
+or not: the backoff is in memory, as is what it follows.
 
 **Tails and cursors.** A consumer tailing the replica gets a sequence jump, as on
 an in-memory replica. One that resumes from an old cursor gets `Lagged`, as after

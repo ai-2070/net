@@ -244,7 +244,7 @@ Per-channel atomic counters exposed via the `ReplicationMetricsRegistry`. Promet
 | `dataforts_replication_skip_ahead_total{channel}` | counter | `BadRange` NACKs received (replica fell more than `skip_threshold` behind).               |
 | `dataforts_replication_election_thrash_total{channel}` | counter | `MissedHeartbeats` transitions. > 1 per 30 s indicates instability.                  |
 | `dataforts_replication_candidacy_refused_total{channel}` | counter | This node could not advertise itself as a replica, because its capability set is full (8,192 tags). Retried every 30 s. |
-| `dataforts_replication_behind_retention_total{channel}` | counter | A persistent replica asked for events its leader has trimmed. It is stuck, and gets no further events, while this rises. |
+| `dataforts_replication_behind_retention_total{channel}` | counter | A replica asked for events its leader has trimmed and could not catch up: its file is persistent and holds events, or the leader trims faster than it gets one. It gets no events while this rises. |
 | `dataforts_replication_witness_withdrawals_total{channel}` | counter | Reserved for future witness-coordination phase.                                  |
 | `dataforts_replication_announce_divergence_total{channel}` | counter | A `* → Idle` transition's withdraw-chain call failed *after* the state cell already flipped. See below. |
 
@@ -266,10 +266,11 @@ For per-channel introspection (current role, manual transition for recovery), us
 | `skip_ahead_total` > 0                               | Replica fell more than `skip_threshold` behind; leader's retained range trimmed past replica's tail | Accept the data loss, or raise the leader's retention caps         |
 | `election_thrash_total` rising                       | Two replicas oscillating leadership under flaky connectivity              | Investigate the proximity graph; partition detector should fire if pathology is partition-shaped |
 | `candidacy_refused_total` rising | The node's capability set is full. Every replicated channel, and so every replicated blob chunk, adds a tag | The channel has no replica here. Spread channels or blobs over more nodes, or serve fewer tools from this one |
-| `behind_retention_total` rising | The leader's retention trimmed events a persistent replica still needed, or the replica is new. A persistent file cannot skip ahead | Keep the replica in memory, or give it a copy of the leader's channel directory, taken while the leader has the file closed. Raise the leader's retention caps so that a replica that was away can still catch up |
+| `behind_retention_total` rising | The leader's retention trimmed events a persistent replica still needed. A persistent file that holds events does not skip ahead. (Or the leader trims each event before the replica gets it) | Close the channel on the replica, move its directory away and open it again: it starts at what the leader still has. Raise the leader's retention caps so that a replica that was away can still catch up |
 
 ## Limits and non-goals
 
 - **One writer per channel.** The leader is the single writer. RedEX is append-only and monotonic on `seq`; multi-writer topologies are out of scope.
 - **Best-effort under pressure.** The leader's replication factor is a hard guarantee, but individual replicas fall back to `UnderCapacity` policy when local storage saturates.
-- **Skip-ahead is heap-only.** When the leader trims past a replica's local tail, in-memory replicas can `skip_to(first_seq)` and retry. Persistent files reject `skip_to` with a typed error; affected replicas stay at their tail, ask again at growing intervals up to 30 s, and count each refusal in `behind_retention_total`, while the persistent-tier rebuild path is in development.
+- **Skip-ahead leaves a gap.** When the leader has trimmed what a replica needs next, the replica goes on at the first event the leader still has. A replica in memory drops what it holds. A persistent one skips only while it holds no event, as a new one does; with events it stays at its tail, asks again at growing intervals up to 30 s, and counts each refusal in `behind_retention_total`. A persistent file with a typed store open on it never skips: the store would miss events.
+- **A replica that skipped claims nothing yet.** Until its first event is durable it reports tail 0, and leaves an election to a peer that has events.

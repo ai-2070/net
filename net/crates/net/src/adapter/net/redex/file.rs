@@ -1955,6 +1955,25 @@ impl RedexFile {
         Ok(())
     }
 
+    /// Go back to sequence 0, as a new file, if this one
+    /// [awaits its first event](Self::awaits_first_event). Returns whether it
+    /// did. For a replica whose leader has less than the one that made it
+    /// skip: it holds nothing that the new leader could contradict.
+    pub(crate) fn start_over(&self) -> Result<bool, RedexError> {
+        let mut state = self.inner.state.lock();
+        self.check_not_closed()?;
+        if !state.awaits_first_event {
+            return Ok(false);
+        }
+        #[cfg(feature = "redex-disk")]
+        if let Some(disk) = self.disk() {
+            self.refuse_if_folded()?;
+            disk.restart_empty_at(0)?;
+        }
+        self.restart_in_memory(&mut state, 0);
+        Ok(true)
+    }
+
     /// Hold nothing, and go on at `start`.
     fn restart_in_memory(&self, state: &mut FileState, start: u64) {
         let end = state.segment.base_offset() + state.segment.live_bytes() as u64;
@@ -1987,7 +2006,6 @@ impl RedexFile {
     /// Whether this file was moved to where it starts, by [`Self::skip_to`],
     /// and no event has landed since. It vouches for nothing below its next
     /// sequence then, unlike a file that retention emptied.
-    #[cfg(test)]
     pub(crate) fn awaits_first_event(&self) -> bool {
         self.inner.state.lock().awaits_first_event
     }
@@ -4892,6 +4910,20 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].entry.seq, 1000);
         assert_eq!(events[1].entry.seq, 1001);
+    }
+
+    #[test]
+    fn only_a_file_that_awaits_its_first_event_starts_over() {
+        let f = make_file("start-over");
+        assert!(!f.start_over().unwrap(), "new");
+        f.skip_to(5).unwrap();
+        assert!(f.start_over().unwrap());
+        assert_eq!(f.next_seq(), 0);
+        assert!(f.chain_digest_before(0).is_some(), "as new");
+        f.skip_to(5).unwrap();
+        f.append(b"event").unwrap();
+        assert!(!f.start_over().unwrap(), "it holds an event");
+        assert_eq!(f.len_and_next_seq(), (1, 6));
     }
 
     #[test]

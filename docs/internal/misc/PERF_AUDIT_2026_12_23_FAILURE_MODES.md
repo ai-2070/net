@@ -1030,7 +1030,7 @@ the table above had something left over from the first round.
 | 174 | perf(blob): read, check and rebuild chunks off the async workers | A degraded read still rebuilds its stripe every time |
 | 175 | fix(replication): a stalled replica no longer elects itself over a live leader | What a demoted writer should do is undecided |
 | 176 | perf(replication): channels that catch up together share the link | A leader sends each peer at most 1 Gbit/s, which cannot be configured |
-| 177 | fix(replication): report a persistent replica that retention has left behind | **It still cannot recover, and an empty one still cannot join** |
+| 177 | fix(replication): report a persistent replica that retention has left behind; fix(replication): a persistent replica can join a trimmed channel | One that holds events still cannot recover ([plan](../plans/REPLICA_DURABLE_START_PLAN.md)) |
 | 178 | perf(replication): one announcement for many channels that change leader |  |
 | 183 | fix(leaf): release what a closed or crashed follower tab held |  |
 | 184 | fix(leaf): tell the page when its anchor is gone |  |
