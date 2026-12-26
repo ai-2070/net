@@ -4,8 +4,7 @@ use super::fencing::*;
 use super::*;
 verus! {
 /// The key of entry `(kind, id)` in `scope`: a hash of the three, of which only that is used.
-pub(super) uninterp spec fn key_for(scope: u16, kind: EntryKind, id: Seq<char>) -> EntryKey;
-pub(super) open spec fn key_in(r: EntryRecord<'_>, scope: u16) -> EntryKey { key_for(scope, r.kind, r.id@) }
+pub(super) open spec fn key_in(r: EntryRecord<'_>, scope: u16) -> EntryKey { crate::cap_part::record::pack::key_of_entry(scope, r.kind.0, r.id@) }
 
 /// `m` has `k` at version `w` or later.
 pub(super) open spec fn has(m: Map<EntryKey, Tombstone>, k: EntryKey, w: (u64, u32)) -> bool {
@@ -111,6 +110,54 @@ impl Part<'_> {
 }
 pub(super) open spec fn is_removal(r: EntryRecord<'_>, scope: u16, k: EntryKey, interest: KindInterest) -> bool {
     r.body is None && key_in(r, scope) == k && interest.keeps(r.kind)
+}
+
+/// What applying record `r` at `v` does to a stream: it recalls what it did, and the removal if `r` is one; and it holds nothing
+/// new at `v` but `r`.
+pub(super) open spec fn applied(now: StreamState, was: StreamState, r: EntryRecord<'_>, scope: u16, v: (u64, u32), interest: KindInterest) -> bool {
+    let k = key_in(r, scope);
+    &&& now.keeps(was)
+    &&& r.body is None && interest.keeps(r.kind) && !was.holds_at(k, v) ==> now.recalls(k, v)
+    &&& forall|x: EntryKey| #[trigger] now.holds_at(x, v) ==> was.holds_at(x, v) || (x == k && r.body is Some)
+}
+/// The same for the first `n` of `records`. Of a key that is both removed and asserted nothing is said. Opaque, because the
+/// solver gets lost in it inside a long function.
+#[verifier::opaque]
+pub(super) open spec fn applied_all(now: StreamState, start: StreamState, records: Seq<EntryRecord<'_>>, n: int, scope: u16, v: (u64, u32), interest: KindInterest) -> bool {
+    &&& forall|x: EntryKey| #[trigger] now.holds_at(x, v) ==> start.holds_at(x, v)
+            || exists|i: int| 0 <= i < n && key_in(#[trigger] records[i], scope) == x && records[i].body is Some
+    &&& forall|i: int| 0 <= i < n && (#[trigger] records[i]).body is None && interest.keeps(records[i].kind)
+            && !start.holds_at(key_in(records[i], scope), v)
+            && (forall|j: int| 0 <= j < records.len() && key_in(#[trigger] records[j], scope) == key_in(records[i], scope) ==> records[j].body is None)
+            ==> now.recalls(key_in(records[i], scope), v)
+}
+pub(super) proof fn applied_none(start: StreamState, records: Seq<EntryRecord<'_>>, scope: u16, v: (u64, u32), interest: KindInterest)
+    ensures applied_all(start, start, records, 0, scope, v, interest)
+{ reveal(applied_all); }
+pub(super) proof fn applied_next(now: StreamState, was: StreamState, start: StreamState, records: Seq<EntryRecord<'_>>, n: int, scope: u16, v: (u64, u32), interest: KindInterest)
+    requires 0 <= n < records.len(), applied_all(was, start, records, n, scope, v, interest), applied(now, was, records[n], scope, v, interest)
+    ensures applied_all(now, start, records, n + 1, scope, v, interest)
+{
+    reveal(applied_all);
+    assert forall|x: EntryKey| #[trigger] now.holds_at(x, v) implies start.holds_at(x, v)
+        || exists|i: int| 0 <= i < n + 1 && key_in(#[trigger] records[i], scope) == x && records[i].body is Some by {
+        if !was.holds_at(x, v) { assert(key_in(records[n], scope) == x && records[n].body is Some); }
+        else if !start.holds_at(x, v) {
+            let i = choose|i: int| 0 <= i < n && key_in(#[trigger] records[i], scope) == x && records[i].body is Some;
+            assert(key_in(records[i], scope) == x);
+        }
+    }
+    assert forall|i: int| 0 <= i < n + 1 && (#[trigger] records[i]).body is None && interest.keeps(records[i].kind)
+        && !start.holds_at(key_in(records[i], scope), v)
+        && (forall|j: int| 0 <= j < records.len() && key_in(#[trigger] records[j], scope) == key_in(records[i], scope) ==> records[j].body is None)
+        implies now.recalls(key_in(records[i], scope), v) by {
+        let k = key_in(records[i], scope);
+        if i < n { assert(was.recalls(k, v)); }
+        else if was.holds_at(k, v) {
+            let j = choose|j: int| 0 <= j < n && key_in(#[trigger] records[j], scope) == k && records[j].body is Some;
+            assert(records[j].body is None);
+        }
+    }
 }
 
 /// No tick finds that what `s` knows of `k`, at version `w` or later, has expired.

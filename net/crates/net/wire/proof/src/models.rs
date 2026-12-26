@@ -152,3 +152,55 @@ pub struct ExUtf8Error(core::str::Utf8Error);
 pub assume_specification [core::str::from_utf8] (v: &[u8]) -> (r: Result<&str, core::str::Utf8Error>)
     ensures r is Ok <==> vstd::utf8::valid_utf8(v@), r matches Ok(s) ==> vstd::utf8::encode_utf8(s@) == v@;
 }
+
+// What the emitter takes for granted: the order of its keys, and what collecting into a sorted map does.
+use crate::cap_part::EntryKind;
+use vstd::std_specs::cmp::{OrdSpec, OrdSpecImpl, PartialOrdSpec, PartialOrdSpecImpl};
+verus! {
+impl PartialEqSpecImpl for EntryKind {
+    open spec fn obeys_eq_spec() -> bool { true }
+    open spec fn eq_spec(&self, o: &EntryKind) -> bool { *self == *o }
+}
+impl PartialOrdSpecImpl for EntryKind {
+    open spec fn obeys_partial_cmp_spec() -> bool { true }
+    open spec fn partial_cmp_spec(&self, o: &EntryKind) -> Option<core::cmp::Ordering> { PartialOrdSpec::partial_cmp_spec(&self.0, &o.0) }
+}
+impl OrdSpecImpl for EntryKind {
+    open spec fn obeys_cmp_spec() -> bool { true }
+    open spec fn cmp_spec(&self, o: &EntryKind) -> core::cmp::Ordering { OrdSpec::cmp_spec(&self.0, &o.0) }
+}
+/// The map that pairs make, in order: the last of two equal keys wins.
+pub open spec fn from_pairs<K, V>(s: Seq<(K, V)>) -> Map<K, V> decreases s.len() {
+    if s.len() == 0 { Map::empty() } else { from_pairs(s.drop_last()).insert(s.last().0, s.last().1) }
+}
+// Documented by `BTreeMap`: collecting is inserting one pair after the other.
+pub broadcast axiom fn collected_into_btree_map<K: Ord, V>(s: Seq<(K, V)>, made: Seq<bool>, m: BTreeMap<K, V>)
+    requires #[trigger] vstd::std_specs::iter::FromIteratorSpec::from_iter_ensures(s, made, m),
+        vstd::laws_cmp::obeys_cmp::<K>(), vstd::laws_cmp::obeys_cmp_concrete_eq::<K>(),
+    ensures made.len() == s.len(), forall|i: int| 0 <= i < s.len() ==> #[trigger] made[i],
+        vstd::std_specs::btree::btree_map_inv(&m), m@ == from_pairs(s);
+// ASSUMPTION: the order of `String` is a total order whose equals are the same value.
+pub broadcast axiom fn strings_order()
+    ensures #[trigger] vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_concrete_eq::<String>();
+pub broadcast proof fn kind_eq(a: &EntryKind, b: &EntryKind) ensures #[trigger] PartialEqSpec::eq_spec(a, b) <==> a.0 == b.0, <EntryKind as PartialEqSpec>::obeys_eq_spec() {}
+pub broadcast proof fn kind_partial_cmp(a: &EntryKind, b: &EntryKind) ensures #[trigger] PartialOrdSpec::partial_cmp_spec(a, b) == PartialOrdSpec::partial_cmp_spec(&a.0, &b.0),
+    PartialOrdSpec::partial_cmp_spec(a, b) == Some(OrdSpec::cmp_spec(a, b)), PartialOrdSpec::partial_cmp_spec(&a.0, &b.0) == Some(OrdSpec::cmp_spec(&a.0, &b.0)) {}
+pub broadcast proof fn kind_cmp(a: &EntryKind, b: &EntryKind) ensures #[trigger] OrdSpec::cmp_spec(a, b) == OrdSpec::cmp_spec(&a.0, &b.0) {}
+pub broadcast proof fn kind_obeys() ensures #[trigger] <EntryKind as OrdSpec>::obeys_cmp_spec(), <EntryKind as PartialOrdSpec>::obeys_partial_cmp_spec() {}
+/// Used in all of `record.rs`, so that Verus can check what is derived there.
+pub broadcast group kind_ops { kind_eq, kind_partial_cmp, kind_cmp, kind_obeys }
+/// Checked, with the comparison that is derived for it.
+pub proof fn entry_kinds_order()
+    ensures vstd::laws_cmp::obeys_cmp::<EntryKind>(), vstd::laws_cmp::obeys_cmp_concrete_eq::<EntryKind>()
+{
+    reveal(vstd::laws_eq::obeys_eq_spec_properties); reveal(vstd::laws_cmp::obeys_partial_cmp_spec_properties);
+    reveal(vstd::laws_cmp::obeys_cmp_partial_ord); reveal(vstd::laws_cmp::obeys_cmp_ord);
+    assert forall|a: EntryKind, b: EntryKind| OrdSpec::cmp_spec(&a, &b) is Equal <==> a == b by {}
+}
+// ASSUMPTION: cloning a pair clones its two halves, and a clone of either half here is the same value.
+pub axiom fn keys_clone() ensures vstd::pervasive::obeys_clone_eq::<(EntryKind, String)>();
+pub assume_specification [<bytes::Bytes as core::convert::From<Vec<u8>>>::from] (v: Vec<u8>) -> (b: bytes::Bytes) ensures bytes_view(&b) == v@;
+pub assume_specification [<bytes::Bytes as core::ops::Deref>::deref] (b: &bytes::Bytes) -> (s: &[u8]) ensures s@ == bytes_view(b);
+pub assume_specification<T: Clone> [<[T]>::to_vec] (s: &[T]) -> (v: Vec<T>)
+    ensures v@.len() == s@.len(), forall|i: int| 0 <= i < s@.len() ==> cloned(s@[i], #[trigger] v@[i]);
+}

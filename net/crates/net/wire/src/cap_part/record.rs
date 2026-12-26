@@ -15,9 +15,16 @@
 use blake2::{Blake2s256, Digest};
 #[cfg(verus_only)]
 use vstd::prelude::*;
-
+#[cfg(verus_only)]
+verus! { broadcast use crate::models::kind_ops; }
 #[cfg(verus_only)]
 use super::header::codec::*;
+// What `pack_records` lays out.
+#[cfg(verus_only)]
+#[path = "../../proof/src/pack.rs"]
+pub(super) mod pack;
+#[cfg(verus_only)]
+use pack::*;
 
 use super::{
     PartError, MAX_PART_PAYLOAD, MAX_SLICE_DATA, RECORD_FIXED_SIZE, RECORD_FLAG_TOMBSTONE,
@@ -134,7 +141,7 @@ pub struct EntryRecord<'a> {
 #[cfg_attr(verus_only, verus_verify)]
 impl<'a> EntryRecord<'a> {
     /// An upsert: entry `(kind, id)` now has `body`.
-    #[cfg_attr(verus_only, verifier::external)]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r.kind == kind, r.id == id, r.body == Some(body)))]
     pub fn upsert(kind: EntryKind, id: &'a str, body: &'a [u8]) -> Self {
         Self {
             kind,
@@ -144,7 +151,7 @@ impl<'a> EntryRecord<'a> {
     }
 
     /// A tombstone: entry `(kind, id)` is gone as of this revision.
-    #[cfg_attr(verus_only, verifier::external)]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r.kind == kind, r.id == id, r.body is None))]
     pub fn tombstone(kind: EntryKind, id: &'a str) -> Self {
         Self {
             kind,
@@ -160,8 +167,11 @@ impl<'a> EntryRecord<'a> {
     }
 
     /// The entry key of this record under `scope`.
+    // Its body is not checked. The contract says that the key depends on
+    // nothing but the scope, the kind and the id, which is so because it is a
+    // hash of the three.
     #[cfg_attr(verus_only, verifier::external_body)]
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(key => ensures key == key_of_entry(scope, self.kind.0, self.id@)))]
     pub fn entry_key(&self, scope: u16) -> EntryKey {
         EntryKey::derive(scope, self.kind, self.id)
     }
@@ -215,10 +225,15 @@ impl<'a> EntryRecord<'a> {
     }
 
     /// The encoded record.
-    #[cfg_attr(verus_only, verifier::external)]
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires fits(self.rec()),
+        ensures r is Ok <==> self.rec().ok(), r matches Ok(b) ==> b@ == self.rec().bytes(),
+    ))]
     pub fn to_bytes(&self) -> Result<Vec<u8>, PartError> {
         let mut out = Vec::with_capacity(self.encoded_len());
         self.encode_into(&mut out)?;
+        #[cfg(verus_only)]
+        proof! { assert(out@ =~= self.rec().bytes()); }
         Ok(out)
     }
 
@@ -402,6 +417,7 @@ pub fn decode_records(mut payload: &[u8]) -> Result<Vec<EntryRecord<'_>>, PartEr
 
 /// The payload of one part, as [`pack_records`] lays a set of records
 /// out: whole records, or one slice of a record too large for a part.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackedPart {
     /// Whole records, back to back (an unsliced part's payload).
@@ -426,26 +442,86 @@ pub enum PackedPart {
 /// Refused when a record is invalid ([`EntryRecord::encode_into`]),
 /// needs more than `u16::MAX` slices, or the result is more than
 /// `u16::MAX` parts.
+///
+/// THEOREM. The parts are the layout `packing` describes: they depend on
+/// nothing but the scope and the records. There are at most 65,535, and there
+/// is one at least if there is a record. Every record can be encoded. This does
+/// not panic if the length of each encoding fits a `usize`.
+#[cfg_attr(verus_only, verifier::rlimit(40))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires forall|i: int| 0 <= i < records@.len() ==> fits((#[trigger] records@[i]).rec()),
+    ensures r matches Ok(parts) ==> all_laid(parts@) == packing(scope, recs(records@)) && all_ok(recs(records@))
+        && parts@.len() <= u16::MAX && (records@.len() > 0 ==> parts@.len() > 0),
+))]
 pub fn pack_records(scope: u16, records: &[EntryRecord<'_>]) -> Result<Vec<PackedPart>, PartError> {
     let mut parts = Vec::new();
     let mut current: Vec<u8> = Vec::new();
+    #[cfg(verus_only)]
+    proof! {
+        assert(MAX_PART_PAYLOAD == 1_023 && MAX_SLICE_DATA == 1_007) by (compute);
+        assert(recs(records@.take(0)) =~= Seq::<Rec>::empty());
+        assert(current@ =~= Seq::empty()); assert(all_laid(parts@) =~= Seq::empty());
+    }
+    #[cfg_attr(verus_only, verus_spec(it =>
+            invariant
+                MAX_PART_PAYLOAD == 1_023, MAX_SLICE_DATA == 1_007,
+                forall|i: int| 0 <= i < records@.len() ==> fits((#[trigger] records@[i]).rec()),
+                it.seq().len() == records@.len(), forall|i: int| 0 <= i < records@.len() ==> *#[trigger] it.seq()[i] == records@[i],
+                all_ok(recs(records@.take(it.index() as int))), current@.len() <= MAX_PART_PAYLOAD,
+                (Packing { done: all_laid(parts@), open: current@ }) == packed(scope, recs(records@.take(it.index() as int))),
+                it.index() > 0 ==> parts@.len() > 0 || current@.len() > 0,
+    ))]
     for record in records {
+        #[cfg(verus_only)]
+        proof_decl! {
+            let ghost r = record.rec();
+            let ghost n = it.index() as int;
+            let ghost was = Packing { done: all_laid(parts@), open: current@ };
+            assert(*record == records@[n]);
+            assert(recs(records@.take(n + 1)) =~= recs(records@.take(n)).push(r));
+            packed_push(scope, recs(records@.take(n)), r);
+            if r.ok() { rec_len(r); }
+        }
         let len = record.encoded_len();
         if len <= MAX_PART_PAYLOAD {
             if current.len() + len > MAX_PART_PAYLOAD {
+                #[cfg(verus_only)]
+                proof_decl! { let ghost before = parts@; }
                 parts.push(PackedPart::Records(core::mem::take(&mut current)));
+                #[cfg(verus_only)]
+                proof! { assert(all_laid(parts@) =~= all_laid(before).push((false, was.open))); }
             }
+            #[cfg(verus_only)]
+            proof_decl! { let ghost opened = current@; }
             record.encode_into(&mut current)?;
+            #[cfg(verus_only)]
+            proof! { assert(opened.len() == 0 ==> current@ =~= r.bytes()); }
             continue;
         }
         if !current.is_empty() {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost before = parts@; }
             parts.push(PackedPart::Records(core::mem::take(&mut current)));
+            #[cfg(verus_only)]
+            proof! { assert(all_laid(parts@) =~= all_laid(before).push((false, was.open))); }
         }
+        #[cfg(verus_only)]
+        proof_decl! { let ghost whole = parts@; }
+        #[cfg(verus_only)]
+        proof! { assert(all_laid(whole) =~= was.closed()); assert(current@ =~= Seq::empty()); }
         let bytes = record.to_bytes()?;
         let entry_len = u32::try_from(bytes.len()).map_err(|_| PartError::EntryTooLarge)?;
         let slice_count =
             super::SliceFraming::slice_count_for(bytes.len()).ok_or(PartError::EntryTooLarge)?;
         let entry_key = record.entry_key(scope);
+        #[cfg_attr(verus_only, verus_spec(nth =>
+                invariant
+                    MAX_SLICE_DATA == 1_007, bytes@ == r.bytes(), entry_len == bytes@.len(), slice_count == slices_for(bytes@.len() as int),
+                    entry_key == key_of_entry(scope, r.kind, r.id), nth.seq().len() == slice_count,
+                    forall|i: int| 0 <= i < slice_count ==> (#[trigger] nth.seq()[i]).0 == i && framing_bytes(framing_at(scope, r, i)) + nth.seq()[i].1@ == slice_of(scope, r, i).1,
+                    parts@.len() == whole.len() + nth.index(), forall|i: int| 0 <= i < whole.len() ==> #[trigger] parts@[i] == whole[i],
+                    forall|i: int| 0 <= i < nth.index() ==> (#[trigger] parts@[whole.len() + i]).laid() == slice_of(scope, r, i),
+        ))]
         for (index, chunk) in bytes.chunks(MAX_SLICE_DATA).enumerate() {
             let slice_index = u16::try_from(index).map_err(|_| PartError::EntryTooLarge)?;
             parts.push(PackedPart::Slice {
@@ -457,10 +533,31 @@ pub fn pack_records(scope: u16, records: &[EntryRecord<'_>]) -> Result<Vec<Packe
                 },
                 data: chunk.to_vec(),
             });
+            #[cfg(verus_only)]
+            proof! {
+                let i = nth.index() as int;
+                assert(parts@.last() matches PackedPart::Slice { framing, data } && framing == framing_at(scope, r, i) && data@ =~= chunk@);
+            }
+        }
+        #[cfg(verus_only)]
+        proof! {
+            let (got, all) = (all_laid(parts@), was.closed() + slices(scope, r));
+            assert forall|i: int| 0 <= i < got.len() implies got[i] == all[i] by {
+                if i < whole.len() { assert(parts@[i] == whole[i]); assert(all_laid(whole)[i] == was.closed()[i]); }
+                else { assert(parts@[whole.len() + (i - whole.len())].laid() == slice_of(scope, r, i - whole.len())); }
+            }
+            assert(got =~= all);
         }
     }
+    #[cfg(verus_only)]
+    proof_decl! { let ghost last = Packing { done: all_laid(parts@), open: current@ }; }
     if !current.is_empty() {
         parts.push(PackedPart::Records(current));
+    }
+    #[cfg(verus_only)]
+    proof! {
+        assert(records@.take(records@.len() as int) =~= records@);
+        assert(all_laid(parts@) =~= last.closed());
     }
     if parts.len() > usize::from(u16::MAX) {
         return Err(PartError::TooManyParts);

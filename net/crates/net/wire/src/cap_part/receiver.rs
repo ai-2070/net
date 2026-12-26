@@ -740,10 +740,7 @@ struct StreamState {
 }
 
 /// The key of `record` in `scope`.
-// Its body is not checked. The contract says that the key depends on nothing but the scope, the kind
-// and the id, which is so because it is a hash of the three.
 #[cfg_attr(verus_only, verus_spec(key => ensures key == key_in(*record, scope)))]
-#[cfg_attr(verus_only, verifier::external_body)]
 fn key_of(record: &EntryRecord<'_>, scope: u16) -> EntryKey {
     record.entry_key(scope)
 }
@@ -1356,16 +1353,14 @@ impl CapPartReceiver {
                 #[cfg(verus_only)]
                 proof_decl! { let ghost start = *self; }
                 #[cfg(verus_only)]
-                proof! { assert(start.grown(begun, stream, version)); }
+                proof! {
+                    assert(start.grown(begun, stream, version));
+                    applied_none(start.streams@[stream], records@, stream.scope, version, start.interest);
+                }
                 #[cfg_attr(verus_only, verus_spec(it =>
                         invariant
                             it.seq().unref() =~= records@, self.interest == start.interest, stream.scope == header.scope,
-                            forall|x: EntryKey| #[trigger] self.streams@[stream].holds_at(x, version) ==> start.streams@[stream].holds_at(x, version)
-                                || exists|i: int| 0 <= i < it.index() && key_in(#[trigger] records@[i], stream.scope) == x && records@[i].body is Some,
-                            forall|i: int| 0 <= i < it.index() && (#[trigger] records@[i]).body is None && start.interest.keeps(records@[i].kind)
-                                && !start.streams@[stream].holds_at(key_in(records@[i], stream.scope), version)
-                                && (forall|j: int| 0 <= j < records@.len() && key_in(#[trigger] records@[j], stream.scope) == key_in(records@[i], stream.scope) ==> records@[j].body is None)
-                                ==> self.streams@[stream].recalls(key_in(records@[i], stream.scope), version),
+                            applied_all(self.streams@[stream], start.streams@[stream], records@, it.index() as int, stream.scope, version, start.interest),
                             self.sound(), self.moved(start, stream, version), version == (header.era, header.revision),
                             start.streams@.contains_key(stream), start.streams@[stream].era == header.era,
                 ))]
@@ -1379,23 +1374,12 @@ impl CapPartReceiver {
                         let n = it.index() as int;
                         assert(*record == records@[n]) by { assert(it.seq().unref()[n] == *it.seq()[n]); }
                         assert(before.streams@.contains_key(stream));
-                        let (now, was) = (self.streams@[stream], before.streams@[stream]);
-                        assert forall|x: EntryKey| #[trigger] now.holds_at(x, version) implies start.streams@[stream].holds_at(x, version)
-                            || exists|i: int| 0 <= i < n + 1 && key_in(#[trigger] records@[i], stream.scope) == x && records@[i].body is Some by {
-                            if !was.holds_at(x, version) {
-                                assert(record.body is Some);
-                                assert(key_in(records@[n], stream.scope) == x);
-                                assert(records@[n].body is Some);
-                            } else if !start.streams@[stream].holds_at(x, version) {
-                                let i = choose|i: int| 0 <= i < n && key_in(#[trigger] records@[i], stream.scope) == x && records@[i].body is Some;
-                                assert(key_in(records@[i], stream.scope) == x);
-                                assert(0 <= i < n + 1 && records@[i].body is Some);
-                            }
-                        }
+                        applied_next(self.streams@[stream], before.streams@[stream], start.streams@[stream], records@, n, stream.scope, version, start.interest);
                     }
                 }
                 #[cfg(verus_only)]
                 proof! {
+                    reveal(applied_all);
                     self.grown_moved(start, begun, stream, version);
                     assert(start.interest == old(self).interest);
                     assert forall|k: EntryKey| #[trigger] part.removes(k, old(self).interest)
@@ -1658,12 +1642,8 @@ impl CapPartReceiver {
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).sound(), old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era,
         ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials_from(*old(self)),
-            old(self).streams@.contains_key(stream) ==> {
-                let (now, was, v, k) = (final(self).streams@[stream], old(self).streams@[stream], (era, revision), key_in(*record, stream.scope));
-                &&& now.keeps(was)
-                &&& record.body is None && old(self).interest.keeps(record.kind) && !was.holds_at(k, v) ==> now.recalls(k, v)
-                &&& forall|x: EntryKey| #[trigger] now.holds_at(x, v) ==> was.holds_at(x, v) || (x == k && record.body is Some)
-            },
+            old(self).streams@.contains_key(stream)
+                ==> applied(final(self).streams@[stream], old(self).streams@[stream], *record, stream.scope, (era, revision), old(self).interest),
     ))]
     fn apply_record(
         &mut self,

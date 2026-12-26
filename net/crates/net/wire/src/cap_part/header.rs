@@ -31,6 +31,8 @@ use vstd::prelude::*;
 #[path = "../../proof/src/codec.rs"]
 pub(super) mod codec;
 #[cfg(verus_only)]
+use super::record::pack::*;
+#[cfg(verus_only)]
 use codec::*;
 
 use super::record::{decode_records, EntryKey, EntryRecord, PackedPart};
@@ -656,18 +658,49 @@ const EXPIRY_OFFSET: usize = 53;
 /// it as a duplicate of the copy it holds, unverified.
 ///
 /// Refused if `part` does not decode.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures r matches Ok(u) ==> renews(u.bytes(), part@) && expiry_of(u.bytes()) == expiry,
+))]
 pub fn renew_part(part: &[u8], expiry: u32) -> Result<UnsignedPart, PartError> {
     Part::decode(part)?;
+    #[cfg(verus_only)]
+    proof! {
+        let (h, c) = choose|h: PartHeader, c: Carried| part_ok(h, c) && #[trigger] is_part(part@, h, c);
+        part_fields(part@, h, c);
+        vstd::bytes::lemma_auto_spec_u32_to_from_le_bytes();
+    }
     let mut out = part.to_vec();
-    out[EXPIRY_OFFSET..EXPIRY_OFFSET + 4].copy_from_slice(&expiry.to_le_bytes());
+    #[cfg(verus_only)]
+    proof! { assert(out@ =~= part@); }
+    out.as_mut_slice()[EXPIRY_OFFSET..EXPIRY_OFFSET + 4].copy_from_slice(&expiry.to_le_bytes());
     let at = out.len() - PART_SIGNATURE_SIZE;
-    out[at..].fill(0);
+    #[cfg(verus_only)]
+    proof_decl! { let ghost dated = out@; }
+    #[cfg(verus_only)]
+    proof! { assert(dated =~= part@.take(53) + vstd::bytes::spec_u32_to_le_bytes(expiry) + part@.skip(57)); }
+    out.as_mut_slice()[at..].copy_from_slice(&[0; PART_SIGNATURE_SIZE]);
+    #[cfg(verus_only)]
+    proof! {
+        assert(out@.take(at as int) =~= dated.take(at as int));
+        assert(out@.subrange(0, 53) =~= part@.subrange(0, 53));
+        assert(out@.subrange(57, at as int) =~= part@.subrange(57, at as int));
+        assert(out@.subrange(53, 57) =~= vstd::bytes::spec_u32_to_le_bytes(expiry));
+        assert(UnsignedPart(out).bytes() == out@);
+    }
     Ok(UnsignedPart(out))
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl PackedPart {
     /// Encode this payload under `header`, unsigned.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r matches Ok(u) ==> framed(u.bytes(), *header, if self.laid().0 { 1 } else { 0 }, self.laid().1),
+    ))]
     pub fn encode(&self, header: &PartHeader) -> Result<UnsignedPart, PartError> {
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|b: Seq<u8>, c: Carried| #[trigger] is_part(b, *header, c) implies framed(b, *header, c.flags(), c.bytes()) by { part_framed(b, *header, c); }
+        }
         match self {
             Self::Records(records) => encode_records_payload(header, records),
             Self::Slice { framing, data } => encode_slice_part(header, framing, data),
