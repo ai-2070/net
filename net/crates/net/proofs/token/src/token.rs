@@ -94,7 +94,7 @@ impl TokenScope {
     pub closed spec fn mask(self) -> u32 { self.bits }
 }
 impl PermissionToken {
-    /// The 105 bytes that the signature is over.
+    /// The bytes that the signature is over.
     pub closed spec fn payload(self) -> Seq<u8> {
         self.issuer.0@ + self.subject.0@ + spec_u32_to_le_bytes(self.scope.mask()) + spec_u64_to_le_bytes(self.channel_hash)
             + spec_u32_to_le_bytes(self.issuer_generation) + spec_u64_to_le_bytes(self.not_before)
