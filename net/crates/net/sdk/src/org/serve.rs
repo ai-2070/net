@@ -89,6 +89,10 @@ pub enum OrgAccess {
     ///
     /// The handler tells callers apart by [`OrgCaller::acting_org`].
     ///
+    /// Both kinds of caller share the service's readiness. A partner whose grant
+    /// permits sensing sees load that your own members cause, though not who
+    /// they are. Issue the grant without it if that is confidential.
+    ///
     /// [`OrgAdmission::OwnerOrGranted`]: super::types::OrgAdmission::OwnerOrGranted
     SameOrgOrGranted,
 }

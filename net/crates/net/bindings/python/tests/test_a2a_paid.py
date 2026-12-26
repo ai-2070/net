@@ -466,7 +466,7 @@ def test_serve_a2a_configured_refuses_a_price_it_cannot_enforce(tmp_path):
         with pytest.raises(ValueError) as undeliverable:
             provider.serve_a2a_configured(
                 cb,
-                {PAID: {**_offer(terms, max_prompt_bytes=1 << 20)}},
+                {PAID: {**_offer(terms, max_prompt_bytes=4 << 20)}},
                 str(tmp_path / "j4b.json"),
             )
         assert "max_prompt_bytes" in str(undeliverable.value)
