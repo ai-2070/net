@@ -1,0 +1,29 @@
+net/crates/net/src/adapter/net/behavior/sensing/wire.rs
+  s_77756dea984ca7::t_54060722240483 443
+net/crates/net/src/adapter/net/behavior/sensing/emitter.rs
+  s_77756dea984ca7::t_26edc71b15c724 321-322,345,521-526,533-549,559,800-823
+  s_77756dea984ca7::t_dee9fb39af312a 824-825
+net/crates/net/sdk/tests/org_exact_sensing.rs
+  s_77756dea984ca7::t_54060722240483 791-830
+net/crates/net/src/adapter/net/behavior/sensing/delivery.rs
+  s_77756dea984ca7::t_26edc71b15c724 72-73,79-82,88
+  s_77756dea984ca7::t_54060722240483 174
+net/crates/net/src/adapter/net/mesh.rs
+  s_77756dea984ca7::t_fd4417fb0e0a64 8695-8696,46245-46246
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ca8054e3f6c303d59a0b4c23cb5cc10c29873a34",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
