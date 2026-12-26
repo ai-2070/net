@@ -1,0 +1,71 @@
+name: Core proofs
+
+# Verus proves statements about parts of `net-mesh`, one package for each in
+# net/crates/net/proofs. The README of each says which, and proofs.yml has the
+# wire crate's.
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "net/crates/net/proofs/**"
+      - "net/crates/net/src/adapter/net/identity/token.rs"
+      - "net/crates/net/src/adapter/net/identity/entity.rs"
+      - "net/crates/net/wire/src/channel/name.rs"
+      - ".github/workflows/proofs-core.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # The same as in proofs.yml. These three move together, with `vstd` in the
+  # Cargo.toml of each package in net/crates/net/proofs. The Rust
+  # version is the one Verus is built on. It compiles nothing that ships, so it
+  # is not Net's pinned toolchain.
+  VERUS: 0.2026.12.20.7c69201
+  VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
+  VERUS_RUST: 1.100.1
+  NOCAP: ffe221284a90451546dd7978db82887d531ea312
+
+jobs:
+  proofs:
+    name: Core proofs (${{ matrix.package }}, ${{ matrix.what }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [token]
+        # `mutants` breaks the code in known ways: a proof that still passes
+        # then would prove nothing.
+        what: [check, mutants]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Verus and the Rust it is built on
+        run: |
+          zip="$RUNNER_TEMP/verus.zip"
+          curl -sSfL --retry 3 -o "$zip" \
+            "https://github.com/verus-lang/verus/releases/download/release/$VERUS/verus-$VERUS-x86-linux.zip"
+          echo "$VERUS_SHA256  $zip" | sha256sum -c
+          unzip -q "$zip" -d "$RUNNER_TEMP"
+          echo "NOCAP_VERUS_DIR=$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_ENV"
+          rustup toolchain install "$VERUS_RUST" --profile minimal
+
+      - name: Install cargo-nocap
+        run: cargo "+$VERUS_RUST" install --locked --git https://github.com/ai-2070/nocap-rs --rev "$NOCAP" cargo-nocap
+
+      - name: Every theorem is proved
+        if: matrix.what == 'check'
+        working-directory: net/crates/net/proofs/${{ matrix.package }}
+        run: cargo "+$VERUS_RUST" nocap check --locked
+
+      - name: Every broken version is refused
+        if: matrix.what == 'mutants'
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.VERUS_RUST }}
+        run: net/crates/net/proofs/${{ matrix.package }}/mutants.sh
