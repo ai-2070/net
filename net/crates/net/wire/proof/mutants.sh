@@ -52,6 +52,19 @@ trailing-bytes-accepted|record|s/if used != bytes.len() {/if false {/
 records-never-end|record|s/payload = &payload\[used..\];/payload = \&payload[0..];/
 empty-body-encoded|record|s/if self.body.is_some() && body.is_empty() {/if false {/
 theorem-longer-parts|codec|s/PART_SIGNATURE_SIZE <= MAX_PART_BYTES/PART_SIGNATURE_SIZE <= MAX_PART_BYTES + 1/
+hop-jump-of-128-clears|route_hop|s/if advance > W {/if advance >= W {/
+hop-old-highest-unmarked|route_hop|s/ | (1u128 << (advance - 1))$//
+hop-window-too-narrow|route_hop|s/if behind > W {/if behind >= W {/
+hop-mark-not-kept|route_hop|s/self.seen |= bit;/{}/
+hop-tag-unchecked|route_hop|s/if !bool::from(subtle/if false \&\& !bool::from(subtle/
+hop-length-unchecked|route_hop|s/if buf.len() < ROUTE_HOP_OVERHEAD + ROUTING_HEADER_SIZE {/if buf.len() < ROUTING_HEADER_SIZE {/
+packet-mark-not-kept|crypto|s/self.bitmap.word. |= mask;/{}/
+packet-shift-off-by-one|crypto|s/(received - self.rx_counter).saturating_add(1);/received - self.rx_counter;/
+packet-carry-lost|crypto|s/if i > word_shift {/if i > word_shift + 1 {/
+packet-window-too-wide|crypto|s/if age >= Self::WINDOW_SIZE {/if age > Self::WINDOW_SIZE {/
+packet-ceiling-admitted|crypto|/fn commit/,/fn warn_bitmap_reset/s/if received == u64::MAX {/if false {/
+theorem-hop-width|replay|s/calls@.i., 128)/calls@[i], 127)/
+theorem-ignores-spent|replay_packet|s/^            && !step_admitted(steps, said, i, (u64::MAX - 1) as u64),$/            ,/
 LIST
 }
 
@@ -62,9 +75,13 @@ run() {
     name=${line%%|*}; line=${line#*|}; file=${line%%|*}; edit=${line#*|}
     [ $# -eq 0 ] || [[ " $* " == *" $name "* ]] || continue
     n=$((n + 1)); [ $((n % JOBS)) -eq "$job" ] || continue
-    rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/src" "$dir/proof"
-    cp -r "$wire/src/cap_part" "$dir/src/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
-    case $file in fencing | codec) file=$dir/proof/src/$file.rs ;; *) file=$dir/src/cap_part/$file.rs ;; esac
+    rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/proof"
+    cp -r "$wire/src" "$dir/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
+    case $file in
+      fencing | codec | replay | replay_packet) file=$dir/proof/src/$file.rs ;;
+      route_hop | crypto) file=$dir/src/$file.rs ;;
+      *) file=$dir/src/cap_part/$file.rs ;;
+    esac
     cp "$file" "$dir/before"
     case $edit in '|'*) edit="s$edit" ;; esac
     sed -i "$edit" "$file"

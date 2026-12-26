@@ -12,8 +12,15 @@ use parking_lot::Mutex;
 use snow::{params::NoiseParams, HandshakeState};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 use crate::protocol::{NONCE_SIZE, TAG_SIZE};
+
+// The contracts on `ReplayWindow`, `cfg_attr(verus_only, ..)`, are for Verus
+// alone: no other build sees them. See `../proof/README.md`.
+#[cfg(verus_only)]
+include!("../proof/src/replay_packet.rs");
 
 /// Noise protocol pattern: NKpsk0
 ///
@@ -636,12 +643,14 @@ pub struct PacketCipher {
 /// committed (decrypted and accepted). `rx_counter` is `1 + highest_seen`,
 /// starting at 0 meaning "nothing received yet". The bitmap is only
 /// meaningful once `rx_counter > 0`.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug)]
 struct ReplayWindow {
     rx_counter: u64,
     bitmap: [u64; Self::BITMAP_WORDS],
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl ReplayWindow {
     const WINDOW_SIZE: u64 = 1024;
     /// Maximum forward jump in counter values that this window
@@ -658,6 +667,7 @@ impl ReplayWindow {
     const MAX_FORWARD: u64 = Self::WINDOW_SIZE;
     const BITMAP_WORDS: usize = 16;
 
+    #[cfg_attr(verus_only, verus_spec(w => ensures w.rx_counter == 0))]
     const fn new() -> Self {
         Self {
             rx_counter: 0,
@@ -666,6 +676,10 @@ impl ReplayWindow {
     }
 
     /// Read-only check: is `received` in range and not yet committed?
+    #[cfg_attr(verus_only, verus_spec(yes =>
+        ensures yes <==> received != u64::MAX && !self.is_past(received) && !self.has(received)
+            && received - self.rx_counter <= 1024,
+    ))]
     fn is_valid(&self, received: u64) -> bool {
         // Reject the ceiling counter unconditionally. If `commit`
         // accepted `received == u64::MAX`, `rx_counter` would
@@ -709,6 +723,14 @@ impl ReplayWindow {
     /// boundary is unreachable (2^64 packets per session), but we
     /// prefer an explicit refusal to a subtle ambiguity at the
     /// ceiling.
+    #[cfg_attr(verus_only, verus_spec(yes =>
+        ensures
+            yes <==> old(self).admits(received),
+            !yes ==> final(self).rx_counter == old(self).rx_counter && final(self).bitmap@ == old(self).bitmap@,
+            yes ==> final(self).rx_counter == if received >= old(self).rx_counter { received + 1 } else { old(self).rx_counter as int },
+            yes ==> forall|n: u64| !final(self).is_past(n) ==>
+                (#[trigger] final(self).has(n) <==> n == received || old(self).has(n)),
+    ))]
     fn commit(&mut self, received: u64) -> bool {
         // Refuse the ceiling counter directly. `is_valid` is the
         // primary gate (see `ReplayWindow::is_valid`) but if a
@@ -732,7 +754,14 @@ impl ReplayWindow {
             let shift = (received - self.rx_counter).saturating_add(1);
             self.shift_bitmap_up(shift);
             self.rx_counter = received.saturating_add(1);
+            #[cfg(verus_only)]
+            proof_decl! { let ghost shifted = self.bitmap@; }
             self.bitmap[0] |= 1u64;
+            #[cfg(verus_only)]
+            proof! {
+                assert(1u64 << 0u64 == 1) by (bit_vector);
+                bit_written(shifted, self.bitmap@, 0, true);
+            }
             true
         } else {
             let age = self.rx_counter - 1 - received;
@@ -744,10 +773,39 @@ impl ReplayWindow {
             let mask = 1u64 << bit;
             let was_set = self.bitmap[word] & mask != 0;
             self.bitmap[word] |= mask;
+            #[cfg(verus_only)]
+            proof! {
+                bit_written(old(self).bitmap@, self.bitmap@, age as int, true);
+                let w = old(self).bitmap@[word as int];
+                assert(w & mask != 0 ==> w | mask == w) by (bit_vector) requires mask == 1u64 << bit, bit < 64;
+                if was_set { assert(self.bitmap@ =~= old(self).bitmap@); }
+            }
             !was_set
         }
     }
 
+    /// The log line of [`Self::shift_bitmap_up`]. Apart from it because Verus
+    /// does not read `tracing`'s macros: it takes for granted that logging
+    /// does not panic. It gets no part of the window, so it cannot change it.
+    #[cfg_attr(verus_only, verifier::external_body)]
+    #[cfg_attr(verus_only, verus_spec())]
+    fn warn_bitmap_reset(shift: u64) {
+        tracing::warn!(
+            shift,
+            window_size = Self::WINDOW_SIZE,
+            max_forward = Self::MAX_FORWARD,
+            "anti-replay bitmap reset on large forward jump; \
+             prior {} counters lost replay tracking",
+            Self::WINDOW_SIZE,
+        );
+    }
+
+    #[cfg_attr(verus_only, verus_spec(
+        ensures
+            final(self).rx_counter == old(self).rx_counter,
+            forall|i: int| 0 <= i < 1024 ==>
+                (#[trigger] bit(final(self).bitmap@, i) <==> i >= shift && bit(old(self).bitmap@, i - shift)),
+    ))]
     fn shift_bitmap_up(&mut self, shift: u64) {
         if shift == 0 {
             return;
@@ -763,20 +821,26 @@ impl ReplayWindow {
         // adversarial packet injection mid-stream). Log at warn
         // before zeroing.
         if shift >= (Self::BITMAP_WORDS as u64) * 64 {
-            tracing::warn!(
-                shift,
-                window_size = Self::WINDOW_SIZE,
-                max_forward = Self::MAX_FORWARD,
-                "anti-replay bitmap reset on large forward jump; \
-                 prior {} counters lost replay tracking",
-                Self::WINDOW_SIZE,
-            );
+            Self::warn_bitmap_reset(shift);
             self.bitmap = [0; Self::BITMAP_WORDS];
+            #[cfg(verus_only)]
+            proof! { assert forall|i: int| 0 <= i < 1024 implies !#[trigger] bit(self.bitmap@, i) by { zero_bit((i % 64) as u64); } }
             return;
         }
         let word_shift = (shift / 64) as usize;
         let bit_shift = (shift % 64) as u32;
         if bit_shift == 0 {
+            #[cfg_attr(verus_only, verus_spec(it =>
+                invariant
+                    self.rx_counter == old(self).rx_counter,
+                    word_shift == shift / 64, bit_shift == shift % 64, shift < 1024, bit_shift == 0,
+                    it.seq() == Seq::new(16, |k: int| (15 - k) as usize),
+                    forall|w: int| 0 <= w < 16 ==> #[trigger] self.bitmap@[w] == if w >= 16 - it.index() {
+                        moved_word(old(self).bitmap@, word_shift as int, bit_shift, w)
+                    } else {
+                        old(self).bitmap@[w]
+                    },
+            ))]
             for i in (0..Self::BITMAP_WORDS).rev() {
                 self.bitmap[i] = if i >= word_shift {
                     self.bitmap[i - word_shift]
@@ -785,6 +849,17 @@ impl ReplayWindow {
                 };
             }
         } else {
+            #[cfg_attr(verus_only, verus_spec(it =>
+                invariant
+                    self.rx_counter == old(self).rx_counter,
+                    word_shift == shift / 64, bit_shift == shift % 64, shift < 1024, bit_shift > 0,
+                    it.seq() == Seq::new(16, |k: int| (15 - k) as usize),
+                    forall|w: int| 0 <= w < 16 ==> #[trigger] self.bitmap@[w] == if w >= 16 - it.index() {
+                        moved_word(old(self).bitmap@, word_shift as int, bit_shift, w)
+                    } else {
+                        old(self).bitmap@[w]
+                    },
+            ))]
             for i in (0..Self::BITMAP_WORDS).rev() {
                 let hi = if i >= word_shift {
                     self.bitmap[i - word_shift] << bit_shift
@@ -799,6 +874,8 @@ impl ReplayWindow {
                 self.bitmap[i] = hi | lo;
             }
         }
+        #[cfg(verus_only)]
+        proof! { moved_up(old(self).bitmap@, self.bitmap@, shift as int); }
     }
 }
 
