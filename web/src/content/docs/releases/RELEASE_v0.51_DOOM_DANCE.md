@@ -4,18 +4,20 @@ description: "Release notes for Net v0.51.0 — DooM Dance — what shipped, wha
 ---
 # Net v0.51 — "DooM Dance"
 
-*Gunship, featuring Carpenter Brut and Gavin Rossdale, 2023. v0.51 routes AI inference across GPU clusters: each cluster says how soon it can start a model, and each request goes where it starts soonest. Building that and breaking it on purpose turned up faults that affect every service, so calls, streams and first connections now survive packet loss, outages and restarts much better. Daemons with up to 4 GiB of state can move. 0.50 and 0.51 nodes still talk, but readiness updates and stream resets do not cross between them, so upgrade the nodes that use either together.*
+*Gunship, featuring Carpenter Brut and Gavin Rossdale, 2023. v0.51 routes AI inference across GPU clusters: each cluster says how soon it can start a model, and each request goes where it starts soonest. Building that and breaking it on purpose turned up faults that affect every service, so calls, streams and first connections now survive packet loss, outages and restarts much better. One call can carry 4 MiB each way, and daemons with up to 4 GiB of state can move. 0.50 and 0.51 nodes still exchange small calls, but larger ones, agent tasks (A2A), readiness updates and stream resets do not cross between them, so upgrade the nodes that use any of these together.*
 
 ## What's in it
 
 - **GPU federation.** A new example and guide put one Net node in front of each GPU cluster, with an OpenAI-style HTTP endpoint. It works with simulated clusters or with servers such as vLLM and LM Studio.
 - **Organization calls that weigh more.** A call can prefer the provider that has its prompt cached, put a price on a partner's capacity, and avoid a provider that just failed. These are in Rust. `prepare`, in every language, saves the first call a round trip.
 - **Readiness for large fleets.** A node can watch 4,096 pairs of service and provider, up from 256, and updates that travel together share one signature.
+- **Messages up to 4 MiB.** Requests, replies and stream items used to need cutting up by hand past about 8 KB. Only unary replies could be larger, up to 1 MiB.
 - **Outages end calls instead of hanging them.** After a 15 s outage, an nRPC service could never answer that caller again.
 - **First connections survive packet loss.** At 10% loss, 17 of 200 connections used to fail. Now none do.
-- **Larger daemon moves.** A daemon with up to 4 GiB of state can migrate, if the target allows it.
+- **Larger daemon moves.** A daemon with up to 4 GiB of state can migrate, if the target allows it. A target that crashes in the handover no longer takes the daemon with it.
+- **Replicas that fell too far behind can recover**, together with a tasks or memories store on them.
 - **Stores that trim themselves.** A persistent tasks or memories store no longer keeps its whole history, or refuses writes at 3 GiB.
-- **Fewer things that pile up or wait forever**, from two rounds of failure-mode fixes.
+- **Fewer things that pile up or wait forever**, from several rounds of failure-mode fixes.
 
 The measurements below come from different machines and setups, named with each table. The GPU clusters in them are simulated. **Nothing here has been run on a real GPU yet.**
 
@@ -71,7 +73,8 @@ New on the Rust `OrgClient`:
 - **One signature for up to 16 updates.** With 20 sites of 50 models each and one GPU pool per site, signatures fell from 7,896 to 819 a second and CPU use from 2.1 to 1.0 cores.
 - **Changed waits arrive at once.** An estimate that moves by 50 ms or more no longer waits for the next two-second sample.
 - **"Not ready" can say when.** With nobody ready, a call goes to the provider that will be ready soonest.
-- **Providers stay in sight.** Subscriptions that are lost, unanswered or gone quiet are sent again within seconds instead of at the 15 s renewal. A new announcement or a restart no longer hides a provider's other services.
+- **Lost updates are asked for again** after about a round trip, also through relays and organization leaders. On loopback, a lost first subscription is repaired in 0.10–0.22 s instead of about 1 s, and an update lost behind a relay or leader in 0.11–0.23 s instead of 1.0–2.1 s.
+- **Providers stay in sight.** Subscriptions that stay unanswered or go quiet are sent again within seconds instead of at the 15 s renewal. A new announcement or a restart no longer hides a provider's other services.
 - **Updates reach peers that dialed in.** A node that connected with `connect_via` never got any, and nothing said so.
 
 | 20 sites × 50 models, 3 ingresses, separate processes on one Mac | Before | After |
@@ -80,7 +83,7 @@ New on the Rust `OrgClient`:
 | Every site in sight after a start, 5% packet loss | 5–17 s | 4–6 s |
 | Site out of sight while it announces four times in 9 s, no loss | 2.0 and 4.1 s | 0 s, twice |
 
-"Before" is during this release, just before each fix. The first row is one run each; two shorter runs after the fix had 0.1 and 1.0 s of 25 s.
+"Before" is during this release, just before each fix, and "After" is from before lost updates were asked for again. The first row is one run each; two shorter runs after the fix had 0.1 and 1.0 s of 25 s.
 
 ---
 
@@ -95,6 +98,7 @@ New on the Rust `OrgClient`:
 | Requests that fail or take over 3 s while one of two sites is cut off | 45 of 240 | 0 |
 | A restarted site is called again | after 9–19 s | after about 1 s |
 
+- **One `send` is one item, up to 4 MiB,** for requests, replies and stream items, native and in the browser. It spends one flow-control credit. Each node limits what it holds for one peer and in total, and answers `Backpressure` past that. A protected service checks the caller's credentials before it takes in the whole body.
 - **nRPC streams resume after an outage.** Calls that were open on them end with a transport error, so an answer that was cut never looks complete. They may have run.
 - **A stopping provider says so.** Its calls end with `Internal`, which the default retry policy retries. They used to end as "cancelled by caller".
 - **A large reply that is lost does not run the handler again.** The error says the handler ran (`handler_ran` in Rust and Python, `handlerRan` in Node), and default retry policies leave it alone.
@@ -102,6 +106,7 @@ New on the Rust `OrgClient`:
 - **Busy servers answer.** A request that meets a full service queue gets `Backpressure`. Large replies wait for a slot, 64 per node.
 - **Lost packets are resent sooner.** A second loss on a reliable stream no longer waits for a doubling timeout.
 - **The end of a stream can be watched.** `onStreamTerminal` in Node and TypeScript, `open_stream_terminals` in Python, `OpenStreamTerminals` in Go and `net_mesh_open_stream_terminals` in C say when a raw stream has ended for good.
+- **A lost handshake reply is repeated before `start()` too**, for as long as the peer keeps asking. Packets read before `start()` are kept in order instead of dropped.
 - **Keep-attached in Go and C**, with a `peer_store` that redials after a restart.
 - **The point-to-point adapter** acknowledges, resends and orders reliable streams, and bounds what it holds. A slow reader holds the sender back instead of losing the connection.
 
@@ -119,7 +124,9 @@ A snapshot over 64 MiB is written to disk in 4 MiB chunks, encrypted for the tar
 
 - **It is off until the target allows it.** Call `set_migration_limits` before `start()`: `setMigrationLimits` in TypeScript, `SetMigrationLimits` in Go, `net_compute_runtime_set_migration_limits` in C. Both nodes need a chunk directory and a session with each other.
 - **State in pieces.** A daemon can give and take its state with `snapshot_chunk` and `restore_chunk`, so it is not copied whole in memory.
-- **Signed snapshots carry a date.** A target takes one only within 10 minutes of its own clock, and never restores the same one twice while it keeps running.
+- **A target crash in the handover does not lose the daemon.** The source keeps the stopped daemon frozen until the target says it is live. If the target restarts without it, the daemon goes on at the source. If the target stays silent, `frozen_daemons()` lists the copy and `bring_back()` has it go on, in every language. Do that only if the target stays down, or two copies may run. A frozen copy is kept for an hour.
+- **Large events move too.** Events over 7,000 bytes, up to 64 MiB each, used to break a move off.
+- **Signed snapshots carry a date.** A target takes one only within 10 minutes of its own clock, and never restores the same one twice. It remembers that across a restart if it has a chunk directory.
 - **Channels joined during a move** no longer miss what is published in between.
 - **The last events are kept** when the source itself drives the move. They could be dropped if a heartbeat came at the wrong moment.
 - **`wait()` returns once the daemon is live** on its target.
@@ -135,13 +142,17 @@ A snapshot over 64 MiB is written to disk in 4 MiB chunks, encrypted for the tar
 - **Several chunks travel at once** from every binding, and silent peers no longer hold up the search for a holder.
 - **`retention_slack`**, off by default, lets a persistent file go an eighth over its caps before a sweep rewrites it.
 - **`peer_sync_bytes_per_s`** limits how much a leader sends one replica that is catching up, 125 MB/s by default. Use one value on every channel.
+- **A replica can start where its leader's log begins.** An empty persistent replica does so by itself, so new ones can join a trimmed channel. One that holds events keeps them and waits, unless you set `on_behind_retention` to `Reset`: then its old log is set aside on disk and it starts again. A tasks or memories store on it takes over the leader's state, up to 512 MiB, if the store is open on both.
+- **A store stops at a hole in its log** instead of carrying on as if nothing were missing.
 - **A stalled replica no longer elects itself** over a live leader.
 - **An unused Redex file reserves no memory.** `max_memory_bytes` now defaults to 0.
 
 ---
 
-## Bindings, browser and MCP
+## Bindings, browser, agents and MCP
 
+- **Agent tasks (A2A)** are plain JSON of up to 4 MiB. What accompanies a prompt is limited to 64 KiB, and an executor limits what it holds for one submitter and in total. Every status reply carries the whole brief, so put bulk in an artifact.
+- **A new `agent_swarm` example** has agents of one organization talk through hubs, and cuts them off when they are revoked.
 - **Limits in every binding:** the inbound queue, protected calls and the replay guard. A replay setting that contradicts itself is now an error, not a panic.
 - **Go** fails with `ErrTooManyWaiting` past 4,000 waiting calls or 4,000 waiting stream reads, before the runtime runs out of threads. `SetWaitLimits` changes that.
 - **Python:** idle async subscribers hold no threads, and `AsyncMeshNode.events()` wakes when an event arrives.
@@ -161,17 +172,20 @@ Everything published moves to **0.51.0**: every manifest and pin, the Python bou
 
 ## Breaking changes
 
-**On the wire.** 0.50 and 0.51 nodes connect and call each other, with four limits:
+**On the wire.** 0.50 and 0.51 nodes connect and call each other, with six limits:
 
+- **Requests, replies and items over about 8 KB** do not cross between versions. This includes unary replies up to 1 MiB, which 0.50 nodes can send each other: the old format is gone, and nothing is negotiated.
+- **A2A has a new encoding.** Both ends need the same version, whatever the size.
 - **Readiness updates (`0x0C03`) have a new layout.** Each version drops the other's, so providers look unknown across versions, and calls are placed without readiness.
 - **`StreamReset` grew from 8 to 16 bytes.** Between versions, a stream that fails in an outage stays failed for the session, as before. This includes browser pages and their anchors.
-- **Daemon migration from 0.50 to 0.51:** 0.50 does not date its snapshots, so a target refuses them unless its own `MigrationOrchestratorPolicy` or `bind_expected_orchestrator` names the orchestrator.
+- **Daemon migration from 0.50 to 0.51:** 0.50 does not date its snapshots, so a target refuses them unless its own `MigrationOrchestratorPolicy` or `bind_expected_orchestrator` names the orchestrator. With 0.50 on any side there is no frozen copy, and an event over 7,000 bytes still breaks the move off.
 - **The point-to-point adapter** is reliable only when both ends run 0.51.
 
 **On disk.** 0.50 refuses to open a tasks, memories or NetDB store once 0.51 has checkpointed it. Back it up if you may need to go back.
 
 **Behaviour**
 
+- Opening a tasks or memories store whose saved state ends before its log begins fails with `StateBehindLog`.
 - A persistent store's log is no longer its full history. Tailing from 0 returns `Lagged` once a checkpoint exists.
 - A blob over 16 MiB published through the mesh adapter has no single content hash, so `net_blob_ref_hash` fails for it. Fetch it by its reference.
 - Calls of a provider that stops end with `Internal`, not `Cancelled`, and are retried by default.
@@ -182,10 +196,11 @@ Everything published moves to **0.51.0**: every manifest and pin, the Python bou
 
 **Rust API**
 
+- The minimum Rust version goes from 1.100 to 1.101.
 - `OrgAccess` and `OrgAdmission` each have a new variant, and `ReadinessEvaluation::NotReady` a new field. Exhaustive matches need an update.
 - `MigrationMessage` has new variants, `SnapshotProof` has a date and a variable size, and `SnapshotProof::is_valid` is now `check`.
 - `decode_attestation` is now `decode_attestations` and returns a list.
-- New public fields break struct literals: `RedexFileConfig::retention_slack`, `ReplicationConfig::peer_sync_bytes_per_s`, `NetAdapterConfig::inbound_queue_bytes` and `inbound_queue_events`, `MeshNodeConfig::proximity_max_nodes` and `proximity_max_edges`, and `StreamReset::resume_at`.
+- New public fields break struct literals: `RedexFileConfig::retention_slack`, `ReplicationConfig::peer_sync_bytes_per_s` and `on_behind_retention`, `NetAdapterConfig::inbound_queue_bytes` and `inbound_queue_events`, `MeshNodeConfig::proximity_max_nodes` and `proximity_max_edges`, and `StreamReset::resume_at`.
 
 The C ABI only grows. `NET_ORG_ABI_VERSION` goes from `0x0002` to `0x0003`, so rebuild Go and C programs against the new `libnet`.
 
@@ -193,8 +208,9 @@ The C ABI only grows. `NET_ORG_ABI_VERSION` goes from `0x0002` to `0x0003`, so r
 
 ## How to upgrade
 
-Bump to 0.51.0 and rebuild. Nodes can be upgraded one at a time, with these exceptions:
+Bump to 0.51.0 and rebuild, with Rust 1.101 or later if you build from source. Nodes can be upgraded one at a time, with these exceptions:
 
+- **Calls over 8 KB and A2A:** upgrade both ends together.
 - **Sensing:** upgrade providers and the nodes that call them together. Until then, calls work but ignore load.
 - **Browser pages:** ship the page and its anchor together.
 - **Daemon migration:** upgrade sources and orchestrators before targets, and keep clocks in step.
@@ -207,12 +223,12 @@ Bump to 0.51.0 and rebuild. Nodes can be upgraded one at a time, with these exce
 
 ## Not in this release
 
-- **GPU federation** on real GPUs or on Windows, prompts over 8 KB in one packet (the example uploads them in pieces), and end-user identity in usage records.
+- **GPU federation** on real GPUs or on Windows, and end-user identity in usage records.
 - **Rust only so far:** `preferring`, `insisting`, `avoiding`, `charging`, `SameOrgOrGranted`, `is_watched` and the proximity graph's limits.
-- **Sensing at heavy loss:** a lost packet still hides the services it carried until their next update.
-- **Handshakes:** if the accepting node is not started and accepts nobody else, a lost reply to a direct connection is still not repeated.
-- **Replication:** a persistent replica that retention has left behind is reported but cannot recover, and an empty one cannot join. A plan is in `docs/internal/plans/REPLICA_DURABLE_START_PLAN.md`.
-- **Migration:** a single event over about 7 KB still breaks a move off, and a restarted target forgets which snapshots it has restored.
+- **Sensing:** a lost first subscription still takes about 1 s over a path nobody has measured, as does a lost first update from a restarted provider. Interests registered without a lease are not repeated.
+- **Large protected requests on slow links:** a call's proof lasts at most 30 s, so 4 MiB needs about 1.2 Mbit/s.
+- **Replication:** stores built on your own `CortexAdapter` fold do not take over a leader's state.
+- **Migration:** a daemon can still be lost if its source and target both crash in the handover.
 - **Performance figures** for the failure-mode fixes. What each one leaves open is in `docs/internal/misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md`.
 - **The public mesh:** still a plan.
 

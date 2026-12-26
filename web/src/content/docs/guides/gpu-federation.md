@@ -149,13 +149,13 @@ first token.
 One ingress senses at most 32 sites per model. Further sites stay callable but
 have no readiness.
 
-### Send prompts longer than 8 KB
+### Send very long prompts
 
-A request to a protected service has to fit in one packet, about 8 KB with its
-proof. So does each item of a streamed answer. Most real prompts are longer, and
-such a call fails with an encoding error.
+A request may have up to 4 MiB, and so may each item of a streamed answer. The whole
+request has to arrive within 30 seconds, because its proof lasts no longer.
 
-Serve with `serve_org_duplex` and call with `call_duplex` instead. The first item
+For longer prompts or slow links, serve with `serve_org_duplex` and call with
+`call_duplex` instead. The first item
 describes the request, the next ones carry the body in pieces, and the answer
 streams back as before. Site selection, `preferring` and cancelling work the same.
 `Upload` in the example does this.
