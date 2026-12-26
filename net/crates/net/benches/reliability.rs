@@ -94,7 +94,7 @@ fn bench_on_ack_cumulative(c: &mut Criterion) {
                 }
                 s
             },
-            |s| s.on_ack(1000),
+            |s| s.on_ack(1000, 1000),
             BatchSize::SmallInput,
         )
     });
@@ -112,7 +112,7 @@ fn bench_on_ack_ranges(c: &mut Criterion) {
                 }
                 s
             },
-            |s| s.on_ack_ranges(0, &[(1, 1000)]),
+            |s| s.on_ack_ranges(0, &[(1, 1000)], 1000),
             BatchSize::SmallInput,
         )
     });

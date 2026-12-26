@@ -38024,7 +38024,7 @@ impl MeshNode {
                             // from lingering, timing out, and spuriously
                             // resending (or, post-H-3, spuriously failing).
                             let resends = state.with_reliability(|r| {
-                                r.on_ack(grant.ack_seq);
+                                r.on_ack(grant.ack_seq, state.current_tx_seq());
                                 r.take_resends()
                             });
                             if state.wants_larger_window()
@@ -38116,7 +38116,7 @@ impl MeshNode {
                     continue;
                 };
                 let resends = state.with_reliability(|r| {
-                    r.on_ack_ranges(ack.ack_seq, &ack.ranges);
+                    r.on_ack_ranges(ack.ack_seq, &ack.ranges, state.current_tx_seq());
                     r.take_resends()
                 });
                 drop(state);

@@ -27,6 +27,10 @@ pub(super) open spec fn no_less(a: Option<u64>, b: Option<u64>) -> bool { b matc
 pub(super) open spec fn in_order<P: Numbered>(packets: Seq<P>) -> bool {
     forall|i: int, j: int| 0 <= i < j < packets.len() ==> (#[trigger] packets[i]).number() <= (#[trigger] packets[j]).number()
 }
+/// An acknowledgement of nothing from `next` on.
+pub(super) open spec fn only_below(ack: u64, ranges: Seq<(u64, u64)>, next: u64) -> bool {
+    ack <= next && forall|i: int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).1 <= next
+}
 
 impl<P: Numbered> Window<P> {
     pub(super) closed spec fn wf(self) -> bool { in_order(self.pending@) }
@@ -174,10 +178,11 @@ pub(super) enum Call {
     Release(usize),
     /// The packet with this number was sent without a slot.
     Send(u64),
-    /// An acknowledgement of everything below this number.
-    Ack(u64),
+    /// An acknowledgement of everything below the first number arrives. The second is the next one that
+    /// the sender will hand out then.
+    Ack(u64, u64),
     /// One that has these ranges as well.
-    AckRanges(u64, Vec<(u64, u64)>),
+    AckRanges(u64, Vec<(u64, u64)>, u64),
     /// The timeout gives up on the packets with these numbers. Any others may be sent again.
     TimedOut(Vec<u64>),
     /// The receiver acknowledged a reset: what was sent before is written off.
@@ -211,9 +216,17 @@ pub(super) open spec fn grown(calls: Seq<Call>, limit: int, i: int) -> int decre
 pub(super) open spec fn sent(calls: Seq<Call>, log: Seq<Outcome>, i: int, n: u64) -> bool {
     calls[i] == Call::Send(n) || calls[i] == Call::Register(n) && log[i].done
 }
-/// Call `j` says that the receiver has `n`.
+/// Call `j` says that the receiver has `n`, and says so only of numbers handed out by then.
 pub(super) open spec fn says_received(calls: Seq<Call>, j: int, n: u64) -> bool {
-    match calls[j] { Call::Ack(a) => n < a, Call::AckRanges(a, r) => n < a || within(r@, n), _ => false }
+    match calls[j] {
+        Call::Ack(a, next) => a <= next && n < a,
+        Call::AckRanges(a, r, next) => only_below(a, r@, next) && (n < a || within(r@, n)),
+        _ => false,
+    }
+}
+/// With call `j` an acknowledgement arrived before `n` was handed out.
+pub(super) open spec fn before_handed_out(calls: Seq<Call>, j: int, n: u64) -> bool {
+    match calls[j] { Call::Ack(_, next) => next <= n, Call::AckRanges(_, _, next) => next <= n, _ => false }
 }
 /// Call `j` took the slot of packet `n`, or came after a reset that wrote it off.
 pub(super) open spec fn displaced(calls: Seq<Call>, log: Seq<Outcome>, j: int, n: u64) -> bool { calls[j] is Resume || log[j].evicted == Some(n) }
@@ -245,6 +258,8 @@ impl Keep<Sent> for GiveUpOn<'_> {
 /// - A packet that was sent can still be sent again, unless an acknowledgement says that the receiver
 ///   has it, a reset was acknowledged after it, a packet sent without a slot took its place, or the
 ///   stream has given up on it or a later one, which `abandoned_seq` then says.
+/// - An acknowledgement that arrived before a number was handed out is never the reason that the packet
+///   with that number cannot be sent again. One that beat the registration of its packet can be.
 /// - The packets are in the order of their numbers, in which a NACK looks for them.
 /// - The window has no packet that was not sent.
 /// - Reserved slots are exactly those reserved and neither used nor given back.
@@ -260,6 +275,7 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
     ensures r.1@.len() == calls@.len(),
         forall|i: int, n: u64| 0 <= i < calls@.len() && #[trigger] sent(calls@, r.1@, i, n) ==> r.0.tracks(n) || no_less(r.0.given_up(), Some(n))
             || exists|j: int| 0 <= j < calls@.len() && #[trigger] ended(calls@, r.1@, i, j, n),
+        forall|j: int, n: u64| 0 <= j < calls@.len() && #[trigger] says_received(calls@, j, n) ==> !before_handed_out(calls@, j, n),
         r.0.wf(),
         forall|n: u64| #[trigger] r.0.tracks(n) ==> exists|i: int| 0 <= i < calls@.len() && #[trigger] sent(calls@, r.1@, i, n),
         r.0.given_up() is Some ==> exists|i: int| 0 <= i < calls@.len() && #[trigger] calls@[i] is TimedOut,
@@ -310,11 +326,16 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
                 if let Some(oldest) = window.make_room() { outcome.evicted = Some(oldest.seq()); }
                 window.push(Sent(*n));
             }
-            Call::Ack(a) => window.acknowledge_below(*a, &mut Unheard),
-            Call::AckRanges(a, ranges) => {
-                window.acknowledge_below(*a, &mut Unheard);
-                window.set_sacked(ranges);
-                window.acknowledge_sacked(&mut Unheard);
+            Call::Ack(a, next) => {
+                let none: Vec<(u64, u64)> = Vec::new();
+                if speaks_of_sent(*a, &none, *next) { window.acknowledge_below(*a, &mut Unheard); }
+            }
+            Call::AckRanges(a, ranges, next) => {
+                if speaks_of_sent(*a, ranges, *next) {
+                    window.acknowledge_below(*a, &mut Unheard);
+                    window.set_sacked(ranges);
+                    window.acknowledge_sacked(&mut Unheard);
+                }
             }
             Call::TimedOut(numbers) => window.retain(&mut GiveUpOn(numbers)),
             Call::Resume => window.forget_sent(),
@@ -342,8 +363,8 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
                     by_number(left, was.packets_view(), gone);
                     number_insert(left, i, Sent(n));
                 }
-                Call::Ack(a) => { by_number(window.packets_view(), was.packets_view(), gone); }
-                Call::AckRanges(a, r) => { by_number(window.packets_view(), was.packets_view(), gone); }
+                Call::Ack(a, _) => { by_number(window.packets_view(), was.packets_view(), gone); }
+                Call::AckRanges(a, r, _) => { by_number(window.packets_view(), was.packets_view(), gone); }
                 _ => {}
             }
             assert forall|n: u64| #[trigger] was.tracks(n) implies window.tracks(n) || gone(n) || no_less(window.given_up(), Some(n)) by {}
@@ -374,6 +395,13 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
             if window.given_up() is Some && !(c[at as int] is TimedOut) { let i = choose|i: int| 0 <= i < at && #[trigger] c[i] is TimedOut; assert(c[i] is TimedOut); }
         }
         at += 1;
+    }
+    proof {
+        assert forall|j: int, n: u64| 0 <= j < calls@.len() && #[trigger] says_received(calls@, j, n) implies !before_handed_out(calls@, j, n) by {
+            if let Call::AckRanges(a, r, next) = calls@[j] {
+                if n >= a { let i = choose|i: int| 0 <= i < r@.len() && (#[trigger] r@[i]).0 <= n < r@[i].1; assert(r@[i].1 <= next); }
+            }
+        }
     }
     (window, log)
 }

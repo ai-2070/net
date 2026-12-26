@@ -72,6 +72,25 @@ pub(super) fn in_runs(runs: &[(u64, u64)], seq: u64) -> bool {
     false
 }
 
+/// Whether an acknowledgement speaks only of numbers below `next_seq`, the next
+/// one to be handed out. One of a later number is no receipt: the peer cannot
+/// have what was not sent.
+#[cfg_attr(verus_only, verus_spec(yes => ensures yes == only_below(ack_seq, ranges@, next_seq)))]
+pub(super) fn speaks_of_sent(ack_seq: u64, ranges: &[(u64, u64)], next_seq: u64) -> bool {
+    let mut at = 0;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant at <= ranges@.len(), forall|i: int| 0 <= i < at ==> (#[trigger] ranges@[i]).1 <= next_seq,
+        decreases ranges@.len() - at
+    ))]
+    while at < ranges.len() {
+        if ranges[at].1 > next_seq {
+            return false;
+        }
+        at += 1;
+    }
+    ack_seq <= next_seq
+}
+
 /// See the [module](self).
 #[cfg_attr(verus_only, verus_verify)]
 pub(super) struct Window<P> {

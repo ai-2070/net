@@ -7647,7 +7647,7 @@ mod tests {
         sender
             .try_stream(GAPPED)
             .expect("stream")
-            .with_reliability(|r| r.on_ack_ranges(report.ack_seq, &report.ranges));
+            .with_reliability(|r| r.on_ack_ranges(report.ack_seq, &report.ranges, 2));
 
         // The sender's recovery surface now holds 0 and only 0.
         let recoverable: Vec<u64> =
@@ -8119,7 +8119,7 @@ mod tests {
         session
             .try_stream(7)
             .unwrap()
-            .with_reliability(|r| r.on_ack(3));
+            .with_reliability(|r| r.on_ack(3, 3));
         session.close_stream(7);
         assert!(session.is_send_failed(7));
         drop(in_progress);
@@ -8371,7 +8371,7 @@ mod tests {
         }
         let state = session.try_stream(16).unwrap();
         state.apply_authoritative_grant(20_000);
-        state.with_reliability(|r| r.on_ack(1));
+        state.with_reliability(|r| r.on_ack(1, 1));
         drop(state);
         session.close_stream(16);
         session.open_stream_full(16, true, 1, 100_000);

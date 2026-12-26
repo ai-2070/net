@@ -23,7 +23,7 @@ mod received;
 mod window;
 
 use received::Received;
-use window::{in_runs, Numbered, Window};
+use window::{in_runs, speaks_of_sent, Numbered, Window};
 
 /// One stream's delivery mode **and where it began** — the single
 /// answer the wire's acknowledgement accounting, the consumer's
@@ -321,8 +321,21 @@ pub trait ReliabilityMode: Send + Sync {
     /// `ack_seq` has been received, so drop them from the retransmit
     /// window (H-9). Without this, packets linger in `pending` on the
     /// happy path until they spuriously time out and get resent (and,
-    /// post-H-3, spuriously give up). Default no-op.
-    fn on_ack(&mut self, _ack_seq: u64) {}
+    /// post-H-3, spuriously give up).
+    ///
+    /// `next_seq` is the next sequence this side will hand out. Read it under
+    /// the lock that guards this mode: whatever the peer has was handed out
+    /// before. An acknowledgement of a later sequence comes from a peer that
+    /// lies, or from an earlier stream with this id, so nothing of it is
+    /// applied, and the answer is `false`. Applied, it would count for packets
+    /// not sent yet, which would then never be sent again.
+    ///
+    /// A sequence counts as handed out from its admission on, before its
+    /// packet is sent and registered, so an acknowledgement that beats the
+    /// registration is applied. Default: applied, as there is nothing to do.
+    fn on_ack(&mut self, _ack_seq: u64, _next_seq: u64) -> bool {
+        true
+    }
 
     /// Sender-side: a positive SACK-range ack arrived (R-3).
     /// `ack_seq` carries the cumulative ack (applied exactly like
@@ -331,9 +344,13 @@ pub trait ReliabilityMode: Send + Sync {
     /// from the retransmit window — the receiver has them, so they
     /// leave in-flight accounting and are never retransmit-eligible
     /// again. This is what stops one lost head packet from RTO-
-    /// flooding every tracked packet behind it. Default no-op
-    /// (fire-and-forget tracks nothing).
-    fn on_ack_ranges(&mut self, _ack_seq: u64, _ranges: &[(u64, u64)]) {}
+    /// flooding every tracked packet behind it. Not applied, and
+    /// `false`, if it or a range is past `next_seq`, as for
+    /// [`Self::on_ack`]. Default: nothing to do (fire-and-forget
+    /// tracks nothing).
+    fn on_ack_ranges(&mut self, _ack_seq: u64, _ranges: &[(u64, u64)], _next_seq: u64) -> bool {
+        true
+    }
 
     /// Receiver-side: the current out-of-order received runs above
     /// [`Self::rx_ack_seq`], newest-first (descending by end), at
@@ -768,7 +785,8 @@ pub struct ReliableStream {
     /// NACK-vs-SACK contradictions observed: a NACK named a seq that
     /// a prior SACK (in `window`) positively acknowledged.
     /// Positive ack wins — the packet is already out of the window —
-    /// so this only counts (R-3). Best-effort signal, NOT proof of a
+    /// so this only counts (R-3). Also counts acknowledgements of sequences
+    /// not handed out yet. Best-effort signal, NOT proof of a
     /// hostile peer: the receiver's NACK and SACK for one gap travel
     /// as separate datagrams and can reorder on the wire (or a stale
     /// prior-tick NACK can arrive after a fresher SACK), so an honest
@@ -1278,6 +1296,7 @@ impl ReliableStream {
     /// the two ride separate datagrams that reorder independently on
     /// the wire, so an honest peer on a lossy/jittery link raises this
     /// too. Alert on sustained growth, not a single count.
+    /// Acknowledgements of sequences not handed out yet count here as well.
     #[inline]
     pub fn protocol_anomalies(&self) -> u64 {
         self.protocol_anomalies
@@ -1641,7 +1660,11 @@ impl ReliabilityMode for ReliableStream {
         self.received.next_expected()
     }
 
-    fn on_ack(&mut self, ack_seq: u64) {
+    fn on_ack(&mut self, ack_seq: u64, next_seq: u64) -> bool {
+        if !speaks_of_sent(ack_seq, &[], next_seq) {
+            self.protocol_anomalies = self.protocol_anomalies.saturating_add(1);
+            return false;
+        }
         // Pop-front fast path (PERF_AUDIT §3.4): the retransmit
         // window is seq-ordered, so the acked prefix lives at the
         // head. Pre-fix
@@ -1667,14 +1690,19 @@ impl ReliabilityMode for ReliableStream {
         if self.recover.is_some_and(|r| ack_seq > r) {
             self.recover = None;
         }
+        true
     }
 
-    fn on_ack_ranges(&mut self, ack_seq: u64, ranges: &[(u64, u64)]) {
+    fn on_ack_ranges(&mut self, ack_seq: u64, ranges: &[(u64, u64)], next_seq: u64) -> bool {
+        if !speaks_of_sent(ack_seq, ranges, next_seq) {
+            self.protocol_anomalies = self.protocol_anomalies.saturating_add(1);
+            return false;
+        }
         // Cumulative prune first — pop-front fast path + RTT
         // sample + window growth + fast-recovery exit.
-        self.on_ack(ack_seq);
+        self.on_ack(ack_seq, next_seq);
         if ranges.is_empty() {
-            return;
+            return true;
         }
         // Remember the newest SACK view for the NACK contradiction
         // check (best-effort; last message wins, ≤ MAX_ACK_RANGES).
@@ -1707,6 +1735,7 @@ impl ReliabilityMode for ReliableStream {
         // `recover` is intentionally NOT cleared by ranges — only a
         // cumulative ack past the recover point ends a loss episode
         // (T-1); the head gap is by definition still missing.
+        true
     }
 
     fn build_ack_ranges(&self, max_ranges: usize) -> Vec<(u64, u64)> {
@@ -1851,6 +1880,9 @@ pub fn create_reliability_mode(reliable: bool, max_pending: usize) -> Box<dyn Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// For a test that acknowledges only what it sent.
+    const SENT: u64 = u64::MAX;
 
     /// Test helper: build a `RetransmitDescriptor` from the legacy
     /// `(seq, packet_bytes)` shape these tests were written against.
@@ -2106,7 +2138,7 @@ mod tests {
         );
 
         // The ack the old horizon never waited for.
-        s.on_ack(1);
+        s.on_ack(1, SENT);
         assert!(!s.has_pending(), "a late ack retires the packet");
         assert!(!s.take_failed(), "and nothing was ever given up on");
     }
@@ -2149,7 +2181,7 @@ mod tests {
         s.on_send(descriptor(0, Bytes::from_static(b"x")));
         std::thread::sleep(Duration::from_millis(15));
         assert_eq!(s.get_timed_out().len(), 1, "timed-out packet retransmitted");
-        s.on_ack(1); // ack — but seq 0 was retransmitted
+        s.on_ack(1, SENT); // ack — but seq 0 was retransmitted
         assert_eq!(
             s.srtt, None,
             "Karn: no RTT sample taken from a retransmitted packet"
@@ -2166,7 +2198,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             resent += s.get_timed_out().len();
         }
-        s.on_ack(seq + 1);
+        s.on_ack(seq + 1, SENT);
         resent
     }
 
@@ -2277,7 +2309,7 @@ mod tests {
         assert_eq!(resent.len() as u64, kept.div_ceil(resent[0].wire_bytes()));
         assert_eq!(resent[0].seq, 0, "the oldest first");
         assert!(s.get_timed_out().is_empty(), "no room until some arrive");
-        s.on_ack(4);
+        s.on_ack(4, SENT);
         let more: Vec<u64> = s.take_resends().iter().map(|d| d.seq).collect();
         assert_eq!(more, [16, 17, 18, 19, 20], "four made room, and it grew");
 
@@ -2333,7 +2365,7 @@ mod tests {
         };
         let resent: Vec<u64> = s.on_nack(&nack).iter().map(|d| d.seq).collect();
         assert_eq!(resent, [0]);
-        full.on_ack(32);
+        full.on_ack(32, SENT);
         let resent: Vec<u64> = s.get_timed_out().iter().map(|d| d.seq).collect();
         assert_eq!(resent, [1], "the other one once there is room");
     }
@@ -2398,7 +2430,7 @@ mod tests {
 
         // Once the gap is repaired (ack advances past it), a NACK for a
         // NEW, later gap reacts again.
-        s.on_ack(4); // seq 3 acked → recovery ends
+        s.on_ack(4, SENT); // seq 3 acked → recovery ends
         std::thread::sleep(Duration::from_millis(2));
         s.on_send(descriptor(10, Bytes::from_static(b"x")));
         let nack2 = NackPayload {
@@ -2407,7 +2439,7 @@ mod tests {
         };
         assert_eq!(s.on_nack(&nack2).len(), 1, "a new gap reacts");
         std::thread::sleep(Duration::from_millis(10));
-        s.on_ack(11);
+        s.on_ack(11, SENT);
         assert!(window(&s) < window1, "a loss after the cut cuts it again");
     }
 
@@ -2436,21 +2468,21 @@ mod tests {
         // 4 overtook 3, and 3 arrives right after, by itself or in a range.
         let mut s = stream();
         assert_eq!(s.on_nack(&nack(0)).len(), 1);
-        s.on_ack_ranges(3, &[(4, 6)]);
-        s.on_ack(6);
+        s.on_ack_ranges(3, &[(4, 6)], SENT);
+        s.on_ack(6, SENT);
         assert!(!cut(&s) && s.suspects.is_empty());
         let mut s = stream();
         assert_eq!(s.on_nack(&nack(1)).len(), 2);
-        s.on_ack_ranges(3, &[(4, 10)]);
+        s.on_ack_ranges(3, &[(4, 10)], SENT);
         assert_eq!(s.suspects.len(), 0, "4 arrived, and 3 is lost");
         assert!(cut(&s));
 
         // Three later ones arrived: by the ranges, or by the NACK itself.
         let mut s = stream();
         s.on_nack(&nack(0));
-        s.on_ack_ranges(3, &[(4, 6)]);
+        s.on_ack_ranges(3, &[(4, 6)], SENT);
         assert!(!cut(&s), "only two");
-        s.on_ack_ranges(3, &[(4, 7)]);
+        s.on_ack_ranges(3, &[(4, 7)], SENT);
         assert!(cut(&s));
         let mut s = stream();
         assert_eq!(s.on_nack(&nack(1 << 2)).len(), 2);
@@ -2463,7 +2495,7 @@ mod tests {
             s.share.path().set_least_round_trip(round_trip);
             s.on_nack(&nack(0));
             s.suspects[0].reported_at -= round_trip;
-            s.on_ack(10);
+            s.on_ack(10, SENT);
             assert!(cut(&s) && s.suspects.is_empty(), "{round_trip:?}");
         }
     }
@@ -2491,7 +2523,7 @@ mod tests {
             .sum();
         assert_eq!(resent, 1, "its resend was still on its way");
 
-        s.on_ack(19);
+        s.on_ack(19, SENT);
         for attempt in 1..=3 {
             let pause = ReliableStream::retransmit_timeout(rto, s.window.packets()[0].backoff);
             std::thread::sleep(pause + Duration::from_millis(5));
@@ -2673,7 +2705,7 @@ mod tests {
         }
         assert_eq!(mode.window.packets().len(), 10);
         // Ack through seq 6 (exclusive); seqs 0..=5 should be gone.
-        mode.on_ack(6);
+        mode.on_ack(6, SENT);
         assert_eq!(mode.window.packets().len(), 4);
         let remaining_seqs: Vec<u64> = mode.window.packets().iter().map(|u| u.seq()).collect();
         assert_eq!(remaining_seqs, vec![6, 7, 8, 9]);
@@ -2689,7 +2721,7 @@ mod tests {
             mode.on_send(descriptor(i, Bytes::from(format!("p{i}"))));
         }
         assert_eq!(mode.window.packets().len(), 8);
-        mode.on_ack(6);
+        mode.on_ack(6, SENT);
         let remaining_seqs: Vec<u64> = mode.window.packets().iter().map(|u| u.seq()).collect();
         assert_eq!(remaining_seqs, vec![6, 7]);
     }
@@ -2703,7 +2735,7 @@ mod tests {
         for i in (1..=40u64).chain([0]) {
             s.on_send(descriptor(i, Bytes::from(format!("p{i}"))));
         }
-        s.on_ack(1);
+        s.on_ack(1, SENT);
         assert_eq!(s.window.packets().len(), 40);
         std::thread::sleep(rto * 2);
         assert!(s.get_timed_out().iter().all(|d| d.seq != 0));
@@ -2720,6 +2752,30 @@ mod tests {
         assert_eq!(resent.iter().map(|d| d.seq).collect::<Vec<_>>(), [0, 2]);
     }
 
+    /// An acknowledgement of sequences not handed out yet says nothing of the
+    /// packets that get them later, nor of any other (finding 14).
+    #[test]
+    fn an_acknowledgement_of_what_was_not_sent_is_not_applied() {
+        let mut s = ReliableStream::new();
+        s.on_send(descriptor(0, Bytes::new()));
+        assert!(!s.on_ack(2, 1));
+        assert!(!s.on_ack(u64::MAX, 1));
+        assert!(!s.on_ack_ranges(1, &[(3, 4), (2, 3)], 3));
+        assert!(!s.on_ack_ranges(4, &[], 3));
+        assert_eq!(s.protocol_anomalies(), 4);
+        assert_eq!(s.ack_frontier(), None);
+        assert!(s.has_pending(), "0 is waiting still");
+        for seq in 1..4 {
+            assert_eq!(s.try_reserve(1), ReserveOutcome::Reserved);
+            s.register_reserved(descriptor(seq, Bytes::new()), 0);
+        }
+        assert_eq!(s.window.packets().len(), 4, "and so are the later ones");
+
+        // Now that all are handed out, the same acknowledgement is.
+        assert!(s.on_ack_ranges(1, &[(3, 4), (2, 3)], 4));
+        assert_eq!(s.window.packets().len(), 1);
+    }
+
     /// Acknowledgements that arrive between the admission of packets and their
     /// registration, which is in another order: none of them is lost.
     #[test]
@@ -2728,13 +2784,13 @@ mod tests {
         assert_eq!(s.try_reserve(6), ReserveOutcome::Reserved);
         // 0 to 5 are handed out. 0, 1 and 4 have arrived.
         s.register_reserved(descriptor(1, Bytes::new()), 0);
-        s.on_ack_ranges(2, &[(4, 5)]);
+        assert!(s.on_ack_ranges(2, &[(4, 5)], 6));
         for seq in [5, 4, 0, 3, 2] {
             s.register_reserved(descriptor(seq, Bytes::new()), 0);
         }
         let left: Vec<u64> = s.window.packets().iter().map(|u| u.seq()).collect();
         assert_eq!(left, [2, 3, 5]);
-        s.on_ack(6);
+        assert!(s.on_ack(6, 6));
         assert!(!s.has_outstanding());
     }
 
@@ -2840,7 +2896,7 @@ mod tests {
 
         // ACK should clear pending. `on_ack` takes the cumulative ack =
         // next_expected (exclusive), so 3 acks seq 1 and 2.
-        mode.on_ack(3);
+        mode.on_ack(3, SENT);
         assert!(!mode.has_pending());
     }
 
@@ -2959,7 +3015,7 @@ mod tests {
     fn a_registration_that_loses_the_race_with_its_ack_keeps_nothing() {
         let mut mode = ReliableStream::with_settings(Duration::from_millis(50), 8, 3);
         assert_eq!(mode.try_reserve(2), ReserveOutcome::Reserved);
-        mode.on_ack(1);
+        mode.on_ack(1, SENT);
         mode.register_reserved(descriptor(0, Bytes::from_static(b"acked")), 0);
         assert!(!mode.has_pending(), "acknowledged before it registered");
         mode.register_reserved(descriptor(1, Bytes::from_static(b"live")), 0);
@@ -3561,7 +3617,7 @@ mod tests {
             s.on_send(descriptor(seq, Bytes::from_static(b"x")));
         }
         // Receiver has 1..1000, missing only 0.
-        s.on_ack_ranges(0, &[(1, 1000)]);
+        s.on_ack_ranges(0, &[(1, 1000)], SENT);
         assert_eq!(
             s.window.packets().len(),
             1,
@@ -3587,14 +3643,14 @@ mod tests {
         for seq in 0..1000u64 {
             s.on_send(descriptor(seq, Bytes::from_static(b"x")));
         }
-        s.on_ack_ranges(0, &[(1, 1000)]);
+        s.on_ack_ranges(0, &[(1, 1000)], SENT);
         let pending_after_first = s.window.packets().len();
         let window_after_first = s.share.path().window();
         assert_eq!(pending_after_first, 1, "only the missing head remains");
         assert_eq!(s.window.sacked(), vec![(1, 1000)]);
 
         // Same SACK again: no change to either window.
-        s.on_ack_ranges(0, &[(1, 1000)]);
+        s.on_ack_ranges(0, &[(1, 1000)], SENT);
         assert_eq!(
             s.window.packets().len(),
             pending_after_first,
@@ -3666,7 +3722,7 @@ mod tests {
         s.on_send(descriptor(1, Bytes::from_static(b"x")));
         std::thread::sleep(Duration::from_millis(15));
         assert_eq!(s.get_timed_out().len(), 2, "both retransmitted");
-        s.on_ack_ranges(0, &[(1, 2)]);
+        s.on_ack_ranges(0, &[(1, 2)], SENT);
         assert_eq!(
             s.srtt, None,
             "Karn: no RTT sample from a retransmitted SACKed packet"
@@ -3682,7 +3738,7 @@ mod tests {
         for seq in 0..5u64 {
             s.on_send(descriptor(seq, Bytes::from_static(b"x")));
         }
-        s.on_ack_ranges(0, &[(2, 4)]); // peer HAS 2 and 3
+        s.on_ack_ranges(0, &[(2, 4)], SENT); // peer HAS 2 and 3
         assert_eq!(s.protocol_anomalies(), 0);
         let nack = NackPayload {
             next_expected: 2, // …and now claims 2 is missing

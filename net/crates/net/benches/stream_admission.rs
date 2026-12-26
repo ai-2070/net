@@ -88,7 +88,7 @@ fn cycle(session: &Arc<NetSession>, epoch: u64, reliable: bool, positions: u32) 
     }
     if reliable {
         let state = session.try_stream(STREAM).expect("open");
-        state.with_reliability(|r| r.on_ack(first + u64::from(positions)));
+        state.with_reliability(|r| r.on_ack(first + u64::from(positions), state.current_tx_seq()));
     }
 }
 

@@ -116,6 +116,8 @@ missing-named-twice|nack|s/self.bits &= self.bits - 1;/self.bits \&= self.bits;/
 tx-ack-takes-the-next|window|s/if front.seq() >= ack_seq {/if front.seq() > ack_seq {/
 tx-registered-out-of-order|window|s/if len > 0 && self.pending.len - 1..seq() > packet.seq() {/if false {/
 tx-found-one-late|window|s/if self.pending.middle..seq() < seq {/if self.pending[middle].seq() <= seq {/
+tx-unsent-acknowledged|window|s/^    ack_seq <= next_seq$/    true/
+tx-unsent-range-acknowledged|window|s/if ranges.at..1 > next_seq {/if false {/
 tx-range-one-too-long|window|s/if seq >= start \&\& seq < end {/if seq >= start \&\& seq <= end {/
 tx-gives-up-silently|window|s/_ => Some(seq),/_ => None,/
 tx-reservation-not-counted|window|s/self.reserved += positions;/{}/
@@ -125,6 +127,7 @@ tx-evicts-with-room|window|s/if self.in_flight() >= self.max_pending {/if true {
 theorem-nothing-waived|reliable_received|s/Event::Waived(b) => n < b <= top() || known/Event::Waived(b) => known/
 theorem-fewer-ranges|reliable_received|s/<= r.held <= 32$/<= r.held <= 31/
 theorem-names-more|reliable_nack|s/next < n <= next + 64 \&\&/next < n <= next + 63 \&\&/
+theorem-unsent-by-one-more|reliable_window|s/Call::Ack(_, next) => next <= n,/Call::Ack(_, next) => next <= n + 1,/
 theorem-never-evicts|reliable_window|s/calls\[j\] is Resume || log\[j\].evicted == Some(n)/calls[j] is Resume/
 theorem-never-gives-up|reliable_window|s/==> r.0.tracks(n) || no_less(r.0.given_up(), Some(n))$/==> r.0.tracks(n)/
 theorem-limit-never-passed|reliable_window|s/r.0.taken() <= r.0.limit() + 1,/r.0.taken() <= r.0.limit(),/
