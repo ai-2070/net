@@ -59272,10 +59272,20 @@ impl MeshNode {
         island: super::behavior::fold::IslandId,
         state: super::behavior::fold::ReservationState,
     ) -> Result<super::behavior::gang::ClaimOutcome, AdapterError> {
-        use super::behavior::fold::{ApplyOutcome, FoldKind, ReservationFold};
+        use super::behavior::fold::{ApplyOutcome, FoldKind, ReservationFold, ReservationState};
         let gen = self.next_fold_generation(ReservationFold::KIND_ID, island);
+        // A reservation is kept until its own deadline (GANG-01): the fold's
+        // default retention is 30 s, after which every node would drop it and
+        // hand the island to the next claimant.
+        let ttl_secs = match &state {
+            ReservationState::Reserved { until_unix_us, .. } => {
+                super::behavior::fold::reservation_ttl_secs(*until_unix_us)
+            }
+            _ => None,
+        };
         let meta = super::behavior::fold::EnvelopeMeta {
             announced_at: super::current_timestamp_micros(),
+            ttl_secs,
             ..Default::default()
         };
         let ann = super::behavior::fold::SignedAnnouncement::sign(
