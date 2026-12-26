@@ -420,6 +420,9 @@ pub(crate) struct Handovers {
     /// The daemons that a caller has brought back without the target's word:
     /// by daemon and handover, the target. There is one for each such call.
     taken_back: Mutex<HashMap<(u64, u64), u64>>,
+    /// Test-only: what to use for [`RECALL_AFTER`].
+    #[cfg(test)]
+    recall_after: Mutex<Option<Duration>>,
 }
 
 /// A message about a daemon for a node.
@@ -582,13 +585,31 @@ impl Handovers {
     pub(crate) fn question(&self, daemon_origin: u64) -> Option<Status> {
         let mut all = self.frozen.lock();
         let frozen = all.get_mut(&daemon_origin)?;
-        Some(Self::ask(daemon_origin, frozen))
+        Some(self.ask(daemon_origin, frozen))
     }
 
-    fn ask(daemon_origin: u64, frozen: &mut Frozen) -> Status {
+    /// How long a target may stand still before the source asks for the
+    /// daemon back.
+    fn recall_after(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(after) = *self.recall_after.lock() {
+            return after;
+        }
+        RECALL_AFTER
+    }
+
+    /// Wait as long as a node in production does before asking for a daemon
+    /// back. Over a network that loses messages, the short time of the other
+    /// tests is over while a message is still being resent.
+    #[cfg(test)]
+    pub(crate) fn be_patient(&self) {
+        *self.recall_after.lock() = Some(DEFAULT_PROGRESS_TIMEOUT);
+    }
+
+    fn ask(&self, daemon_origin: u64, frozen: &mut Frozen) -> Status {
         frozen.asked_at = Instant::now();
         let stands_still = frozen.reason() == FrozenReason::TargetWaiting
-            && frozen.progress_at.elapsed() >= RECALL_AFTER;
+            && frozen.progress_at.elapsed() >= self.recall_after();
         let claim = frozen.claim();
         let status = if frozen.recall || stands_still {
             HandoverStatus::Recall(claim)
@@ -698,7 +719,7 @@ impl Handovers {
                 let asks = !matches!(frozen.said, Some((FrozenReason::TakenBack, _)));
                 let every = interval(frozen.since.elapsed());
                 if asks && (frozen.recall || frozen.asked_at.elapsed() >= every) {
-                    out.push(Self::ask(*origin, frozen));
+                    out.push(self.ask(*origin, frozen));
                 }
             }
         }

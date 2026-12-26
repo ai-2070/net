@@ -237,6 +237,10 @@ async fn a_repeated_search_does_not_fetch_again_until_something_changes() {
         .expect("publish");
     let announced = |tag: &str| fully_announced(&caller, host_id, tag);
     assert!(wait_until(|| announced("add"), Duration::from_secs(5)).await);
+    // All of what the host announces: a later part of it is a change too.
+    let set = |mesh: &Mesh| Some(mesh.capabilities_of(host_id)?.capabilities);
+    let caught_up = || set(&caller) == set(&host);
+    assert!(wait_until(caught_up, Duration::from_secs(20)).await);
 
     let gateway = MeshGateway::new(Arc::clone(&caller));
     let search = |query: &'static str| {

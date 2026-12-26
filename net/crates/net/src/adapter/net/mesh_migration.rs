@@ -1027,6 +1027,7 @@ mod network_tests {
                 factories.register(keypair.clone(), config, new).unwrap();
             }
             let source = Arc::new(MigrationSourceHandler::new(daemons.clone()));
+            source.handovers().be_patient();
             let orchestrator = MigrationOrchestrator::new(daemons.clone(), mesh.node_id());
             let orchestrator = Arc::new(orchestrator.with_source_handler(source.clone()));
             let dir = tempfile::tempdir().unwrap();
