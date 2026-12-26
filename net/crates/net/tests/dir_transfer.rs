@@ -1252,7 +1252,8 @@ async fn a_holder_that_gives_up_resets_the_requester_s_fetch_at_once() {
     let node_b = build_node().await;
     handshake(&node_b, &node_a).await;
     let (a_id, b_id) = (node_a.node_id(), node_b.node_id());
-    // A does not hear the request, so it goes unanswered until A gives up.
+    // A does not hear the request until it has given up: it serves no blobs,
+    // and would answer `NotFound`.
     node_a.block_peer(node_b.local_addr());
     let engine_b =
         node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
@@ -1273,10 +1274,6 @@ async fn a_holder_that_gives_up_resets_the_requester_s_fetch_at_once() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
 
-    // Time for the request to be sent and lost: B does not repeat it.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    node_a.unblock_peer(&node_b.local_addr());
-
     // A opens its send half of that stream and gives up on it.
     node_a
         .open_stream(
@@ -1286,6 +1283,7 @@ async fn a_holder_that_gives_up_resets_the_requester_s_fetch_at_once() {
         )
         .expect("open A's half of the transfer stream");
     assert!(node_a.abandon_stream_send(b_id, stream_id));
+    node_a.unblock_peer(&node_b.local_addr());
 
     let (result, elapsed) = fetch.await.unwrap();
     let err = result.expect_err("an abandoned transfer must not produce bytes");

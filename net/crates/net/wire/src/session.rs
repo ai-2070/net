@@ -645,8 +645,11 @@ impl NetSession {
     /// the latch and the `StreamReset` that say its send half gave up. A
     /// receiver that kept its stream holds a reliable hole above a final
     /// boundary, and no successor's sequences can fill it.
+    ///
+    /// The same goes for a give-up that no tick has told the peer of yet
+    /// ([`Self::abandon_stream_send`]): its flag goes with the stream.
     fn retire_send_half(&self, stream_id: u64, state: &StreamState) {
-        if state.with_reliability(|r| r.has_outstanding()) {
+        if state.with_reliability(|r| r.take_failed() || r.has_outstanding()) {
             self.latch_send_failed(stream_id);
             self.note_receive_terminal(stream_id);
         }
@@ -7807,6 +7810,23 @@ mod tests {
             } else {
                 assert!(refused(), "WIRE-12 stands for every other stream");
             }
+        }
+    }
+
+    /// Giving up is only flagged on the stream, for the next tick to tell the
+    /// peer. A close before that tick has to pass it on, also when everything
+    /// sent was acknowledged.
+    #[test]
+    fn a_stream_closed_right_after_giving_up_still_owes_a_reset() {
+        for told in [false, true] {
+            let (session, _) = admission_session(34, true, 1000);
+            assert!(session.abandon_stream_send(34));
+            if told {
+                assert_eq!(session.take_failed_stream_ids(), [34]);
+            }
+            session.close_stream(34);
+            let owed: &[u64] = if told { &[] } else { &[34] };
+            assert_eq!(session.take_receive_terminals(), owed, "told: {told}");
         }
     }
 
