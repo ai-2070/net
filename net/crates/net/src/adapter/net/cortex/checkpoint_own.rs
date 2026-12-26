@@ -22,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use super::super::channel::ChannelName;
-use super::super::redex::{Redex, RedexError, RedexFile, RedexFileConfig, RedexFold};
+use super::super::redex::{
+    CutState, CutStateRef, LogReader, PreparedState, Redex, RedexError, RedexFile, RedexFileConfig,
+    RedexFold, TypedStore,
+};
 use super::adapter::CortexAdapter;
 use super::checkpoint::{self, Checkpoint};
 use super::config::CortexAdapterConfig;
@@ -40,6 +43,14 @@ const RETRY_AFTER: Duration = Duration::from_secs(10);
 pub(super) trait StoredState:
     Default + Serialize + DeserializeOwned + Send + Sync + 'static
 {
+    /// Names this type of state to a replica. Never reused.
+    const KIND: u8;
+
+    /// How many entries it has.
+    fn rows(&self) -> usize;
+    /// Take the place of `old`: the same view for its watchers, in which any
+    /// entry may have changed.
+    fn take_over(&mut self, old: &mut Self);
     /// The id an event deletes, if it is a deletion.
     fn deleted_id(dispatch: u8, tail: &[u8]) -> Option<u64>;
     /// Drop the entries `deleted` names, then put those of `newer` in place
@@ -52,6 +63,23 @@ pub(super) trait StoredState:
 struct Wrapped {
     app_seq: u64,
     inner: Vec<u8>,
+}
+
+/// The version of [`Transferred`] and of the states in it. Raise it when the
+/// encoding of either changes: a replica refuses what it does not know.
+const TRANSFER_FORMAT: u8 = 1;
+
+/// A store's state on its way to a replica: what a checkpoint keeps, with what
+/// the replica needs to check it.
+#[derive(Serialize, Deserialize)]
+struct Transferred {
+    format: u8,
+    kind: u8,
+    rows: u64,
+    /// See [`LogFacts`], as `deleted`.
+    next_app_seq: u64,
+    inner: Vec<u8>,
+    deleted: Vec<u64>,
 }
 
 /// What a log said that its state does not. Kept because the events that said
@@ -91,16 +119,31 @@ impl LogFacts {
         self.next_app_seq.fetch_max(next_app_seq, Ordering::AcqRel);
     }
 
+    fn deleted_ids(&self) -> Vec<u64> {
+        self.deleted.lock().iter().copied().collect()
+    }
+
     pub(super) fn deleted(&self, id: u64) {
         self.deleted.lock().insert(id);
     }
+
+    /// The state was replaced by one with these, which took `state_bytes`.
+    fn replace(&self, next_app_seq: u64, deleted: BTreeSet<u64>, state_bytes: u64) {
+        self.assigned(next_app_seq);
+        *self.deleted.lock() = deleted;
+        self.bytes.store(0, Ordering::Release);
+        self.checkpoint_at
+            .store(CHECKPOINT_EVERY_BYTES.max(state_bytes), Ordering::Release);
+    }
 }
 
-/// Takes a store's checkpoints for as long as it lives.
+/// Takes a store's checkpoints for as long as it lives, and exchanges its state
+/// with other nodes ([`TypedStore`]).
 pub(super) struct Checkpointer<S> {
     adapter: CortexAdapter<S>,
     redex_file: RedexFile,
-    path: std::path::PathBuf,
+    /// `None` for a store that is not persistent, and takes none.
+    path: Option<std::path::PathBuf>,
     origin: u64,
     app_seq: Arc<AtomicU64>,
     facts: Arc<LogFacts>,
@@ -156,6 +199,9 @@ impl<S: StoredState> Checkpointer<S> {
     /// when there is nothing to take one of, or not now.
     pub(super) fn take(&self) -> Result<bool, CortexAdapterError> {
         let _running = self.running.lock();
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
         if self.stopped.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -165,8 +211,11 @@ impl<S: StoredState> Checkpointer<S> {
         let Ok(_exclusive) = lock.try_lock() else {
             return Ok(false);
         };
-        let facts = || {
-            let deleted: Vec<u64> = self.facts.deleted.lock().iter().copied().collect();
+        // An older one, that came with the log, would later replace this one.
+        #[cfg(feature = "redex-disk")]
+        self.redex_file.settle_state()?;
+        let facts = |_: &S| {
+            let deleted = self.facts.deleted_ids();
             let bytes = self.facts.bytes.load(Ordering::Acquire);
             (deleted, bytes)
         };
@@ -191,7 +240,7 @@ impl<S: StoredState> Checkpointer<S> {
         let state_bytes = state.len() as u64;
         let next_app_seq = self.facts.next_app_seq.load(Ordering::Acquire);
         checkpoint::write(
-            &self.path,
+            path,
             &Checkpoint::own(
                 self.origin,
                 state,
@@ -213,12 +262,169 @@ impl<S: StoredState> Checkpointer<S> {
     }
 }
 
+fn redex_error(error: CortexAdapterError) -> RedexError {
+    match error {
+        CortexAdapterError::Redex(error) => error,
+        other => RedexError::Channel(other.to_string()),
+    }
+}
+
+impl<S: StoredState> TypedStore for Checkpointer<S> {
+    fn kind(&self) -> u8 {
+        S::KIND
+    }
+
+    fn is_closed(&self) -> bool {
+        self.adapter.is_closed()
+    }
+
+    fn is_running(&self) -> bool {
+        self.adapter.is_running()
+    }
+
+    fn reads_with(&self, reader: &Arc<dyn LogReader>) -> bool {
+        self.adapter.reads_with(reader)
+    }
+
+    fn next_app_seq(&self) -> u64 {
+        let assigned = self.facts.next_app_seq.load(Ordering::Acquire);
+        assigned.max(self.app_seq.load(Ordering::Acquire))
+    }
+
+    fn cut(&self) -> Result<CutState, RedexError> {
+        let cut = self
+            .adapter
+            .checkpoint_state(|state| {
+                let next_app_seq = self.facts.next_app_seq.load(Ordering::Acquire);
+                (state.rows(), next_app_seq, self.facts.deleted_ids())
+            })
+            .map_err(redex_error)?;
+        let Some((inner, through, (rows, next_app_seq, deleted))) = cut else {
+            return Err(RedexError::Channel(
+                "the store has folded nothing, or skipped an event it could not decode".into(),
+            ));
+        };
+        let transferred = Transferred {
+            format: TRANSFER_FORMAT,
+            kind: S::KIND,
+            rows: rows as u64,
+            next_app_seq,
+            inner,
+            deleted,
+        };
+        let bytes = encode(&transferred).map_err(redex_error)?;
+        Ok(CutState { through, bytes })
+    }
+
+    fn checkpoint(&self) -> Result<Option<(u64, Vec<u8>)>, RedexError> {
+        let cut = self
+            .adapter
+            .checkpoint_state(|_| self.facts.deleted_ids())
+            .map_err(redex_error)?;
+        let Some((inner, through, deleted)) = cut else {
+            if self.adapter.folded_through_seq().is_none() {
+                return Ok(None);
+            }
+            return Err(RedexError::Channel(
+                "the store here skipped an event it could not decode".into(),
+            ));
+        };
+        let app_seq = self.next_app_seq();
+        let state = encode(&Wrapped { app_seq, inner }).map_err(redex_error)?;
+        let checkpoint = Checkpoint::own(self.origin, state, Some(through), app_seq, deleted);
+        let bytes = checkpoint.encode().map_err(redex_error)?;
+        Ok(Some((through + 1, bytes)))
+    }
+
+    fn prepare(
+        &self,
+        cut: &CutStateRef<'_>,
+        next_app_seq: u64,
+    ) -> Result<Box<dyn PreparedState + '_>, RedexError> {
+        let unusable = |why: &str| RedexError::Decode(format!("a leader's store state: {why}"));
+        let undecodable = |e: postcard::Error| unusable(&e.to_string());
+        let (sent, rest): (Transferred, _) =
+            postcard::take_from_bytes(cut.bytes).map_err(undecodable)?;
+        if sent.format != TRANSFER_FORMAT {
+            return Err(unusable("its format is another version's"));
+        }
+        if sent.kind != S::KIND {
+            return Err(unusable("it is another kind of store's"));
+        }
+        let (state, inner_rest): (S, _) =
+            postcard::take_from_bytes(&sent.inner).map_err(undecodable)?;
+        if !rest.is_empty() || !inner_rest.is_empty() || state.rows() as u64 != sent.rows {
+            return Err(unusable("it does not have the entries it claims"));
+        }
+        // Above what this store has given out, too: some of that may have
+        // been in the log that is set aside.
+        let app_seq = sent.next_app_seq.max(next_app_seq);
+        let inner = sent.inner;
+        let wrapped = encode(&Wrapped { app_seq, inner }).map_err(redex_error)?;
+        let state_bytes = wrapped.len() as u64;
+        let (through, origin) = (Some(cut.through), self.origin);
+        let deleted = sent.deleted.iter().copied().collect();
+        let checkpoint = Checkpoint::own(origin, wrapped, through, app_seq, sent.deleted)
+            .encode()
+            .map_err(redex_error)?;
+        Ok(Box::new(Prepared {
+            store: self,
+            through: cut.through,
+            state,
+            app_seq,
+            deleted,
+            state_bytes,
+            checkpoint,
+        }))
+    }
+}
+
+/// A leader's state, decoded for `store`.
+struct Prepared<'a, S> {
+    store: &'a Checkpointer<S>,
+    through: u64,
+    state: S,
+    app_seq: u64,
+    deleted: BTreeSet<u64>,
+    state_bytes: u64,
+    checkpoint: Vec<u8>,
+}
+
+impl<S: StoredState> PreparedState for Prepared<'_, S> {
+    fn take_checkpoint(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.checkpoint)
+    }
+
+    fn swap_in(
+        self: Box<Self>,
+        commit: &mut dyn FnMut() -> Result<(), RedexError>,
+    ) -> Result<(), RedexError> {
+        let Prepared {
+            store,
+            through,
+            state: mut new,
+            app_seq,
+            deleted,
+            state_bytes,
+            ..
+        } = *self;
+        store.adapter.replace_state(through, |state| {
+            commit()?;
+            new.take_over(state);
+            *state = new;
+            store.app_seq.fetch_max(app_seq, Ordering::AcqRel);
+            store.facts.replace(app_seq, deleted, state_bytes);
+            Ok(())
+        })
+    }
+}
+
 /// An opened store.
 pub(super) struct Opened<S> {
     pub adapter: CortexAdapter<S>,
     pub app_seq: Arc<AtomicU64>,
-    /// `None` for one that is not persistent.
-    pub checkpoints: Option<Arc<Checkpointer<S>>>,
+    /// To be kept as long as the store: replication reaches it through this.
+    pub checkpoints: Arc<Checkpointer<S>>,
 }
 
 /// Open a typed store and wait until it has caught up with its log, from its
@@ -320,20 +526,21 @@ where
             })?;
     }
 
-    let checkpoints = path.map(|path| {
-        let checkpoints = Arc::new(Checkpointer {
-            adapter: adapter.clone(),
-            redex_file: file.clone(),
-            path,
-            origin,
-            app_seq: app_seq.clone(),
-            facts,
-            running: Mutex::new(()),
-            stopped: AtomicBool::new(false),
-        });
-        checkpoints.spawn();
-        checkpoints
+    let checkpoints = Arc::new(Checkpointer {
+        adapter: adapter.clone(),
+        redex_file: file.clone(),
+        path,
+        origin,
+        app_seq: app_seq.clone(),
+        facts,
+        running: Mutex::new(()),
+        stopped: AtomicBool::new(false),
     });
+    if checkpoints.path.is_some() {
+        checkpoints.spawn();
+    }
+    let store: Arc<dyn TypedStore> = checkpoints.clone();
+    file.register_store(Arc::downgrade(&store));
     Ok(Opened {
         adapter,
         app_seq,

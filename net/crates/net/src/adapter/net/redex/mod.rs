@@ -17,6 +17,10 @@
 //! `ReplicationCoordinator`, heartbeat loop, and election
 //! integration land in later phases.
 
+// The transfer that uses `store_state` comes with the next slice of
+// TYPED_STORE_SNAPSHOT_TRANSFER_PLAN.md.
+#![allow(dead_code)]
+
 mod bandwidth;
 mod chain;
 mod config;
@@ -48,6 +52,7 @@ mod replication_state;
 mod replication_step;
 mod retention;
 mod segment;
+mod store_state;
 mod typed;
 mod write_token;
 
@@ -106,5 +111,7 @@ pub use replication_state::{StateTransition, StateTransitionError, TransitionSig
 pub use replication_step::{
     election_outcome, tick, OutboundMessage, PendingTransition, StepOutcome, TickInputs,
 };
+#[cfg(feature = "cortex")]
+pub(crate) use store_state::{CutState, CutStateRef, PreparedState, TypedStore};
 pub use typed::TypedRedexFile;
 pub use write_token::{WriteToken, WriteTokenParseError};

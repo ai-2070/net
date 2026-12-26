@@ -8,8 +8,8 @@ one that decision 4 of
 
 | Slice | State |
 |---|---|
-| 1. The state and the log start flip together on disk | Open |
-| 2. A live store can be given another state | Open |
+| 1. The state and the log start flip together on disk | Built |
+| 2. A live store can be given another state | Built |
 | 3. Messages, the leader's side | Open |
 | 4. The replica's side | Open |
 | 5. Docs | Open |

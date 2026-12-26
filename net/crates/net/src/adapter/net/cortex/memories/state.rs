@@ -41,6 +41,17 @@ pub struct MemoriesState {
 }
 
 impl StoredState for MemoriesState {
+    const KIND: u8 = 2;
+
+    fn rows(&self) -> usize {
+        self.memories.len()
+    }
+
+    fn take_over(&mut self, old: &mut Self) {
+        self.changes = std::mem::take(&mut old.changes);
+        self.changes.note_all();
+    }
+
     fn deleted_id(dispatch: u8, tail: &[u8]) -> Option<u64> {
         if dispatch != DISPATCH_MEMORY_DELETED {
             return None;

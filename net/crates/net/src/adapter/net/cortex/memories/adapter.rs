@@ -68,8 +68,9 @@ pub struct MemoriesAdapter {
     /// `origin_hash` matches ours, so `ingest_typed` after open
     /// can never collide with an already-stored event.
     app_seq: Arc<AtomicU64>,
-    /// What keeps a persistent store's log from growing for good.
-    checkpoints: Option<Arc<Checkpointer<MemoriesState>>>,
+    /// What keeps a persistent store's log from growing for good, and lets
+    /// replication reach the store.
+    checkpoints: Arc<Checkpointer<MemoriesState>>,
 }
 
 impl MemoriesAdapter {
@@ -293,9 +294,7 @@ impl MemoriesAdapter {
 
     /// Close the adapter. See [`CortexAdapter::close`].
     pub fn close(&self) -> Result<(), CortexAdapterError> {
-        if let Some(checkpoints) = &self.checkpoints {
-            checkpoints.stop();
-        }
+        self.checkpoints.stop();
         self.inner.close()
     }
 
@@ -456,8 +455,8 @@ impl MemoriesAdapter {
 
     /// Take a checkpoint now.
     #[cfg(all(test, feature = "redex-disk"))]
-    pub(in super::super) fn checkpoint_now(&self) -> Result<bool, CortexAdapterError> {
-        self.checkpoints.as_ref().expect("persistent").take()
+    pub(crate) fn checkpoint_now(&self) -> Result<bool, CortexAdapterError> {
+        self.checkpoints.take()
     }
 
     /// See `tasks/adapter.rs::ingest_typed` for the full
