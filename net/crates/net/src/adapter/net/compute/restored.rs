@@ -189,12 +189,12 @@ fn decode(bytes: &[u8]) -> Option<(u64, Vec<Record>)> {
     }
     let rest = body.strip_prefix(MAGIC)?;
     let (unsure_until, rest) = rest.split_first_chunk()?;
-    let records = rest.chunks_exact(RECORD_BYTES);
-    if !records.remainder().is_empty() {
+    let (records, cut_off) = rest.as_chunks::<RECORD_BYTES>();
+    if !cut_off.is_empty() {
         return None;
     }
     let number = |bytes: &[u8]| bytes.try_into().ok().map(u64::from_le_bytes);
-    let records = records.map(|record| {
+    let records = records.iter().map(|record| {
         let digest = record[16..].try_into().ok()?;
         Some((number(&record[..8])?, number(&record[8..16])?, digest))
     });
@@ -232,6 +232,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // It is made when it is needed.
         let dir = dir.path().join("moves");
+        let unfinished = dir.join("restored.tmp.1.2.3");
         let dir = Some(dir.as_path());
         let now = now_us();
         let first = RestoredSnapshots::default();
@@ -239,7 +240,6 @@ mod tests {
         first.note(dir, 1, &id(2, now)).unwrap();
         first.note(dir, 2, &id(3, now - 2 * MAX_AGE_US)).unwrap();
         // One write was cut short.
-        let unfinished = dir.unwrap().join("restored.tmp.1.2.3");
         std::fs::write(&unfinished, b"net").unwrap();
 
         let second = RestoredSnapshots::default();
@@ -270,8 +270,8 @@ mod tests {
     #[test]
     fn a_damaged_record_lets_nothing_in_that_it_may_have_named() {
         let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
         let dir = Some(dir.path());
-        let file = dir.unwrap().join(FILE);
         let now = now_us();
         let first = RestoredSnapshots::default();
         first.note(dir, 1, &id(1, now)).unwrap();
