@@ -65,6 +65,14 @@ packet-window-too-wide|crypto|s/if age >= Self::WINDOW_SIZE {/if age > Self::WIN
 packet-ceiling-admitted|crypto|/fn commit/,/fn warn_bitmap_reset/s/if received == u64::MAX {/if false {/
 theorem-hop-width|replay|s/calls@.i., 128)/calls@[i], 127)/
 theorem-ignores-spent|replay_packet|s/^            && !step_admitted(steps, said, i, (u64::MAX - 1) as u64),$/            ,/
+removal-dropped-at-cap|receiver|s/state.removed_unheld.insert(key, removal);/{}/
+forgotten-without-saying|receiver|s/state.refused_overflow = Some(era);/{}/
+sweep-clears-its-own-note|receiver|s/| at < era,$/| at <= era,/
+complete-though-forgotten|receiver|/&& self.refused_overflow.is_none()/d
+removals-expire-at-once|receiver|/state.removed_unheld.retain(/,/);/s/u64::from(t.expiry) > secs/false/
+queue-keeps-partial|receiver|s/^            forget_partial(queue, id);/            {}/
+stays-removed-after-expiry|removal|s/ &&& outlasts(states, calls@, s, k, v)$//
+stays-removed-when-forgotten|removal|s/&&& final(rx).streams@.s..complete || .*is None$/\&\&\& true/
 LIST
 }
 
@@ -78,7 +86,7 @@ run() {
     rm -rf "$dir/src" "$dir/proof"; mkdir -p "$dir/proof"
     cp -r "$wire/src" "$dir/"; cp -r "$wire"/proof/{src,Cargo.toml,Cargo.lock} "$dir/proof/"
     case $file in
-      fencing | codec | replay | replay_packet) file=$dir/proof/src/$file.rs ;;
+      fencing | removal | codec | replay | replay_packet) file=$dir/proof/src/$file.rs ;;
       route_hop | crypto) file=$dir/src/$file.rs ;;
       *) file=$dir/src/cap_part/$file.rs ;;
     esac

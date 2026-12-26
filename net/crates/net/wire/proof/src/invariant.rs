@@ -45,6 +45,10 @@ impl Now {
     pub open spec fn secs(self) -> u64 { self.unix_ms / 1000 }
 }
 
+impl KindInterest {
+    pub closed spec fn keeps(self, kind: EntryKind) -> bool { self.0@[kind.0 as int / 64] & (1u64 << ((kind.0 % 64) as u64)) != 0 }
+}
+
 impl Part<'_> {
     /// What decoding checks and the receiver relies on.
     pub open spec fn in_range(self) -> bool {
@@ -98,15 +102,21 @@ impl StreamState {
         &&& forall|r: u32| #[trigger] self.revisions@.contains_key(r) ==> self.revisions@[r].wf()
         &&& self.tracked_parts <= p.max_parts_per_stream
     }
-    /// Nothing is known of an era after the stream's own.
+    /// Nothing is known of an era after the stream's own, and an entry held is not also known to be gone.
     spec fn eras_ok(self) -> bool {
         &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> self.entries@[k].era <= self.era
         &&& forall|k: EntryKey| #[trigger] self.tombstones@.contains_key(k) ==> self.tombstones@[k].era <= self.era
         &&& forall|k: EntryKey| #[trigger] self.refused@.contains_key(k) ==> self.refused@[k].era <= self.era
         &&& forall|k: EntryKey| #[trigger] self.removed_unheld@.contains_key(k) ==> self.removed_unheld@[k].era <= self.era
+        &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k)
+                ==> !self.tombstones@.contains_key(k) && !self.refused@.contains_key(k) && !self.removed_unheld@.contains_key(k)
     }
     /// The era sweep has run if it was due.
-    spec fn settled(self) -> bool { self.swept || !(self.revisions@.contains_key(0) && self.revisions@[0].full()) }
+    /// And a stream that says it is complete has forgotten no refusal or removal.
+    spec fn settled(self) -> bool {
+        &&& self.swept || !(self.revisions@.contains_key(0) && self.revisions@[0].full())
+        &&& self.complete ==> self.refused_overflow is None
+    }
     pub closed spec fn stands_until(self) -> u32 { self.era_seen_until }
     /// Everything held of the stream has expired: only then is an older era taken.
     pub closed spec fn has_lapsed(self, secs: u64) -> bool {
@@ -119,13 +129,14 @@ impl StreamState {
     pub closed spec fn same_known(self, b: Self) -> bool {
         &&& self.era == b.era &&& self.era_seen_until == b.era_seen_until
         &&& self.entries@ == b.entries@ &&& self.tombstones@ == b.tombstones@ &&& self.refused@ == b.refused@
-        &&& self.removed_unheld@ == b.removed_unheld@
+        &&& self.removed_unheld@ == b.removed_unheld@ &&& self.refused_overflow == b.refused_overflow
     }
     spec fn same_revisions(self, b: Self) -> bool {
         &&& forall|r: u32| #[trigger] self.revisions@.contains_key(r) <==> b.revisions@.contains_key(r)
         &&& forall|r: u32| #[trigger] b.revisions@.contains_key(r) ==> self.revisions@[r].part_count == b.revisions@[r].part_count
     }
     /// What the era sweep may do: entries and refusals of older eras leave, and nothing else changes.
+    /// With the last such entry it may drop the note that a refusal or removal of an older era was forgotten.
     spec fn swept_from(self, b: Self) -> bool {
         &&& self.era == b.era &&& self.era_seen_until == b.era_seen_until &&& self.tombstones@ == b.tombstones@ &&& self.same_revisions(b)
         &&& self.removed_unheld@ == b.removed_unheld@
@@ -133,6 +144,10 @@ impl StreamState {
         &&& forall|k: EntryKey| #[trigger] b.entries@.contains_key(k) ==> self.entries@.contains_key(k) || b.entries@[k].era < b.era
         &&& forall|k: EntryKey| #[trigger] self.refused@.contains_key(k) ==> b.refused@.contains_key(k) && self.refused@[k] == b.refused@[k]
         &&& forall|k: EntryKey| #[trigger] b.refused@.contains_key(k) ==> self.refused@.contains_key(k) || b.refused@[k].era < b.era
+        &&& self.refused_overflow == b.refused_overflow || {
+            &&& b.refused_overflow matches Some(at) && at < b.era
+            &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> self.entries@[k].era >= b.era
+        }
     }
     /// Taking in version `v`: an entry held now was held before at the same version, or has version
     /// `v`, newer than all that was known of it. What made `v` old news still does.
@@ -158,8 +173,8 @@ impl StreamState {
         &&& self.era == era &&& self.era_seen_until == 0 &&& self.settled()
         &&& self.tombstones@ == Map::<EntryKey, Tombstone>::empty() &&& self.revisions@ == Map::<u32, Bitmap>::empty()
         &&& self.removed_unheld@ == Map::<EntryKey, Tombstone>::empty()
-        &&& if era > b.era { self.entries@ == b.entries@ && self.refused@ == b.refused@ }
-            else { self.entries@ == Map::<EntryKey, Entry>::empty() && self.refused@ == Map::<EntryKey, Tombstone>::empty() }
+        &&& if era > b.era { self.entries@ == b.entries@ && self.refused@ == b.refused@ && self.refused_overflow == b.refused_overflow }
+            else { self.refused_overflow is None && self.entries@ == Map::<EntryKey, Entry>::empty() && self.refused@ == Map::<EntryKey, Tombstone>::empty() }
     }
     /// What one part of version `v` does to a stream that was held as `b`, at unix time `secs`.
     pub closed spec fn after_part(self, b: Self, v: (u64, u32), secs: u64, accepted: bool) -> bool {
@@ -169,7 +184,8 @@ impl StreamState {
         &&& v.0 < b.era && b.has_lapsed(secs) ==> self.same_known(b)
                 || self.era == v.0 && forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> self.version_of(k) == v
         // Otherwise the era does not go back, and no entry goes back to a version older than what was known of it.
-        &&& v.0 >= b.era ==> (self.era == b.era || self.era == v.0) && self.advance(b, v)
+        // What was removed is remembered, or the stream says that it could not.
+        &&& v.0 >= b.era ==> (self.era == b.era || self.era == v.0) && self.advance(b, v) && self.keeps(b)
     }
     /// Nothing new: the same era, and what is held was held.
     pub closed spec fn thinned(self, b: Self) -> bool {
@@ -222,6 +238,12 @@ impl CapPartReceiver {
         &&& forall|s: StreamId| #[trigger] self.streams@.contains_key(s) ==> self.streams@[s].wf(self.profile)
         &&& forall|id: PartialId| #[trigger] self.partials@.contains_key(id) ==> self.partial_ok(id)
         &&& self.profile.fits_usize()
+        &&& self.queued()
+    }
+    /// The queue of a peer has only partials that it opened and that are still there.
+    spec fn queued(self) -> bool {
+        forall|p: u64, i: int| self.by_peer@.contains_key(p) && 0 <= i < self.by_peer@[p]@.len()
+            ==> self.partials@.contains_key(#[trigger] self.by_peer@[p]@[i]) && self.partials@[self.by_peer@[p]@[i]].owner == p
     }
     /// A partial belongs to the standing era of a held stream, and to a revision that is tracked.
     spec fn partial_ok(self, id: PartialId) -> bool {
@@ -238,7 +260,7 @@ impl CapPartReceiver {
     }
     /// The same streams; a due sweep may have run, and where none was due nothing known has changed.
     spec fn calm(self, b: Self) -> bool {
-        &&& self.profile == b.profile
+        &&& self.profile == b.profile &&& self.interest == b.interest
         &&& forall|s: StreamId| #[trigger] self.streams@.contains_key(s) <==> b.streams@.contains_key(s)
         &&& forall|s: StreamId| #[trigger] b.streams@.contains_key(s) ==> self.streams@[s].swept_from(b.streams@[s])
         &&& forall|s: StreamId| #[trigger] b.streams@.contains_key(s) && b.streams@[s].settled()
@@ -252,7 +274,7 @@ impl CapPartReceiver {
     }
     /// Only stream `s` may have changed.
     spec fn only(self, b: Self, s: StreamId) -> bool {
-        &&& self.profile == b.profile
+        &&& self.profile == b.profile &&& self.interest == b.interest
         &&& forall|x: StreamId| #[trigger] self.streams@.contains_key(x) <==> b.streams@.contains_key(x)
         &&& forall|x: StreamId| #[trigger] b.streams@.contains_key(x) && x != s ==> self.streams@[x] == b.streams@[x]
     }
@@ -268,7 +290,7 @@ impl CapPartReceiver {
     spec fn grown(self, m: Self, s: StreamId, v: (u64, u32)) -> bool {
         &&& forall|x: StreamId| #[trigger] self.streams@.contains_key(x) <==> m.streams@.contains_key(x)
         &&& forall|x: StreamId| #[trigger] m.streams@.contains_key(x) && x != s ==> self.streams@[x].settled() && self.streams@[x].same_known(m.streams@[x])
-        &&& self.streams@[s].era == m.streams@[s].era &&& self.streams@[s].advance(m.streams@[s], v)
+        &&& self.streams@[s].era == m.streams@[s].era &&& self.streams@[s].advance(m.streams@[s], v) &&& self.streams@[s].keeps(m.streams@[s])
     }
     proof fn grown_moved(self, n: Self, m: Self, s: StreamId, v: (u64, u32))
         requires self.moved(n, s, v), n.grown(m, s, v), m.streams@.contains_key(s) ensures self.grown(m, s, v)
@@ -308,6 +330,8 @@ impl CapPartReceiver {
             assert(x.same_known(y));
             assert(x.has_lapsed(secs) == y.has_lapsed(secs));
             assert forall|k: EntryKey| #[trigger] y.stale(k, v) == x.stale(k, v) by {}
+            assert forall|k: EntryKey, w: (u64, u32)| #[trigger] y.recalls(k, w) == x.recalls(k, w) by {}
+            assert(self.streams@[s].after_part(x, v, secs, accepted));
         }
     }
     /// What every call but `receive` does: streams and entries may leave, and nothing else about them changes.
@@ -323,6 +347,24 @@ impl CapPartReceiver {
             assert forall|k: EntryKey| #[trigger] self.streams@[x].entries@.contains_key(k) implies b.streams@[x].entries@.contains_key(k)
                 && self.streams@[x].version_of(k) == b.streams@[x].version_of(k) by { assert(m.streams@[x].entries@.contains_key(k)); }
         }
+    }
+    /// Streams may leave, and nothing known of the others has changed.
+    pub closed spec fn undisturbed(self, b: Self) -> bool {
+        forall|x: StreamId| #[trigger] self.streams@.contains_key(x) ==> b.streams@.contains_key(x) && self.streams@[x].same_known(b.streams@[x])
+    }
+    pub closed spec fn aged(self, b: Self, secs: u64) -> bool {
+        forall|x: StreamId| #[trigger] self.streams@.contains_key(x) ==> b.streams@.contains_key(x) && self.streams@[x].aged(b.streams@[x], secs)
+    }
+    proof fn aged_aged(self, m: Self, b: Self, secs: u64)
+        requires self.aged(m, secs), m.aged(b, secs) ensures self.aged(b, secs)
+    {
+        assert forall|x: StreamId| #[trigger] self.streams@.contains_key(x) implies b.streams@.contains_key(x) && self.streams@[x].aged(b.streams@[x], secs) by { assert(m.streams@.contains_key(x)); }
+    }
+    /// Stream `s` recalls each removal in `part`, but for a key it held at the version of the part.
+    pub closed spec fn buried(self, b: Self, s: StreamId, part: Part<'_>) -> bool {
+        forall|k: EntryKey| #[trigger] part.removes(k, b.interest)
+            && !(b.streams@.contains_key(s) && b.streams@[s].holds_at(k, (part.header.era, part.header.revision)))
+            ==> self.streams@.contains_key(s) && self.streams@[s].recalls(k, (part.header.era, part.header.revision))
     }
     /// Only ranks have changed.
     spec fn reranked(self, b: Self) -> bool {
@@ -346,7 +388,7 @@ impl CapPartReceiver {
         &&& forall|x: StreamId| #[trigger] b.streams@.contains_key(x) && x != s && b.streams@[x].settled()
                 ==> self.streams@[x].settled() && self.streams@[x].same_known(b.streams@[x])
         &&& b.streams@.contains_key(s) ==> self.streams@[s].era == b.streams@[s].era
-            && self.streams@[s].same_revisions(b.streams@[s]) && self.streams@[s].advance(b.streams@[s], v)
+            && self.streams@[s].same_revisions(b.streams@[s]) && self.streams@[s].advance(b.streams@[s], v) && self.streams@[s].keeps(b.streams@[s])
     }
     proof fn moved_moved(self, m: Self, b: Self, s: StreamId, v: (u64, u32))
         requires self.moved(m, s, v), m.moved(b, s, v) ensures self.moved(b, s, v)
@@ -360,11 +402,11 @@ impl CapPartReceiver {
         }
     }
     proof fn took_moved(self, b: Self, s: StreamId, v: (u64, u32))
-        requires self.took(b, s, v) ensures self.moved(b, s, v)
+        requires self.took(b, s, v), b.streams@.contains_key(s) ==> self.streams@[s].keeps(b.streams@[s]) ensures self.moved(b, s, v)
     {}
     proof fn calm_moved(self, b: Self, s: StreamId, v: (u64, u32))
         requires self.calm(b), b.streams@.contains_key(s) ==> b.streams@[s].era == v.0 ensures self.moved(b, s, v)
-    { if b.streams@.contains_key(s) { self.streams@[s].swept_advance(b.streams@[s], v); } }
+    { if b.streams@.contains_key(s) { self.streams@[s].swept_advance(b.streams@[s], v); self.streams@[s].swept_keeps(b.streams@[s]); } }
     /// No partial is new or changed.
     spec fn partials_from(self, b: Self) -> bool {
         forall|id: PartialId| #[trigger] self.partials@.contains_key(id) ==> b.partials@.contains_key(id) && self.partials@[id] == b.partials@[id]

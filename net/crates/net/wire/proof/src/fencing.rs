@@ -3,7 +3,7 @@
 use super::*;
 verus! {
 /// Every call there is that changes a receiver.
-enum Call<'a> {
+pub(super) enum Call<'a> {
     Receive { peer: u64, origin: u64, part: Part<'a>, now: Now },
     Tick { now: Now },
     ForgetPeer { peer: u64 },
@@ -12,14 +12,23 @@ enum Call<'a> {
 }
 impl Call<'_> {
     /// The call is a part of an older era for stream `s`, which has lapsed in `rx`.
-    spec fn reopens(self, rx: CapPartReceiver, s: StreamId) -> bool {
+    pub(super) open spec fn reopens(self, rx: CapPartReceiver, s: StreamId) -> bool {
         self matches Call::Receive { origin, part, now, .. } && s == (StreamId { origin, scope: part.header.scope })
             && part.header.era < rx.streams@[s].era && rx.streams@[s].has_lapsed(now.secs())
+    }
+    /// What the call did to a receiver, by the contract of the method it calls.
+    pub(super) open spec fn did(self, b: CapPartReceiver, a: CapPartReceiver) -> bool {
+        match self {
+            Call::Receive { origin, part, now, .. } => exists|accepted: bool| #[trigger] a.received(b, StreamId { origin, scope: part.header.scope },
+                (part.header.era, part.header.revision), now.secs(), accepted),
+            Call::Tick { now } => a.aged(b, now.secs()),
+            _ => a.undisturbed(b),
+        }
     }
 }
 /// What stream `s` of `rx` still owes to its state in `b`: the era has not gone back, and an entry
 /// is one `b` held, at the same version, or is of `b`'s era or a later one.
-spec fn fenced(rx: CapPartReceiver, b: CapPartReceiver, s: StreamId) -> bool {
+pub(super) open spec fn fenced(rx: CapPartReceiver, b: CapPartReceiver, s: StreamId) -> bool {
     &&& rx.streams@.contains_key(s) && b.streams@.contains_key(s)
     &&& rx.streams@[s].era >= b.streams@[s].era
     &&& forall|k: EntryKey| #[trigger] rx.streams@[s].entries@.contains_key(k)
@@ -46,20 +55,22 @@ proof fn fenced_thinner(after: CapPartReceiver, rx: CapPartReceiver, b: CapPartR
 }
 
 /// `s` is held in every state, and no call is a part of an older era that meets it lapsed.
-spec fn stood(states: Seq<CapPartReceiver>, calls: Seq<Call<'_>>, s: StreamId) -> bool {
+pub(super) open spec fn stood(states: Seq<CapPartReceiver>, calls: Seq<Call<'_>>, s: StreamId) -> bool {
     &&& forall|i: int| 0 <= i < states.len() ==> (#[trigger] states[i]).streams@.contains_key(s)
     &&& forall|i: int| 0 <= i < calls.len() ==> !(#[trigger] calls[i]).reopens(states[i], s)
 }
 
 /// THEOREM. Take any receiver that satisfies the invariant, any stream `s`, and any calls in any
 /// order. If `s` stood throughout, its era has not gone back, and it holds no entry of an older
-/// era that it did not hold, at that version, at the start.
-fn any_calls(rx: &mut CapPartReceiver, calls: Vec<Call<'_>>, Ghost(s): Ghost<StreamId>) -> (states: Ghost<Seq<CapPartReceiver>>)
+/// era that it did not hold, at that version, at the start. Each call did what the contract of its
+/// method says.
+pub(super) fn any_calls(rx: &mut CapPartReceiver, calls: Vec<Call<'_>>, Ghost(s): Ghost<StreamId>) -> (states: Ghost<Seq<CapPartReceiver>>)
     requires old(rx).wf(),
         forall|i: int| 0 <= i < calls@.len() ==> (#[trigger] calls@[i] matches Call::Receive { part, .. } ==> part.in_range()),
     ensures final(rx).wf(),
         states@.len() == calls@.len() + 1, states@[0] == *old(rx), states@[calls@.len() as int] == *final(rx),
         stood(states@, calls@, s) ==> fenced(*final(rx), *old(rx), s),
+        forall|i: int| 0 <= i < calls@.len() ==> (#[trigger] calls@[i]).did(states@[i], states@[i + 1]),
 {
     let ghost all = calls@;
     let ghost mut states = seq![*rx];
@@ -67,6 +78,7 @@ fn any_calls(rx: &mut CapPartReceiver, calls: Vec<Call<'_>>, Ghost(s): Ghost<Str
         invariant rx.wf(), it.seq() == all, states.len() == it.index() + 1, states[0] == *old(rx), states[it.index() as int] == *rx,
             forall|i: int| 0 <= i < all.len() ==> (#[trigger] all[i] matches Call::Receive { part, .. } ==> part.in_range()),
             stood(states, all.take(it.index() as int), s) ==> fenced(*rx, *old(rx), s),
+            forall|i: int| 0 <= i < it.index() ==> (#[trigger] all[i]).did(states[i], states[i + 1]),
     {
         let ghost (before, n, earlier) = (*rx, it.index() as int, states);
         match call {
@@ -85,7 +97,9 @@ fn any_calls(rx: &mut CapPartReceiver, calls: Vec<Call<'_>>, Ghost(s): Ghost<Str
             Call::TakeEvents => { rx.take_events(); }
         }
         proof {
+            assert(call.did(before, *rx));
             states = states.push(*rx);
+            assert forall|i: int| 0 <= i < n + 1 implies (#[trigger] all[i]).did(states[i], states[i + 1]) by { if i < n { assert(states[i] == earlier[i]); assert(states[i + 1] == earlier[i + 1]); } }
             if stood(states, all.take(n + 1), s) {
                 assert forall|i: int| 0 <= i < earlier.len() implies (#[trigger] earlier[i]).streams@.contains_key(s) by { assert(states[i] == earlier[i]); }
                 assert forall|i: int| 0 <= i < n implies !(#[trigger] all.take(n)[i]).reopens(earlier[i], s) by { assert(all.take(n + 1)[i] == all[i]); assert(states[i] == earlier[i]); }

@@ -17,6 +17,10 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - **One part** (`CapPartReceiver::receive`). While anything held of a stream has not expired, a
   part of an older era changes nothing known of it. Otherwise no entry goes back to a version
   older than one held, removed or refused. It does not panic.
+- **A removed entry stays removed** (`stays_removed` in [`src/removal.rs`](src/removal.rs)). After a
+  receiver took in a removal, and whatever arrives then, the stream does not hold that entry at that
+  version or an older one, if it is complete or does not say that it had to forget something. This
+  holds while the stream stands and what it knows of the entry has not expired.
 - **The invariant** (`from_new`). For a new receiver and after any calls: the byte count is right,
   bytes, entries and what is remembered of others are within their budgets, bitmaps count right,
   and every unfinished entry belongs to a tracked revision of the standing era.
@@ -43,10 +47,13 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 
 ## What is not
 
-- That a removed entry stays removed. The tests cover it.
+- That a removed entry stays removed once the record that replaced the removal has expired. If
+  revision 2 brings the entry back with a shorter expiry than the removal in revision 1 had, a late
+  revision 0 is taken in after that, and the stream says that it is complete.
+- That a removal which itself arrives in slices is remembered.
 - Anything about a stream after it was evicted, forgotten, or idle until it lapsed.
 - That a part is what its origin signed: the caller checks signatures.
-- That the loops in `receive_inner` and `apply_slice` end.
+- That the loop in `receive_inner` that evicts streams ends.
 - Completeness, the limits per peer, and the emitter.
 - That a tag or a signature is hard to forge, that comparing it takes constant time, and anything
   about `SharedHopReplayWindow`, which uses atomics.
@@ -61,7 +68,8 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - A few functions whose bodies are not checked, only their contracts used: `extend`, which a refresh
   runs and the unit tests cover; `bump`, which counts and is taken not to overflow a `u64`;
   `sort_keys` and `sort_by_key`, which are taken to keep the elements; `compute_tag`, of which only
-  that its result depends on nothing but its arguments; and three that are taken not to panic.
+  that its result depends on nothing but its arguments; `key_of`, the same; `forget_partial`, which
+  takes an id out of a queue; and three that are taken not to panic.
 - Contracts for `subtle`, `RoutingHeader::from_bytes` and byte conversions, in `src/replay.rs` and
   `src/repair.rs`.
 - That the profile leaves room in a `usize`, which `NATIVE`, `BROWSER` and `EMBEDDED` do.
@@ -73,7 +81,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 55 broken versions, each of which has to be refused
+    ./mutants.sh                   # 63 broken versions, each of which has to be refused
 
 ## When you change the code
 

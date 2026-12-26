@@ -71,6 +71,11 @@ include!("../../proof/src/wants.rs");
 #[cfg(verus_only)]
 #[path = "../../proof/src/fencing.rs"]
 mod fencing;
+#[cfg(verus_only)]
+#[path = "../../proof/src/removal.rs"]
+mod removal;
+#[cfg(verus_only)]
+use removal::*;
 
 /// The local budgets of one receiver (rule 7, decision 9). Compile-time
 /// constants per profile; a receiver is built with one.
@@ -245,7 +250,7 @@ impl KindInterest {
     }
 
     /// Whether `kind` is kept.
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self.keeps(kind)))]
     pub fn contains(&self, kind: EntryKind) -> bool {
         self.0[usize::from(kind.0 / 64)] & (1 << (kind.0 % 64)) != 0
     }
@@ -734,6 +739,25 @@ struct StreamState {
     swept: bool,
 }
 
+/// The key of `record` in `scope`.
+// Its body is not checked. The contract says that the key depends on nothing but the scope, the kind
+// and the id, which is so because it is a hash of the three.
+#[cfg_attr(verus_only, verus_spec(key => ensures key == key_in(*record, scope)))]
+#[cfg_attr(verus_only, verifier::external_body)]
+fn key_of(record: &EntryRecord<'_>, scope: u16) -> EntryKey {
+    record.entry_key(scope)
+}
+
+/// Take `id` out of a peer's queue.
+// Its body is not checked: Verus's `VecDeque::retain` has a contract that does not say what leaves.
+#[cfg_attr(verus_only, verus_spec(ensures
+        forall|i: int| 0 <= i < final(queue)@.len() ==> old(queue)@.contains(#[trigger] final(queue)@[i]) && final(queue)@[i] != id,
+))]
+#[cfg_attr(verus_only, verifier::external_body)]
+fn forget_partial(queue: &mut VecDeque<PartialId>, id: PartialId) {
+    queue.retain(|other: &PartialId| *other != id);
+}
+
 /// A stream's place in the eviction order: one holding no entry before
 /// one that does, then the least recently touched first.
 type Rank = (bool, u64);
@@ -767,7 +791,7 @@ impl StreamState {
             s.era == era, s.maps_ok(), s.revisions_ok(*profile), s.eras_ok(), s.settled(), !s.swept, s.era_seen_until == 0,
             s.revisions@ == Map::<u32, Bitmap>::empty(), s.entries@ == Map::<EntryKey, Entry>::empty(), s.held_bytes == 0,
             s.tombstones@ == Map::<EntryKey, Tombstone>::empty(), s.refused@ == Map::<EntryKey, Tombstone>::empty(),
-            s.removed_unheld@ == Map::<EntryKey, Tombstone>::empty(),
+            s.removed_unheld@ == Map::<EntryKey, Tombstone>::empty(), !s.complete, s.refused_overflow is None,
     ))]
     fn new(era: u64, now: Now, profile: &ReceiverProfile) -> Self {
         #[cfg(verus_only)]
@@ -921,7 +945,7 @@ impl StreamState {
         }
     }
 
-    #[cfg_attr(verus_only, verus_spec())]
+    #[cfg_attr(verus_only, verus_spec(r => ensures r ==> self.refused_overflow is None))]
     fn compute_complete(&self) -> bool {
         self.refused.is_empty()
             && self.refused_overflow.is_none()
@@ -1004,7 +1028,7 @@ impl CapPartReceiver {
     /// Keep only the kinds in `interest`.
     #[cfg_attr(verus_only, verus_spec(rx =>
         requires self.wf(),
-        ensures rx.wf(), rx.thinner(self),
+        ensures rx.wf(), rx.thinner(self), rx.undisturbed(self),
     ))]
     pub fn with_interest(mut self, interest: KindInterest) -> Self {
         self.interest = interest;
@@ -1026,7 +1050,7 @@ impl CapPartReceiver {
     /// Drain the queued events, oldest first.
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).wf(),
-        ensures final(self).wf(), final(self).thinner(*old(self)),
+        ensures final(self).wf(), final(self).thinner(*old(self)), final(self).undisturbed(*old(self)),
     ))]
     pub fn take_events(&mut self) -> Vec<ReceiverEvent> {
         core::mem::take(&mut self.events)
@@ -1117,12 +1141,20 @@ impl CapPartReceiver {
     /// was held before at the same version, or has the version of the part, and
     /// that is newer than what was known of the entry. This does not panic, and
     /// it keeps the invariant.
+    ///
+    /// A stream remembers a removal when it holds no entry for the key of that
+    /// version or older, and takes none in. A part that is not of an older era
+    /// leaves every removal remembered that was, or the stream says that it
+    /// could not remember one. So is a removal that an accepted part brings, of
+    /// a kind this receiver keeps, unless the part also has an upsert of the
+    /// entry or the stream held the entry at the part's version already.
     #[cfg_attr(verus_only, verus_spec(verdict =>
         requires old(self).wf(), part.in_range(),
         ensures
             final(self).wf(),
             final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
                 (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
+            verdict == PartVerdict::Accepted ==> final(self).buried(*old(self), StreamId { origin, scope: part.header.scope }, *part),
     ))]
     pub fn receive(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
         self.expire_partials(now);
@@ -1148,6 +1180,15 @@ impl CapPartReceiver {
         bump(counter);
         #[cfg(verus_only)]
         proof! { self.received_calm(calm, *old(self), StreamId { origin, scope: part.header.scope }, (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted); }
+        #[cfg(verus_only)]
+        proof! {
+            let s = StreamId { origin, scope: part.header.scope };
+            assert(calm.streams@.contains_key(s) ==> calm.streams@[s].same_known(old(self).streams@[s]));
+            assert(verdict == PartVerdict::Accepted ==> self.buried(calm, s, *part));
+            assert(calm.interest == old(self).interest);
+            assert forall|k: EntryKey, w: (u64, u32)| calm.streams@.contains_key(s) && #[trigger] calm.streams@[s].holds_at(k, w)
+                implies old(self).streams@.contains_key(s) && old(self).streams@[s].holds_at(k, w) by {}
+        }
         verdict
     }
 
@@ -1160,6 +1201,7 @@ impl CapPartReceiver {
             final(self).wf(),
             final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
                 (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
+            verdict == PartVerdict::Accepted ==> final(self).buried(*old(self), StreamId { origin, scope: part.header.scope }, *part),
     ))]
     fn receive_inner(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
         #[cfg(verus_only)]
@@ -1194,7 +1236,7 @@ impl CapPartReceiver {
             None => {
                 #[cfg_attr(verus_only, verus_spec(
                         invariant
-                            self.wf(), !self.streams@.contains_key(stream), self.profile == old(self).profile,
+                            self.wf(), !self.streams@.contains_key(stream), self.profile == old(self).profile, self.interest == old(self).interest,
                             forall|x: StreamId| #[trigger] self.streams@.contains_key(x) ==> old(self).streams@.contains_key(x) && self.streams@[x] == old(self).streams@[x],
                 ))]
                 while self.streams.len() >= self.profile.max_streams.max(1) {
@@ -1226,7 +1268,9 @@ impl CapPartReceiver {
         #[cfg(verus_only)]
         proof! {
             assert(begun.wf() && begun.streams@.contains_key(stream) && begun.streams@[stream].era == header.era);
+            if old(self).streams@.contains_key(stream) && old(self).streams@[stream].era < version.0 { begun.streams@[stream].started_keeps(old(self).streams@[stream], version.0); }
             assert(begun.received(*old(self), stream, version, secs, true));
+            assert forall|k: EntryKey| #[trigger] begun.streams@[stream].holds_at(k, version) implies old(self).streams@.contains_key(stream) && old(self).streams@[stream].holds_at(k, version) by {}
         }
 
         // The revision's bitmap, and whether this part is news.
@@ -1293,6 +1337,7 @@ impl CapPartReceiver {
         proof! {
             assert(noted.wf(profile));
             assert(noted.advance(begun.streams@[stream], version));
+            assert(noted.keeps(begun.streams@[stream]));
         }
         match &part.payload {
             PartPayload::Refresh => {
@@ -1301,6 +1346,8 @@ impl CapPartReceiver {
                     #[cfg(verus_only)]
                     proof! {
                         state.refreshed_advance(noted, version, expiry, version, profile);
+                        state.refreshed_keeps(noted, version, expiry);
+                        assert(state.keeps(begun.streams@[stream]));
                         state.advance_advance(noted, begun.streams@[stream], version);
                     }
                 }
@@ -1310,8 +1357,15 @@ impl CapPartReceiver {
                 proof_decl! { let ghost start = *self; }
                 #[cfg(verus_only)]
                 proof! { assert(start.grown(begun, stream, version)); }
-                #[cfg_attr(verus_only, verus_spec(
+                #[cfg_attr(verus_only, verus_spec(it =>
                         invariant
+                            it.seq().unref() =~= records@, self.interest == start.interest, stream.scope == header.scope,
+                            forall|x: EntryKey| #[trigger] self.streams@[stream].holds_at(x, version) ==> start.streams@[stream].holds_at(x, version)
+                                || exists|i: int| 0 <= i < it.index() && key_in(#[trigger] records@[i], stream.scope) == x && records@[i].body is Some,
+                            forall|i: int| 0 <= i < it.index() && (#[trigger] records@[i]).body is None && start.interest.keeps(records@[i].kind)
+                                && !start.streams@[stream].holds_at(key_in(records@[i], stream.scope), version)
+                                && (forall|j: int| 0 <= j < records@.len() && key_in(#[trigger] records@[j], stream.scope) == key_in(records@[i], stream.scope) ==> records@[j].body is None)
+                                ==> self.streams@[stream].recalls(key_in(records@[i], stream.scope), version),
                             self.sound(), self.moved(start, stream, version), version == (header.era, header.revision),
                             start.streams@.contains_key(stream), start.streams@[stream].era == header.era,
                 ))]
@@ -1320,10 +1374,41 @@ impl CapPartReceiver {
                     proof_decl! { let ghost before = *self; }
                     self.apply_record(stream, record, header.era, header.revision, expiry);
                     #[cfg(verus_only)]
-                    proof! { self.took_moved(before, stream, version); self.moved_moved(before, start, stream, version); }
+                    proof! {
+                        self.took_moved(before, stream, version); self.moved_moved(before, start, stream, version);
+                        let n = it.index() as int;
+                        assert(*record == records@[n]) by { assert(it.seq().unref()[n] == *it.seq()[n]); }
+                        assert(before.streams@.contains_key(stream));
+                        let (now, was) = (self.streams@[stream], before.streams@[stream]);
+                        assert forall|x: EntryKey| #[trigger] now.holds_at(x, version) implies start.streams@[stream].holds_at(x, version)
+                            || exists|i: int| 0 <= i < n + 1 && key_in(#[trigger] records@[i], stream.scope) == x && records@[i].body is Some by {
+                            if !was.holds_at(x, version) {
+                                assert(record.body is Some);
+                                assert(key_in(records@[n], stream.scope) == x);
+                                assert(records@[n].body is Some);
+                            } else if !start.streams@[stream].holds_at(x, version) {
+                                let i = choose|i: int| 0 <= i < n && key_in(#[trigger] records@[i], stream.scope) == x && records@[i].body is Some;
+                                assert(key_in(records@[i], stream.scope) == x);
+                                assert(0 <= i < n + 1 && records@[i].body is Some);
+                            }
+                        }
+                    }
                 }
                 #[cfg(verus_only)]
-                proof! { self.grown_moved(start, begun, stream, version); }
+                proof! {
+                    self.grown_moved(start, begun, stream, version);
+                    assert(start.interest == old(self).interest);
+                    assert forall|k: EntryKey| #[trigger] part.removes(k, old(self).interest)
+                        && !(old(self).streams@.contains_key(stream) && old(self).streams@[stream].holds_at(k, version))
+                        implies self.streams@[stream].recalls(k, version) by {
+                        assert(!begun.streams@[stream].holds_at(k, version));
+                        assert(start.streams@[stream].entries@ == begun.streams@[stream].entries@);
+                        assert(!start.streams@[stream].holds_at(k, version));
+                        let i = choose|i: int| 0 <= i < records@.len() && #[trigger] is_removal(records@[i], header.scope, k, old(self).interest);
+                        assert(records@[i].body is None && key_in(records@[i], stream.scope) == k);
+                    }
+                    assert(self.buried(*old(self), stream, *part));
+                }
             }
             PartPayload::Slice { framing, data } => {
                 #[cfg(verus_only)]
@@ -1349,6 +1434,7 @@ impl CapPartReceiver {
         proof! {
             assert(applied.sound());
             assert(applied.grown(begun, stream, version));
+            assert(applied.buried(*old(self), stream, *part));
         }
         self.update_completeness(stream);
         #[cfg(verus_only)]
@@ -1364,6 +1450,7 @@ impl CapPartReceiver {
             self.reranked_moved(settled, stream, version);
             self.grown_moved(settled, begun, stream, version);
             self.received_grown(begun, *old(self), stream, version, secs);
+            assert(self.streams@[stream].keeps(settled.streams@[stream]) && settled.streams@[stream].keeps(applied.streams@[stream]));
         }
         PartVerdict::Accepted
     }
@@ -1372,7 +1459,7 @@ impl CapPartReceiver {
     /// now, and (with `took_part`) that it took a part just now.
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).sound(),
-        ensures final(self).sound(), final(self).profile == old(self).profile, final(self).partials == old(self).partials, final(self).reranked(*old(self)),
+        ensures final(self).sound(), final(self).profile == old(self).profile, final(self).interest == old(self).interest, final(self).partials == old(self).partials, final(self).reranked(*old(self)),
     ))]
     fn touch(&mut self, stream: StreamId, took_part: bool) {
         #[cfg(verus_only)]
@@ -1400,7 +1487,7 @@ impl CapPartReceiver {
     /// complete stream reports that it no longer is.
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).wf(),
-        ensures final(self).wf(), final(self).profile == old(self).profile, final(self).streams@ == old(self).streams@.remove(stream),
+        ensures final(self).wf(), final(self).profile == old(self).profile, final(self).interest == old(self).interest, final(self).streams@ == old(self).streams@.remove(stream),
     ))]
     fn evict_stream(&mut self, stream: StreamId) {
         #[cfg(verus_only)]
@@ -1429,7 +1516,7 @@ impl CapPartReceiver {
         }
         #[cfg_attr(verus_only, verus_spec(it =>
                 invariant
-                    self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)), it.seq() == ids@,
+                    self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.interest == old(self).interest, self.partials_from(*old(self)), it.seq() == ids@,
                     forall|i: int| 0 <= i < it.index() ==> !self.partials@.contains_key(#[trigger] ids@[i]),
         ))]
         for id in ids {
@@ -1509,7 +1596,7 @@ impl CapPartReceiver {
         }
         #[cfg_attr(verus_only, verus_spec(it =>
                 invariant
-                    self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)), it.seq() == fenced@,
+                    self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.interest == old(self).interest, self.partials_from(*old(self)), it.seq() == fenced@,
                     forall|i: int| 0 <= i < it.index() ==> !self.partials@.contains_key(#[trigger] fenced@[i]),
         ))]
         for id in fenced {
@@ -1571,6 +1658,12 @@ impl CapPartReceiver {
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).sound(), old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era,
         ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials_from(*old(self)),
+            old(self).streams@.contains_key(stream) ==> {
+                let (now, was, v, k) = (final(self).streams@[stream], old(self).streams@[stream], (era, revision), key_in(*record, stream.scope));
+                &&& now.keeps(was)
+                &&& record.body is None && old(self).interest.keeps(record.kind) && !was.holds_at(k, v) ==> now.recalls(k, v)
+                &&& forall|x: EntryKey| #[trigger] now.holds_at(x, v) ==> was.holds_at(x, v) || (x == k && record.body is Some)
+            },
     ))]
     fn apply_record(
         &mut self,
@@ -1582,7 +1675,7 @@ impl CapPartReceiver {
     ) {
         #[cfg(verus_only)]
         proof! { broadcast use all_keys; }
-        let key = record.entry_key(stream.scope);
+        let key = key_of(record, stream.scope);
         self.supersede_partials(stream, key, (era, revision));
         if !self.interest.contains(record.kind) {
             bump(&mut self.counters.records_skipped_interest);
@@ -1592,7 +1685,11 @@ impl CapPartReceiver {
             return;
         };
         let version = (era, revision);
+        #[cfg(verus_only)]
+        proof_decl! { let ghost was = *state; }
         if state.is_stale(&key, version) {
+            #[cfg(verus_only)]
+            proof! { if !was.holds_at(key, version) { was.old_news(key, version); } }
             bump(&mut self.counters.records_stale);
             return;
         }
@@ -1622,6 +1719,8 @@ impl CapPartReceiver {
                 } else {
                     state.refused_overflow = Some(era);
                 }
+                #[cfg(verus_only)]
+                proof! { state.record_keeps(was, key, version); }
             }
             None => {
                 state.tombstones.insert(
@@ -1644,6 +1743,7 @@ impl CapPartReceiver {
                 proof! {
                     assert(state.maps_ok()); assert(state.held_bytes == total(state.entries@)); assert(state.held_bytes <= self.profile.max_stream_bytes);
                     assert(state.entries@.len() + state.tombstones@.len() <= self.profile.max_entries_per_stream);
+                    state.record_keeps(was, key, version);
                 }
             }
             Some(body) => {
@@ -1672,7 +1772,7 @@ impl CapPartReceiver {
                     proof! { assert(mid.took(*old(self), stream, version)); }
                     self.refuse_record(stream, key, (era, revision, expiry));
                     #[cfg(verus_only)]
-                    proof! { self.took_took(mid, *old(self), stream, version); }
+                    proof! { self.took_took(mid, *old(self), stream, version); self.streams@[stream].record_keeps(was, key, version); }
                     return;
                 }
                 let entry = Entry {
@@ -1688,6 +1788,7 @@ impl CapPartReceiver {
                 proof! {
                     assert(state.maps_ok()); assert(state.held_bytes == total(state.entries@)); assert(state.held_bytes <= self.profile.max_stream_bytes);
                     assert(state.entries@.len() + state.tombstones@.len() <= self.profile.max_entries_per_stream);
+                    state.record_keeps(was, key, version);
                 }
                 self.events.push(ReceiverEvent::EntryUpserted {
                     stream,
@@ -1702,7 +1803,6 @@ impl CapPartReceiver {
     /// Buffer one slice of a multi-part entry, folding the entry when it
     /// is whole (rules 7, 9).
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause)]
     #[cfg_attr(verus_only, verus_spec(requires
             old(self).sound(), old(self).streams@.contains_key(stream), old(self).streams@[stream].era == era,
             old(self).streams@[stream].revisions@.contains_key(revision), part_number < old(self).streams@[stream].revisions@[revision].part_count,
@@ -1744,6 +1844,8 @@ impl CapPartReceiver {
             );
             if wanted && fresh {
                 self.refuse_record(stream, key, (era, revision, expiry));
+                #[cfg(verus_only)]
+                proof! { self.streams@[stream].record_keeps(old(self).streams@[stream], key, version); }
             }
             return;
         }
@@ -1792,11 +1894,17 @@ impl CapPartReceiver {
                     invariant
                         self.sound(), self.moved(*old(self), stream, version), !self.partials@.contains_key(id),
                         old(self).streams@.contains_key(stream), old(self).streams@[stream].era == era, version == (era, revision),
+                    decreases self.partials@.len(),
             ))]
             while self.partial_count(peer) >= self.profile.max_partials_per_peer {
                 #[cfg(verus_only)]
+                proof! { broadcast use all_keys; }
+                #[cfg(verus_only)]
                 proof_decl! { let ghost before = *self; }
-                let Some(oldest) = self.by_peer.get(&peer).and_then(|q| q.front().copied()) else {
+                let Some(oldest) = self.by_peer.get(&peer).and_then(
+                    #[cfg_attr(verus_only, verus_spec(r => ensures r is Some ==> q@.len() > 0 && r == Some(q@[0])))]
+                    |q: &VecDeque<PartialId>| -> Option<PartialId> { q.front().copied() },
+                ) else {
                     break;
                 };
                 self.drop_partial(oldest, true);
@@ -1861,7 +1969,7 @@ impl CapPartReceiver {
             bytes.extend_from_slice(slice);
         }
         match EntryRecord::decode_exact(&bytes) {
-            Ok(record) if record.entry_key(stream.scope) == key => {
+            Ok(record) if key_of(&record, stream.scope) == key => {
                 #[cfg(verus_only)]
                 proof! { assert(whole.moved(*old(self), stream, version)); }
                 self.apply_record(stream, &record, era, revision, min_expiry);
@@ -1884,6 +1992,10 @@ impl CapPartReceiver {
             old(self).sound(),
             old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era && !old(self).streams@[stream].stale(key, (era, revision)),
         ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials == old(self).partials,
+            old(self).streams@.contains_key(stream) ==> {
+                &&& final(self).streams@[stream].but_for(old(self).streams@[stream], key)
+                &&& final(self).streams@[stream].noted(key, (era, revision)) &&& !final(self).streams@[stream].holds(key)
+            },
     ))]
     fn refuse_record(
         &mut self,
@@ -1922,7 +2034,7 @@ impl CapPartReceiver {
     /// Drop every partial of `key` on `stream` older than `version`.
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).sound(),
-        ensures final(self).streams == old(self).streams, final(self).profile == old(self).profile, final(self).sound(), final(self).partials_from(*old(self)),
+        ensures final(self).streams == old(self).streams, final(self).profile == old(self).profile, final(self).interest == old(self).interest, final(self).sound(), final(self).partials_from(*old(self)),
     ))]
     fn supersede_partials(&mut self, stream: StreamId, key: EntryKey, version: (u64, u32)) {
         #[cfg(verus_only)]
@@ -1935,7 +2047,7 @@ impl CapPartReceiver {
             })
             .map(|x: &PartialId| *x)
             .collect();
-        #[cfg_attr(verus_only, verus_spec(invariant self.sound(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)),
+        #[cfg_attr(verus_only, verus_spec(invariant self.sound(), self.streams == old(self).streams, self.profile == old(self).profile, self.interest == old(self).interest, self.partials_from(*old(self)),
         ))]
         for id in older {
             self.drop_partial(id, false);
@@ -1946,7 +2058,7 @@ impl CapPartReceiver {
     #[cfg_attr(verus_only, verus_spec(gone =>
         requires old(self).sound(),
         ensures
-            final(self).streams == old(self).streams, final(self).profile == old(self).profile, final(self).sound(),
+            final(self).streams == old(self).streams, final(self).profile == old(self).profile, final(self).interest == old(self).interest, final(self).sound(),
             final(self).partials@ == old(self).partials@.remove(id), gone is Some <==> old(self).partials@.contains_key(id),
             gone is Some ==> gone->0 == old(self).partials@[id],
     ))]
@@ -1958,7 +2070,7 @@ impl CapPartReceiver {
         }
         let partial = self.partials.remove(&id)?;
         if let Some(queue) = self.by_peer.get_mut(&partial.owner) {
-            queue.retain(|other: &PartialId| *other != id);
+            forget_partial(queue, id);
             if queue.is_empty() {
                 self.by_peer.remove(&partial.owner);
             }
@@ -2073,13 +2185,11 @@ impl CapPartReceiver {
         if !state.swept && state.revisions.get(&0).is_some_and(Bitmap::is_full) {
             state.swept = true;
             let era = state.era;
-            let mut gone: Vec<EntryKey> = state
-                .entries
-                .iter()
-                .filter(
-                    #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (x.1.era < era)))]
-                    |x: &(&EntryKey, &Entry)| x.1.era < era,
-                )
+            let older = state.entries.iter().filter(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (x.1.era < era)))]
+                |x: &(&EntryKey, &Entry)| x.1.era < era,
+            );
+            let mut gone: Vec<EntryKey> = older
                 .map(
                     #[cfg_attr(verus_only, verus_spec(k: EntryKey => ensures k == *x.0))]
                     |x: (&EntryKey, &Entry)| *x.0,
@@ -2088,7 +2198,17 @@ impl CapPartReceiver {
             #[cfg(verus_only)]
             proof_decl! { let ghost found = gone@; }
             #[cfg(verus_only)]
-            proof! { assert forall|i: int| 0 <= i < found.len() implies was.entries@.contains_key(#[trigger] found[i]) && was.entries@[found[i]].era < era by {} }
+            proof! {
+                assert forall|i: int| 0 <= i < found.len() implies was.entries@.contains_key(#[trigger] found[i]) && was.entries@[found[i]].era < era by {}
+                assert forall|k: EntryKey| #[trigger] was.entries@.contains_key(k) && was.entries@[k].era < era implies found.contains(k) by {
+                    let all = IteratorSpec::remaining(&filter_iter(older));
+                    assert(all.contains((&k, &was.entries@[k])));
+                    let i = choose|i: int| 0 <= i < all.len() && #[trigger] all[i] == (&k, &was.entries@[k]);
+                    kept_is_there(all, filter_keep(older), IteratorSpec::remaining(&older), i);
+                    let j = choose|j: int| 0 <= j < IteratorSpec::remaining(&older).len() && IteratorSpec::remaining(&older)[j] == all[i];
+                    assert(found[j] == k);
+                }
+            }
             sort_keys(&mut gone);
             #[cfg(verus_only)]
             proof! {
@@ -2097,6 +2217,7 @@ impl CapPartReceiver {
             }
             #[cfg_attr(verus_only, verus_spec(it =>
                     invariant
+                        it.seq() == gone@, forall|i: int| 0 <= i < it.index() ==> !state.entries@.contains_key(#[trigger] gone@[i]),
                         forall|i: int| 0 <= i < it.seq().len() ==> was.entries@.contains_key(#[trigger] it.seq()[i]) && was.entries@[it.seq()[i]].era < era,
                         era == was.era, was.wf(profile), state.wf(profile), state.swept,
                         *state == (StreamState { entries: state.entries, held_bytes: state.held_bytes, swept: true, ..was }),
@@ -2112,6 +2233,12 @@ impl CapPartReceiver {
                     });
                 }
             }
+            #[cfg(verus_only)]
+            proof! {
+                assert forall|k: EntryKey| #[trigger] state.entries@.contains_key(k) implies state.entries@[k].era >= era by {
+                    if was.entries@[k].era < era { assert(gone@.contains(k)); }
+                }
+            }
             // Refusals of older eras the current one did not re-assert
             // leave with them.
             state.refused.retain(
@@ -2120,7 +2247,10 @@ impl CapPartReceiver {
             );
             #[cfg(verus_only)]
             proof! { vstd::set_lib::lemma_len_subset(state.refused@.dom(), was.refused@.dom()); }
-            if state.refused_overflow.is_some_and(|at: u64| at < era) {
+            if state.refused_overflow.is_some_and(
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (at < era)))]
+                |at: u64| at < era,
+            ) {
                 state.refused_overflow = None;
             }
         }
@@ -2152,7 +2282,7 @@ impl CapPartReceiver {
     /// Walking it on every 50 ms tick cost 15 ms at 20,000 origins.
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).wf(),
-        ensures final(self).wf(), final(self).thinner(*old(self)),
+        ensures final(self).wf(), final(self).thinner(*old(self)), final(self).aged(*old(self), now.secs()),
     ))]
     pub fn tick(&mut self, now: Now) {
         #[cfg(verus_only)]
@@ -2165,7 +2295,7 @@ impl CapPartReceiver {
         self.swept_secs = Some(secs);
         let mut ids: Vec<StreamId> = self.streams.keys().map(|x: &StreamId| *x).collect();
         sort_keys(&mut ids);
-        #[cfg_attr(verus_only, verus_spec(invariant self.wf(), self.thinner(*old(self)),
+        #[cfg_attr(verus_only, verus_spec(invariant self.wf(), self.thinner(*old(self)), self.aged(*old(self), secs),
         ))]
         for stream in ids {
             #[cfg(verus_only)]
@@ -2180,13 +2310,29 @@ impl CapPartReceiver {
             let mut gone: Vec<EntryKey> = state
                 .entries
                 .iter()
-                .filter(|x: &(&EntryKey, &Entry)| u64::from(x.1.expiry) <= secs)
-                .map(|x: (&EntryKey, &Entry)| *x.0)
+                .filter(
+                    #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (x.1.expiry <= secs)))]
+                    |x: &(&EntryKey, &Entry)| u64::from(x.1.expiry) <= secs,
+                )
+                .map(
+                    #[cfg_attr(verus_only, verus_spec(k: EntryKey => ensures k == *x.0))]
+                    |x: (&EntryKey, &Entry)| *x.0,
+                )
                 .collect();
+            #[cfg(verus_only)]
+            proof_decl! { let ghost found = gone@; }
+            #[cfg(verus_only)]
+            proof! { assert forall|i: int| 0 <= i < found.len() implies was.entries@.contains_key(#[trigger] found[i]) && was.entries@[found[i]].expiry <= secs by {} }
             sort_keys(&mut gone);
-            #[cfg_attr(verus_only, verus_spec(
+            #[cfg(verus_only)]
+            proof! {
+                same_elements(gone@, found);
+                assert forall|i: int| 0 <= i < gone@.len() implies was.entries@.contains_key(#[trigger] gone@[i]) && was.entries@[gone@[i]].expiry <= secs by { assert(gone@.contains(gone@[i])); }
+            }
+            #[cfg_attr(verus_only, verus_spec(it =>
                     invariant
-                        state.wf(profile), state.settled(), state.thinned(was),
+                        forall|i: int| 0 <= i < it.seq().len() ==> was.entries@.contains_key(#[trigger] it.seq()[i]) && was.entries@[it.seq()[i]].expiry <= secs,
+                        state.wf(profile), state.settled(), state.thinned(was), state.aged(was, secs),
                         *state == (StreamState { entries: state.entries, held_bytes: state.held_bytes, ..was }),
             ))]
             for key in gone {
@@ -2202,16 +2348,16 @@ impl CapPartReceiver {
             #[cfg(verus_only)]
             proof_decl! { let ghost buried = state.tombstones@; let ghost refused = state.refused@; let ghost removed = state.removed_unheld@; }
             state.tombstones.retain(
-                #[cfg_attr(verus_only, verus_spec(b: bool => ensures *final(t) == *old(t)))]
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (old(t).expiry > secs), *final(t) == *old(t)))]
                 |_key: &EntryKey, t: &mut Tombstone| u64::from(t.expiry) > secs,
             );
             let refusals = state.refused.len();
             state.refused.retain(
-                #[cfg_attr(verus_only, verus_spec(b: bool => ensures *final(t) == *old(t)))]
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (old(t).expiry > secs), *final(t) == *old(t)))]
                 |_key: &EntryKey, t: &mut Tombstone| u64::from(t.expiry) > secs,
             );
             state.removed_unheld.retain(
-                #[cfg_attr(verus_only, verus_spec(b: bool => ensures *final(t) == *old(t)))]
+                #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (old(t).expiry > secs), *final(t) == *old(t)))]
                 |_key: &EntryKey, t: &mut Tombstone| u64::from(t.expiry) > secs,
             );
             #[cfg(verus_only)]
@@ -2222,7 +2368,7 @@ impl CapPartReceiver {
             }
             let refusals_lapsed = state.refused.len() != refusals;
             #[cfg(verus_only)]
-            proof! { assert(state.wf(profile)); assert(state.settled()); assert(state.thinned(was)); }
+            proof! { assert(state.wf(profile)); assert(state.settled()); assert(state.thinned(was)); assert(state.aged(was, secs)); }
             let idle = state.entries.is_empty()
                 && state.tombstones.is_empty()
                 && state.refused.is_empty()
@@ -2235,7 +2381,7 @@ impl CapPartReceiver {
             #[cfg(verus_only)]
             proof_decl! { let ghost mid = *self; }
             #[cfg(verus_only)]
-            proof! { assert(mid.wf() && mid.thinner(before)); }
+            proof! { assert(mid.wf() && mid.thinner(before)); assert(mid.aged(before, secs)); }
             if idle {
                 if let Some(state) = self.streams.remove(&stream) {
                     self.order.remove(&(state.rank, stream));
@@ -2251,6 +2397,8 @@ impl CapPartReceiver {
             proof! {
                 self.thinner_thinner(mid, before);
                 self.thinner_thinner(before, *old(self));
+                self.aged_aged(mid, before, secs);
+                self.aged_aged(before, *old(self), secs);
             }
         }
     }
@@ -2394,7 +2542,7 @@ impl CapPartReceiver {
     /// are marked missing again.
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).wf(),
-        ensures final(self).wf(), final(self).thinner(*old(self)),
+        ensures final(self).wf(), final(self).thinner(*old(self)), final(self).undisturbed(*old(self)),
     ))]
     pub fn forget_peer(&mut self, peer: u64) {
         let ids: Vec<PartialId> = self
@@ -2402,7 +2550,7 @@ impl CapPartReceiver {
             .get(&peer)
             .map(|q: &VecDeque<PartialId>| q.iter().map(|x: &PartialId| *x).collect())
             .unwrap_or_default();
-        #[cfg_attr(verus_only, verus_spec(invariant self.wf(), self.thinner(*old(self)),
+        #[cfg_attr(verus_only, verus_spec(invariant self.wf(), self.thinner(*old(self)), self.undisturbed(*old(self)),
         ))]
         for id in ids {
             #[cfg(verus_only)]
@@ -2416,7 +2564,7 @@ impl CapPartReceiver {
     /// Forget every stream of `origin`, and its partials, without events.
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).wf(),
-        ensures final(self).wf(), final(self).thinner(*old(self)),
+        ensures final(self).wf(), final(self).thinner(*old(self)), final(self).undisturbed(*old(self)),
     ))]
     pub fn forget_origin(&mut self, origin: u64) {
         #[cfg(verus_only)]
@@ -2445,7 +2593,7 @@ impl CapPartReceiver {
         }
         #[cfg_attr(verus_only, verus_spec(it =>
                 invariant
-                    self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)), it.seq() == ids@,
+                    self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.interest == old(self).interest, self.partials_from(*old(self)), it.seq() == ids@,
                     forall|i: int| 0 <= i < it.index() ==> !self.partials@.contains_key(#[trigger] ids@[i]),
         ))]
         for id in ids {
@@ -2471,7 +2619,7 @@ impl CapPartReceiver {
             .collect();
         #[cfg_attr(verus_only, verus_spec(it =>
                 invariant
-                    self.wf(), self.thinner(*old(self)), forall|i: int| 0 <= i < it.seq().len() ==> (#[trigger] it.seq()[i]).origin == origin,
+                    self.wf(), self.thinner(*old(self)), self.undisturbed(*old(self)), forall|i: int| 0 <= i < it.seq().len() ==> (#[trigger] it.seq()[i]).origin == origin,
                     forall|id: PartialId| #[trigger] self.partials@.contains_key(id) ==> id.stream.origin != origin,
         ))]
         for stream in gone {

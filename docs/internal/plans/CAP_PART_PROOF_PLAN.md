@@ -74,6 +74,15 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
      (`mesh.rs`, `mod.rs`), the leaf and the heartbeat call `try_admit_rx_counter` alone. A jump of any
      size is admitted. A test comment in `crypto.rs` still names it as the gate.
 
+6. **A removed entry stays removed**, a third pull request, 2026-12-26: `stays_removed`, and that the
+   loop in `apply_slice` ends. Proved by: `cargo nocap check`, 26 theorems, and 8 more broken
+   versions. Old and new receiver again gave the same results on 60,000 random traces.
+
+   The condition on expiry is needed. Revision 1 removes an entry, revision 2 brings it back with an
+   earlier expiry, that expires, and then revision 0 arrives late: the old entry is taken in and the
+   stream says that it is complete. It needs an origin that shortens its expiry between revisions.
+   Not fixed here.
+
 ## Risks
 
 - **A change to `cap_part` breaks the proof and its author does not know Verus.** `wire/proof/README.md`
@@ -92,5 +101,4 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
 ## Not in scope
 
 - The emitter, `Want`s, completeness, and that the loops end.
-- That a removed entry stays removed, now that #1792 makes it so. It is the natural next theorem.
 - `NetSession`, the routing layer, and anything with unsafe code, threads or a clock of its own.
