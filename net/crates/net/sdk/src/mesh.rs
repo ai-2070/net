@@ -1885,6 +1885,9 @@ impl Mesh {
     /// if this node now holds it, [`ClaimOutcome::Lost`] if already
     /// held by someone with a live reservation.
     ///
+    /// Peers keep a reservation for a day at most, however far ahead the
+    /// deadline is. Reserve again before that to hold it for longer.
+    ///
     /// [`ClaimOutcome::Won`]: crate::gang::ClaimOutcome::Won
     /// [`ClaimOutcome::Lost`]: crate::gang::ClaimOutcome::Lost
     pub async fn reserve_island(

@@ -59178,7 +59178,9 @@ impl MeshNode {
     /// local CAS accepted it**, broadcast it to peers. Returns the
     /// local CAS outcome (`Won` if the island was free/unheld in this
     /// node's view, `Lost` if already held). `until_unix_us` is the
-    /// takeover deadline.
+    /// takeover deadline. No node keeps the reservation for longer than a
+    /// day ([`ReservationFold::MAX_TTL`](super::behavior::fold::FoldKind::MAX_TTL)):
+    /// reserve again before that to hold it for longer.
     ///
     /// A `Lost` attempt is still signed, applied and metered, and
     /// still consumes a generation — but it is not published: only

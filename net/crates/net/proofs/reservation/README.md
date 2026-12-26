@@ -9,9 +9,10 @@ a test tries. `cargo nocap check` runs it and lists what the proofs take for gra
 
 The comment that starts with `THEOREM` on each function says exactly what. In short:
 
-- **Only what the table allows** (`any_announcements` in [`src/node.rs`](src/node.rs)). Whatever
+- **Only what the docs allow** (`any_announcements` in [`src/node.rs`](src/node.rs)). Whatever
   announcements arrive, from whatever publishers, at whatever times, each does to an entry what the
-  table in the module docs says, if it is not late, and otherwise nothing. The table is written down
+  module docs say, if it is not late, and otherwise nothing. For a node's own announcements that is the
+  table, and for a peer's `heard_verdict` in [`src/rules.rs`](src/rules.rs). The table is written down
   as `publisher_may` and `others_may` in [`src/rules.rs`](src/rules.rs). It also has what the docs do
   not list: for the holder, `Active` to `Activated` is allowed, and `Reserved` or `Active` to
   `Released` is not.
@@ -19,16 +20,18 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
   resource and does not release it, nobody else's announcement changes the entry, unless it is a
   reservation and its deadline has passed.
 - **Order and repeats** (`last_word_wins`, `nodes_agree`, `never_twice`). If the last announcement of
-  a holder arrives, and may follow each of its others, it is the entry in the end: in any order, with
-  any repeats and losses. Two nodes that it reached so agree, whatever else they heard. This asks
+  a holder arrives at a peer, it is the entry there in the end: in any order, with any repeats, and
+  whatever was lost before it. Two nodes that it reached so agree, whatever else they heard. This asks
   that nobody else announces anything of the resource, or that the node holds it all the time.
+- **A release that overtakes its claim** (`release_first`) is not lost, also if another node had the
+  resource before.
 - **The lease** (`one_owner`, `renewed`, `taken_over`, and `any_lease_calls` in
   [`src/lease.rs`](src/lease.rs)). A node that has heard of a lease lets no other have the task while
   the owner counts on it. A renewal is taken whatever the clock shows. Another's lease is taken if,
   and only if, the deadline has passed. `acquire` says `Acquired` if, and only if, the fold took the
   reservation.
 - **Retention** (`kept_past_its_deadline` in `src/node.rs`). The retention that a reservation is signed with, or the fold's
-  default, is longer than the time to its deadline, up to the 136 years that a `u32` of seconds has.
+  default, is longer than the time to its deadline, up to a day, which is the longest that a fold keeps an entry.
 - **No panic** and no overflow in any of these, for any deadline and any clock. A `TaskLease` may make
   2^64 - 2 announcements.
 
@@ -46,21 +49,26 @@ deadline: `one_owner` says so.
   - a node that has not heard of a renewal gives the task away at the older deadline;
   - a node that has dropped the entry gives it to whoever asks.
 - That nodes agree on a resource that two nodes claim, or that the order does not matter if
-  the last announcement may not follow each of the others.
+  the last announcement is about an earlier acquisition than one of the others.
+- That a release is remembered for longer than the entry is its publisher's. An entry has one
+  publisher: a claim that arrives after its release and after another node's word is taken.
 - That an entry stays in the fold until its deadline: only that the retention `ttl_secs_at` gives is
   long enough for it. Retention runs on the clock of the node with the entry.
-- `Fold::apply` itself, with its locks, the sweep, `restore` and the queries.
+- `Fold::apply` and `Fold::apply_heard` themselves, with their locks, the sweep, `restore` and the
+  queries.
 - That an announcement comes from its publisher: `SignedAnnouncement::verify` checks that before.
 
 ## What it takes for granted
 
 `cargo nocap check` prints the list, with file and line. It has:
 
-- Verus, its solver, and its contracts for library types; and contracts for `u64::div_ceil`,
-  `bool::then_some` and `Duration::as_secs`, in [`src/models.rs`](src/models.rs).
-- That `Node::apply` in `src/node.rs` does what `Fold::apply` does with one entry. The unit test
-  `apply_does_what_merge_says` compares `Fold::apply` with `merge` on random announcements.
-- That `ReservationFold::merge` hands the system clock to `merge_at`: it is one line.
+- Verus, its solver, and its contracts for library types; and contracts for `u64::div_ceil`
+  and `Duration::as_secs`, in [`src/models.rs`](src/models.rs).
+- That `Node::apply` in `src/node.rs` does what `Fold::apply` and `Fold::apply_heard` do with one
+  entry. The unit test `apply_does_what_merge_says` compares them with `merge` and `merge_heard` on
+  random announcements.
+- That `ReservationFold::merge` and `merge_heard` hand the system clock to `merge_at` and
+  `merge_heard_at`: one line each. That `MAX_TTL` is the constant it is made of.
 - That what `SignedAnnouncement::sign` signs is what it was given. Of `Fold::apply`, as `lease.rs`
   calls it, nothing but that it returned what it returned.
 
@@ -71,7 +79,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs
-    ./mutants.sh                   # 32 broken versions, each of which has to be refused
+    ./mutants.sh                   # 42 broken versions, each of which has to be refused
 
 ## When you change the code
 

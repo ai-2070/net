@@ -20,7 +20,7 @@ pub open spec fn holds(e: Option<Claim>, holder: u64) -> bool { e matches Some(c
 pub open spec fn left_to(r: u64, e: Option<Claim>, events: Seq<Event>, holder: u64) -> bool {
     forall|i: int| 0 <= i < events.len() ==> match #[trigger] events[i] {
         Event::Gone => false,
-        Event::Hear { claim, at } => if claim.publisher == holder { claim.holder() is Some } else {
+        Event::Hear { claim, at, .. } => if claim.publisher == holder { claim.holder() is Some } else {
             before(r, e, events, i) matches Some(c) ==> c.fresh(at as int) },
     }
 }
@@ -52,16 +52,16 @@ proof fn held_throughout(r: u64, e: Option<Claim>, events: Seq<Event>, holder: u
 
 /// `c` is what `node` announced of `r`, and can be taken: it names nobody else.
 pub open spec fn says(r: u64, node: u64, c: Claim) -> bool { concerns(r, c) && c.publisher == node && c.own() }
-/// `top` is the last word over `c`: it is `c`, or it is later and the table lets it follow `c`.
+/// `top` is the last word over `c`: it is `c`, or it is later and not about an earlier acquisition.
 pub open spec fn tops(top: Claim, c: Claim) -> bool {
-    c == top || c.generation < top.generation && publisher_may(c.about.state, top.about.state)
+    c == top || c.generation < top.generation && !earlier_acquisition(c.about.state, top.about.state)
 }
 /// Nobody but `node` is heard, or `node` holds the resource from the start, announces no release, and
 /// every deadline it names is after every time at which another is heard.
 pub open spec fn undisputed(r: u64, e: Option<Claim>, events: Seq<Event>, node: u64) -> bool {
     ||| forall|i: int| 0 <= i < events.len() ==> (#[trigger] events[i] matches Event::Hear { claim, .. } ==> claim.publisher == node)
     ||| holds(e, node) && forall|i: int, c: Claim| 0 <= i < events.len() && #[trigger] said(r, e, events, node, c)
-            ==> c.holder() is Some && (#[trigger] events[i] matches Event::Hear { claim, at } ==> (claim.publisher != node ==> c.fresh(at as int)))
+            ==> c.holder() is Some && (#[trigger] events[i] matches Event::Hear { claim, at, .. } ==> (claim.publisher != node ==> c.fresh(at as int)))
 }
 /// `c` is the entry at the start, or `node` is heard to say it.
 pub open spec fn said(r: u64, e: Option<Claim>, events: Seq<Event>, node: u64, c: Claim) -> bool {
@@ -73,7 +73,10 @@ pub open spec fn settles(r: u64, e: Option<Claim>, events: Seq<Event>, top: Clai
     &&& e matches Some(c) ==> says(r, top.publisher, c)
     &&& forall|c: Claim| #[trigger] said(r, e, events, top.publisher, c) ==> tops(top, c)
     &&& undisputed(r, e, events, top.publisher)
-    &&& forall|i: int| 0 <= i < events.len() ==> !(#[trigger] events[i] is Gone)
+    &&& forall|i: int| 0 <= i < events.len() ==> match #[trigger] events[i] {
+        Event::Gone => false,
+        Event::Hear { claim, own, .. } => claim.publisher == top.publisher ==> !own,
+    }
 }
 proof fn settling(r: u64, e: Option<Claim>, events: Seq<Event>, top: Claim, n: int)
     requires settles(r, e, events, top), 0 <= n <= events.len()
@@ -88,7 +91,7 @@ proof fn settling(r: u64, e: Option<Claim>, events: Seq<Event>, top: Claim, n: i
         settling(r, e, events, top, n - 1); one_more(r, e, events, n - 1);
         let b = before(r, e, events, n - 1);
         match events[n - 1] {
-            Event::Hear { claim, at } => {
+            Event::Hear { claim, at, .. } => {
                 if claim.publisher == top.publisher {
                     if says(r, top.publisher, claim) { assert(said(r, e, events, top.publisher, claim)); }
                 } else if b is Some { assert(said(r, e, events, top.publisher, b->0)); }
@@ -98,15 +101,29 @@ proof fn settling(r: u64, e: Option<Claim>, events: Seq<Event>, top: Claim, n: i
     }
 }
 /// THEOREM. The order does not matter, nor do repeats. Take what one node announces of a resource, in
-/// any order, any number of times and with any losses. If its last announcement arrives, and the table
-/// lets it follow each of the others that arrive and the entry there was, then it is the entry in the
-/// end. This asks that the entry does not leave the fold, that two announcements with the same
-/// generation are the same, and that either no other node announces anything of the resource, or the
+/// any order, any number of times and with any losses. If its last announcement arrives at a peer, it is
+/// the entry there in the end, whatever was lost before it. This asks that the entry does not leave the
+/// fold, that two announcements with the same generation are the same, that the last one is not about an
+/// earlier acquisition than another, and that either no other node announces anything of the resource, or the
 /// node holds it from the start and does not release it, and every deadline it names is after all the
 /// times at which others are heard.
 pub proof fn last_word_wins(r: u64, e: Option<Claim>, events: Seq<Event>, top: Claim)
     requires settles(r, e, events, top) ensures run(r, e, events) == Some(top)
 { settling(r, e, events, top, events.len() as int); all_of(r, e, events); }
+
+/// THEOREM. A release is not lost if it overtakes its claim. Take a claim that a peer would take now.
+/// If the claimant's later release arrives instead, the resource is free there, and the claim changes
+/// nothing when it arrives after it, at whatever time. This asks that the release is not about an
+/// earlier acquisition than the entry there was.
+pub proof fn release_first(r: u64, e: Option<Claim>, claim: Claim, release: Claim, at: u64, later: u64)
+    requires says(r, claim.publisher, claim), says(r, claim.publisher, release), claim.holder() is Some, release.holder() is None,
+        claim.generation < release.generation, !(heard_verdict(e, claim, at) is Reject),
+        e matches Some(c) ==> !earlier_acquisition(c.about.state, release.about.state),
+    ensures run(r, e, seq![Event::Hear { claim: release, at, own: false }, Event::Hear { claim, at: later, own: false }]) == Some(release)
+{
+    let events = seq![Event::Hear { claim: release, at, own: false }, Event::Hear { claim, at: later, own: false }];
+    all_of(r, e, events); one_more(r, e, events, 0); one_more(r, e, events, 1);
+}
 
 /// THEOREM. Two nodes agree. They have the same publisher, generation and state for a resource in the
 /// end, if the last announcement of its holder reached both as `last_word_wins` asks. They may have
@@ -119,10 +136,10 @@ pub proof fn nodes_agree(r: u64, one: (Option<Claim>, Seq<Event>), other: (Optio
 
 /// THEOREM. An announcement that was taken is not taken again, whatever arrived since, as long as the
 /// entry was its publisher's all the time.
-pub proof fn never_twice(r: u64, e: Option<Claim>, events: Seq<Event>, again: Claim, at: u64)
+pub proof fn never_twice(r: u64, e: Option<Claim>, events: Seq<Event>, again: Claim, at: u64, own: bool)
     requires e == Some(again),
         forall|i: int| 0 <= i <= events.len() ==> (#[trigger] before(r, e, events, i) matches Some(c) && c.publisher == again.publisher),
-    ensures after(r, run(r, e, events), Event::Hear { claim: again, at }) == run(r, e, events)
+    ensures after(r, run(r, e, events), Event::Hear { claim: again, at, own }) == run(r, e, events)
 { rises(r, e, events, again, events.len() as int); all_of(r, e, events); }
 proof fn rises(r: u64, e: Option<Claim>, events: Seq<Event>, again: Claim, n: int)
     requires e == Some(again), 0 <= n <= events.len(),
@@ -186,15 +203,15 @@ proof fn leased(task: u64, owner: u64, generation: u64, until: u64, events: Seq<
 
 /// THEOREM. A renewal keeps a lease. While the entry is the owner's, a lease it announces with a later
 /// generation takes its place, whatever the clock shows.
-pub proof fn renewed(task: u64, owner: u64, held: (u64, u64), next: (u64, u64), at: u64)
+pub proof fn renewed(task: u64, owner: u64, held: (u64, u64), next: (u64, u64), at: u64, own: bool)
     requires held.0 < next.0
-    ensures after(task, Some(lease(task, owner, held.0, held.1)), Event::Hear { claim: lease(task, owner, next.0, next.1), at }) == Some(lease(task, owner, next.0, next.1))
+    ensures after(task, Some(lease(task, owner, held.0, held.1)), Event::Hear { claim: lease(task, owner, next.0, next.1), at, own }) == Some(lease(task, owner, next.0, next.1))
 {}
 /// THEOREM. A lease that was not renewed can be taken. Another node's lease takes its place if, and
 /// only if, the clock of the node with the entry has reached the deadline, whatever the generations.
-pub proof fn taken_over(task: u64, owner: u64, held: (u64, u64), other: u64, next: (u64, u64), at: u64)
+pub proof fn taken_over(task: u64, owner: u64, held: (u64, u64), other: u64, next: (u64, u64), at: u64, own: bool)
     requires other != owner, next.0 != 0
-    ensures after(task, Some(lease(task, owner, held.0, held.1)), Event::Hear { claim: lease(task, other, next.0, next.1), at })
+    ensures after(task, Some(lease(task, owner, held.0, held.1)), Event::Hear { claim: lease(task, other, next.0, next.1), at, own })
         == (if at >= held.1 { Some(lease(task, other, next.0, next.1)) } else { Some(lease(task, owner, held.0, held.1)) })
 {}
 
@@ -203,8 +220,8 @@ pub proof fn taken_over(task: u64, owner: u64, held: (u64, u64), other: u64, nex
 proof fn for_example() {
     let (one, two, three) = (lease(5, 1, 1, 100), lease(5, 1, 2, 200), lease(5, 1, 3, 300));
     let foreign = lease(5, 9, 7, 400);
-    let events = seq![Event::Hear { claim: three, at: 50 }, Event::Hear { claim: foreign, at: 90 }, Event::Hear { claim: two, at: 150 }, Event::Hear { claim: three, at: 950 }];
-    let brief = seq![Event::Hear { claim: three, at: 0 }];
+    let events = seq![Event::Hear { claim: three, at: 50, own: false }, Event::Hear { claim: foreign, at: 90, own: false }, Event::Hear { claim: two, at: 150, own: false }, Event::Hear { claim: three, at: 950, own: false }];
+    let brief = seq![Event::Hear { claim: three, at: 0, own: false }];
     assert forall|c: Claim| said(5, Some(one), events, 1, c) implies c == one || c == two || c == three by {
         if Some(one) != Some(c) { let i = choose|i: int| 0 <= i < events.len() && (#[trigger] events[i] matches Event::Hear { claim, .. } && claim == c); assert(i == 0 || i == 1 || i == 2 || i == 3); }
     }
@@ -214,7 +231,7 @@ proof fn for_example() {
     assert(settles(5, None, brief, three));
     nodes_agree(5, (Some(one), events), (None, brief), three);
     // A lease until 200, with a clock that is up to 10 ahead of the owner's.
-    let renewals = seq![Event::Hear { claim: foreign, at: 105 }, Event::Hear { claim: three, at: 189 }, Event::Hear { claim: foreign, at: 199 }];
+    let renewals = seq![Event::Hear { claim: foreign, at: 105, own: false }, Event::Hear { claim: three, at: 189, own: false }, Event::Hear { claim: foreign, at: 199, own: false }];
     let clock = seq![100int, 185, 189];
     assert(counted_on(renewals, clock, 10, 200));
     assert(renewals[1] matches Event::Hear { claim, .. } && claim == lease(5, 1, 3, 300));

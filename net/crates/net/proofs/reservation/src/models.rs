@@ -60,5 +60,4 @@ pub assume_specification [Duration::as_secs] (d: &Duration) -> (s: u64) ensures 
 pub assume_specification [u64::div_ceil] (a: u64, b: u64) -> (r: u64) requires b != 0 ensures r == (a + b - 1) / b as int;
 
 pub assume_specification [crate::adapter::net::current_timestamp_micros] () -> (now: u64);
-pub assume_specification<T> [bool::then_some] (b: bool, t: T) -> (r: Option<T>) ensures r == (if b { Some(t) } else { None });
 }

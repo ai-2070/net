@@ -21,6 +21,7 @@ pub trait FoldKind: Send + Sync + Sized + 'static {
     const KIND_ID: u16;
     const CHANNEL_PREFIX: &'static str;
     const DEFAULT_TTL: Duration;
+    const MAX_TTL: Duration;
     type Key: Hash + Eq + Clone + std::fmt::Debug + Send + Sync;
     type Payload: Clone + std::fmt::Debug + Send + Sync;
     type Query: Send + Sync;
@@ -31,6 +32,7 @@ pub trait FoldKind: Send + Sync + Sized + 'static {
     fn key_for(node_id: NodeId, payload: &Self::Payload) -> Self::Key;
     fn build_index() -> Self::Index;
     fn merge(existing: Option<&FoldEntry<Self>>, incoming: &SignedAnnouncement<Self::Payload>) -> MergeAction;
+    fn merge_heard(existing: Option<&FoldEntry<Self>>, incoming: &SignedAnnouncement<Self::Payload>) -> MergeAction;
     fn query(state: &FoldState<Self>, index: &Self::Index, query: Self::Query) -> Self::Result;
 }
 
