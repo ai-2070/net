@@ -60,6 +60,12 @@ emit-lookup-any-era|emit|s/ || want.target.era != state.era {/ {/
 emit-lookup-any-number|emit|s/if range.contains(number as u16) {/if true {/
 emit-renew-forgets-a-part|emit|/fn renew_parts/,/^}/s/let mut number = 0;/let mut number = 1;/
 emit-refresh-of-revision-0|emit|/fn make_refresh/,/^    }/s/revision: state.revision,/revision: 0,/
+emit-expiry-goes-back|emit|s/let signed_until = expiry.max(state.latest_expiry);/let signed_until = expiry;/
+emit-refresh-goes-back|emit|s/let expiry = expiry.max(state.latest_expiry);/{}/
+emit-refresh-lost-to-a-revision|emit|s/state.tombstoned = tombstoned_after;/state.tombstoned = tombstoned_after; state.refresh = None;/
+emit-refresh-not-given|emit|s/^            refresh != sent_refresh$/            false/
+emit-beacon-of-an-old-revision|emit|/pub fn beacon/,/^    }/s/if state.refresh_revision == state.revision {/if true {/
+theorem-expiry-rises|emission|s/==> expiry_of(out\[j\]) >= expiry_of(out\[i\])/==> expiry_of(out[j]) > expiry_of(out[i])/
 emit-theorem-too-strong|emission|s/a.0 == b.0 \&\& a.1 <= b.1/a.0 == b.0 \&\& a.1 < b.1/
 theorem-without-lapse|fencing|s/==> !(#.trigger. calls.i.).reopens(states.i., s)$/==> (#[trigger] calls[i]) == calls[i]/
 theorem-too-strong|fencing|s/version_of(k).0 >= b.streams/version_of(k).0 > b.streams/

@@ -36,9 +36,11 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - **Any sequence of calls** (`any_requests` in [`src/emit.rs`](src/emit.rs)). Whatever is announced and
   whatever the clock does below 2^63, the era and revision do not go back, one version stands for one
   set of entries, and no two parts handed out for one place differ in more than hop count, expiry and
-  signature.
+  signature. Whatever expiries are asked for, no part or refresh of a revision expires before a part
+  of its era that was handed out before that revision was made.
 - **One peer** (`any_visits`). A peer that is given what `catch_up` returns for its last mark has every
-  part of the era held then, but for expiries.
+  part of the era held then, each until the latest refresh expires or later, whatever it missed in
+  between.
 - **One call** (`sync`, `renew_held`, `catch_up`, `lookup`). A revision's records turn the old set of
   entries into the new one; held parts are renewed to the latest refresh; a `Want` is answered with
   the parts it asks for and no others.
@@ -117,7 +119,7 @@ sequence numbers. None from `SEQUENCE_END` on, 65 below `u64::MAX`, is taken in 
 - That a part is what its origin signed: the caller checks signatures.
 - That the loop in `receive_inner` that evicts streams ends.
 - Completeness, and the limits per peer.
-- Anything about expiries in what `catch_up` gives a peer, or in what the emitter announces over time.
+- That the emitter makes a refresh in time, or that what is given to a peer arrives.
 - That a tag or a signature is hard to forge, that comparing it takes constant time, and anything
   about `SharedHopReplayWindow`, which uses atomics.
 - Of reliable streams: when a packet is sent again, the congestion window, and the marks on a packet
@@ -158,7 +160,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 168 broken versions, each of which has to be refused
+    ./mutants.sh                   # 174 broken versions, each of which has to be refused
 
 ## When you change the code
 

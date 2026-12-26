@@ -117,6 +117,8 @@ spec fn is_revision(parts: Seq<Bytes>, scope: u16, era: u64, revision: u32, unti
     &&& parts.len() <= u16::MAX
     &&& forall|n: int| 0 <= n < parts.len() ==> is_part(bytes_view(&#[trigger] parts[n]), scope, era, revision, n, parts.len() as int, until)
 }
+/// None of `parts` expires after `t`.
+spec fn none_after(parts: Seq<Bytes>, t: u32) -> bool { forall|n: int| 0 <= n < parts.len() ==> expiry_of(bytes_view(&#[trigger] parts[n])) <= t }
 /// `b` is a refresh of `(era, revision)`, which has `count` parts.
 spec fn is_refresh(b: Seq<u8>, scope: u16, era: u64, revision: u32, count: int) -> bool {
     &&& b.len() == 121 &&& b[1] == 1 &&& b[2] == 2 &&& count_of(b) == count
@@ -209,8 +211,14 @@ impl EraState {
     spec fn wf(self, scope: u16) -> bool {
         &&& self.sized()
         &&& forall|r: int| 0 <= r <= self.revision ==> is_revision((#[trigger] self.revisions@[r])@, scope, self.era, r as u32, self.signed_until@[r])
-        &&& self.refresh matches Some((e, b)) ==> is_refresh(bytes_view(&b), scope, self.era, self.revision, self.revisions@[self.revision as int]@.len() as int)
-                && expiry_of(bytes_view(&b)) == e && e == self.renew_to
+        &&& self.refresh_revision <= self.revision
+        &&& self.refresh matches Some((e, b)) ==> is_refresh(bytes_view(&b), scope, self.era, self.refresh_revision, self.revisions@[self.refresh_revision as int]@.len() as int)
+                && expiry_of(bytes_view(&b)) == e && e == self.renew_to && e == self.covered_expiry
+        &&& self.refresh is None ==> self.renew_to == 0
+        &&& self.covered_expiry <= self.latest_expiry &&& self.renew_to <= self.latest_expiry
+        &&& forall|r: int| 0 <= r <= self.revision ==> #[trigger] self.signed_until@[r] <= self.latest_expiry
+        &&& forall|r: int| 0 <= r <= self.revision
+                ==> none_after((#[trigger] self.revisions@[r])@, if self.signed_until@[r] > self.renew_to { self.signed_until@[r] } else { self.renew_to })
         &&& btree_map_inv(&self.live) &&& btree_set_inv(&self.tombstoned)
         &&& self.tombstoned@.len() * 4 <= self.live@.len() &&& self.live@.len() * 5 <= usize::MAX
     }
@@ -221,6 +229,38 @@ impl EraState {
         &&& self.era == b.era &&& self.revision >= b.revision
         &&& self.revision == b.revision ==> bodies(self.live@) == bodies(b.live@)
         &&& forall|r: int| 0 <= r <= b.revision ==> says_same((#[trigger] self.revisions@[r])@, b.revisions@[r]@)
+        &&& self.lasts_from(b)
+    }
+    /// What was signed since `b` expires no earlier than anything that was signed before; so no expiry goes back.
+    spec fn lasts_from(self, b: Self) -> bool {
+        &&& self.latest_expiry >= b.latest_expiry
+        &&& forall|r: int, n: int| 0 <= r <= b.revision && 0 <= n < self.revisions@[r]@.len()
+                ==> expiry_of(bytes_view(&#[trigger] self.revisions@[r]@[n])) >= expiry_of(bytes_view(&b.revisions@[r]@[n]))
+        &&& forall|r: int, n: int| b.revision < r <= self.revision && 0 <= n < self.revisions@[r]@.len()
+                ==> expiry_of(bytes_view(&#[trigger] self.revisions@[r]@[n])) >= b.latest_expiry
+        &&& self.refresh == b.refresh && self.refresh_revision == b.refresh_revision || {
+            &&& self.refresh is Some &&& self.refresh_revision >= b.revision &&& (self.refresh->0).0 >= b.latest_expiry
+            &&& b.refresh is Some ==> (self.refresh->0).0 > (b.refresh->0).0
+        }
+    }
+    proof fn grew_on(self, y: Self, z: Self)
+        requires self.grew_from(y), y.grew_from(z) ensures self.grew_from(z)
+    {
+        assert forall|r: int| 0 <= r <= z.revision implies says_same((#[trigger] self.revisions@[r])@, z.revisions@[r]@) by {
+            assert(says_same(self.revisions@[r]@, y.revisions@[r]@)); assert(says_same(y.revisions@[r]@, z.revisions@[r]@));
+            assert forall|n: int| 0 <= n < z.revisions@[r]@.len() implies content(bytes_view(&#[trigger] self.revisions@[r]@[n])) == content(bytes_view(&z.revisions@[r]@[n])) by {
+                assert(content(bytes_view(&y.revisions@[r]@[n])) == content(bytes_view(&z.revisions@[r]@[n])));
+            }
+        }
+        assert forall|r: int, n: int| 0 <= r <= z.revision && 0 <= n < self.revisions@[r]@.len()
+            implies expiry_of(bytes_view(&#[trigger] self.revisions@[r]@[n])) >= expiry_of(bytes_view(&z.revisions@[r]@[n])) by {
+            assert(says_same(self.revisions@[r]@, y.revisions@[r]@));
+            assert(expiry_of(bytes_view(&y.revisions@[r]@[n])) >= expiry_of(bytes_view(&z.revisions@[r]@[n])));
+        }
+        assert forall|r: int, n: int| z.revision < r <= self.revision && 0 <= n < self.revisions@[r]@.len()
+            implies expiry_of(bytes_view(&#[trigger] self.revisions@[r]@[n])) >= z.latest_expiry by {
+            if r <= y.revision { assert(says_same(self.revisions@[r]@, y.revisions@[r]@)); assert(expiry_of(bytes_view(&y.revisions@[r]@[n])) >= z.latest_expiry); }
+        }
     }
     /// `b` says what a part of this era says that is held now, or is a refresh of a revision held now.
     spec fn vouches(self, b: Seq<u8>, scope: u16) -> bool {
@@ -229,11 +269,13 @@ impl EraState {
         &&& if slot(b).refresh { is_refresh(b, scope, self.era, r as u32, self.revisions@[r]@.len() as int) }
             else { slot(b).number < self.revisions@[r]@.len() && content(b) == content(bytes_view(&self.revisions@[r]@[slot(b).number as int])) }
     }
+    /// `b` is a part held now, or the refresh.
+    spec fn holds(self, b: Seq<u8>) -> bool { among(self.revisions@, b) || (self.refresh matches Some((_, x)) && b == bytes_view(&x)) }
     /// From where on a peer lacks revisions that was sent `mark`.
     spec fn lacks_from(self, mark: Option<SentMark>) -> int { match mark { Some(m) if m.era == self.era => m.revision + 1, _ => 0 } }
     spec fn refresh_expiry(self) -> Option<u32> { match self.refresh { Some((e, _)) => Some(e), None => None } }
     spec fn lacks_refresh(self, mark: Option<SentMark>) -> bool {
-        self.refresh is Some && (self.lacks_from(mark) == 0 || self.refresh_expiry() != mark->0.refresh)
+        self.refresh is Some && if self.lacks_from(mark) == 0 { self.refresh_revision == self.revision } else { self.refresh_expiry() != mark->0.refresh }
     }
     /// What `catch_up` gives such a peer.
     spec fn lacking(self, mark: Option<SentMark>) -> Seq<Seq<u8>> {
@@ -295,13 +337,14 @@ impl PartEmitter {
         &&& self == (PartEmitter { state: self.state, refresh_broadcast: self.refresh_broadcast, counters: self.counters, ..b })
         &&& self.counters.within(b.counters, 1)
         &&& self.state is Some <==> b.state is Some
-        &&& self.state matches Some(s) ==> s == (EraState { refresh: s.refresh, covered_expiry: s.covered_expiry, renew_to: s.renew_to, ..b.state->0 })
+        &&& self.state matches Some(s) ==> s == (EraState { refresh: s.refresh, refresh_revision: s.refresh_revision, covered_expiry: s.covered_expiry, latest_expiry: s.latest_expiry,
+                renew_to: s.renew_to, ..b.state->0 }) && s.grew_from(b.state->0)
     }
     /// The held parts that `mark` lacks are valid as long as the latest refresh. `renew_held` makes it so for every mark.
     pub closed spec fn ready(self, mark: Option<SentMark>) -> bool { self.state matches Some(s) ==> s.renewed(s.lacks_from(mark)) }
-    /// Each of `parts` is one the emitter signed for the era it holds, but for its expiry.
+    /// Each of `parts` is one the emitter holds of its era, and says what such a part does.
     pub closed spec fn gives(self, parts: Seq<Seq<u8>>) -> bool {
-        forall|i: int| 0 <= i < parts.len() ==> self.state is Some && self.state->0.vouches(#[trigger] parts[i], self.scope)
+        forall|i: int| 0 <= i < parts.len() ==> self.state is Some && self.state->0.vouches(#[trigger] parts[i], self.scope) && self.state->0.holds(parts[i])
     }
     /// None of `parts` expires before the latest refresh of the era does.
     pub closed spec fn lasting(self, parts: Seq<Seq<u8>>) -> bool {
@@ -384,7 +427,7 @@ spec fn renewed_part(b: Seq<u8>, old: Seq<u8>, expiry: u32, done: bool) -> bool 
 impl EraState {
     proof fn renewed_wf(self, before: Self, was: Self, scope: u16, at: int, expiry: u32, done: bool)
         requires before.wf(scope), before.grew_from(was), was.wf(scope), before.revision == was.revision, 0 <= at <= before.revision,
-            self == (EraState { revisions: self.revisions, ..before }), before.signed_until@[at] < expiry,
+            self == (EraState { revisions: self.revisions, ..before }), before.signed_until@[at] < expiry, expiry == before.renew_to,
             self.revisions@ == before.revisions@.update(at, self.revisions@[at]),
             says_same(self.revisions@[at]@, before.revisions@[at]@),
             forall|n: int| 0 <= n < before.revisions@[at]@.len()
@@ -650,7 +693,7 @@ impl PartEmitter {
         s.vouches_all(self.scope);
         if self.finds(want) {
             assert(is_revision(s.revisions@[r]@, self.scope, s.era, r as u32, s.signed_until@[r]));
-            assert forall|i: int| 0 <= i < parts@.len() implies asked(want, slot(bytes_view(&#[trigger] parts@[i]))) && s.vouches(bytes_view(&parts@[i]), self.scope)
+            assert forall|i: int| 0 <= i < parts@.len() implies asked(want, slot(bytes_view(&#[trigger] parts@[i]))) && s.vouches(bytes_view(&parts@[i]), self.scope) && s.holds(bytes_view(&parts@[i]))
                 && expiry_of(bytes_view(&parts@[i])) >= s.renew_to by {
                 assert(is_one_of(parts@[i], held, takes));
                 let n = choose|n: int| 0 <= n < held.len() && #[trigger] takes(n) && bytes_view(&parts@[i]) == bytes_view(&held[n]);
@@ -668,7 +711,8 @@ impl EraState {
         requires self.wf(scope)
         ensures
             forall|b: Seq<u8>| #[trigger] among(self.revisions@, b) ==> self.vouches(b, scope),
-            forall|from: int, i: int| 0 <= from && 0 <= i < flat(from_on(self.revisions@, from)).len() ==> self.vouches(#[trigger] flat(from_on(self.revisions@, from))[i], scope),
+            forall|from: int, i: int| 0 <= from && 0 <= i < flat(from_on(self.revisions@, from)).len() ==> self.vouches(#[trigger] flat(from_on(self.revisions@, from))[i], scope)
+                    && among(self.revisions@, flat(from_on(self.revisions@, from))[i]),
             forall|from: int, i: int| 0 <= from && self.renewed(from) && 0 <= i < flat(from_on(self.revisions@, from)).len()
                 ==> expiry_of(#[trigger] flat(from_on(self.revisions@, from))[i]) >= self.renew_to,
             self.refresh matches Some((_, b)) ==> self.vouches(bytes_view(&b), scope),
@@ -678,6 +722,7 @@ impl EraState {
             assert(is_revision(self.revisions@[r]@, scope, self.era, r as u32, self.signed_until@[r]));
         }
         assert forall|from: int, i: int| 0 <= from && 0 <= i < flat(from_on(self.revisions@, from)).len() implies self.vouches(#[trigger] flat(from_on(self.revisions@, from))[i], scope)
+            && among(self.revisions@, flat(from_on(self.revisions@, from))[i])
             && (self.renewed(from) ==> expiry_of(flat(from_on(self.revisions@, from))[i]) >= self.renew_to) by {
             let (some, b) = (from_on(self.revisions@, from), flat(from_on(self.revisions@, from))[i]);
             flat_has(some);
@@ -733,6 +778,57 @@ impl PartEmitter {
     spec fn knows(self, b: Seq<u8>) -> bool {
         slot(b).era <= self.era_clock && (self.state matches Some(s) ==> slot(b).era == s.era ==> s.vouches(b, self.scope))
     }
+    /// `x` was handed out when `current` said `w`: what was signed since, for a later revision, expires no earlier.
+    spec fn outlasts(self, x: Seq<u8>, w: (u64, u32)) -> bool {
+        w.0 <= self.era_clock && (self.state matches Some(s) ==> s.era == w.0 ==> {
+            &&& s.revision >= w.1 &&& s.latest_expiry >= expiry_of(x)
+            &&& forall|r: int, n: int| w.1 < r <= s.revision && 0 <= n < s.revisions@[r]@.len() ==> expiry_of(bytes_view(&#[trigger] s.revisions@[r]@[n])) >= expiry_of(x)
+            &&& s.refresh is Some && s.refresh_revision > w.1 ==> (s.refresh->0).0 >= expiry_of(x)
+        })
+    }
+    proof fn still_outlasts(self, b: Self, x: Seq<u8>, w: (u64, u32))
+        requires self.follows(b), b.outlasts(x, w), self.wf(), b.wf() ensures self.outlasts(x, w)
+    {
+        if self.state is Some && self.state->0.era == w.0 {
+            let (s, t) = (self.state->0, b.state->0);
+            assert(s.grew_from(t));
+            assert forall|r: int, n: int| w.1 < r <= s.revision && 0 <= n < s.revisions@[r]@.len() implies expiry_of(bytes_view(&#[trigger] s.revisions@[r]@[n])) >= expiry_of(x) by {
+                if r <= t.revision { assert(says_same(s.revisions@[r]@, t.revisions@[r]@)); assert(expiry_of(bytes_view(&t.revisions@[r]@[n])) >= expiry_of(x)); }
+            }
+        }
+    }
+    /// What is handed out now expires no earlier than what was handed out before its revision was made.
+    proof fn rises(self, out: Seq<Seq<u8>>, when: Seq<(u64, u32)>, parts: Seq<Seq<u8>>)
+        requires self.wf(), self.gives(parts), rising(out, when), forall|i: int| 0 <= i < out.len() ==> self.outlasts(out[i], #[trigger] when[i])
+        ensures rising(out + parts, when + self.stamps(parts.len())),
+            forall|i: int| 0 <= i < out.len() + parts.len() ==> self.outlasts((out + parts)[i], #[trigger] (when + self.stamps(parts.len()))[i])
+    {
+        let now = self.stamps(parts.len());
+        let (all, whens) = (out + parts, when + now);
+        assert forall|i: int| 0 <= i < parts.len() implies slot(#[trigger] parts[i]).era == self.state->0.era && slot(parts[i]).revision <= self.state->0.revision
+            && expiry_of(parts[i]) <= self.state->0.latest_expiry && (forall|x: Seq<u8>, w: (u64, u32)| #[trigger] self.outlasts(x, w) && slot(parts[i]).era == w.0 && slot(parts[i]).revision > w.1
+                ==> expiry_of(parts[i]) >= expiry_of(x)) by {
+            let (s, b) = (self.state->0, parts[i]);
+            assert(s.vouches(b, self.scope) && s.holds(b));
+            if among(s.revisions@, b) {
+                let (r, n) = choose|r: int, n: int| 0 <= r < s.revisions@.len() && 0 <= n < s.revisions@[r]@.len() && bytes_view(&#[trigger] s.revisions@[r]@[n]) == b;
+                assert(is_revision(s.revisions@[r]@, self.scope, s.era, r as u32, s.signed_until@[r]));
+                assert(s.signed_until@[r] <= s.latest_expiry);
+            }
+        }
+        assert forall|i: int| 0 <= i < all.len() implies self.outlasts(all[i], #[trigger] whens[i]) by {
+            if i >= out.len() { assert(all[i] == parts[i - out.len()]); assert(whens[i] == self.at()->0); } else { assert(whens[i] == when[i]); }
+        }
+        assert forall|i: int| 0 <= i < all.len() implies slot(#[trigger] all[i]).era == whens[i].0 && slot(all[i]).revision <= whens[i].1 by {
+            if i >= out.len() { assert(all[i] == parts[i - out.len()]); } else { assert(all[i] == out[i]); }
+        }
+        assert forall|i: int, j: int| 0 <= i < j < all.len() && slot(#[trigger] all[i]).era == slot(#[trigger] all[j]).era && slot(all[j]).revision > whens[i].1
+            implies expiry_of(all[j]) >= expiry_of(all[i]) by {
+            if j >= out.len() { assert(all[j] == parts[j - out.len()]); assert(self.outlasts(all[i], whens[i])); } else { assert(all[i] == out[i] && all[j] == out[j] && whens[i] == when[i]); }
+        }
+    }
+    /// The time `n` parts are handed out now.
+    spec fn stamps(self, n: nat) -> Seq<(u64, u32)> { Seq::new(n, |i: int| self.at()->0) }
     proof fn later(self, b: Self)
         requires self.follows(b), b.wf(), self.wf()
         ensures forall|p: Point| b.past(p) ==> #[trigger] self.past(p), forall|x: Seq<u8>| b.knows(x) ==> #[trigger] self.knows(x)
@@ -750,16 +846,7 @@ impl PartEmitter {
         requires self.follows(b), b.follows(a), self.wf(), b.wf(), a.wf()
         ensures self.follows(a)
     {
-        if self.state is Some && self.state->0.era <= a.era_clock {
-            let (x, y, z) = (self.state->0, b.state->0, a.state->0);
-            assert(x.grew_from(y) && y.grew_from(z));
-            assert forall|r: int| 0 <= r <= z.revision implies says_same((#[trigger] x.revisions@[r])@, z.revisions@[r]@) by {
-                assert(says_same(x.revisions@[r]@, y.revisions@[r]@)); assert(says_same(y.revisions@[r]@, z.revisions@[r]@));
-                assert forall|n: int| 0 <= n < z.revisions@[r]@.len() implies content(bytes_view(&#[trigger] x.revisions@[r]@[n])) == content(bytes_view(&z.revisions@[r]@[n])) by {
-                    assert(content(bytes_view(&y.revisions@[r]@[n])) == content(bytes_view(&z.revisions@[r]@[n])));
-                }
-            }
-        }
+        if self.state is Some && self.state->0.era <= a.era_clock { self.state->0.grew_on(b.state->0, a.state->0); }
     }
     /// Two parts vouched for at once that have one place say the same.
     proof fn no_two(self, a: Seq<u8>, b: Seq<u8>)
@@ -782,6 +869,15 @@ impl PartEmitter {
             else { assert(all[i] == out[i] && all[j] == out[j]); }
         }
     }
+}
+
+/// `out[i]` was handed out when `current` said `when[i]`. No part of a later revision than that expires before it if it was handed
+/// out later, and no refresh of one does.
+spec fn rising(out: Seq<Seq<u8>>, when: Seq<(u64, u32)>) -> bool {
+    &&& out.len() == when.len()
+    &&& forall|i: int| 0 <= i < out.len() ==> slot(#[trigger] out[i]).era == when[i].0 && slot(out[i]).revision <= when[i].1
+    &&& forall|i: int, j: int| 0 <= i < j < out.len() && slot(#[trigger] out[i]).era == slot(#[trigger] out[j]).era && slot(out[j]).revision > when[i].1
+            ==> expiry_of(out[j]) >= expiry_of(out[i])
 }
 
 /// One call, and the parts it handed out.
@@ -814,19 +910,22 @@ impl PartEmitter {
 /// THEOREM. Take a new emitter and up to 2^32 calls in any order, with any signers and announcements, and a clock that may
 /// step back but is below 2^63. The era and revision it reports never go back, and as long as they are the same, so is the set of entries it
 /// asserts. No two parts it ever handed out have the same entity, scope, era, revision and part number, both or neither
-/// being a refresh, and differ in anything but hop count, expiry and signature.
-fn any_requests(scope: u16, requests: Vec<Request<'_>>) -> (r: (PartEmitter, Ghost<Seq<Point>>, Ghost<Seq<Seq<u8>>>))
+/// being a refresh, and differ in anything but hop count, expiry and signature. Whatever expiries the announcements ask for,
+/// a part or refresh of a revision made after a part was handed out does not expire before that part, if both are of one era.
+fn any_requests(scope: u16, requests: Vec<Request<'_>>) -> (r: (PartEmitter, Ghost<Seq<Point>>, Ghost<Seq<Seq<u8>>>, Ghost<Seq<(u64, u32)>>))
     requires requests@.len() <= 0x1_0000_0000, forall|i: int| 0 <= i < requests@.len() ==> (#[trigger] requests@[i]).ok(),
-    ensures r.0.wf(), r.1@.len() == requests@.len() + 1, r.1@.last() == r.0.point(), forward(r.1@), consistent(r.2@),
+    ensures r.0.wf(), r.1@.len() == requests@.len() + 1, r.1@.last() == r.0.point(), forward(r.1@), consistent(r.2@), rising(r.2@, r.3@),
 {
     let mut e = PartEmitter::for_scope(scope);
     let ghost all = requests@;
     let ghost mut trail = seq![e.point()];
     let ghost mut out = Seq::<Seq<u8>>::empty();
+    let ghost mut when = Seq::<(u64, u32)>::empty();
     for request in it: requests
         invariant e.wf(), it.seq() == all, all.len() <= 0x1_0000_0000, forall|i: int| 0 <= i < all.len() ==> (#[trigger] all[i]).ok(),
             e.aged(it.index() as int), trail.len() == it.index() + 1, trail.last() == e.point(), forward(trail), consistent(out),
             forall|i: int| 0 <= i < trail.len() ==> e.past(#[trigger] trail[i]), forall|i: int| 0 <= i < out.len() ==> e.knows(#[trigger] out[i]),
+            rising(out, when), forall|i: int| 0 <= i < out.len() ==> e.outlasts(out[i], #[trigger] when[i]),
     {
         let ghost (before, earlier) = (e, trail);
         assert(all[it.index() as int].ok());
@@ -834,6 +933,9 @@ fn any_requests(scope: u16, requests: Vec<Request<'_>>) -> (r: (PartEmitter, Gho
         proof {
             e.later(before);
             e.given(out, views(parts@));
+            assert forall|i: int| 0 <= i < out.len() implies e.outlasts(out[i], #[trigger] when[i]) by { e.still_outlasts(before, out[i], when[i]); }
+            e.rises(out, when, views(parts@));
+            when = when + e.stamps(views(parts@).len());
             out = out + views(parts@);
             trail = trail.push(e.point());
             assert forall|i: int| 0 <= i < trail.len() implies e.past(#[trigger] trail[i]) by { if i < earlier.len() { assert(trail[i] == earlier[i]); assert(before.past(earlier[i])); } }
@@ -843,49 +945,78 @@ fn any_requests(scope: u16, requests: Vec<Request<'_>>) -> (r: (PartEmitter, Gho
             }
         }
     }
-    (e, Ghost(trail), Ghost(out))
+    (e, Ghost(trail), Ghost(out), Ghost(when))
 }
 
-/// Every part held now is in `got`, but for its expiry.
+/// Every part held now is in `got`, and lasts there as long as the latest refresh.
 spec fn has_era(e: PartEmitter, got: Seq<Seq<u8>>) -> bool {
-    e.state matches Some(s) ==> forall|r: int, n: int| 0 <= r <= s.revision && 0 <= n < s.revisions@[r]@.len() ==> says(got, content(bytes_view(&#[trigger] s.revisions@[r]@[n])))
+    e.state matches Some(s) ==> forall|r: int, n: int| 0 <= r <= s.revision && 0 <= n < s.revisions@[r]@.len()
+        ==> lasts(got, s.era, r, content(bytes_view(&#[trigger] s.revisions@[r]@[n])), s.renew_to)
 }
-spec fn says(got: Seq<Seq<u8>>, c: (Seq<u8>, Seq<u8>)) -> bool { exists|i: int| 0 <= i < got.len() && content(#[trigger] got[i]) == c }
-/// The peer has what its mark says: the revisions of the mark's era up to the mark's.
+/// Among `got` is a part of revision `r` that says `c`; and that part with an expiry of `until` or later, or a refresh with such an
+/// expiry that extends it: of the same era, and of revision `r` or a later one.
+spec fn lasts(got: Seq<Seq<u8>>, era: u64, r: int, c: (Seq<u8>, Seq<u8>), until: u32) -> bool {
+    &&& exists|i: int| 0 <= i < got.len() && content(#[trigger] got[i]) == c
+    &&& exists|i: int| 0 <= i < got.len() && extends(#[trigger] got[i], era, r, c, until)
+}
+spec fn extends(b: Seq<u8>, era: u64, r: int, c: (Seq<u8>, Seq<u8>), until: u32) -> bool {
+    expiry_of(b) >= until && (content(b) == c || (slot(b).refresh && slot(b).era == era && slot(b).revision >= r))
+}
+proof fn lasts_on(got: Seq<Seq<u8>>, more: Seq<Seq<u8>>, era: u64, r: int, c: (Seq<u8>, Seq<u8>), until: u32)
+    requires lasts(got, era, r, c, until) ensures lasts(got + more, era, r, c, until)
+{
+    let i = choose|i: int| 0 <= i < got.len() && content(#[trigger] got[i]) == c; assert((got + more)[i] == got[i]);
+    let j = choose|j: int| 0 <= j < got.len() && extends(#[trigger] got[j], era, r, c, until); assert((got + more)[j] == got[j]);
+}
+spec fn until_of(m: SentMark) -> u32 { match m.refresh { Some(e) => e, None => 0 } }
+/// The peer has what its mark says: the revisions of the mark's era up to the mark's, until the expiry it names. If that is not
+/// the latest refresh's, that refresh is later and extends all of them.
 spec fn marked(e: PartEmitter, mark: Option<SentMark>, got: Seq<Seq<u8>>) -> bool {
-    mark matches Some(m) ==> m.era <= e.era_clock && (e.state matches Some(s) ==> s.era == m.era ==> m.revision <= s.revision
-        && forall|r: int, n: int| 0 <= r <= m.revision && 0 <= n < s.revisions@[r]@.len() ==> says(got, content(bytes_view(&#[trigger] s.revisions@[r]@[n]))))
+    mark matches Some(m) ==> m.era <= e.era_clock && (e.state matches Some(s) ==> s.era == m.era ==> {
+        &&& m.revision <= s.revision
+        &&& forall|r: int, n: int| 0 <= r <= m.revision && 0 <= n < s.revisions@[r]@.len()
+                ==> lasts(got, s.era, r, content(bytes_view(&#[trigger] s.revisions@[r]@[n])), until_of(m))
+        &&& m.refresh == s.refresh_expiry() || (s.refresh is Some && m.revision <= s.refresh_revision && (m.refresh is Some ==> m.refresh->0 < (s.refresh->0).0))
+    })
 }
 proof fn still_marked(e: PartEmitter, b: PartEmitter, mark: Option<SentMark>, got: Seq<Seq<u8>>)
     requires marked(b, mark, got), e.follows(b), e.wf(), b.wf() ensures marked(e, mark, got)
 {
     if mark is Some && e.state is Some && e.state->0.era == mark->0.era {
-        let (s, t) = (e.state->0, b.state->0);
+        let (s, t, m) = (e.state->0, b.state->0, mark->0);
         assert(s.grew_from(t));
-        assert forall|r: int, n: int| 0 <= r <= mark->0.revision && 0 <= n < s.revisions@[r]@.len() implies says(got, content(bytes_view(&#[trigger] s.revisions@[r]@[n]))) by {
-            assert(says_same(s.revisions@[r]@, t.revisions@[r]@)); assert(says(got, content(bytes_view(&t.revisions@[r]@[n]))));
+        assert forall|r: int, n: int| 0 <= r <= m.revision && 0 <= n < s.revisions@[r]@.len()
+            implies lasts(got, s.era, r, content(bytes_view(&#[trigger] s.revisions@[r]@[n])), until_of(m)) by {
+            assert(says_same(s.revisions@[r]@, t.revisions@[r]@)); assert(lasts(got, t.era, r, content(bytes_view(&t.revisions@[r]@[n])), until_of(m)));
         }
     }
 }
 proof fn now_marked(e: PartEmitter, mark: Option<SentMark>, got: Seq<Seq<u8>>, parts: Seq<Seq<u8>>, new: Option<SentMark>)
-    requires marked(e, mark, got), e.wf(), e.caught_up(mark, parts, new) ensures marked(e, new, got + parts), has_era(e, got + parts), new matches Some(m) ==> m.revision <= COMPACT_AFTER_REVISIONS
+    requires marked(e, mark, got), e.wf(), e.caught_up(mark, parts, new), e.lasting(parts)
+    ensures marked(e, new, got + parts), has_era(e, got + parts), new matches Some(m) ==> m.revision <= COMPACT_AFTER_REVISIONS
 {
     if e.state is Some {
         let (s, all) = (e.state->0, got + parts);
         let from = s.lacks_from(mark);
         let some = from_on(s.revisions@, from);
         flat_has(some);
-        assert forall|r: int, n: int| 0 <= r <= s.revision && 0 <= n < s.revisions@[r]@.len() implies says(all, content(bytes_view(&#[trigger] s.revisions@[r]@[n]))) by {
+        assert forall|r: int, n: int| 0 <= r <= s.revision && 0 <= n < s.revisions@[r]@.len()
+            implies lasts(all, s.era, r, content(bytes_view(&#[trigger] s.revisions@[r]@[n])), s.renew_to) by {
             let b = bytes_view(&s.revisions@[r]@[n]);
             if r < from {
-                assert(says(got, content(b)));
-                let i = choose|i: int| 0 <= i < got.len() && content(#[trigger] got[i]) == content(b);
-                assert(all[i] == got[i]);
+                lasts_on(got, parts, s.era, r, content(b), until_of(mark->0));
+                if s.lacks_refresh(mark) {
+                    let last = parts.last();
+                    assert(last == bytes_view(&(s.refresh->0).1));
+                    assert(all[all.len() - 1] == last);
+                    assert(extends(all[all.len() - 1], s.era, r, content(b), s.renew_to));
+                }
             } else {
                 assert(some[r - from]@[n] == s.revisions@[r]@[n]);
                 assert(flat(some).contains(b));
                 let i = choose|i: int| 0 <= i < flat(some).len() && flat(some)[i] == b;
-                assert(all[got.len() + i] == b);
+                assert(parts[i] == b); assert(all[got.len() + i] == b);
+                assert(extends(all[got.len() + i], s.era, r, content(b), s.renew_to));
             }
         }
     }
@@ -893,8 +1024,9 @@ proof fn now_marked(e: PartEmitter, mark: Option<SentMark>, got: Seq<Seq<u8>>, p
 
 /// THEOREM. Take a new emitter, up to 2^30 such calls in any order, and one peer that is given what `catch_up` returns for its last
 /// mark, starting with none, whenever `visits` says so. If the last call was followed by such a visit, and the renewing before
-/// it did not fail, the peer has been given every part of the era held then, but for expiries, whatever happened between its visits: new revisions, new eras, a withdrawal. That is about parts with records:
-/// a refresh that a later revision replaced before the visit is not given.
+/// it did not fail, the peer has been given every part of the era held then, whatever happened between its visits: new revisions,
+/// new eras, a withdrawal. And each until the latest refresh expires, or later: with that expiry itself, or by a refresh of its
+/// revision or a later one, also if a revision replaced that refresh before the visit.
 fn any_visits(scope: u16, requests: Vec<Request<'_>>, visits: Vec<bool>, sign: Signer<'_>) -> (r: (PartEmitter, bool, Ghost<Seq<Seq<u8>>>))
     requires requests@.len() == visits@.len(), requests@.len() <= 0x4000_0000, forall|i: int| 0 <= i < requests@.len() ==> (#[trigger] requests@[i]).ok(),
     ensures r.1 ==> has_era(r.0, r.2@),

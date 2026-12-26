@@ -183,6 +183,36 @@ fn the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive() {
     assert_eq!(stats.org_envelopes_resealed, 2 * parts as u64);
 }
 
+/// A change follows a keep-alive before a peer is sent it. The peer gets the
+/// refresh with the change, in the envelope the others got: relays drop it.
+///
+/// Inverse: drop the refresh's seal at the change. It is sealed again, under a
+/// relay identity nobody has seen, and floods once more.
+#[test]
+fn a_refresh_that_a_change_followed_goes_out_in_the_envelope_it_had() {
+    let org = OrgParts::new();
+    let mut o = Origin {
+        kp: EntityKeypair::generate(),
+        version: 0,
+    };
+    let seals = Seals::default();
+    o.sync(&org, &services(20), NOW_MS, &seals);
+    org.own_for(7, 1);
+    org.own_for(8, 1);
+    let refreshed = o.sync(&org, &services(20), NOW_MS + 150_000, &seals);
+    assert_eq!(refreshed, Emitted::Refresh);
+    let refresh = org.own_for(7, 1);
+    assert_eq!(refresh.len(), 1);
+    let revised = o.sync(&org, &services(21), NOW_MS + 160_000, &seals);
+    assert!(matches!(revised, Emitted::Revision { parts: 1, .. }));
+    let before = seals.get();
+    let change = org.own_for(7, 1);
+    assert_eq!(change.len(), 1, "peer 7 has the refresh");
+    assert_eq!(org.own_for(8, 1), [change, refresh].concat());
+    assert_eq!(seals.get(), before);
+    assert!(org.own_for(8, 1).is_empty());
+}
+
 /// The re-flood (S11-3) exists for a member that missed parts of the era and
 /// has no one to repair from. It must carry parts such a member can still
 /// take. A part signed when the era started carries that moment's expiry —

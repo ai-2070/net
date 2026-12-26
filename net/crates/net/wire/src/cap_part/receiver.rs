@@ -136,8 +136,10 @@ const PARTS_PER_STREAM: usize = 32_768;
 
 /// [`ReceiverProfile::max_ttl_secs`] in every profile: a day. The
 /// default announcement TTL is 300 s (twice the 150 s re-announce), and a
-/// day covers any re-announce interval up to 12 hours.
-const MAX_TTL_SECS: u32 = 86_400;
+/// day covers any re-announce interval up to 12 hours. The emitter signs
+/// nothing for longer, or it would not refresh in time.
+#[cfg_attr(verus_only, verus_verify)]
+pub(super) const MAX_TTL_SECS: u32 = 86_400;
 
 #[cfg_attr(verus_only, verus_verify)]
 impl ReceiverProfile {
