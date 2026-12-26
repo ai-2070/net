@@ -236,7 +236,11 @@ async fn flagship_two_watchers_one_stream_and_the_hop_rule() {
     //    P1 warm-start discipline sends them only for NEW rows.) ──
     let mut seqs_a: HashSet<u64> = HashSet::new();
     let mut b_change_times: Vec<std::time::Instant> = Vec::new();
-    let mut last_b_seq: Option<u64> = None;
+    // The one it holds already came at an unknown time. Counting it as delivered
+    // now made the first gap as short as what was left until the next.
+    let mut last_b_seq = b
+        .sensing_latest_attestation(&branch)
+        .map(|latest| latest.seq);
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(20)).await;
         if let Some(latest) = a.sensing_latest_attestation(&branch) {
