@@ -114,8 +114,8 @@ use net::adapter::net::behavior::org::{OrgKeypair, OrgMembershipCert, OrgRevocat
 use net::adapter::net::behavior::org_authority::NodeAuthority;
 use net::adapter::net::behavior::sensing::{
     canonical_org_sensing_commitment, AudienceScopeCommitment, CanonicalConstraints, CapabilityId,
-    DisclosureClass, DownstreamId, InterestSpec, ProviderInterestKey, ProviderSelector, ResultMode,
-    SensingCounters, WorkLatencyEnvelope,
+    DisclosureClass, DownstreamId, Incarnation, InterestSpec, ProviderInterestKey,
+    ProviderSelector, ResultMode, SensingCounters, WorkLatencyEnvelope,
 };
 use net::adapter::net::identity::EntityId;
 use net::adapter::net::{
@@ -249,8 +249,11 @@ async fn org_pair(tag: &str) -> OrgPair {
             .await
             .expect("MeshNode::new A"),
     );
+    // B answers what it is asked. A repeats a registration that nobody answers,
+    // and these witnesses count and park single transitions.
+    let answering = base_config().with_sensing_incarnation(Incarnation::new(1));
     let b = Arc::new(
-        MeshNode::new(EntityKeypair::generate(), base_config())
+        MeshNode::new(EntityKeypair::generate(), answering)
             .await
             .expect("MeshNode::new B"),
     );

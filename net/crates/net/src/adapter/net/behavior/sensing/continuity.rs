@@ -192,6 +192,8 @@ pub struct ObservationCell {
     /// k in the window rule.
     factor: u32,
     last_disrupt: Option<DisruptReason>,
+    /// When the cell last became Established.
+    established_at: Option<Instant>,
 }
 
 impl ObservationCell {
@@ -207,6 +209,7 @@ impl ObservationCell {
             own_interval,
             factor,
             last_disrupt: None,
+            established_at: None,
         }
     }
 
@@ -322,6 +325,9 @@ impl ObservationCell {
             .is_some_and(|obs| obs.capability_generation != beat.capability_generation);
 
         if beat.continuity_bearing {
+            if self.continuity != Continuity::Established {
+                self.established_at = Some(now);
+            }
             self.continuity = Continuity::Established;
             self.deadline = now + self.window(beat.promised_cadence);
             self.last_disrupt = None;
@@ -413,6 +419,19 @@ impl ObservationCell {
         (self.continuity == Continuity::Established)
             .then(|| self.deadline.checked_sub(left))
             .flatten()
+    }
+
+    /// Whether the last update would still count, had nothing voided it.
+    #[cfg(feature = "redex")]
+    pub(crate) fn within_window(&self, now: Instant) -> bool {
+        self.observation.is_some() && now < self.deadline
+    }
+
+    /// Since when live updates have been arriving. `None` if they are not, or
+    /// are overdue ([`Self::quiet_at`]).
+    pub(crate) fn live_since(&self, now: Instant) -> Option<Instant> {
+        self.quiet_at().filter(|quiet| now < *quiet)?;
+        self.established_at
     }
 
     /// The instant this cell stops vouching (fixtures/tests only).

@@ -20,6 +20,7 @@ use super::error::RedexError;
 use super::event::RedexEvent;
 use super::retention::{compute_eviction_count, compute_eviction_count_with_slack};
 use super::segment::{HeapSegment, MAX_SEGMENT_BYTES};
+use super::store_state::TypedStore;
 
 #[cfg(feature = "redex-disk")]
 use super::config::FsyncPolicy;
@@ -42,6 +43,12 @@ struct TailWatcher {
 pub(crate) trait LogReader: Send + Sync {
     /// The first event it still needs. `None` once it has stopped.
     fn reads_from(&self) -> Option<u64>;
+
+    /// Whether its owner closed it, so that nobody expects it to go on.
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 /// Mutable state: index, parallel timestamps, segment, and live
@@ -138,6 +145,8 @@ struct RedexFileInner {
     state: Mutex<FileState>,
     closed: AtomicBool,
     readers: Mutex<Vec<Weak<dyn LogReader>>>,
+    /// The typed stores among `readers`, by what replication needs of them.
+    stores: Mutex<Vec<Weak<dyn TypedStore>>>,
     /// See [`RedexFile::checkpoint_lock`].
     checkpoint_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "redex-disk")]
@@ -211,6 +220,7 @@ impl RedexFile {
                 }),
                 closed: AtomicBool::new(false),
                 readers: Mutex::default(),
+                stores: Mutex::default(),
                 checkpoint_lock: Arc::default(),
                 #[cfg(test)]
                 injected_sync_failures: std::sync::atomic::AtomicU32::new(0),
@@ -470,6 +480,7 @@ impl RedexFile {
                 state: Mutex::new(state),
                 closed: AtomicBool::new(false),
                 readers: Mutex::default(),
+                stores: Mutex::default(),
                 checkpoint_lock: Arc::default(),
                 #[cfg(test)]
                 injected_sync_failures: std::sync::atomic::AtomicU32::new(0),
@@ -1732,6 +1743,29 @@ impl RedexFile {
         readers.push(reader);
     }
 
+    /// Let replication reach `store`, which folds this file.
+    #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+    pub(crate) fn register_store(&self, store: Weak<dyn TypedStore>) {
+        let mut stores = self.inner.stores.lock();
+        stores.retain(|store| store.strong_count() > 0);
+        stores.push(store);
+    }
+
+    /// The typed stores that are open on this file.
+    pub(super) fn open_stores(&self) -> Vec<Arc<dyn TypedStore>> {
+        let stores = self.inner.stores.lock();
+        let stores = stores.iter().filter_map(Weak::upgrade);
+        stores.filter(|store| !store.is_closed()).collect()
+    }
+
+    /// The folds on this file that nobody has closed.
+    #[cfg(feature = "redex-disk")]
+    pub(super) fn open_readers(&self) -> Vec<Arc<dyn LogReader>> {
+        let readers = self.inner.readers.lock();
+        let readers = readers.iter().filter_map(Weak::upgrade);
+        readers.filter(|reader| !reader.is_closed()).collect()
+    }
+
     /// Where the log begins: the oldest event it holds, or, while it holds
     /// none, the next one.
     pub(crate) fn first_position(&self) -> u64 {
@@ -1925,9 +1959,10 @@ impl RedexFile {
     /// A persistent file skips only while it holds no event, and records
     /// where it goes on before this returns. With events it refuses, as they
     /// may be the only copy left; a replica may be configured to set them
-    /// aside instead (`ReplicationConfig::on_behind_retention`). It refuses as well while a typed store
-    /// folds it: the store would miss what is skipped. A refusal, or a
-    /// failure to write, changes nothing.
+    /// aside instead (`ReplicationConfig::on_behind_retention`). It refuses
+    /// as well while a typed store folds it, or has a checkpoint of it: the
+    /// store would miss what is skipped. A refusal, or a failure to write,
+    /// changes nothing.
     pub fn skip_to(&self, target_seq: u64) -> Result<(), RedexError> {
         self.check_not_closed()?;
         let mut state = self.inner.state.lock();
@@ -1985,6 +2020,58 @@ impl RedexFile {
         Ok(Some(held))
     }
 
+    /// Replace this log, and with it the state of the typed store that folds
+    /// it, by those of a leader: an empty log that begins at `chain.seq`, and
+    /// `state`, a checkpoint that ends right before. The old pair is set aside
+    /// (`DiskSegment::set_aside_and_start_with`). `old_state` is a checkpoint
+    /// of the old state and the next event it needs. The log must still end at
+    /// `from`.
+    ///
+    /// The caller holds [`Self::checkpoint_lock`] and the stores' state locks,
+    /// and replaces the states in memory if this returns `Ok`.
+    #[cfg(feature = "redex-disk")]
+    pub(super) fn replace_with_state(
+        &self,
+        from: u64,
+        old_state: Option<(u64, &[u8])>,
+        chain: ChainAnchor,
+        state: &[u8],
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<std::ops::Range<u64>, RedexError> {
+        let refuse = |why: &str| Err(RedexError::Channel(why.into()));
+        let mut file = self.inner.state.lock();
+        self.check_not_closed()?;
+        let Some(disk) = self.disk() else {
+            return refuse("the file is not persistent");
+        };
+        let next_seq = self.inner.next_seq.load(Ordering::Acquire);
+        if next_seq != from || chain.seq <= next_seq {
+            return refuse("the log has moved on in the meantime");
+        }
+        let held = file.index.first().map_or(next_seq, |e| e.seq)..next_seq;
+        if old_state.is_some_and(|(needs, _)| needs < held.start) {
+            return refuse("retention has dropped events that the old state still needs");
+        }
+        if !allowed() {
+            return refuse("this replica does not follow that leader any more");
+        }
+        let old_state = old_state.map(|(_, state)| state);
+        disk.set_aside_and_start_with(held.clone(), old_state, chain, state)?;
+        self.restart_in_memory(&mut file, chain.seq);
+        // Unlike after a skip, all that lies below is accounted for.
+        file.chain_anchor = Some(chain.digest);
+        file.awaits_first_event = false;
+        Ok(held)
+    }
+
+    /// Put a store's checkpoint that came with this log in place, if it is not
+    /// yet. Whoever reads or writes the store's checkpoint calls this first.
+    #[cfg(feature = "redex-disk")]
+    #[cfg_attr(not(feature = "cortex"), allow(dead_code))]
+    pub(crate) fn settle_state(&self) -> Result<(), RedexError> {
+        self.disk().map_or(Ok(()), |disk| disk.settle_state())
+    }
+
     /// Go back to sequence 0, as a new file, if this one
     /// [awaits its first event](Self::awaits_first_event). Returns whether it
     /// did. For a replica whose leader has less than the one that made it
@@ -2017,7 +2104,8 @@ impl RedexFile {
         self.inner.next_seq.store(start, Ordering::Release);
     }
 
-    /// Fail while a typed store is open on this file.
+    /// Fail while a typed store is open on this file, or if one has a
+    /// checkpoint of it: the store could not be opened on what the log is then.
     #[cfg(feature = "redex-disk")]
     fn refuse_if_folded(&self) -> Result<(), RedexError> {
         let folded = {
@@ -2028,6 +2116,13 @@ impl RedexFile {
         if folded || self.inner.checkpoint_lock.try_lock().is_err() {
             return Err(RedexError::Channel(
                 "a typed store is open on this file, and would miss what is skipped".into(),
+            ));
+        }
+        if self.disk().is_some_and(|disk| disk.has_checkpoint()) {
+            return Err(RedexError::Channel(
+                "a typed store has a checkpoint of this file, and would miss what is skipped; \
+                 open the store, so that its state can be replaced too"
+                    .into(),
             ));
         }
         Ok(())
@@ -2179,7 +2274,7 @@ impl RedexFile {
 
     #[cfg(feature = "redex-disk")]
     #[inline]
-    fn disk(&self) -> Option<&Arc<DiskSegment>> {
+    pub(super) fn disk(&self) -> Option<&Arc<DiskSegment>> {
         self.inner.disk.as_ref()
     }
 

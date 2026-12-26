@@ -327,11 +327,11 @@ impl Redex {
         name: &ChannelName,
         config: RedexFileConfig,
     ) -> Result<PathBuf, RedexError> {
-        self.open_file(name, config)?;
+        self.open_file(name, config)?.settle_state()?;
         let base = self.persistent_dir.as_ref().ok_or_else(|| {
             RedexError::Channel("persistent checkpoint requires a persistent directory".into())
         })?;
-        Ok(super::disk::channel_dir(base, name).join("cortex.snapshot"))
+        Ok(super::disk::channel_dir(base, name).join(super::disk::CHECKPOINT_FILE))
     }
 
     /// Install replication wiring rooted at `mesh`. Constructs a

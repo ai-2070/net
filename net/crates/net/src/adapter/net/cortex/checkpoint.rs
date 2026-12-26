@@ -86,6 +86,19 @@ impl Checkpoint {
         self.origin
     }
 
+    /// The bytes of the file.
+    pub(super) fn encode(&self) -> Result<Vec<u8>, CortexAdapterError> {
+        let unencodable = |e| RedexError::Encode(format!("CortEX checkpoint: {e}"));
+        let mut bytes = postcard::to_allocvec(self).map_err(unencodable)?;
+        if let Some(log) = &self.log {
+            bytes = postcard::to_extend(log, bytes).map_err(unencodable)?;
+        }
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(RedexError::Encode("CortEX checkpoint exceeds size ceiling".into()).into());
+        }
+        Ok(bytes)
+    }
+
     /// Above every `seq_or_ts` in the log up to here, and the ids it deleted.
     pub(super) fn facts(&self) -> (u64, std::collections::BTreeSet<u64>) {
         match &self.log {
@@ -186,14 +199,7 @@ pub(super) fn store(
 
 /// Replace the checkpoint at `path`. An error may leave either in place.
 pub(super) fn write(path: &Path, checkpoint: &Checkpoint) -> Result<(), CortexAdapterError> {
-    let unencodable = |e| RedexError::Encode(format!("CortEX checkpoint: {e}"));
-    let mut bytes = postcard::to_allocvec(checkpoint).map_err(unencodable)?;
-    if let Some(log) = &checkpoint.log {
-        bytes = postcard::to_extend(log, bytes).map_err(unencodable)?;
-    }
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(RedexError::Encode("CortEX checkpoint exceeds size ceiling".into()).into());
-    }
+    let bytes = checkpoint.encode()?;
     // Publish through the crate's phased durable writer (review
     // finding 2). The old hand-rolled temp + `std::fs::rename` +
     // `#[cfg(unix)]`-only parent `sync_all` left NO durability step on

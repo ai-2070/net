@@ -13,10 +13,14 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use super::bindings::{MoveEntry, SubscriptionBinding};
+use super::handover::{
+    BringBack, Freeze, FrozenDaemon, HandoverStatus, Handovers, HeldCopy, Status, Thawed,
+};
 use super::large_log::FinalLog;
 use super::large_moves::MoveRoom;
 use super::large_snapshot::ChunkWriter;
 use super::migration::{MigrationError, MigrationPhase};
+use super::migration_target::SnapshotId;
 use super::registry::DaemonRegistry;
 use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::state::snapshot::StateSnapshot;
@@ -28,6 +32,9 @@ pub struct Replays {
     pub events: bool,
     /// Also events that are too large for one message.
     pub event_parts: bool,
+    /// It answers questions about the handover ([`HandoverStatus`]), so the
+    /// source can keep a frozen copy until the daemon is live there.
+    pub reports: bool,
 }
 
 /// Whether it replays events, as targets did before they took large ones.
@@ -36,6 +43,7 @@ impl From<bool> for Replays {
         Self {
             events,
             event_parts: false,
+            reports: false,
         }
     }
 }
@@ -57,6 +65,8 @@ struct SourceMigrationState {
     final_events: Vec<MoveEntry>,
     final_log: Option<Arc<FinalLog>>,
     final_through: u64,
+    /// The snapshot that it was sent with.
+    snapshot: Option<SnapshotId>,
     /// Set when the cutover waits for the target to join channels.
     joining: Option<Joining>,
     started_at: Instant,
@@ -94,6 +104,7 @@ struct HandedOver {
     final_events: Vec<MoveEntry>,
     final_log: Option<Arc<FinalLog>>,
     final_through: u64,
+    held: Option<HeldCopy>,
     at: Instant,
 }
 
@@ -102,6 +113,29 @@ pub(crate) struct TakenSnapshot {
     /// All of it, or if there is something on disk all but the state.
     pub snapshot: StateSnapshot,
     pub on_disk: Option<ChunkWriter>,
+}
+
+/// What a source needs to keep a frozen copy.
+pub(crate) struct Keep {
+    /// Stands for this handover.
+    pub handover: u64,
+    /// This node.
+    pub source_node: u64,
+    /// Whether it can ask the target.
+    pub reaches_target: bool,
+}
+
+/// A frozen daemon goes on here.
+pub(crate) struct Resumed {
+    /// Whom to tell that the move has failed.
+    pub orchestrator_node: Option<u64>,
+}
+
+/// What has become of a call to bring a daemon back.
+pub(crate) enum Back {
+    Resumed(Resumed),
+    /// The target is asked for its copy, with this.
+    Asked(Option<Status>),
 }
 
 /// How long a source can answer a repeated cutover for. Longer than an
@@ -122,6 +156,8 @@ pub struct Handover {
     pub(crate) final_log: Option<Arc<FinalLog>>,
     /// The last sequence this source accepted.
     pub final_through: u64,
+    /// The frozen copy it has kept.
+    pub held: Option<HeldCopy>,
 }
 
 /// Handles the source node's role in daemon migration.
@@ -147,6 +183,8 @@ pub struct MigrationSourceHandler {
     snapshots_in_progress: DashMap<u64, ()>,
     /// Migrations handed over recently: daemon_origin → what was sent.
     handed_over: DashMap<u64, HandedOver>,
+    /// The frozen copies of those, and of the daemons that came here.
+    handovers: Handovers,
 }
 
 impl MigrationSourceHandler {
@@ -157,7 +195,24 @@ impl MigrationSourceHandler {
             migrations: DashMap::new(),
             snapshots_in_progress: DashMap::new(),
             handed_over: DashMap::new(),
+            handovers: Handovers::default(),
         }
+    }
+
+    pub(crate) fn handovers(&self) -> &Handovers {
+        &self.handovers
+    }
+
+    /// The daemons that this node keeps frozen: handed over, and not known to be
+    /// live on their target. The message handler brings them
+    /// back by itself where that is safe.
+    pub fn frozen_daemons(&self) -> Vec<FrozenDaemon> {
+        self.handovers.list()
+    }
+
+    /// Drop all frozen copies, for a node that stops. Returns the daemons.
+    pub fn drop_frozen(&self) -> Vec<u64> {
+        self.handovers.release_all()
     }
 
     /// Phase 0: Take snapshot of a local daemon.
@@ -223,8 +278,16 @@ impl MigrationSourceHandler {
         // rather than relying on this layer to deduplicate.
 
         if !self.daemon_registry.contains(daemon_origin) {
+            if self.handovers.is_frozen(daemon_origin) {
+                return Err(MigrationError::StateFailed(
+                    "the daemon is frozen here: it was handed over, and is not known to be live \
+                     on its target"
+                        .into(),
+                ));
+            }
             return Err(MigrationError::DaemonNotFound(daemon_origin));
         }
+        self.handovers.may_move_on(daemon_origin)?;
 
         if self.migrations.contains_key(&daemon_origin) {
             return Err(MigrationError::AlreadyMigrating(daemon_origin));
@@ -291,6 +354,7 @@ impl MigrationSourceHandler {
         // An earlier handover says nothing about this migration: answering
         // its cutover from there would end it with the daemon live here too.
         self.handed_over.remove(&daemon_origin);
+        self.handovers.release(daemon_origin, None);
         entry.insert(Mutex::new(SourceMigrationState {
             daemon_origin,
             target_node,
@@ -300,11 +364,19 @@ impl MigrationSourceHandler {
             final_events: Vec::new(),
             final_log: None,
             final_through: taken.snapshot.through_seq,
+            snapshot: None,
             joining: None,
             started_at: Instant::now(),
         }));
 
         Ok(taken)
+    }
+
+    /// Note which snapshot of `daemon_origin` is sent to the target.
+    pub(crate) fn note_snapshot(&self, daemon_origin: u64, snapshot: Option<SnapshotId>) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            entry.lock().snapshot = snapshot;
+        }
     }
 
     /// Recorded orchestrator for an active source-side migration.
@@ -436,6 +508,7 @@ impl MigrationSourceHandler {
             final_events: done.final_events.clone(),
             final_log: done.final_log.clone(),
             final_through: done.final_through,
+            held: done.held,
         })
     }
 
@@ -470,6 +543,7 @@ impl MigrationSourceHandler {
         for mut done in self.handed_over.iter_mut() {
             if let Some(path) = chunk(&done.final_log) {
                 done.at = Instant::now();
+                self.handovers.touch(*done.key());
                 return Some(path);
             }
         }
@@ -533,8 +607,18 @@ impl MigrationSourceHandler {
     /// the `Cutover` phase, which together prove this handler authored
     /// the migration whose target now owns the daemon.
     pub fn cleanup(&self, daemon_origin: u64) -> Result<(), MigrationError> {
+        self.cleanup_keeping(daemon_origin, None).map(|_| ())
+    }
+
+    /// [`Self::cleanup`], and with `keep` the stopped daemon stays here as a
+    /// frozen copy, until the target has it for certain.
+    pub(crate) fn cleanup_keeping(
+        &self,
+        daemon_origin: u64,
+        keep: Option<Keep>,
+    ) -> Result<Option<HeldCopy>, MigrationError> {
         let Some(entry) = self.migrations.get(&daemon_origin) else {
-            return Ok(());
+            return Ok(None);
         };
         let phase = entry.lock().phase;
         if phase != MigrationPhase::Cutover {
@@ -545,6 +629,30 @@ impl MigrationSourceHandler {
         }
         drop(entry);
 
+        // Unregister daemon from local registry. Only reached when the
+        // migration record exists AND is in Cutover — i.e. the local
+        // source authored this migration and the target has accepted
+        // the cutover.
+        let slot = self.daemon_registry.take(daemon_origin);
+        let route = self.migrations.get(&daemon_origin).map(|entry| {
+            let state = entry.lock();
+            (state.target_node, state.orchestrator_node, state.snapshot)
+        });
+        let held = match (keep, slot, route) {
+            (Some(keep), Some(slot), Some((target_node, orchestrator_node, snapshot))) => {
+                let freeze = Freeze {
+                    slot,
+                    target_node,
+                    orchestrator_node,
+                    source_node: keep.source_node,
+                    snapshot,
+                    reaches_target: keep.reaches_target,
+                };
+                Some(self.handovers.freeze(daemon_origin, keep.handover, freeze))
+            }
+            _ => None,
+        };
+
         // A repeated cutover is answered from this.
         if let Some(entry) = self.migrations.get(&daemon_origin) {
             let mut state = entry.lock();
@@ -554,21 +662,81 @@ impl MigrationSourceHandler {
                 final_events: std::mem::take(&mut state.final_events),
                 final_log: state.final_log.take(),
                 final_through: state.final_through,
+                held,
                 at: Instant::now(),
             };
             self.handed_over.insert(daemon_origin, done);
         }
 
-        // Unregister daemon from local registry. Only reached when the
-        // migration record exists AND is in Cutover — i.e. the local
-        // source authored this migration and the target has accepted
-        // the cutover, so the source's copy is safe to retire.
-        let _ = self.daemon_registry.unregister(daemon_origin);
-
         // Remove migration state
         self.migrations.remove(&daemon_origin);
 
-        Ok(())
+        Ok(held)
+    }
+
+    /// The target has answered about a frozen copy. Whether the daemon goes on
+    /// here because of it.
+    pub(crate) fn target_answered(
+        &self,
+        daemon_origin: u64,
+        handover: u64,
+        from_node: u64,
+        status: &HandoverStatus,
+    ) -> Option<Resumed> {
+        let thawed = self
+            .handovers
+            .answered(daemon_origin, handover, from_node, status)?;
+        self.resume(daemon_origin, thawed)
+    }
+
+    /// Have a frozen daemon go on here because the caller says so, or have the
+    /// target give its copy back first.
+    pub(crate) fn bring_back(&self, daemon_origin: u64) -> Result<Back, MigrationError> {
+        match self.handovers.bring_back(daemon_origin)? {
+            BringBack::Asked => Ok(Back::Asked(self.handovers.question(daemon_origin))),
+            BringBack::Now(thawed) => self
+                .resume(daemon_origin, *thawed)
+                .map(Back::Resumed)
+                .ok_or_else(|| {
+                    MigrationError::StateFailed("another daemon has this identity here".into())
+                }),
+        }
+    }
+
+    fn resume(&self, daemon_origin: u64, thawed: Thawed) -> Option<Resumed> {
+        let orchestrator_node = thawed.orchestrator_node;
+        let put = self.daemon_registry.put_back(daemon_origin, thawed.slot);
+        // From here on a repeated cutover hears that the daemon has stayed.
+        self.handed_over.remove(&daemon_origin);
+        if let Err(e) = put {
+            tracing::warn!(
+                origin = format!("{daemon_origin:#x}"),
+                error = %e,
+                "frozen copy of a daemon dropped: it runs here again",
+            );
+            return None;
+        }
+        Some(Resumed { orchestrator_node })
+    }
+
+    /// Target side: the last source of `daemon_origin` has taken it back. Stop
+    /// it here, and keep it frozen. Returns whether it ran here.
+    pub(crate) fn give_up_live_copy(&self, daemon_origin: u64, source_node: u64) -> bool {
+        // A move from here goes on from a copy that is not the one any more.
+        self.migrations.remove(&daemon_origin);
+        let Some(slot) = self.daemon_registry.take(daemon_origin) else {
+            return false;
+        };
+        slot.stop();
+        self.handovers
+            .freeze_taken_back(daemon_origin, slot, source_node);
+        true
+    }
+
+    /// What this node has to ask and tell others about handovers now.
+    pub(crate) fn sweep_handovers(&self) -> Vec<Status> {
+        self.handovers
+            .sweep(|origin| self.daemon_registry.contains(origin))
     }
 
     /// Abort a migration — return to normal operation.
@@ -780,6 +948,7 @@ mod tests {
         let replays = Replays {
             events: true,
             event_parts: true,
+            reports: false,
         };
         for len in [7001, MAX_LOGGED_EVENT_PAYLOAD, MAX_LOGGED_EVENT_PAYLOAD + 1] {
             let (reg, origin) = setup();

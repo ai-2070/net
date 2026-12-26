@@ -26,6 +26,9 @@ func TestChunkDispatcherPrototypes(t *testing.T) {
 			"uint64_t max_snapshot_bytes, uint64_t max_inflight_bytes, uint64_t max_log_bytes, " +
 			"const char* chunk_dir, size_t chunk_dir_len, char** err_out);",
 		"#define NET_COMPUTE_CHUNKS_UNSUPPORTED 1",
+		"char* net_compute_frozen_daemons_json( net_compute_runtime_t* runtime);",
+		"int net_compute_bring_back( net_compute_runtime_t* runtime, uint64_t origin_hash, " +
+			"uint8_t* out_goes_on, char** err_out);",
 	}
 	shipped := filepath.Join("..", "net", "crates", "net", "include", "net.go.h")
 	for _, path := range []string{"net.h", shipped} {

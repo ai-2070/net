@@ -995,6 +995,109 @@ async fn events_delivered_during_a_move_are_not_lost() {
     );
 }
 
+/// Takes its time for each event.
+struct SlowToProcess(CounterDaemon);
+
+impl MeshDaemon for SlowToProcess {
+    fn name(&self) -> &str {
+        "counter"
+    }
+    fn requirements(&self) -> CapabilityFilter {
+        CapabilityFilter::default()
+    }
+    fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, CoreDaemonError> {
+        std::thread::sleep(Duration::from_millis(20));
+        self.0.process(event)
+    }
+    fn snapshot(&self) -> Option<Bytes> {
+        self.0.snapshot()
+    }
+    fn restore(&mut self, state: Bytes) -> Result<(), CoreDaemonError> {
+        // Long enough for events to arrive at the source meanwhile.
+        std::thread::sleep(Duration::from_millis(500));
+        self.0.restore(state)
+    }
+}
+
+/// The target's runtime goes down while it replays what the daemon did during
+/// the move, and a new one comes up. The daemon goes on at its source with
+/// every event, the migration fails, and the next one works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_that_restarts_in_the_handover_does_not_lose_the_daemon() {
+    let slow = || Box::new(SlowToProcess(CounterDaemon { count: 0 })) as Box<dyn MeshDaemon>;
+    let (source_rt, target_rt) = fast_pair(counter_factory(), slow).await;
+    let identity = Identity::generate();
+    let daemon = source_rt
+        .spawn("counter", identity.clone(), DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .register_migration_target_identity(
+            "counter",
+            identity.clone(),
+            DaemonHostConfig::default(),
+        )
+        .expect("target identity");
+    let source = source_rt.mesh().inner().node_id();
+    let target = target_rt.mesh().inner().node_id();
+    let origin = daemon.origin_hash;
+    assert!(source_rt.frozen_daemons().is_empty());
+    assert!(source_rt.bring_back(origin).await.is_err(), "it runs");
+
+    let migration = source_rt.start_migration(origin, source, target).await;
+    let migration = migration.expect("start");
+    let mut accepted = 0;
+    while source_rt
+        .deliver(origin, &make_event(0xA, accepted, b"tick"))
+        .is_ok()
+    {
+        accepted += 1;
+        sleep(Duration::from_millis(2)).await;
+    }
+    // Which the target replays one after the other for some time.
+    assert!(accepted > 20, "precondition: {accepted} events");
+    let frozen = source_rt.frozen_daemons();
+    assert_eq!(frozen.len(), 1);
+    assert_eq!(
+        (frozen[0].origin_hash, frozen[0].other_node),
+        (origin, target)
+    );
+    let mesh = target_rt.mesh().clone();
+    target_rt.shutdown().await.expect("shutdown");
+    let target_rt = DaemonRuntime::new(mesh);
+    target_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    target_rt
+        .register_migration_target_identity("counter", identity, DaemonHostConfig::default())
+        .unwrap();
+    target_rt.start().await.unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(30), migration.wait())
+        .await
+        .expect("wait returns");
+    match outcome {
+        Err(DaemonError::MigrationFailed(MigrationFailureReason::StateFailed(why))) => {
+            assert!(why.contains("goes on at its source"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(source_rt.frozen_daemons().is_empty());
+    assert_eq!(target_rt.daemon_count(), 0);
+    let count =
+        |outputs: Vec<CausalEvent>| u64::from_le_bytes(outputs[0].payload[..].try_into().unwrap());
+    let outputs = source_rt.deliver(origin, &make_event(0xA, accepted, b"tick"));
+    assert_eq!(count(outputs.expect("it runs again")), accepted + 1);
+
+    let migration = source_rt.start_migration(origin, source, target).await;
+    tokio::time::timeout(Duration::from_secs(30), migration.expect("start").wait())
+        .await
+        .expect("wait returns")
+        .expect("migrates");
+    let outputs = target_rt.deliver(origin, &make_event(0xA, accepted + 1, b"tick"));
+    assert_eq!(count(outputs.expect("it runs there")), accepted + 2);
+}
+
 /// The target can fetch a daemon itself, if the source allows it to. It
 /// reported its progress to the source, which was not waiting for it, and the
 /// migration never got past the restore.

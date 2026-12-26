@@ -3600,6 +3600,8 @@ struct DispatchCtx {
     /// and no read: the plane still ships dark.
     #[cfg(any(test, feature = "fixtures"))]
     sensing_dark_drop_observer: SensingDarkDropSlot,
+    #[cfg(any(test, feature = "fixtures"))]
+    sensing_frame_loss: SensingFrameLossHook,
     /// SI-2a: local cap on accepted soft-state lifetimes. See the
     /// matching `MeshNodeConfig` field.
     sensing_interest_ttl: Duration,
@@ -3633,7 +3635,7 @@ struct DispatchCtx {
     sensing_fleet_scope: bool,
     /// SI-2a: upstream-propagation damper. See the matching field on
     /// `MeshNode`.
-    sensing_upstream_damper: Arc<DashMap<(u64, [u8; 32]), std::time::Instant>>,
+    sensing_upstream_damper: Arc<SensingUpstreamDamper>,
     /// SI-2a: the sensing-leader intake slot. See the matching field
     /// on `MeshNode`.
     #[cfg(feature = "redex")]
@@ -4061,6 +4063,14 @@ struct DispatchCtx {
 }
 
 impl DispatchCtx {
+    /// Whether a test loses this arriving sensing frame
+    /// ([`MeshNode::set_sensing_frame_loss_for_test`]).
+    #[cfg(any(test, feature = "fixtures"))]
+    fn loses_sensing_frame(&self, from_node: u64, subprotocol: u16, payload: &[u8]) -> bool {
+        let lose = self.sensing_frame_loss.lock().clone();
+        lose.is_some_and(|lose| lose(from_node, subprotocol, payload))
+    }
+
     /// The inbound-admission currentness-fence seam, if a witness installed
     /// one. Mirrors `MeshNode::sensing_fence_seam_hook`, so the production
     /// dispatch fence takes the same shape as the local-lease fence.
@@ -8506,13 +8516,13 @@ fn expire_and_publish_consumer_cells(
     moved
 }
 
-/// Whether to lose a frame with these updates
-/// ([`MeshNode::set_sensing_update_loss_for_test`]).
+/// Whether to lose a sensing frame that arrived, given its sender, its
+/// subprotocol and its payload ([`MeshNode::set_sensing_frame_loss_for_test`]).
 #[cfg(any(test, feature = "fixtures"))]
 #[doc(hidden)]
-pub type SensingUpdateLoss = Arc<dyn Fn(&[sensing::ReadinessAttestation]) -> bool + Send + Sync>;
+pub type SensingFrameLoss = Arc<dyn Fn(u64, u16, &[u8]) -> bool + Send + Sync>;
 #[cfg(any(test, feature = "fixtures"))]
-type SensingUpdateLossHook = Arc<parking_lot::Mutex<Option<SensingUpdateLoss>>>;
+type SensingFrameLossHook = Arc<parking_lot::Mutex<Option<SensingFrameLoss>>>;
 
 /// An evaluated beat on its way to being signed.
 struct SensingBeat {
@@ -8712,6 +8722,7 @@ struct SensingDeliverySlot {
     last_delivered: Option<(sensing::Incarnation, u64)>,
     next_due: Instant,
     pending: bool,
+    last_sent: sensing::LastSent,
 }
 
 /// The observation store's mutex, wrapped so EVERY acquisition attributes
@@ -9460,27 +9471,57 @@ type CapabilityInterestExpectations =
 /// registration storm across many digests can't grow it past the
 /// retain.
 fn sensing_upstream_damper_admits(
-    damper: &DashMap<(u64, [u8; 32]), std::time::Instant>,
+    damper: &SensingUpstreamDamper,
     provider: u64,
     interest_digest: [u8; 32],
     min_gap: Duration,
 ) -> bool {
-    let now = std::time::Instant::now();
+    let send = SensingUpstreamSend {
+        at: Instant::now(),
+        interval: Duration::ZERO,
+        expires_at: Instant::now(),
+    };
+    sensing_upstream_damper_takes(damper, provider, interest_digest, send, |sent| {
+        send.at.saturating_duration_since(sent.at) >= min_gap
+    })
+}
+
+/// The last registration that went upstream for one stream.
+#[derive(Clone, Copy)]
+struct SensingUpstreamSend {
+    at: Instant,
+    interval: Duration,
+    /// When the provider forgets it.
+    expires_at: Instant,
+}
+
+type SensingUpstreamDamper = DashMap<(u64, [u8; 32]), SensingUpstreamSend>;
+
+/// Record `send`, unless one went out before and `passes` refuses it.
+fn sensing_upstream_damper_takes(
+    damper: &SensingUpstreamDamper,
+    provider: u64,
+    interest_digest: [u8; 32],
+    send: SensingUpstreamSend,
+    passes: impl Fn(&SensingUpstreamSend) -> bool,
+) -> bool {
     let mut fresh = false;
     damper
         .entry((provider, interest_digest))
-        .and_modify(|t| {
-            if now.saturating_duration_since(*t) >= min_gap {
-                *t = now;
+        .and_modify(|sent| {
+            if passes(sent) {
+                *sent = send;
                 fresh = true;
             }
         })
         .or_insert_with(|| {
             fresh = true;
-            now
+            send
         });
     if damper.len() > 4096 {
-        damper.retain(|_, t| now.saturating_duration_since(*t) < SENSING_UPSTREAM_MIN_GAP);
+        damper.retain(|_, sent| {
+            send.at.saturating_duration_since(sent.at) < SENSING_UPSTREAM_MIN_GAP
+        });
     }
     fresh
 }
@@ -11298,27 +11339,67 @@ struct ArmedRefresh {
     /// Updates that arrived before this do not count as an answer: they belong
     /// to a session that is gone, and the provider may have restarted since.
     heard_since: Option<Instant>,
-    /// The provider announced anew, which voided what was held from it, and
-    /// this many registrations were sent since to get the update under the new
-    /// announcement. `None`: nothing is missing that is known of.
-    missed: Option<u32>,
 }
 
-/// What a caller of [`MeshNode::arm_sensing_refresh_after`] knows about how the
-/// provider has been answering.
-#[derive(Clone, Copy, Default)]
-struct Answering {
-    /// See [`ArmedRefresh::unanswered`].
-    unanswered: u32,
-    /// See [`ArmedRefresh::heard_since`].
-    heard_since: Option<Instant>,
-    /// See [`ArmedRefresh::missed`], and how long to wait for an answer.
-    missed: Option<(u32, Duration)>,
+/// What this node waits for an update of.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SensingAskKey {
+    /// One installation of a lease on one provider.
+    Lease(sensing::SensingLeaseKey, sensing::LeaseToken),
+    /// A coalesced interest, asked of its leader. `None`: any provider's update
+    /// will do. `Some`: this provider's, under its new announcement.
+    #[cfg(feature = "redex")]
+    Coalesced(sensing::CapabilityInterestKey, Option<u64>),
+    /// A provider this node chose as a leader after the consumers had
+    /// registered.
+    #[cfg(feature = "redex")]
+    LeaderBranch(sensing::ProviderInterestKey),
 }
 
-/// How long the first registration of an installation may go unanswered before
-/// it is sent again. Well above a round trip plus an evaluation, so a provider
-/// that answers is not asked twice.
+/// Whose answers were timed. One node can be both a provider and the way to
+/// others.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SensingPath {
+    Provider(u64),
+    /// Through this leader, to whatever provider it chose.
+    #[cfg(feature = "redex")]
+    Leader(u64),
+}
+
+/// An update that must have arrived by `at`. If it has not, it was lost, or the
+/// registration it answers was. The registration is then sent again
+/// ([`MeshNode::check_sensing_ask`]).
+#[derive(Clone, Copy)]
+struct SensingAsk {
+    at: Instant,
+    seq: u64,
+    /// When the registration went out, or the update was found missing.
+    since: Instant,
+    /// Whether it is the update under a new announcement that is missing. The
+    /// ones it was sent with then tell when it counts as lost.
+    anew: bool,
+    /// Registrations sent for it so far, not counting the first.
+    asked: u32,
+    /// How long the last registration has to be answered.
+    wait: Duration,
+    /// Nothing measured the path yet, so `wait` is long. It becomes shorter as
+    /// soon as another registration over the same path is answered.
+    unmeasured: bool,
+}
+
+/// What a consumer hears of a stream it watches.
+enum SensingHearing {
+    /// Live updates are arriving, since then.
+    Live(Instant),
+    /// A relay passed on what it had cached. The registration has reached it,
+    /// and live updates follow.
+    Reached,
+    Nothing,
+}
+
+/// When the ordinary schedule repeats an unanswered registration, whatever the
+/// path. Up to then the wait follows the path ([`SensingAsk`]). Well above a
+/// round trip plus an evaluation, so a provider that answers is not asked twice.
 const SENSING_RESEND_AFTER: Duration = Duration::from_secs(1);
 
 /// How long to wait for an answer after `unanswered` earlier registrations went
@@ -11609,6 +11690,16 @@ struct SensingRefreshState {
     /// than accumulates.
     armed: HashMap<sensing::SensingLeaseKey, ArmedRefresh>,
     next_seq: u64,
+    /// The updates this node waits for. Each entry leaves after a few checks,
+    /// also when the demand behind it is gone.
+    asks: HashMap<SensingAskKey, SensingAsk>,
+    asks_due: std::collections::BTreeMap<(Instant, u64), SensingAskKey>,
+    /// Providers that announced anew. The worker has yet to look which of their
+    /// updates are missing.
+    turned: Vec<u64>,
+    /// How long it took until a first registration was answered. It holds what a
+    /// round trip does not: relays on the way, and a slow evaluator.
+    answered_in: HashMap<SensingPath, Duration>,
     /// Refused retirement releases this node still OWNS, and when the worker
     /// should next attempt them. The worker drives both this and `due`.
     refused: Vec<RefusedRelease>,
@@ -11636,6 +11727,27 @@ impl SensingRefreshState {
         Some(previous)
     }
 
+    /// Wait for an update. Replaces an earlier wait for the same one.
+    fn ask(&mut self, key: SensingAskKey, mut ask: SensingAsk) {
+        ask.seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.asks_due.insert((ask.at, ask.seq), key.clone());
+        if let Some(before) = self.asks.insert(key, ask) {
+            self.asks_due.remove(&(before.at, before.seq));
+        }
+    }
+
+    /// Take out a wait that has run out.
+    fn take_due_ask(&mut self, now: Instant) -> Option<(SensingAskKey, SensingAsk)> {
+        let entry = self.asks_due.first_entry()?;
+        if entry.key().0 > now {
+            return None;
+        }
+        let key = entry.remove();
+        let ask = self.asks.remove(&key)?;
+        Some((key, ask))
+    }
+
     /// The earliest armed deadline, if any.
     fn earliest(&self) -> Option<(Instant, u64, sensing::SensingLeaseKey)> {
         self.due
@@ -11654,16 +11766,15 @@ impl SensingRefreshState {
     }
 
     /// The next instant the worker must wake for ANY reason — the earliest
-    /// renewal deadline or the retention set's retry, whichever comes first.
-    /// `None` means "nothing to do at all".
+    /// renewal deadline, the retention set's retry or an update that is due,
+    /// whichever comes first. `None` means "nothing to do at all".
     fn next_wake(&self) -> Option<Instant> {
-        match (
-            self.earliest().map(|(deadline, _, _)| deadline),
-            self.refused_due(),
-        ) {
-            (Some(armed), Some(refused)) => Some(armed.min(refused)),
-            (armed, refused) => armed.or(refused),
-        }
+        let armed = self.earliest().map(|(deadline, _, _)| deadline);
+        let asked = self.asks_due.keys().next().map(|(at, _)| *at);
+        [armed, self.refused_due(), asked]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
@@ -11700,7 +11811,6 @@ impl RetainedSensing {
                     renew_at: now,
                     unanswered: None,
                     heard_since: Some(now),
-                    missed: None,
                     ..record
                 },
             );
@@ -11709,29 +11819,17 @@ impl RetainedSensing {
         self.wake.notify_one();
     }
 
-    /// `peer` announced anew, which voided every update held from it. Look
-    /// whether the ones under the new announcement arrive, and ask for those
-    /// that do not ([`ArmedRefresh::missed`]).
+    /// `peer` announced anew, which voided every update held from it. The worker
+    /// looks whether the ones under the new announcement arrive, and asks for
+    /// those that do not ([`MeshNode::await_updates_anew`]).
     fn on_provider_epoch(&self, peer: u64) {
-        let now = Instant::now();
         let mut schedule = self.schedule.lock();
-        let to_peer = |key: &sensing::SensingLeaseKey| matches!(key, sensing::SensingLeaseKey::ExactProvider { provider, .. } if *provider == peer);
-        let keys: Vec<_> = schedule.armed.keys().copied().filter(to_peer).collect();
-        if keys.is_empty() {
+        // Without a worker nothing is watched through it.
+        if schedule.worker.is_none() || schedule.terminal {
             return;
         }
-        for key in keys {
-            let Some(record) = schedule.remove(&key) else {
-                continue;
-            };
-            schedule.insert(
-                key,
-                ArmedRefresh {
-                    deadline: now,
-                    missed: Some(0),
-                    ..record
-                },
-            );
+        if !schedule.turned.contains(&peer) {
+            schedule.turned.push(peer);
         }
         drop(schedule);
         self.wake.notify_one();
@@ -11925,8 +12023,14 @@ enum OrgLeaderIntake {
 struct OrgIntakeCommit {
     registration: sensing::LeaderRegistration,
     seed: Option<sensing::AdmittedSensingRegistration>,
-    /// Per admitted branch: the Leader row's demand and the table aggregate.
-    demands: Vec<(sensing::ProviderInterestKey, Duration, Option<Duration>)>,
+    /// Per admitted branch: the Leader row's demand, the table aggregate and
+    /// what the row changed upstream.
+    demands: Vec<(
+        sensing::ProviderInterestKey,
+        Duration,
+        Option<Duration>,
+        sensing::UpstreamAction,
+    )>,
 }
 
 /// A committed org reconciliation batch's deferred work.
@@ -16657,7 +16761,7 @@ pub struct MeshNode {
     /// see [`sensing_upstream_damper_admits`] for why the plain
     /// min-gap was chosen over the RT-1/RT-3 deferred-trailing-edge
     /// gate for this slice.
-    sensing_upstream_damper: Arc<DashMap<(u64, [u8; 32]), std::time::Instant>>,
+    sensing_upstream_damper: Arc<SensingUpstreamDamper>,
     /// SI-2a: the sensing-leader intake slot (plan §4.1). `None`
     /// until [`MeshNode::assume_sensing_leader`] installs the role;
     /// inbound leader-addressed `CapabilityRegistration` frames drop
@@ -16742,10 +16846,10 @@ pub struct MeshNode {
     /// publication. Absent from production builds.
     #[cfg(any(test, feature = "fixtures"))]
     sensing_commit_pause_hook: SensingObserverHook,
-    /// Fixtures-only loss of sensing updates; see
-    /// [`Self::set_sensing_update_loss_for_test`].
+    /// Fixtures-only loss of arriving sensing frames; see
+    /// [`Self::set_sensing_frame_loss_for_test`].
     #[cfg(any(test, feature = "fixtures"))]
-    sensing_update_loss: SensingUpdateLossHook,
+    sensing_frame_loss: SensingFrameLossHook,
     /// SI-3c: §4.6 strictly-newer admission over what each origin
     /// SIGNED — the [`sensing::IncarnationSeqGate`] (SI-1c) getting
     /// its first live consumer. Keys on the transcript digest, so
@@ -18366,6 +18470,11 @@ impl MeshNode {
             })
         });
 
+        let msg2_patience = msg2_copies::patience(
+            config.handshake_retries,
+            config.handshake_timeout,
+            config.session_timeout,
+        );
         let node = Self {
             identity: Arc::new(identity),
             static_keypair,
@@ -18571,6 +18680,10 @@ impl MeshNode {
                 due: std::collections::BTreeMap::new(),
                 armed: HashMap::new(),
                 next_seq: 0,
+                asks: HashMap::new(),
+                asks_due: std::collections::BTreeMap::new(),
+                turned: Vec::new(),
+                answered_in: HashMap::new(),
                 refused: Vec::new(),
                 refused_retry_at: None,
                 worker: None,
@@ -18704,7 +18817,7 @@ impl MeshNode {
             #[cfg(any(test, feature = "fixtures"))]
             sensing_commit_pause_hook: Arc::new(parking_lot::Mutex::new(None)),
             #[cfg(any(test, feature = "fixtures"))]
-            sensing_update_loss: Arc::new(parking_lot::Mutex::new(None)),
+            sensing_frame_loss: Arc::new(parking_lot::Mutex::new(None)),
             sensing_observer_gate: Arc::new(parking_lot::Mutex::new(
                 sensing::IncarnationSeqGate::new(),
             )),
@@ -18791,7 +18904,7 @@ impl MeshNode {
             redial,
             restart_gate: Arc::new(redial::RestartGate::new()),
             first_inbound_push: Arc::new(redial::FirstInboundPush::new()),
-            msg2_copies: Default::default(),
+            msg2_copies: Arc::new(msg2_copies::Msg2Copies::new(msg2_patience)),
             early_ingress: Default::default(),
             boot_incarnation,
             announce_mu: parking_lot::Mutex::new(()),
@@ -19910,6 +20023,7 @@ impl MeshNode {
                                 last_delivered: Some((cached.origin_incarnation, cached.seq)),
                                 next_due: now + requested_sample_interval,
                                 pending: false,
+                                last_sent: sensing::LastSent::default(),
                             },
                         );
                         // Review L1 follow-up: warm the shared consumer cell at
@@ -20168,14 +20282,27 @@ impl MeshNode {
     /// organization-routing layer converts such a failure into `Potential`
     /// and keeps routing deterministically; sensing failure is never
     /// invocation failure.
+    ///
+    /// The caller renews what it holds. The node only repeats a registration
+    /// whose answer was lost: the first one, and one after the provider
+    /// announced anew. A repeat renews the row for one lifetime, and none goes
+    /// out after half a lifetime without an answer.
     pub fn acquire_sensing_interest_lease(
         &self,
         spec: &sensing::InterestSpec,
         provider: u64,
         requested_sample_interval: Duration,
     ) -> Result<sensing::SensingLeaseTicket, SensingRegistrationError> {
-        self.acquire_sensing_interest_lease_seamed(spec, provider, requested_sample_interval, None)
-            .map(|acquired| acquired.ticket)
+        let acquired =
+            self.acquire_sensing_interest_lease_owned(spec, provider, requested_sample_interval)?;
+        if acquired.provenance == SensingArmProvenance::Established {
+            // Renewing the lease is the caller's. Seeing to it that this
+            // registration is answered is the node's.
+            if let Some(node) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
+                Self::await_first_update(&node, acquired.ticket.key, acquired.installation_id);
+            }
+        }
+        Ok(acquired.ticket)
     }
 
     /// [`Self::acquire_sensing_interest_lease`] returning everything the
@@ -21115,19 +21242,24 @@ impl MeshNode {
         // nothing. Ignored by every other provenance, which derive their own.
         carried_expiry: Option<Instant>,
     ) -> bool {
-        Self::arm_sensing_refresh_after(
+        let armed = Self::arm_sensing_refresh_after(
             node,
             key,
             installation_id,
             period,
             provenance,
             carried_expiry,
-            Answering::default(),
-        )
+            (0, None),
+        );
+        if armed && provenance == SensingArmProvenance::Established {
+            Self::await_first_update(node, key, installation_id);
+        }
+        armed
     }
 
     /// [`Self::arm_sensing_refresh`], for a caller that knows how the provider
-    /// has been answering.
+    /// has been answering: `unanswered` is how many registrations before this
+    /// one went without an answer.
     fn arm_sensing_refresh_after(
         node: &Arc<MeshNode>,
         key: sensing::SensingLeaseKey,
@@ -21135,7 +21267,7 @@ impl MeshNode {
         period: Duration,
         provenance: SensingArmProvenance,
         carried_expiry: Option<Instant>,
-        answering: Answering,
+        (unanswered, heard_since): (u32, Option<Instant>),
     ) -> bool {
         let now = Instant::now();
         let mut schedule = node.sensing_refresh.lock();
@@ -21192,12 +21324,7 @@ impl MeshNode {
         };
         // Only a registration that just went out can be waiting for an answer.
         let deadline = match provenance {
-            SensingArmProvenance::Established => {
-                let resend = resend_delay(answering.unanswered, period);
-                now + answering
-                    .missed
-                    .map_or(resend, |(_, wait)| wait.min(resend))
-            }
+            SensingArmProvenance::Established => now + resend_delay(unanswered, period),
             _ => renew_at,
         };
         match schedule.armed.get(&key) {
@@ -21240,9 +21367,8 @@ impl MeshNode {
                 installation_id,
                 period,
                 renew_at,
-                unanswered: Some(answering.unanswered),
-                heard_since: answering.heard_since,
-                missed: answering.missed.map(|(asked, _)| asked),
+                unanswered: Some(unanswered),
+                heard_since,
             },
         );
         Self::ensure_sensing_refresh_worker(node, &mut schedule);
@@ -21322,21 +21448,30 @@ impl MeshNode {
                 deadline: record.renew_at.min(until),
                 unanswered: None,
                 heard_since: None,
-                missed: None,
                 ..record
             },
         );
     }
 
+    /// The measured round trip to `target`, or else to the peer that relays to it.
+    fn next_hop_round_trip(&self, target: u64) -> Option<Duration> {
+        self.direct_round_trip(target).or_else(|| {
+            let relay = self.router.routing_table().lookup(target)?;
+            let relay = *self.addr_to_node.get(&relay)?;
+            self.direct_round_trip(relay)
+        })
+    }
+
     /// How long an update from `provider` may take to follow the others it was
-    /// sent with, before it counts as lost: one measured round trip.
+    /// sent with, before it counts as lost: one measured round trip. Only to the
+    /// next hop: whatever else held them up, it did for all of them.
     ///
     /// At least the cadence floor. The provider keeps it between two updates of
     /// a stream, so asking sooner gets no sooner answer. Without a measured
     /// round trip, half the time to the next scheduled update.
     fn sensing_loss_wait(&self, key: &sensing::SensingLeaseKey, provider: u64) -> Duration {
         let floor = self.config.attestation_cadence_floor;
-        if let Some(round_trip) = self.direct_round_trip(provider) {
+        if let Some(round_trip) = self.next_hop_round_trip(provider) {
             return round_trip.max(floor);
         }
         let cadence = self
@@ -21352,6 +21487,537 @@ impl MeshNode {
         cadence.map_or(SENSING_RESEND_AFTER, |cadence| (cadence / 2).max(floor))
     }
 
+    /// How long a first registration may take to be answered: what the path was
+    /// measured to take, by `round_trip` or by an earlier answer, plus the
+    /// cadence floor, which a
+    /// provider may let pass before it answers. Not below the gap this node
+    /// keeps between two registrations for one stream.
+    ///
+    /// `None` when nothing was measured.
+    fn sensing_first_wait(
+        &self,
+        path: SensingPath,
+        round_trip: Option<Duration>,
+    ) -> Option<Duration> {
+        let floor = self.config.attestation_cadence_floor;
+        let answered_in = self.sensing_refresh.lock().answered_in.get(&path).copied();
+        let path = round_trip.max(answered_in)?;
+        Some(path.saturating_add(floor).max(SENSING_UPSTREAM_MIN_GAP))
+    }
+
+    /// Note how long an answer over `path` took. As with a round trip, a shorter
+    /// time is taken whole and a longer one counts a quarter: a loss on the way
+    /// only ever adds to it.
+    fn note_sensing_answered(&self, path: SensingPath, took: Duration) {
+        const MAX_PATHS: usize = 4096;
+        let mut schedule = self.sensing_refresh.lock();
+        let answered_in = &mut schedule.answered_in;
+        if answered_in.len() >= MAX_PATHS && !answered_in.contains_key(&path) {
+            answered_in.clear();
+        }
+        answered_in
+            .entry(path)
+            .and_modify(|before| {
+                *before = if took < *before {
+                    took
+                } else {
+                    *before - *before / 4 + took / 4
+                }
+            })
+            .or_insert(took);
+    }
+
+    /// What this node's own consumer hears of `branch`.
+    fn sensing_hearing(&self, branch: &sensing::ProviderInterestKey) -> SensingHearing {
+        let observations = self.lock_sensing_observations();
+        let Some(cell) = observations.consumer_cells.get(branch) else {
+            return SensingHearing::Nothing;
+        };
+        if let Some(since) = cell.live_since(Instant::now()) {
+            return SensingHearing::Live(since);
+        }
+        let epoch = observations.provider_epochs.get(&branch.provider);
+        let seen = cell.observation();
+        let seen = seen.map(|seen| (seen.source_incarnation, seen.capability_generation));
+        if seen.is_some() && seen.as_ref() == epoch {
+            SensingHearing::Reached
+        } else {
+            SensingHearing::Nothing
+        }
+    }
+
+    /// Wait for `ask`, and have the worker check it.
+    fn await_sensing_update(node: &Arc<MeshNode>, key: SensingAskKey, ask: SensingAsk) {
+        let mut schedule = node.sensing_refresh.lock();
+        if schedule.terminal || schedule.asks.contains_key(&key) {
+            return;
+        }
+        // A lease can be taken outside a runtime, where no worker can start.
+        if schedule.worker.is_none() && tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let wake_before = schedule.next_wake();
+        let at = ask.at;
+        schedule.ask(key, ask);
+        Self::ensure_sensing_refresh_worker(node, &mut schedule);
+        drop(schedule);
+        if wake_before.is_none_or(|before| at < before) {
+            node.sensing_refresh_wake.notify_one();
+        }
+    }
+
+    /// The first registration of an installation just went out: see to it that
+    /// it is answered. One datagram carries it and one the answer, and either
+    /// may be lost.
+    fn await_first_update(
+        node: &Arc<MeshNode>,
+        key: sensing::SensingLeaseKey,
+        installation_id: sensing::LeaseToken,
+    ) {
+        let Some((view, branch)) = node.leased_sensing_branch(&key, installation_id) else {
+            return;
+        };
+        let live = matches!(node.sensing_hearing(&branch), SensingHearing::Live(_));
+        if live || branch.provider == node.node_id {
+            return;
+        }
+        Self::await_first_answer(
+            node,
+            SensingAskKey::Lease(key, installation_id),
+            SensingPath::Provider(branch.provider),
+            node.direct_round_trip(branch.provider),
+            view.installed_interval(),
+        );
+    }
+
+    /// See to it that the registration for `key` that just went out is answered.
+    ///
+    /// Over an unmeasured path half of `interval` is the wait: by then the
+    /// provider's next scheduled update is due. Meanwhile the worker looks for
+    /// the answer more often, to measure the path for the others.
+    fn await_first_answer(
+        node: &Arc<MeshNode>,
+        key: SensingAskKey,
+        path: SensingPath,
+        round_trip: Option<Duration>,
+        interval: Duration,
+    ) {
+        let measured = node.sensing_first_wait(path, round_trip);
+        let floor = node.config.attestation_cadence_floor;
+        let wait = measured.unwrap_or((interval / 2).max(floor));
+        let now = Instant::now();
+        let ask = SensingAsk {
+            at: now + measured.unwrap_or(wait.min(SENSING_UPSTREAM_MIN_GAP)),
+            seq: 0,
+            since: now,
+            anew: false,
+            asked: 0,
+            wait,
+            unmeasured: measured.is_none(),
+        };
+        Self::await_sensing_update(node, key, ask);
+    }
+
+    /// [`Self::await_first_update`] for a coalesced interest: `leader` was just
+    /// registered with.
+    ///
+    /// Its first answer comes from a provider, through the leader. The way from
+    /// the one to the other is not this node's to measure. It is taken to be no
+    /// longer than the way over this node.
+    #[cfg(feature = "redex")]
+    fn await_first_coalesced(&self, key: &sensing::CapabilityInterestKey, leader: u64) {
+        let Some(node) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        if matches!(self.coalesced_hearing(key, None), SensingHearing::Live(_)) {
+            return;
+        }
+        let interval = match self.org_coalesced.lock().get(key) {
+            Some(entry) => entry.interval,
+            None => return,
+        };
+        let authority =
+            super::behavior::org_grant::CapabilityAuthorityId::for_tag(key.capability_id.as_str());
+        let farthest = self
+            .org_sensing_current_visibility_unbounded(&authority)
+            .and_then(|providers| {
+                let trips: Option<Vec<_>> = providers
+                    .iter()
+                    .map(|provider| self.direct_round_trip(*provider))
+                    .collect();
+                trips?.into_iter().max()
+            });
+        let to_leader = self.direct_round_trip(leader);
+        let round_trip = to_leader
+            .zip(farthest)
+            .map(|(leader, farthest)| leader * 2 + farthest);
+        Self::await_first_answer(
+            &node,
+            SensingAskKey::Coalesced(key.clone(), None),
+            SensingPath::Leader(leader),
+            round_trip,
+            interval,
+        );
+    }
+
+    /// What this node hears of a coalesced interest: of one provider, or of any.
+    #[cfg(feature = "redex")]
+    fn coalesced_hearing(
+        &self,
+        key: &sensing::CapabilityInterestKey,
+        provider: Option<u64>,
+    ) -> SensingHearing {
+        let mut branches = self.lock_sensing_observations().consumer_branches_for(key);
+        branches.retain(|branch| provider.is_none_or(|provider| branch.provider == provider));
+        let mut heard = SensingHearing::Nothing;
+        for branch in branches {
+            match (self.sensing_hearing(&branch), &heard) {
+                (SensingHearing::Live(since), SensingHearing::Live(before)) if since > *before => {}
+                (live @ SensingHearing::Live(_), _) => heard = live,
+                (SensingHearing::Reached, SensingHearing::Nothing) => {
+                    heard = SensingHearing::Reached;
+                }
+                _ => {}
+            }
+        }
+        heard
+    }
+
+    /// Register a held coalesced interest with `leader`, first or again.
+    #[cfg(feature = "redex")]
+    fn register_org_coalesced(
+        &self,
+        key: &sensing::CapabilityInterestKey,
+        spec: &sensing::InterestSpec,
+        leader: u64,
+        interval: Duration,
+        now: Instant,
+    ) -> bool {
+        let ttl = self.config.sensing_interest_ttl;
+        if self
+            .register_org_capability_interest(spec, leader, interval, ttl)
+            .is_err()
+        {
+            return false;
+        }
+        self.org_coalesced_counters
+            .registrations
+            .fetch_add(1, Ordering::Relaxed);
+        // The caller works from a snapshot, which can outlive the last holder: a
+        // release that landed while this registration was in flight removed the
+        // entry and the expectation, and the registration just re-recorded the
+        // expectation. Re-check under the registry lock and retire it again if
+        // nobody holds the key. (A release landing AFTER this check retires it
+        // itself.)
+        let still_held = {
+            let mut registry = self.org_coalesced.lock();
+            registry.note_registered(key, Some(leader), Some(now));
+            registry.contains(key)
+        };
+        if !still_held {
+            self.retire_org_coalesced_expectation(key);
+        }
+        true
+    }
+
+    /// Ask the leader again for a coalesced interest.
+    #[cfg(feature = "redex")]
+    fn ask_leader_again(
+        &self,
+        key: &sensing::CapabilityInterestKey,
+        provider: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        // A provider this node no longer sees is not coming back.
+        if let Some(provider) = provider {
+            let capability = key.capability_id.as_str();
+            let authority = super::behavior::org_grant::CapabilityAuthorityId::for_tag(capability);
+            let visible = self.org_sensing_current_visibility_unbounded(&authority);
+            if visible.is_none_or(|visible| !visible.contains(&provider)) {
+                return false;
+            }
+        }
+        let held = {
+            let registry = self.org_coalesced.lock();
+            let entry = registry.get(key);
+            entry.and_then(|entry| Some((entry.spec.clone(), entry.leader?, entry.interval)))
+        };
+        held.is_some_and(|(spec, leader, interval)| {
+            self.register_org_coalesced(key, &spec, leader, interval, now)
+        })
+    }
+
+    /// What this node hears, as a leader, of a branch it opened itself. `None`:
+    /// no consumer wants the branch any more.
+    #[cfg(feature = "redex")]
+    fn leader_branch_hearing(
+        &self,
+        branch: &sensing::ProviderInterestKey,
+        now: Instant,
+    ) -> Option<SensingHearing> {
+        let table = self.sensing_interest_table.lock();
+        table
+            .downstream_entry(branch, sensing::DownstreamId::Leader)
+            .filter(|row| row.expires_at > now)?;
+        drop(table);
+        let observations = self.lock_sensing_observations();
+        let live = observations.upstream.get(branch);
+        let live = live.and_then(|cell| cell.live_since(now));
+        Some(live.map_or(SensingHearing::Nothing, SensingHearing::Live))
+    }
+
+    /// Register again for a branch this node opened as a leader.
+    #[cfg(feature = "redex")]
+    fn ask_provider_again(&self, branch: &sensing::ProviderInterestKey, now: Instant) -> bool {
+        let strictest = self.sensing_interest_table.lock().aggregate(branch, now);
+        let leader = self.sensing_leader.lock();
+        let seed = leader
+            .as_ref()
+            .and_then(|leader| leader.interest_seed(&branch.interest));
+        drop(leader);
+        let Some((seed, strictest)) = seed.zip(strictest) else {
+            return false;
+        };
+        Self::send_org_leader_continuation(
+            &self.dispatch_ctx(),
+            &seed,
+            branch.provider,
+            strictest,
+            self.config.sensing_interest_ttl,
+            super::behavior::org::current_timestamp(),
+        );
+        true
+    }
+
+    /// `provider` announced anew: see to it that every stream leased from it is
+    /// heard again. Its updates were sent together, so one still missing a
+    /// round trip after the others is lost.
+    fn await_updates_anew(&self, provider: u64) {
+        let now = Instant::now();
+        let leased = self.sensing_interest_leases.installations_of(provider);
+        let asks: Vec<_> = leased
+            .into_iter()
+            .map(|(key, installation_id)| {
+                let wait = self.sensing_loss_wait(&key, provider);
+                let at = self.sensing_loss_known_at(provider, wait);
+                let ask = SensingAsk {
+                    at: at.unwrap_or(now + wait),
+                    seq: 0,
+                    since: now,
+                    anew: true,
+                    asked: 0,
+                    wait,
+                    unmeasured: false,
+                };
+                (key, installation_id, ask)
+            })
+            .collect();
+        #[cfg(feature = "redex")]
+        let coalesced = self.coalesced_updates_anew(provider, now);
+        let mut schedule = self.sensing_refresh.lock();
+        if schedule.terminal {
+            return;
+        }
+        #[cfg(feature = "redex")]
+        for (key, ask) in coalesced {
+            schedule.ask(key, ask);
+        }
+        for (key, installation_id, ask) in asks {
+            // What it held before is void, so the ordinary schedule must not
+            // rely on it. It takes over where the asking ends.
+            let latest = now + SENSING_RESEND_AFTER;
+            if schedule
+                .armed
+                .get(&key)
+                .is_some_and(|armed| armed.deadline > latest)
+            {
+                if let Some(record) = schedule.remove(&key) {
+                    let deadline = latest;
+                    schedule.insert(key, ArmedRefresh { deadline, ..record });
+                }
+            }
+            let key = SensingAskKey::Lease(key, installation_id);
+            // One that waits for its very first update goes on doing so.
+            if schedule.asks.get(&key).is_none_or(|before| before.anew) {
+                schedule.ask(key, ask);
+            }
+        }
+    }
+
+    /// The coalesced interests `provider` was serving when it announced anew.
+    /// Their updates come through the leader, so it is the round trip to the
+    /// leader that tells when one that was sent with others is lost.
+    #[cfg(feature = "redex")]
+    fn coalesced_updates_anew(
+        &self,
+        provider: u64,
+        now: Instant,
+    ) -> Vec<(SensingAskKey, SensingAsk)> {
+        let held = self.org_coalesced.lock().snapshot();
+        let served: std::collections::HashSet<_> = {
+            let observations = self.lock_sensing_observations();
+            let cells = observations.consumer_cells.iter();
+            cells
+                .filter(|(branch, cell)| branch.provider == provider && cell.within_window(now))
+                .map(|(branch, _)| branch.interest.clone())
+                .collect()
+        };
+        let floor = self.config.attestation_cadence_floor;
+        held.into_iter()
+            .filter(|(key, ..)| served.contains(key))
+            .filter_map(|(key, _, interval, leader, _)| {
+                let round_trip = self.next_hop_round_trip(leader?);
+                let wait = round_trip.unwrap_or(interval / 4).max(floor);
+                let at = self.sensing_loss_known_at(provider, wait);
+                let ask = SensingAsk {
+                    at: at.unwrap_or(now + wait),
+                    seq: 0,
+                    since: now,
+                    anew: true,
+                    asked: 0,
+                    wait,
+                    unmeasured: false,
+                };
+                Some((SensingAskKey::Coalesced(key, Some(provider)), ask))
+            })
+            .collect()
+    }
+
+    /// `key`'s installation, if it is still the live one, and its stream.
+    fn leased_sensing_branch(
+        &self,
+        key: &sensing::SensingLeaseKey,
+        installation_id: sensing::LeaseToken,
+    ) -> Option<(sensing::RefreshView, sensing::ProviderInterestKey)> {
+        let sensing::SensingLeaseKey::ExactProvider { provider, .. } = key else {
+            return None;
+        };
+        let view = self.sensing_interest_leases.refresh_view(key)?;
+        if view.installation_id() != installation_id {
+            return None;
+        }
+        let interest = sensing::CapabilityInterestKey::for_spec(view.spec());
+        Some((view, sensing::ProviderInterestKey::new(interest, *provider)))
+    }
+
+    /// The update waited for should have arrived. If it has not, register again
+    /// and wait twice as long. Returns the next check, if there is one: a
+    /// provider that never answers is asked a few times, and then only by the
+    /// ordinary schedule.
+    fn check_sensing_ask(&self, key: &SensingAskKey, ask: SensingAsk) -> Option<SensingAsk> {
+        let now = Instant::now();
+        // What is heard, over which path, and under whose announcement.
+        let (hearing, path, provider) = match key {
+            SensingAskKey::Lease(lease, installation_id) => {
+                let (_, branch) = self.leased_sensing_branch(lease, *installation_id)?;
+                let path = SensingPath::Provider(branch.provider);
+                (self.sensing_hearing(&branch), path, Some(branch.provider))
+            }
+            #[cfg(feature = "redex")]
+            SensingAskKey::Coalesced(interest, provider) => {
+                let leader = self.org_coalesced.lock().get(interest)?.leader?;
+                let hearing = self.coalesced_hearing(interest, *provider);
+                (hearing, SensingPath::Leader(leader), *provider)
+            }
+            #[cfg(feature = "redex")]
+            SensingAskKey::LeaderBranch(branch) => {
+                let hearing = self.leader_branch_hearing(branch, now)?;
+                (hearing, SensingPath::Provider(branch.provider), None)
+            }
+        };
+        match hearing {
+            SensingHearing::Live(since) => {
+                if !ask.anew && since > ask.since {
+                    self.note_sensing_answered(path, since - ask.since);
+                }
+                return None;
+            }
+            SensingHearing::Reached => return None,
+            SensingHearing::Nothing => {}
+        }
+        let mut since = ask.since;
+        let mut wait = ask.wait;
+        if ask.unmeasured {
+            let measured = self.sensing_first_wait(path, None);
+            wait = measured.map_or(wait, |measured| measured.min(wait));
+            let end = since + wait;
+            if now < end {
+                let at = end.min(now + SENSING_UPSTREAM_MIN_GAP);
+                return Some(SensingAsk { at, ..ask });
+            }
+        }
+        if let Some(provider) = provider.filter(|_| ask.anew && ask.asked == 0) {
+            // Its siblings may still be arriving.
+            let known = self.sensing_loss_known_at(provider, ask.wait);
+            if let Some(at) = known.filter(|at| now < *at) {
+                return Some(SensingAsk { at, ..ask });
+            }
+            since = now;
+        }
+        // Where nothing else repeats it, a first registration is repeated until
+        // its renewal is due.
+        let renewed = match key {
+            SensingAskKey::Lease(lease, installation_id) => {
+                let schedule = self.sensing_refresh.lock();
+                let armed = schedule.armed.get(lease);
+                armed.is_some_and(|armed| armed.installation_id == *installation_id)
+            }
+            #[cfg(feature = "redex")]
+            _ => false,
+        };
+        let end = if ask.anew || renewed {
+            SENSING_RESEND_AFTER
+        } else {
+            self.sensing_refresh_period()
+        };
+        if now.duration_since(since) >= end {
+            return None;
+        }
+        let sent = match key {
+            SensingAskKey::Lease(lease, installation_id) => {
+                self.ask_for_lease_again(lease, *installation_id, now)
+            }
+            #[cfg(feature = "redex")]
+            SensingAskKey::Coalesced(interest, provider) => {
+                self.ask_leader_again(interest, *provider, now)
+            }
+            #[cfg(feature = "redex")]
+            SensingAskKey::LeaderBranch(branch) => self.ask_provider_again(branch, now),
+        };
+        if !sent {
+            return None;
+        }
+        let wait = wait.saturating_mul(2);
+        Some(SensingAsk {
+            at: Instant::now() + wait,
+            since,
+            asked: ask.asked + 1,
+            wait,
+            unmeasured: false,
+            ..ask
+        })
+    }
+
+    /// Register again for a lease, unless its holder let it lapse.
+    fn ask_for_lease_again(
+        &self,
+        lease: &sensing::SensingLeaseKey,
+        installation_id: sensing::LeaseToken,
+        now: Instant,
+    ) -> bool {
+        let Some((_, branch)) = self.leased_sensing_branch(lease, installation_id) else {
+            return false;
+        };
+        let row = sensing::DownstreamId::LeasedLocal;
+        let table = self.sensing_interest_table.lock();
+        let live = table
+            .downstream_entry(&branch, row)
+            .is_some_and(|row| row.expires_at > now);
+        drop(table);
+        live && self.refresh_sensing_interest_lease(lease, installation_id)
+            == SensingRefreshOutcome::Renewed
+    }
+
     /// When an update that `provider` sent with its first ones under a new
     /// announcement counts as lost: `wait` after the last of them arrived. They
     /// may trickle in, because an evaluator can take its time.
@@ -21359,27 +22025,6 @@ impl MeshNode {
         let observations = self.lock_sensing_observations();
         let last = observations.epoch_updates.get(&provider)?;
         last.checked_add(wait)
-    }
-
-    /// Put a record the worker took out back until `until`, unless another was
-    /// armed for the key meanwhile.
-    fn postpone_sensing_refresh(
-        &self,
-        key: sensing::SensingLeaseKey,
-        record: ArmedRefresh,
-        until: Instant,
-    ) {
-        let mut schedule = self.sensing_refresh.lock();
-        if schedule.terminal || schedule.armed.contains_key(&key) {
-            return;
-        }
-        schedule.insert(
-            key,
-            ArmedRefresh {
-                deadline: until,
-                ..record
-            },
-        );
     }
 
     /// SETTLE `key`'s schedule after releasing the holder that `released`
@@ -21689,6 +22334,10 @@ impl MeshNode {
             /// These refused releases are due for another attempt; they have
             /// been taken out of the retention set.
             Retry(Vec<RefusedRelease>),
+            /// These providers announced anew.
+            Turned(Vec<u64>),
+            /// This update should have arrived.
+            Ask(SensingAskKey, SensingAsk),
             /// Park until this absolute deadline, or until an earlier arm.
             Park(Instant),
             /// Nothing armed and nothing retained; park until something is.
@@ -21708,6 +22357,10 @@ impl MeshNode {
                     // installed, so discharging it outranks one renewal tick.
                     schedule.refused_retry_at = None;
                     Step::Retry(std::mem::take(&mut schedule.refused))
+                } else if !schedule.turned.is_empty() {
+                    Step::Turned(std::mem::take(&mut schedule.turned))
+                } else if let Some((key, ask)) = schedule.take_due_ask(now) {
+                    Step::Ask(key, ask)
                 } else {
                     match schedule.earliest() {
                         Some((deadline, _, key)) if deadline <= now => {
@@ -21743,6 +22396,24 @@ impl MeshNode {
                     drop(live);
                     wake.notified().await;
                 }
+                Step::Turned(providers) => {
+                    for provider in providers {
+                        live.await_updates_anew(provider);
+                    }
+                }
+                Step::Ask(key, ask) => {
+                    // As before a renewal below: nothing is sent for a node
+                    // that is going away.
+                    let terminal = live.sensing_refresh.lock().terminal;
+                    if terminal {
+                        return;
+                    }
+                    if let Some(next) = live.check_sensing_ask(&key, ask) {
+                        MeshNode::await_sensing_update(&live, key, next);
+                    }
+                    drop(live);
+                    tokio::task::yield_now().await;
+                }
                 Step::Fire(key, record) => {
                     // Re-read TERMINAL immediately before the effect: shutdown
                     // publishes it and then joins this task, so a decision made
@@ -21766,29 +22437,6 @@ impl MeshNode {
                         tokio::task::yield_now().await;
                         continue;
                     }
-                    // An update went missing under a new announcement. Its
-                    // siblings may still be arriving; once they are not, ask.
-                    let missed = match (record.missed, &key) {
-                        (Some(asked), sensing::SensingLeaseKey::ExactProvider { provider, .. })
-                            if heard.is_none() =>
-                        {
-                            let wait = live.sensing_loss_wait(&key, *provider);
-                            let known = live.sensing_loss_known_at(*provider, wait);
-                            if let Some(at) = known.filter(|at| asked == 0 && Instant::now() < *at)
-                            {
-                                live.postpone_sensing_refresh(key, record, at);
-                                drop(live);
-                                tokio::task::yield_now().await;
-                                continue;
-                            }
-                            // Twice as long after every one, until the ordinary
-                            // resend takes over.
-                            let factor = 1u32.checked_shl(asked + 1).unwrap_or(u32::MAX);
-                            let wait = wait.saturating_mul(factor);
-                            (wait < SENSING_RESEND_AFTER).then_some((asked + 1, wait))
-                        }
-                        _ => None,
-                    };
                     // OFF the schedule lock: the effect takes sensing locks and
                     // may emit.
                     let outcome = live.refresh_sensing_interest_lease(&key, record.installation_id);
@@ -21836,20 +22484,12 @@ impl MeshNode {
                             record.period,
                             provenance,
                             record.expires_at,
-                            match (heard, missed) {
-                                (Some(_), _) => Answering::default(),
-                                (None, Some(_)) => Answering {
-                                    unanswered: 0,
-                                    heard_since: record.heard_since,
-                                    missed,
-                                },
-                                (None, None) => Answering {
-                                    unanswered: record
-                                        .unanswered
-                                        .map_or(0, |n| n.saturating_add(1)),
-                                    heard_since: record.heard_since,
-                                    missed: None,
-                                },
+                            if heard.is_some() {
+                                (0, None)
+                            } else {
+                                let before = record.unanswered;
+                                let unanswered = before.map_or(0, |n| n.saturating_add(1));
+                                (unanswered, record.heard_since)
                             },
                         );
                     }
@@ -21974,6 +22614,9 @@ impl MeshNode {
         schedule.terminal = true;
         schedule.due.clear();
         schedule.armed.clear();
+        schedule.asks.clear();
+        schedule.asks_due.clear();
+        schedule.turned.clear();
         schedule.refused.clear();
         schedule.refused_retry_at = None;
         schedule.worker.clone()
@@ -23351,6 +23994,7 @@ impl MeshNode {
                 self.org_coalesced_counters
                     .registrations
                     .fetch_add(1, Ordering::Relaxed);
+                self.await_first_coalesced(ticket.interest(), leader);
                 Ok(ticket)
             }
             Err(error) => {
@@ -23510,31 +24154,14 @@ impl MeshNode {
             ) {
                 continue;
             }
-            if self
-                .register_org_capability_interest(&spec, leader, interval, ttl)
-                .is_ok()
-            {
+            if self.register_org_coalesced(&key, &spec, leader, interval, now) {
                 if registered_with.is_some_and(|previous| previous != leader) {
                     self.org_coalesced_counters
                         .failovers
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                self.org_coalesced_counters
-                    .registrations
-                    .fetch_add(1, Ordering::Relaxed);
-                // The snapshot this pass works from can outlive the last
-                // holder: a release that landed while this registration was in
-                // flight removed the entry and the expectation, and the
-                // registration just re-recorded the expectation. Re-check under
-                // the registry lock and retire it again if nobody holds the
-                // key. (A release landing AFTER this check retires it itself.)
-                let still_held = {
-                    let mut registry = self.org_coalesced.lock();
-                    registry.note_registered(&key, Some(leader), Some(now));
-                    registry.contains(&key)
-                };
-                if !still_held {
-                    self.retire_org_coalesced_expectation(&key);
+                if registered_with != Some(leader) {
+                    self.await_first_coalesced(&key, leader);
                 }
                 sent += 1;
             }
@@ -23880,14 +24507,14 @@ impl MeshNode {
         *self.sensing_commit_pause_hook.lock() = hook;
     }
 
-    /// Lose frames of sensing updates this node sends as a provider: every one
-    /// `lose` says `true` for, given the updates in it.
+    /// Lose sensing frames that arrive at this node: every one `lose` says
+    /// `true` for. They are gone as if the network had dropped them.
     ///
     /// Unstable fixtures-only test bridge; not supported core API.
     #[cfg(any(test, feature = "fixtures"))]
     #[doc(hidden)]
-    pub fn set_sensing_update_loss_for_test(&self, lose: Option<SensingUpdateLoss>) {
-        *self.sensing_update_loss.lock() = lose;
+    pub fn set_sensing_frame_loss_for_test(&self, lose: Option<SensingFrameLoss>) {
+        *self.sensing_frame_loss.lock() = lose;
     }
 
     /// Install (or clear) the fixtures-only ownership-mutex CONTENTION
@@ -31009,8 +31636,9 @@ impl MeshNode {
     ///
     /// The peer may not have heard the reply when this returns. Until
     /// `start()`, or the next `accept()`, a short-lived task repeats the
-    /// reply when the peer asks again, and sets every other datagram
-    /// aside for them (see `early_ingress`).
+    /// reply when the peer asks again. It sets every other datagram aside
+    /// for them, and so does this call with what peers send that are
+    /// connected already (see `early_ingress`).
     pub async fn accept(&self, peer_node_id: u64) -> Result<(SocketAddr, u64), AdapterError> {
         use std::sync::atomic::Ordering as AtOrd;
 
@@ -31083,11 +31711,11 @@ impl MeshNode {
         if self.shutdown.load(AtOrd::Acquire) {
             return Err(shut_down());
         }
-        let reading = early_ingress::EarlyIngress::read_by_caller(self);
+        let mut reading = early_ingress::EarlyIngress::read_by_caller(self);
         let (keys, handshake_hash, peer_endpoint, peer_flags) = tokio::select! {
             biased;
             _ = &mut shutdown_signal => return Err(shut_down()),
-            responded = self.handshake_responder(peer_node_id) => responded?,
+            responded = self.handshake_responder(peer_node_id, &mut reading) => responded?,
         };
 
         // The responder side of a handshake is the SAME lifecycle
@@ -32663,8 +33291,6 @@ impl MeshNode {
         let evaluators = self.sensing_evaluators.clone();
         #[cfg(any(test, feature = "fixtures"))]
         let commit_pause = self.sensing_commit_pause_hook.clone();
-        #[cfg(any(test, feature = "fixtures"))]
-        let update_loss = self.sensing_update_loss.clone();
         let table = self.sensing_interest_table.clone();
         #[cfg(feature = "redex")]
         let sensing_leader = self.sensing_leader.clone();
@@ -32820,13 +33446,6 @@ impl MeshNode {
                 if downstreams.is_empty() {
                     return;
                 }
-                #[cfg(any(test, feature = "fixtures"))]
-                {
-                    let lose = update_loss.lock().clone();
-                    if lose.is_some_and(|lose| lose(&signed)) {
-                        return;
-                    }
-                }
                 let Ok(bytes) = sensing::encode_attestations(&signed) else {
                     return;
                 };
@@ -32901,6 +33520,7 @@ impl MeshNode {
                     let mut leader_row = false;
                     let peer_downstreams: Vec<u64> = downstreams
                         .into_iter()
+                        .filter(|downstream| beat.is_for(*downstream))
                         .filter_map(|downstream| match downstream {
                             sensing::DownstreamId::Peer(node) => Some(node),
                             // SI-4 review P1 (self-provider watch):
@@ -32922,6 +33542,10 @@ impl MeshNode {
                             }
                         })
                         .collect();
+                    // An answer to a peer that is gone meanwhile.
+                    if peer_downstreams.is_empty() && !local && !leader_row {
+                        continue;
+                    }
                     // Phase 2a (NO lock): snapshot the OWNING
                     // registration together with its evaluator.
                     // `installed` clones the `Arc` out of the slot so
@@ -33111,6 +33735,8 @@ impl MeshNode {
             enable_sensing_coalescing: self.config.enable_sensing_coalescing,
             #[cfg(any(test, feature = "fixtures"))]
             sensing_dark_drop_observer: self.sensing_dark_drop_observer.clone(),
+            #[cfg(any(test, feature = "fixtures"))]
+            sensing_frame_loss: self.sensing_frame_loss.clone(),
             sensing_interest_ttl: self.config.sensing_interest_ttl,
             sensing_interest_table: self.sensing_interest_table.clone(),
             sensing_counters: self.sensing_counters.clone(),
@@ -34639,8 +35265,8 @@ impl MeshNode {
         let batched_ingress = self.config.batched_ingress;
 
         let ctx = self.dispatch_ctx();
-        // What arrived since the last `accept` or `connect`, older than
-        // anything still in the socket.
+        // What arrived before now and no `accept` or `connect` used, older
+        // than anything still in the socket.
         let mut early = self.early_ingress.close();
         // The RTC input, when this node is configured for it. A second
         // input, not a replacement: a node can carry UDP and RTC peers
@@ -35622,7 +36248,7 @@ impl MeshNode {
             //
             // An `accept`ed peer that did not hear the msg2 sends its msg1
             // again, and is told the same again.
-            if !Self::repeat_msg2(&parsed.payload, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
+            if !Self::repeat_msg2(&parsed, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
                 forward_to_direct_initiator(&ctx.pending_direct_initiators, source, parsed.payload);
             }
             return;
@@ -36108,7 +36734,7 @@ impl MeshNode {
         initiator_ephemeral.copy_from_slice(&parsed.payload[..32]);
         // Slice 8: another copy of a msg1 this node has answered. Say the
         // same msg2 again, before any Noise work.
-        if Self::repeat_msg2(&parsed.payload, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
+        if Self::repeat_msg2(parsed, &ctx.msg2_copies, &ctx.peers, &ctx.sink) {
             return;
         }
         let msg1_payload = match noise.read_message(&parsed.payload) {
@@ -36686,8 +37312,9 @@ impl MeshNode {
                 session_id: registered_session_id,
                 datagram: payload.clone(),
                 next_hop,
+                asked_from: None,
             },
-            std::time::Instant::now(),
+            tokio::time::Instant::now(),
         );
         let guard = PeerRegistrationGuard {
             peer_node_id,
@@ -36790,41 +37417,53 @@ impl MeshNode {
         });
     }
 
-    /// Say again the msg2 that answered `msg1`, if one was
-    /// sent lately and the session it belongs to is still installed. Sent
-    /// where the first one went, never to the copy's own source, which nothing
-    /// has authenticated. Returns whether one was held for a live session.
+    /// Say again the msg2 that answered `msg1`, if one is held and the
+    /// session it belongs to is still installed and has carried nothing from
+    /// the peer yet. Sent where the first one went, never to the copy's own
+    /// source, which nothing has authenticated. Returns whether `msg1` is a
+    /// copy of an answered one, and so needs nothing more, whether or not the
+    /// msg2 was due again.
     ///
     /// The ephemeral alone names the handshake: it is in the clear, so anyone
     /// who saw the msg1 can ask, and all they get is what replaying the whole
     /// msg1 would give them (see [`msg2_copies`]).
     fn repeat_msg2(
-        msg1: &[u8],
+        msg1: &ParsedPacket,
         copies: &msg2_copies::Msg2Copies,
         peers: &DashMap<u64, PeerInfo>,
         sink: &PeerSink,
     ) -> bool {
-        let Some(again) = msg1_ephemeral(msg1)
-            .and_then(|ephemeral| copies.take_resend(&ephemeral, std::time::Instant::now()))
-        else {
+        use msg2_copies::{Answer, SessionState};
+        let Some(ephemeral) = msg1_ephemeral(&msg1.payload) else {
             return false;
         };
-        let installed = peers
-            .get(&again.peer_node_id)
-            .is_some_and(|p| p.session.session_id() == again.session_id);
-        if !installed {
-            return false;
+        let session = |peer_node_id: u64, session_id: u64| match peers.get(&peer_node_id) {
+            Some(p) if p.session.session_id() == session_id => {
+                if p.session.rx_cipher().has_admitted_any() {
+                    SessionState::Confirmed
+                } else {
+                    SessionState::Unconfirmed
+                }
+            }
+            _ => SessionState::Gone,
+        };
+        let now = tokio::time::Instant::now();
+        match copies.asked_again(&ephemeral, msg1.source, now, session) {
+            Answer::NotHeld => false,
+            Answer::Nothing => true,
+            Answer::Again(datagram, next_hop) => {
+                // Shed rather than queue, like every reply an unauthenticated
+                // datagram can ask for.
+                if let Err(e) = sink.try_send(&datagram, next_hop) {
+                    tracing::debug!(
+                        %next_hop,
+                        reason = %e,
+                        "handshake: msg2 copy not sent, egress socket not ready"
+                    );
+                }
+                true
+            }
         }
-        // Shed rather than queue, like every reply an unauthenticated
-        // datagram can ask for.
-        if let Err(e) = sink.try_send(&again.datagram, again.next_hop) {
-            tracing::debug!(
-                peer_node_id = again.peer_node_id,
-                reason = %e,
-                "handshake: msg2 copy not sent, egress socket not ready"
-            );
-        }
-        true
     }
 
     /// Hold an unproven routed handshake and probe the session it would
@@ -37889,6 +38528,10 @@ impl MeshNode {
             }
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
+                #[cfg(any(test, feature = "fixtures"))]
+                if ctx.loses_sensing_frame(from_node, parsed.header.subprotocol_id, &payload) {
+                    continue;
+                }
                 Self::handle_sensing_interest_frame(&payload, from_node, ctx);
             }
             return;
@@ -37929,6 +38572,10 @@ impl MeshNode {
             };
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
+                #[cfg(any(test, feature = "fixtures"))]
+                if ctx.loses_sensing_frame(from_node, parsed.header.subprotocol_id, &payload) {
+                    continue;
+                }
                 let Ok(batch) = sensing::decode_attestations(&payload) else {
                     ctx.sensing_counters
                         .protocol_invalid
@@ -40563,6 +41210,7 @@ impl MeshNode {
                                         (cached.origin_incarnation, cached.seq) > prev
                                     });
                                     if slot.pending && newer && poll_now >= slot.next_due {
+                                        slot.last_sent.note(poll_now, bearing, false);
                                         slot.last_readiness = Some(cached.readiness());
                                         slot.last_delivered =
                                             Some((cached.origin_incarnation, cached.seq));
@@ -44225,8 +44873,10 @@ impl MeshNode {
     ) {
         use super::redex::{
             Inbound, SyncHeartbeat, SyncNack, SyncRangePart, SyncRangeRequest, SyncRequest,
-            SyncResponse, DISPATCH_SYNC_HEARTBEAT, DISPATCH_SYNC_NACK, DISPATCH_SYNC_RANGE_PART,
-            DISPATCH_SYNC_RANGE_REQUEST, DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE,
+            SyncResponse, SyncStatePart, SyncStateRequest, DISPATCH_SYNC_HEARTBEAT,
+            DISPATCH_SYNC_NACK, DISPATCH_SYNC_RANGE_PART, DISPATCH_SYNC_RANGE_REQUEST,
+            DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE, DISPATCH_SYNC_STATE_PART,
+            DISPATCH_SYNC_STATE_REQUEST,
         };
         if payload.len() < 3 {
             return;
@@ -44296,7 +44946,27 @@ impl MeshNode {
                 ),
                 Err(_) => return,
             },
-            // Reserved range `0x26..0x2F` lands here when a future
+            DISPATCH_SYNC_STATE_REQUEST => match SyncStateRequest::from_bytes(payload) {
+                Ok(msg) => (
+                    msg.channel_id,
+                    Inbound::SyncStateRequest {
+                        from: from_node,
+                        msg,
+                    },
+                ),
+                Err(_) => return,
+            },
+            DISPATCH_SYNC_STATE_PART => match SyncStatePart::from_bytes(payload) {
+                Ok(msg) => (
+                    msg.channel_id,
+                    Inbound::SyncStatePart {
+                        from: from_node,
+                        msg: Box::new(msg),
+                    },
+                ),
+                Err(_) => return,
+            },
+            // Reserved range `0x28..0x2F` lands here when a future
             // peer uses a code we haven't taught yet — silently
             // drop per the opaque-forwarding contract from
             // `SUBPROTOCOLS.md`.
@@ -45064,9 +45734,9 @@ impl MeshNode {
                             );
                             (outcome, table.aggregate(&key, now))
                         };
-                        if !matches!(outcome, sensing::RegisterOutcome::Registered(_)) {
+                        let sensing::RegisterOutcome::Registered(action) = outcome else {
                             continue;
-                        }
+                        };
                         // SI-4 re-review item 5: the Leader row's
                         // demand can move the branch aggregate —
                         // re-anchor the hop's continuity window
@@ -45094,16 +45764,14 @@ impl MeshNode {
                         // Anti-entropy on every admitted refresh,
                         // min-gap damped — the exact
                         // `register_sensing_interest` shape, so a
-                        // lost upstream frame is repaired by the
-                        // consumer's next ttl/2 refresh.
+                        // lost upstream frame is repaired when a
+                        // consumer asks again.
                         let Some(strictest) = aggregate else {
                             continue;
                         };
-                        if !sensing_upstream_damper_admits(
-                            &ctx.sensing_upstream_damper,
-                            provider,
-                            *key.interest.interest_digest.as_bytes(),
-                            sensing_effective_min_gap(ttl),
+                        let answered = registration.answered(provider);
+                        if !Self::sensing_registration_goes_on(
+                            ctx, &key, strictest, ttl, action, answered,
                         ) {
                             continue;
                         }
@@ -45560,6 +46228,8 @@ impl MeshNode {
         let ttl = soft_state_ttl.min(ctx.sensing_interest_ttl);
         let spec = admitted.spec();
         let key = sensing::ProviderInterestKey::new(spec.key(), target);
+        let peer = sensing::DownstreamId::Peer(from_node);
+        let (joined, asked_again);
         // Acquire the interest-table guard FIRST, then bind the admitted authority
         // to its currentness evidence and — for an org admission — perform the FINAL
         // currency comparison and the row mutation INSIDE ONE PUBLICATION FENCE
@@ -45594,10 +46264,13 @@ impl MeshNode {
         // reverse edge exists and this cannot deadlock.)
         let outcome = {
             let mut table = ctx.sensing_interest_table.lock();
+            let before = table.downstream_entry(&key, peer);
+            joined = before.is_none_or(|row| row.expires_at <= now);
+            asked_again = before.is_some_and(|row| row.is_asked_again(now));
             let register = |table: &mut sensing::InterestTable| {
                 table.register(
                     &key,
-                    sensing::DownstreamId::Peer(from_node),
+                    peer,
                     requested_sample_interval,
                     ttl,
                     admitted.proven_root(),
@@ -45676,28 +46349,46 @@ impl MeshNode {
                                 .fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    Self::feed_sensing_origin(
-                        ctx,
-                        &key,
-                        spec,
-                        sensing::DownstreamId::Peer(from_node),
-                        now,
-                    );
+                    Self::feed_sensing_origin(ctx, &key, spec, peer, now);
+                    // The stream may be running for others already, or the peer
+                    // lost what it was sent.
+                    if joined || asked_again {
+                        if let Some(emitter) = ctx.sensing_emitter.lock().as_mut() {
+                            emitter.answer(&key.interest.interest_digest, from_node, joined, now);
+                        }
+                    }
+                    ctx.sensing_emitter_notify.notify_one();
                     return;
                 }
                 if action == sensing::UpstreamAction::Deregister {
                     Self::send_sensing_deregister_upstream(ctx, &key);
                     return;
                 }
-                // SI-4a warm-start: ONLY a newly-created downstream row.
+                // SI-4a warm-start: a newly-created downstream row, always
+                // provisional. A row that asks again shortly after its first
+                // update lost it, and gets the latest one as it was sent.
+                let mut stream_id = sensing::SENSING_PROVISIONAL_STREAM;
                 let cached = {
                     let mut observations = ctx.sensing_observations.lock();
-                    let slot_key = (key.clone(), sensing::DownstreamId::Peer(from_node));
-                    if observations.slots.contains_key(&slot_key) {
-                        None
+                    let observations = &mut *observations;
+                    let slot_key = (key.clone(), peer);
+                    if let Some(slot) = observations.slots.get_mut(&slot_key) {
+                        let upstream = observations.upstream.get(&key);
+                        let live = upstream.is_some_and(|cell| cell.live_since(now).is_some());
+                        let latest = observations.latest.get(&key);
+                        latest.filter(|_| asked_again).and_then(|latest| {
+                            if slot.last_sent.again(now, requested_sample_interval, live)? {
+                                slot.last_readiness = Some(latest.readiness());
+                                slot.last_delivered = Some((latest.origin_incarnation, latest.seq));
+                                stream_id = sensing::SUBPROTOCOL_READINESS_ATTESTATION as u64;
+                            }
+                            Some(latest.clone())
+                        })
                     } else {
                         let cached = observations.latest.get(&key).cloned();
                         if let Some(cached) = &cached {
+                            let mut last_sent = sensing::LastSent::default();
+                            last_sent.note(now, false, true);
                             observations.slots.insert(
                                 slot_key,
                                 SensingDeliverySlot {
@@ -45705,12 +46396,14 @@ impl MeshNode {
                                     last_delivered: Some((cached.origin_incarnation, cached.seq)),
                                     next_due: now + requested_sample_interval,
                                     pending: false,
+                                    last_sent,
                                 },
                             );
                         }
                         cached
                     }
                 };
+                let answered = cached.is_some();
                 if let Some(cached) = cached {
                     if let Ok(bytes) = sensing::encode_attestation(&cached) {
                         spawn_sensing_frame_send(
@@ -45721,7 +46414,7 @@ impl MeshNode {
                             &ctx.partition_filter,
                             ctx.local_node_id,
                             from_node,
-                            sensing::SENSING_PROVISIONAL_STREAM,
+                            stream_id,
                             sensing::SUBPROTOCOL_READINESS_ATTESTATION,
                             bytes,
                         );
@@ -45733,12 +46426,8 @@ impl MeshNode {
                 ctx.sensing_observations
                     .lock()
                     .update_upstream_interval(&key, Some(strictest));
-                if !sensing_upstream_damper_admits(
-                    &ctx.sensing_upstream_damper,
-                    target,
-                    *key.interest.interest_digest.as_bytes(),
-                    sensing_effective_min_gap(ttl),
-                ) {
+                if !Self::sensing_registration_goes_on(ctx, &key, strictest, ttl, action, answered)
+                {
                     return;
                 }
                 let continuation = admitted.provider_continuation(target, strictest, ttl);
@@ -46565,10 +47254,13 @@ impl MeshNode {
                         last_delivered: None,
                         next_due: now,
                         pending: false,
+                        last_sent: sensing::LastSent::default(),
                     });
                 let edge = attestation.readiness().is_edge_after(slot.last_readiness);
                 let due = now >= slot.next_due;
                 if edge || due {
+                    let anew = attestation.readiness().is_anew_after(slot.last_readiness);
+                    slot.last_sent.note(now, bearing, anew);
                     slot.last_readiness = Some(attestation.readiness());
                     slot.last_delivered = Some((attestation.origin_incarnation, attestation.seq));
                     slot.next_due = now + interval;
@@ -47068,13 +47760,14 @@ impl MeshNode {
                             admitted.proven_root(),
                             now,
                         );
-                        if !matches!(outcome, sensing::RegisterOutcome::Registered(_)) {
+                        let sensing::RegisterOutcome::Registered(action) = outcome else {
                             // Unreachable: the preflight admitted this row under
                             // the same held guard.
                             tracing::error!("sensing: org leader row refused after preflight");
                             continue;
-                        }
-                        demands.push((branch.clone(), strictest, table.aggregate(&branch, now)));
+                        };
+                        let aggregate = table.aggregate(&branch, now);
+                        demands.push((branch, strictest, aggregate, action));
                     }
                     Ok(OrgIntakeCommit {
                         registration,
@@ -47153,16 +47846,13 @@ impl MeshNode {
                 now,
             );
         }
-        for (branch, strictest, aggregate) in &commit.demands {
+        for (branch, strictest, aggregate, action) in &commit.demands {
             ctx.sensing_observations
                 .lock()
                 .update_upstream_interval(branch, *aggregate);
-            if !sensing_upstream_damper_admits(
-                &ctx.sensing_upstream_damper,
-                branch.provider,
-                *branch.interest.interest_digest.as_bytes(),
-                sensing_effective_min_gap(ttl),
-            ) {
+            let answered = commit.registration.answered(branch.provider);
+            if !Self::sensing_registration_goes_on(ctx, branch, *strictest, ttl, *action, answered)
+            {
                 continue;
             }
             if let Some(seed) = &commit.seed {
@@ -47180,6 +47870,55 @@ impl MeshNode {
             branches: commit.registration.branches,
             admitted: commit.registration.admitted_branches,
         }
+    }
+
+    /// Whether this hop passes a registration it got for `key` on to the
+    /// provider. `action` is what the registration changed in the demand, and
+    /// `answered` whether the hop just sent the consumer what it has.
+    ///
+    /// Many consumers may ask for one lost update, and one request upstream gets
+    /// it for all of them. So a repeat that changes nothing waits until the last
+    /// one can have been answered. One that was answered here does not go on at
+    /// all while this hop hears the provider and what it sent last will outlive
+    /// the consumer's next renewal. Renewals go on as ever.
+    fn sensing_registration_goes_on(
+        ctx: &DispatchCtx,
+        key: &sensing::ProviderInterestKey,
+        strictest: Duration,
+        ttl: Duration,
+        action: sensing::UpstreamAction,
+        answered: bool,
+    ) -> bool {
+        let now = Instant::now();
+        let mut min_gap = sensing_effective_min_gap(ttl);
+        let mut heard = false;
+        if action == sensing::UpstreamAction::None {
+            let path = node_id_to_graph_id(key.provider);
+            if let Some(round_trip) = ctx.proximity_graph.direct_rtts.get(&path) {
+                let floor = sensing::DEFAULT_ATTESTATION_CADENCE_FLOOR;
+                min_gap = min_gap.max(round_trip.saturating_add(floor)).min(ttl / 2);
+            }
+            let observations = ctx.sensing_observations.lock();
+            let upstream = observations.upstream.get(key);
+            heard = answered && upstream.is_some_and(|cell| cell.live_since(now).is_some());
+        }
+        let send = SensingUpstreamSend {
+            at: now,
+            interval: strictest,
+            expires_at: now + ttl,
+        };
+        let next_renewal = now + ttl / 2;
+        sensing_upstream_damper_takes(
+            &ctx.sensing_upstream_damper,
+            key.provider,
+            *key.interest.interest_digest.as_bytes(),
+            send,
+            |sent| {
+                let outlives = sent.expires_at >= next_renewal + ttl / 4;
+                let settled = heard && outlives && sent.interval == strictest;
+                !settled && now.saturating_duration_since(sent.at) >= min_gap
+            },
+        )
     }
 
     /// Author and send the provider continuation for one org leader branch
@@ -47702,6 +48441,16 @@ impl MeshNode {
                 ctx.sensing_interest_ttl,
                 now_secs,
             );
+            // No consumer knows of this branch, so none would ask again.
+            if let Some(node) = ctx.self_weak.get().and_then(std::sync::Weak::upgrade) {
+                Self::await_first_answer(
+                    &node,
+                    SensingAskKey::LeaderBranch(branch.clone()),
+                    SensingPath::Provider(branch.provider),
+                    node.direct_round_trip(branch.provider),
+                    strictest,
+                );
+            }
         }
         let _ = now;
         if commit.changed {
@@ -61136,13 +61885,18 @@ impl MeshNode {
         let mut builder = PacketBuilder::new(&[0u8; 32], 0);
         let packet = builder.build_handshake(&msg1);
 
-        let _reading = early_ingress::EarlyIngress::read_by_caller(self);
+        let mut reading = early_ingress::EarlyIngress::read_by_caller(self);
         let mut attempt = 0;
         loop {
             attempt += 1;
             let answered = tokio::select! {
                 biased;
-                answered = self.try_handshake_initiator(peer_addr, &packet, &mut handshake) => answered,
+                answered = self.try_handshake_initiator(
+                    peer_addr,
+                    &packet,
+                    &mut handshake,
+                    &mut reading,
+                ) => answered,
                 never = self.resend_msg1(peer_addr, &packet) => match never {},
             };
             match answered {
@@ -61187,7 +61941,10 @@ impl MeshNode {
         peer_addr: PeerAddr,
         packet: &Bytes,
         handshake: &mut NoiseHandshake,
+        reading: &mut early_ingress::ReaderGuard,
     ) -> Result<Option<u8>, AdapterError> {
+        use early_ingress::Verdict;
+
         let timeout = self.config.handshake_timeout;
 
         // Tokio dispatches a UDP datagram to exactly one waiter, so
@@ -61292,7 +62049,6 @@ impl MeshNode {
                 inbox: Arc::clone(&inbox),
             };
 
-            let socket_arc = self.socket.socket_arc();
             if let Err(e) = self.sink.send(packet, peer_addr).await {
                 return Err(AdapterError::Connection(format!("send failed: {}", e)));
             }
@@ -61313,44 +62069,28 @@ impl MeshNode {
                                 ))
                             }
                         },
-                        read = self.early_ingress.recv_from(&socket_arc, &mut recv_buf) => {
-                            let (data, source) = read.map_err(|e| {
-                                AdapterError::Connection(format!("recv failed: {}", e))
-                            })?;
-                            // Receive boundary: the socket tuple becomes
-                            // the peer endpoint here.
-                            let source = PeerAddr::Udp(source);
-
-                            let Some(p) = ParsedPacket::parse(data, source) else {
-                                continue;
-                            };
-                            if !p.header.flags.is_handshake() {
-                                continue;
+                        read = reading.next_handshake(&mut recv_buf, |candidate| {
+                            let p = candidate.packet;
+                            if p.source == peer_addr {
+                                return Verdict::Use(p.payload.clone());
                             }
-                            // A peer accepted earlier that did not hear
-                            // the answer.
-                            if Self::repeat_msg2(
-                                &p.payload,
-                                &self.msg2_copies,
-                                &self.peers,
-                                &self.sink,
-                            ) {
-                                continue;
+                            // Someone else's handshake. Hand it over
+                            // rather than drop it: this is the only
+                            // copy, and so is every retransmit we
+                            // would swallow next.
+                            let forwarded = forward_to_direct_initiator(
+                                &self.pending_direct_initiators,
+                                p.source,
+                                p.payload.clone(),
+                            );
+                            if forwarded {
+                                Verdict::Drop
+                            } else {
+                                Verdict::Leave
                             }
-                            if source != peer_addr {
-                                // Someone else's handshake reply. Hand
-                                // it over rather than drop it: this is
-                                // the only copy, and so is every
-                                // retransmit we would swallow next.
-                                forward_to_direct_initiator(
-                                    &self.pending_direct_initiators,
-                                    source,
-                                    p.payload,
-                                );
-                                continue;
-                            }
-                            p.payload
-                        }
+                        }) => read.map_err(|e| {
+                            AdapterError::Connection(format!("recv failed: {}", e))
+                        })?,
                     };
 
                     // A handshake-flagged datagram that does not
@@ -61404,6 +62144,7 @@ impl MeshNode {
     async fn handshake_responder(
         &self,
         peer_node_id: u64,
+        reading: &mut early_ingress::ReaderGuard,
     ) -> Result<(SessionKeys, [u8; 32], PeerAddr, Option<u8>), AdapterError> {
         // Rejection state for the WHOLE accept, not for one attempt.
         // The case that matters is a genuine key mismatch whose `msg1`
@@ -61421,6 +62162,7 @@ impl MeshNode {
             match self
                 .try_handshake_responder(
                     peer_node_id,
+                    reading,
                     &mut last_decrypt_reject,
                     &mut last_paced_source,
                 )
@@ -61516,11 +62258,13 @@ impl MeshNode {
     async fn try_handshake_responder(
         &self,
         peer_node_id: u64,
+        reading: &mut early_ingress::ReaderGuard,
         last_decrypt_reject: &mut Option<String>,
         last_paced_source: &mut Option<PeerAddr>,
     ) -> Result<(SessionKeys, [u8; 32], PeerAddr, Option<u8>), AdapterError> {
+        use early_ingress::Verdict;
+
         let timeout = self.config.handshake_timeout;
-        let socket_arc = self.socket.socket_arc();
 
         // Direct responder: mirror the initiator's `routing_id`-based
         // prologue so direct and routed share one convention.
@@ -61563,24 +62307,11 @@ impl MeshNode {
         // INSIDE the wait (see the doc above): a datagram that isn't
         // this pairing's `msg1` costs one loop iteration, not one
         // attempt.
-        let waited = tokio::time::timeout(timeout, async {
-            loop {
-                let (data, source) = self
-                    .early_ingress
-                    .recv_from(&socket_arc, &mut recv_buf)
-                    .await
-                    .map_err(|e| AdapterError::Connection(format!("recv failed: {}", e)))?;
-
-                // Receive boundary: the socket tuple becomes the peer
-                // endpoint here.
-                let source = PeerAddr::Udp(source);
-
-                let Some(p) = ParsedPacket::parse(data, source) else {
-                    continue;
-                };
-                if !p.header.flags.is_handshake() {
-                    continue;
-                }
+        let waited = tokio::time::timeout(
+            timeout,
+            reading.next_handshake(&mut recv_buf, |candidate| {
+                let p = candidate.packet;
+                let source = p.source;
 
                 // Someone else's `msg2` can land here: pre-`start()`
                 // a sibling `connect()` polls this same socket, and
@@ -61596,12 +62327,7 @@ impl MeshNode {
                     source,
                     p.payload.clone(),
                 ) {
-                    continue;
-                }
-
-                // A peer accepted earlier that did not hear the answer.
-                if Self::repeat_msg2(&p.payload, &self.msg2_copies, &self.peers, &self.sink) {
-                    continue;
+                    return Verdict::Drop;
                 }
 
                 // Pace BEFORE the Noise read: the point is to bound
@@ -61619,7 +62345,13 @@ impl MeshNode {
                         %source,
                         "handshake responder: dropping packet from rate-limited source"
                     );
-                    continue;
+                    return Verdict::Drop;
+                }
+
+                // The peer has dialed anew since. After the pacer, which
+                // bounds how often this is looked up.
+                if candidate.is_outdated() {
+                    return Verdict::Drop;
                 }
 
                 let msg1_payload = match handshake.read_message(&p.payload) {
@@ -61633,21 +62365,23 @@ impl MeshNode {
                             error = %e,
                             "skipping handshake datagram that is not this pairing's msg1"
                         );
-                        continue;
+                        return Verdict::Leave;
                     }
                 };
 
-                return Ok::<_, AdapterError>((
+                Verdict::Use((
                     source,
                     super::handshake_payload::decode_flags(&msg1_payload),
                     msg1_ephemeral(&p.payload),
-                ));
-            }
-        })
+                ))
+            }),
+        )
         .await;
 
         let (source, peer_flags, ephemeral) = match waited {
-            Ok(inner) => inner?,
+            Ok(inner) => {
+                inner.map_err(|e| AdapterError::Connection(format!("recv failed: {}", e)))?
+            }
             Err(_) => {
                 // A decrypt failure outranks a paced drop: it is the
                 // one that names a misconfiguration.
@@ -61698,8 +62432,9 @@ impl MeshNode {
                     session_id: keys.session_id,
                     datagram: packet,
                     next_hop: source,
+                    asked_from: Some(source),
                 },
-                std::time::Instant::now(),
+                tokio::time::Instant::now(),
             );
         }
 
@@ -69641,8 +70376,12 @@ mod routed_replacement_tests {
         let first = heard(&home).await.expect("the msg2");
         let session = session_of(&node, PEER).expect("installed");
 
+        // No initiator asks again this soon. The wait in `heard` is longer.
+        deliver(&home);
+        assert!(heard(&home).await.is_none(), "too soon for another one");
         deliver(&home);
         assert_eq!(heard(&home).await.as_ref(), Some(&first), "the same msg2");
+        assert!(heard(&home).await.is_none());
         deliver(&elsewhere);
         assert_eq!(
             heard(&home).await.as_ref(),

@@ -91,9 +91,9 @@ if err != nil {
 defer migration.Close()
 fmt.Println(migration.Phase())
 if err := migration.WaitWithTimeout(30 * time.Second); err != nil {
-    // Timed out (which aborts the orchestrator's record) or failed. A stall
-    // after cutover cannot be rolled back, so the daemon may already run on
-    // the target: find where it lives before you retry.
+    // Timed out (which aborts the orchestrator's record) or failed. After the
+    // cutover a timeout does not roll the move back, so the daemon may already
+    // run on the target: find where it lives before you retry.
     return err
 }
 ```
@@ -136,6 +136,29 @@ too busy for its events to fit in 64 MiB during the move needs a larger
 Set `chunk_dir` on a target also if it only takes small daemons. It then records there
 which snapshots it has restored, and after a restart does not take one of the last ten
 minutes again.
+
+#### If the target crashes during the cutover
+
+At the cutover the source stops the daemon, and the target goes live a moment later.
+Until the target has said so, the source keeps the stopped daemon in memory, as a frozen
+copy. If the target restarts and says that it does not have the daemon, the copy goes on
+at the source by itself. It has every event up to the cutover. The migration fails, and
+you can start it again.
+
+A target that is silent may still have the daemon live, so the source does not start its
+copy then. The migration ends with `OutcomeUnknown`. `frozen_daemons()` on the source
+lists such copies, and `bring_back(origin_hash)` has one go on. Call it only if the target
+is down and stays down, as it can otherwise start a second copy. A copy that nobody brings
+back is dropped after an hour, or when the source's runtime is shut down.
+
+What the target accepted after it went live is not in the frozen copy. It is lost if the
+target crashes, as with any other daemon on a node that crashes.
+
+TypeScript has `frozenDaemons()` and `bringBack(originHash)`, Python `frozen_daemons()` and
+`bring_back(origin_hash)`, and Go `FrozenDaemons()` and `BringBack(originHash)`. The source,
+the target and the orchestrator all need a version later than 0.50. The full
+table of what a crash of each node does is in
+[COMPUTE.md](https://github.com/ai-2070/net/blob/master/net/crates/net/docs/COMPUTE.md#if-a-node-crashes-in-the-handover).
 
 An operator can also abort a migration in flight: `AdminEvent::KillMigration`
 is the Deck-side proposal that cancels one by id (`IceCommands.killMigration` in

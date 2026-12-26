@@ -258,16 +258,63 @@ A new announcement or a restart travels at once too. Its first update voids what
 a consumer holds from that provider, so the consumer takes it without waiting for
 its interval, and the provider sends every live stream's update together.
 
-Those updates fill several datagrams, and one of them may be lost. The consumer
-then holds nothing for the streams in it. For its retained demand it notices:
-once no first update has arrived for one measured round trip (at least the
-cadence floor), it registers again for each stream still missing, and again
-after twice as long each time. For three updates after a new announcement the
-provider answers such a registration with an extra update, at the cadence floor
-at most. When nothing is lost nothing is asked for. An older provider takes the
-repeat as an ordinary refresh, and the stream is back with its next scheduled
-update. A stream watched through an organization leader, or by a caller that
-keeps its own leases, also waits for that update.
+### Lost updates
+
+Registrations and updates are single unacknowledged datagrams. A consumer
+notices two losses that would leave it without readiness, and registers again:
+
+- **The first answer.** Either the first registration or the first update was
+  lost. The wait is the measured round trip plus the cadence floor, which a
+  provider may let pass before it answers. It is never below 100 ms, the least
+  gap between two registrations for one stream. A provider that took longer to
+  answer before gets that long.
+- **An update of a new announcement.** The updates fill several datagrams. The
+  first to arrive voids what the consumer holds from that provider, so it holds
+  nothing for the streams in one that was lost. They count as lost once no other
+  has arrived for one measured round trip (at least the cadence floor).
+
+It asks for each stream still missing, waits twice as long after each time, and
+stops after a second. Then the ordinary resend below takes over, or the next
+scheduled update has arrived. When nothing is lost nothing is asked for. Without
+a measured round trip the wait is half the requested interval.
+
+The provider answers such a registration with an extra update, at the cadence
+floor at most and only to the peers that asked. It does so for three updates
+after the peer first registered, after the stream began and after a new
+announcement, and only when the registration comes sooner than a renewal would.
+A peer that joins a stream which already runs for others gets such an update too,
+instead of waiting for the next scheduled one. An older provider takes the repeat
+as an ordinary refresh, and the stream is back with its next scheduled update.
+
+This covers retained demand, coalesced watches and every lease of
+`MeshNode::acquire_sensing_interest_lease`. The latter two have no ordinary
+resend: their first registration is repeated until half its lifetime has passed,
+less and less often. A lease is renewed by its caller. One that was released or
+has lapsed is not repeated. `register_sensing_interest` holds no lease: what it
+registers is only sent again when the caller does so.
+
+**Through a relay or an organization leader** it is still the consumer that
+notices a loss, wherever it happened, and asks the next hop:
+
+- A hop that hears the provider answers from what it has. It sends its latest
+  update once more, as it had sent it: a live one stays live, a cached one stays
+  cached. The provider is not asked.
+- A hop that does not hear it passes the request on. The next one goes on no
+  sooner than the provider can have answered the last, so many consumers that
+  miss one update cost one request.
+- An update that others were sent with is missed one round trip to the next hop
+  after the last of them arrived.
+- The first answer comes from the provider, so its wait covers the whole path:
+  the round trip of the consumer's own session with the provider, or the time an
+  earlier first answer took over the same path. For a leader it is at most twice
+  the round trip to the leader plus the one to the farthest provider the consumer
+  sees. When none of these is known the wait is half the requested interval, and
+  the first subscription over such a path is only repaired after that.
+- A leader that opens a branch by itself, because a provider left or a better one
+  came, sees to the first answer itself. No consumer knows of that branch.
+
+An interest that wants several providers (`Coalesced::Top(k)`) counts as answered
+with the first of them. An older relay or leader takes a repeat as a refresh.
 
 The state edge is a **wake, never a value**. A woken beat carries
 whatever the evaluator reads at beat time, so publish the new state
@@ -377,13 +424,15 @@ cannot author this audience under makes a refresh refuse rather than
 downgrade.
 
 A registration is a single unacknowledged datagram, so a lost one is sent
-again without waiting for that renewal. If no live update has arrived 1 s
-after a registration, the worker repeats it, then waits 2 s, 4 s and so on
+again without waiting for that renewal. The first ones are repeated as the path
+allows (see "Lost updates"). If no live update has arrived 1 s
+after a registration, the worker repeats it every second, three times, then
+waits 2 s, 4 s and so on
 up to `ttl/2`. Once updates arrive, only the ordinary renewal is left. A new
 session with a provider starts this over: the provider may have restarted
 and forgotten every registration, and what it sent before does not count
 as an answer. This
-covers retained demand; a caller that keeps its own leases resends them
+covers retained demand; a caller that keeps its own leases renews them
 itself.
 
 A retention takes THREE facts from one acquisition transaction: the

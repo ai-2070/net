@@ -67,8 +67,9 @@ pub struct TasksAdapter {
     /// the constructor returns. `ingest_typed` then
     /// load-and-CAS-commits against the same atomic.
     app_seq: Arc<AtomicU64>,
-    /// What keeps a persistent store's log from growing for good.
-    checkpoints: Option<Arc<Checkpointer<TasksState>>>,
+    /// What keeps a persistent store's log from growing for good, and lets
+    /// replication reach the store.
+    checkpoints: Arc<Checkpointer<TasksState>>,
 }
 
 impl TasksAdapter {
@@ -269,9 +270,7 @@ impl TasksAdapter {
 
     /// Close the adapter. See [`CortexAdapter::close`].
     pub fn close(&self) -> Result<(), CortexAdapterError> {
-        if let Some(checkpoints) = &self.checkpoints {
-            checkpoints.stop();
-        }
+        self.checkpoints.stop();
         self.inner.close()
     }
 
@@ -446,8 +445,8 @@ impl TasksAdapter {
 
     /// Take a checkpoint now.
     #[cfg(all(test, feature = "redex-disk"))]
-    pub(in super::super) fn checkpoint_now(&self) -> Result<bool, CortexAdapterError> {
-        self.checkpoints.as_ref().expect("persistent").take()
+    pub(crate) fn checkpoint_now(&self) -> Result<bool, CortexAdapterError> {
+        self.checkpoints.take()
     }
 
     /// Build the `EventEnvelope` + ingest. Keeps postcard serialization

@@ -1063,6 +1063,12 @@ func TestSnapshot_InChunks(t *testing.T) {
 	if err := rt.SetMigrationLimits(MigrationLimits{}); err == nil {
 		t.Error("limits were accepted after they had been announced")
 	}
+	if frozen, err := rt.FrozenDaemons(); err != nil || len(frozen) != 0 {
+		t.Errorf("FrozenDaemons = %v, %v", frozen, err)
+	}
+	if back, err := rt.BringBack(0xDEAD); err == nil || back {
+		t.Errorf("BringBack of an unknown daemon = %v, %v", back, err)
+	}
 
 	id := newTestIdentity(t)
 	defer id.Close()

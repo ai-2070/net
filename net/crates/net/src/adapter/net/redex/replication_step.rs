@@ -33,9 +33,7 @@
 
 use std::time::Instant;
 
-use super::replication::{
-    ChannelId, ReplicaRole, SyncHeartbeat, SyncRequest, SYNC_FEATURE_QUIET, SYNC_FEATURE_RANGES,
-};
+use super::replication::{ChannelId, ReplicaRole, SyncHeartbeat, SyncRequest, SYNC_FEATURES};
 
 /// Default `chunk_max` carried on every replica-issued
 /// [`SyncRequest`] — 256 KiB. Sized so a healthy replica stays
@@ -209,7 +207,7 @@ pub fn tick(inputs: TickInputs<'_>) -> StepOutcome {
         tail_seq: inputs.tail_seq,
         role: inputs.current_role,
         wall_clock_ms: inputs.wall_clock_ms,
-        features: SYNC_FEATURE_RANGES | SYNC_FEATURE_QUIET,
+        features: SYNC_FEATURES,
     };
     outcome.outbound.extend(
         heartbeat_targets(inputs.replica_set, inputs.self_node_id)

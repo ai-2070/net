@@ -45,9 +45,11 @@ mod replication_range;
 mod replication_router;
 mod replication_runtime;
 mod replication_state;
+mod replication_state_transfer;
 mod replication_step;
 mod retention;
 mod segment;
+mod store_state;
 mod typed;
 mod write_token;
 
@@ -66,13 +68,15 @@ pub use manager::{Redex, ReplicationChannelStatus};
 pub use ordered::OrderedAppender;
 pub use replication::{
     ChannelId, ReplicaRole, SyncEvent, SyncHeartbeat, SyncNack, SyncNackError, SyncRangePart,
-    SyncRangeRequest, SyncRequest, SyncResponse, WireError as ReplicationWireError,
-    DISPATCH_REPLICA_SYNC_RESERVED_END, DISPATCH_SYNC_HEARTBEAT, DISPATCH_SYNC_NACK,
-    DISPATCH_SYNC_RANGE_PART, DISPATCH_SYNC_RANGE_REQUEST, DISPATCH_SYNC_REQUEST,
-    DISPATCH_SYNC_RESPONSE, QUIET_HEARTBEAT_FACTOR, SUBPROTOCOL_REDEX, SYNC_FEATURE_QUIET,
-    SYNC_FEATURE_RANGES, SYNC_FLAG_QUIET, SYNC_HEARTBEAT_SIZE, SYNC_NACK_DETAIL_MAX,
-    SYNC_RANGE_PART_MAX_BYTES, SYNC_RANGE_REQUEST_SIZE, SYNC_REQUEST_SIZE,
-    SYNC_REQUEST_SIZE_V2_CLASS, SYNC_REQUEST_SIZE_V3_DIGEST,
+    SyncRangeRequest, SyncRequest, SyncResponse, SyncStatePart, SyncStateRequest,
+    WireError as ReplicationWireError, DISPATCH_REPLICA_SYNC_RESERVED_END, DISPATCH_SYNC_HEARTBEAT,
+    DISPATCH_SYNC_NACK, DISPATCH_SYNC_RANGE_PART, DISPATCH_SYNC_RANGE_REQUEST,
+    DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE, DISPATCH_SYNC_STATE_PART,
+    DISPATCH_SYNC_STATE_REQUEST, QUIET_HEARTBEAT_FACTOR, SUBPROTOCOL_REDEX, SYNC_FEATURE_QUIET,
+    SYNC_FEATURE_RANGES, SYNC_FEATURE_STATE, SYNC_FLAG_QUIET, SYNC_HEARTBEAT_SIZE,
+    SYNC_NACK_DETAIL_MAX, SYNC_RANGE_PART_MAX_BYTES, SYNC_RANGE_REQUEST_SIZE, SYNC_REQUEST_SIZE,
+    SYNC_REQUEST_SIZE_V2_CLASS, SYNC_REQUEST_SIZE_V3_DIGEST, SYNC_STATE_PART_MAX_BYTES,
+    SYNC_STATE_REQUEST_SIZE,
 };
 pub use replication_budget::{BandwidthBudget, BACKGROUND_STARVE_WINDOW_DEFAULT};
 pub use replication_catchup::{
@@ -106,5 +110,7 @@ pub use replication_state::{StateTransition, StateTransitionError, TransitionSig
 pub use replication_step::{
     election_outcome, tick, OutboundMessage, PendingTransition, StepOutcome, TickInputs,
 };
+#[cfg(feature = "cortex")]
+pub(crate) use store_state::{CutState, CutStateRef, PreparedState, TypedStore};
 pub use typed::TypedRedexFile;
 pub use write_token::{WriteToken, WriteTokenParseError};

@@ -10,12 +10,15 @@ use std::time::Duration;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
+use crate::adapter::net::compute::handover::{HandoverClaim, HandoverStatus, Status};
 use crate::adapter::net::compute::large_log::{read_entry, FinalLog};
 use crate::adapter::net::compute::large_moves::{
     Expected, FetchOrder, Move, KEEP_FOR_RETRY, PROGRESS_INTERVAL,
 };
 use crate::adapter::net::compute::large_snapshot::{ChunkList, ChunkReader, RefKind};
-use crate::adapter::net::compute::migration_source::{TakenSnapshot, HANDED_OVER_TTL};
+use crate::adapter::net::compute::migration_source::{
+    Back, Keep, Resumed, TakenSnapshot, HANDED_OVER_TTL,
+};
 use crate::adapter::net::compute::migration_target::{
     PartOutcome, RestoreContext, RestoredCopy, SnapshotId,
 };
@@ -415,6 +418,9 @@ pub struct MigrationSubprotocolHandler {
     /// `TakeSnapshot` is allowed to snapshot a local daemon. See
     /// [`MigrationOrchestratorPolicy`].
     orchestrator_policy: MigrationOrchestratorPolicy,
+    /// Test-only: act as a target of a version without `HandoverStatus`.
+    #[cfg(test)]
+    pub(crate) older: std::sync::atomic::AtomicBool,
 }
 
 /// Have the target of a migration join the channels of these subscriptions.
@@ -443,23 +449,6 @@ fn ask_to_join(
 /// How long a restored copy waits for the next message of its migration. Far
 /// past any orchestrator that is still sending one.
 const ORPHAN_AGE: Duration = Duration::from_secs(60 * 60);
-
-/// What a snapshot to be fetched is. The hash of its list stands for all of it,
-/// and not only for the state.
-fn large_id(snapshot: &SnapshotRef) -> SnapshotId {
-    SnapshotId {
-        digest: snapshot.list_hash,
-        signed_at_us: Some(snapshot.signed_at_us),
-    }
-}
-
-/// What a snapshot in messages is, by its proof.
-fn proven_id(proof: &SnapshotProof) -> SnapshotId {
-    SnapshotId {
-        digest: proof.digest,
-        signed_at_us: proof.date.as_ref().map(|date| date.signed_at_us),
-    }
-}
 
 /// The answer to a snapshot that this node does not take.
 fn refused<T>(why: &str) -> Result<T, crate::adapter::net::compute::MigrationFailureReason> {
@@ -549,6 +538,8 @@ impl MigrationSubprotocolHandler {
             readiness_callback: hooks.readiness,
             failure_callback: hooks.failure,
             orchestrator_policy: hooks.orchestrator_policy,
+            #[cfg(test)]
+            older: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1060,6 +1051,7 @@ impl MigrationSubprotocolHandler {
                 replays,
                 joins,
                 event_parts,
+                reports,
             } => {
                 // Peer-auth gate: target→orchestrator. The source hands its
                 // daemon over on this, so a forged one could leave the daemon
@@ -1082,6 +1074,7 @@ impl MigrationSubprotocolHandler {
                 let replays = Replays {
                     events: replays,
                     event_parts,
+                    reports,
                 };
                 self.orchestrator
                     .set_target_abilities(daemon_origin, replays, joins);
@@ -1112,10 +1105,12 @@ impl MigrationSubprotocolHandler {
                 replays,
                 joins,
                 event_parts,
+                reports,
             } => {
                 let replays = Replays {
                     events: replays,
                     event_parts,
+                    reports,
                 };
                 // Peer-auth gate: orchestrator→source. It ends this node's
                 // copy of the daemon, and says where its events go.
@@ -1173,6 +1168,7 @@ impl MigrationSubprotocolHandler {
             MigrationMessage::CleanupComplete {
                 daemon_origin,
                 final_through,
+                held,
             } => {
                 // Peer-auth gate. CleanupComplete is source→
                 // orchestrator. Without binding, a forged
@@ -1190,9 +1186,11 @@ impl MigrationSubprotocolHandler {
                 }
                 // Source reports its cleanup done. The orchestrator now
                 // tells the target to activate.
-                let activate = self
-                    .orchestrator
-                    .on_cleanup_complete_through(daemon_origin, final_through)?;
+                let activate = self.orchestrator.on_cleanup_complete_through(
+                    daemon_origin,
+                    final_through,
+                    held,
+                )?;
                 // Route the ActivateTarget to whichever node is the target.
                 let target = self
                     .orchestrator
@@ -1207,6 +1205,7 @@ impl MigrationSubprotocolHandler {
             MigrationMessage::ActivateTarget {
                 daemon_origin,
                 final_through,
+                held,
             } => {
                 // Peer-auth gate. ActivateTarget is orchestrator→
                 // target. Without binding, any peer with subprotocol
@@ -1223,6 +1222,9 @@ impl MigrationSubprotocolHandler {
                             expected,
                         });
                     }
+                }
+                if let Some(held) = held {
+                    self.target_handler.note_held_copy(daemon_origin, held);
                 }
                 // The source's final events travel S → T on their own
                 // session and can lose the race against S → O → T. Going
@@ -1244,7 +1246,7 @@ impl MigrationSubprotocolHandler {
                         return Ok(outbound);
                     }
                 }
-                self.activate_and_ack(daemon_origin, from_node, &mut outbound)?;
+                self.activate_and_ack(daemon_origin, &mut outbound)?;
             }
 
             MigrationMessage::ActivateAck {
@@ -1255,6 +1257,19 @@ impl MigrationSubprotocolHandler {
                 // sees as success.
                 let target = self.orchestrator.target_node(daemon_origin);
                 require_peer(daemon_origin, from_node, target)?;
+                // The source may not reach the target, and would keep its
+                // frozen copy for nothing.
+                let held = self.orchestrator.held_copy(daemon_origin);
+                let source = self.orchestrator.source_node(daemon_origin);
+                if let Some((held, source)) = held.zip(source) {
+                    if source == self.local_node_id {
+                        let handovers = self.source_handler.handovers();
+                        handovers.release(daemon_origin, Some(held.handover));
+                    } else if from_node != self.local_node_id {
+                        let live = (source, daemon_origin, held.handover, HandoverStatus::Live);
+                        outbound.extend(self.tell(live));
+                    }
+                }
                 // Target acknowledged — migration terminus on the
                 // orchestrator.
                 self.orchestrator
@@ -1287,6 +1302,21 @@ impl MigrationSubprotocolHandler {
                         from: from_node,
                         expected: recorded.iter().find_map(|p| *p).unwrap_or(0),
                     });
+                }
+                // The source has stopped the daemon and keeps it frozen. What
+                // the target says then does not end the migration: the source
+                // hears from the target what has become of the daemon, and
+                // tells this node.
+                if self.orchestrator.held_copy(daemon_origin).is_some()
+                    && self.orchestrator.source_node(daemon_origin) != Some(from_node)
+                {
+                    tracing::debug!(
+                        origin = format!("{daemon_origin:#x}"),
+                        from = format!("{from_node:#x}"),
+                        %reason,
+                        "failure after the handover; waiting for the source",
+                    );
+                    return Ok(outbound);
                 }
                 // The orchestrator's own participants, read before the
                 // abort below clears its record. A failure one remote
@@ -1453,9 +1483,8 @@ impl MigrationSubprotocolHandler {
                 let entry = MoveEntry::Subscription(change);
                 target.replay_from(daemon_origin, position, vec![entry])?;
                 // It may be what an earlier ActivateTarget waited for.
-                let dest = target.orchestrator_node(daemon_origin).unwrap_or(from_node);
                 if target.take_ready_activation(daemon_origin) {
-                    self.activate_and_ack(daemon_origin, dest, &mut outbound)?;
+                    self.activate_and_ack(daemon_origin, &mut outbound)?;
                 }
             }
 
@@ -1506,9 +1535,263 @@ impl MigrationSubprotocolHandler {
                     }
                 }
             }
+
+            MigrationMessage::HandoverStatus {
+                daemon_origin,
+                handover,
+                status,
+            } => {
+                self.on_handover_status(daemon_origin, handover, status, from_node, &mut outbound)?;
+            }
         }
 
         Ok(outbound)
+    }
+
+    /// The message that tells another node about a handover.
+    fn tell(
+        &self,
+        (dest_node, daemon_origin, handover, status): Status,
+    ) -> Option<OutboundMigrationMessage> {
+        let message = MigrationMessage::HandoverStatus {
+            daemon_origin,
+            handover,
+            status,
+        };
+        let payload = wire::encode(&message)
+            .inspect_err(|e| tracing::warn!(error = %e, "migration message not sent"))
+            .ok()?;
+        Some(OutboundMigrationMessage { dest_node, payload })
+    }
+
+    /// Whether the runtime on this node has started, and has not been shut down.
+    fn is_ready(&self) -> bool {
+        self.readiness_callback.as_ref().is_none_or(|ready| ready())
+    }
+
+    /// The other node of a handover asks or tells what has become of the daemon.
+    fn on_handover_status(
+        &self,
+        daemon_origin: u64,
+        handover: u64,
+        status: HandoverStatus,
+        from_node: u64,
+        outbound: &mut Vec<OutboundMigrationMessage>,
+    ) -> Result<(), MigrationError> {
+        let source = &self.source_handler;
+        let handovers = source.handovers();
+        let mut answer = |status| {
+            outbound.extend(self.tell((from_node, daemon_origin, handover, status)));
+        };
+        match status {
+            // From the source, to this node as the target.
+            HandoverStatus::Held(claim) => {
+                let status =
+                    self.on_held(daemon_origin, handover, claim.as_deref(), from_node, false)?;
+                status.into_iter().for_each(answer);
+            }
+            HandoverStatus::Recall(claim) => {
+                let status =
+                    self.on_held(daemon_origin, handover, claim.as_deref(), from_node, true)?;
+                status.into_iter().for_each(answer);
+            }
+            HandoverStatus::TakenBack => {
+                let target = &self.target_handler;
+                let arrived = handovers.settled(daemon_origin, handover, from_node);
+                if arrived.is_some() {
+                    if let Some(callback) = &self.pre_cleanup_callback {
+                        callback(daemon_origin);
+                    }
+                    if source.give_up_live_copy(daemon_origin, from_node) {
+                        tracing::error!(
+                            origin = format!("{daemon_origin:#x}"),
+                            source_node = format!("{from_node:#x}"),
+                            "this node's daemon has been stopped: its last source has brought its \
+                             own copy back. What it did here since it moved is only in the copy \
+                             that stays frozen here for an hour",
+                        );
+                    }
+                } else if target.source_node(daemon_origin) == Some(from_node) {
+                    self.drop_waiting_copy(daemon_origin);
+                }
+                answer(HandoverStatus::GivenBack);
+            }
+            HandoverStatus::Settled => {
+                if handovers.settled(daemon_origin, handover, from_node) == Some(true) {
+                    outbound.extend(self.acknowledge(daemon_origin)?);
+                }
+            }
+
+            // From the target or the orchestrator, to this node as the source.
+            HandoverStatus::Live => {
+                if handovers.was_taken_back(daemon_origin, handover) {
+                    answer(HandoverStatus::TakenBack);
+                } else {
+                    // Also if this node knows nothing of it: then it has no copy.
+                    handovers.release(daemon_origin, Some(handover));
+                    answer(HandoverStatus::Settled);
+                }
+            }
+            HandoverStatus::Waiting { .. }
+            | HandoverStatus::NotHere
+            | HandoverStatus::GivenBack => {
+                handovers.target_stopped(daemon_origin, handover, from_node);
+                if !self.is_ready() {
+                    return Ok(());
+                }
+                let resumed = source.target_answered(daemon_origin, handover, from_node, &status);
+                if let Some(resumed) = resumed {
+                    let why = "the target does not have the daemon, which was not known to be \
+                               live there. It goes on at its source, as it was at the handover";
+                    outbound.extend(self.on_resumed(daemon_origin, resumed, why));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Target side: what has become of a daemon whose source keeps a frozen
+    /// copy. With `recall`, a copy here that is not live goes.
+    ///
+    /// `NotHere` and `GivenBack` let the source go on with the daemon. So this
+    /// node says that only once it is certain that it will not go live here any
+    /// more. It says nothing if it cannot be.
+    fn on_held(
+        &self,
+        daemon_origin: u64,
+        handover: u64,
+        claim: Option<&HandoverClaim>,
+        from_node: u64,
+        recall: bool,
+    ) -> Result<Option<HandoverStatus>, MigrationError> {
+        // A runtime that is still starting may be about to have it.
+        if !self.is_ready() {
+            return Ok(None);
+        }
+        let target = &self.target_handler;
+        let handovers = self.source_handler.handovers();
+        if handovers.has_arrived(daemon_origin, handover, from_node) {
+            return Ok(Some(HandoverStatus::Live));
+        }
+        let snapshot = claim
+            .and_then(|claim| claim.check(daemon_origin, handover, from_node, self.local_node_id));
+        let refuse = |snapshot: &SnapshotId| {
+            let dir = self.orchestrator.large_moves().limits().chunk_dir;
+            let refused = self
+                .restored
+                .refuse(dir.as_deref(), daemon_origin, snapshot)
+                .inspect_err(|why| {
+                    tracing::warn!(
+                        origin = format!("{daemon_origin:#x}"),
+                        why,
+                        "cannot give a daemon back to its source",
+                    );
+                });
+            refused.is_ok()
+        };
+        if target.is_migrating(daemon_origin) {
+            require_peer(daemon_origin, from_node, target.source_node(daemon_origin))?;
+            let waiting = HandoverStatus::Waiting {
+                progress: target.progress(daemon_origin),
+            };
+            if !recall || !snapshot.as_ref().is_some_and(refuse) {
+                return Ok(Some(waiting));
+            }
+            self.drop_waiting_copy(daemon_origin);
+            return Ok(Some(HandoverStatus::GivenBack));
+        }
+        // It came here some other way, or its source has lost count.
+        if self.orchestrator.daemon_registry().contains(daemon_origin) {
+            return Ok(Some(HandoverStatus::Live));
+        }
+        if !snapshot.as_ref().is_some_and(refuse) {
+            return Ok(None);
+        }
+        self.forget_incoming(daemon_origin);
+        Ok(Some(HandoverStatus::NotHere))
+    }
+
+    /// Target side: drop a copy that is not live.
+    fn drop_waiting_copy(&self, daemon_origin: u64) {
+        tracing::warn!(
+            origin = format!("{daemon_origin:#x}"),
+            "restored copy dropped: its source has asked for the daemon back",
+        );
+        if let Some(callback) = &self.failure_callback {
+            callback(
+                daemon_origin,
+                crate::adapter::net::compute::MigrationFailureReason::StateFailed(
+                    "the source has asked for the daemon back".into(),
+                ),
+            );
+        }
+        let _ = self.target_handler.abort(daemon_origin);
+        self.forget_incoming(daemon_origin);
+    }
+
+    /// Target side: drop what has arrived of a daemon that does not come.
+    fn forget_incoming(&self, daemon_origin: u64) {
+        self.reassemblers.remove(&daemon_origin);
+        let large = self.orchestrator.large_moves();
+        large.forget_incoming(daemon_origin, None);
+    }
+
+    /// Source side: a frozen daemon goes on here. Join its channels again, and
+    /// tell the orchestrator that the move has failed.
+    fn on_resumed(
+        &self,
+        daemon_origin: u64,
+        resumed: Resumed,
+        why: &str,
+    ) -> Option<OutboundMigrationMessage> {
+        tracing::warn!(
+            origin = format!("{daemon_origin:#x}"),
+            why,
+            "a daemon that had been handed over goes on here",
+        );
+        if let Some(callback) = &self.post_restore_callback {
+            callback(daemon_origin);
+        }
+        let reason = crate::adapter::net::compute::MigrationFailureReason::StateFailed(why.into());
+        let message = MigrationMessage::MigrationFailed {
+            daemon_origin,
+            reason,
+        };
+        Some(OutboundMigrationMessage {
+            dest_node: resumed.orchestrator_node?,
+            payload: wire::encode(&message)
+                .inspect_err(|e| tracing::warn!(error = %e, "migration message not sent"))
+                .ok()?,
+        })
+    }
+
+    /// Have a daemon that is frozen on this node go on here, because the caller
+    /// knows that its target is gone for good. Returns whether it does, and
+    /// what to send.
+    ///
+    /// If the target still answers and its copy is not live, that copy goes
+    /// first: this returns `false`, and the daemon goes on once the target has
+    /// said that it has dropped it. If it is live there after all, it stays
+    /// there.
+    ///
+    /// If the target turns up later with the daemon live, it stops it and keeps
+    /// it frozen.
+    pub fn bring_back(
+        &self,
+        daemon_origin: u64,
+    ) -> Result<(bool, Vec<OutboundMigrationMessage>), MigrationError> {
+        match self.source_handler.bring_back(daemon_origin)? {
+            Back::Asked(question) => {
+                let question = question.and_then(|question| self.tell(question));
+                Ok((false, question.into_iter().collect()))
+            }
+            Back::Resumed(resumed) => {
+                let why = "the target did not answer, and the daemon was brought back at its \
+                           source, as it was at the handover";
+                let told = self.on_resumed(daemon_origin, resumed, why);
+                Ok((true, told.into_iter().collect()))
+            }
+        }
     }
 
     /// Target side: tell the orchestrator how far the daemon has replayed, and
@@ -1524,6 +1807,10 @@ impl MigrationSubprotocolHandler {
         // of an orchestrator on a third node, which has no registry entry to
         // read, is anchored to the real one.
         let target_head = self.target_handler.host_head_link(daemon_origin)?;
+        #[cfg(test)]
+        let reports = !self.older.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let reports = true;
         let reply = MigrationMessage::ReplayComplete {
             daemon_origin,
             replayed_seq,
@@ -1531,6 +1818,7 @@ impl MigrationSubprotocolHandler {
             replays: true,
             joins: self.join_channel_callback.is_some(),
             event_parts: true,
+            reports,
         };
         let dest = self
             .target_handler
@@ -1543,7 +1831,7 @@ impl MigrationSubprotocolHandler {
         // These were the final events an earlier ActivateTarget waited for
         // (SUBP-05): go live now.
         if self.target_handler.take_ready_activation(daemon_origin) {
-            self.activate_and_ack(daemon_origin, dest, outbound)?;
+            self.activate_and_ack(daemon_origin, outbound)?;
         }
         Ok(())
     }
@@ -1572,7 +1860,24 @@ impl MigrationSubprotocolHandler {
             .source_handler
             .orchestrator_node(daemon_origin)
             .unwrap_or(from_node);
-        let final_events = match self.source_handler.on_cutover(daemon_origin, replays) {
+        // A frozen copy is for a target on another node, of a daemon that this
+        // node has sent. If it cannot be kept, the daemon does not stop.
+        let keeps = replays.reports
+            && target_node != self.local_node_id
+            && self.source_handler.is_migrating(daemon_origin);
+        let keep = if keeps {
+            self.keep(target_node)
+        } else {
+            Ok(None)
+        };
+        let cut = match &keep {
+            Ok(_) => self.source_handler.on_cutover(daemon_origin, replays),
+            Err(why) => {
+                let _ = self.source_handler.abort(daemon_origin);
+                Err(MigrationError::StateFailed(why.clone()))
+            }
+        };
+        let final_events = match cut {
             Ok(events) => events,
             Err(MigrationError::DaemonNotFound(_)) => Vec::new(),
             // The target could not take over without losing events, so
@@ -1644,17 +1949,42 @@ impl MigrationSubprotocolHandler {
         // migration in Cutover phase actually unregisters the
         // local daemon. A forged CutoverNotify for an origin
         // we never migrated leaves the local daemon untouched.
-        let _ = self.source_handler.cleanup(daemon_origin);
+        // With a frozen copy, the daemon is not dropped yet.
+        let held = self
+            .source_handler
+            .cleanup_keeping(daemon_origin, keep.ok().flatten())
+            .ok()
+            .flatten();
 
         let cleanup_msg = MigrationMessage::CleanupComplete {
             daemon_origin,
             final_through,
+            held,
         };
         outbound.push(OutboundMigrationMessage {
             dest_node: dest,
             payload: wire::encode(&cleanup_msg)?,
         });
         Ok(())
+    }
+
+    /// Source side: what is needed to keep a frozen copy, if there is room for
+    /// one more.
+    fn keep(&self, target_node: u64) -> Result<Option<Keep>, String> {
+        if !self.source_handler.handovers().has_room() {
+            return Err(
+                "this node keeps too many daemons frozen whose targets have not confirmed that \
+                 they are live there"
+                    .into(),
+            );
+        }
+        let mut handover = [0; 8];
+        getrandom::fill(&mut handover).map_err(|e| format!("no random bytes: {e}"))?;
+        Ok(Some(Keep {
+            handover: u64::from_le_bytes(handover),
+            source_node: self.local_node_id,
+            reaches_target: self.orchestrator.large_moves().reaches(target_node),
+        }))
     }
 
     /// Source side: send the final events to the target and the confirmation
@@ -1680,6 +2010,7 @@ impl MigrationSubprotocolHandler {
             payload: wire::encode(&MigrationMessage::CleanupComplete {
                 daemon_origin,
                 final_through: Some(done.final_through),
+                held: done.held,
             })?,
         });
         Ok(())
@@ -1697,6 +2028,11 @@ impl MigrationSubprotocolHandler {
             );
         }
         self.source_handler.forget_handovers(HANDED_OVER_TTL);
+        let statuses = self.source_handler.sweep_handovers();
+        let statuses: Vec<_> = statuses
+            .into_iter()
+            .filter_map(|it| self.tell(it))
+            .collect();
         self.sweep_chunks(KEEP_FOR_RETRY);
         for daemon_origin in self.target_handler.abandon_orphans(ORPHAN_AGE) {
             tracing::warn!(
@@ -1750,6 +2086,7 @@ impl MigrationSubprotocolHandler {
                     .ok()?;
                 Some(OutboundMigrationMessage { dest_node, payload })
             })
+            .chain(statuses)
             .collect()
     }
 
@@ -1779,7 +2116,7 @@ impl MigrationSubprotocolHandler {
     }
 
     /// Target side: drain the remaining events, go live, and acknowledge
-    /// to the recorded orchestrator (`fallback` if none is recorded).
+    /// to the recorded orchestrator.
     ///
     /// Retry-safe: `activate()` is idempotent once the migration has been
     /// completed, and the ack is routed to the recorded orchestrator BEFORE
@@ -1791,10 +2128,16 @@ impl MigrationSubprotocolHandler {
     fn activate_and_ack(
         &self,
         daemon_origin: u64,
-        fallback: u64,
         outbound: &mut Vec<OutboundMigrationMessage>,
     ) -> Result<(), MigrationError> {
-        let replayed_seq = self.target_handler.activate(daemon_origin)?;
+        // A runtime that has been shut down has dropped its daemons. The source
+        // must not let go of its copy for one of those.
+        let runs = self.is_ready() && self.orchestrator.daemon_registry().contains(daemon_origin);
+        if self.target_handler.is_migrating(daemon_origin) && !runs {
+            return Err(MigrationError::DaemonNotFound(daemon_origin));
+        }
+        let held = self.target_handler.held_copy(daemon_origin);
+        self.target_handler.activate(daemon_origin)?;
         // Everything the source did is applied, so the ledger is final.
         let changed = self
             .target_handler
@@ -1806,23 +2149,50 @@ impl MigrationSubprotocolHandler {
         {
             callback(daemon_origin, changed);
         }
-        let ack_dest = self
-            .target_handler
-            .orchestrator_node(daemon_origin)
-            .unwrap_or(fallback);
-        let ack = MigrationMessage::ActivateAck {
-            daemon_origin,
-            replayed_seq,
-        };
-        outbound.push(OutboundMigrationMessage {
-            dest_node: ack_dest,
-            payload: wire::encode(&ack)?,
-        });
         // `complete()` is idempotent: a retried ActivateTarget after a lost
         // ack re-runs `activate()` (idempotent) and `complete()` (no-op once
         // Complete).
         let _ = self.target_handler.complete(daemon_origin);
+        // This node has the daemon now, and an older frozen copy is worthless.
+        self.source_handler.handovers().release(daemon_origin, None);
+        if let Some((held, source_node)) = held {
+            // The first time. The source lets go of its frozen copy on this. The
+            // orchestrator hears of the end after that, so that the daemon can
+            // move on at once ([`Handovers::may_move_on`]). If the source does
+            // not answer, the orchestrator asks again and is told then.
+            let handovers = self.source_handler.handovers();
+            let orchestrator = self.target_handler.orchestrator_node(daemon_origin);
+            // A source that orchestrates hears both, one after the other.
+            let later = held.settle && orchestrator != Some(source_node);
+            handovers.arrived(daemon_origin, source_node, held, later);
+            let live = HandoverStatus::Live;
+            outbound.extend(self.tell((source_node, daemon_origin, held.handover, live)));
+            if later {
+                return Ok(());
+            }
+        }
+        self.source_handler.handovers().acknowledged(daemon_origin);
+        outbound.extend(self.acknowledge(daemon_origin)?);
         Ok(())
+    }
+
+    /// Target side: tell the orchestrator that a daemon is live here, if it is.
+    fn acknowledge(
+        &self,
+        daemon_origin: u64,
+    ) -> Result<Option<OutboundMigrationMessage>, MigrationError> {
+        let target = &self.target_handler;
+        let Some((dest_node, replayed_seq)) = target.completed(daemon_origin) else {
+            return Ok(None);
+        };
+        let ack = MigrationMessage::ActivateAck {
+            daemon_origin,
+            replayed_seq,
+        };
+        Ok(Some(OutboundMigrationMessage {
+            dest_node,
+            payload: wire::encode(&ack)?,
+        }))
     }
 
     /// Whether this node takes a snapshot of `daemon_origin` from the migration
@@ -1891,7 +2261,7 @@ impl MigrationSubprotocolHandler {
         if shape.1 as usize > parts {
             return refused("the snapshot is larger than 64 MiB");
         }
-        self.admit_daemon(daemon_origin, proof.map(proven_id).as_ref())
+        self.admit_daemon(daemon_origin, proof.map(SnapshotId::of_proven).as_ref())
     }
 
     /// The part of [`Self::admit_snapshot`] that does not depend on how the
@@ -2051,7 +2421,7 @@ impl MigrationSubprotocolHandler {
         };
 
         let id = match &proof {
-            Some(proof) => proven_id(proof),
+            Some(proof) => SnapshotId::of_proven(proof),
             None => SnapshotId {
                 digest: *blake3::hash(&assembled_bytes).as_bytes(),
                 signed_at_us: None,
@@ -2085,7 +2455,7 @@ impl MigrationSubprotocolHandler {
         } else {
             from_node
         };
-        let id = large_id(&snapshot);
+        let id = SnapshotId::of_large(&snapshot);
         let check = snapshot.check(
             RefKind::Snapshot,
             daemon_origin,
@@ -2157,7 +2527,7 @@ impl MigrationSubprotocolHandler {
             return Ok(outbound);
         }
         if self.target_handler.take_ready_activation(daemon_origin) {
-            self.activate_and_ack(daemon_origin, order.orchestrator_node, &mut outbound)?;
+            self.activate_and_ack(daemon_origin, &mut outbound)?;
         }
         Ok(outbound)
     }
@@ -2283,7 +2653,7 @@ impl MigrationSubprotocolHandler {
         let arrived = Arrived {
             snapshot,
             restore: Some(Box::new(restore)),
-            id: large_id(&order.snapshot),
+            id: SnapshotId::of_large(&order.snapshot),
             from_node: if orchestrator_node == self.local_node_id {
                 order.snapshot.source_node
             } else {
@@ -2823,6 +3193,7 @@ mod tests {
     /// is told to. No clock but `tick`.
     struct Net {
         nodes: std::collections::BTreeMap<u64, (MigrationSubprotocolHandler, Arc<DaemonRegistry>)>,
+        orchestrator: u64,
         failures: Arc<Mutex<Vec<crate::adapter::net::compute::MigrationFailureReason>>>,
         origin: u64,
         keypair: EntityKeypair,
@@ -2915,6 +3286,7 @@ mod tests {
             }
             Self {
                 nodes,
+                orchestrator,
                 failures,
                 origin,
                 keypair,
@@ -2991,7 +3363,13 @@ mod tests {
 
         /// Lose all that a node has in memory. It expects the daemon again.
         fn restart(&mut self, id: u64) {
-            let node = Self::node(id, SOURCE, &self.keypair, &self.failures, &self.asked);
+            let node = Self::node(
+                id,
+                self.orchestrator,
+                &self.keypair,
+                &self.failures,
+                &self.asked,
+            );
             self.nodes.insert(id, node);
             self.keep_records(self.records.clone());
             #[cfg(feature = "dataforts")]
@@ -3200,7 +3578,7 @@ mod tests {
     #[test]
     fn a_migration_that_loses_a_message_still_ends() {
         for orchestrator in [SOURCE, TARGET, 0x3333] {
-            for lost in ALL_TYPES {
+            for lost in ALL_TYPES.chain([wire::MSG_HANDOVER_STATUS]) {
                 for times in [1, usize::MAX] {
                     let case = format!("from {orchestrator:#x}, type {lost} lost {times} times");
                     let mut left = times;
@@ -3315,6 +3693,7 @@ mod tests {
                     replays: true,
                     joins: true,
                     event_parts: true,
+                    reports: true,
                 },
                 MigrationMessage::CutoverNotify {
                     daemon_origin,
@@ -3322,10 +3701,12 @@ mod tests {
                     replays: true,
                     joins: true,
                     event_parts: true,
+                    reports: true,
                 },
                 MigrationMessage::CleanupComplete {
                     daemon_origin,
                     final_through: None,
+                    held: None,
                 },
                 MigrationMessage::MigrationFailed {
                     daemon_origin,
@@ -3359,6 +3740,7 @@ mod tests {
                 MigrationMessage::ActivateTarget {
                     daemon_origin,
                     final_through: None,
+                    held: None,
                 },
                 MigrationMessage::ActivateAck {
                     daemon_origin,
@@ -3628,6 +4010,7 @@ mod tests {
             let activate = MigrationMessage::ActivateTarget {
                 daemon_origin: net.origin,
                 final_through: None,
+                held: None,
             };
             let activate = OutboundMigrationMessage {
                 dest_node: TARGET,
@@ -3792,12 +4175,12 @@ mod tests {
                         assert_eq!(net.live_on(), [TARGET], "{case}");
                         assert_eq!(value(&net, TARGET), 103, "{case}");
                     }
-                    Some(Reason::OutcomeUnknown(_)) => {
+                    // The target gets no further, so the source takes it back.
+                    Some(Reason::StateFailed(_)) => {
                         assert_eq!(times, usize::MAX, "{case}");
-                        assert_eq!(net.live_on(), [] as [u64; 0], "{case}");
-                        // It may be the only copy, so it is not dropped.
-                        let target = net.nodes[&TARGET].0.target_handler();
-                        assert!(target.abandon_orphans(Duration::ZERO).is_empty());
+                        assert_eq!(net.live_on(), [SOURCE], "{case}");
+                        assert_eq!(value(&net, SOURCE), 103, "{case}");
+                        assert!(!net.nodes[&TARGET].1.contains(net.origin), "{case}");
                     }
                     Some(why) => panic!("{case}: {why}"),
                 }
@@ -4145,6 +4528,7 @@ mod tests {
                 replays: true,
                 joins: true,
                 event_parts: true,
+                reports: true,
             };
             let message = wire::encode(&message).unwrap();
             assert!(handler.handle_message(&message, TARGET).unwrap().is_empty());
@@ -4260,7 +4644,7 @@ mod tests {
     #[test]
     fn a_failed_peer_ends_a_migration_and_never_leaves_two_daemons() {
         for dead in [SOURCE, TARGET] {
-            for at in ALL_TYPES {
+            for at in ALL_TYPES.chain([wire::MSG_HANDOVER_STATUS]) {
                 let case = format!("{dead:#x} dies at message type {at}");
                 let died = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let flag = died.clone();
@@ -4291,6 +4675,538 @@ mod tests {
                 assert!(net.live_on().len() <= 1, "{case}: {:?}", net.live_on());
             }
         }
+    }
+
+    /// The messages from the cutover on, but for the last word.
+    const HANDOVER_TYPES: [u8; 4] = [
+        wire::MSG_CUTOVER_NOTIFY,
+        wire::MSG_BUFFERED_EVENTS,
+        wire::MSG_CLEANUP_COMPLETE,
+        wire::MSG_ACTIVATE_TARGET,
+    ];
+
+    /// Have the source process two events once the target has restored, and lose
+    /// every message from the first of type `at` on that follows the cutover.
+    fn cut_off(net: &mut Net, orchestrator: u64, at: u8) {
+        let (origin, source) = (net.origin, net.nodes[&SOURCE].1.clone());
+        let (mut sent, mut cut) = (false, false);
+        net.lose = Box::new(move |kind, _| {
+            // Whichever the target sends to another node first.
+            let restored = [wire::MSG_RESTORE_COMPLETE, wire::MSG_CUTOVER_NOTIFY];
+            if restored.contains(&kind) && !std::mem::replace(&mut sent, true) {
+                for from in [0xA, 0xB] {
+                    source.deliver(origin, &event(from)).unwrap();
+                }
+            }
+            // The first `BufferedEvents` is the orchestrator's, without events.
+            let events = kind != wire::MSG_BUFFERED_EVENTS || !source.contains(origin);
+            cut |= kind == at && events;
+            cut
+        });
+        net.start(orchestrator);
+        net.lose = Box::new(|_, _| false);
+    }
+
+    fn cut_off_at(orchestrator: u64, at: u8) -> Net {
+        let mut net = Net::new(orchestrator, |_, _| false);
+        cut_off(&mut net, orchestrator, at);
+        net
+    }
+
+    /// Let time pass, in which there is never more than one live copy.
+    fn wait(net: &mut Net, case: &str) {
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(10));
+            net.tick();
+            assert!(net.live_on().len() <= 1, "{case}: {:?}", net.live_on());
+        }
+    }
+
+    /// Have the source ask the target about its frozen copy.
+    fn ask(net: &mut Net) {
+        let source = &net.nodes[&SOURCE].0;
+        let question = source.source_handler().handovers().question(net.origin);
+        let question = source.tell(question.unwrap()).unwrap();
+        net.deliver(SOURCE, vec![question]);
+    }
+
+    fn frozen_on(net: &Net, id: u64) -> Vec<crate::adapter::net::compute::FrozenReason> {
+        let frozen = net.nodes[&id].0.source_handler().frozen_daemons();
+        frozen.into_iter().map(|it| it.reason).collect()
+    }
+
+    /// The target crashes once the source has let the daemon go, and comes back
+    /// without it. The daemon must be somewhere, once, with all its events.
+    #[test]
+    fn a_target_that_crashes_in_the_handover_does_not_lose_the_daemon() {
+        let mut cut = 0;
+        let orchestrators = [SOURCE, TARGET, 0x3333];
+        for (orchestrator, records) in orchestrators
+            .into_iter()
+            .flat_map(|it| [(it, false), (it, true)])
+        {
+            for at in HANDOVER_TYPES {
+                let case = format!("from {orchestrator:#x}, cut off at type {at}, {records}");
+                let mut net = Net::new(orchestrator, |_, _| false);
+                if records {
+                    net.keep_records(Some(Arc::new(tempfile::tempdir().unwrap())));
+                }
+                cut_off(&mut net, orchestrator, at);
+                if net.live_on() == [TARGET] {
+                    continue; // a message from a node to itself is not lost
+                }
+                cut += 1;
+                net.restart(TARGET);
+                wait(&mut net, &case);
+                assert_eq!(net.live_on(), [SOURCE], "{case}");
+                assert_eq!(value(&net, SOURCE), 102, "{case}");
+                assert!(frozen_on(&net, SOURCE).is_empty(), "{case}");
+                if orchestrator != TARGET {
+                    let why = net.failures.lock()[0].to_string();
+                    assert!(why.contains("goes on at its source"), "{case}: {why}");
+                }
+                // It works, and can move after all.
+                net.nodes[&SOURCE]
+                    .1
+                    .deliver(net.origin, &event(0xC))
+                    .unwrap();
+                net.failures.lock().clear();
+                net.start(orchestrator);
+                wait(&mut net, &case);
+                assert_eq!(*net.failures.lock(), [], "{case}");
+                assert_eq!(net.live_on(), [TARGET], "{case}");
+                assert_eq!(value(&net, TARGET), 103, "{case}");
+                assert!(frozen_on(&net, SOURCE).is_empty(), "{case}");
+            }
+        }
+        assert_eq!(cut, 2 * (2 + 3 + 4));
+    }
+
+    /// So it is with a large daemon and a large log.
+    #[cfg(feature = "dataforts")]
+    #[test]
+    fn a_large_daemon_survives_a_crash_of_its_target_in_the_handover() {
+        for at in [
+            wire::MSG_LOG_BY_REF,
+            wire::MSG_CLEANUP_COMPLETE,
+            wire::MSG_ACTIVATE_TARGET,
+        ] {
+            let case = format!("cut off at type {at}");
+            let mut net = Net::large(0x3333, |_, _| false);
+            cut_off(&mut net, 0x3333, at);
+            net.restart(TARGET);
+            wait(&mut net, &case);
+            assert_eq!(net.live_on(), [SOURCE], "{case}");
+            assert_eq!(value(&net, SOURCE), 102, "{case}");
+            assert_eq!(net.chunks_left(), [] as [std::path::PathBuf; 0], "{case}");
+        }
+    }
+
+    /// Each node crashes at each message from the cutover on, and restarts or
+    /// does not. There is never more than one live copy, and the daemon is lost
+    /// only with a node that had all there was of it.
+    #[test]
+    fn a_crash_in_the_handover_leaves_one_daemon() {
+        let last = [wire::MSG_ACTIVATE_ACK, wire::MSG_HANDOVER_STATUS];
+        for crashed in [SOURCE, TARGET, 0x3333] {
+            for at in HANDOVER_TYPES.into_iter().chain(last) {
+                for restarts in [true, false] {
+                    let case = format!("{crashed:#x} at type {at}, restarts: {restarts}");
+                    let mut net = cut_off_at(0x3333, at);
+                    let was_live = net.live_on();
+                    if restarts {
+                        net.restart(crashed);
+                        if crashed == SOURCE {
+                            // It has no daemon any more.
+                            let _ = net.nodes[&SOURCE].1.unregister(net.origin);
+                        }
+                    } else {
+                        net.dead.push(crashed);
+                        let _ = net.nodes[&crashed].1.unregister(net.origin);
+                    }
+                    let timeout = Duration::from_millis(150);
+                    let orchestrator = net.orchestrator(0x3333).clone();
+                    orchestrator.set_progress_timeout(net.origin, timeout);
+                    wait(&mut net, &case);
+                    let live = net.live_on();
+                    match crashed {
+                        // The target had it all if it had gone live.
+                        SOURCE if was_live == [TARGET] => assert_eq!(live, [TARGET], "{case}"),
+                        SOURCE => assert!(live.is_empty() || live == [TARGET], "{case}"),
+                        // The source had let go of its copy already: from then
+                        // on the daemon is lost with its node, like any other.
+                        TARGET if at == wire::MSG_ACTIVATE_ACK => {
+                            assert_eq!(was_live, [TARGET], "{case}");
+                            assert_eq!(live, [] as [u64; 0], "{case}");
+                            assert!(frozen_on(&net, SOURCE).is_empty(), "{case}");
+                        }
+                        TARGET if restarts => {
+                            assert_eq!(live, [SOURCE], "{case}");
+                            assert_eq!(value(&net, SOURCE), 102, "{case}");
+                        }
+                        TARGET => {
+                            // Not proof that it is gone, or not yet handed over.
+                            assert_eq!(live, [] as [u64; 0], "{case}");
+                            assert_eq!(frozen_on(&net, SOURCE).len(), 1, "{case}");
+                            let why = net.failures.lock().last().unwrap().to_string();
+                            assert!(why.contains("keeps a frozen copy"), "{case}: {why}");
+                            let source = &net.nodes[&SOURCE].0;
+                            let (back, out) = source.bring_back(net.origin).unwrap();
+                            assert!(back, "{case}");
+                            net.deliver(SOURCE, out);
+                            wait(&mut net, &case);
+                            assert_eq!(net.live_on(), [SOURCE], "{case}");
+                            assert_eq!(value(&net, SOURCE), 102, "{case}");
+                        }
+                        _ => {
+                            assert_eq!(live.len(), 1, "{case}");
+                            assert_eq!(value(&net, live[0]), 102, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The target is only cut off, and lives. The source leaves its copy frozen
+    /// for as long as that lasts, and drops it once it hears from the target.
+    #[test]
+    fn a_partitioned_target_keeps_the_daemon() {
+        for at in [wire::MSG_HANDOVER_STATUS, wire::MSG_ACTIVATE_ACK] {
+            let mut net = cut_off_at(0x3333, at);
+            assert_eq!(net.live_on(), [TARGET]);
+            net.nodes[&TARGET]
+                .1
+                .deliver(net.origin, &event(0xC))
+                .unwrap();
+            net.lose = Box::new(|_, from| from == TARGET);
+            let timeout = Duration::from_millis(100);
+            net.orchestrator(0x3333)
+                .set_progress_timeout(net.origin, timeout);
+            wait(&mut net, "cut off");
+            if at == wire::MSG_HANDOVER_STATUS {
+                assert_eq!(frozen_on(&net, SOURCE).len(), 1);
+            }
+            net.lose = Box::new(|_, _| false);
+            wait(&mut net, "and back");
+            assert_eq!(net.live_on(), [TARGET]);
+            assert_eq!(value(&net, TARGET), 103);
+            assert!(frozen_on(&net, SOURCE).is_empty());
+        }
+    }
+
+    /// If nobody tells the target to go live, the source asks for its copy back.
+    #[test]
+    fn a_copy_that_is_never_activated_goes_back() {
+        for records in [false, true] {
+            let mut net = Net::new(0x3333, |_, _| false);
+            if records {
+                net.keep_records(Some(Arc::new(tempfile::tempdir().unwrap())));
+            }
+            cut_off(&mut net, 0x3333, wire::MSG_ACTIVATE_TARGET);
+            net.dead.push(0x3333);
+            wait(&mut net, "no orchestrator");
+            assert_eq!(net.live_on(), [SOURCE]);
+            assert_eq!(value(&net, SOURCE), 102);
+            assert!(!net.nodes[&TARGET].1.contains(net.origin));
+            // Too late: the target has no copy to bring to life.
+            net.dead.clear();
+            wait(&mut net, "it is back");
+            assert_eq!(net.live_on(), [SOURCE]);
+        }
+    }
+
+    /// The caller says that the target is gone, and it is not. Once it answers
+    /// again, one copy goes on, and what the other did is not thrown away.
+    #[test]
+    fn a_target_that_turns_up_after_all_stops_its_copy() {
+        use crate::adapter::net::compute::FrozenReason;
+        let mut net = cut_off_at(0x3333, wire::MSG_HANDOVER_STATUS);
+        assert_eq!(net.live_on(), [TARGET]);
+        net.lose = Box::new(|_, from| from == TARGET);
+        let source = &net.nodes[&SOURCE].0;
+        assert_eq!(frozen_on(&net, SOURCE), [FrozenReason::TargetSilent]);
+        let (back, out) = source.bring_back(net.origin).unwrap();
+        assert!(back && source.bring_back(net.origin).is_err());
+        net.deliver(SOURCE, out);
+        assert_eq!(net.live_on(), [SOURCE, TARGET], "as the caller wanted");
+        net.lose = Box::new(|_, _| false);
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(10));
+            net.tick();
+        }
+        assert_eq!(net.live_on(), [SOURCE]);
+        assert_eq!(frozen_on(&net, TARGET), [FrozenReason::TakenBack]);
+        let target = &net.nodes[&TARGET].1;
+        assert!(target.deliver(net.origin, &event(0xC)).is_err());
+    }
+
+    /// Once a target has said that it does not have the daemon, no message that
+    /// comes late brings it to life there: the source goes on with it.
+    #[test]
+    fn a_daemon_that_was_given_back_is_not_restored_again() {
+        for records in [false, true] {
+            let mut net = Net::new(SOURCE, |kind, _| kind == wire::MSG_ACTIVATE_TARGET);
+            if records {
+                net.keep_records(Some(Arc::new(tempfile::tempdir().unwrap())));
+            }
+            let first = first_messages(&net);
+            net.deliver(SOURCE, copies(&first));
+            net.lose = Box::new(|_, _| false);
+            net.restart(TARGET);
+            wait(&mut net, "given back");
+            assert_eq!(net.live_on(), [SOURCE]);
+            if records {
+                // It is written down.
+                net.restart(TARGET);
+            }
+            let source = net.nodes[&SOURCE].0.source_handler();
+            assert!(source.frozen_daemons().is_empty());
+            let late = [MigrationMessage::ActivateTarget {
+                daemon_origin: net.origin,
+                final_through: Some(0),
+                held: None,
+            }];
+            let late = late.iter().map(|message| OutboundMigrationMessage {
+                dest_node: TARGET,
+                payload: wire::encode(message).unwrap(),
+            });
+            let late = first.into_iter().chain(late).collect();
+            net.deliver(SOURCE, late);
+            assert!(!net.nodes[&TARGET].1.contains(net.origin), "{records}");
+            assert_eq!(net.live_on(), [SOURCE]);
+        }
+    }
+
+    /// A caller that wants the daemon back while the target answers gets it once
+    /// the target has dropped its copy.
+    #[test]
+    fn bringing_a_daemon_back_does_not_race_with_the_target() {
+        use crate::adapter::net::compute::FrozenReason;
+        let mut net = cut_off_at(0x3333, wire::MSG_ACTIVATE_TARGET);
+        net.dead.push(0x3333);
+        ask(&mut net);
+        assert_eq!(frozen_on(&net, SOURCE), [FrozenReason::TargetWaiting]);
+        let (back, out) = net.nodes[&SOURCE].0.bring_back(net.origin).unwrap();
+        assert!(!back);
+        assert_eq!(net.live_on(), [] as [u64; 0]);
+        net.deliver(SOURCE, out);
+        assert_eq!(net.live_on(), [SOURCE]);
+        assert!(!net.nodes[&TARGET].1.contains(net.origin));
+        assert_eq!(value(&net, SOURCE), 102);
+    }
+
+    /// After ten minutes a source does not act by itself any more, and after an
+    /// hour it drops its copy.
+    #[test]
+    fn a_frozen_copy_gets_old() {
+        use crate::adapter::net::compute::{FrozenReason, FROZEN_TTL};
+        let mut net = cut_off_at(SOURCE, wire::MSG_ACTIVATE_TARGET);
+        let source = net.nodes[&SOURCE].0.source_handler().clone();
+        source.handovers().grow_older(Duration::from_secs(600));
+        net.restart(TARGET);
+        // By now it asks twice a minute only.
+        ask(&mut net);
+        wait(&mut net, "after ten minutes");
+        assert_eq!(net.live_on(), [] as [u64; 0]);
+        assert_eq!(frozen_on(&net, SOURCE), [FrozenReason::TargetLostIt]);
+        let again = net
+            .orchestrator(SOURCE)
+            .start_migration(net.origin, SOURCE, TARGET);
+        assert!(again.is_err());
+        let (back, _) = net.nodes[&SOURCE].0.bring_back(net.origin).unwrap();
+        assert!(back);
+        assert_eq!(net.live_on(), [SOURCE]);
+
+        let mut net = cut_off_at(0x3333, wire::MSG_ACTIVATE_TARGET);
+        let source = net.nodes[&SOURCE].0.source_handler().clone();
+        source.handovers().grow_older(FROZEN_TTL);
+        net.nodes[&SOURCE].0.check_progress(&|_| false);
+        assert!(frozen_on(&net, SOURCE).is_empty());
+        net.restart(TARGET);
+        wait(&mut net, "after an hour");
+        assert_eq!(net.live_on(), [] as [u64; 0]);
+        assert!(net.nodes[&SOURCE].0.bring_back(net.origin).is_err());
+    }
+
+    /// A target passes a daemon on only once its last source has let go of it.
+    /// Otherwise that source could hear from a restarted target that it does not
+    /// have the daemon, while it lives on a third node.
+    #[test]
+    fn a_target_does_not_pass_a_daemon_on_too_early() {
+        let net = cut_off_at(0x3333, wire::MSG_HANDOVER_STATUS);
+        assert_eq!(net.live_on(), [TARGET]);
+        let target = net.nodes[&TARGET].0.source_handler().clone();
+        let moves_on = || target.start_snapshot(net.origin, 0x4444, TARGET);
+        let why = moves_on().unwrap_err().to_string();
+        assert!(why.contains("has not confirmed yet"), "{why}");
+        target.handovers().grow_older(Duration::from_secs(600));
+        moves_on().unwrap();
+
+        // Undisturbed, it can at once.
+        let mut net = Net::new(0x3333, |_, _| false);
+        net.start(0x3333);
+        assert!(!net.orchestrator(0x3333).is_migrating(net.origin));
+        let target = net.nodes[&TARGET].0.source_handler();
+        target.start_snapshot(net.origin, 0x4444, TARGET).unwrap();
+        assert!(frozen_on(&net, SOURCE).is_empty());
+    }
+
+    /// With an older node in any role a move is as it was: no frozen copy, and
+    /// none of the new messages.
+    #[test]
+    fn an_older_node_gets_no_frozen_copy() {
+        for old in [
+            Some(wire::MSG_REPLAY_COMPLETE),
+            Some(wire::MSG_CUTOVER_NOTIFY),
+            None,
+        ] {
+            let case = format!("{old:?}");
+            let net = || {
+                let mut net = Net::new(0x3333, |_, _| false);
+                net.no_parts = old;
+                net.old_target = old.is_none();
+                net
+            };
+            let mut whole = net();
+            whole.lose = Box::new(|kind, _| {
+                assert_ne!(kind, wire::MSG_HANDOVER_STATUS);
+                false
+            });
+            whole.start(0x3333);
+            assert_eq!(whole.live_on(), [TARGET], "{case}");
+            assert!(!whole.orchestrator(0x3333).is_migrating(whole.origin));
+
+            let mut net = net();
+            net.lose = Box::new(|kind, _| kind == wire::MSG_ACTIVATE_TARGET);
+            net.start(0x3333);
+            assert!(frozen_on(&net, SOURCE).is_empty(), "{case}");
+            net.restart(TARGET);
+            net.lose = Box::new(|kind, _| {
+                assert_ne!(kind, wire::MSG_HANDOVER_STATUS);
+                false
+            });
+            wait(&mut net, &case);
+            assert_eq!(net.live_on(), [] as [u64; 0], "{case}");
+        }
+    }
+
+    /// A target that cannot write down that it will not take the snapshot does
+    /// not say that it does not have the daemon. A record that it cannot read is
+    /// not an empty one: it takes no snapshot that might be in it.
+    #[test]
+    fn a_target_only_gives_up_what_it_can_refuse_for_good() {
+        let mut net = cut_off_at(0x3333, wire::MSG_ACTIVATE_TARGET);
+        net.restart(TARGET);
+        let dir = tempfile::tempdir().unwrap();
+        let broken = tempfile::NamedTempFile::new().unwrap();
+        let limits = crate::adapter::net::compute::MigrationLimits::new();
+        let set = |net: &Net, dir: &std::path::Path| {
+            let moves = net.orchestrator(TARGET).large_moves();
+            moves
+                .set_limits(limits.clone().with_chunk_dir(dir))
+                .unwrap();
+        };
+        set(&net, broken.path());
+        wait(&mut net, "no directory");
+        assert_eq!(net.live_on(), [] as [u64; 0]);
+        assert_eq!(frozen_on(&net, SOURCE).len(), 1);
+
+        std::fs::write(dir.path().join("restored"), b"damaged").unwrap();
+        set(&net, dir.path());
+        wait(&mut net, "a damaged file");
+        assert_eq!(net.live_on(), [SOURCE]);
+        // For ten minutes the target takes nothing.
+        net.start(0x3333);
+        wait(&mut net, "again");
+        assert_eq!(net.live_on(), [SOURCE]);
+        assert_eq!(value(&net, SOURCE), 102);
+    }
+
+    /// Nobody but the source learns what has become of the daemon, or has the
+    /// target refuse a snapshot.
+    #[test]
+    fn an_outsider_cannot_ask_for_a_daemon() {
+        let mut net = cut_off_at(0x3333, wire::MSG_ACTIVATE_TARGET);
+        let source = net.nodes[&SOURCE].0.source_handler().clone();
+        let (_, origin, handover, held) = source.handovers().question(net.origin).unwrap();
+        let HandoverStatus::Held(Some(claim)) = held else {
+            panic!("{held:?}");
+        };
+        let ask = |net: &Net, from, status: HandoverStatus| {
+            let message = MigrationMessage::HandoverStatus {
+                daemon_origin: origin,
+                handover,
+                status,
+            };
+            let message = wire::encode(&message).unwrap();
+            net.nodes[&TARGET].0.handle_message(&message, from)
+        };
+        let recall = || HandoverStatus::Recall(Some(claim.clone()));
+        assert!(ask(&net, 0x6666, recall()).is_err());
+        assert!(net.nodes[&TARGET].1.contains(origin));
+        let unsigned = ask(&net, SOURCE, HandoverStatus::Recall(None)).unwrap();
+        assert_eq!(unsigned[0].payload[17], 5, "it waits, and stays");
+        assert!(net.nodes[&TARGET].1.contains(origin));
+
+        net.restart(TARGET);
+        assert!(ask(&net, 0x6666, recall()).unwrap().is_empty());
+        assert!(ask(&net, SOURCE, HandoverStatus::Held(None))
+            .unwrap()
+            .is_empty());
+        let answer = ask(&net, SOURCE, recall()).unwrap();
+        assert_eq!(answer[0].payload[17], 6, "it is not here");
+        // An answer from somebody else brings nothing back.
+        let message = MigrationMessage::HandoverStatus {
+            daemon_origin: origin,
+            handover,
+            status: HandoverStatus::NotHere,
+        };
+        let message = wire::encode(&message).unwrap();
+        let node = &net.nodes[&SOURCE].0;
+        node.handle_message(&message, 0x6666).unwrap();
+        assert_eq!(net.live_on(), [] as [u64; 0]);
+        node.handle_message(&message, TARGET).unwrap();
+        assert_eq!(net.live_on(), [SOURCE]);
+        assert_eq!(node.handle_message(&message, TARGET).unwrap().len(), 0);
+    }
+
+    /// A node with too many frozen daemons hands no more over.
+    #[test]
+    fn there_is_room_for_so_many_frozen_daemons() {
+        use crate::adapter::net::compute::handover::Freeze;
+        use crate::adapter::net::compute::MAX_FROZEN;
+        let mut net = Net::new(0x3333, |_, _| false);
+        let source = net.nodes[&SOURCE].0.source_handler().clone();
+        let others = DaemonRegistry::new();
+        let host = DaemonHost::new(
+            Box::new(TestDaemon { value: 0 }),
+            EntityKeypair::generate(),
+            DaemonHostConfig::default(),
+        );
+        let other = host.origin_hash();
+        others.register(host).unwrap();
+        let slot = others.take(other).unwrap();
+        for i in 0..MAX_FROZEN as u64 {
+            let freeze = Freeze {
+                slot: slot.clone(),
+                target_node: TARGET,
+                orchestrator_node: SOURCE,
+                source_node: SOURCE,
+                snapshot: None,
+                reaches_target: true,
+            };
+            source.handovers().freeze(i, 1, freeze);
+        }
+        net.start(0x3333);
+        wait(&mut net, "full");
+        assert_eq!(net.live_on(), [SOURCE]);
+        let why = net.failures.lock()[0].to_string();
+        assert!(why.contains("too many daemons frozen"), "{why}");
+        assert!(source.handovers().release(0, None));
+        net.failures.lock().clear();
+        net.start(0x3333);
+        assert_eq!(net.live_on(), [TARGET]);
     }
 
     /// A source whose orchestrator fails goes on with its daemon, and refuses

@@ -27,6 +27,17 @@ pub struct TasksState {
 }
 
 impl StoredState for TasksState {
+    const KIND: u8 = 1;
+
+    fn rows(&self) -> usize {
+        self.tasks.len()
+    }
+
+    fn take_over(&mut self, old: &mut Self) {
+        self.changes = std::mem::take(&mut old.changes);
+        self.changes.note_all();
+    }
+
     fn deleted_id(dispatch: u8, tail: &[u8]) -> Option<u64> {
         if dispatch != DISPATCH_TASK_DELETED {
             return None;

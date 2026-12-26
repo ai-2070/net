@@ -15,11 +15,14 @@ use parking_lot::Mutex;
 use super::bindings::{MoveEntry, SubscriptionBinding};
 use super::daemon::{DaemonError, DaemonHostConfig, MeshDaemon};
 use super::daemon_factory::DaemonFactoryRegistry;
+use super::handover::HeldCopy;
 use super::host::DaemonHost;
 use super::large_moves::PROGRESS_INTERVAL;
+use super::large_snapshot::SnapshotRef;
 use super::migration::{MigrationError, MigrationPhase};
-use super::orchestrator::EventPart;
+use super::orchestrator::{EventPart, MigrationMessage};
 use super::registry::DaemonRegistry;
+use super::snapshot_proof::SnapshotProof;
 use crate::adapter::net::channel::ChannelName;
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::causal::{CausalEvent, CausalLink};
@@ -51,6 +54,8 @@ struct TargetMigrationState {
     /// the frontier it named. Activation runs once `replayed_through` (the
     /// contiguous frontier actually applied) reaches it.
     deferred_activation: Option<u64>,
+    /// The frozen copy that the source keeps until the daemon is live here.
+    held: Option<HeldCopy>,
     /// The source has named a log for this node to fetch, so it has stopped
     /// its copy.
     log_named: bool,
@@ -111,6 +116,33 @@ pub struct SnapshotId {
     pub digest: [u8; 32],
     /// When the daemon signed it, if it says.
     pub signed_at_us: Option<u64>,
+}
+
+impl SnapshotId {
+    /// What a snapshot to be fetched is. The hash of its list stands for all of
+    /// it, and not only for the state.
+    pub(crate) fn of_large(snapshot: &SnapshotRef) -> Self {
+        Self {
+            digest: snapshot.list_hash,
+            signed_at_us: Some(snapshot.signed_at_us),
+        }
+    }
+
+    /// What a snapshot in messages is, by its proof.
+    pub(crate) fn of_proven(proof: &SnapshotProof) -> Self {
+        Self {
+            digest: proof.digest,
+            signed_at_us: proof.date.as_ref().map(|date| date.signed_at_us),
+        }
+    }
+
+    /// The same, of the messages. `None` if the daemon has not signed them.
+    pub(crate) fn of_chunks(chunks: &[MigrationMessage]) -> Option<Self> {
+        chunks.iter().find_map(|chunk| match chunk {
+            MigrationMessage::SnapshotReady { proof, .. } => proof.as_ref().map(Self::of_proven),
+            _ => None,
+        })
+    }
 }
 
 /// How an arriving snapshot stands to the copy already restored here.
@@ -434,6 +466,7 @@ impl MigrationTargetHandler {
                 phase: MigrationPhase::Restore,
                 replayed_through,
                 deferred_activation: None,
+                held: None,
                 log_named: false,
                 pending_events: BTreeMap::new(),
                 partial_events: BTreeMap::new(),
@@ -803,6 +836,31 @@ impl MigrationTargetHandler {
         true
     }
 
+    /// Note the frozen copy that the source has said it keeps.
+    pub(crate) fn note_held_copy(&self, daemon_origin: u64, held: HeldCopy) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            entry.lock().held = Some(held);
+        }
+    }
+
+    /// That copy, and the source, while the daemon is not complete here.
+    pub(crate) fn held_copy(&self, daemon_origin: u64) -> Option<(HeldCopy, u64)> {
+        let entry = self.migrations.get(&daemon_origin)?;
+        let state = entry.lock();
+        state.held.map(|held| (held, state.source_node))
+    }
+
+    /// A number that changes when the copy of `daemon_origin` gets further.
+    pub(crate) fn progress(&self, daemon_origin: u64) -> u64 {
+        let entry = self.migrations.get(&daemon_origin);
+        entry.map_or(0, |entry| {
+            let state = entry.lock();
+            let parts = state.partial_events.values().map(|it| it.arrived as u64);
+            let waiting = state.pending_events.len() as u64 + parts.sum::<u64>();
+            (state.replayed_through.wrapping_mul(1 << 32)).wrapping_add(waiting)
+        })
+    }
+
     /// `true`, once, when a deferred activation's frontier has been
     /// reached: the caller then activates and acknowledges.
     pub fn take_ready_activation(&self, daemon_origin: u64) -> bool {
@@ -884,6 +942,12 @@ impl MigrationTargetHandler {
         // restore against what is now the authoritative copy.
         self.factories.remove(daemon_origin);
         Ok(())
+    }
+
+    /// The orchestrator of a completed migration, and how far it has replayed.
+    pub(crate) fn completed(&self, daemon_origin: u64) -> Option<(u64, u64)> {
+        let done = self.completed.get(&daemon_origin)?;
+        Some((done.orchestrator_node, done.replayed_through))
     }
 
     /// Forget a completed migration's retry-idempotency record. Safe to

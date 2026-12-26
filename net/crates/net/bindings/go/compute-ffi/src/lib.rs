@@ -2267,6 +2267,74 @@ pub extern "C" fn net_compute_migration_phase(
     })
 }
 
+/// The daemons that this node keeps frozen: handed over, and not known to be
+/// live on their target. A JSON array of objects with `origin_hash`,
+/// `other_node`, `reason` (`target-silent`, `target-waiting`, `target-lost-it` or
+/// `taken-back`) and `age_ms`. NULL on a NULL handle. Caller frees via
+/// [`net_compute_free_cstring`].
+#[no_mangle]
+pub extern "C" fn net_compute_frozen_daemons_json(handle: *mut DaemonRuntimeHandle) -> *mut c_char {
+    ffi_guard!(std::ptr::null_mut(), {
+        // SAFETY: the caller passes a live handle or NULL.
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        let frozen = h.inner.frozen_daemons().into_iter();
+        let entries: Vec<String> = frozen
+            .map(|it| {
+                format!(
+                    r#"{{"origin_hash":{},"other_node":{},"reason":"{}","age_ms":{}}}"#,
+                    it.origin_hash,
+                    it.other_node,
+                    it.reason.as_str(),
+                    it.age.as_millis(),
+                )
+            })
+            .collect();
+        CString::new(format!("[{}]", entries.join(",")))
+            .map(|c| c.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+/// Have a frozen daemon go on here, because its target is gone for good. Sets
+/// `*out_goes_on` to 1 if it does, and to 0 if the target still answers: it then
+/// has to drop its copy first, and the daemon goes on by itself. Only to be
+/// called if the target is down and stays down, as it can start a second copy.
+///
+/// On failure, writes a heap-allocated `char*` detail to `*err_out` (caller
+/// frees with [`net_compute_free_cstring`]) and returns
+/// [`NET_COMPUTE_ERR_CALL_FAILED`].
+#[no_mangle]
+pub extern "C" fn net_compute_bring_back(
+    handle: *mut DaemonRuntimeHandle,
+    origin_hash: u64,
+    out_goes_on: *mut u8,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(NET_COMPUTE_ERR_NULL, {
+        // SAFETY: the caller passes a live handle or NULL.
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return NET_COMPUTE_ERR_NULL;
+        };
+        if out_goes_on.is_null() {
+            return NET_COMPUTE_ERR_NULL;
+        }
+        let inner = h.inner.clone();
+        match block_on(async move { inner.bring_back(origin_hash).await }) {
+            Ok(goes_on) => {
+                // SAFETY: not NULL, and the caller passes a writable byte.
+                unsafe { *out_goes_on = u8::from(goes_on) };
+                NET_COMPUTE_OK
+            }
+            Err(e) => {
+                write_err(err_out, &format_sdk_error(&e));
+                NET_COMPUTE_ERR_CALL_FAILED
+            }
+        }
+    })
+}
+
 /// Deliver one event to the daemon at `origin_hash`. The Go
 /// dispatcher's `process` callback fires with the same event
 /// fields; the daemon's outputs push into a fresh `OutputsVec`

@@ -49,8 +49,9 @@ use tokio::task::JoinHandle;
 use super::file::RedexFile;
 use super::replication::{
     ChannelId, ReplicaRole, SyncHeartbeat, SyncNack, SyncNackError, SyncRangePart,
-    SyncRangeRequest, SyncRequest, SyncResponse, QUIET_HEARTBEAT_FACTOR, SYNC_FEATURE_QUIET,
-    SYNC_FEATURE_RANGES, SYNC_FLAG_QUIET,
+    SyncRangeRequest, SyncRequest, SyncResponse, SyncStatePart, SyncStateRequest,
+    QUIET_HEARTBEAT_FACTOR, SYNC_FEATURES, SYNC_FEATURE_QUIET, SYNC_FEATURE_RANGES,
+    SYNC_FLAG_QUIET,
 };
 use super::replication_budget::BandwidthBudget;
 use super::replication_catchup::{
@@ -59,7 +60,8 @@ use super::replication_catchup::{
 use super::replication_coordinator::{ChannelIdentity, CoordinatorError, ReplicationCoordinator};
 use super::replication_heartbeat::HeartbeatTracker;
 use super::replication_limits::{Link, NodeLimits};
-use super::replication_range::{serve_range, RangeOutcome, RangePull, RangeStep, Taken};
+use super::replication_range::{serve_range, RangeOutcome, RangePull, RangeStep, StateStep, Taken};
+use super::replication_state_transfer::{ServedState, StateOutcome};
 use super::replication_step::{
     election_outcome, heartbeat_targets, tick, OutboundMessage, ReplicaRoleExt, TickInputs,
     SYNC_REQUEST_CHUNK_MAX_DEFAULT,
@@ -130,6 +132,24 @@ pub trait ReplicationDispatcher: Send + Sync {
         _msg: SyncRangePart,
     ) -> Result<(), AdapterError> {
         Err(AdapterError::Fatal("range sync is not supported".into()))
+    }
+    /// Send a [`SyncStateRequest`] to the leader `target`. See trait-level
+    /// note on `Ok(())` semantics, and [`Self::send_range_request`] on the
+    /// default.
+    async fn send_state_request(
+        &self,
+        _target: NodeId,
+        _msg: SyncStateRequest,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Fatal("state sync is not supported".into()))
+    }
+    /// Send a [`SyncStatePart`] to `target`. See [`Self::send_state_request`].
+    async fn send_state_part(
+        &self,
+        _target: NodeId,
+        _msg: SyncStatePart,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Fatal("state sync is not supported".into()))
     }
 }
 
@@ -215,6 +235,22 @@ impl ReplicationDispatcher for crate::adapter::net::MeshNode {
     ) -> Result<(), AdapterError> {
         send_redex_payload(self, target, msg.to_bytes()).await
     }
+
+    async fn send_state_request(
+        &self,
+        target: NodeId,
+        msg: SyncStateRequest,
+    ) -> Result<(), AdapterError> {
+        send_redex_payload(self, target, msg.to_bytes()).await
+    }
+
+    async fn send_state_part(
+        &self,
+        target: NodeId,
+        msg: SyncStatePart,
+    ) -> Result<(), AdapterError> {
+        send_redex_payload(self, target, msg.to_bytes()).await
+    }
 }
 
 /// Resolve a `NodeId` to its peer `SocketAddr` and ship `payload`
@@ -290,6 +326,21 @@ pub enum Inbound {
         from: NodeId,
         /// Wire-format part.
         msg: SyncRangePart,
+    },
+    /// Peer (replica) asked us (leader) for the state of the typed store that
+    /// folds the log.
+    SyncStateRequest {
+        /// Originating replica.
+        from: NodeId,
+        /// Wire-format request.
+        msg: SyncStateRequest,
+    },
+    /// Peer (leader) sent one packet of a state we asked for.
+    SyncStatePart {
+        /// Originating leader.
+        from: NodeId,
+        /// Wire-format part. Boxed, as it would make every event larger.
+        msg: Box<SyncStatePart>,
     },
     /// Shutdown signal from `Redex::open_file` cleanup or from
     /// channel-close. Drives `coordinator.transition_to(Idle,
@@ -403,6 +454,7 @@ fn is_priority_event(event: &Inbound) -> bool {
             | Inbound::SyncResponse { .. }
             | Inbound::SyncNack { .. }
             | Inbound::SyncRangePart { .. }
+            | Inbound::SyncStatePart { .. }
     )
 }
 
@@ -783,6 +835,9 @@ struct RuntimeState {
     conceded: AtomicU32,
     /// What this channel shares with the others of its node.
     limits: Arc<NodeLimits>,
+    /// The state of a typed store on this channel that this node, as leader,
+    /// serves to replicas.
+    served: ServedState,
 }
 
 /// Ticks a channel must stay calm before its heartbeats go quiet
@@ -912,14 +967,35 @@ async fn durable_floor_with_heartbeats(
     floor: &AtomicU64,
 ) -> Option<(u64, String)> {
     let durable = floor.load(AtomicOrdering::Acquire);
+    let synced = durable_floor(&inputs.file, floor);
+    with_heartbeats(
+        inputs,
+        coordinator,
+        dispatcher,
+        replica_set,
+        durable,
+        synced,
+    )
+    .await
+}
+
+/// Run `work`, and heartbeat while it takes long, claiming no more than the
+/// tail `durable`.
+async fn with_heartbeats<T>(
+    inputs: &RuntimeInputs,
+    coordinator: &ReplicationCoordinator,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    replica_set: &[NodeId],
+    durable: u64,
+    work: impl std::future::Future<Output = T>,
+) -> T {
     let interval = Duration::from_millis(inputs.heartbeat_ms);
     let mut wait = interval / 4;
-    let synced = durable_floor(&inputs.file, floor);
-    tokio::pin!(synced);
+    tokio::pin!(work);
     loop {
         tokio::select! {
             biased;
-            floor = &mut synced => return floor,
+            done = &mut work => return done,
             _ = tokio::time::sleep(wait) => wait = interval,
         }
         let role = coordinator.role();
@@ -931,7 +1007,7 @@ async fn durable_floor_with_heartbeats(
             tail_seq: (inputs.tail_provider)().min(durable),
             role,
             wall_clock_ms: (inputs.wall_clock_provider)(),
-            features: SYNC_FEATURE_RANGES | SYNC_FEATURE_QUIET,
+            features: SYNC_FEATURES,
         };
         for target in heartbeat_targets(replica_set, inputs.self_node_id) {
             if let Err(e) = dispatcher.send_heartbeat(target, msg.clone()).await {
@@ -1074,6 +1150,7 @@ pub(super) fn spawn_limited_replication_runtime(
         hold_election: AtomicBool::new(false),
         conceded: AtomicU32::new(0),
         limits,
+        served: ServedState::default(),
         placement: inputs.replica_resolver.as_ref().map(|_| PlacementState {
             set: Mutex::new(inputs.replica_set.clone()),
             set_since: Mutex::new(tokio::time::Instant::now()),
@@ -1554,8 +1631,10 @@ async fn on_tick(
         hold_election,
         conceded,
         limits: _,
+        served,
     } = state;
     let hold_election = hold_election.swap(false, AtomicOrdering::AcqRel);
+    served.tidy(coordinator.role() == ReplicaRole::Leader);
     // Source `now` from tokio's clock so the silence-detection
     // pass inside the tracker tick honors tokio::time::pause() in
     // tests and stays coherent with the tokio::time::interval that
@@ -2013,6 +2092,7 @@ async fn on_inbound(
         hold_election: _,
         conceded: _,
         limits,
+        served: _,
     } = state;
     // Peer-auth gate. Every inbound replication message must come
     // from a peer in the channel's configured replica_set; any
@@ -2035,6 +2115,8 @@ async fn on_inbound(
         Inbound::SyncNack { from, .. } => Some(*from),
         Inbound::SyncRangeRequest { from, .. } => Some(*from),
         Inbound::SyncRangePart { from, .. } => Some(*from),
+        Inbound::SyncStateRequest { from, .. } => Some(*from),
+        Inbound::SyncStatePart { from, .. } => Some(*from),
     };
     if let Some(from) = from_node {
         if !current_replica_set(inputs, state).contains(&from) {
@@ -2354,6 +2436,12 @@ async fn on_inbound(
         Inbound::SyncRangePart { from, msg } => {
             on_range_part(inputs, coordinator, dispatcher, state, from, msg).await;
         }
+        Inbound::SyncStateRequest { from, msg } => {
+            on_state_request(inputs, coordinator, dispatcher, state, from, msg).await;
+        }
+        Inbound::SyncStatePart { from, msg } => {
+            on_state_part(inputs, coordinator, dispatcher, state, from, *msg).await;
+        }
         Inbound::SyncNack { from, msg } => {
             // R-12: defense-in-depth — validate channel_id at the
             // runtime boundary.
@@ -2480,9 +2568,30 @@ async fn on_inbound(
                             target = target,
                             "replication: NACK BadRange — local tail skipped to leader's first-retained seq"
                         ),
-                        Err(e) => stuck_behind_retention(inputs, coordinator, state, from, target, e),
+                        Err(e) => {
+                            let behind = Behind {
+                                leader: from,
+                                first_kept: target,
+                                known,
+                            };
+                            behind_retention(inputs, coordinator, dispatcher, state, behind, e)
+                                .await;
+                        }
                     }
                 }
+                // Only a state request is refused like this.
+                SyncNackError::NoState if pulling => {
+                    let why = format!("its leader gives no state: {}", msg.detail);
+                    let first_kept = msg.leader_first_retained_seq;
+                    let error = super::RedexError::Channel(why);
+                    stuck_behind_retention(inputs, coordinator, state, from, first_kept, error);
+                }
+                SyncNackError::StateGone if pulling => {
+                    // Its log has gone on past the state. The next tick asks
+                    // for another, not too often.
+                    lost_the_race(coordinator, state, from, msg.leader_first_retained_seq);
+                }
+                SyncNackError::NoState | SyncNackError::StateGone => {}
                 SyncNackError::Diverged => {
                     tracing::error!(
                         from = from,
@@ -2769,7 +2878,14 @@ async fn apply_chunk(
                         }
                     }
                 }
-                Err(e) => stuck_behind_retention(inputs, coordinator, state, from, first_seq, e),
+                Err(e) => {
+                    let behind = Behind {
+                        leader: from,
+                        first_kept: first_seq,
+                        known: trimmed,
+                    };
+                    behind_retention(inputs, coordinator, dispatcher, state, behind, e).await;
+                }
             }
         }
         Err(e) => {
@@ -2812,12 +2928,7 @@ async fn skip_ahead(
 ) -> Result<(), super::RedexError> {
     #[cfg(feature = "redex-disk")]
     {
-        use super::replication_config::BehindRetention;
-        let reset = known
-            && coordinator.config().on_behind_retention == BehindRetention::Reset
-            && coordinator.divergence().is_none()
-            && follows(coordinator, state, leader);
-        if reset && inputs.file.is_disk_backed() {
+        if known && may_reset(inputs, coordinator, &state.tracker, leader) {
             let set_aside = on_file(&inputs.file, move |file| file.reset_to(target)).await?;
             if let Some(events) = set_aside {
                 tracing::warn!(
@@ -2838,6 +2949,93 @@ async fn skip_ahead(
         coordinator.restart_tail_seq();
     }
     Ok(())
+}
+
+/// Whether this replica may give its log up for what `leader` has: the channel
+/// is configured so, and nothing speaks against it.
+#[cfg(feature = "redex-disk")]
+fn may_reset(
+    inputs: &RuntimeInputs,
+    coordinator: &ReplicationCoordinator,
+    tracker: &Mutex<HeartbeatTracker>,
+    leader: NodeId,
+) -> bool {
+    use super::replication_config::BehindRetention;
+    inputs.file.is_disk_backed()
+        && coordinator.config().on_behind_retention == BehindRetention::Reset
+        && coordinator.divergence().is_none()
+        && coordinator.role() == ReplicaRole::Replica
+        && tracker.lock().believed_leader() == Some(leader)
+}
+
+/// The local log cannot be moved to where the leader's begins.
+struct Behind {
+    leader: NodeId,
+    /// The first event the leader still has.
+    first_kept: u64,
+    /// Whether the leader said that its log begins there.
+    known: bool,
+}
+
+/// The local file refused to move, for `error`. If that is because a typed
+/// store folds it, the store's state has to move too: ask the leader for its
+/// own. Otherwise, or if that cannot be, this replica is stuck.
+#[cfg_attr(not(feature = "redex-disk"), allow(unused_mut, unused_variables))]
+async fn behind_retention(
+    inputs: &RuntimeInputs,
+    coordinator: &ReplicationCoordinator,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    behind: Behind,
+    mut error: super::RedexError,
+) {
+    let Behind {
+        leader,
+        first_kept,
+        known,
+    } = behind;
+    #[cfg(feature = "redex-disk")]
+    if known && may_reset(inputs, coordinator, &state.tracker, leader) {
+        let from = inputs.file.next_seq();
+        let pulling = state
+            .pull
+            .lock()
+            .as_ref()
+            .is_some_and(|p| p.leader == leader && p.base_seq == from && p.state.is_some());
+        if pulling {
+            return;
+        }
+        let gives_states = {
+            let peer = state.tracker.lock().peer_state(leader);
+            peer.is_some_and(|p| p.features & super::replication::SYNC_FEATURE_STATE != 0)
+        };
+        let mut id = [0u8; 8];
+        match inputs.file.replaceable_store() {
+            Err(why) => {
+                error = super::RedexError::Channel(format!("{error} ({why})"));
+            }
+            Ok(_) if !gives_states => {
+                error = super::RedexError::Channel(format!(
+                    "{error}, and the leader's version cannot send its state"
+                ));
+            }
+            Ok(kind) if getrandom::fill(&mut id).is_ok() => {
+                tracing::info!(
+                    channel = %inputs.channel.channel_name,
+                    leader = format!("{leader:#x}"),
+                    first_kept,
+                    "replication: the store on this replica has missed events; asking for the \
+                     leader's state"
+                );
+                let (id, now) = (u64::from_le_bytes(id), tokio::time::Instant::now());
+                let pull = RangePull::of_state(leader, id, from, kind, now);
+                *state.pull.lock() = Some(pull);
+                return next_window(inputs, dispatcher, state).await;
+            }
+            Ok(_) => {}
+        }
+    }
+    stuck_behind_retention(inputs, coordinator, state, leader, first_kept, error);
 }
 
 /// The leader trimmed the event this replica skipped to before it arrived.
@@ -2890,7 +3088,7 @@ async fn on_divergence(
     state.backoff.lock().record_empty(leader, now);
 }
 
-/// The local file refused to skip to `first_kept`, the oldest event `leader`
+/// The local file could not go on at `first_kept`, the oldest event `leader`
 /// still has: this replica gets no further events from it. Asking again gets
 /// the same answer until an operator, or another leader, changes something, so
 /// say so and let the catch-up backoff space the attempts out.
@@ -2913,7 +3111,8 @@ fn stuck_behind_retention(
         %error,
         "replication: this replica is stuck: the leader has trimmed events it still needs, and \
          its file does not skip them; set on_behind_retention to Reset, or move the channel's \
-         directory here away while it is closed"
+         directory here away while it is closed. A typed store also has to be open here and on \
+         the leader"
     );
 }
 
@@ -3013,13 +3212,30 @@ async fn request_range(
     state: &RuntimeState,
 ) {
     let now = tokio::time::Instant::now();
+    let mut state_msgs = Vec::new();
     let (leader, msgs) = {
         let mut slot = state.pull.lock();
         let Some(pull) = slot.as_mut() else {
             return;
         };
         pull.retry_at = now + pull.patience((inputs.rtt_lookup)(pull.leader));
-        let ranges = pull.requests();
+        let mut ranges = pull.requests();
+        if let Some(stream) = &pull.state {
+            let message = |(offset, len)| SyncStateRequest {
+                channel_id: inputs.channel_id,
+                since_seq: pull.base_seq,
+                kind: stream.kind,
+                snapshot: stream.offer.map(|offer| offer.digest),
+                offset,
+                len,
+                request_id: pull.id,
+                class: inputs.default_bandwidth_class,
+            };
+            state_msgs = std::mem::take(&mut ranges)
+                .into_iter()
+                .map(message)
+                .collect();
+        }
         let message = |(offset, len)| SyncRangeRequest {
             channel_id: inputs.channel_id,
             since_seq: pull.base_seq,
@@ -3038,6 +3254,12 @@ async fn request_range(
     for msg in msgs {
         if let Err(e) = dispatcher.send_range_request(leader, msg).await {
             tracing::trace!(target = ?leader, error = ?e, "replication: range request send failed");
+            return;
+        }
+    }
+    for msg in state_msgs {
+        if let Err(e) = dispatcher.send_state_request(leader, msg).await {
+            tracing::trace!(target = ?leader, error = ?e, "replication: state request send failed");
             return;
         }
     }
@@ -3067,7 +3289,10 @@ async fn on_pull_timeout(
     if again {
         next_window(inputs, dispatcher, state).await;
     } else {
-        *state.pull.lock() = None;
+        let given_up = state.pull.lock().take();
+        if given_up.is_some_and(|pull| pull.state.is_some()) {
+            coordinator.metrics().incr_behind_retention();
+        }
         let now = tokio::time::Instant::now().into_std();
         state.backoff.lock().record_empty(leader, now);
         tracing::warn!(
@@ -3095,7 +3320,7 @@ async fn on_range_part(
         let mut slot = state.pull.lock();
         let Some(pull) = slot
             .as_mut()
-            .filter(|p| p.leader == from && p.id == part.request_id)
+            .filter(|p| p.leader == from && p.id == part.request_id && p.state.is_none())
         else {
             return;
         };
@@ -3176,16 +3401,10 @@ async fn on_range_request(
         request_id: msg.request_id,
         detail,
     };
-    let fraction = inputs.background_fraction;
-    let link = link_to(coordinator, from);
     let outcome = if coordinator.role() != ReplicaRole::Leader {
         Err(refuse(SyncNackError::NotLeader, 0, String::new()))
     } else {
-        // No more than the class can ever be granted, so that a retry of a
-        // refused request succeeds once the bucket has filled.
-        let grant = state.budget.lock().max_range_grant(msg.class, fraction);
-        let grant = grant.min(link.max_range_grant(msg.class, fraction));
-        let grant = grant.min(u64::from(u32::MAX)) as u32;
+        let grant = range_grant(inputs, coordinator, state, from, msg.class);
         match serve_range(&inputs.file, &msg, inputs.channel_id, grant) {
             RangeOutcome::Nack {
                 error_code,
@@ -3194,16 +3413,9 @@ async fn on_range_request(
             } => Err(refuse(error_code, leader_first_retained_seq, detail)),
             RangeOutcome::Parts(parts) => {
                 let bytes: u64 = parts.iter().map(|p| p.bytes.len() as u64).sum();
-                let now = tokio::time::Instant::now().into_std();
-                let mut budget = state.budget.lock();
-                let within = budget.try_consume_with_class(bytes, msg.class, now, fraction);
-                let limits = &state.limits;
-                if within && limits.admit(link, bytes, msg.class, false, now, fraction) {
+                if admit_range(inputs, coordinator, state, from, msg.class, bytes) {
                     Ok((parts, bytes))
                 } else {
-                    if within {
-                        budget.refund(bytes);
-                    }
                     Err(refuse(SyncNackError::Backpressure, 0, String::new()))
                 }
             }
@@ -3223,12 +3435,243 @@ async fn on_range_request(
         let bytes = part.bytes.len() as u64;
         if let Err(e) = dispatcher.send_range_part(from, part).await {
             // Give back what did not go out; the replica asks again.
-            state.budget.lock().refund(unsent);
-            state.limits.refund(link, unsent);
+            refund_range(coordinator, state, from, unsent);
             tracing::trace!(from = from, error = ?e, "replication: range part send failed");
             return;
         }
         unsent -= bytes;
+    }
+}
+
+/// The most bytes one answer to `peer` may have. No more than the class can
+/// ever be granted, so that a retry of a refused request succeeds once the
+/// bucket has filled.
+fn range_grant(
+    inputs: &RuntimeInputs,
+    coordinator: &ReplicationCoordinator,
+    state: &RuntimeState,
+    peer: NodeId,
+    class: super::bandwidth::BandwidthClass,
+) -> u32 {
+    let fraction = inputs.background_fraction;
+    let link = link_to(coordinator, peer);
+    let grant = state.budget.lock().max_range_grant(class, fraction);
+    let grant = grant.min(link.max_range_grant(class, fraction));
+    grant.min(u64::from(u32::MAX)) as u32
+}
+
+/// Whether `bytes` may go to `peer` now, by the budgets of the channel and of
+/// the link.
+fn admit_range(
+    inputs: &RuntimeInputs,
+    coordinator: &ReplicationCoordinator,
+    state: &RuntimeState,
+    peer: NodeId,
+    class: super::bandwidth::BandwidthClass,
+    bytes: u64,
+) -> bool {
+    let fraction = inputs.background_fraction;
+    let now = tokio::time::Instant::now().into_std();
+    let mut budget = state.budget.lock();
+    if !budget.try_consume_with_class(bytes, class, now, fraction) {
+        return false;
+    }
+    let link = link_to(coordinator, peer);
+    let admitted = state.limits.admit(link, bytes, class, false, now, fraction);
+    if !admitted {
+        budget.refund(bytes);
+    }
+    admitted
+}
+
+/// Give back what [`admit_range`] admitted and was not sent.
+fn refund_range(
+    coordinator: &ReplicationCoordinator,
+    state: &RuntimeState,
+    peer: NodeId,
+    bytes: u64,
+) {
+    state.budget.lock().refund(bytes);
+    state.limits.refund(link_to(coordinator, peer), bytes);
+}
+
+/// Leader-side: answer a replica that asks for the state of a typed store.
+async fn on_state_request(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    from: NodeId,
+    msg: SyncStateRequest,
+) {
+    if msg.channel_id != inputs.channel_id {
+        return;
+    }
+    let outcome = if coordinator.role() != ReplicaRole::Leader {
+        StateOutcome::Nack(SyncNackError::NotLeader, String::new())
+    } else {
+        let grant = range_grant(inputs, coordinator, state, from, msg.class);
+        state.served.serve(&inputs.file, &msg, grant)
+    };
+    let size = |parts: &[SyncStatePart]| parts.iter().map(|p| p.bytes.len() as u64).sum();
+    let refusal = match outcome {
+        StateOutcome::Parts(parts) => {
+            let mut unsent: u64 = size(&parts);
+            if admit_range(inputs, coordinator, state, from, msg.class, unsent) {
+                coordinator.metrics().incr_sync_bytes(unsent);
+                for part in parts {
+                    let bytes = part.bytes.len() as u64;
+                    if let Err(e) = dispatcher.send_state_part(from, part).await {
+                        refund_range(coordinator, state, from, unsent);
+                        tracing::trace!(from = from, error = ?e, "replication: state part send failed");
+                        return;
+                    }
+                    unsent -= bytes;
+                }
+                return;
+            }
+            (SyncNackError::Backpressure, String::new())
+        }
+        StateOutcome::Nack(error_code, detail) => (error_code, detail),
+    };
+    let nack = SyncNack {
+        channel_id: inputs.channel_id,
+        since_seq: msg.since_seq,
+        error_code: refusal.0,
+        leader_first_retained_seq: super::replication_catchup::leader_first_retained(&inputs.file),
+        request_id: msg.request_id,
+        detail: refusal.1,
+    };
+    if let Err(e) = dispatcher.send_sync_nack(from, nack).await {
+        tracing::trace!(from = from, error = ?e, "replication: state NACK send failed");
+    }
+}
+
+/// Fold one part of the leader's state into the pull, and install the state
+/// once it is whole.
+#[cfg_attr(not(feature = "redex-disk"), allow(unused_variables))]
+async fn on_state_part(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    from: NodeId,
+    part: SyncStatePart,
+) {
+    // The same gates as a part of the log has.
+    if part.channel_id != inputs.channel_id || !follows(coordinator, state, from) {
+        return;
+    }
+    let tail = inputs.file.next_seq();
+    let step = {
+        let mut slot = state.pull.lock();
+        let Some(pull) = slot
+            .as_mut()
+            .filter(|p| p.leader == from && p.id == part.request_id && p.state.is_some())
+        else {
+            return;
+        };
+        if pull.base_seq != tail {
+            // Events have come after all, or the log is another.
+            *slot = None;
+            return;
+        }
+        let step = pull.accept_state(part);
+        match step {
+            StateStep::Wait => {
+                let patience = pull.patience((inputs.rtt_lookup)(from));
+                pull.retry_at = tokio::time::Instant::now() + patience;
+            }
+            StateStep::Gap => {}
+            StateStep::WindowDone => pull.turn = None,
+            StateStep::Whole(_) | StateStep::Malformed(_) => *slot = None,
+        }
+        step
+    };
+    match step {
+        StateStep::Wait => {}
+        StateStep::Gap => request_range(inputs, dispatcher, state).await,
+        StateStep::WindowDone => next_window(inputs, dispatcher, state).await,
+        StateStep::Malformed(why) => {
+            let error =
+                super::RedexError::Channel(format!("its leader's state is unusable: {why}"));
+            stuck_behind_retention(inputs, coordinator, state, from, tail, error);
+        }
+        #[cfg(feature = "redex-disk")]
+        StateStep::Whole(snapshot) => {
+            install_state(inputs, coordinator, dispatcher, state, from, tail, snapshot).await;
+        }
+        // Nothing asks for one without it.
+        #[cfg(not(feature = "redex-disk"))]
+        StateStep::Whole(_) => {}
+    }
+}
+
+/// Replica-side: put the state that `leader` sent in the place of the local
+/// one, and move the log to where it ends. The local log ends at `tail`.
+#[cfg(feature = "redex-disk")]
+async fn install_state(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    leader: NodeId,
+    tail: u64,
+    snapshot: super::store_state::StateSnapshot,
+) {
+    let through = snapshot.through_seq;
+    let still_follows = {
+        let (coordinator, tracker) = (coordinator.clone(), state.tracker.clone());
+        // Checked before the state was asked for; only this can change.
+        move || {
+            coordinator.divergence().is_none()
+                && coordinator.role() == ReplicaRole::Replica
+                && tracker.lock().believed_leader() == Some(leader)
+        }
+    };
+    let install = on_file(&inputs.file, move |file| {
+        file.install_state(&snapshot, tail, &still_follows)
+    });
+    let claimed = if inputs.file.awaits_first_event() {
+        0
+    } else {
+        tail.min(state.durable_floor.load(AtomicOrdering::Acquire))
+    };
+    let replica_set = current_replica_set(inputs, state);
+    let installed = with_heartbeats(
+        inputs,
+        coordinator,
+        dispatcher,
+        &replica_set,
+        claimed,
+        install,
+    )
+    .await;
+    match installed {
+        Ok(set_aside) => {
+            tracing::warn!(
+                channel = %inputs.channel.channel_name,
+                leader = format!("{leader:#x}"),
+                through,
+                ?set_aside,
+                "replication: the store on this replica took over its leader's state; its own \
+                 state and events are set aside"
+            );
+            state.backoff.lock().record_progress(leader);
+            // The leader is to confirm the digest that came with the state.
+            *state.verified.lock() = None;
+            let new_tail = inputs.file.next_seq();
+            note_applied(inputs, coordinator, &state.durable_floor, None, new_tail);
+            continue_catchup(inputs, coordinator, dispatcher, state, leader, new_tail).await;
+        }
+        Err(e) => stuck_behind_retention(
+            inputs,
+            coordinator,
+            state,
+            leader,
+            through.saturating_add(1),
+            e,
+        ),
     }
 }
 
@@ -3584,10 +4027,19 @@ mod tests {
         sync_responses: ParkingMutex<Vec<(NodeId, SyncResponse)>>,
         sync_nacks: ParkingMutex<Vec<(NodeId, SyncNack)>>,
         range_parts: ParkingMutex<Vec<(NodeId, SyncRangePart)>>,
+        state_requests: ParkingMutex<Vec<(NodeId, SyncStateRequest)>>,
     }
 
     #[async_trait::async_trait]
     impl ReplicationDispatcher for RecorderDispatcher {
+        async fn send_state_request(
+            &self,
+            target: NodeId,
+            msg: SyncStateRequest,
+        ) -> Result<(), AdapterError> {
+            self.state_requests.lock().push((target, msg));
+            Ok(())
+        }
         async fn send_range_part(
             &self,
             target: NodeId,
@@ -3712,6 +4164,7 @@ mod tests {
             hold_election: AtomicBool::new(false),
             conceded: AtomicU32::new(0),
             limits: Arc::new(NodeLimits::new()),
+            served: ServedState::default(),
         }
     }
 
@@ -4603,6 +5056,7 @@ mod tests {
                 hold_election: AtomicBool::new(false),
                 conceded: AtomicU32::new(0),
                 limits: Arc::new(NodeLimits::new()),
+                served: ServedState::default(),
             },
             event,
         )
@@ -4650,6 +5104,7 @@ mod tests {
                     hold_election: AtomicBool::new(false),
                     conceded: AtomicU32::new(0),
                     limits: Arc::new(NodeLimits::new()),
+                    served: ServedState::default(),
                 },
                 event,
             )
@@ -5591,6 +6046,7 @@ mod tests {
                 hold_election: AtomicBool::new(false),
                 conceded: AtomicU32::new(0),
                 limits: Arc::new(NodeLimits::new()),
+                served: ServedState::default(),
             },
             event,
         )
@@ -5674,6 +6130,7 @@ mod tests {
                 hold_election: AtomicBool::new(false),
                 conceded: AtomicU32::new(0),
                 limits: Arc::new(NodeLimits::new()),
+                served: ServedState::default(),
             },
             event,
         )
@@ -6142,6 +6599,8 @@ mod tests {
         /// Behave as a node that predates range sync.
         old: bool,
         range_messages: std::sync::atomic::AtomicUsize,
+        /// Messages sent that ask for a state or carry one.
+        state_messages: std::sync::atomic::AtomicUsize,
         /// Run the runtime with `quiet_when_idle`.
         quiet: bool,
         /// Heartbeats sent.
@@ -6215,6 +6674,27 @@ mod tests {
         async fn send_range_part(&self, _: NodeId, msg: SyncRangePart) -> Result<(), AdapterError> {
             self.deliver_range(Inbound::SyncRangePart { from: self.me, msg })
                 .await
+        }
+        async fn send_state_request(
+            &self,
+            _: NodeId,
+            msg: SyncStateRequest,
+        ) -> Result<(), AdapterError> {
+            self.state_messages.fetch_add(1, AtomicOrdering::Relaxed);
+            self.deliver_range(Inbound::SyncStateRequest { from: self.me, msg })
+                .await
+        }
+        async fn send_state_part(&self, _: NodeId, msg: SyncStatePart) -> Result<(), AdapterError> {
+            self.state_messages.fetch_add(1, AtomicOrdering::Relaxed);
+            // Through the codec, as a packet would carry it.
+            let wire = msg.to_bytes();
+            assert!(wire.len() <= net_wire::protocol::MAX_EVENT_SIZE);
+            let msg = SyncStatePart::from_bytes(&wire).unwrap();
+            self.deliver_range(Inbound::SyncStatePart {
+                from: self.me,
+                msg: Box::new(msg),
+            })
+            .await
         }
     }
 
@@ -7393,6 +7873,490 @@ mod tests {
             on_inbound(&inputs, &coord, &dispatcher, &state, event).await;
             assert_eq!(replica.len_and_next_seq(), (3, 3), "{doubt:?}");
             assert!(set_aside_in(&dir).is_empty(), "{doubt:?}");
+        }
+    }
+
+    // ── A typed store behind retention
+    //    (TYPED_STORE_SNAPSHOT_TRANSFER_PLAN.md) ──
+
+    #[cfg(all(feature = "cortex", feature = "redex-disk"))]
+    mod typed_stores {
+        use super::super::super::replication_config::BehindRetention;
+        use super::super::super::store_state::tests::rows;
+        use super::super::super::{Redex, RedexFileConfig};
+        use super::*;
+        use crate::adapter::net::cortex::tasks::TasksAdapter;
+
+        const CHANNEL: &str = "cortex/tasks";
+        const LEADER: NodeId = 0x20;
+        const REPLICA: NodeId = 0x10;
+
+        /// A leader and a replica of a tasks store. The leader wrote more than
+        /// a few windows of state and kept the last five events. The replica
+        /// has the first three.
+        struct Stores {
+            _dir: tempfile::TempDir,
+            leader: Redex,
+            leading: Option<TasksAdapter>,
+            log: RedexFile,
+            following: TasksAdapter,
+            copy: RedexFile,
+        }
+
+        async fn stores() -> Stores {
+            let name = ChannelName::new(CHANNEL).unwrap();
+            let leader = Redex::new();
+            let leading = TasksAdapter::open(&leader, 0xA).await.unwrap();
+            let mut last = 0;
+            for id in 0..3_000 {
+                let title = format!("{id} {}", "x".repeat(300));
+                last = leading.create(id, title, id).unwrap();
+            }
+            leading.wait_for_seq(last).await.unwrap();
+            let log = leader.open_file(&name, RedexFileConfig::default()).unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let config = RedexFileConfig::default().with_persistent(true);
+            let replica = Redex::new().with_persistent_dir(dir.path());
+            let opened = TasksAdapter::open_with_config(&replica, 0xB, config.clone()).await;
+            let following = opened.unwrap();
+            let copy = replica.open_file(&name, config).unwrap();
+            for event in log.read_range(0, 3) {
+                copy.append(&event.payload).unwrap();
+            }
+            following.wait_for_seq(2).await.unwrap();
+            log.trim_folded_below(last - 4).unwrap();
+            Stores {
+                _dir: dir,
+                leader,
+                leading: Some(leading),
+                log,
+                following,
+                copy,
+            }
+        }
+
+        impl Stores {
+            fn inputs(&self, me: NodeId) -> RuntimeInputs {
+                let file = if me == LEADER { &self.log } else { &self.copy };
+                RuntimeInputs {
+                    channel_id: channel_id_for(CHANNEL),
+                    heartbeat_ms: 100,
+                    bootstrap_replica: true,
+                    leader_pinned: Some(LEADER),
+                    ..inputs_over(me, vec![REPLICA, LEADER], file.clone())
+                }
+            }
+
+            /// Let the two replicate over `link`.
+            fn link(
+                &self,
+                policy: BehindRetention,
+                link: impl Fn(NodeId) -> LossyLink,
+            ) -> ([Arc<LossyLink>; 2], Arc<ReplicationCoordinator>) {
+                let start = |me: NodeId| {
+                    let coordinator = coordinator(policy);
+                    let link = Arc::new(LossyLink { me, ..link(me) });
+                    let handle = spawn_limited_replication_runtime(
+                        self.inputs(me),
+                        coordinator.clone(),
+                        link.clone(),
+                        build_budget(),
+                        Arc::new(NodeLimits::new()),
+                    );
+                    (link, Arc::new(handle), coordinator)
+                };
+                let (replica, replica_handle, coordinator) = start(REPLICA);
+                let (leader, leader_handle, _) = start(LEADER);
+                let _ = replica.peer.set(leader_handle);
+                let _ = leader.peer.set(replica_handle);
+                ([replica, leader], coordinator)
+            }
+
+            fn caught_up(&self) -> bool {
+                let leading = self.leading.as_ref().unwrap();
+                self.copy.next_seq() == self.log.next_seq()
+                    && rows(&self.following) == rows(leading)
+            }
+
+            fn untouched(&self) -> bool {
+                self.copy.len_and_next_seq() == (3, 3) && rows(&self.following).len() == 3
+            }
+        }
+
+        fn coordinator(policy: BehindRetention) -> Arc<ReplicationCoordinator> {
+            Arc::new(ReplicationCoordinator::new(
+                ChannelIdentity {
+                    channel_name: CHANNEL.to_string(),
+                    origin_hash: 0xCAFE_BABE,
+                },
+                ReplicationConfig::new().with_on_behind_retention(policy),
+                Arc::new(NoopTagSink),
+                &ReplicationMetricsRegistry::new(),
+            ))
+        }
+
+        fn stuck(coordinator: &ReplicationCoordinator) -> u64 {
+            let total = &coordinator.metrics().behind_retention_total;
+            total.load(AtomicOrdering::Relaxed)
+        }
+
+        fn link(lose_every: usize, old: bool) -> LossyLink {
+            LossyLink {
+                lose_every,
+                old,
+                ..Default::default()
+            }
+        }
+
+        async fn within(seconds: u64, what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn state_messages(links: &[Arc<LossyLink>; 2]) -> usize {
+            let sent = |link: &Arc<LossyLink>| link.state_messages.load(AtomicOrdering::Relaxed);
+            links.iter().map(sent).sum()
+        }
+
+        /// The state crosses the link in many packets, some of them lost, and
+        /// the store goes on from there.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_store_behind_retention_gets_its_leaders_state() {
+            for lose_every in [0, 7] {
+                let stores = stores().await;
+                let (links, coordinator) =
+                    stores.link(BehindRetention::Reset, |_| link(lose_every, false));
+                within(20, "it never got the state", || stores.caught_up()).await;
+                assert_eq!(rows(&stores.following).len(), 3_000);
+                assert!(state_messages(&links) > 100);
+                assert_eq!(stuck(&coordinator), 0);
+                let leading = stores.leading.as_ref().unwrap();
+                leading.delete(7).unwrap();
+                let last = leading.create(9_000, "after", 1).unwrap();
+                leading.wait_for_seq(last).await.unwrap();
+                within(20, "it did not go on", || stores.caught_up()).await;
+                assert_eq!(
+                    stores.copy.chain_digest_before(last + 1),
+                    stores.log.chain_digest_before(last + 1)
+                );
+                assert!(coordinator.divergence().is_none());
+            }
+        }
+
+        /// The leader has the log only. The replica says that it is stuck, and
+        /// loses nothing; once the store is open there, it gets the state.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_leader_without_the_store_gives_no_state() {
+            let mut stores = stores().await;
+            stores.leading.take().unwrap().close().unwrap();
+            let (links, coordinator) = stores.link(BehindRetention::Reset, |_| link(0, false));
+            within(20, "nothing was said", || stuck(&coordinator) > 0).await;
+            assert!(state_messages(&links) > 0, "it was asked");
+            assert!(stores.untouched());
+
+            // One that has every event: what is left of the log does not do.
+            assert!(TasksAdapter::open(&stores.leader, 0xA).await.is_err());
+            assert!(stores.untouched());
+        }
+
+        /// A leader that predates states is not asked for one. Nor is one asked
+        /// if the channel holds, or if the replica is quarantined.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn no_state_is_asked_for_without_need_or_leave() {
+            for (policy, old) in [
+                (BehindRetention::Reset, true),
+                (BehindRetention::Hold, false),
+            ] {
+                let stores = stores().await;
+                let (links, coordinator) = stores.link(policy, |me| link(0, old && me == LEADER));
+                within(20, "nothing was said", || stuck(&coordinator) > 2).await;
+                assert_eq!(state_messages(&links), 0, "{policy:?}");
+                assert!(stores.untouched(), "{policy:?}");
+            }
+            let stores = stores().await;
+            let (links, coordinator) = stores.link(BehindRetention::Reset, |_| link(0, false));
+            let divergence = Divergence {
+                leader: LEADER,
+                below_seq: 3,
+            };
+            coordinator.quarantine(divergence).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(state_messages(&links), 0);
+            assert!(stores.untouched());
+        }
+
+        /// A replica that was told it is behind and has asked for the state,
+        /// with the id of its request.
+        async fn asking(stores: &Stores) -> (RuntimeState, Arc<ReplicationCoordinator>, u64) {
+            let (state, coordinator) = (fresh_state(), coordinator(BehindRetention::Reset));
+            let selected = TransitionSignal::CapabilitySelected;
+            coordinator
+                .transition_to(ReplicaRole::Replica, selected)
+                .await
+                .unwrap();
+            let now = tokio::time::Instant::now().into_std();
+            {
+                let mut tracker = state.tracker.lock();
+                tracker.record_heartbeat(LEADER, ReplicaRole::Leader, 3_000, now);
+                tracker.record_features(LEADER, SYNC_FEATURES);
+            }
+            state.outstanding.lock().record(LEADER, 7, now);
+            let msg = SyncNack {
+                channel_id: channel_id_for(CHANNEL),
+                since_seq: 3,
+                error_code: SyncNackError::BadRange,
+                leader_first_retained_seq: 2_995,
+                request_id: 7,
+                detail: String::new(),
+            };
+            let nack = Inbound::SyncNack { from: LEADER, msg };
+            let out = deliver(stores, &state, &coordinator, nack).await;
+            let requests = out.state_requests.lock();
+            assert_eq!(requests.len(), 1);
+            let (to, request) = &requests[0];
+            assert_eq!((*to, request.since_seq, request.offset), (LEADER, 3, 0));
+            assert_eq!((request.kind, request.snapshot), (1, None));
+            (state, coordinator, request.request_id)
+        }
+
+        async fn deliver(
+            stores: &Stores,
+            state: &RuntimeState,
+            coordinator: &Arc<ReplicationCoordinator>,
+            event: Inbound,
+        ) -> Arc<RecorderDispatcher> {
+            let inputs = RuntimeInputs {
+                // With a node that is a replica too, and not the leader.
+                replica_set: vec![REPLICA, LEADER, 0x30],
+                ..stores.inputs(REPLICA)
+            };
+            let out = Arc::new(RecorderDispatcher::default());
+            let dispatcher = out.clone() as Arc<dyn ReplicationDispatcher>;
+            on_inbound(&inputs, coordinator, &dispatcher, state, event).await;
+            out
+        }
+
+        /// The packets of the leader's whole state, for the request `id`.
+        fn parts_of(stores: &Stores, id: u64) -> Vec<SyncStatePart> {
+            let state = stores.log.cut_state(1).unwrap();
+            let total_len = state.bytes.len() as u64;
+            let window = u64::from(super::super::super::replication_range::RANGE_WINDOW_BYTES);
+            let part = |offset: u64| SyncStatePart {
+                channel_id: channel_id_for(CHANNEL),
+                request_id: id,
+                through_seq: state.through_seq,
+                chain_digest: state.chain_digest,
+                total_len,
+                digest: state.digest,
+                offset,
+                reply_end: ((offset / window + 1) * window).min(total_len),
+                bytes: state
+                    .bytes
+                    .slice(offset as usize..(offset + 4_096).min(total_len) as usize),
+            };
+            (0..total_len).step_by(4_096).map(part).collect()
+        }
+
+        /// What was not asked for, or does not come from the leader, is
+        /// ignored: the pull goes on, and completes.
+        #[tokio::test]
+        async fn a_state_that_was_not_asked_for_is_ignored() {
+            let stores = stores().await;
+            let (state, coordinator, id) = asking(&stores).await;
+            let parts = parts_of(&stores, id);
+            let mut other_id = parts.clone();
+            other_id.iter_mut().for_each(|p| p.request_id ^= 1);
+            let mut other_channel = parts.clone();
+            let channel_id = channel_id_for("cortex/memories");
+            other_channel
+                .iter_mut()
+                .for_each(|p| p.channel_id = channel_id);
+            for (from, parts) in [
+                (0x30, &parts),
+                (0x40, &parts),
+                (LEADER, &other_id),
+                (LEADER, &other_channel),
+            ] {
+                for msg in parts.clone() {
+                    let msg = Box::new(msg);
+                    let part = Inbound::SyncStatePart { from, msg };
+                    deliver(&stores, &state, &coordinator, part).await;
+                }
+                assert!(state.pull.lock().is_some());
+                assert!(stores.untouched());
+            }
+            for msg in parts.clone() {
+                let part = Inbound::SyncStatePart {
+                    from: LEADER,
+                    msg: Box::new(msg),
+                };
+                deliver(&stores, &state, &coordinator, part).await;
+            }
+            assert!(stores.caught_up());
+            assert!(state.pull.lock().is_none(), "nothing is left to fetch");
+
+            // The same again, with no request open.
+            let before = rows(&stores.following);
+            for msg in parts {
+                let part = Inbound::SyncStatePart {
+                    from: LEADER,
+                    msg: Box::new(msg),
+                };
+                deliver(&stores, &state, &coordinator, part).await;
+            }
+            assert_eq!(rows(&stores.following), before);
+            assert_eq!(stuck(&coordinator), 0);
+        }
+
+        /// A state that is not what it says ends the pull. The replica keeps
+        /// what it has, is counted, and may ask again.
+        #[tokio::test]
+        async fn a_state_that_is_not_what_it_says_is_refused() {
+            type Damage = fn(&mut Vec<SyncStatePart>);
+            let damages: [(&str, Damage); 8] = [
+                ("one byte", |parts| {
+                    let mut bytes = parts[9].bytes.to_vec();
+                    bytes[100] ^= 1;
+                    parts[9].bytes = bytes.into();
+                }),
+                ("another position", |parts| {
+                    parts.iter_mut().for_each(|p| p.through_seq += 1);
+                }),
+                ("another history", |parts| {
+                    parts.iter_mut().for_each(|p| p.chain_digest ^= 1);
+                }),
+                ("cut short", |parts| {
+                    parts.truncate(20);
+                    parts.iter_mut().for_each(|p| {
+                        p.total_len = 20 * 4_096;
+                        p.reply_end = p.total_len;
+                    });
+                }),
+                ("two snapshots", |parts| parts[5].digest[0] ^= 1),
+                ("too large", |parts| {
+                    parts.iter_mut().for_each(|p| p.total_len = u64::MAX);
+                }),
+                ("no length", |parts| parts[0].total_len = 0),
+                ("older than the replica", |parts| {
+                    parts.iter_mut().for_each(|p| p.through_seq = 2);
+                }),
+            ];
+            for (what, damage) in damages {
+                let stores = stores().await;
+                let (state, coordinator, id) = asking(&stores).await;
+                let mut parts = parts_of(&stores, id);
+                damage(&mut parts);
+                for msg in parts {
+                    let part = Inbound::SyncStatePart {
+                        from: LEADER,
+                        msg: Box::new(msg),
+                    };
+                    deliver(&stores, &state, &coordinator, part).await;
+                }
+                assert!(stores.untouched(), "{what}");
+                assert!(state.pull.lock().is_none(), "{what}");
+                assert_eq!(stuck(&coordinator), 1, "{what}");
+            }
+        }
+
+        /// The replica stops following the leader while the last part is on its
+        /// way, or its log goes on after all.
+        #[tokio::test]
+        async fn a_state_comes_too_late() {
+            for quarantined in [true, false] {
+                let stores = stores().await;
+                let (state, coordinator, id) = asking(&stores).await;
+                let mut parts = parts_of(&stores, id);
+                let last = parts.pop().unwrap();
+                for msg in parts {
+                    let part = Inbound::SyncStatePart {
+                        from: LEADER,
+                        msg: Box::new(msg),
+                    };
+                    deliver(&stores, &state, &coordinator, part).await;
+                }
+                assert!(state.pull.lock().is_some());
+                if quarantined {
+                    let divergence = Divergence {
+                        leader: LEADER,
+                        below_seq: 3,
+                    };
+                    coordinator.quarantine(divergence).await.unwrap();
+                } else {
+                    let event = stores.copy.read_one(2).unwrap();
+                    stores.copy.append(&event.payload).unwrap();
+                }
+                let (from, msg) = (LEADER, last);
+                let msg = Box::new(msg);
+                let part = Inbound::SyncStatePart { from, msg };
+                deliver(&stores, &state, &coordinator, part).await;
+                assert_eq!(rows(&stores.following).len(), 3);
+                assert_eq!(stores.copy.lowest_retained_seq(), Some(0));
+            }
+        }
+
+        /// One snapshot serves everybody, for as long as the log has the event
+        /// after it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_leader_serves_one_snapshot_while_it_is_of_use() {
+            let stores = stores().await;
+            let served = ServedState::default();
+            let ask = |snapshot, offset| SyncStateRequest {
+                channel_id: channel_id_for(CHANNEL),
+                since_seq: 3,
+                kind: 1,
+                snapshot,
+                offset,
+                len: 10_000,
+                request_id: 5,
+                class: Default::default(),
+            };
+            let serve = |request: &SyncStateRequest| served.serve(&stores.log, request, u32::MAX);
+            let refused = |request: &SyncStateRequest| match serve(request) {
+                StateOutcome::Nack(code, _) => code,
+                StateOutcome::Parts(_) => panic!("served"),
+            };
+            let first = async || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match serve(&ask(None, 0)) {
+                        StateOutcome::Parts(parts) => return parts,
+                        StateOutcome::Nack(code, why) => {
+                            assert_eq!(code, SyncNackError::Backpressure, "{why}");
+                        }
+                    }
+                    assert!(Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let parts = first().await;
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[1].reply_end, 10_000);
+            let digest = Some(parts[0].digest);
+            let leading = stores.leading.as_ref().unwrap();
+            let last = leading.delete(1).unwrap();
+            leading.wait_for_seq(last).await.unwrap();
+            assert_eq!(first().await[0].digest, parts[0].digest, "the same one");
+            assert!(matches!(
+                serve(&ask(digest, 10_000)),
+                StateOutcome::Parts(_)
+            ));
+            assert_eq!(refused(&ask(Some([1; 32]), 0)), SyncNackError::StateGone);
+
+            // The event after it goes.
+            stores.log.trim_folded_below(last + 1).unwrap();
+            assert_eq!(refused(&ask(digest, 10_000)), SyncNackError::StateGone);
+            let next = first().await;
+            assert_eq!(next[0].through_seq, last);
+            served.tidy(true);
+            assert!(matches!(serve(&ask(None, 0)), StateOutcome::Parts(_)));
+            served.tidy(false);
+            let digest = Some(next[0].digest);
+            assert_eq!(refused(&ask(digest, 0)), SyncNackError::StateGone);
         }
     }
 

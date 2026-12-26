@@ -83,8 +83,8 @@ Snapshot -> Transfer -> Restore -> Replay -> Cutover -> Complete
 | **Transfer** | Send snapshot to target node via `SUBPROTOCOL_MIGRATION` (0x0500), chunked if needed |
 | **Restore** | Reassemble chunks, resolve local `DaemonFactoryRegistry` entry, call `DaemonHost::from_snapshot()` and register the daemon on target. Target starts buffering in-flight events. |
 | **Replay** | Target replays buffered events in strict sequence order from source, drains to daemon |
-| **Cutover** | Source stops accepting writes; routing switches so new events go to the target. Source does not tear down the daemon yet. |
-| **Complete** | Source unregisters the daemon from its local registry; orchestrator emits `ActivateTarget`; target calls `activate()`, drains remaining events, replies with `ActivateAck`; orchestrator removes the migration record |
+| **Cutover** | Source stops the daemon and sends the target what it has done since the snapshot; routing switches so new events go to the target. |
+| **Complete** | Source takes the stopped daemon out of its registry and keeps it frozen; orchestrator emits `ActivateTarget`; target calls `activate()` once it has replayed everything, tells the source that the daemon is live, and replies with `ActivateAck`. The source drops the frozen copy, the orchestrator the migration record |
 
 Phase transitions are validated -- calling `set_snapshot()` in the wrong phase returns `MigrationError::WrongPhase`. The snapshot's `origin_hash` is verified against the daemon being migrated.
 
@@ -93,6 +93,42 @@ The daemon goes on working at its source until the cutover, and callers get its 
 Channels that the daemon subscribes to or leaves through `DaemonRuntime` during the move are logged with the events, and the target brings the publishers in line when it goes live. Before the source stops the daemon, it has the target join the channels that were added, and waits up to ten seconds for that, so that nothing published meanwhile is missed. A target or orchestrator that runs version 0.50 or older does not do this: it joins when the daemon is live there.
 
 If the target could not reach the daemon's state that way, the source refuses the cutover: the migration fails and the daemon stays where it was. That happens when more than 64 MiB of events (`max_log_bytes`, see [Large daemons](#large-daemons)) or a single event of more than that arrived during the move, when an event over 7,000 bytes arrived and the target or the orchestrator runs version 0.50 or older, when a standby group replaced the daemon's state meanwhile, or when events arrived and the target runs a version that cannot replay them.
+
+### If a node crashes in the handover
+
+At the cutover the source stops the daemon, and the target goes live a moment later. The source keeps the stopped daemon as it is, in memory: a **frozen copy**. It has every event that the source has processed, and processes none. The source drops it when the target says that the daemon is live there. In an undisturbed move that is one round trip later.
+
+If the target restarts before that, it does not have the daemon, and says so when the source asks. The frozen copy then goes on at the source, with its chain, and joins its channels again. The migration fails with `StateFailed`, and the daemon can be moved again. The same happens if the target has a copy that gets no further for 60 seconds, for instance because the orchestrator is gone: the source asks for it back, and the target drops it first.
+
+A target that does not answer may be cut off and have the daemon live. That is no proof, so the source starts nothing. It asks again, at first every two seconds and later twice a minute, and keeps the copy frozen. The orchestrator reports `OutcomeUnknown`.
+
+| Point reached | Source has | Target has | Target restarts | Target is gone for good | Source crashes | Orchestrator crashes |
+|---|---|---|---|---|---|---|
+| Cutover sent, not handled | the running daemon | a copy as of the snapshot | The source hands over all the same, asks, and goes on | Frozen copy | The daemon is lost with its node. The target does not go live, or goes live as of the snapshot | The source gives the move up and goes on |
+| Source has stopped the daemon | frozen copy, the last events | as above | Goes on at the source | Frozen copy | The target goes live if it has all of the last events and is told to. Otherwise the daemon is lost | The source asks for the daemon back and goes on |
+| Target has replayed, is not live | frozen copy | a complete copy | Goes on at the source | Frozen copy | The target goes live if it is told to. Otherwise the daemon is lost | As above |
+| Target is live, source does not know | frozen copy | the running daemon | Goes on at the source, **without what the target did while it was live** | Frozen copy, likewise | The target goes on | The target goes on |
+| Source has let go | nothing | the running daemon | The daemon is lost with its node, like any other | As at the left | The target goes on | The target goes on |
+
+What is on disk plays no part in this. In `chunk_dir` there are only encrypted chunks of a large snapshot and log on their way, and the target's record of what it has restored. The frozen copy is in memory, so it is lost if the source stops too. Keeping it writes nothing to disk, and does not make the daemon stand still for longer.
+
+**What the frozen copy does not have.** It is the daemon as of the cutover. What the target accepts after it went live is not in it. In the fourth row those events are lost with the target, as with every crash of a node that runs a daemon, and the daemon numbers its next outputs as the target's copy had done: an observer that has seen both sees a fork. This row lasts one message from the target to the source, longer only if the two cannot reach each other. Events that are sent to the source while the daemon is frozen are refused, not taken.
+
+**Bringing it back by hand.** `DaemonRuntime::frozen_daemons()` lists the frozen copies of a node with the reason, and `bring_back(origin_hash)` has one go on. The caller has to know that the target is down and stays down, because this can start a second copy. If the target answers and its copy is not live, that copy is dropped first: the call returns `false`, and the daemon goes on by itself once that is done. If the target turns up later with the daemon live after all, it stops its copy when it next reaches the source, and keeps it frozen for an hour (reason `taken-back`). Until then both run. The bindings have both calls (`frozenDaemons` and `bringBack`, `frozen_daemons` and `bring_back`, `FrozenDaemons` and `BringBack`, `net_compute_frozen_daemons_json` and `net_compute_bring_back`).
+
+| Limit | Value |
+|---|---|
+| The source takes a daemon back by itself | up to 10 minutes after the cutover. Later an answer that the target does not have it is only shown, as `target-lost-it` |
+| A frozen copy is kept | 1 hour. It is then dropped with a warning in the log, and the daemon is lost if it is not on the target |
+| Frozen copies on one node | 1,000. Beyond that a cutover is refused, and the daemon stays where it was |
+
+A frozen copy takes the memory that the daemon took when it ran. It goes with `shutdown()`, so do not stop a source while `frozen_daemons()` lists something.
+
+**Why there is one copy.** Before a target says that it does not have the daemon, it notes that it will not take that snapshot any more, also if it is delivered again. With a `chunk_dir` the note is on disk before the answer goes out. If it cannot be written, the target does not answer. Without a `chunk_dir` the note is in memory: a target that crashes a second time within ten minutes forgets it, and could then restore that snapshot if the orchestrator delivered it and activated it once more. The question is signed with the daemon's key, so nobody else can have a target refuse a snapshot. A daemon that runs without its private key can only be brought back by hand.
+
+A target that was live and has restarted does not know that it was. So it must not have passed the daemon on to a third node by then: it refuses to for up to 10 minutes, until the source has dropped its copy. Usually that is done when the first migration reports success. All this takes it that a node id is used by one process at a time, and that an application does not start the same daemon elsewhere from a snapshot of its own while a move is under way.
+
+If the source, the target or the orchestrator runs version 0.50 or older, there is no frozen copy. A move goes as before, and a target that crashes in the handover takes the daemon with it.
 
 ### Migration Orchestrator
 
@@ -165,7 +201,7 @@ This is a deployment control, not a transferable authority: it cannot express de
 - Takes a snapshot of the local daemon
 - Has the daemon's host log the events it processes from then on, and hands them over at cutover
 - Stops accepting writes at cutover
-- Unregisters the daemon after cleanup
+- Unregisters the daemon after cleanup, and keeps it frozen until the target has it
 
 ### Target Handler
 
@@ -180,7 +216,7 @@ This is a deployment control, not a transferable authority: it cannot express de
 
 ### Migration Wire Protocol
 
-10 message types over `SUBPROTOCOL_MIGRATION` (0x0500):
+The messages over `SUBPROTOCOL_MIGRATION` (0x0500):
 
 | Message | Direction | Purpose |
 |---------|-----------|---------|
@@ -197,6 +233,7 @@ This is a deployment control, not a transferable authority: it cannot express de
 | `ActivateTarget` | Orchestrator → Target | Go live — drain remaining events and become authoritative |
 | `ActivateAck` | Target → Orchestrator | Activation complete; migration terminus |
 | `MigrationFailed` | Any → All | Abort |
+| `HandoverStatus` | Source ↔ Target, Orchestrator → Source | After the cutover: whether the daemon is live, and what becomes of the frozen copy. Only if all three know it |
 
 ### Snapshot Chunking
 
@@ -257,6 +294,7 @@ With all six phases wired over the subprotocol, a daemon's *worldline* — its c
 **What "immortal" does not cover:**
 
 - **Host crash before `SnapshotReady`.** If the source dies before it produces a snapshot the orchestrator can forward, there is no state to migrate. `ReplicaGroup` / `StandbyGroup` are the answer for workloads that cannot tolerate this — they keep a warm copy running.
+- **A crash of the source and the target in the same handover.** The copies of both are in memory. See [If a node crashes in the handover](#if-a-node-crashes-in-the-handover) for what a crash of one of them does.
 - **Keypair transport.** The target's `DaemonFactoryRegistry` must already carry the daemon's `EntityKeypair` — today that's an out-of-band provisioning step, intentionally out of scope for this subprotocol. Treating the private key as sensitive, and moving it from source to target securely at migration time, is a separate security problem.
 - **Byzantine orchestrators.** A malicious orchestrator could instruct targets to drop the daemon (`MigrationFailed`) or redirect to an attacker-controlled node. Orchestrator trust is a deployment concern, not a protocol guarantee. What *is* enforced is which nodes may become the orchestrator in the first place: see "Who may orchestrate" below.
 

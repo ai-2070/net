@@ -168,6 +168,59 @@ The bindings give and take the state a piece at a time, by offset
 each language. That needs no handle that lives only as long as a call. A daemon
 with only these two is asked for its pieces wherever a whole snapshot is needed.
 
+## A target that crashes in the handover
+
+*Added 2026-12-26.* Until then a daemon was lost if its target crashed after the
+source had let it go: `cleanup` dropped it at the cutover, and the target had the
+only copy, in memory and not live yet. That was true of daemons of any size. The
+orchestrator reported `OutcomeUnknown` after its timeout, or nothing if it was the
+target.
+
+The source now keeps the stopped `DaemonHost` itself until the target says that
+the daemon is live (`compute/handover.rs`). That costs no copy, no encoding and no
+disk, and the state is that of the cutover by construction. The table with what a
+crash of each node leads to at each step is in `net/crates/net/docs/COMPUTE.md`,
+"If a node crashes in the handover".
+
+Considered and left out: having the target write its state and the replayed events
+to `chunk_dir` before the source lets go, to go on with after a restart. The daemon
+would stand still for that write, it would work only with a directory, and a
+target that does not come back would still have the only copy. It would help if both
+nodes crash in the same handover. That is not covered.
+
+On the wire:
+
+- `ReplayComplete` and `CutoverNotify` have a fourth bit, `reports`. An older
+  orchestrator drops it, and an older target does not set it. Without it the
+  source keeps nothing and sends nothing new.
+- `CleanupComplete` and `ActivateTarget` have nine more bytes at the end: a random
+  number for the handover, and whether the target has to settle with the source
+  before it passes the daemon on. Older nodes do not read that far.
+- `HandoverStatus`, type 17, is what the source and the target tell each other.
+
+The orchestrator hears of the end when the source has let go, if it is not the
+source itself. That is one round trip between the source and the target more. If
+the source does not answer, the orchestrator asks again after two seconds and is
+told then.
+
+Measured on 2026-12-26 between nodes on one Windows machine over loopback, in an
+unoptimised build, next to a target that does not know the frozen copy, as the median
+of 150 moves (30 of the larger daemon). "On neither" is the time from the source
+letting go to the target being live.
+
+| State | Orchestrator | Whole move, without and with | On neither, without and with |
+|---|---|---|---|
+| 1 KB | source | 15.3 ms, 10.0 ms | 0.29 ms, 0.29 ms |
+| 1 KB | a third node | 15.4 ms, 13.8 ms | 0.46 ms, 0.45 ms |
+| 4 MiB | source | 54.7 ms, 44.1 ms | 0.28 ms, 0.27 ms |
+
+Of whole moves the 90th percentiles are alike, 21 ms and 57 ms. Why the medians with
+a frozen copy are lower was not looked into. To repeat it:
+`a_frozen_copy_does_not_slow_a_move_down`, ignored.
+
+On disk nothing has a new form. A target that gives a daemon back notes the
+snapshot in `restored` as if it had restored it.
+
 ## Measured
 
 2026-12-25, two nodes on one Windows machine over loopback, optimised build

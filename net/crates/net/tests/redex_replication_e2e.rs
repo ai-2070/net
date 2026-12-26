@@ -1467,3 +1467,154 @@ async fn an_empty_persistent_replica_joins_a_trimmed_channel() {
     redex_a.disable_replication_and_wait().await;
     redex_b.disable_replication_and_wait().await;
 }
+
+/// A tasks store and a memories store on a persistent replica that was away
+/// while the leader's retention dropped what it still needs. Both end with the
+/// leader's state, in the store that is open, go on from there, and are still
+/// equal after a restart
+/// (`docs/internal/plans/TYPED_STORE_SNAPSHOT_TRANSFER_PLAN.md`).
+#[cfg(all(feature = "redex-disk", feature = "cortex"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_stores_behind_retention_take_over_their_leaders_state() {
+    use net::adapter::net::cortex::memories::MemoriesAdapter;
+    use net::adapter::net::cortex::tasks::TasksAdapter;
+    use net::adapter::net::redex::BehindRetention;
+    use std::collections::BTreeMap;
+
+    struct Stores {
+        redex: Arc<Redex>,
+        tasks: TasksAdapter,
+        memories: MemoriesAdapter,
+    }
+
+    impl Stores {
+        async fn open(
+            node: &Arc<MeshNode>,
+            dir: &tempfile::TempDir,
+            origin: u64,
+            config: &RedexFileConfig,
+        ) -> Self {
+            let redex = Arc::new(Redex::new().with_persistent_dir(dir.path()));
+            redex.enable_replication(node.clone());
+            let tasks = TasksAdapter::open_with_config(&redex, origin, config.clone()).await;
+            let memories = MemoriesAdapter::open_with_config(&redex, origin, config.clone()).await;
+            Self {
+                redex,
+                tasks: tasks.unwrap(),
+                memories: memories.unwrap(),
+            }
+        }
+
+        async fn close(self) {
+            self.tasks.close().unwrap();
+            self.memories.close().unwrap();
+            self.redex.disable_replication_and_wait().await;
+            for channel in ["cortex/tasks", "cortex/memories"] {
+                self.redex.close_file(&cn(channel)).unwrap();
+            }
+        }
+
+        fn file(&self, channel: &str) -> net::adapter::net::redex::RedexFile {
+            self.redex.get_file(&cn(channel)).unwrap()
+        }
+
+        async fn write(&self, ids: std::ops::Range<u64>) {
+            let (mut task, mut memory) = (0, 0);
+            for id in ids.clone() {
+                self.tasks.create(id, format!("task {id}"), id).unwrap();
+                let tags = vec![format!("tag {id}")];
+                self.memories
+                    .store(id, "content", tags, "test", id)
+                    .unwrap();
+            }
+            for id in ids.step_by(3) {
+                self.tasks.complete(id, 100).unwrap();
+                task = self.tasks.delete(id + 1).unwrap();
+                self.memories.pin(id, 100).unwrap();
+                memory = self.memories.delete(id + 1).unwrap();
+            }
+            self.tasks.wait_for_seq(task).await.unwrap();
+            self.memories.wait_for_seq(memory).await.unwrap();
+        }
+
+        fn rows(&self) -> impl PartialEq + std::fmt::Debug {
+            let (tasks, memories) = (self.tasks.state(), self.memories.state());
+            let (tasks, memories) = (tasks.read(), memories.read());
+            let tasks: BTreeMap<_, _> = tasks.all().map(|t| (t.id, t.clone())).collect();
+            let memories: BTreeMap<_, _> = memories.all().map(|m| (m.id, m.clone())).collect();
+            (tasks, memories)
+        }
+    }
+
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_a, &node_b).await;
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let config = RedexFileConfig::default()
+        .with_persistent(true)
+        .with_replication(Some(
+            ReplicationConfig::new()
+                .with_heartbeat_ms(100)
+                .with_placement(PlacementStrategy::Pinned(vec![
+                    node_a.node_id(),
+                    node_b.node_id(),
+                ]))
+                .with_leader_pinned(Some(node_a.node_id()))
+                .with_on_behind_retention(BehindRetention::Reset),
+        ));
+    let trimmed = config.clone().with_retention_max_events(5);
+
+    let a = Stores::open(&node_a, &dirs[0], 0xA, &trimmed).await;
+    let b = Stores::open(&node_b, &dirs[1], 0xB, &config).await;
+    for channel in ["cortex/tasks", "cortex/memories"] {
+        let coordinator = a.redex.replication_coordinator_for(&cn(channel)).unwrap();
+        wait_until(5, "A never led", || {
+            coordinator.role() == ReplicaRole::Leader
+        })
+        .await;
+    }
+    a.write(0..6).await;
+    wait_until(10, "B never followed", || a.rows() == b.rows()).await;
+    let before = b.rows();
+    b.close().await;
+
+    a.write(6..400).await;
+    a.redex.try_sweep_retention().unwrap();
+    let b = Stores::open(&node_b, &dirs[1], 0xB, &config).await;
+    assert!(b.rows() == before, "it opens with what it had");
+    wait_until(30, "B never got the state", || a.rows() == b.rows()).await;
+    for channel in ["cortex/tasks", "cortex/memories"] {
+        let kept = dirs[1].path().join(channel);
+        let kept = std::fs::read_dir(kept).unwrap();
+        let kept = kept.filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("behind@0-")
+        });
+        assert_eq!(kept.count(), 1, "{channel}: its own events are kept");
+    }
+
+    a.write(400..410).await;
+    wait_until(10, "B did not go on", || a.rows() == b.rows()).await;
+    b.close().await;
+    a.tasks
+        .wait_for_seq(a.tasks.delete(400).unwrap())
+        .await
+        .unwrap();
+    let b = Stores::open(&node_b, &dirs[1], 0xB, &config).await;
+    wait_until(10, "B is not equal after a restart", || {
+        a.rows() == b.rows()
+    })
+    .await;
+    let (ours, theirs) = (a.file("cortex/tasks"), b.file("cortex/tasks"));
+    wait_until(5, "the logs differ", || {
+        ours.next_seq() == theirs.next_seq()
+    })
+    .await;
+    let next = ours.next_seq();
+    assert_eq!(
+        ours.chain_digest_before(next),
+        theirs.chain_digest_before(next)
+    );
+    b.close().await;
+    a.close().await;
+}

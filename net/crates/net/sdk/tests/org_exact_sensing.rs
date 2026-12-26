@@ -44,9 +44,10 @@ use std::time::{Duration, Instant};
 
 use net::adapter::net::behavior::capability::CapabilitySet;
 use net::adapter::net::behavior::sensing::{
-    CanonicalConstraints, CapabilityId, ConsumerLatencyBudget, DisclosureClass, EvaluationRequest,
-    Incarnation, InterestSpec, ProviderSelector, ReadinessEvaluation, ReadinessEvaluator,
-    ResultMode, SensingLeaseTicket, WorkLatencyEnvelope,
+    decode_attestations, CanonicalConstraints, CapabilityId, ConsumerLatencyBudget,
+    DisclosureClass, EvaluationRequest, Incarnation, InterestSpec, ProviderSelector,
+    ReadinessEvaluation, ReadinessEvaluator, ResultMode, SensingLeaseTicket, WorkLatencyEnvelope,
+    SUBPROTOCOL_READINESS_ATTESTATION, SUBPROTOCOL_SENSING_INTEREST,
 };
 use net::adapter::net::{ChannelConfigRegistry, MeshNode, MeshNodeConfig};
 use net_sdk::identity::Identity;
@@ -709,12 +710,74 @@ async fn the_production_call_lands_on_the_sensed_provider() {
     cell.cleanup();
 }
 
-/// A registration is one unacknowledged datagram. When it is lost, the consumer
-/// sends it again about a second later instead of waiting for the renewal at
-/// `ttl/2` (15 s), and once the provider answers it stops asking.
+/// The consumer has timed the round trip to its first provider.
+async fn await_round_trip(cell: &Cell) {
+    until("no round trip was measured", SETTLE, || {
+        cell.consumer.node.direct_round_trip(cell.id(0)).is_some()
+    })
+    .await;
+}
+
+/// A registration is one unacknowledged datagram, and so is its answer. When the
+/// answer does not come in the time the path takes, the consumer registers
+/// again. It used to wait a second.
+///
+/// RED against a first wait of a second, and against a provider that answers the
+/// repeat with its next scheduled update only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_first_update_is_asked_for_again_at_once() {
+    let cell = Cell::stand_up("first", true, &[(true, Duration::from_millis(1))]).await;
+    await_round_trip(&cell).await;
+    let seen = Arc::new(AtomicUsize::new(0));
+    let updates = Arc::clone(&seen);
+    cell.consumer
+        .node
+        .set_sensing_frame_loss_for_test(Some(Arc::new(move |_, subprotocol, _| {
+            subprotocol == SUBPROTOCOL_READINESS_ATTESTATION
+                && updates.fetch_add(1, Ordering::SeqCst) == 0
+        })));
+    let started = Instant::now();
+    let _armed = cell.call().await;
+    cell.await_projection(&[cell.id(0)], &[]).await;
+    let took = started.elapsed();
+    println!("first update lost: in sight after {took:?}");
+    assert!(seen.load(Ordering::SeqCst) >= 2, "nothing was lost");
+    assert!(took < Duration::from_millis(700), "{took:?}");
+    cell.cleanup();
+}
+
+/// A provider that never answers is asked a few times at first, and then no more
+/// often than before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_that_never_answers_is_asked_ever_less_often() {
+    let cell = Cell::stand_up("silent", true, &[(true, Duration::from_millis(1))]).await;
+    await_round_trip(&cell).await;
+    let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (seen, started) = (Arc::clone(&asked), Instant::now());
+    cell.providers[0]
+        .node
+        .set_sensing_frame_loss_for_test(Some(Arc::new(move |_, subprotocol, _| {
+            let lose = subprotocol == SUBPROTOCOL_SENSING_INTEREST;
+            if lose {
+                seen.lock().push(started.elapsed());
+            }
+            lose
+        })));
+    let _armed = cell.call().await;
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let asked = asked.lock().clone();
+    println!("asked at {asked:?}");
+    // The first, three that wait for the path, and one each at 1, 2, 3 and 5 s.
+    assert!((5..=8).contains(&asked.len()), "{asked:?}");
+    cell.cleanup();
+}
+
+/// A lost registration is repeated in the same way, and once the provider
+/// answers the consumer stops asking.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_registration_is_sent_again_until_the_provider_answers() {
     let cell = Cell::stand_up("lost", true, &[(true, Duration::from_millis(1))]).await;
+    await_round_trip(&cell).await;
     // Lose the first datagram: its send never resolves and is abandoned.
     let sent = Arc::new(parking_lot::Mutex::new(std::collections::BTreeSet::new()));
     let seen = Arc::clone(&sent);
@@ -733,13 +796,11 @@ async fn a_lost_registration_is_sent_again_until_the_provider_answers() {
     let _armed = cell.call().await;
     cell.await_projection(&[cell.id(0)], &[]).await;
     let took = started.elapsed();
+    println!("first registration lost: in sight after {took:?}");
+    assert!(sent.lock().len() >= 2, "it was not sent again");
     assert!(
-        took > Duration::from_millis(900),
-        "the first registration was not lost, so this shows nothing: {took:?}"
-    );
-    assert!(
-        took < Duration::from_secs(8),
-        "a lost registration waited for its renewal: {took:?}"
+        took < Duration::from_millis(900),
+        "a lost registration waited a second: {took:?}"
     );
 
     let answered = sent.lock().len();
@@ -837,8 +898,8 @@ async fn a_provider_that_announces_anew_stays_in_sight() {
 /// not answer before its next scheduled update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn updates_lost_after_a_new_announcement_are_asked_for_again() {
-    // Two frames, the second with a few updates only: an unoptimized build takes
-    // 35 ms to author one registration.
+    // Two frames, one of them with a few updates only: an unoptimized build
+    // takes 35 ms to author one registration.
     const SERVICES: usize = 15;
     let ready = [(true, Duration::from_millis(1))];
     let cell = Cell::stand_up("reasked", true, &ready).await;
@@ -923,20 +984,25 @@ async fn updates_lost_after_a_new_announcement_are_asked_for_again() {
     announce().await;
     assert_eq!(asked(), before, "nothing was lost, so nothing is asked for");
 
-    // Let the first frame of the new announcement through and lose the second.
+    // Lose the small frame of the new announcement, whichever comes first.
     let (frames, lost) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let current = provider.node.capability_announce_version();
     let losing = Arc::clone(&lost);
-    provider
-        .node
-        .set_sensing_update_loss_for_test(Some(Arc::new(move |updates| {
+    consumer.node.set_sensing_frame_loss_for_test(Some(Arc::new(
+        move |_, subprotocol, payload| {
+            if subprotocol != SUBPROTOCOL_READINESS_ATTESTATION {
+                return false;
+            }
+            let updates = decode_attestations(payload).expect("updates");
             let lose = updates[0].capability_generation > current
-                && frames.fetch_add(1, Ordering::SeqCst) == 1;
+                && updates.len() < SERVICES / 2
+                && frames.fetch_add(1, Ordering::SeqCst) == 0;
             if lose {
                 losing.store(updates.len(), Ordering::SeqCst);
             }
             lose
-        })));
+        },
+    )));
     let (hidden, out) = announce().await;
     let (lost, asked) = (lost.load(Ordering::SeqCst), asked() - before);
     println!("{lost} updates lost, {hidden} out of sight for {out:?}, {asked} asked for");

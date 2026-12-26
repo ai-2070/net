@@ -53,9 +53,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 pub use ::net::adapter::net::compute::{
-    DaemonBindings, DaemonError as CoreDaemonError, DaemonHostConfig, DaemonStats, MeshDaemon,
-    MigrationError, MigrationFailureReason, MigrationLimits, MigrationPhase, PlacementDecision,
-    SchedulerError, SubscriptionBinding, SUBPROTOCOL_MIGRATION,
+    DaemonBindings, DaemonError as CoreDaemonError, DaemonHostConfig, DaemonStats, FrozenDaemon,
+    FrozenReason, MeshDaemon, MigrationError, MigrationFailureReason, MigrationLimits,
+    MigrationPhase, PlacementDecision, SchedulerError, SubscriptionBinding, SUBPROTOCOL_MIGRATION,
 };
 pub use ::net::adapter::net::state::causal::{CausalEvent, CausalLink};
 pub use ::net::adapter::net::state::snapshot::StateSnapshot;
@@ -779,6 +779,12 @@ impl DaemonRuntime {
             let _ = self.inner.registry.unregister(origin);
             self.inner.factory_registry.remove(origin);
         }
+        for origin in self.inner.source_handler.drop_frozen() {
+            eprintln!(
+                "daemon {origin:#x} was handed over and its target has not confirmed it; its \
+                 frozen copy here is dropped with the runtime"
+            );
+        }
         // Drop any leftover migration-failure entries so they
         // don't count against the process's memory footprint after
         // shutdown. The runtime is permanently non-functional at
@@ -1239,6 +1245,44 @@ impl DaemonRuntime {
     /// Number of daemons currently registered.
     pub fn daemon_count(&self) -> usize {
         self.inner.registry.count()
+    }
+
+    /// The daemons that this node keeps frozen.
+    ///
+    /// A daemon that moves away stops here at the cutover. Its stopped copy
+    /// stays until the target has said that the daemon is live there, which
+    /// takes a moment. So this is empty unless something is wrong.
+    ///
+    /// If the target restarts without the daemon, or drops a copy that was not
+    /// live yet, the frozen copy goes on here by itself, as the daemon was at
+    /// the cutover. If the target is silent, that is no proof that it is gone:
+    /// the copy stays frozen for an hour and is then dropped. Bring it back with
+    /// [`Self::bring_back`] if the target will not return.
+    pub fn frozen_daemons(&self) -> Vec<FrozenDaemon> {
+        self.inner.source_handler.frozen_daemons()
+    }
+
+    /// Have a daemon from [`Self::frozen_daemons`] go on here, because its
+    /// target is gone for good.
+    ///
+    /// Returns `true` if it does. It is as it was at the cutover: it has every
+    /// event that this node had delivered to it, and none that the target
+    /// accepted after it went live. Returns `false` if the target still answers
+    /// and has a copy that is not live. That copy has to go first, and the
+    /// daemon goes on here by itself once the target says that it has dropped
+    /// it. If it is live there after all, it stays there.
+    ///
+    /// **This can start a second copy.** Only call it if the target is down and
+    /// stays down. If it comes back with the daemon, it stops its copy when it
+    /// next reaches this node, and keeps it frozen. Until then both run.
+    pub async fn bring_back(&self, origin_hash: u64) -> Result<bool, DaemonError> {
+        self.require_ready()?;
+        let mesh = self.inner.mesh.clone();
+        // Registering a daemon calls observers.
+        tokio::task::spawn_blocking(move || mesh.inner().bring_back_daemon(origin_hash))
+            .await
+            .unwrap_or_else(|e| Err(MigrationError::StateFailed(e.to_string())))
+            .map_err(DaemonError::Migration)
     }
 
     /// Current orchestrator-side migration phase for `origin_hash`,
@@ -2291,8 +2335,8 @@ pub struct MigrationOpts {
     /// Until the source has been told to hand over, it then keeps its daemon
     /// and the caller sees [`MigrationFailureReason::StateFailed`]. After
     /// that the caller sees [`MigrationFailureReason::OutcomeUnknown`]: the
-    /// daemon may be live on the target, or nowhere, and is not started again
-    /// on the source. A daemon whose `restore()` takes longer than this needs
+    /// daemon may be live on the target, or its source keeps it frozen (see
+    /// [`DaemonRuntime::frozen_daemons`]). A daemon whose `restore()` takes longer than this needs
     /// a longer limit. Checked once per heartbeat interval.
     pub progress_timeout: std::time::Duration,
 }
@@ -2363,7 +2407,9 @@ impl MigrationHandle {
     /// still be replaying what the daemon processed during the move. Returns
     /// `Err` if the migration was aborted or failed; with
     /// [`MigrationFailureReason::OutcomeUnknown`] the source has handed the
-    /// daemon over and the target never confirmed it.
+    /// daemon over and the target never confirmed it. If the target lost the
+    /// daemon in the handover, this fails with `StateFailed`, and the daemon goes
+    /// on at its source.
     ///
     /// This method has no deadline of its own, and returns all the same: a
     /// migration whose peer fails, or that makes no progress for

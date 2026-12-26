@@ -167,6 +167,23 @@ fn format_migration_error(err: &SdkMigrationError) -> String {
 // Migration phase helper
 // ---------------------------------------------------------------
 
+/// The frozen daemons of a runtime, as `frozen_daemons` returns them.
+fn frozen_daemons<'py>(
+    py: Python<'py>,
+    runtime: &SdkDaemonRuntime,
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let frozen = py.detach(|| runtime.frozen_daemons());
+    let entries = frozen.into_iter().map(|it| {
+        let entry = PyDict::new(py);
+        entry.set_item("origin_hash", it.origin_hash)?;
+        entry.set_item("other_node", it.other_node)?;
+        entry.set_item("reason", it.reason.as_str())?;
+        entry.set_item("age_ms", it.age.as_millis() as u64)?;
+        Ok(entry)
+    });
+    entries.collect()
+}
+
 fn migration_phase_str(phase: CoreMigrationPhase) -> &'static str {
     match phase {
         CoreMigrationPhase::Snapshot => "snapshot",
@@ -812,6 +829,27 @@ impl PyDaemonRuntime {
         self.inner
             .register_migration_target_identity(&kind, sdk_identity, cfg)
             .map_err(daemon_err_from_sdk)
+    }
+
+    /// The daemons that this node keeps frozen: handed over, and not known to
+    /// be live on their target. Empty unless something is wrong. Each is a
+    /// dict with `origin_hash`, `other_node`, `reason` and `age_ms`.
+    fn frozen_daemons<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        frozen_daemons(py, &self.inner)
+    }
+
+    /// Have a frozen daemon go on here, because its target is gone for good.
+    /// Returns `False` if the target still answers: it then has to drop its
+    /// copy first, and the daemon goes on by itself. Only call this if the
+    /// target is down and stays down, as it can start a second copy.
+    fn bring_back(&self, py: Python<'_>, origin_hash: u64) -> PyResult<bool> {
+        let runtime = self.runtime.clone();
+        let inner = self.inner.clone();
+        py.detach(move || {
+            runtime
+                .block_on(async move { inner.bring_back(origin_hash).await })
+                .map_err(daemon_err_from_sdk)
+        })
     }
 
     /// Query the orchestrator's current migration phase for
@@ -1783,6 +1821,22 @@ impl PyAsyncDaemonRuntime {
         self.inner
             .register_migration_target_identity(&kind, sdk_identity, cfg)
             .map_err(daemon_err_from_sdk)
+    }
+
+    /// Like :meth:`DaemonRuntime.frozen_daemons`.
+    fn frozen_daemons<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        frozen_daemons(py, &self.inner)
+    }
+
+    /// Like :meth:`DaemonRuntime.bring_back`. Awaitable.
+    fn bring_back<'py>(&self, py: Python<'py>, origin_hash: u64) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner
+                .bring_back(origin_hash)
+                .await
+                .map_err(daemon_err_from_sdk)
+        })
     }
 
     fn migration_phase(&self, origin_hash: u64) -> Option<&'static str> {

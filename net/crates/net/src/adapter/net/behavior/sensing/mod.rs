@@ -87,7 +87,7 @@ pub use lease::{
     LeaseAction, LeaseRefused, LeaseToken, SensingInterestLeases, SensingLeaseKey,
     SensingLeaseTicket,
 };
-pub(crate) use lease::{LeasePlane, MAX_HOLDERS_PER_INTEREST, MAX_LEASED_INTERESTS};
+pub(crate) use lease::{LeasePlane, RefreshView, MAX_HOLDERS_PER_INTEREST, MAX_LEASED_INTERESTS};
 pub use negotiation::{select_sensing_path, SensingPath, SENSING_CAPABILITY_TAG};
 pub use org_gate::{
     canonical_granted_sensing_commitment, canonical_org_sensing_commitment,
@@ -127,6 +127,7 @@ pub use controller::{
     ResolvedCandidates, TagAssertion,
 };
 
+pub(crate) use delivery::LastSent;
 pub use delivery::{
     Attestation, DeliveredReadiness, Delivery, SensingConsumer, SensingRelay, ESTIMATE_EDGE,
 };

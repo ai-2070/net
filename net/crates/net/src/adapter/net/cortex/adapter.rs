@@ -80,6 +80,10 @@ impl<State: Send + Sync> LogReader for AdapterInner<State> {
         }
         Some(self.next_to_fold())
     }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 impl<State> AdapterInner<State> {
@@ -112,6 +116,24 @@ impl<State> Drop for ExternalOwner<State> {
 /// gets a `Lagged` signal and should re-read state fresh.
 const CHANGES_BROADCAST_CAP: usize = 64;
 
+/// How long a state may stay locked by its readers before a replacement of it
+/// is put off.
+#[cfg(feature = "cortex")]
+#[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
+const REPLACE_PATIENCE: Duration = Duration::from_secs(1);
+
+/// What the change channel carries.
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    /// This event was folded, or skipped.
+    Folded(u64),
+    /// The state was replaced by one that ends with `through`
+    /// ([`CortexAdapter::replace_state`]). It covers `missed` events that were
+    /// not folded here.
+    #[cfg_attr(not(all(feature = "cortex", feature = "redex-disk")), allow(dead_code))]
+    Replaced { through: u64, missed: u64 },
+}
+
 /// Item type yielded by [`CortexAdapter::changes_with_lag`].
 ///
 /// The plain `changes()` stream uses `filter_map(|r| r.ok())`
@@ -128,6 +150,11 @@ pub enum ChangeEvent {
     /// and `n` change notifications were dropped. By the time the
     /// subscriber sees this, `state()` already reflects past those
     /// events — the lag value is purely observability.
+    ///
+    /// Also said when the state of a store was replaced by that of its
+    /// leader, because the leader's retention had dropped events this replica
+    /// still needed: `n` events were not folded here one by one. A `Seq`
+    /// follows, with the last event the state reflects.
     Lagged(u64),
 }
 
@@ -210,7 +237,7 @@ struct AdapterInner<State> {
     shutdown: Notify,
     /// Broadcast of RedEX seqs after each successful (or LogAndContinue-skipped)
     /// fold apply. Subscribers: see [`CortexAdapter::changes`].
-    changes_tx: broadcast::Sender<u64>,
+    changes_tx: broadcast::Sender<Change>,
     /// Per-adapter cap on concurrent `wait_for_token` callers. `None`
     /// when `CortexAdapterConfig::ryw_inflight_cap == 0` (unbounded).
     /// Otherwise sized to `ryw_inflight_cap` permits; each pending
@@ -543,11 +570,19 @@ impl<State> CortexAdapter<State> {
     /// observe lag (e.g. for telemetry or reactive-backpressure)
     /// should use [`Self::changes_with_lag`] instead.
     ///
+    /// The sequences may jump: a tasks or memories store on a replica that
+    /// fell behind its leader's retention takes over the leader's state, and
+    /// this yields the last event in it.
+    ///
     /// The stream ends when all adapter handles have been dropped
     /// and the fold task has exited.
     pub fn changes(&self) -> impl Stream<Item = u64> + Send + 'static {
-        BroadcastStream::new(self.inner.changes_tx.subscribe())
-            .filter_map(|r| async move { r.ok() })
+        BroadcastStream::new(self.inner.changes_tx.subscribe()).filter_map(|r| async move {
+            match r.ok()? {
+                Change::Folded(seq) => Some(seq),
+                Change::Replaced { through, .. } => Some(through),
+            }
+        })
     }
 
     /// Stream of changes that surfaces broadcast-channel lag as a
@@ -566,11 +601,18 @@ impl<State> CortexAdapter<State> {
     /// missing data.
     pub fn changes_with_lag(&self) -> impl Stream<Item = ChangeEvent> + Send + 'static {
         use futures::StreamExt;
-        BroadcastStream::new(self.inner.changes_tx.subscribe()).map(|r| match r {
-            Ok(seq) => ChangeEvent::Seq(seq),
-            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
-                ChangeEvent::Lagged(n)
-            }
+        BroadcastStream::new(self.inner.changes_tx.subscribe()).flat_map(|r| {
+            let events = match r {
+                Ok(Change::Folded(seq)) => [Some(ChangeEvent::Seq(seq)), None],
+                Ok(Change::Replaced { through, missed }) => [
+                    Some(ChangeEvent::Lagged(missed)),
+                    Some(ChangeEvent::Seq(through)),
+                ],
+                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+                    [Some(ChangeEvent::Lagged(n)), None]
+                }
+            };
+            futures::stream::iter(events.into_iter().flatten())
         })
     }
 
@@ -1050,14 +1092,19 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
                                 // `Lagged` again and we'd loop on the
                                 // same signal indefinitely.
                                 let resume_head = 'catchup: loop {
-                                    let resume = inner_task.next_to_fold();
-                                    let head = inner_task.file.next_seq();
-                                    if resume >= head {
-                                        break 'catchup Some(head);
-                                    }
-                                    let events = inner_task
-                                        .file
-                                        .read_range(resume, head);
+                                    // Under the state's lock, so that the
+                                    // position and the log belong together:
+                                    // `replace_state` moves both.
+                                    let (resume, head, events) = {
+                                        let _state = inner_task.state.read();
+                                        let resume = inner_task.next_to_fold();
+                                        let head = inner_task.file.next_seq();
+                                        if resume >= head {
+                                            break 'catchup Some(head);
+                                        }
+                                        let file = &inner_task.file;
+                                        (resume, head, file.read_range(resume, head))
+                                    };
                                     // The catch-up must cover the gap from
                                     // its start with no holes: the first
                                     // event is `resume` and each one follows
@@ -1284,7 +1331,7 @@ where
     #[allow(clippy::type_complexity)]
     pub(crate) fn checkpoint_state<R>(
         &self,
-        with: impl FnOnce() -> R,
+        with: impl FnOnce(&State) -> R,
     ) -> Result<Option<(Vec<u8>, u64, R)>, CortexAdapterError>
     where
         State: Serialize,
@@ -1297,7 +1344,55 @@ where
         let bytes = postcard::to_allocvec(&*state).map_err(|e| {
             CortexAdapterError::Redex(RedexError::Encode(format!("snapshot serialize: {}", e)))
         })?;
-        Ok(Some((bytes, applied, with())))
+        Ok(Some((bytes, applied, with(&state))))
+    }
+
+    /// Replace the state by one that ends with the event `through`, and go on
+    /// from there. For a store whose log has moved: `replace` gets the old
+    /// state, moves the log, and puts the new state in place. It runs under the
+    /// state's lock, so that readers see the old state or the new one, and the
+    /// fold applies no event of the old log to the new state. If it fails, it
+    /// must have changed nothing.
+    #[cfg(feature = "cortex")]
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
+    pub(crate) fn replace_state(
+        &self,
+        through: u64,
+        replace: impl FnOnce(&mut State) -> Result<(), RedexError>,
+    ) -> Result<(), RedexError> {
+        let inner = &self.inner;
+        let missed = {
+            // A reader may hold it for as long as it likes, or want this thread
+            // for something else first.
+            let Some(mut state) = inner.state.try_write_for(REPLACE_PATIENCE) else {
+                return Err(RedexError::Channel("the store is being read".into()));
+            };
+            let stopped = !inner.running.load(Ordering::Acquire);
+            if stopped || inner.closed.load(Ordering::Acquire) {
+                return Err(RedexError::Channel("the store has stopped".into()));
+            }
+            let next = inner.next_to_fold();
+            replace(&mut state)?;
+            inner.applied_through_seq.store(through, Ordering::Release);
+            inner.folded_through_seq.store(through, Ordering::Release);
+            through.saturating_add(1).saturating_sub(next)
+        };
+        wake_seq_waiters(inner);
+        let _ = inner.changes_tx.send(Change::Replaced { through, missed });
+        Ok(())
+    }
+
+    /// Whether [`Self::close`] was called, or every handle is gone.
+    #[cfg(feature = "cortex")]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
+    /// Whether `reader` is this adapter's fold.
+    #[cfg(feature = "cortex")]
+    #[cfg_attr(not(feature = "redex-disk"), allow(dead_code))]
+    pub(crate) fn reads_with(&self, reader: &Arc<dyn LogReader>) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(reader), Arc::as_ptr(&self.inner))
     }
 
     /// [`Self::open_from_snapshot`] with the state already decoded.
@@ -1408,6 +1503,11 @@ where
     // N-1, causing restore to double-apply event N.
     let result = {
         let mut state = inner.state.write();
+        // The state was replaced since the event was read, by one that has it
+        // already (`replace_state`).
+        if seq != inner.next_to_fold() {
+            return false;
+        }
         let r = fold.apply(event, &mut state);
         // Under `Stop` policy, a per-event recoverable decode
         // failure (postcard error, EventMeta shape mismatch —
@@ -1481,7 +1581,7 @@ where
     match result {
         Ok(()) => {
             wake_seq_waiters(inner);
-            let _ = inner.changes_tx.send(seq);
+            let _ = inner.changes_tx.send(Change::Folded(seq));
             false
         }
         Err(err) => {
@@ -1520,7 +1620,7 @@ where
                     // Watermark was already advanced inside the lock
                     // above; just notify waiters.
                     wake_seq_waiters(inner);
-                    let _ = inner.changes_tx.send(seq);
+                    let _ = inner.changes_tx.send(Change::Folded(seq));
                     false
                 }
             }
@@ -2852,6 +2952,44 @@ mod tests {
         assert!(!adapter.is_running());
         assert_eq!(*adapter.state().read(), 3, "event 10 was not folded");
         assert_eq!(adapter.snapshot().unwrap().1, Some(2));
+    }
+
+    /// The fold holds an event, about to apply it, when the state is replaced
+    /// by one that covers it. It is dropped, and the fold goes on after the new
+    /// state. A state that is not replaced after all stays, and is folded on.
+    #[tokio::test]
+    async fn an_event_of_the_old_log_does_not_get_into_a_new_state() {
+        let redex = Redex::new();
+        let name = cn("cortex/replaced");
+        let config = RedexFileConfig::default();
+        let file = redex.open_file(&name, config.clone()).unwrap();
+        let start = CortexAdapterConfig::default();
+        let adapter = CortexAdapter::open(&redex, &name, config, start, CountFold, 0u64).unwrap();
+        for _ in 0..3 {
+            file.append(b"").unwrap();
+        }
+        adapter.wait_for_seq(2).await.unwrap();
+        let held = file.read_one(2).unwrap();
+
+        let failed = adapter.replace_state(9, |_| Err(RedexError::Closed));
+        assert!(failed.is_err());
+        assert_eq!(adapter.folded_through_seq(), Some(2));
+        adapter
+            .replace_state(9, |state| {
+                file.skip_to(10)?;
+                *state = 100;
+                Ok(())
+            })
+            .unwrap();
+        let policy = FoldErrorPolicy::Stop;
+        assert!(!handle_event(&adapter.inner, &mut CountFold, &held, policy));
+        assert_eq!(*adapter.state().read(), 100);
+        assert_eq!(adapter.applied_through_seq(), Some(9));
+
+        assert_eq!(file.append(b"").unwrap(), 10);
+        adapter.wait_for_seq(10).await.unwrap();
+        assert_eq!(*adapter.state().read(), 101);
+        assert_eq!(adapter.snapshot().unwrap().1, Some(10));
     }
 
     /// The same hole after a restart: the state ends before the log begins.

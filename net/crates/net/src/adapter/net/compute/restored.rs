@@ -95,6 +95,33 @@ impl RestoredSnapshots {
         Ok(())
     }
 
+    /// Take this snapshot from now on for one that has been restored here, so
+    /// that it never is. With a `dir` that is on disk when this returns. If it
+    /// fails, the snapshot may still be taken.
+    pub(crate) fn refuse(
+        &self,
+        dir: Option<&Path>,
+        daemon_origin: u64,
+        id: &SnapshotId,
+    ) -> Result<(), String> {
+        let Some(record) = record(daemon_origin, id) else {
+            return Err("the snapshot has no date".into());
+        };
+        {
+            let mut state = self.state.lock();
+            state.use_dir(dir);
+            state.expire();
+            let too_old = record.1 < now_us().saturating_sub(MAX_AGE_US);
+            if too_old || state.records.contains(&record) {
+                return Ok(());
+            }
+            if state.records.len() >= MAX_RECORDS {
+                return Err("this node has restored too many daemons in the last minutes".into());
+            }
+        }
+        self.note(dir, daemon_origin, id)
+    }
+
     /// Remember a snapshot. With a `dir` it is on disk when this returns, and
     /// if that fails it must not be used.
     pub(crate) fn note(

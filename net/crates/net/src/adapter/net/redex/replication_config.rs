@@ -139,7 +139,8 @@ pub enum UnderCapacity {
 /// What a persistent replica that holds events does when its leader has
 /// trimmed the ones that come next. It cannot catch up: there is a gap between
 /// its log and all the leader still has. A replica that holds no event, or is
-/// in memory, skips the gap whatever this says.
+/// in memory, skips the gap whatever this says. One with a tasks or memories
+/// store on it does not: the store would miss what is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BehindRetention {
     /// Keep the log as it is, get no further events, and count it in
@@ -151,8 +152,13 @@ pub enum BehindRetention {
     /// directory, until an operator deletes them or the next reset replaces
     /// them. That can take as much disk again as the channel's log.
     ///
-    /// Not done while a typed store is open on the channel, or while the
-    /// replica is quarantined because its log contradicts the leader's.
+    /// With a tasks or memories store on the channel, the store takes over the
+    /// leader's state as well, and its old state is set aside with the events.
+    /// Until the store is open here and on the leader, and the leader can give
+    /// its state, nothing is done.
+    ///
+    /// Nor is it while the replica is quarantined because its log contradicts
+    /// the leader's.
     Reset,
 }
 

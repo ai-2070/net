@@ -523,6 +523,12 @@ impl DaemonHost {
         })
     }
 
+    /// Process nothing more, until [`Self::end_move`].
+    pub(super) fn stop(&mut self) {
+        *self.moving.get_mut() = None;
+        self.handed_over = true;
+    }
+
     /// The move has ended and the daemon stays.
     pub(super) fn end_move(&mut self) {
         *self.moving.get_mut() = None;

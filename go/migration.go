@@ -19,6 +19,7 @@ package net
 import "C"
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -35,7 +36,8 @@ import (
 //
 // MigrationErrKindOutcomeUnknown means the source was told to hand the
 // daemon over and nobody has confirmed the result since: it may be
-// live on the target, or nowhere. It is not started again on the source.
+// live on the target, or its source keeps it frozen (see
+// [DaemonRuntime.FrozenDaemons]).
 type MigrationErrorKind string
 
 const (
@@ -494,6 +496,79 @@ func (rt *DaemonRuntime) RegisterMigrationTargetIdentity(
 	runtime.KeepAlive(kindBytes)
 	runtime.KeepAlive(seed)
 	return migrationErr(code, errOut)
+}
+
+// FrozenDaemon is a stopped daemon that a node keeps after it has handed
+// it over. See [DaemonRuntime.FrozenDaemons].
+type FrozenDaemon struct {
+	OriginHash uint64 `json:"origin_hash"`
+	// OtherNode has the daemon now, if it still exists.
+	OtherNode uint64 `json:"other_node"`
+	// Reason is one of the FrozenReason constants.
+	Reason string `json:"reason"`
+	// AgeMs is since how long, in milliseconds. It is dropped after an
+	// hour.
+	AgeMs uint64 `json:"age_ms"`
+}
+
+const (
+	// FrozenTargetSilent: the target has not said what has become of it.
+	FrozenTargetSilent = "target-silent"
+	// FrozenTargetWaiting: the target answers, and its copy is not live yet.
+	FrozenTargetWaiting = "target-waiting"
+	// FrozenTargetLostIt: the target does not have it, and this node does
+	// not take it back by itself, because too much time has passed.
+	FrozenTargetLostIt = "target-lost-it"
+	// FrozenTakenBack: it was live here, and the node it came from has taken
+	// it back.
+	FrozenTakenBack = "taken-back"
+)
+
+// FrozenDaemons returns the daemons that this node keeps frozen: handed
+// over, and not known to be live on their target. It is empty unless
+// something is wrong.
+//
+// One whose target says that it does not have the daemon goes on here by
+// itself. If the target is silent, that proves nothing, and the copy stays
+// frozen for an hour. See [DaemonRuntime.BringBack].
+func (rt *DaemonRuntime) FrozenDaemons() ([]FrozenDaemon, error) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.handle == nil {
+		return nil, ErrRuntimeShutDown
+	}
+	cstr := C.net_compute_frozen_daemons_json(rt.handle)
+	if cstr == nil {
+		return nil, &DaemonError{Message: "the frozen daemons cannot be listed"}
+	}
+	defer C.net_compute_free_cstring(cstr)
+	var frozen []FrozenDaemon
+	if err := json.Unmarshal([]byte(C.GoString(cstr)), &frozen); err != nil {
+		return nil, &DaemonError{Message: "the frozen daemons cannot be read: " + err.Error()}
+	}
+	return frozen, nil
+}
+
+// BringBack has a frozen daemon go on here, because its target is gone for
+// good. It is as it was at the cutover, without what the target accepted
+// later.
+//
+// It returns false if the target still answers: it then has to drop its copy
+// first, and the daemon goes on by itself. Only call this if the target is
+// down and stays down, as it can start a second copy.
+func (rt *DaemonRuntime) BringBack(originHash uint64) (bool, error) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.handle == nil {
+		return false, ErrRuntimeShutDown
+	}
+	var goesOn C.uint8_t
+	var errOut *C.char
+	code := C.net_compute_bring_back(rt.handle, C.uint64_t(originHash), &goesOn, &errOut)
+	if err := migrationErr(code, errOut); err != nil {
+		return false, err
+	}
+	return goesOn != 0, nil
 }
 
 // MigrationPhase queries the orchestrator's current migration

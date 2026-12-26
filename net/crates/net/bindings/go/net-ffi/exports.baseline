@@ -26,6 +26,7 @@
 # edited: net_mesh_{keep_attached,keep_attached_via,release_attached,attached_peers} added by hand (intended C-ABI addition: keep-attached, a v0.49 open item)
 # edited: net_fetch_blob_ref added by hand (intended C-ABI addition: fetching a blob of several chunks by its encoded ref)
 # edited: net_compute_runtime_set_migration_limits and net_compute_set_chunk_dispatcher added by hand (intended C-ABI addition, LARGE_DAEMON_MIGRATION_PLAN.md phase 5: large daemon moves)
+# edited: net_compute_frozen_daemons_json and net_compute_bring_back added by hand (intended C-ABI addition: the frozen copy of a daemon that has been handed over)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -42,6 +43,7 @@ net_blob_unregister_adapter
 net_capability_aggregate
 net_capability_capacity_ranking
 net_channel_hash
+net_compute_bring_back
 net_compute_daemon_handle_entity_id
 net_compute_daemon_handle_free
 net_compute_daemon_handle_origin_hash
@@ -58,6 +60,7 @@ net_compute_fork_group_scale_to
 net_compute_fork_group_spawn
 net_compute_fork_group_verify_lineage
 net_compute_free_cstring
+net_compute_frozen_daemons_json
 net_compute_has_placement_filter
 net_compute_migration_handle_cancel
 net_compute_migration_handle_free

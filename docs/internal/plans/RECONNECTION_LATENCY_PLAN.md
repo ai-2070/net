@@ -779,6 +779,9 @@ unchanged.
 - It is said at most 8 more times, and not once its session is replaced.
 - At most 1,024 are held.
 
+**Changed later (2026-12-26).** The 10 s and the 8 resends did not fit a peer set
+to dial for longer. TRANSPORT.md ("Handshake resends") has the rules now.
+
 **Compatibility.** An older responder drops the copies as it did before, so a
 lost msg2 still costs the attempt there. A lost msg1 does not.
 

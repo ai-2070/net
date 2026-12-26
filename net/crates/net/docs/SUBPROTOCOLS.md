@@ -153,11 +153,13 @@ The replication subprotocol partitions its payload via a single `dispatch_code: 
 |------|-----------|---------|------|
 | `0x20` `SYNC_REQUEST` | replica → leader | Replica asks for events `[since_seq, since_seq + chunk_max)` | 55 B (v0.2), 56 B (with class byte), 64 B (with prefix digest, REPL-07) |
 | `0x21` `SYNC_RESPONSE` | leader → replica | Bounded chunk of in-order events, optionally followed by an 8-byte prev digest (REPL-07) | variable |
-| `0x22` `SYNC_HEARTBEAT` | bidirectional | Liveness + tail-seq exchange | 52 B, or 53 B with a feature byte (bit 0: answers `0x24`; bit 1: understands bit 7; bit 7: the sender is quiet, its next heartbeat up to `QUIET_HEARTBEAT_FACTOR` = 20 intervals away) |
+| `0x22` `SYNC_HEARTBEAT` | bidirectional | Liveness + tail-seq exchange | 52 B, or 53 B with a feature byte (bit 0: answers `0x24`; bit 1: understands bit 7; bit 2: answers `0x26`; bit 7: the sender is quiet, its next heartbeat up to `QUIET_HEARTBEAT_FACTOR` = 20 intervals away) |
 | `0x23` `SYNC_NACK` | leader → replica | Structured rejection (typed `error_code`) | variable |
 | `0x24` `SYNC_RANGE_REQUEST` | replica → leader | Replica asks for a byte range of the log from `since_seq`. Sent only to a leader whose heartbeat has feature bit 0 | 73 B |
 | `0x25` `SYNC_RANGE_PART` | leader → replica | One packet of that range. Carries events larger than a packet, and several packets per round trip | variable |
-| `0x26..0x2F` | reserved | Future variants | — |
+| `0x26` `SYNC_STATE_REQUEST` | replica → leader | Replica asks for a byte range of the state of the tasks or memories store that folds the log, because the leader has trimmed events its own store needs. Names the snapshot by its digest, or zero for any. Sent only to a leader whose heartbeat has feature bit 2 | 97 B |
+| `0x27` `SYNC_STATE_PART` | leader → replica | One packet of that range, with the last event the state reflects, the chain digest up to there, and the length and digest of the whole | variable |
+| `0x28..0x2F` | reserved | Future variants | — |
 
 **Quiet heartbeats.** A channel opened with `ReplicationConfig::quiet_when_idle` (blob chunk channels always are) heartbeats every 20 intervals while nothing changes: every peer reports this node's tail, nothing is being synced, and every peer sets bit 1. Its heartbeats then carry bit 7, and a receiver allows that sender 20 times the usual silence before it counts it as failed. The next heartbeat without bit 7 ends that, and one goes out on the first tick that is not calm. A peer that does not set bit 1 keeps the channel at every interval, since it would take a quiet sender for a failed one.
 
@@ -170,6 +172,8 @@ The replication subprotocol partitions its payload via a single `dispatch_code: 
 - `4` `ChannelClosed` → withdraw replica role; emit metric.
 - `5` `EventTooLarge` → the event at `since_seq` exceeds what one `SYNC_RESPONSE` can carry; hold position and back off (REPL-01).
 - `6` `Diverged` → the replica's log disagrees with the leader's below `since_seq` (its prefix digest differs, or it reaches past the leader's tail); quarantine the replica (REPL-07).
+- `7` `NoState` → the leader cannot give the state that a `SYNC_STATE_REQUEST` asks for; the detail says why. Hold position and back off. Only ever an answer to that request.
+- `8` `StateGone` → the snapshot that a `SYNC_STATE_REQUEST` names is not served any more; start over with another. Only ever an answer to that request.
 
 Silent stream close is reserved for transport-level failure only; every application-level rejection MUST surface as `SyncNack`.
 

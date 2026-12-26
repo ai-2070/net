@@ -240,6 +240,34 @@ const SET_ASIDE_FILE: &str = "set-aside";
 /// range of sequences. No channel can be: `@` is not allowed in a name.
 const SET_ASIDE_PREFIX: &str = "behind@";
 
+/// File name of the checkpoint of a typed store (tasks, memories), in the
+/// channel's directory. In the directory of a generation that was set aside, it
+/// is that of the state its log led to.
+pub(super) const CHECKPOINT_FILE: &str = "cortex.snapshot";
+
+/// What [`CHECKPOINT_FILE`] is called until it is whole.
+const CHECKPOINT_TMP_FILE: &str = "cortex.snapshot.incoming";
+
+/// File name of the sidecar that brings a typed store's checkpoint along with
+/// the log it belongs to: the checkpoint, and a checksum. The manifest flip
+/// switches both at once. Right after it, and by every open, the checkpoint is
+/// moved to [`CHECKPOINT_FILE`] ([`DiskSegment::settle_state`]).
+const STATE_FILE: &str = "state";
+
+/// The checkpoint in the `state` sidecar at `path`.
+fn read_state(path: &Path) -> Result<Vec<u8>, RedexError> {
+    let mut bytes = std::fs::read(path).map_err(RedexError::io)?;
+    let checksum = bytes.split_off(bytes.len().saturating_sub(8));
+    if checksum != xxhash_rust::xxh3::xxh3_64(&bytes).to_le_bytes() {
+        return Err(RedexError::Io(format!(
+            "redex: {} is damaged: its checksum does not match. It is the state that this log \
+             goes on from. To start over, move the channel's directory away",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 fn encode_set_aside(held: std::ops::Range<u64>) -> [u8; 24] {
     let mut buf = [0u8; 24];
     buf[0..8].copy_from_slice(&held.start.to_le_bytes());
@@ -288,6 +316,9 @@ pub(super) struct DiskSegment {
     /// actual idx/dat/ts files live one level deeper, under
     /// `live_gen_dir()`.
     dir: PathBuf,
+    /// Whether the live generation has a `state` sidecar. Held while it is
+    /// being settled.
+    unsettled_state: Mutex<bool>,
     /// Current live generation. Names the `v<NNN>/` directory
     /// under `dir` that holds the live `{idx, dat, ts}` files.
     /// Updated by `compact_to` after the manifest flip; read by
@@ -446,6 +477,8 @@ struct Generation<'a> {
     chain_anchor: Option<ChainAnchor>,
     /// See [`RecoveredSegment::awaits_first_event`].
     awaits_first_event: bool,
+    /// The checkpoint of a typed store whose state ends where this log begins.
+    state: Option<&'a [u8]>,
 }
 
 /// Test-only: where a [`DiskSegment::publish`] can be made to stop.
@@ -458,6 +491,10 @@ pub(super) enum PublishStep {
     Opened,
     /// The manifest names the new generation, and the old one is still there.
     Flipped,
+    /// The generation's `state` is the store's checkpoint now, and still there.
+    StateMoved,
+    /// The `state` is settled, and the old generation is still there.
+    StateSettled,
 }
 
 impl DiskSegment {
@@ -831,8 +868,10 @@ impl DiskSegment {
         let initial_dat_len = dat_file.metadata().map_err(RedexError::io)?.len();
         let initial_ts_len = ts_file.metadata().map_err(RedexError::io)?.len();
 
+        let state_sidecar = live_dir.join(STATE_FILE).try_exists();
         let disk = DiskSegment {
             dir,
+            unsettled_state: Mutex::new(state_sidecar.map_err(RedexError::io)?),
             live_gen: AtomicU32::new(live_gen),
             idx_file: Mutex::new(idx_file),
             dat_file: Mutex::new(dat_file),
@@ -872,6 +911,10 @@ impl DiskSegment {
             sync_count: AtomicU64::new(0),
         };
 
+        // A typed store's state that came with this log, if a crash kept it from
+        // being put in place.
+        disk.settle_state()?;
+
         // Publish a recovered state the files do not already hold (see
         // `publish_recovered` above) as a fresh generation, through the
         // same atomic manifest flip as a retention compaction. Heap
@@ -899,6 +942,7 @@ impl DiskSegment {
                 next_seq_floor,
                 chain_anchor: recovered_chain_anchor,
                 awaits_first_event,
+                state: None,
             })?;
             tracing::warn!(
                 entries = index.len(),
@@ -909,12 +953,7 @@ impl DiskSegment {
             timestamps = Some(ts);
         }
 
-        // A mark in the live generation is from an attempt to replace it that
-        // did not get as far as the manifest.
-        let mark = gen_dir(&disk.dir, disk.live_gen.load(Ordering::Acquire)).join(SET_ASIDE_FILE);
-        if let Err(error) = remove_if_there(&mark) {
-            tracing::warn!(%error, path = %mark.display(), "redex: could not remove a mark");
-        }
+        remove_leftovers(&gen_dir(&disk.dir, disk.live_gen.load(Ordering::Acquire)));
 
         // Sweep any orphan generation directories left behind by a
         // crashed prior `compact_to`. A crash between writing
@@ -1719,6 +1758,7 @@ impl DiskSegment {
             next_seq_floor,
             chain_anchor,
             awaits_first_event: false,
+            state: None,
         })
     }
 
@@ -1727,8 +1767,7 @@ impl DiskSegment {
     /// is what retention leaves when it evicts everything, so any version
     /// that knows the `seq` sidecar resumes at `start`.
     pub(super) fn restart_empty_at(&self, start: u64) -> Result<(), RedexError> {
-        let gen = self.live_gen.load(Ordering::Acquire);
-        let published = self.publish(Generation {
+        self.publish_empty(Generation {
             index: &[],
             timestamps: &[],
             dat_from: None,
@@ -1736,7 +1775,14 @@ impl DiskSegment {
             chain_anchor: None,
             // At 0 it is a new file like any other.
             awaits_first_event: start > 0,
-        });
+            state: None,
+        })
+    }
+
+    /// Publish a generation without events, or leave nothing of it.
+    fn publish_empty(&self, new: Generation<'_>) -> Result<(), RedexError> {
+        let gen = self.live_gen.load(Ordering::Acquire);
+        let published = self.publish(new);
         // An open that finds no manifest takes the newest generation that is
         // complete. That must not be an empty one that was given up.
         if published.is_err() && !self.stopped_by_test() {
@@ -1767,21 +1813,107 @@ impl DiskSegment {
         held: std::ops::Range<u64>,
         start: u64,
     ) -> Result<(), RedexError> {
+        self.set_aside_after(held, None, || self.restart_empty_at(start))
+    }
+
+    /// [`Self::set_aside_and_restart_at`] for a log with a typed store on it,
+    /// whose state goes the same way: the new log begins after the one that
+    /// `state`, a checkpoint, ends with. `chain` is the digest of what lies
+    /// below, and names where the log begins.
+    ///
+    /// `old_state` is a checkpoint of the state that goes with `held`. It is
+    /// kept with the events; without one, the store's checkpoint on disk is.
+    ///
+    /// Once this returns `Ok`, the new pair is on disk, though the checkpoint
+    /// may still have to be settled. An error has changed nothing.
+    pub(super) fn set_aside_and_start_with(
+        &self,
+        held: std::ops::Range<u64>,
+        old_state: Option<&[u8]>,
+        chain: ChainAnchor,
+        state: &[u8],
+    ) -> Result<(), RedexError> {
+        // The checkpoint on disk is about to be kept, or replaced.
+        self.settle_state()?;
+        self.set_aside_after(held, Some(old_state), || {
+            self.publish_empty(Generation {
+                index: &[],
+                timestamps: &[],
+                dat_from: None,
+                next_seq_floor: chain.seq,
+                chain_anchor: Some(chain),
+                awaits_first_event: false,
+                state: Some(state),
+            })
+        })
+    }
+
+    /// Mark the live generation as one to be kept, and have `publish` replace
+    /// it. With `state`, a checkpoint is kept too: that one, or the one on disk.
+    fn set_aside_after(
+        &self,
+        held: std::ops::Range<u64>,
+        state: Option<Option<&[u8]>>,
+        publish: impl FnOnce() -> Result<(), RedexError>,
+    ) -> Result<(), RedexError> {
         // A generation that is about to be kept has to be whole.
         self.sync()?;
         let gen = self.live_gen.load(Ordering::Acquire);
-        let mark = gen_dir(&self.dir, gen).join(SET_ASIDE_FILE);
-        let marked = write_synced(&mark, &encode_set_aside(held))
-            .and_then(|()| fsync_dir(&gen_dir(&self.dir, gen)))
-            .map_err(RedexError::io);
-        let published = marked.and_then(|()| self.restart_empty_at(start));
-        // Still the live one, so the mark says nothing.
-        if self.live_gen.load(Ordering::Acquire) == gen && !self.stopped_by_test() {
-            if let Err(error) = remove_if_there(&mark) {
-                tracing::warn!(%error, path = %mark.display(), "redex: could not remove a mark");
+        let dir = gen_dir(&self.dir, gen);
+        let (mark, kept) = (dir.join(SET_ASIDE_FILE), dir.join(CHECKPOINT_FILE));
+        let keep = || {
+            let on_disk = self.dir.join(CHECKPOINT_FILE);
+            let state = match state {
+                Some(None) if on_disk.try_exists()? => Some(std::fs::read(on_disk)?.into()),
+                state => state.flatten().map(std::borrow::Cow::Borrowed),
+            };
+            if held.is_empty() && state.is_none() {
+                // Nothing to keep, so what was set aside before stays.
+                return Ok(());
             }
+            if let Some(state) = state {
+                write_synced(&kept, &state)?;
+            }
+            write_synced(&mark, &encode_set_aside(held))?;
+            fsync_dir(&dir)
+        };
+        let published = keep().map_err(RedexError::io).and_then(|()| publish());
+        // Still the live one, so neither says anything.
+        if self.live_gen.load(Ordering::Acquire) == gen && !self.stopped_by_test() {
+            remove_leftovers(&dir);
         }
         published
+    }
+
+    /// Whether a typed store has a checkpoint of this log. If that cannot be
+    /// told, it has.
+    pub(super) fn has_checkpoint(&self) -> bool {
+        let unsettled = *self.unsettled_state.lock();
+        unsettled || self.dir.join(CHECKPOINT_FILE).try_exists().unwrap_or(true)
+    }
+
+    /// If the live generation brought a typed store's checkpoint along, put it
+    /// where the store looks for one. Whoever reads or replaces that one calls
+    /// this first: until it succeeds, the one there belongs to the log before.
+    pub(super) fn settle_state(&self) -> Result<(), RedexError> {
+        let mut unsettled = self.unsettled_state.lock();
+        if !*unsettled {
+            return Ok(());
+        }
+        let live = gen_dir(&self.dir, self.live_gen.load(Ordering::Acquire));
+        let path = live.join(STATE_FILE);
+        let state = read_state(&path)?;
+        let tmp = self.dir.join(CHECKPOINT_TMP_FILE);
+        write_synced(&tmp, &state)
+            .and_then(|()| durable_rename(&tmp, &self.dir.join(CHECKPOINT_FILE)))
+            .and_then(|()| fsync_dir(&self.dir))
+            .map_err(RedexError::io)?;
+        #[cfg(test)]
+        self.fail_if_armed(PublishStep::StateMoved)?;
+        // It has to go. Later it would replace a newer checkpoint.
+        remove_if_there(&path).map_err(RedexError::io)?;
+        *unsettled = false;
+        Ok(())
     }
 
     /// Write `new` as the next generation and make it the live one.
@@ -1793,7 +1925,10 @@ impl DiskSegment {
             next_seq_floor,
             chain_anchor,
             awaits_first_event,
+            state,
         } = new;
+        // The sidecar would go with the generation it is in.
+        self.settle_state()?;
         let dat_base = dat_from.unwrap_or(0);
         // Refuse compact against a poisoned segment. The flag
         // is set by the partial-write rollback paths when they
@@ -1902,7 +2037,7 @@ impl DiskSegment {
         .map_err(RedexError::io)?;
         // The optional sidecars: an earlier attempt that failed may have left
         // its own in this directory.
-        for optional in [CHAIN_ANCHOR_FILE, START_FILE] {
+        for optional in [CHAIN_ANCHOR_FILE, START_FILE, STATE_FILE] {
             remove_if_there(&next_dir.join(optional)).map_err(RedexError::io)?;
         }
         if awaits_first_event {
@@ -1911,6 +2046,11 @@ impl DiskSegment {
                 &encode_seq_floor(next_seq_floor),
             )
             .map_err(RedexError::io)?;
+        }
+        if let Some(state) = state {
+            let checksum = xxhash_rust::xxh3::xxh3_64(state).to_le_bytes();
+            write_synced(&next_dir.join(STATE_FILE), &[state, &checksum].concat())
+                .map_err(RedexError::io)?;
         }
         // REPL-07: the chain digest of the entries this compaction
         // evicts, so the surviving entries' digests can be rebuilt on
@@ -2057,6 +2197,7 @@ impl DiskSegment {
         self.ts_len
             .store(new_ts_bytes.len() as u64, Ordering::Release);
         self.live_gen.store(next_gen, Ordering::Release);
+        *self.unsettled_state.lock() = state.is_some();
 
         // Drop locks before the best-effort sweep of the prior
         // generation. Sweep failures are logged but not surfaced —
@@ -2071,6 +2212,21 @@ impl DiskSegment {
 
         #[cfg(test)]
         if self.fail_if_armed(PublishStep::Flipped).is_err() {
+            return Ok(());
+        }
+        if let Err(error) = self.settle_state() {
+            if self.stopped_by_test() {
+                return Ok(());
+            }
+            tracing::warn!(
+                %error,
+                path = %next_dir.display(),
+                "redex: a store's new checkpoint is not in place yet; it is tried again before \
+                 anything needs it"
+            );
+        }
+        #[cfg(test)]
+        if self.fail_if_armed(PublishStep::StateSettled).is_err() {
             return Ok(());
         }
         // Earlier ones that could not be renamed get another try with it.
@@ -2450,6 +2606,17 @@ fn delete_generation(channel_dir: &Path, gen: u32) {
                 path = %dir.display(),
                 "redex sweep: failed to delete orphan generation directory (non-fatal)",
             );
+        }
+    }
+}
+
+/// Remove what an attempt to replace the live generation, in `dir`, wrote into
+/// it: it did not get as far as the manifest.
+fn remove_leftovers(dir: &Path) {
+    for name in [SET_ASIDE_FILE, CHECKPOINT_FILE] {
+        let path = dir.join(name);
+        if let Err(error) = remove_if_there(&path) {
+            tracing::warn!(%error, path = %path.display(), "redex: could not remove a leftover");
         }
     }
 }

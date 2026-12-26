@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use super::replication::{
     SyncHeartbeat, SyncNack, SyncRangePart, SyncRangeRequest, SyncRequest, SyncResponse,
-    SUBPROTOCOL_REDEX,
+    SyncStatePart, SyncStateRequest, SUBPROTOCOL_REDEX,
 };
 use super::replication_runtime::ReplicationDispatcher;
 use crate::adapter::net::behavior::placement::NodeId;
@@ -202,6 +202,20 @@ impl ReplicationDispatcher for BatchingDispatcher {
         msg: SyncRangeRequest,
     ) -> Result<(), AdapterError> {
         self.mesh.send_range_request(target, msg).await
+    }
+    async fn send_state_request(
+        &self,
+        target: NodeId,
+        msg: SyncStateRequest,
+    ) -> Result<(), AdapterError> {
+        self.mesh.send_state_request(target, msg).await
+    }
+    async fn send_state_part(
+        &self,
+        target: NodeId,
+        msg: SyncStatePart,
+    ) -> Result<(), AdapterError> {
+        self.mesh.send_state_part(target, msg).await
     }
     async fn send_range_part(
         &self,
