@@ -1,0 +1,23 @@
+net/crates/net/examples/c/org_call.c
+  s_77756dea984ca7::t_49a49de68ee299 136
+net/crates/net/examples/c/FLOORS
+  s_77756dea984ca7::t_9e0d616e19ab42 24
+net/crates/net/examples/c/subnet.c
+  s_77756dea984ca7::t_63375b1fea740e 308,324,328,390,394-395,419-424
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d49fb2915c9b7a04fff2661dac82146f6acb345c",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
