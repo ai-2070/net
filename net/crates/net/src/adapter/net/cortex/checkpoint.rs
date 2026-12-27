@@ -209,7 +209,7 @@ pub(super) fn write(path: &Path, checkpoint: &Checkpoint) -> Result<(), CortexAd
     // checkpoint or drop the restored entities the log alone cannot
     // rebuild. `write_atomic_phased` supplies the fresh `create_new`
     // temp, the `MOVEFILE_WRITE_THROUGH` publish
-    // (`rename_write_through`), the parent-directory fsync on BOTH
+    // (`replace_durably`), the parent-directory fsync on BOTH
     // platforms, and the pre/post-rename phase split.
     publish(path, &bytes).map_err(wall_uncertain)
 }
@@ -306,7 +306,7 @@ mod tests {
     /// and this witness goes red at the `StorageError::Uncertain`
     /// assertion. What this witness cannot see is the
     /// `MOVEFILE_WRITE_THROUGH` flag itself: `rename` and
-    /// `rename_write_through` are identical in-process — the
+    /// `replace_durably` are identical in-process — the
     /// `MOVEFILE_WRITE_THROUGH` distinction is CI/Windows-kernel-level
     /// and was not executed here.
     /// The forced failure belongs to the path it was armed for. A

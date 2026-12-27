@@ -87,6 +87,7 @@ use super::super::channel::ChannelName;
 use super::chain::{decode_anchor, encode_anchor, ChainAnchor};
 use super::entry::{RedexEntry, REDEX_ENTRY_SIZE};
 use super::error::RedexError;
+use crate::durable_rename::replace_durably;
 
 /// Result of opening a persistent segment. Carries both file handles
 /// and the index state recovered from disk.
@@ -1081,7 +1082,7 @@ impl DiskSegment {
         let dir = gen_dir(&self.dir, self.live_gen.load(Ordering::Acquire));
         let tmp = dir.join("chain.tmp");
         write_chain_anchor_file(&tmp, anchor).map_err(RedexError::io)?;
-        durable_rename(&tmp, &dir.join(CHAIN_ANCHOR_FILE)).map_err(RedexError::io)?;
+        replace_durably(&tmp, &dir.join(CHAIN_ANCHOR_FILE)).map_err(RedexError::io)?;
         fsync_dir(&dir).map_err(RedexError::io)
     }
 
@@ -1905,7 +1906,7 @@ impl DiskSegment {
         let state = read_state(&path)?;
         let tmp = self.dir.join(CHECKPOINT_TMP_FILE);
         write_synced(&tmp, &state)
-            .and_then(|()| durable_rename(&tmp, &self.dir.join(CHECKPOINT_FILE)))
+            .and_then(|()| replace_durably(&tmp, &self.dir.join(CHECKPOINT_FILE)))
             .and_then(|()| fsync_dir(&self.dir))
             .map_err(RedexError::io)?;
         #[cfg(test)]
@@ -2143,7 +2144,7 @@ impl DiskSegment {
 
         // ATOMIC FLIP: write the new manifest pointing at next_gen.
         // `write_manifest_atomic` writes manifest.tmp, fsyncs, then
-        // `durable_rename(manifest.tmp -> manifest)`. Before the
+        // `replace_durably(manifest.tmp -> manifest)`. Before the
         // rename, recovery sees the old manifest and uses
         // `cur_dir`. After the rename, recovery sees the new
         // manifest and uses `next_dir`. The rename is the single
@@ -2382,7 +2383,7 @@ fn read_manifest(channel_dir: &Path) -> Option<u32> {
 /// Write a new manifest pointing at `generation` durably.
 ///
 /// 1. Write `manifest.tmp` with the encoded bytes; fsync.
-/// 2. `durable_rename(manifest.tmp → manifest)` — atomic flip.
+/// 2. `replace_durably(manifest.tmp → manifest)` — atomic flip.
 /// 3. fsync_dir on `channel_dir` to make the dirent durable.
 ///
 /// Failure semantics:
@@ -2423,7 +2424,7 @@ fn write_manifest_atomic(channel_dir: &Path, generation: u32) -> std::io::Result
         f.write_all(&bytes)?;
         f.sync_all()?;
     }
-    durable_rename(&tmp, &target)?;
+    replace_durably(&tmp, &target)?;
     if let Err(e) = fsync_dir(channel_dir) {
         tracing::warn!(
             error = %e,
@@ -2645,7 +2646,7 @@ fn set_aside(channel_dir: &Path, gen: u32) {
         copy += 1;
         target = channel_dir.join(format!("{SET_ASIDE_PREFIX}{label}.{copy}"));
     }
-    if let Err(error) = durable_rename(&dir, &target).and_then(|()| fsync_dir(channel_dir)) {
+    if let Err(error) = replace_durably(&dir, &target).and_then(|()| fsync_dir(channel_dir)) {
         tracing::warn!(
             %error,
             path = %dir.display(),
@@ -2766,13 +2767,13 @@ fn migrate_flat_layout_if_needed(channel_dir: &Path) -> std::io::Result<bool> {
     let v1 = gen_dir(channel_dir, FIRST_GENERATION);
     std::fs::create_dir_all(&v1)?;
     if flat_idx.is_file() {
-        durable_rename(&flat_idx, &v1.join("idx"))?;
+        replace_durably(&flat_idx, &v1.join("idx"))?;
     }
     if flat_dat.is_file() {
-        durable_rename(&flat_dat, &v1.join("dat"))?;
+        replace_durably(&flat_dat, &v1.join("dat"))?;
     }
     if flat_ts.is_file() {
-        durable_rename(&flat_ts, &v1.join("ts"))?;
+        replace_durably(&flat_ts, &v1.join("ts"))?;
     }
     fsync_dir(&v1)?;
     fsync_dir(channel_dir)?;
@@ -2868,7 +2869,7 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
 
 /// On non-Unix targets the `fsync_dir` helper is a no-op. Windows
 /// has no `FlushFileBuffers`-on-a-directory-handle equivalent, but
-/// per-rename durability is provided by `durable_rename`'s
+/// per-rename durability is provided by `replace_durably`'s
 /// `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)` — so the dir-fsync
 /// step `fsync_dir` represents on POSIX is already covered on
 /// Windows by the rename call itself. This function exists only so
@@ -2923,84 +2924,6 @@ fn test_fsync_dir_consume_injected_failure() -> Option<std::io::Error> {
             None
         }
     })
-}
-
-/// Rename `src` over `dst` with per-call durability.
-///
-/// On POSIX, equivalent to `std::fs::rename`. The caller is
-/// expected to follow up with `fsync_dir(parent)` to make the
-/// dirent change durable — `compact_to` does so at the end of the
-/// rename sequence.
-///
-/// On Windows, uses `MoveFileExW` with
-/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`:
-///   - `REPLACE_EXISTING` matches POSIX rename semantics on a
-///     pre-existing destination (the prior `fs::rename` path
-///     relied on the same behavior; Windows defaults are
-///     stricter).
-///   - `WRITE_THROUGH` blocks the call until the rename is
-///     committed to the physical disk via the NTFS journal,
-///     closing the durability hole that the stdlib `fs::rename`
-///     leaves open. Without this flag, every individual rename
-///     call could "succeed" while the dirent still lived only in
-///     the OS cache — a power loss after all three renames in
-///     `compact_to` could then revert the directory to the OLD
-///     filenames pointing at the OLD inodes.
-///
-/// The cross-file mixed-state window between two renames is
-/// unaffected on any platform; that's the deferred manifest-
-/// pointer rework. This helper only covers the within-rename
-/// durability gap.
-#[cfg(unix)]
-fn durable_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::rename(src, dst)
-}
-
-#[cfg(windows)]
-fn durable_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    fn to_wide_null(p: &Path) -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-    let src_w = to_wide_null(src);
-    let dst_w = to_wide_null(dst);
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    extern "system" {
-        fn MoveFileExW(
-            existing_file_name: *const u16,
-            new_file_name: *const u16,
-            flags: u32,
-        ) -> i32;
-    }
-
-    // SAFETY: `src_w` and `dst_w` are valid null-terminated UTF-16
-    // strings owned by `Vec<u16>` for the duration of the call.
-    // `MoveFileExW`'s contract is: read the wide strings, return
-    // BOOL. No aliasing, no escaping references.
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn durable_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::rename(src, dst)
 }
 
 /// Read the full idx file into a `Vec<RedexEntry>`.
@@ -4636,11 +4559,11 @@ mod tests {
     /// `Ok(())` on ANY input — even a path that does not exist,
     /// even a path that is not a directory. The directory-rename
     /// durability that POSIX `fsync_dir` provides is covered on
-    /// Windows by `durable_rename`'s `MOVEFILE_WRITE_THROUGH`
+    /// Windows by `replace_durably`'s `MOVEFILE_WRITE_THROUGH`
     /// flag, so the dir-fsync step is correctly a no-op there.
     /// This test pins that no-op contract so a future "let's fail
     /// closed on Windows" change has to also update both this
-    /// test AND the `durable_rename` durability story.
+    /// test AND the `replace_durably` durability story.
     #[cfg(not(unix))]
     #[test]
     fn fsync_dir_no_op_on_non_unix_returns_ok_even_for_nonexistent_paths() {
@@ -4658,7 +4581,7 @@ mod tests {
         super::fsync_dir(&bogus).expect("non-Unix fsync_dir must be a no-op Ok");
     }
 
-    /// `durable_rename` must move `src` to `dst` and unlink `src`,
+    /// `replace_durably` must move `src` to `dst` and unlink `src`,
     /// with byte-equal content preserved. Pins the cross-platform
     /// contract — POSIX uses plain `rename`; Windows routes
     /// through `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING |
@@ -4676,7 +4599,7 @@ mod tests {
         assert!(src.exists());
         assert!(!dst.exists());
 
-        super::durable_rename(&src, &dst).expect("durable_rename must succeed");
+        super::replace_durably(&src, &dst).expect("durable_rename must succeed");
 
         assert!(!src.exists(), "src must be unlinked after rename");
         assert!(dst.exists(), "dst must exist after rename");
@@ -4684,7 +4607,7 @@ mod tests {
         assert_eq!(bytes, b"durable_rename payload");
     }
 
-    /// `durable_rename` must replace a pre-existing `dst`. Pins
+    /// `replace_durably` must replace a pre-existing `dst`. Pins
     /// the `MOVEFILE_REPLACE_EXISTING` semantic on Windows
     /// (without that flag, the call would fail with
     /// `ERROR_ALREADY_EXISTS`) and the matching POSIX
@@ -4700,7 +4623,7 @@ mod tests {
         std::fs::write(&src, b"new contents").expect("seed src");
         std::fs::write(&dst, b"old contents to be replaced").expect("seed dst");
 
-        super::durable_rename(&src, &dst).expect("rename over existing dst must succeed");
+        super::replace_durably(&src, &dst).expect("rename over existing dst must succeed");
 
         assert!(!src.exists(), "src must be unlinked after rename");
         let bytes = std::fs::read(&dst).expect("read dst");
@@ -4710,7 +4633,7 @@ mod tests {
         );
     }
 
-    /// `durable_rename` must surface the OS error when `src` does
+    /// `replace_durably` must surface the OS error when `src` does
     /// not exist — both POSIX `ENOENT` and Windows
     /// `ERROR_FILE_NOT_FOUND` should round-trip through
     /// `io::Error::last_os_error`. Pins that the helper does NOT
@@ -4723,7 +4646,7 @@ mod tests {
         let dst = dir.join("durable_rename_missing_dst");
         assert!(!bogus_src.exists());
 
-        let err = super::durable_rename(&bogus_src, &dst)
+        let err = super::replace_durably(&bogus_src, &dst)
             .expect_err("rename of nonexistent src must fail");
         assert!(!dst.exists(), "no dst should be created on failed rename");
         // Stable check: the error kind must be NotFound across
@@ -5690,7 +5613,7 @@ mod tests {
     }
 
     /// `write_manifest_atomic` must NOT propagate a `fsync_dir`
-    /// failure that happens AFTER `durable_rename` succeeded.
+    /// failure that happens AFTER `replace_durably` succeeded.
     /// The rename is the linearizing event of the manifest flip;
     /// once it commits, the manifest is visible to every subsequent
     /// reader regardless of whether the dirent has been flushed.

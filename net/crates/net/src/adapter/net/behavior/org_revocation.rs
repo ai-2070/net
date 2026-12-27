@@ -79,6 +79,7 @@ use super::org_grant_revocation::{
 use super::org_revocation_relay::{RetainedMaterial, RevocationMaterial, VerifiedMaterial};
 use super::org_revocation_rules::{merge_grant_entry, raise_floor, retire_expired_grants};
 use crate::adapter::net::identity::EntityId;
+use crate::durable_rename::replace_durably;
 
 /// Format version of `revocation-state.json`. Bump requires an
 /// explicit migration; an unknown version is a loud startup
@@ -3397,8 +3398,8 @@ pub(crate) fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File>
 /// The documented Win32 mechanism is on the RENAME instead:
 /// `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)` "guarantees that the move is
 /// flushed to disk before the function returns". [`write_atomic_phased`] now
-/// uses it, so on Windows durability is achieved INLINE with the publish
-/// rather than in a second phase.
+/// uses it ([`replace_durably`]), so on Windows durability is achieved INLINE
+/// with the publish rather than in a second phase.
 ///
 /// One consequence is worth stating rather than leaving to be rediscovered:
 /// `WritePhase::PostRename` remains unreachable on Windows, so the poison
@@ -3425,47 +3426,6 @@ fn fsync_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Atomically replace `dest` with `src`, DURABLY (§13, Windows).
-///
-/// `std::fs::rename` is `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` and no
-/// write-through, so the directory entry lands in the volume metadata cache
-/// and a power loss seconds after `apply_bundle` returned `Ok` could lose it —
-/// while the node had already published the raised floor and its subscribers
-/// had retracted ownership. That is precisely the rollback this module exists
-/// to prevent, and NTFS journalling does not close it: the journal guarantees
-/// metadata CONSISTENCY after a crash, not that a completed rename was flushed
-/// before the call returned.
-///
-/// `MOVEFILE_WRITE_THROUGH` is the documented fix and makes the publish
-/// durable inline.
-#[cfg(windows)]
-#[allow(clippy::multiple_unsafe_ops_per_block)]
-fn rename_write_through(src: &Path, dest: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
-
-    let mut from: Vec<u16> = src.as_os_str().encode_wide().collect();
-    from.push(0);
-    let mut to: Vec<u16> = dest.as_os_str().encode_wide().collect();
-    to.push(0);
-    // SAFETY: both buffers are NUL-terminated and outlive the call; the return
-    // value is checked and no pointer escapes this scope.
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
 /// Monotone counter qualifying temp names so two writers in one
 /// process (or a reused PID) can never collide on a temp inode.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3560,29 +3520,15 @@ pub(crate) fn write_atomic_phased(path: &Path, bytes: &[u8]) -> Result<(), Write
     }
     drop(f);
 
-    // Atomic replacement. On Unix, rename(2) atomically replaces
-    // an existing destination. On Windows, std::fs::rename is
-    // DOCUMENTED to replace an existing destination file (see the
-    // std platform-specific behavior notes), so no separate
-    // ReplaceFileW path is required for replacement semantics.
+    // Atomic replacement, also of a file that somebody is reading.
     // Crash DURABILITY is a distinct boundary, and `rename` alone does
     // not carry it on ANY platform: the directory entry lives in the
-    // metadata cache until the parent directory is flushed. The
-    // parent-dir flush below is implemented on Unix (`fsync`) and on
-    // Windows (`FlushFileBuffers` on a backup-semantics directory
-    // handle), so the fail-closed poison machinery arms on both.
-    //
-    // It was Unix-only, which made `WritePhase::PostRename`
-    // unreachable on Windows and every poison/recovery path there
-    // vacuous — see `fsync_parent_dir` (§13).
-    // §13 — on Windows, publish through MOVEFILE_WRITE_THROUGH so the
-    // directory entry is durable when this returns; `std::fs::rename` omits
-    // the flag and leaves it in the volume metadata cache. On Unix the
-    // parent fsync below carries it.
-    #[cfg(windows)]
-    let renamed = rename_write_through(&tmp, path);
-    #[cfg(not(windows))]
-    let renamed = std::fs::rename(&tmp, path);
+    // metadata cache until it is flushed. NTFS journalling keeps the
+    // metadata consistent after a crash, but does not flush a completed
+    // rename. On Windows (§13) the rename below is written through, so
+    // the directory entry is durable when it returns. On Unix the parent
+    // fsync after it carries that.
+    let renamed = replace_durably(&tmp, path);
     if let Err(e) = renamed {
         let _ = std::fs::remove_file(&tmp);
         return Err(pre(e));
@@ -3933,6 +3879,23 @@ mod tests {
         assert!(matches!(err, OrgRevocationError::MissingState { .. }));
     }
 
+    /// A revocation is applied while another thread reads the state, as
+    /// `adopt` does without the lock. On Windows it failed with "Access is
+    /// denied".
+    #[test]
+    fn a_bundle_is_applied_while_the_state_is_being_read() {
+        let scratch = Scratch::new();
+        let path = scratch.state_path();
+        let store =
+            OrgRevocationStore::init(&path, ProvisioningExpectation::MayBeFresh).expect("init");
+        let reader = open_regular_nofollow(&path).expect("open");
+        store.apply_bundle(&bundle_with_floor(5)).expect("apply");
+        drop(reader);
+        drop(store);
+        let reopened = OrgRevocationStore::open_existing(&path).expect("open");
+        assert_eq!(reopened.floor_for(&org().org_id(), &member()), 5);
+    }
+
     #[test]
     fn apply_bundle_raises_persists_and_publishes() {
         let scratch = Scratch::new();
@@ -4095,7 +4058,7 @@ mod tests {
         std::fs::write(&dest, b"old").expect("seed destination");
         std::fs::write(&src, b"new").expect("seed source");
 
-        rename_write_through(&src, &dest).expect("write-through rename must succeed");
+        replace_durably(&src, &dest).expect("write-through rename must succeed");
         assert_eq!(
             std::fs::read(&dest).expect("read dest"),
             b"new",
@@ -4107,7 +4070,7 @@ mod tests {
         // A missing source is an error, not a silent success.
         let ghost = scratch.0.join("does-not-exist.json");
         assert!(
-            rename_write_through(&ghost, &dest).is_err(),
+            replace_durably(&ghost, &dest).is_err(),
             "a failed move must surface as an error; swallowing it would make \
              a lost publish look durable",
         );

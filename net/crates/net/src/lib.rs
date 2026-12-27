@@ -62,6 +62,8 @@ pub mod timestamp;
 pub mod adapter;
 pub mod bus;
 pub mod consumer;
+#[doc(hidden)]
+pub mod durable_rename;
 pub(crate) mod owned_teardown;
 pub mod shard;
 
