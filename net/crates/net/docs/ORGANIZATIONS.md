@@ -82,7 +82,8 @@ What it does not cover:
   accepts it can still have packets relayed. The destination refuses it.
 - **Browsers.** On a node that serves browser bootstrap, WebRTC sessions are
   exempt: a browser is enrolled over its session. Protected calls still check
-  its credentials.
+  its credentials. The exemption is the browser's own: a node that connects
+  through it shows a certificate like any other.
 
 `session_membership.rs` has the check, `handshake_payload.rs` the encoding.
 

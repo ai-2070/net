@@ -37182,7 +37182,7 @@ impl MeshNode {
 
     /// Whether the initiator of a routed handshake may have a session.
     fn check_routed_initiator(
-        _source: PeerAddr,
+        source: PeerAddr,
         peer: u64,
         proof: Option<MembershipProof>,
         message: &[u8],
@@ -37190,10 +37190,17 @@ impl MeshNode {
     ) -> Result<Option<super::behavior::org::OrgMembershipCert>, super::handshake_payload::Refusal>
     {
         // A browser is enrolled instead, and until then may do nothing else.
+        // That is about the browser itself: a node whose handshake it relays
+        // was enrolled by nobody.
         #[cfg(feature = "webrtc")]
-        if ctx.enrolls_browsers && matches!(_source, PeerAddr::Rtc(_)) {
+        if ctx.enrolls_browsers
+            && matches!(source, PeerAddr::Rtc(_))
+            && ctx.addr_to_node.get(&source).is_some_and(|n| *n == peer)
+        {
             return Ok(None);
         }
+        #[cfg(not(feature = "webrtc"))]
+        let _ = source;
         ctx.membership.check(peer, proof.as_ref(), message)
     }
 
@@ -77474,6 +77481,10 @@ mod exact_expiry_timer_tests {
 #[cfg(test)]
 #[path = "org_routing_wiring_tests.rs"]
 mod org_routing_wiring_tests;
+
+#[cfg(test)]
+#[path = "session_membership_wiring_tests.rs"]
+mod session_membership_wiring_tests;
 
 #[cfg(test)]
 mod scoped_discovery_ignores_peer_subnets_tests {
