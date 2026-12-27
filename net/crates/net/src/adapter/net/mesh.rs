@@ -2045,6 +2045,26 @@ impl PeerEvictionCtx {
     }
 }
 
+/// What a node holds about a peer beyond its session, and the failure detector
+/// clears when the peer fails. A session that ends for its membership is gone
+/// from the detector, so nothing else would clear it: the peer would stay on
+/// the channel rosters, and after a reconnect this node would take itself for
+/// subscribed to the replies of a peer that may have restarted.
+#[derive(Clone)]
+struct PeerState {
+    roster: Arc<SubscriberRoster>,
+    subscriber_chains: Arc<SubscriptionMap<RetainedChain>>,
+    subscription_generations: Arc<SubscriptionGenerations>,
+    peer_subnets: Arc<DashMap<u64, SubnetId>>,
+    subnet_challenges: Arc<SubnetChallengeStore>,
+    subnet_contexts: Arc<SubnetContextStore>,
+    origin_hash_to_node: Arc<DashMap<u64, u64>>,
+    capability_fold: Arc<super::behavior::fold::Fold<super::behavior::fold::CapabilityFold>>,
+    capability_parts: Arc<capability_parts::CapabilityParts>,
+    #[cfg(feature = "cortex")]
+    reply_cache: PeerReplyCache,
+}
+
 /// Ends the sessions of members whose certificate no longer holds. Apart from
 /// the node, so that the callback of a revocation can own one.
 #[derive(Clone)]
@@ -2054,6 +2074,7 @@ struct MembershipEnforcer {
     partition_filter: PartitionFilter,
     gate: Arc<MembershipGate>,
     eviction: PeerEvictionCtx,
+    state: PeerState,
     identity_challenges: Arc<super::identity::IdentityChallengeStore>,
     peer_identity_sessions: Arc<DashMap<u64, u64>>,
     #[cfg(feature = "cortex")]
@@ -2148,7 +2169,43 @@ impl MembershipEnforcer {
         self.identity_challenges.forget_peer(peer);
         self.peer_identity_sessions
             .remove_if(&peer, |_, proven| *proven == session_id);
+        self.forget_state(peer);
         Some((route, session))
+    }
+
+    /// Clear [`PeerState`] and the entity pin of a peer without a session. One
+    /// transition, so that it cannot clear what a new session has set up.
+    fn forget_state(&self, peer: u64) {
+        let (eviction, state) = (&self.eviction, &self.state);
+        commit_peer_transition(
+            &eviction.session_routing,
+            &eviction.routing_registry,
+            &eviction.peers,
+            &eviction.peer_entity_ids,
+            TransitionScope::Node(peer),
+            || {
+                if eviction.peers.contains_key(&peer) {
+                    return ((), false);
+                }
+                state.roster.remove_peer(peer);
+                state.subscription_generations.remove_peer(peer);
+                state.subscriber_chains.remove_peer(peer);
+                #[cfg(feature = "cortex")]
+                state.reply_cache.on_session_replaced(peer);
+                state.peer_subnets.remove(&peer);
+                state.subnet_challenges.forget_peer(peer);
+                state.subnet_contexts.forget_peer(peer);
+                state.capability_fold.evict_node(peer, "membership ended");
+                state.capability_parts.on_origin_failed(peer);
+                let entity = eviction.peer_entity_ids.remove(&peer);
+                if let Some((_, entity)) = &entity {
+                    state
+                        .origin_hash_to_node
+                        .remove_if(&entity.origin_hash(), |_, node| *node == peer);
+                }
+                ((), entity.is_some())
+            },
+        );
     }
 }
 
@@ -31029,6 +31086,19 @@ impl MeshNode {
             partition_filter: self.partition_filter.clone(),
             gate: Arc::clone(&self.membership),
             eviction: self.peer_eviction_ctx(),
+            state: PeerState {
+                roster: Arc::clone(&self.roster),
+                subscriber_chains: Arc::clone(&self.subscriber_chains),
+                subscription_generations: Arc::clone(&self.subscription_generations),
+                peer_subnets: Arc::clone(&self.peer_subnets),
+                subnet_challenges: Arc::clone(&self.subnet_challenges),
+                subnet_contexts: Arc::clone(&self.subnet_contexts),
+                origin_hash_to_node: Arc::clone(&self.origin_hash_to_node),
+                capability_fold: Arc::clone(&self.capability_fold),
+                capability_parts: Arc::clone(&self.capability_parts),
+                #[cfg(feature = "cortex")]
+                reply_cache: self.peer_reply_cache(),
+            },
             identity_challenges: Arc::clone(&self.identity_challenges),
             peer_identity_sessions: Arc::clone(&self.peer_identity_sessions),
             #[cfg(feature = "cortex")]

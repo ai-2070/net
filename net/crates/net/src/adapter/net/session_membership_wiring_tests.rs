@@ -95,3 +95,42 @@ async fn a_replaced_session_does_not_take_the_record_of_the_live_one() {
     store.apply_bundle(&bundle.expect("bundle")).expect("apply");
     assert!(node.peer_session_id(peer).is_none(), "revoked, so ended");
 }
+
+/// The failure detector does not clean up after a session that ended for its
+/// membership, so ending it does.
+#[tokio::test]
+async fn ending_a_session_clears_what_was_held_about_the_peer() {
+    let (node, _dir) = member(&OrgKeypair::generate()).await;
+    let channel = ChannelId::new(ChannelName::new("room/one").expect("name"));
+    let (gone, stays) = (0xA1, 0xA2);
+    let session = install(&node, gone);
+    install(&node, stays);
+    for peer in [gone, stays] {
+        node.roster.add(channel.clone(), peer);
+        node.peer_subnets.insert(peer, SubnetId::GLOBAL);
+        #[cfg(feature = "cortex")]
+        node.rpc_reply_subscriptions.insert(
+            (peer, 7),
+            ReplySubscription {
+                service: "svc".into(),
+                written_at_generation: 0,
+                last_used: AtomicU64::new(0),
+            },
+        );
+    }
+
+    let enforcer = node.membership_enforcer();
+    // One that was replaced meanwhile clears nothing.
+    assert!(enforcer.drop_session(gone, session ^ 1).is_none());
+    assert_eq!(node.roster.members(&channel).len(), 2);
+
+    assert!(enforcer.drop_session(gone, session).is_some());
+    assert_eq!(node.roster.members(&channel), [stays]);
+    assert!(!node.peer_subnets.contains_key(&gone));
+    assert!(node.peer_subnets.contains_key(&stays));
+    #[cfg(feature = "cortex")]
+    {
+        assert!(!node.rpc_reply_subscriptions.contains_key(&(gone, 7)));
+        assert!(node.rpc_reply_subscriptions.contains_key(&(stays, 7)));
+    }
+}
