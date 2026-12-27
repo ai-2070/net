@@ -845,6 +845,17 @@ struct StoreCore {
     /// Stable backing-file identity (the `.lock` sidecar inode) — the
     /// key in the core and poison registries (AV-9).
     backing_id: BackingId,
+    /// Keeps the `.lock` sidecar's inode allocated for as long as this core
+    /// lives. Without it, deleting the authority directory of a live store
+    /// frees the inode, Linux hands it to the next file created, and a store
+    /// opened elsewhere derives the same [`BackingId`] and joins this core:
+    /// it would enforce, and write to, another directory's revocations.
+    ///
+    /// Never locked: it is its own open file description, so it neither holds
+    /// nor releases the interprocess lock. Windows file indexes carry a
+    /// sequence number and are not handed out again like this.
+    #[cfg(unix)]
+    _sidecar_pin: std::fs::File,
     /// Serializes merge→persist→publish transactions in-process
     /// (the sidecar file lock serializes across processes). Also
     /// exposed to the node as [`PublishGuard`] so store
@@ -1687,9 +1698,13 @@ fn join_or_create_core(
     // Fresh core: nobody else can observe it until we insert, so
     // its first publish races nothing. Hold the registry lock
     // across the check-and-insert so two openers cannot both create.
+    #[cfg(unix)]
+    let sidecar_pin = pin_sidecar(&backing_id, path)?;
     let core = Arc::new(StoreCore {
         path: path.to_path_buf(),
         backing_id: backing_id.clone(),
+        #[cfg(unix)]
+        _sidecar_pin: sidecar_pin,
         reload: Mutex::new(()),
         live: RwLock::new(Arc::new(disk)),
         generation: AtomicU64::new(0),
@@ -1711,6 +1726,27 @@ fn join_or_create_core(
     });
     reg.cores.insert(backing_id, Arc::downgrade(&core));
     Ok((core, Published::default()))
+}
+
+/// A second, unlocked handle on the `.lock` sidecar of `path`, for
+/// [`StoreCore`] to keep the inode allocated. The caller holds the lock on
+/// `backing_id`; a different file under that name now means the sidecar was
+/// replaced meanwhile, which is refused.
+#[cfg(unix)]
+fn pin_sidecar(backing_id: &BackingId, path: &Path) -> Result<std::fs::File, OrgRevocationError> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let pin =
+        open_regular_nofollow(&PathBuf::from(lock_path)).map_err(|e| OrgRevocationError::Io {
+            path: path.display().to_string(),
+            reason: format!("state lock: {e}"),
+        })?;
+    if BackingId::of(&pin, path)? != *backing_id {
+        return Err(OrgRevocationError::BackingIdentityConflict {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(pin)
 }
 
 /// Exclusive guard over one or two stores' publish transactions.
@@ -5695,6 +5731,41 @@ mod tests {
             5,
             "the refused transaction must not have written floor 9 to disk",
         );
+    }
+
+    /// A store opened after a live store's directory was deleted is a store of
+    /// its own, although Linux gives a freed inode to the next file created.
+    ///
+    /// Red-witness (Linux): without `StoreCore::_sidecar_pin` the new sidecar
+    /// takes over the old one's inode, so the new store joins the old core,
+    /// starts with its floor, and fails to apply because it writes to the
+    /// deleted directory. The first assertion is the same check for file
+    /// systems that do not reuse inodes.
+    #[cfg(unix)]
+    #[test]
+    fn a_deleted_live_store_does_not_lend_its_identity_to_a_new_one() {
+        use std::os::unix::fs::MetadataExt;
+        let old_dir = Scratch::new();
+        let old =
+            OrgRevocationStore::init(old_dir.state_path(), ProvisioningExpectation::MayBeFresh)
+                .expect("init old");
+        old.apply_bundle(&bundle_with_floor(5)).expect("apply 5");
+        let pin = &old.core._sidecar_pin;
+        let inode = pin.metadata().expect("stat").ino();
+        std::fs::remove_dir_all(&old_dir.0).expect("delete the live store's directory");
+        let meta = pin.metadata().expect("stat");
+        assert_eq!((meta.ino(), meta.nlink()), (inode, 0), "still allocated");
+
+        let dirs: Vec<Scratch> = (0..16).map(|_| Scratch::new()).collect();
+        for dir in &dirs {
+            let new =
+                OrgRevocationStore::init(dir.state_path(), ProvisioningExpectation::MayBeFresh)
+                    .expect("init new");
+            assert!(!new.shares_core_with(&old));
+            assert_eq!(new.floor_for(&org().org_id(), &member()), 0);
+            new.apply_bundle(&bundle_with_floor(2)).expect("apply 2");
+        }
+        assert_eq!(old.floor_for(&org().org_id(), &member()), 5);
     }
 
     /// Review-9: raise callbacks run OUTSIDE both the file lock and
