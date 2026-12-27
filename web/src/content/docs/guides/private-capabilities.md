@@ -107,7 +107,8 @@ org.set_session_membership(mesh, [other_org_id])
 ```
 
 ```go
-err := net.SetSessionMembership(node, net.SessionMembership{Partners: [][32]byte{otherOrgID}})
+policy := net.SessionMembership{Partners: [][32]byte{otherOrgID}}
+err := net.SetSessionMembership(node, policy)
 ```
 
 A provider serving a **granted** capability additionally installs the provider side of the grant, so it can seal announcements to that audience:

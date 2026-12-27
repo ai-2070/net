@@ -2582,10 +2582,11 @@ mod tests {
     ///   - 0x0002 — the streaming shapes (Stage 4, §4.4). ADDITIVE — every
     ///     0x0001 symbol kept its signature and semantics.
     ///   - 0x0003 — `net_org_prepare`. ADDITIVE.
+    ///   - 0x0004 — the session membership calls. ADDITIVE.
     #[test]
     fn abi_version_is_independent_and_exact() {
-        assert_eq!(net_org_abi_version(), 0x0003);
-        assert_eq!(net_org_check_abi_version(0x0003), NET_ORG_OK);
+        assert_eq!(net_org_abi_version(), 0x0004);
+        assert_eq!(net_org_check_abi_version(0x0004), NET_ORG_OK);
         // The additive bump still requires consumers to rebuild against the
         // current headers: an older expectation is refused, never waved on.
         assert_eq!(net_org_check_abi_version(0x0001), NET_ORG_ERR_NULL);
