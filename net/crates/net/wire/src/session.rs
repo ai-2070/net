@@ -4224,7 +4224,7 @@ impl StreamState {
     /// past the first one: the receiver has seen a packet of it. A
     /// predecessor's grants, however late, name at most that first one. They
     /// must not be mistaken for a fresh receiver, and pay only for what was
-    /// sent before ([`Self::credit_predecessor`]).
+    /// sent before (`credit_predecessor`).
     ///
     /// A receiver that names nothing (0) is of an older version. Its grants
     /// count after [`GRANT_QUARANTINE_WINDOW`].

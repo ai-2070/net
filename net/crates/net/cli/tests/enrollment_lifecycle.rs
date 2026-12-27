@@ -8,6 +8,7 @@ use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use net::adapter::net::behavior::enrollment_storage::StorageError;
 use net_sdk::enrollment::device::{DeviceJoin, DeviceJoinError, JoinStatus};
 use net_sdk::enrollment::invite::MembershipInvite;
 use net_sdk::enrollment::redeem::{RedeemError, Refusal};
@@ -449,6 +450,23 @@ fn a_clean_device_joins_the_up_node_through_a_printed_token() {
     drop(up);
 }
 
+/// Open a device's directory right after its owner was dropped. On Unix a child
+/// that another test thread forks shares the lock until its exec, so it can
+/// outlive the drop for a moment.
+fn reopen_after_drop(dir: &Path) -> DeviceJoin {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match DeviceJoin::open(dir) {
+            Err(DeviceJoinError::Storage(StorageError::Busy))
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => break other.unwrap(),
+        }
+    }
+}
+
 #[test]
 fn require_approval_needs_the_operator_to_approve_that_exact_device() {
     let fx = Fx::new();
@@ -481,7 +499,7 @@ fn require_approval_needs_the_operator_to_approve_that_exact_device() {
 
     fx.json(&["invite", "approve", &offer_id, "--subject", &subject]);
     drop(device);
-    let mut device = DeviceJoin::open(&dir).unwrap();
+    let mut device = reopen_after_drop(&dir);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let status = rt.block_on(device.redeem(Duration::from_secs(10))).unwrap();
     assert!(matches!(status, JoinStatus::Installed { .. }));
