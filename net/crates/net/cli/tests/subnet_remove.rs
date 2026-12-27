@@ -256,3 +256,50 @@ fn seed_of(key: &Path) -> [u8; 32] {
         .to_string();
     hex::decode(hex).unwrap().try_into().unwrap()
 }
+
+/// A verifier that belongs to an organization accepts its members only, so the
+/// command shows a certificate when it is given one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_organizations_verifier_takes_a_membership() {
+    use net_sdk::org::types::{NodeAuthority, OrgKeypair, OrgMembershipCert};
+    let tmp = tempfile::tempdir().unwrap();
+    let (key, root, authority) = keygen(tmp.path());
+    let node = verifier(&root, Some(&tmp.path().join("floors"))).await;
+    let _serving = node.serve_subnet_floor_status().unwrap();
+    let org = OrgKeypair::generate();
+    let certify =
+        |member: &EntityId| OrgMembershipCert::try_issue(&org, member.clone(), 1, 3_600).unwrap();
+    let own = node.entity_id().clone();
+    let adopted = NodeAuthority::adopt(&tmp.path().join("org"), certify(&own), &own, 0, None);
+    node.install_node_authority(Arc::new(adopted.unwrap()))
+        .unwrap();
+
+    let seed = [9u8; 32];
+    let identity = tmp.path().join("operator.toml");
+    std::fs::write(&identity, format!("seed_hex = '{}'\n", hex::encode(seed))).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let operator = net_sdk::identity::Identity::from_bytes(&seed).unwrap();
+    let membership = tmp.path().join("membership.json");
+    let file = serde_json::json!({ "version": 1, "cert": certify(operator.entity_id()) });
+    std::fs::write(&membership, file.to_string()).unwrap();
+
+    let subject = hex::encode(EntityKeypair::generate().entity_id().as_bytes());
+    let mut args = vec!["--revision".into(), "1".into()];
+    args.extend(["--verifier".into(), contact(&node)]);
+    let refused = remove(&key, &authority, &subject, args.clone()).await;
+    assert_eq!(refused["complete"], false, "{refused}");
+    assert!(
+        refused.to_string().contains("no organization membership"),
+        "{refused}"
+    );
+    for (flag, path) in [("--identity", &identity), ("--membership", &membership)] {
+        args.extend([flag.into(), path.to_str().unwrap().into()]);
+    }
+    let applied = remove(&key, &authority, &subject, args).await;
+    assert_eq!(row(&applied, &node)["state"], "applied", "{applied}");
+    assert_eq!(applied["complete"], true, "{applied}");
+}
