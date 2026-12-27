@@ -1,0 +1,69 @@
+net/crates/net/sdk-py/src/net_sdk/__init__.py
+  s_23cc144f43afd8::t_6c953db36dc24e 395,423
+net/crates/net/bindings/node/org.ts
+  s_23cc144f43afd8::t_6c953db36dc24e 47,76
+go/abi_stability_session_membership_test.go
+  s_23cc144f43afd8::t_e7de15c5624368 3-5,7-10,19-21,34-42
+net/crates/net/docs/ORGANIZATIONS.md
+  s_23cc144f43afd8::t_6c953db36dc24e 63
+net/crates/net/bindings/python/python/net/_net.pyi
+  s_23cc144f43afd8::t_6c953db36dc24e 6275-6279
+  s_23cc144f43afd8::t_654d8f9b38947e 6273-6274
+net/crates/net/bindings/python/src/org_serve.rs
+  s_23cc144f43afd8::t_e7de15c5624368 310
+  s_23cc144f43afd8::t_6c953db36dc24e 305-309,311-318
+net/crates/net/sdk-ts/src/org/index.ts
+  s_23cc144f43afd8::t_6c953db36dc24e 71,367-375
+  s_23cc144f43afd8::t_4ab7715df0dabf 376-380
+.claude/skills/net-event-bus/org.md
+  s_23cc144f43afd8::t_6c953db36dc24e 104
+go/org.go
+  s_23cc144f43afd8::t_6c953db36dc24e 257,1857-1873
+  s_23cc144f43afd8::t_7c74bfc81eb024 134-136
+  s_23cc144f43afd8::t_23e5082db9d774 1874-1876
+web/src/content/docs/reference/cli.md
+  s_23cc144f43afd8::t_e7de15c5624368 640-641,646
+net/crates/net/bindings/go/net-ffi/exports.shipped.baseline
+  s_23cc144f43afd8::t_6c953db36dc24e 27,455
+net/crates/net/bindings/go/org-ffi/src/lib.rs
+  s_23cc144f43afd8::t_6c953db36dc24e 217-218,2144-2175
+  s_23cc144f43afd8::t_e7de15c5624368 83,3168-3201
+  s_23cc144f43afd8::t_dcf7c4e06445eb 2176-2178,3202-3203
+net/crates/net/tests/c_abi/SURFACE.md
+  s_23cc144f43afd8::t_13fe8a1f5baffb 20,640
+net/crates/net/bindings/python/src/lib.rs
+  s_23cc144f43afd8::t_6c953db36dc24e 4988
+net/crates/net/include/net_org.h
+  s_23cc144f43afd8::t_6c953db36dc24e 125-126,580-588
+  s_23cc144f43afd8::t_4b7d3b33776031 589
+net/crates/net/sdk-ts/src/index.ts
+  s_23cc144f43afd8::t_6c953db36dc24e 596
+net/crates/net/bindings/node/test/org_binding.test.ts
+  s_23cc144f43afd8::t_6c953db36dc24e 21,191
+net/crates/net/bindings/go/net-ffi/exports.baseline
+  s_23cc144f43afd8::t_6c953db36dc24e 32,468
+net/crates/net/bindings/python/python/net/__init__.py
+  s_23cc144f43afd8::t_6c953db36dc24e 1024,1050
+net/crates/net/sdk-py/src/net_sdk/org/__init__.py
+  s_23cc144f43afd8::t_6c953db36dc24e 64,335-342,569
+net/crates/net/bindings/python/tests/test_org_binding.py
+  s_23cc144f43afd8::t_6c953db36dc24e 138-139
+net/crates/net/bindings/node/src/org.rs
+  s_23cc144f43afd8::t_6c953db36dc24e 474-486
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9e76c4be707ca954b5f851cad053430e8d4f3d1f",
+  "prompts": {},
+  "sessions": {
+    "s_23cc144f43afd8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d3a7f7c2-bef2-4760-aa6a-17e6a9c1d89b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
