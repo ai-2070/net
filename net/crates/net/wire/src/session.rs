@@ -1090,7 +1090,12 @@ impl NetSession {
         }
         drop(state);
         if new {
-            self.clear_recv_failed(reset.stream_id);
+            // One from before the half failed, which a receiver that had
+            // forgotten the stream takes for new, does not say what is lost.
+            let failed = self.recv_failed.lock().get(&reset.stream_id).copied();
+            if failed.is_some_and(|end| end <= reset.resume_at) {
+                self.clear_recv_failed(reset.stream_id);
+            }
         }
         let ack = StreamResetAck {
             stream_id: reset.stream_id,
@@ -9673,6 +9678,26 @@ mod tests {
         let first = admit(&session, request(55, 1, 100, true));
         assert_eq!(first.seq(), 2);
         assert!(first.flags().is_mode_boundary());
+    }
+
+    /// Nor does a reset from before the failure open the half.
+    #[test]
+    fn an_old_reset_does_not_clear_a_later_failure() {
+        let (receiver, _) = admission_session(1, false, 1000);
+        for seq in [0, 1, 3] {
+            let stream = receiver.get_or_create_stream_for_packet(61, true, None);
+            assert!(stream.with_reliability(|r| r.on_receive(seq)));
+        }
+        receiver.evict_idle_streams(Duration::from_secs(3600), 0, "test");
+        let failed_after = |resume_at| {
+            receiver.apply_stream_reset(StreamReset {
+                stream_id: 61,
+                resume_at,
+            });
+            receiver.is_recv_failed(61)
+        };
+        assert!(failed_after(1));
+        assert!(!failed_after(4));
     }
 
     /// The same for a half that is still open, as after a group of fragments was
