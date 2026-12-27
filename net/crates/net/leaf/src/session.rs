@@ -689,6 +689,9 @@ impl LeafSession {
                 false if lossy => PacketFlags::LOSSY,
                 false => PacketFlags::NONE,
             };
+            if !reliable {
+                stream.note_unkept(seq);
+            }
             drop(stream);
             let events = [fragment.data];
             let mut builder = self.session.thread_local_pool().get();
@@ -829,6 +832,13 @@ impl LeafSession {
         let stamps = self.stamps.borrow();
         let mut out = Vec::with_capacity(descriptors.len());
         for d in descriptors {
+            if d.events.is_empty() {
+                // It stands for one that was not kept: only its sequence counts.
+                let mut builder = self.session.thread_local_pool().get();
+                builder.set_channel_hash(0);
+                out.push(builder.build(d.stream_id, d.seq, &[], d.flags));
+                continue;
+            }
             let Some(stamp) = stamps.get(&(d.stream_id, d.seq)) else {
                 // No stamp means the packet's header is gone: a
                 // rebuild would be a differently-addressed packet,
@@ -975,16 +985,7 @@ impl LeafSession {
 
     /// The packets a peer's NACK asks this session to resend.
     pub fn nack_retransmits(&self, nack: &StreamNack) -> Vec<Bytes> {
-        let payload = net_wire::protocol::NackPayload {
-            next_expected: nack.next_expected,
-            missing_bitmap: nack.missing_bitmap,
-        };
-        let Some(stream) = self.session.try_stream(nack.stream_id) else {
-            return Vec::new();
-        };
-        let due = stream.with_reliability(|r| r.on_nack(&payload));
-        drop(stream);
-        self.rebuild(&due)
+        self.rebuild(&self.session.answer_nack(nack))
     }
 
     /// The NACKs this session's receive side owes its peer — one per
@@ -1248,6 +1249,28 @@ mod tests {
         leaf.apply_ack(STREAM, 1);
         let wire = leaf.wire().try_stream(STREAM).expect("open");
         assert!(!wire.with_reliability(|r| r.has_pending()));
+    }
+
+    /// A fire-and-forget packet has nothing to be sent again from: a peer that
+    /// waits for it gets an empty one with its sequence.
+    #[test]
+    fn a_nack_for_a_fire_and_forget_packet_gets_an_empty_one() {
+        const STREAM: u64 = 0x0002_0000_0000_0004;
+        let (leaf, _peer) = established();
+        let sent = leaf.build_packets(STREAM, 0, 7, 0, false, b"x");
+        assert_eq!(sent.expect("build").len(), 1);
+        let nack = StreamNack {
+            stream_id: STREAM,
+            next_expected: 0,
+            missing_bitmap: 1,
+        };
+        let [filler] = &leaf.nack_retransmits(&nack)[..] else {
+            panic!("sequence 1 was not sent");
+        };
+        let parsed = ParsedPacket::parse(filler.clone(), rtc_addr(0, 1)).expect("parses");
+        let header = parsed.header;
+        assert_eq!((header.sequence, header.event_count), (0, 0));
+        assert!(!header.flags.is_reliable());
     }
 
     /// A boundary where the sequence numbers end is none, for the wire and for

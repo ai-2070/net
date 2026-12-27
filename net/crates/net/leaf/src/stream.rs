@@ -327,6 +327,14 @@ impl RxStream {
             boundary,
             signalled: true,
         };
+        let mut out = self.concede(boundary, counters);
+        out.extend(self.drain());
+        out
+    }
+
+    /// Wait for nothing below `boundary` any more, and return what is held
+    /// of it.
+    fn concede(&mut self, boundary: u64, counters: &LeafCounters) -> Vec<StreamRecord> {
         if boundary <= self.next_expected {
             return Vec::new();
         }
@@ -370,9 +378,7 @@ impl RxStream {
             DropReason::FireAndForgetGap,
             conceded.saturating_sub(covered),
         );
-        let mut out = released;
-        out.extend(self.drain());
-        out
+        released
     }
 
     /// The peer gave up on everything below `resume_at` and goes on
@@ -473,6 +479,22 @@ impl RxStream {
             self.next_expected = concede_to;
         }
 
+        // An application's record without the reliable flag, on a stream
+        // that was: its sender closed it and opened it again. What is
+        // missing before was not kept, or is given up on by a reset, so
+        // the stream does not end for it. Nobody would reset it.
+        let mut released = Vec::new();
+        if self.held.len() >= MAX_REORDER_HELD
+            && !record.reliable
+            && record.subprotocol_id == 0
+            && !record.payloads.is_empty()
+        {
+            released = self.concede(seq, counters);
+            if self.already_owned(seq) {
+                counters.drop_for(DropReason::DuplicateSequence);
+                return Ok(released);
+            }
+        }
         self.held.insert(seq, record);
         if self.held.len() > MAX_REORDER_HELD {
             // Structurally a reliable-only outcome: a
@@ -489,7 +511,8 @@ impl RxStream {
             return Err(overflow);
         }
 
-        Ok(self.drain())
+        released.extend(self.drain());
+        Ok(released)
     }
 }
 
@@ -534,6 +557,27 @@ mod tests {
     /// The H5 property from `rtc_repairs.rs`, at the unit level:
     /// every payload arrives, and reordered by seq they are exactly
     /// what was sent.
+    /// Its sender opened a reliable stream again as fire-and-forget. One loss
+    /// does not end it, however much arrives before the sender has said that
+    /// it is one: nobody would reset it.
+    #[test]
+    fn a_loss_does_not_end_a_stream_that_was_reliable() {
+        let c = LeafCounters::new();
+        let mut stream = RxStream::new(Reliability::Reliable);
+        assert_eq!(ok(stream.accept(rec(0, 0), &c)).len(), 1);
+        // 1 is lost.
+        let sent = (2..200).map(|seq| faf_rec(seq, seq as u8));
+        let got: Vec<u8> = sent
+            .flat_map(|record| tags(&ok(stream.accept(record, &c))))
+            .collect();
+        assert!(got.iter().copied().eq(2..200));
+        assert_eq!((stream.next_expected(), stream.held()), (200, 0));
+        assert_eq!(c.drops(DropReason::FireAndForgetGap), 1);
+        // A reliable one is still waited for, up to the bound.
+        let more = (201..400).map(|seq| stream.accept(rec(seq, 0), &c));
+        assert_eq!(more.take_while(|out| out.is_ok()).count(), MAX_REORDER_HELD);
+    }
+
     /// Neither a reset nor a late packet from before it outranks what the
     /// next stream says of itself.
     #[test]
