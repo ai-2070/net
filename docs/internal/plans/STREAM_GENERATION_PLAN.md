@@ -22,8 +22,8 @@ What went wrong there in the last weeks, each found by a property test and fixed
 
 - An old reset blocked the stream opened next, and an evicted receiver started again at zero (#1823).
 - A late grant for the closed stream was credited to the new one, and a closed stream's write-offs were not carried over (#1820).
-- A stream reopened as fire-and-forget stopped at its first lost packet (branch `LZL0/fix-unkept-loss`).
-- Two more are being fixed: a failed receive half that nobody resets, and a send window that stays too small after two reopenings.
+- A stream reopened as fire-and-forget stopped at its first lost packet (#1829).
+- A failed receive half that nobody reset, and a send window that stayed too small after two reopenings (#1830).
 
 They have one cause, so more of them are likely.
 
