@@ -4560,7 +4560,7 @@ impl LeafNode {
                     // Including the clamp against our own
                     // `tx_bytes_sent` watermark that stops a hostile
                     // grant underflowing it.
-                    stream.apply_authoritative_grant(grant.total_consumed);
+                    stream.apply_grant(grant.total_consumed, grant.ack_seq);
                 }
                 session.apply_ack(grant.stream_id, grant.ack_seq);
                 self.flush_rpc_frames();
