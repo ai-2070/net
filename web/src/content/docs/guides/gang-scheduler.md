@@ -280,6 +280,46 @@ not an error. It's the compare-and-swap telling you your view was stale: someone
 else holds the island, and the correct response is to re-run the match pipeline
 and try elsewhere, not to retry the same island.
 
+## Hold it exclusively
+
+For work that must not run twice, such as a training run or the only writer to a
+device, the Rust SDK has `claim_island_exclusive`. It takes the same criteria,
+and returns an island that no other node holds:
+
+```rust
+let Some(claim) = mesh.claim_island_exclusive(&criteria).await? else {
+    return Ok(()); // nothing matched, or all of it is taken
+};
+
+let job = train(claim.island(), claim.fencing_token());
+match claim.run(job).await {
+    Ok(result) => { /* the island was ours until the job was done */ }
+    Err(lost) => { /* the job was stopped */ }
+}
+
+claim.release().await?;
+```
+
+The claim renews itself, so there is no deadline to pass. If the node is cut
+off, `run` drops the job within 20 seconds, and at least 10 seconds before
+another node can have the island. Dropping the claim releases it too, and after
+a crash the island is free within 30 seconds.
+
+**Who decides** is the island's host, which needs no setting. If the host restarts,
+the claim ends. To survive that, name an odd number of nodes that vote, with
+`MeshBuilder::island_voters`, the **same on every node** of the mesh: two nodes
+with different voters can both win. A node that has just started does not vote for
+30 seconds, and until enough do a claim fails with `TooFewVoters`.
+
+**What the claim cannot do** is take back what the job has already sent. A process
+that was paused may have a request on its way that arrives after the next holder
+has started. Hand `fencing_token()` to the resource with every request, and let it
+refuse a token lower than the highest it has seen: the token rises with every
+holder.
+
+Ordinary reservations do not see exclusive claims, so use one or the other for an
+island. The other SDKs do not have exclusive claims yet.
+
 ## What this does and does not guarantee
 
 **Atomic in one node, not across nodes.** The claim is a compare-and-swap
@@ -291,10 +331,8 @@ ends when one of them releases it or lets its deadline pass.
 
 There is no tie-break, because every one can be cheated: whatever it compared, a
 peer could choose its numbers so as to take an island that another node already
-holds. If two holders are unacceptable for your resource, you need a quorum, and
-a bare claim is the wrong primitive. The core Rust crate has one: `acquire_step`
-in `cortex::workflow` starts a step only after a majority of the island's
-replicas agreed, and stops it when they no longer do. The SDKs do not wrap it.
+holds. If two holders are unacceptable for your resource, a bare claim is the
+wrong primitive: use an [exclusive claim](#hold-it-exclusively).
 
 **Local view, converging.** Matching and claiming read _this node's_ folds. A node sees its own announced capabilities and published islands
 immediately; peer-hosted islands appear only once their announcements converge

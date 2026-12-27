@@ -108,8 +108,8 @@
 //! away from it, not for work that two nodes must never do at once. For
 //! that, reserve and then commit through a quorum of the resource's
 //! replicas, and keep renewing there:
-//! [`commit_active`](crate::adapter::net::behavior::gang::commit_active),
-//! which the workflow layer's `acquire_step` calls. The proof of it is
+//! [`ExclusiveIsland`](crate::adapter::net::behavior::gang::ExclusiveIsland)
+//! does, and the workflow layer's `acquire_step`. The proof of it is
 //! the quorum's answer and not the `Activated` entry in a fold, which any
 //! node can announce over a free resource.
 //!

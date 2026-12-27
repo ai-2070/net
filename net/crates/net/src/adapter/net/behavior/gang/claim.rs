@@ -16,6 +16,7 @@ use crate::adapter::net::behavior::fold::{
     IslandId, JobId, NodeId, ReservationAnnouncement, ReservationFold, ReservationState,
     SignedAnnouncement, WireError,
 };
+use crate::adapter::net::current_timestamp_micros;
 use crate::adapter::net::identity::EntityKeypair;
 
 /// Outcome of a single-island claim attempt.
@@ -24,7 +25,8 @@ pub enum ClaimOutcome {
     /// We hold the island in this node's view — the CAS installed our
     /// state (the island was `Free` / unheld / already ours). Another node
     /// that had not heard of us can have won it too, and neither is told:
-    /// only [`commit_active`](super::commit_active) excludes that.
+    /// only a claim through the island's voters excludes that
+    /// ([`ExclusiveIsland`](super::ExclusiveIsland)).
     Won,
     /// Someone else holds it — the CAS was rejected. The caller
     /// re-runs the match pipeline and retries elsewhere.
@@ -348,6 +350,48 @@ pub fn release_island(
     Ok(ClaimOutcome::from_apply(reservations.apply(ann)?))
 }
 
+/// How many generations each [`fresh_start_generation`] block spans per
+/// microsecond of wall clock.
+pub(crate) const GENERATION_BLOCK: u64 = 1 << 10;
+
+/// The highest epoch a replica accepts when its clock shows `now_us`: a
+/// day ahead of what [`fresh_start_generation`] gives. The proposer picks
+/// the epoch and nobody gets below it again, so without a limit one
+/// proposal could close an island to everybody else for good.
+pub(crate) fn epoch_limit(now_us: u64) -> u64 {
+    const DAY_US: u64 = 24 * 60 * 60 * 1_000_000;
+    now_us
+        .saturating_add(DAY_US)
+        .saturating_mul(GENERATION_BLOCK)
+}
+
+/// A starting generation for a new claimant: the wall clock
+/// in microseconds times a block of 1024 generations, and at least one block
+/// above the last start handed out in this process.
+///
+/// Successive starts are therefore a block or more apart within a
+/// process, and a restarted process starts above every earlier one as
+/// long as the wall clock has moved forward across the restart. A
+/// pipeline signs a handful of generations per claim and one per
+/// renewal, far under a block per microsecond, so no pipeline's
+/// generations reach a later pipeline's start. Generations are
+/// acquisition numbers, so this keeps acquisitions unique per node
+/// without a durable counter. The product stays inside `u64` until the
+/// wall clock passes the year 2500.
+pub fn fresh_start_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let clock = current_timestamp_micros().saturating_mul(GENERATION_BLOCK);
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let start = clock.max(last.saturating_add(GENERATION_BLOCK));
+        match LAST.compare_exchange_weak(last, start, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return start,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
 /// A claiming actor and its target reservation fold — the identity
 /// (`keypair` / `node_id`) plus the monotonic per-publisher
 /// `generation` counter, bundled so the gang/commit calls don't
@@ -406,17 +450,6 @@ impl<'a> Claimant<'a> {
     /// its single generation owner and calls this for every reserve /
     /// epoch / release announcement, so they stay strictly-monotonic
     /// (the reservation fold's anti-reorder rule).
-    //
-    // Every non-test caller lives in the cortex workflow layer, so a
-    // plain `--features net` build sees this as dead — expected, not
-    // a defect (surfaced once SI-2a fixed the net-only build).
-    #[cfg_attr(
-        not(any(test, feature = "cortex")),
-        expect(
-            dead_code,
-            reason = "only the cortex GangClaimPipeline calls this in lib code"
-        )
-    )]
     pub(crate) fn next_gen(&mut self) -> u64 {
         let g = self.generation;
         self.generation = self.generation.saturating_add(1);
@@ -437,7 +470,6 @@ mod tests {
 
     use super::*;
     use crate::adapter::net::behavior::fold::{Fold, ReservationQuery, ReservationState};
-    use crate::adapter::net::current_timestamp_micros;
     use crate::adapter::net::identity::EntityKeypair;
 
     fn new_reservations() -> Fold<ReservationFold> {

@@ -9,7 +9,8 @@
 //! leader may emit Active(island, job, epoch) iff
 //!     majority(island.replica_set) ack the commit      // quorum witness
 //! replica accepts Active iff
-//!     epoch >= highest epoch it has witnessed            // fence stale ex-leader
+//!     epoch > highest epoch it has witnessed             // fence stale ex-leader
+//!     (or == it, for the same proposal again)
 //! ```
 //!
 //! The minority side of a split can't reach a majority → no `Active`
@@ -189,6 +190,14 @@ struct Accepted {
     expires_at: Instant,
 }
 
+/// The highest term a replica acked for one island, and the proposal it
+/// acked at it: `None` once that proposal was withdrawn or is over.
+#[derive(Debug, Clone, Copy)]
+struct Witnessed {
+    epoch: Epoch,
+    proposal: Option<(NodeId, u64)>,
+}
+
 /// Per-island fence: the highest term each island has witnessed, and
 /// the one proposal the replica currently holds for it.
 ///
@@ -206,7 +215,7 @@ struct Accepted {
 /// nothing here (GANG-07).
 #[derive(Debug, Clone, Default)]
 pub struct FenceLedger {
-    highest: HashMap<IslandId, Epoch>,
+    highest: HashMap<IslandId, Witnessed>,
     accepted: HashMap<IslandId, Accepted>,
 }
 
@@ -219,18 +228,28 @@ impl FenceLedger {
 
     /// Highest epoch witnessed for `island` (0 if never seen).
     pub fn highest_witnessed(&self, island: IslandId) -> Epoch {
-        self.highest.get(&island).copied().unwrap_or(0)
+        self.highest.get(&island).map_or(0, |w| w.epoch)
     }
 
     /// Replica-side accept, as of `now`. Acks `ballot` iff its epoch is
-    /// not below the highest witnessed for the island, and the replica
+    /// above the highest witnessed for the island, or is that epoch and
+    /// this very proposal again, and the replica
     /// holds no live proposal for the island other than this one. On
     /// an ack the epoch is witnessed and the proposal held for
     /// [`ACTIVE_LEASE`] from `now`; a refusal changes nothing.
+    ///
+    /// So a later holder's epoch is above an earlier one's, which makes it
+    /// a fencing number, and a proposal that was withdrawn does not come
+    /// back with a `Propose` that arrives after the `Withdraw`.
     pub fn accept(&mut self, ballot: &Ballot, now: Instant) -> Vote {
         let highest = self.highest_witnessed(ballot.island);
-        if ballot.epoch < highest {
-            return Vote::Refuse { highest };
+        let proposal = Some((ballot.holder, ballot.acquisition));
+        if let Some(seen) = self.highest.get(&ballot.island) {
+            if ballot.epoch < seen.epoch
+                || (ballot.epoch == seen.epoch && proposal != seen.proposal)
+            {
+                return Vote::Refuse { highest };
+            }
         }
         if let Some(held) = self.accepted.get(&ballot.island) {
             let live = now < held.expires_at;
@@ -239,8 +258,13 @@ impl FenceLedger {
                 return Vote::Refuse { highest };
             }
         }
-        self.highest
-            .insert(ballot.island, ballot.epoch.max(highest));
+        self.highest.insert(
+            ballot.island,
+            Witnessed {
+                epoch: ballot.epoch,
+                proposal,
+            },
+        );
         self.accepted.insert(
             ballot.island,
             Accepted {
@@ -259,7 +283,7 @@ impl FenceLedger {
     pub fn withdraw(&mut self, ballot: &Ballot) {
         if let Some(held) = self.accepted.get(&ballot.island) {
             if held.holder == ballot.holder && held.acquisition == ballot.acquisition {
-                self.accepted.remove(&ballot.island);
+                self.clear(ballot.island);
             }
         }
     }
@@ -289,6 +313,9 @@ impl FenceLedger {
     /// node is not enough, because views diverge.
     pub fn clear(&mut self, island: IslandId) {
         self.accepted.remove(&island);
+        if let Some(seen) = self.highest.get_mut(&island) {
+            seen.proposal = None;
+        }
     }
 
     /// Advance the fence for `island` to at least `epoch` without
@@ -296,8 +323,14 @@ impl FenceLedger {
     /// earlier term.
     #[cfg(test)]
     pub(crate) fn witness(&mut self, island: IslandId, epoch: Epoch) {
-        let slot = self.highest.entry(island).or_insert(0);
-        *slot = (*slot).max(epoch);
+        let epoch = epoch.max(self.highest_witnessed(island));
+        self.highest.insert(
+            island,
+            Witnessed {
+                epoch,
+                proposal: None,
+            },
+        );
     }
 }
 
@@ -440,6 +473,30 @@ mod tests {
         assert_eq!(ledger.accept(&ballot(island, 9, 0xB, 9), t0), Vote::Ack);
         ledger.clear(island);
         assert_eq!(ledger.accept(&ballot(island, 10, 0xC, 10), t0), Vote::Ack);
+    }
+
+    /// The epoch of a later holder is above that of an earlier one, so it
+    /// can fence the resource, and a withdrawn proposal stays withdrawn
+    /// when its renewal arrives late.
+    #[test]
+    fn a_later_holder_has_a_higher_epoch() {
+        let mut ledger = FenceLedger::new();
+        let island: IslandId = 0xA0;
+        let t0 = Instant::now();
+        let first = ballot(island, 5, 0xA, 5);
+        assert_eq!(ledger.accept(&first, t0), Vote::Ack);
+
+        // Lapsed: the holder itself may come back, another needs more.
+        let later = t0 + ACTIVE_LEASE;
+        assert_eq!(
+            ledger.accept(&ballot(island, 5, 0xB, 5), later),
+            Vote::Refuse { highest: 5 },
+        );
+        assert_eq!(ledger.accept(&first, later), Vote::Ack);
+
+        ledger.withdraw(&first);
+        assert_eq!(ledger.accept(&first, later), Vote::Refuse { highest: 5 });
+        assert_eq!(ledger.accept(&ballot(island, 6, 0xB, 6), later), Vote::Ack);
     }
 
     #[test]

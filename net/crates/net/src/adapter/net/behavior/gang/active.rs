@@ -28,7 +28,7 @@ use crate::adapter::net::behavior::fold::{
 use crate::adapter::net::current_timestamp_micros;
 use crate::adapter::net::identity::EntityId;
 
-use super::claim::{activate_announcement, ClaimError, Claimant};
+use super::claim::{activate_announcement, epoch_limit, release_island, ClaimError, Claimant};
 use super::quorum::{Ballot, Epoch, FenceLedger, QuorumWitness, ReplicaSet, Vote};
 
 /// Outcome of a partition-safe `→ Active` commit attempt.
@@ -45,6 +45,9 @@ pub enum ActiveCommitOutcome {
         acks: usize,
         /// Acks a strict majority would have needed.
         needed: usize,
+        /// Replicas that answered with a refusal. The rest did not
+        /// answer.
+        refused: usize,
         /// The highest epoch any refusing replica reported for the
         /// island. A proposer that holds the island retries above it
         /// (GANG-07's recovery path).
@@ -235,7 +238,8 @@ impl ReplicaCohort {
 /// passed its deadline. Anyone else proves authority
 /// ([`proposal_has_authority`]) before the fence is consulted, so a
 /// refused proposal moves nothing (GANG-07). A proposal whose proposer
-/// is not the ballot's holder is refused, renewal or not.
+/// is not the ballot's holder is refused, renewal or not, and so is an
+/// epoch more than a day ahead of the clock.
 pub fn replica_vote(
     fence: &mut FenceLedger,
     proposal: &Proposal,
@@ -247,7 +251,10 @@ pub fn replica_vote(
     // below skips the authority check, so without this a peer could
     // re-ack a live ballot it does not hold and keep a dead holder's
     // lease alive.
-    if proposal.proposer.node_id() != proposal.ballot.holder {
+    let now_us = current_timestamp_micros();
+    if proposal.proposer.node_id() != proposal.ballot.holder
+        || proposal.ballot.epoch > epoch_limit(now_us)
+    {
         return Vote::Refuse {
             highest: fence.highest_witnessed(island),
         };
@@ -258,7 +265,7 @@ pub fn replica_vote(
         }
     }
     let renewing = fence.holds_live(&proposal.ballot, now);
-    if !renewing && !proposal_has_authority(proposal, view, current_timestamp_micros()) {
+    if !renewing && !proposal_has_authority(proposal, view, now_us) {
         return Vote::Refuse {
             highest: fence.highest_witnessed(island),
         };
@@ -431,6 +438,105 @@ pub struct CommitRequest<'a> {
     pub authority: &'a SignedAnnouncement<ReservationAnnouncement>,
 }
 
+/// The votes of one round on a proposal.
+#[derive(Debug, Default)]
+pub(crate) struct Round {
+    /// The members of the set that acked, each once.
+    pub(crate) acked: Vec<NodeId>,
+    /// How many members refused.
+    pub(crate) refused: usize,
+    /// The highest epoch a refusal reported.
+    pub(crate) highest: Epoch,
+}
+
+/// Ask `reachable` to vote on `proposal` and count the members of `set`.
+/// Withdraws nothing.
+pub(crate) async fn vote_round(
+    quorum: &dyn QuorumTransport,
+    set: &ReplicaSet,
+    reachable: &[NodeId],
+    proposal: &Proposal,
+    view: &Fold<ReservationFold>,
+) -> Round {
+    let mut witness = QuorumWitness::new(set);
+    let mut round = Round::default();
+    for (replica, vote) in quorum.solicit(reachable, proposal, view).await {
+        match vote {
+            Vote::Ack => {
+                if witness.record_ack(replica) {
+                    round.acked.push(replica);
+                }
+            }
+            Vote::Refuse { highest } => {
+                round.refused += usize::from(set.contains(replica));
+                round.highest = round.highest.max(highest);
+            }
+        }
+    }
+    round
+}
+
+/// Commit an island the claimant has just reserved, at its next
+/// generation, and once more above the highest term a refusing replica
+/// reported (GANG-07's recovery path). Returns the outcome with the epoch
+/// of the last attempt and the time just before it.
+///
+/// If nothing was committed, the reservation is given back in the
+/// claimant's fold: otherwise it would block the island for its whole
+/// life while nobody holds it. `reachable` is read before each attempt.
+pub(crate) async fn commit_reserved(
+    claimant: &mut Claimant<'_>,
+    quorum: &dyn QuorumTransport,
+    set: &ReplicaSet,
+    reachable: impl Fn() -> Vec<NodeId>,
+    island: IslandId,
+    job_id: JobId,
+    authority: &SignedAnnouncement<ReservationAnnouncement>,
+) -> Result<(ActiveCommitOutcome, Epoch, tokio::time::Instant), ClaimError> {
+    let mut retried = false;
+    loop {
+        let epoch = claimant.next_gen();
+        let started = tokio::time::Instant::now();
+        let outcome = commit_active(
+            claimant,
+            quorum,
+            set,
+            &reachable(),
+            CommitRequest {
+                island,
+                job_id,
+                epoch,
+                authority,
+            },
+        )
+        .await;
+        match &outcome {
+            Ok(ActiveCommitOutcome::Committed) => {}
+            Ok(ActiveCommitOutcome::NoQuorum { highest, .. })
+                if (epoch..epoch_limit(current_timestamp_micros())).contains(highest)
+                    && !retried =>
+            {
+                claimant.advance_past(*highest);
+                retried = true;
+                continue;
+            }
+            // Best effort: `Lost` if a takeover already has it, and what
+            // is not released lapses with the reservation.
+            _ => {
+                let generation = claimant.next_gen();
+                let _ = release_island(
+                    claimant.reservations,
+                    claimant.keypair,
+                    claimant.node_id,
+                    generation,
+                    island,
+                );
+            }
+        }
+        return Ok((outcome?, epoch, started));
+    }
+}
+
 /// Attempt the partition-safe `→ Active` commit for one island.
 ///
 /// `reachable` is the subset of `set` the proposer can currently
@@ -471,29 +577,19 @@ pub async fn commit_active(
         authority: authority.clone(),
         proposer: claimant.keypair.entity_id().clone(),
     };
-    let mut witness = QuorumWitness::new(set);
-    let mut acked = Vec::new();
-    let mut highest = 0;
-    for (replica, vote) in quorum
-        .solicit(reachable, &proposal, claimant.reservations)
-        .await
-    {
-        match vote {
-            Vote::Ack => {
-                if witness.record_ack(replica) {
-                    acked.push(replica);
-                }
-            }
-            Vote::Refuse { highest: h } => highest = highest.max(h),
-        }
-    }
-    if !witness.has_quorum() {
+    let Round {
+        acked,
+        refused,
+        highest,
+    } = vote_round(quorum, set, reachable, &proposal, claimant.reservations).await;
+    if !set.has_quorum(acked.len()) {
         // The replicas that did ack hold this proposal; release them so
         // a failed commit blocks nobody for a lease.
         quorum.withdraw(&acked, &proposal.ballot);
         return Ok(ActiveCommitOutcome::NoQuorum {
-            acks: witness.ack_count(),
+            acks: acked.len(),
             needed: set.quorum_threshold(),
+            refused,
             highest,
         });
     }
@@ -552,17 +648,11 @@ pub async fn renew_through_quorum(
     proposal: &Proposal,
     view: &Fold<ReservationFold>,
 ) -> bool {
-    let mut witness = QuorumWitness::new(set);
-    let mut acked = Vec::new();
-    for (replica, vote) in quorum.solicit(reachable, proposal, view).await {
-        if vote == Vote::Ack && witness.record_ack(replica) {
-            acked.push(replica);
-        }
-    }
-    if witness.has_quorum() {
+    let round = vote_round(quorum, set, reachable, proposal, view).await;
+    if set.has_quorum(round.acked.len()) {
         return true;
     }
-    quorum.withdraw(&acked, &proposal.ballot);
+    quorum.withdraw(&round.acked, &proposal.ballot);
     false
 }
 
@@ -786,6 +876,7 @@ mod tests {
             ActiveCommitOutcome::NoQuorum {
                 acks: 0,
                 needed: 2,
+                refused: 3,
                 highest: 5
             },
             "stale ex-leader's epoch-4 Active refused at every replica",
@@ -794,6 +885,41 @@ mod tests {
             state_of(&fold, 0xA0),
             ReservationState::Activated { holder, .. } if holder == nn
         ));
+    }
+
+    /// A proposer picks its epoch, and nobody gets below it again: one near
+    /// the top of the range would close the island to everybody else for
+    /// good. It is refused, also in a renewal, and moves nothing.
+    #[test]
+    fn an_epoch_far_ahead_of_the_clock_is_refused() {
+        let fold = new_reservations();
+        let a = EntityKeypair::generate();
+        let mut fence = FenceLedger::new();
+        let now = Instant::now();
+        let propose = |epoch, acquisition| Proposal {
+            ballot: Ballot {
+                island: 0xA0,
+                epoch,
+                holder: a.entity_id().node_id(),
+                acquisition,
+            },
+            authority: unapplied_reserve(&a, 1, 0xA0),
+            proposer: a.entity_id().clone(),
+        };
+        let epoch = crate::adapter::net::behavior::gang::claim::fresh_start_generation();
+        let ahead = propose(u64::MAX, u64::MAX);
+        assert_eq!(
+            replica_vote(&mut fence, &ahead, &fold, now),
+            Vote::Refuse { highest: 0 }
+        );
+        let held = propose(epoch, epoch);
+        assert_eq!(replica_vote(&mut fence, &held, &fold, now), Vote::Ack);
+        let raised = propose(u64::MAX, epoch);
+        assert_eq!(
+            replica_vote(&mut fence, &raised, &fold, now),
+            Vote::Refuse { highest: epoch }
+        );
+        assert_eq!(replica_vote(&mut fence, &held, &fold, now), Vote::Ack);
     }
 
     /// Quorum reached but the fold refuses the `Active` (here, the
