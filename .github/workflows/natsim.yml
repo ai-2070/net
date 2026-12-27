@@ -236,7 +236,7 @@ jobs:
       - name: Use Node 22 for the pinned browser installer
         uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "26"
 
       - name: Build the leaf bundle
         working-directory: net/crates/net/leaf
