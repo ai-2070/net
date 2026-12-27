@@ -1,0 +1,20 @@
+net/crates/net/src/adapter/net/behavior/org_revocation.rs
+  s_77756dea984ca7::t_c6d5ed1aae7dda 848-858,1701-1702,1706-1707,1731-1751,5736-5769
+  s_77756dea984ca7::t_ceb2b7cd279f0e 5770
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9c46cfe36e540476c23d75afb5270e57e689066b",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
