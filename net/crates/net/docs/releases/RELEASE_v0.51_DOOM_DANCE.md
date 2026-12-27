@@ -14,6 +14,9 @@
 - **Replicas that fell too far behind can recover**, together with a tasks or memories store on them.
 - **Stores that trim themselves.** A persistent tasks or memories store no longer keeps its whole history, or refuses writes at 3 GiB.
 - **Fewer things that pile up or wait forever**, from several rounds of failure-mode fixes.
+- **Expelled members stay out.** An organization's node now connects to current members only. **Read "How to upgrade" first: it refuses 0.50 nodes.**
+- **Exclusive island claims.** `claim_island_exclusive` holds an island that no other node holds, for work that must not run twice.
+- **Machine-checked proofs** of the parts that must not go wrong, such as replay guards, token chains, revocations and spending limits. The faults they turned up are fixed here.
 
 The measurements below come from different machines and setups, named with each table. The GPU clusters in them are simulated. **Nothing here has been run on a real GPU yet.**
 
@@ -61,6 +64,30 @@ New on the Rust `OrgClient`:
 - **One name for both kinds of caller.** `OrgAccess::SameOrgOrGranted` serves a name to your own organization and to grant holders. A call with a grant has to pass every check for grants, and one without has to pass every check for members. Both share the service's readiness, so a grant that permits sensing shows the partner how busy the service is, including load from your own members. Rust only.
 - **Organization-only services arrive after a lost packet.** A new peer that missed their first delivery used to wait up to 150 s for them.
 
+### Who may connect
+
+An expelled member still has the mesh key. It could reconnect to an organization's node, and only its protected calls were refused. Now each side of a handshake shows its membership certificate, and a node that belongs to an organization connects to **current members of that organization only**, whichever side dials.
+
+- **It is on as soon as a node installs its organization authority.** Sessions that are already open stay, so install the authority before connecting.
+- **Another organization** has to be listed on both sides: `SessionMembership::Members { partners }`, or `net-mesh up --partner-org`.
+- **A client that no organization adopted** shows a certificate with `present_membership`, or `--membership` on the CLI.
+- **To accept anyone with the mesh key,** as before, use `SessionMembership::Anyone` or `net-mesh up --accept-non-members`. `--enroll` implies it.
+- **Expelling ends the session.** So does an expired certificate, so renew them in time. A refused dialer gets `SessionRefused` with the reason.
+- **Not covered:** a refused node can still have packets relayed by a node that accepts it, and the destination refuses it. Browsers are exempt on a node that serves browser bootstrap, because they are enrolled over that session.
+
+It is in Rust, C, Go, Python, Node, TypeScript and the CLI. The rules for operators are in `docs/ORGANIZATIONS.md`.
+
+---
+
+## Islands and reservations
+
+- **`claim_island_exclusive`** renews itself, and stops the job if the claim is lost. A holder that is cut off stops counting on the island within 20 s, at least 10 s before anyone else can have it. After a crash the island is free within 30 s. `fencing_token` is higher for every later holder, so a resource can refuse late work from an earlier one. It is in Rust, C, Go, TypeScript and Python.
+- **Who decides** is the island's host, or a fixed list of `island_voters` that has to be the same on every node. Nothing notices lists that differ, and then two nodes can both win. A claim that the host decides ends when the host restarts.
+- **`reserve_island` and `claim_island` are hints, not locks,** and the docs now say so. Two nodes that claim before they hear of each other both win. They do not see an exclusive claim either, so use one or the other for an island.
+- **A reservation lasts until its deadline.** It used to be dropped after 30 s, whatever deadline was asked for. No node keeps one for more than 24 hours without a new announcement.
+- **Announcements can arrive in any order.** A release that overtook its reservation was lost, and the island looked taken until the deadline.
+- **A workflow's `ClaimGuard`** no longer gives up at one lost vote. One that is left idle for 20 s has lost its claim, and `run` does not start the step.
+
 ---
 
 ## Readiness (sensing)
@@ -106,7 +133,10 @@ New on the Rust `OrgClient`:
 - **Keep-attached in Go and C**, with a `peer_store` that redials after a restart.
 - **The point-to-point adapter** acknowledges, resends and orders reliable streams, and bounds what it holds. A slow reader holds the sender back instead of losing the connection.
 - **A file sender that gives up says so.** If it closed the stream right after giving up, the receiver was never told and waited 15 seconds before it could retry.
-- **Removed capabilities stay removed.** When a node held as many entries of one origin as it may, a removal could be forgotten, and an older announcement arriving late brought the entry back. An expired entry could also stay for a moment after the clock stepped back.
+- **Raw streams that are reset, evicted, or closed and opened again** no longer stop or slow down for good. There were more than ten ways for that to happen, most of them rare. A fire-and-forget stream that is opened again sends four windows in about 0.35 s, where it took 4.3 s.
+- **One bad packet could end a session.** A packet with a counter near the maximum, from a peer in the session, made the receiver refuse everything after it.
+- **Repair requests are cheap.** A packet full of them took up to 21 ms of CPU with 16,384 packets waiting, and now takes at most 0.2 ms.
+- **Removed capabilities stay removed.** A removed entry could come back when an older announcement arrived late, for example on a node whose list for that origin was full. After an origin has died, its set can read as incomplete until its last entry expires, so what depends on an entry being absent gets "unknown" instead of "no".
 
 ---
 
@@ -147,6 +177,15 @@ A snapshot over 64 MiB is written to disk in 4 MiB chunks, encrypted for the tar
 
 ---
 
+## Payments and revocations
+
+- **One transfer is signed per quote.** A provider could answer every request with the same quote. On Solana and XRPL each purchase then signed another transfer that could settle, past `max_per_day`. Retries now send the transfer that was signed first.
+- **A payment that settles late is not lost.** If the facilitator answered after the in-flight limit, 5 minutes by default, and the caller had tried again, the provider kept neither a record nor a bill.
+- **Subnet revocations count in any order.** One that a newer one had overtaken was dropped, and what it revoked stayed usable at that node.
+- **On Windows,** applying a revocation could fail with "Access is denied" while another thread was reading the file.
+
+---
+
 ## Bindings, browser, agents and MCP
 
 - **Agent tasks (A2A)** are plain JSON of up to 4 MiB. What accompanies a prompt is limited to 64 KiB, and an executor limits what it holds for one submitter and in total. Every status reply carries the whole brief, so put bulk in an artifact.
@@ -158,7 +197,7 @@ A snapshot over 64 MiB is written to disk in 4 MiB chunks, encrypted for the tar
 - **MCP:** a cancelled tool call stops the tool, a cancel is read even while 64 calls run, and a silent provider costs a search 5 s instead of 20.
 - **Departed peers** are evicted by what they last sent, and one stuck relay tunnel no longer stops sends to everyone.
 
-Most of the changes in this section and the one before it were not timed.
+Most of the changes in this section and the two before it were not timed.
 
 ---
 
@@ -170,8 +209,9 @@ Everything published moves to **0.51.0**: every manifest and pin, the Python bou
 
 ## Breaking changes
 
-**On the wire.** 0.50 and 0.51 nodes connect and call each other, with six limits:
+**On the wire.** 0.50 and 0.51 nodes connect and call each other, with seven limits:
 
+- **A 0.51 node that belongs to an organization refuses 0.50 nodes,** members too, because they cannot show a certificate. `SessionMembership::Anyone` on the 0.51 nodes lets them in.
 - **Requests, replies and items over about 8 KB** do not cross between versions. This includes unary replies up to 1 MiB, which 0.50 nodes can send each other: the old format is gone, and nothing is negotiated.
 - **A2A has a new encoding.** Both ends need the same version, whatever the size.
 - **Readiness updates (`0x0C03`) have a new layout.** Each version drops the other's, so providers look unknown across versions, and calls are placed without readiness.
@@ -191,6 +231,12 @@ Everything published moves to **0.51.0**: every manifest and pin, the Python bou
 - Near-tied organization calls spread by open calls instead of all going to the best rank.
 - Migrations need clocks that agree within 10 minutes.
 - Go calls and stream reads past the wait limits fail instead of blocking.
+- A node of an organization no longer connects to nodes that have none, or to other organizations that are not listed.
+- `invite create --org` and `org invite` need the node to be a member of that organization itself.
+- A revoked caller's open call ends as a lost connection instead of `AdmissionDenied`. Reconnecting gives the reason.
+- A subnet revocation floor signed too high by mistake can no longer be undone by a newer, lower one. Issue grants at or above it, or start a new topology epoch.
+- A payment retry whose transfer has expired on chain needs a fresh quote. Solana and XRPL payloads are only signed for a quote with a reservation.
+- A shorter capability TTL takes effect once the expiry already announced runs out, within a day.
 
 **Rust API**
 
@@ -198,9 +244,11 @@ Everything published moves to **0.51.0**: every manifest and pin, the Python bou
 - `OrgAccess` and `OrgAdmission` each have a new variant, and `ReadinessEvaluation::NotReady` a new field. Exhaustive matches need an update.
 - `MigrationMessage` has new variants, `SnapshotProof` has a date and a variable size, and `SnapshotProof::is_valid` is now `check`.
 - `decode_attestation` is now `decode_attestations` and returns a list.
-- New public fields break struct literals: `RedexFileConfig::retention_slack`, `ReplicationConfig::peer_sync_bytes_per_s` and `on_behind_retention`, `NetAdapterConfig::inbound_queue_bytes` and `inbound_queue_events`, `MeshNodeConfig::proximity_max_nodes` and `proximity_max_edges`, and `StreamReset::resume_at`.
+- `AdapterError` and `SdkError` have a new variant, `SessionRefused`.
+- `is_valid_rx_counter` is gone from the wire crate's cipher.
+- New public fields break struct literals: `RedexFileConfig::retention_slack`, `ReplicationConfig::peer_sync_bytes_per_s` and `on_behind_retention`, `NetAdapterConfig::inbound_queue_bytes` and `inbound_queue_events`, `MeshNodeConfig::proximity_max_nodes`, `proximity_max_edges`, `island_voters` and `session_membership`, and `StreamReset::resume_at`.
 
-The C ABI only grows. `NET_ORG_ABI_VERSION` goes from `0x0002` to `0x0003`, so rebuild Go and C programs against the new `libnet`.
+The C ABI only grows. `NET_ORG_ABI_VERSION` goes from `0x0002` to `0x0004`, so rebuild Go and C programs against the new `libnet`.
 
 ---
 
@@ -208,6 +256,7 @@ The C ABI only grows. `NET_ORG_ABI_VERSION` goes from `0x0002` to `0x0003`, so r
 
 Bump to 0.51.0 and rebuild, with Rust 1.101 or later if you build from source. Nodes can be upgraded one at a time, with these exceptions:
 
+- **Organizations:** set `SessionMembership::Anyone`, or `--accept-non-members`, on every node as you upgrade it. Once all of them run 0.51, list your partners and remove it. Without this, each upgraded node cuts itself off from those still on 0.50. Until it is removed, an expelled member can still connect, as in 0.50.
 - **Calls over 8 KB and A2A:** upgrade both ends together.
 - **Sensing:** upgrade providers and the nodes that call them together. Until then, calls work but ignore load.
 - **Browser pages:** ship the page and its anchor together.
@@ -232,7 +281,7 @@ Bump to 0.51.0 and rebuild, with Rust 1.101 or later if you build from source. N
 
 ---
 
-Released 2026-12-26.
+Released 2026-12-27.
 
 ## License
 
