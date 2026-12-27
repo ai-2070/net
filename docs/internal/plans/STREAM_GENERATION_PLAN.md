@@ -1,0 +1,82 @@
+# Stream generations
+
+## Status
+
+**Planned, 2026-12-27.** For the release after 0.51. Slice 0 decides whether it is done at all: the owner wants it if both the code and the performance gain by it.
+
+## The gap
+
+A stream that is closed and opened again keeps its id and goes on with the old sequence numbers. Nothing in a packet, a grant, a NACK or a reset says whether it is about the stream as it was before or as it is now. Each side works that out from sequences, byte totals and timers, and can be wrong.
+
+Where that is done today, in `net/crates/net/wire/src/session.rs`:
+
+| What | How it tells |
+|---|---|
+| `recently_closed`, `is_grant_quarantined` | drops grants for 2 s after a close (`GRANT_QUARANTINE_WINDOW`) |
+| `Continuation`, `continue_from`, `apply_grant` | takes the receiver for a new one if it reports fewer bytes than before |
+| `ClosedTxTail`, `ClosedRxTail` | up to 4,096 closed streams are remembered (`MAX_CLOSED_TX_TAILS`), after that a stream starts at zero again |
+| `tx_unsettled`, `settle` | bytes that may have been lost before the reopening, told once the receiver has everything |
+| `rx_mode_boundary`, `rx_boundary_signalled` | whether a boundary is a late copy or a new statement |
+
+What went wrong there in the last weeks, each found by a property test and fixed on its own:
+
+- An old reset blocked the stream opened next, and an evicted receiver started again at zero (#1823).
+- A late grant for the closed stream was credited to the new one, and a closed stream's write-offs were not carried over (#1820).
+- A stream reopened as fire-and-forget stopped at its first lost packet (branch `LZL0/fix-unkept-loss`).
+- Two more are being fixed: a failed receive half that nobody resets, and a send window that stays too small after two reopenings.
+
+They have one cause, so more of them are likely.
+
+## The design
+
+**The sequence says which life of the stream it belongs to.** Its 64 bits are split: the upper ones are the generation, the lower ones count the packets of that generation from zero. The header stays at 68 bytes. `ack_seq`, `next_expected`, `resume_at` and the ack ranges are sequences, so grants, NACKs, acks and resets carry the generation as well.
+
+- **Sender.** Opening a stream takes a new generation, a zero counter, a full window and an empty ledger.
+- **Receiver.** A higher generation than the one it has starts a fresh receive half. A lower one is late and is dropped. If the old half still held or missed reliable data, its reader is told of a break.
+- **Feedback.** Whatever names another generation than the current one is dropped. A grant for a fire-and-forget stream names it too, with a counter of zero, where it says 0 today.
+- **Each direction has its own generation**, as each has its own sequences.
+
+### What it does not solve
+
+- A receiver that evicts a stream which its sender keeps open. It still has to remember where it stopped, or get a new generation from the sender.
+- A stream that becomes reliable within one generation, and control frames on a reliable stream. The mode boundary and the answer to a NACK for a packet that was not kept stay.
+- Loss, credit and resets within one generation.
+
+### Decisions
+
+1. **How to split, and who counts.** Recommended: 24 bits of generation and 40 of counter, with one count of generations for the whole session, so that no closed stream has to be remembered for its next number. That is 16.7 million openings in a session and 1.1 trillion packets in a generation. With 16 and 48 bits the count has to be one per stream id, and is lost with the stream. Running out of either ends the session, as running out of nonces does.
+2. **Old peers.** Recommended: raise the protocol `VERSION` to 2, so that packets of an old peer are refused and not misread. There is no install base to keep.
+3. **Reliable data still on its way when the stream is opened again.** Recommended: the new generation ends the old one, and the reader is told. Who wants all of it delivered uses `close_stream_graceful`, as today.
+
+### Rejected
+
+- **A field of its own in the header.** It costs bytes in every packet, and the feedback frames would need it too.
+- **The generation in the stream id.** Ids are chosen by applications or derived from channels, and are keys in many places.
+- **A new id for every opening.** The same, and both sides would have to agree on it first.
+- **Going on as now.** Each fix so far was right and small, but each added a rule that the next one has to respect.
+
+## The slices
+
+0. **Measure and decide.** A throwaway prototype, not merged. *Proves it:* numbers before and after for the cost per packet sent and received (`benches/reliability.rs`, `benches/stream_admission.rs`), the memory per open and per closed stream, and the time until a reopened stream sends at its full window; and a list that says for each past fault whether it would have been impossible. **Go on only if** the cost per packet is not worse beyond noise, reopening and memory are better, and more code goes than comes. If only the code gains, the owner decides.
+1. **The type.** `Sequence` with `generation()` and `counter()` in the wire crate, used wherever a sequence is read or compared: `session.rs`, `reliability.rs`, `pool.rs`, and in the core `mesh.rs`, `transport.rs` and `rtc/`. The generation is always zero, so nothing changes on the wire. *Proves it:* all tests and the vectors in `tests/cross_lang_wire` pass unchanged, and nothing outside the type shifts or masks a sequence.
+2. **Both sides use it**, in the core and the leaf together, with `VERSION` 2. The old rules stay beside it. *Proves it:* the property tests with late packets, grants, NACKs and resets of earlier generations; a test over two real nodes that reopens a stream in either mode under loss; an old packet is refused.
+3. **The old rules go**, one commit for each row of the table above. *Proves it:* the property tests stay green after each, with 200,000 seeds at the end, and undoing the generation check makes them fail.
+4. **Proofs.** The sequence bounds in `wire/proof` for the split, and a new theorem: nothing of an earlier generation changes a stream. *Proves it:* `cargo nocap check`, and a broken version of the code for each new rule.
+5. **Docs.** `open_stream`, `StreamMode`, the transport docs, and the measured result in this plan.
+
+Each slice is one pull request and leaves `master` working. Slices 2 and 3 go into the same release.
+
+## Risks
+
+- **It gains nothing per packet.** That is what I expect: the check replaces others of the same size. Slice 0 says so with numbers before anything is built.
+- **Reopening quickly gets around flow control**, as each generation has a full window. The receiver has to bound what all generations of a stream hold together. Fallback: carry the open window over.
+- **Someone uses a sequence as a plain count**, for instance to order the parts of a transfer. Slice 1 finds those, as the type does not turn into a number by itself.
+- **Channels that change mode often** share one id between reliable and fire-and-forget traffic. Those must not become a new generation each time, or reliable data is cut off. The mode stays a matter within a generation.
+- **The leaf falls behind the core.** It has its own consumer. Slice 2 changes both, and the leaf's property test has to cover generations.
+
+## Not in scope
+
+- The 0.51 release.
+- Keeping compatibility with version 1.
+- Congestion control, retransmission timing and the size of windows.
+- Streams that survive a new session.
