@@ -212,6 +212,8 @@ try:
         CapabilityAnnounceRefused,
         ChannelAuthError,
         ChannelError,
+        ClaimLostError,
+        ExclusiveIsland,
         NetKeypair,
         NetMesh,
         NetStream,
@@ -222,6 +224,7 @@ try:
         StreamInbox,
         StreamTerminal,
         StreamTerminals,
+        TooFewVotersError,
         announce_refusal_kind,
         generate_net_keypair,
     )
@@ -237,6 +240,8 @@ else:
             "CapabilityAnnounceRefused",
             "ChannelAuthError",
             "ChannelError",
+            "ClaimLostError",
+            "ExclusiveIsland",
             "NetKeypair",
             "NetMesh",
             "NetStream",
@@ -247,6 +252,7 @@ else:
             "StreamInbox",
             "StreamTerminal",
             "StreamTerminals",
+            "TooFewVotersError",
             "announce_refusal_kind",
             "generate_net_keypair",
         ]

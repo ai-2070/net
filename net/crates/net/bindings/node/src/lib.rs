@@ -83,6 +83,11 @@ mod enrollment;
 mod gang;
 #[cfg(feature = "groups")]
 mod groups;
+#[cfg(all(
+    feature = "net",
+    any(feature = "compute", feature = "cortex", feature = "aggregator")
+))]
+mod island_claim;
 // Same test-target exemption as `org`: napi registration is not a Rust use,
 // so the lib-test build sees `#[napi]` free functions as dead.
 #[cfg(feature = "org")]
@@ -1505,6 +1510,10 @@ mod mesh_bindings {
         /// a fire-and-forget one is dropped. Default 64 MiB; must be
         /// greater than 0.
         pub inbound_queue_bytes: Option<i64>,
+        /// The ids of the nodes that vote on exclusive island claims, the
+        /// same on every node of the mesh. Unset: the host of an island
+        /// decides alone.
+        pub island_voters: Option<Vec<BigInt>>,
         /// How many protected (org-admitted) calls to this node may be
         /// active at once. A call holds its slot until its handler returns.
         pub protected_call_limits: Option<ProtectedCallLimitsJs>,
@@ -2013,6 +2022,13 @@ mod mesh_bindings {
                         Error::from_reason("inboundQueueBytes must be greater than zero")
                     })?;
                 config = config.with_inbound_queue_bytes(bytes);
+            }
+            if let Some(voters) = options.island_voters {
+                let voters = voters
+                    .into_iter()
+                    .map(crate::common::bigint_u64)
+                    .collect::<Result<Vec<u64>>>()?;
+                config = config.with_island_voters(voters);
             }
             // `MeshNode::new` validates both sets of limits.
             #[cfg(feature = "cortex")]

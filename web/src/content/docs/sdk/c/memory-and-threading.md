@@ -130,6 +130,41 @@ It follows the event-bus rules above: you own the handle, `free` exactly once, a
 not touch it afterwards. It is not internally synchronised — one handle per
 consumer thread, or your own lock around it.
 
+## Exclusive island claims
+
+`net_mesh_claim_island_exclusive` (`net.go.h`) holds an island that no other node
+holds. The claim renews itself, but Net cannot stop your work when it is lost:
+that is up to you, within 10 seconds.
+
+```c
+net_island_claim_t *claim = NULL;
+int found = 0;
+
+int rc = net_mesh_claim_island_exclusive(node, "{\"tags_all\":[\"gpu:h100\"]}",
+                                         &found, &claim);
+if (rc != 0 || !found) {
+    return rc;                      /* not known, or all taken: try again later */
+}
+uint64_t token = net_island_claim_fencing_token(claim);
+
+while (work_left()) {
+    if (net_island_claim_check(claim, NULL) != 0) {
+        abort_work();               /* lost: another node may start in 10 s */
+        break;
+    }
+    do_one_step(token);             /* the resource refuses an older token */
+}
+
+int lost = net_island_claim_release(claim) != 0;
+net_island_claim_free(claim);       /* once, also after a loss */
+```
+
+A step that takes longer than those 10 seconds needs a second thread, in
+`net_island_claim_wait_lost`. `net_island_claim_free` releases a claim that was
+not released. Freeing is the only call that must not run beside another one on
+the same claim. What a claim guarantees and what it does not is in
+[Claiming a Contended Resource](/docs/guides/gang-scheduler).
+
 ## Threading
 
 All functions are thread-safe, and handles can be shared across threads.

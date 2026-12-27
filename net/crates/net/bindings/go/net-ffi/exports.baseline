@@ -27,6 +27,7 @@
 # edited: net_fetch_blob_ref added by hand (intended C-ABI addition: fetching a blob of several chunks by its encoded ref)
 # edited: net_compute_runtime_set_migration_limits and net_compute_set_chunk_dispatcher added by hand (intended C-ABI addition, LARGE_DAEMON_MIGRATION_PLAN.md phase 5: large daemon moves)
 # edited: net_compute_frozen_daemons_json and net_compute_bring_back added by hand (intended C-ABI addition: the frozen copy of a daemon that has been handed over)
+# edited: net_mesh_claim_island_exclusive and net_island_claim_{island,fencing_token,check,wait_lost,release,free} added by hand (intended C-ABI addition, EXCLUSIVE_ISLAND_CLAIM_PLAN.md: an island held by one node at a time)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -257,6 +258,12 @@ net_ingest_raw
 net_ingest_raw_batch
 net_ingest_raw_ex
 net_init
+net_island_claim_check
+net_island_claim_fencing_token
+net_island_claim_free
+net_island_claim_island
+net_island_claim_release
+net_island_claim_wait_lost
 net_mcp_cap_id_canonicalize
 net_mcp_classify
 net_mcp_clear_last_error
@@ -322,6 +329,7 @@ net_mesh_capabilities_of
 net_mesh_channel_configs_arc_clone
 net_mesh_channel_configs_arc_free
 net_mesh_claim_island
+net_mesh_claim_island_exclusive
 net_mesh_clear_reflex_override
 net_mesh_close_stream
 net_mesh_connect

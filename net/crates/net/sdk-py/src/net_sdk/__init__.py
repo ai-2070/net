@@ -114,6 +114,7 @@ from net_sdk.channel import (
     TypedChannel,
     validate_channel_name,
 )
+from net_sdk.island_claim import ClaimLostError, ExclusiveIsland, TooFewVotersError
 from net_sdk.mesh import (
     AsyncMeshNode,
     BackpressureError,
@@ -154,6 +155,10 @@ __all__ = [
     "BackpressureError",
     "NotConnectedError",
     "SessionSupersededError",
+    # Exclusive island claims.
+    "ExclusiveIsland",
+    "ClaimLostError",
+    "TooFewVotersError",
     # Mesh channels (distributed pub/sub) on `MeshNode`.
     "ChannelError",
     "ChannelAuthError",

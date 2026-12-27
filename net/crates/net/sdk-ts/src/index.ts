@@ -77,6 +77,10 @@ export type {
   SelectionPolicy,
 } from './mesh';
 
+// Exclusive island claims.
+export { ExclusiveIsland, ClaimLostError, TooFewVotersError } from './island-claim';
+export type { ClaimLossReason } from './island-claim';
+
 // CortEX + NetDb (event-sourced state with reactive watches).
 export {
   Redex,

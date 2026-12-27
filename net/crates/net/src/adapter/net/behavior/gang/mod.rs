@@ -15,8 +15,9 @@
 //! before they hear of each other both win it, each in its own view, and
 //! neither is told; see "Two nodes that claim at the same time" in
 //! [`fold::reservation`](crate::adapter::net::behavior::fold::reservation).
-//! A job that must not run twice goes through [`commit_active`] first and
-//! stops when [`renew_through_quorum`] fails.
+//! A job that must not run twice goes through the quorum first and stops
+//! when it cannot renew there: [`ExclusiveIsland`] does both, and the
+//! workflow layer's `ClaimGuard` for a task.
 //!
 //! The pipeline (plan §2):
 //!
@@ -47,6 +48,7 @@
 pub mod active;
 pub mod claim;
 pub mod contention;
+pub mod exclusive;
 pub mod filter;
 pub mod multi;
 // Ties the island's replica placement to RedEX's `ReplicationConfig`
@@ -73,6 +75,9 @@ pub use claim::{
     ClaimOutcome, Claimant,
 };
 pub use contention::claim_first_available;
+pub use exclusive::{
+    ClaimLost, ClaimWatch, ExclusiveClaimError, ExclusiveIsland, LossReason, EXCLUSIVE_HOLD,
+};
 pub use filter::{
     candidate_hosts, candidate_hosts_for, numeric_filter, select_islands, select_with_affinity,
     NumericFilter, SelectionPolicy,

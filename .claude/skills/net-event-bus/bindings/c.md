@@ -92,6 +92,7 @@ double-freeing.
 | Transfer (`net_transport.h`): `net_fetch_blob` / `_discovered` bytes, `net_store_dir`'s manifest ref | `net_transport_free_buffer(ptr, len)` |
 | An nRPC response / error string | `net_rpc_response_free(ptr, len)` / `net_rpc_free_cstring(s)` |
 | A JSON result (`net_dir_manifest_read`, `net_blob_ref_describe`, ...) | `net_free_string(s)` |
+| `net_mesh_claim_island_exclusive()` | `net_island_claim_free()`, once; `net_island_claim_release()` before it says whether the claim had been lost |
 
 `net_version()` returns a **static** string — do not free it.
 `net_free_poll_result` is idempotent and `NULL`-safe.

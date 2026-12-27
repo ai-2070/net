@@ -4495,6 +4495,17 @@ pub struct MeshNodeConfig {
     /// node's pingwaves arrive through. Raise it for a densely connected
     /// mesh. Default 40,000.
     pub proximity_max_edges: usize,
+    /// The nodes that vote on exclusive claims of islands
+    /// ([`MeshNode::claim_island_exclusive`]). Empty, the default: the host
+    /// of an island votes alone, and the island cannot be claimed while its
+    /// host is down.
+    ///
+    /// **It has to be the same on every node of the mesh.** Two nodes with
+    /// different voters can both win one island. Change it by one voter at a
+    /// time, on every node, and wait 30 s before the next; to replace a voter
+    /// is two changes. An odd number is best: a claim needs more than half.
+    /// Every claimant needs a session with them.
+    pub island_voters: Vec<u64>,
     /// Carry this node's Noise static public key in its signed
     /// capability announcement, so a peer that learns of it through a
     /// hub can open an endpoint-authenticated session to it (the key is
@@ -4982,6 +4993,7 @@ impl MeshNodeConfig {
             inbound_queue_bytes: 64 << 20,
             proximity_max_nodes: ProximityConfig::default().max_nodes,
             proximity_max_edges: ProximityConfig::default().max_edges,
+            island_voters: Vec::new(),
             announce_noise_key: false,
             capability_parts: capability_parts_default(),
             enable_stream_ack_ranges: true,
@@ -5179,6 +5191,13 @@ impl MeshNodeConfig {
     /// [`Self::inbound_queue_bytes`].
     pub fn with_inbound_queue_bytes(mut self, bytes: usize) -> Self {
         self.inbound_queue_bytes = bytes;
+        self
+    }
+
+    /// Name the nodes that vote on exclusive island claims, the same on
+    /// every node. See [`Self::island_voters`].
+    pub fn with_island_voters(mut self, voters: impl IntoIterator<Item = u64>) -> Self {
+        self.island_voters = voters.into_iter().collect();
         self
     }
 
@@ -16581,6 +16600,8 @@ pub struct MeshNode {
     pending_gang_votes: Arc<DashMap<(u64, u64), oneshot::Sender<super::behavior::gang::Vote>>>,
     /// Next gang-quorum correlation id.
     gang_vote_corr: Arc<AtomicU64>,
+    /// The islands that exclusive claims of this node hold or try to get.
+    exclusive_islands: parking_lot::Mutex<std::collections::HashSet<u64>>,
     /// Island-topology fold (Thunderdome gang-claim scheduler).
     /// Folds each host's self-announced GPU-island record — gpu set,
     /// host, warm models, and the live load / p50-latency axes —
@@ -18893,6 +18914,7 @@ impl MeshNode {
             reservation_fold,
             gang_replica: Arc::new(super::behavior::gang::GangReplica::new()),
             pending_gang_votes: Arc::new(DashMap::new()),
+            exclusive_islands: parking_lot::Mutex::new(std::collections::HashSet::new()),
             gang_vote_corr: Arc::new(AtomicU64::new(1)),
             island_fold,
             liveness_down: Arc::new(arc_swap::ArcSwap::from_pointee(
@@ -59039,8 +59061,10 @@ impl MeshNode {
             .gang_vote_corr
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        // Installed before the send, so a fast answer still finds it.
+        // Installed before the send, so a fast answer still finds it, and
+        // removed also when the caller stops waiting.
         self.pending_gang_votes.insert((replica, corr), tx);
+        let _pending = PendingGangVote(&self.pending_gang_votes, (replica, corr));
         let frame = QuorumMsg::Propose {
             corr,
             ballot: proposal.ballot,
@@ -59048,7 +59072,7 @@ impl MeshNode {
             authority: proposal.authority.clone(),
         }
         .encode();
-        let answered = match self
+        match self
             .send_subprotocol_to_node(replica, SUBPROTOCOL_GANG_QUORUM, &frame)
             .await
         {
@@ -59057,9 +59081,67 @@ impl MeshNode {
                 .ok()
                 .and_then(Result::ok),
             Err(_) => None,
-        };
-        self.pending_gang_votes.remove(&(replica, corr));
-        answered
+        }
+    }
+
+    /// Tell `replicas` that this node withdrew `ballot`. Best effort: a
+    /// replica that misses it drops the ballot when its lease runs out.
+    pub(crate) async fn send_gang_withdraw(
+        &self,
+        replicas: &[u64],
+        ballot: &super::behavior::gang::Ballot,
+    ) {
+        use super::behavior::gang::{QuorumMsg, SUBPROTOCOL_GANG_QUORUM};
+        let frame = QuorumMsg::Withdraw { ballot: *ballot }.encode();
+        for &replica in replicas {
+            if replica == self.node_id {
+                self.gang_replica.withdraw(ballot, replica);
+            } else {
+                let _ = self
+                    .send_subprotocol_to_node(replica, SUBPROTOCOL_GANG_QUORUM, &frame)
+                    .await;
+            }
+        }
+    }
+
+    /// Whether [`MeshNodeConfig::island_voters`] names voters.
+    pub(crate) fn has_configured_voters(&self) -> bool {
+        !self.config.island_voters.is_empty()
+    }
+
+    /// Who votes on exclusive claims of `island`: the configured voters, or
+    /// else its host. `None` if this node knows of no host.
+    pub(crate) fn voters_of(&self, island: u64) -> Option<super::behavior::gang::ReplicaSet> {
+        use super::behavior::gang::ReplicaSet;
+        if self.has_configured_voters() {
+            return Some(ReplicaSet::new(self.config.island_voters.iter().copied()));
+        }
+        self.island_fold.with_state(|state| {
+            let record = &state.entries.get(&island)?.payload;
+            Some(ReplicaSet::new([record.host]))
+        })
+    }
+
+    pub(crate) fn exclusive_islands(&self) -> &parking_lot::Mutex<std::collections::HashSet<u64>> {
+        &self.exclusive_islands
+    }
+
+    /// Move this node's reservation generations for `island` to `floor` at
+    /// least, and return the next one.
+    pub(crate) fn reservation_generation_above(&self, island: u64, floor: u64) -> u64 {
+        use super::behavior::fold::{FoldKind, ReservationFold};
+        let entry = self
+            .fold_generations
+            .entry((ReservationFold::KIND_ID, island))
+            .or_insert_with(FoldGenerationEntry::new);
+        entry
+            .last_touched_us
+            .store(super::current_timestamp_micros(), Ordering::Relaxed);
+        entry
+            .counter
+            .fetch_max(floor, Ordering::Relaxed)
+            .max(floor)
+            .saturating_add(1)
     }
 
     /// Shared reference to the island-topology fold (Thunderdome
@@ -59196,10 +59278,9 @@ impl MeshNode {
     /// `Won` means that this node had heard of no other holder. It does
     /// not make this node the only one: another that reserved the island
     /// before it heard of us holds it too, in its own view. Neither is
-    /// told, and reserving again in time returns `Won` to both. Work that
-    /// must not run twice needs a commit through the island's replicas
-    /// ([`commit_active`](super::behavior::gang::commit_active), or the
-    /// workflow layer's `acquire_step`) before it starts.
+    /// told, and reserving again in time returns `Won` to both. For work
+    /// that must not run twice use [`Self::claim_island_exclusive`], or the
+    /// workflow layer's `acquire_step`.
     ///
     /// No node keeps the reservation for longer than a
     /// day ([`ReservationFold::MAX_TTL`](super::behavior::fold::FoldKind::MAX_TTL)):
@@ -59270,6 +59351,35 @@ impl MeshNode {
             }
         }
         Ok(None)
+    }
+
+    /// Match islands by `criteria` and hold the first one that no other node
+    /// holds, for this node alone. `None` when nothing matched or all of it
+    /// is taken: try again later.
+    ///
+    /// The island's voters decide, each for one holder at a time: the host
+    /// of the island, or the nodes in [`MeshNodeConfig::island_voters`]. The
+    /// claim renews itself until it is released, dropped or lost. See
+    /// [`ExclusiveIsland`](super::behavior::gang::ExclusiveIsland) for what it
+    /// guarantees.
+    ///
+    /// It counts a reservation by [`Self::reserve_island`] that this node or
+    /// a voter has heard of as taken. The other way round, `reserve_island`
+    /// on other nodes does not see an exclusive claim: use one or the other
+    /// for an island. This node's own reservation of an island is used up by
+    /// the attempt.
+    ///
+    /// A caller that stops waiting leaves nothing claimed. Has to be called
+    /// on a Tokio runtime that keeps running while the claim is held. Release
+    /// claims before [`Self::shutdown`], or the islands stay taken for 30 s.
+    pub async fn claim_island_exclusive(
+        self: &Arc<Self>,
+        criteria: &super::behavior::gang::MatchCriteria,
+    ) -> Result<
+        Option<super::behavior::gang::ExclusiveIsland>,
+        super::behavior::gang::ExclusiveClaimError,
+    > {
+        super::behavior::gang::exclusive::claim(self.clone(), criteria.clone()).await
     }
 
     /// Build a signed reservation transition, apply it to the local
@@ -82223,6 +82333,18 @@ mod org_leader_tests {
     }
 }
 
+/// Forgets a vote that nobody waits for any more.
+struct PendingGangVote<'a>(
+    &'a DashMap<(u64, u64), oneshot::Sender<super::behavior::gang::Vote>>,
+    (u64, u64),
+);
+
+impl Drop for PendingGangVote<'_> {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
+    }
+}
+
 /// A mesh node proposes to an island's replicas over the gang-quorum
 /// subprotocol (`0x1200`; BUG_AUDIT_2026_11_14 GANG-10,
 /// `GANG_CLAIM_GUARD_PLAN.md` slice G7). Each replica votes against its
@@ -82260,25 +82382,16 @@ impl super::behavior::gang::QuorumTransport for MeshNode {
     }
 
     fn withdraw(&self, replicas: &[u64], ballot: &super::behavior::gang::Ballot) {
-        use super::behavior::gang::{QuorumMsg, SUBPROTOCOL_GANG_QUORUM};
         let local = self.node_id;
         let remote: Vec<u64> = replicas.iter().copied().filter(|&r| r != local).collect();
         if remote.len() < replicas.len() {
             self.gang_replica.withdraw(ballot, local);
         }
-        // Best effort: a replica that misses it drops the ballot when its
-        // lease runs out.
         let Some(node) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
             return;
         };
-        let frame = QuorumMsg::Withdraw { ballot: *ballot }.encode();
-        tokio::spawn(async move {
-            for replica in remote {
-                let _ = node
-                    .send_subprotocol_to_node(replica, SUBPROTOCOL_GANG_QUORUM, &frame)
-                    .await;
-            }
-        });
+        let ballot = *ballot;
+        tokio::spawn(async move { node.send_gang_withdraw(&remote, &ballot).await });
     }
 }
 

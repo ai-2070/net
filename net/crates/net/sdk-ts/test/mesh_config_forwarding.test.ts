@@ -53,6 +53,7 @@ const FORWARDED_KEYS: (keyof MeshNodeConfig)[] = [
     'sensingIncarnationPath',
     'peerStore',
     'inboundQueueBytes',
+    'islandVoters',
     'protectedCallLimits',
     'admissionReplay',
 ];

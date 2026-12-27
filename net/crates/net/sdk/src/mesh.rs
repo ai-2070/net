@@ -271,6 +271,7 @@ pub struct MeshBuilder {
     capability_parts: Option<bool>,
     inbound_queue_bytes: Option<usize>,
     proximity_limits: Option<(usize, usize)>,
+    island_voters: Vec<u64>,
     #[cfg(feature = "nat-traversal")]
     auto_direct_upgrade: bool,
     /// `None` keeps the core's default.
@@ -314,6 +315,7 @@ impl MeshBuilder {
             capability_parts: None,
             inbound_queue_bytes: None,
             proximity_limits: None,
+            island_voters: Vec::new(),
             #[cfg(feature = "nat-traversal")]
             auto_direct_upgrade: true,
             admission_replay: None,
@@ -608,6 +610,22 @@ impl MeshBuilder {
         self
     }
 
+    /// Name the nodes that vote on [`Mesh::claim_island_exclusive`], by node
+    /// id. Without this the host of an island decides alone who holds it,
+    /// which needs no setting, and a claim ends when the host restarts. With
+    /// an odd number of voters, say three, a claim survives the loss of the
+    /// smaller half.
+    ///
+    /// **It has to be the same on every node of the mesh**: two nodes with
+    /// different voters can both win one island. To change it, add or remove
+    /// one voter on every node, and wait 30 s before the next. Every
+    /// claimant has to be connected to the voters. A voter needs a fixed
+    /// [`identity`](Self::identity), as its node id comes from that.
+    pub fn island_voters(mut self, voters: impl IntoIterator<Item = u64>) -> Self {
+        self.island_voters = voters.into_iter().collect();
+        self
+    }
+
     /// Enable the background direct-path upgrade: once a session
     /// to a peer is established via a relay, the mesh
     /// opportunistically re-handshakes over a direct path and
@@ -751,6 +769,7 @@ impl MeshBuilder {
         if let Some((nodes, edges)) = self.proximity_limits {
             config = config.with_proximity_limits(nodes, edges);
         }
+        config = config.with_island_voters(self.island_voters);
         #[cfg(feature = "port-mapping")]
         if self.try_port_mapping {
             config = config.with_try_port_mapping(true);
@@ -1854,8 +1873,8 @@ impl Mesh {
     // ---- Gang-claim resource-island scheduler ------------------------
     //
     // The peer-aware Thunderdome surface; value types live in
-    // [`crate::gang`]. `Reserved` is optimistic/AP — the CP `→ Active`
-    // commit is a separate primitive of the core crate, not in this SDK.
+    // [`crate::gang`]. A reservation is optimistic/AP. Only
+    // `claim_island_exclusive` goes through the CP `→ Active` commit.
 
     /// Publish this node's island-topology record — the host
     /// self-announcing one island's unit set, resident capabilities, and
@@ -1887,10 +1906,8 @@ impl Mesh {
     ///
     /// **Winning is not exclusive.** Another node that reserved the island
     /// before it heard of this one holds it too, in its own view. Neither
-    /// is told, and reserving again in time returns `Won` to both. Work
-    /// that must not run twice needs the quorum commit of the core crate
-    /// (`acquire_step` in `net::adapter::net::cortex::workflow`), which
-    /// this SDK does not wrap.
+    /// is told, and reserving again in time returns `Won` to both. For work
+    /// that must not run twice use [`Self::claim_island_exclusive`].
     ///
     /// Peers keep a reservation for a day at most, however far ahead the
     /// deadline is. Reserve again before that to hold it for longer.
@@ -1926,6 +1943,55 @@ impl Mesh {
         until_unix_us: u64,
     ) -> Result<Option<crate::gang::IslandId>> {
         Ok(self.node.claim_island(criteria, until_unix_us).await?)
+    }
+
+    /// Match islands and hold the first one that nobody else holds, for this
+    /// node alone. Returns `None` when nothing matched or all of it is
+    /// taken: try again later.
+    ///
+    /// The claim renews itself. [`run`](crate::gang::ExclusiveIsland::run)
+    /// the work with it, which stops the work if the claim is lost: at the
+    /// latest 20 s after the node was cut off, and at least 10 s before
+    /// another node can have the island. Release or drop it to give the
+    /// island back. After a crash the island is free within 30 s.
+    ///
+    /// ```no_run
+    /// # async fn train(gpus: u64, token: u64) -> u32 { 0 }
+    /// # async fn example(
+    /// #     mesh: &net_sdk::Mesh,
+    /// #     criteria: &net_sdk::gang::MatchCriteria,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let Some(claim) = mesh.claim_island_exclusive(criteria).await? else {
+    ///     return Ok(()); // all taken: try again later
+    /// };
+    /// let job = train(claim.island(), claim.fencing_token());
+    /// match claim.run(job).await {
+    ///     Ok(result) => println!("trained: {result}"),
+    ///     Err(lost) => eprintln!("the job was stopped: {lost}"),
+    /// }
+    /// claim.release().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Who decides is the host of the island, or the nodes named with
+    /// [`MeshBuilder::island_voters`]. If too few of them answer, this fails
+    /// with [`TooFewVoters`](crate::gang::ExclusiveClaimError::TooFewVoters);
+    /// a voter that has just started answers nobody for 30 s. Read
+    /// [`ExclusiveIsland`](crate::gang::ExclusiveIsland) for what is not
+    /// guaranteed.
+    ///
+    /// [`Self::reserve_island`] on another node does not see an exclusive
+    /// claim: use one or the other for an island. This node's own
+    /// reservation of an island is used up by the attempt. The claim lives on the
+    /// Tokio runtime that this is called on. Release it before
+    /// [`Self::shutdown`], or the island stays taken for 30 s.
+    pub async fn claim_island_exclusive(
+        &self,
+        criteria: &crate::gang::MatchCriteria,
+    ) -> std::result::Result<Option<crate::gang::ExclusiveIsland>, crate::gang::ExclusiveClaimError>
+    {
+        self.node.claim_island_exclusive(criteria).await
     }
 
     /// [`Self::match_islands`] reordered by an exact-provider readiness

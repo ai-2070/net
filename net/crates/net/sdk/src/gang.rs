@@ -16,6 +16,8 @@
 //! - [`Mesh::reserve_island`](crate::mesh::Mesh::reserve_island)
 //! - [`Mesh::release_island`](crate::mesh::Mesh::release_island)
 //! - [`Mesh::claim_island`](crate::mesh::Mesh::claim_island)
+//! - [`Mesh::claim_island_exclusive`](crate::mesh::Mesh::claim_island_exclusive):
+//!   for work that must not run twice
 //! - `Mesh::match_islands_sensed` / `Mesh::claim_island_sensed`: the
 //!   same, ordered by an exact-provider `sensing::SensingSnapshot`, with
 //!   viable hosts first and not-ready hosts last. Nothing is removed.
@@ -30,7 +32,9 @@
 //! nodes that claim the same island before they hear of each other both
 //! win, neither is told, and it stays so while both renew in time. Use
 //! them to choose an island and to keep others away from it, not as a
-//! lock: see [`Mesh::reserve_island`](crate::mesh::Mesh::reserve_island).
+//! lock. The lock is [`ExclusiveIsland`], which
+//! [`Mesh::claim_island_exclusive`](crate::mesh::Mesh::claim_island_exclusive)
+//! returns.
 //!
 //! ## Note on convergence
 //!
@@ -65,7 +69,8 @@
 #![cfg_attr(not(feature = "cortex"), allow(rustdoc::broken_intra_doc_links))]
 
 pub use ::net::adapter::net::behavior::gang::{
-    ClaimError, ClaimOutcome, MatchCriteria, NumericFilter, SelectionPolicy,
+    ClaimError, ClaimLost, ClaimOutcome, ClaimWatch, ExclusiveClaimError, ExclusiveIsland,
+    LossReason, MatchCriteria, NumericFilter, SelectionPolicy, EXCLUSIVE_HOLD,
 };
 
 pub use ::net::adapter::net::behavior::fold::{

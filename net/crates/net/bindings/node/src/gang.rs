@@ -74,7 +74,7 @@ pub struct IslandTopologyInput {
     pub p50_latency_us: u32,
 }
 
-fn build_match_criteria(c: IslandCriteria) -> Result<MatchCriteria> {
+pub(crate) fn build_match_criteria(c: IslandCriteria) -> Result<MatchCriteria> {
     let selection = match c.selection.as_deref() {
         None | Some("least_loaded") => SelectionPolicy::LeastLoaded,
         Some("pack") => SelectionPolicy::Pack,
@@ -154,7 +154,8 @@ impl NetMesh {
     ///
     /// Not a lock: `won` means this node had heard of no other holder.
     /// Another node that claimed at the same time can hold the island
-    /// too, and neither is told.
+    /// too, and neither is told. For one holder at a time there is
+    /// `claimIslandExclusive`.
     #[napi]
     pub async fn reserve_island(&self, island: BigInt, until_unix_us: BigInt) -> Result<String> {
         let node = self.node_arc_clone()?;

@@ -21,10 +21,11 @@ use crate::adapter::net::behavior::fold::{
     CapabilityFold, Fold, IslandId, IslandTopologyFold, JobId, NodeId, ReservationAnnouncement,
     ReservationFold, SignedAnnouncement,
 };
+use crate::adapter::net::behavior::gang::active::commit_reserved;
+use crate::adapter::net::behavior::gang::claim::fresh_start_generation;
 use crate::adapter::net::behavior::gang::{
-    commit_active, match_islands, release_island, ActiveCommitOutcome, Ballot, ClaimError,
-    ClaimOutcome, Claimant, CommitRequest, Epoch, MatchCriteria, Proposal, QuorumTransport,
-    ReplicaCohort, ReplicaSet,
+    match_islands, ActiveCommitOutcome, Ballot, ClaimError, ClaimOutcome, Claimant, Epoch,
+    MatchCriteria, Proposal, QuorumTransport, ReplicaCohort, ReplicaSet,
 };
 use crate::adapter::net::current_timestamp_micros;
 use crate::adapter::net::identity::EntityKeypair;
@@ -349,37 +350,6 @@ impl Reachability {
     }
 }
 
-/// How many generations each [`fresh_start_generation`] block spans per
-/// microsecond of wall clock.
-const GENERATION_BLOCK: u64 = 1 << 10;
-
-/// A starting generation for a new [`GangClaimPipeline`]: the wall clock
-/// in microseconds times a block of 1024 generations, and at least one block
-/// above the last start handed out in this process.
-///
-/// Successive starts are therefore a block or more apart within a
-/// process, and a restarted process starts above every earlier one as
-/// long as the wall clock has moved forward across the restart. A
-/// pipeline signs a handful of generations per claim and one per
-/// renewal, far under a block per microsecond, so no pipeline's
-/// generations reach a later pipeline's start. Generations are
-/// acquisition numbers, so this keeps acquisitions unique per node
-/// without a durable counter. The product stays inside `u64` until the
-/// wall clock passes the year 2500.
-pub fn fresh_start_generation() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let clock = current_timestamp_micros().saturating_mul(GENERATION_BLOCK);
-    let mut last = LAST.load(Ordering::Relaxed);
-    loop {
-        let start = clock.max(last.saturating_add(GENERATION_BLOCK));
-        match LAST.compare_exchange_weak(last, start, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return start,
-            Err(seen) => last = seen,
-        }
-    }
-}
-
 impl<'a> GangClaimPipeline<'a> {
     /// Build a pipeline for `job`, claiming over `ctx` and committing
     /// `Active` against the island's `replica_set` through `quorum` (a
@@ -464,27 +434,6 @@ impl<'a> GangClaimPipeline<'a> {
     fn next_gen(&mut self) -> u64 {
         self.claimant.next_gen()
     }
-
-    /// Give back the `Reserved` this pipeline holds on `island`.
-    /// Best-effort: a no-op (`Lost`) if a takeover already stole it, and
-    /// a failed release lapses with the reservation TTL.
-    fn release_reserve(&mut self, island: IslandId) {
-        let gen = self.next_gen();
-        let _ = release_island(
-            self.ctx.reservations,
-            self.ctx.keypair,
-            self.ctx.node_id,
-            gen,
-            island,
-        );
-    }
-
-    /// [`release_reserve`](Self::release_reserve), then hand `err` back
-    /// for the caller to return.
-    fn abandon_reserve(&mut self, island: IslandId, err: ClaimError) -> ClaimError {
-        self.release_reserve(island);
-        err
-    }
 }
 
 impl ClaimPipeline for GangClaimPipeline<'_> {
@@ -531,70 +480,27 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
 
         // [3] Quorum-commit Active (the one CP edge), with the signed
         //     reserve as the authority to propose. The epoch rides the
-        //     generation: take the next counter value, which is strictly
+        //     generation: the next counter value, which is strictly
         //     above the reserve's generation.
-        // A commit that errors (signing or applying the `Active`) gives
-        // the reserve back before the error returns, as a commit without
-        // quorum does: otherwise it blocks the island for its whole TTL.
-        let mut epoch: Epoch = self.next_gen();
-        let first = commit_active(
-            &self.claimant,
+        // Without a commit, `commit_reserved` gives the reserve back.
+        let (outcome, epoch, _) = commit_reserved(
+            &mut self.claimant,
             self.quorum.as_ref(),
             &self.replica_set,
-            &self.reachable.get(),
-            CommitRequest {
-                island,
-                job_id: self.job,
-                epoch,
-                authority: &authority,
-            },
+            || self.reachable.get(),
+            island,
+            self.job,
+            &authority,
         )
-        .await;
-        let mut outcome = match first {
-            Ok(outcome) => outcome,
-            Err(err) => return Err(self.abandon_reserve(island, err)),
-        };
-        // GANG-07's recovery path: replicas that witnessed a later term
-        // refused this one and reported it. Holding the reserve, retry
-        // once above the highest reported term.
-        if let ActiveCommitOutcome::NoQuorum { highest, .. } = outcome {
-            if highest >= epoch {
-                self.claimant.advance_past(highest);
-                epoch = self.next_gen();
-                let retried = commit_active(
-                    &self.claimant,
-                    self.quorum.as_ref(),
-                    &self.replica_set,
-                    &self.reachable.get(),
-                    CommitRequest {
-                        island,
-                        job_id: self.job,
-                        epoch,
-                        authority: &authority,
-                    },
-                )
-                .await;
-                outcome = match retried {
-                    Ok(outcome) => outcome,
-                    Err(err) => return Err(self.abandon_reserve(island, err)),
-                };
-            }
-        }
+        .await?;
         match outcome {
             ActiveCommitOutcome::Committed => {
                 self.live.insert(island, (epoch, authority));
                 Ok(ClaimResult::Active(ActiveClaim::new(island, epoch)))
             }
             // No quorum (minority partition) or a takeover stole the
-            // reserve: no Active, so the step is rejected and re-
-            // requests. Release the reserve we still hold now rather
-            // than letting it TTL-expire — otherwise it blocks every
-            // other claimant on this island for the whole reserve_ttl_us
-            // while this step is merely parked Waiting. Best-effort: a
-            // no-op (Lost) if a takeover already stole it, as on
-            // LostReservation (review #14).
+            // reserve: no Active, so the step is rejected and re-requests.
             ActiveCommitOutcome::NoQuorum { .. } | ActiveCommitOutcome::LostReservation => {
-                self.release_reserve(island);
                 Ok(ClaimResult::Rejected)
             }
         }
@@ -1234,7 +1140,10 @@ mod tests {
     fn fresh_start_generations_are_a_block_apart() {
         let first = fresh_start_generation();
         let second = fresh_start_generation();
-        assert!(second >= first + GENERATION_BLOCK, "{first} then {second}");
+        assert!(
+            second >= first + crate::adapter::net::behavior::gang::claim::GENERATION_BLOCK,
+            "{first} then {second}"
+        );
     }
 
     /// A pipeline built after another on the same node never reuses its

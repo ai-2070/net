@@ -124,6 +124,7 @@ import {
 import type { CapabilitySnapshot } from './capability-enhancements';
 import type { SubnetId, SubnetPolicy } from './subnets';
 import type { Token } from './identity';
+import { ExclusiveIsland, toClaimError } from './island-claim';
 
 /** Reliability mode chosen at stream-open time. */
 export type Reliability = 'fire_and_forget' | 'reliable';
@@ -413,6 +414,20 @@ export interface MeshNodeConfig {
    * one is dropped. Default 64 MiB; must be greater than 0.
    */
   inboundQueueBytes?: number;
+  /**
+   * The ids of the nodes that vote on
+   * {@link MeshNode.claimIslandExclusive}. Unset, the host of an island decides
+   * alone who holds it: that needs no setting, and a claim ends when the host
+   * restarts. With an odd number of voters, say three, a claim survives the
+   * loss of the smaller half.
+   *
+   * It has to be the same on every node of the mesh: two nodes with different
+   * voters can both win one island. To change it, add or remove one voter on
+   * every node, and wait 30 seconds before the next. Every claimant has to be
+   * connected to the voters. A voter needs an `identitySeed`, as its id comes
+   * from that.
+   */
+  islandVoters?: bigint[];
   /** How many protected (org-admitted) calls to this node may be active at once. */
   protectedCallLimits?: ProtectedCallLimits;
   /** The size of the replay guard that protected calls to this node pass through. */
@@ -674,6 +689,7 @@ export class MeshNode {
       sensingIncarnationPath: config.sensingIncarnationPath,
       peerStore: config.peerStore,
       inboundQueueBytes: config.inboundQueueBytes,
+      islandVoters: config.islandVoters,
       protectedCallLimits: config.protectedCallLimits,
       admissionReplay: config.admissionReplay,
       ...subnetOptions,
@@ -1461,8 +1477,8 @@ export class MeshNode {
 
   // ---- Gang-claim resource-island scheduler ----
   //
-  // The peer-aware Thunderdome surface. `Reserved` is optimistic/AP;
-  // the CP `→ Active` commit is a separate (Rust-only) primitive.
+  // The peer-aware Thunderdome surface. A reservation is optimistic/AP. Only
+  // `claimIslandExclusive` goes through the CP `→ Active` commit.
 
   /**
    * Publish this node's island-topology record (its `host` is forced
@@ -1510,7 +1526,8 @@ export class MeshNode {
    *
    * Not a lock: another node that claimed at the same time can hold the
    * island too. Neither is told, and reserving again in time returns
-   * `'won'` to both.
+   * `'won'` to both. For work that must not run twice use
+   * {@link claimIslandExclusive}.
    */
   async reserveIsland(island: bigint, untilUnixUs: bigint): Promise<ClaimOutcome> {
     return (await this.native.reserveIsland(island, untilUnixUs)) as ClaimOutcome;
@@ -1532,6 +1549,41 @@ export class MeshNode {
    */
   async claimIsland(criteria: IslandCriteria, untilUnixUs: bigint): Promise<bigint | null> {
     return this.native.claimIsland(criteria, untilUnixUs);
+  }
+
+  /**
+   * Match islands and hold the first one that no other node holds, for work
+   * that must not run twice. `null` when nothing matched or all of it is taken:
+   * try again later.
+   *
+   * ```typescript
+   * const claim = await node.claimIslandExclusive({ tagsAll: ['gpu:h100'] });
+   * if (claim) {
+   *   try {
+   *     await claim.run((signal) => train(claim.island, claim.fencingToken, signal));
+   *   } finally {
+   *     await claim.release();
+   *   }
+   * }
+   * ```
+   *
+   * The claim renews itself; {@link ExclusiveIsland} says how a loss is told and
+   * what is not guaranteed. The host of the island decides who holds it, or the
+   * nodes in {@link MeshNodeConfig.islandVoters}. Rejects with a
+   * {@link TooFewVotersError} if too few of them answer.
+   *
+   * {@link reserveIsland} on another node does not see an exclusive claim: use
+   * one or the other for an island. Release claims before {@link shutdown},
+   * which rejects while one is held. After a crash the island is free within
+   * 30 seconds.
+   */
+  async claimIslandExclusive(criteria: IslandCriteria): Promise<ExclusiveIsland | null> {
+    try {
+      const claim = await this.native.claimIslandExclusive(criteria);
+      return claim && new ExclusiveIsland(claim);
+    } catch (e) {
+      throw toClaimError(e);
+    }
   }
 
   /**

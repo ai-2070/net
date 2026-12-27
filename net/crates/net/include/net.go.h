@@ -371,6 +371,9 @@ typedef struct net_mesh_stream_terminals_s net_mesh_stream_terminals_t;
  *                                       // redial them after a restart
  *     "inbound_queue_bytes": 67108864,  // optional: event bytes held for
  *                                       // the receive calls; 0 is refused
+ *     "island_voters": [<node id>, ..], // optional: who votes on exclusive
+ *                                       // island claims, the same on every
+ *                                       // node; default: the island's host
  *     "protected_call_limits": {        // optional, each key optional
  *       "max_active_node": 4096, "max_active_per_caller": 256,
  *       "max_active_per_org": 512 },
@@ -449,7 +452,8 @@ int      net_mesh_start(net_meshnode_t* handle);
  *
  * reserve/release write the outcome to *out_outcome: 0 = won, 1 = lost.
  * reserve/claim are not a lock: another node that claimed at the same time
- * can hold the island too, and neither is told.
+ * can hold the island too, and neither is told. For one
+ * holder at a time see "Exclusive island claims" below.
  */
 #define NET_ERR_GANG_INVALID  -140  /* bad or unparseable criteria / record JSON */
 
@@ -468,6 +472,58 @@ int      net_mesh_claim_island(net_meshnode_t* handle,
                                const char* criteria_json,
                                uint64_t until_unix_us,
                                int* out_found, uint64_t* out_island);
+
+/* ---- Exclusive island claims ----
+ *
+ * For work that must not run twice: hold an island that no other node holds.
+ * Who decides is the host of the island, or the nodes in the config's
+ * "island_voters", which have to be the same on every node of the mesh: two
+ * nodes with different ones can both win.
+ *
+ * The claim renews itself. If the node is cut off it is lost within 20 s, and
+ * no other node has the island for at least 10 s more: stop the work then.
+ * Net cannot stop it for you. Call _check between steps, or have a thread in
+ * _wait_lost.
+ *
+ * net_mesh_claim_island_exclusive: blocks for the votes, up to 2 s for each
+ *   island tried. *out_found = 1 and *out_claim, or 0 and NULL when nothing
+ *   matched or all of it is taken: try again later.
+ *   NET_ERR_ISLAND_TOO_FEW_VOTERS: not known, as too few voters answered. A
+ *   voter that has just started answers nobody for 30 s.
+ * _check:     0 while held, or NET_ERR_ISLAND_CLAIM_LOST. Does not wait.
+ * _wait_lost: the same, after the loss or after timeout_ms. It holds a thread.
+ *   out_reason may be NULL. 0 = held, 1 = no majority of the voters answered
+ *   in time, 2 = they refused, 3 = the node was shut down, 4 = released.
+ * _release:   gives the island back. NET_ERR_ISLAND_CLAIM_LOST if it had been
+ *   lost before: the work may have overlapped with another node's.
+ * _free:      frees the claim, once, and releases it first if need be.
+ * _fencing_token: higher for every later holder, and never 0. Hand it to the
+ *   resource with each request and let that refuse a lower one than it has
+ *   seen. Without this, what a paused process has sent can still arrive after
+ *   the next holder started.
+ *
+ * Every function but _free may be called from any thread at any time. A claim
+ * may outlive its node: after net_mesh_shutdown it is lost. Release it before,
+ * or the island stays taken for 30 s, as after a crash. Reservations
+ * (net_mesh_reserve_island) of other nodes do not see an exclusive claim: use
+ * one or the other for an island.
+ */
+#define NET_ERR_ISLAND_CLAIM_LOST      -141  /* the claim was lost, or released   */
+#define NET_ERR_ISLAND_TOO_FEW_VOTERS  -142  /* no majority of the voters answered */
+
+typedef struct net_island_claim_s net_island_claim_t;
+
+int      net_mesh_claim_island_exclusive(net_meshnode_t* handle,
+                                         const char* criteria_json,
+                                         int* out_found,
+                                         net_island_claim_t** out_claim);
+uint64_t net_island_claim_island(net_island_claim_t* claim);
+uint64_t net_island_claim_fencing_token(net_island_claim_t* claim);
+int      net_island_claim_check(net_island_claim_t* claim, int* out_reason);
+int      net_island_claim_wait_lost(net_island_claim_t* claim,
+                                    uint32_t timeout_ms, int* out_reason);
+int      net_island_claim_release(net_island_claim_t* claim);
+void     net_island_claim_free(net_island_claim_t* claim);
 
 /* ---- Per-peer streams ---- */
 

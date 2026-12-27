@@ -280,6 +280,91 @@ not an error. It's the compare-and-swap telling you your view was stale: someone
 else holds the island, and the correct response is to re-run the match pipeline
 and try elsewhere, not to retry the same island.
 
+## Hold it exclusively
+
+For work that must not run twice, such as a training run or the only writer to a
+device, there is `claim_island_exclusive`. It takes the same criteria,
+and returns an island that no other node holds:
+
+```rust
+let Some(claim) = mesh.claim_island_exclusive(&criteria).await? else {
+    return Ok(()); // nothing matched, or all of it is taken
+};
+
+let job = train(claim.island(), claim.fencing_token());
+match claim.run(job).await {
+    Ok(result) => { /* the island was ours until the job was done */ }
+    Err(lost) => { /* the job was stopped */ }
+}
+
+claim.release().await?;
+```
+
+```typescript
+const claim = await node.claimIslandExclusive(criteria);
+
+if (claim !== null) {
+  try {
+    // `signal` is aborted when the claim is lost, and `run` rejects.
+    await claim.run((signal) => train(claim.island, claim.fencingToken, signal));
+  } finally {
+    await claim.release();
+  }
+}
+```
+
+```python
+claim = node.claim_island_exclusive(["gpu:h100"], min_units=8, max_load=0.7)
+
+if claim is not None:
+    with claim:                    # releases it, and raises if it was lost
+        for step in steps:
+            claim.check()          # raises ClaimLostError when it is lost
+            step(claim.island, claim.fencing_token)
+```
+
+```go
+claim, found, err := node.ClaimIslandExclusive(ctx, criteria)
+if err != nil || !found {
+	return err // not found: nothing matched, or all of it is taken
+}
+defer claim.Release()
+
+// The context is cancelled when the claim is lost.
+if err := train(claim.Context(), claim.Island(), claim.FencingToken()); err != nil {
+	return err
+}
+return claim.Release() // an ErrClaimLost if it was lost before
+```
+
+`run` drops the job when the claim is lost, in Rust, and in Python
+`await claim.run(coroutine)` cancels it. TypeScript, Go and a Python thread cannot be
+stopped from outside: the job has to follow the signal or the context, or call
+`check()` between its steps.
+
+The claim renews itself, so there is no deadline to pass. If the node is cut
+off, the loss is told within 20 seconds, and at least 10 seconds before another
+node can have the island: that is the time to stop in. After a crash the island is
+free within 30 seconds.
+
+**Who decides** is the island's host, which needs no setting. If the host restarts,
+the claim ends. To survive that, name an odd number of nodes that vote, with
+`MeshBuilder::island_voters` (`islandVoters` in TypeScript, `island_voters` in
+Python and C, `IslandVoters` in Go), the **same on every node** of the mesh: two
+nodes with different voters can both win. A node that has just started does not vote for
+30 seconds, and until enough do a claim fails with `TooFewVoters`
+(`TooFewVotersError` in TypeScript and Python, `ErrTooFewVoters` in Go).
+
+**What the claim cannot do** is take back what the job has already sent. A process
+that was paused may have a request on its way that arrives after the next holder
+has started. Hand the fencing token to the resource with every request, and let it
+refuse a token lower than the highest it has seen: the token rises with every
+holder.
+
+Ordinary reservations do not see exclusive claims, so use one or the other for an
+island. C has the same with `net_mesh_claim_island_exclusive`, see
+[Memory and Threading](/docs/sdk/c/memory-and-threading).
+
 ## What this does and does not guarantee
 
 **Atomic in one node, not across nodes.** The claim is a compare-and-swap
@@ -291,10 +376,8 @@ ends when one of them releases it or lets its deadline pass.
 
 There is no tie-break, because every one can be cheated: whatever it compared, a
 peer could choose its numbers so as to take an island that another node already
-holds. If two holders are unacceptable for your resource, you need a quorum, and
-a bare claim is the wrong primitive. The core Rust crate has one: `acquire_step`
-in `cortex::workflow` starts a step only after a majority of the island's
-replicas agreed, and stops it when they no longer do. The SDKs do not wrap it.
+holds. If two holders are unacceptable for your resource, a bare claim is the
+wrong primitive: use an [exclusive claim](#hold-it-exclusively).
 
 **Local view, converging.** Matching and claiming read _this node's_ folds. A node sees its own announced capabilities and published islands
 immediately; peer-hosted islands appear only once their announcements converge
