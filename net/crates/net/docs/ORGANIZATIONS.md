@@ -54,7 +54,8 @@ the member over that handshake. The other side checks that the organization is
 its own, that the signature is the certificate's member's and that member is
 the node connecting, and that the certificate is signed, in its time and at or
 above the revocation floor. A refused dialer gets `SessionRefused` with the
-reason, and does not retry.
+reason; the dial does not try again. A peer that is kept attached is dialed
+again every few seconds, so that a renewed certificate reconnects it.
 
 | To | Do |
 |---|---|

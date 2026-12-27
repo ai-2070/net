@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{MeshNode, NodeStatus, PROBES_PER_ROUND};
+use super::{AdapterError, MeshNode, NodeStatus, PROBES_PER_ROUND};
 
 /// First retry after a failed redial. Doubles per failure up to
 /// [`REDIAL_BACKOFF_CAP`], with jitter so that many survivors of one
@@ -37,6 +37,9 @@ const REDIAL_BACKOFF_BASE: Duration = Duration::from_millis(100);
 
 /// Longest wait between redial attempts of one peer.
 const REDIAL_BACKOFF_CAP: Duration = Duration::from_secs(5);
+
+/// Failures after which [`backoff`] waits for [`REDIAL_BACKOFF_CAP`].
+const FAILURES_AT_CAP: u32 = 7;
 
 /// A direct session silent for this many heartbeat intervals is suspect:
 /// its peer heartbeats every interval, so three missed in a row is a
@@ -280,6 +283,17 @@ impl Kept {
             not_before: None,
             busy: false,
         }
+    }
+}
+
+/// The failure count after one more. A peer that refused this node will do so
+/// until a certificate or a setting changes, so there is no quick retry.
+fn failures_after(failures: u32, refused: bool) -> u32 {
+    let failures = failures.saturating_add(1);
+    if refused {
+        failures.max(FAILURES_AT_CAP)
+    } else {
+        failures
     }
 }
 
@@ -694,19 +708,19 @@ impl MeshNode {
                 cued.then_some(session_id),
             ),
         };
-        let ok = !dial
-            || self
-                .connect_via(info.via, &info.pubkey, node_id)
-                .await
-                .map_err(|e| {
-                    tracing::debug!(
-                        node_id = format!("{node_id:#x}"),
-                        via = %info.via,
-                        error = %e,
-                        "keep-attached: redial failed"
-                    );
-                })
-                .is_ok();
+        let (mut ok, mut refused) = (true, false);
+        if dial {
+            if let Err(e) = self.connect_via(info.via, &info.pubkey, node_id).await {
+                tracing::debug!(
+                    node_id = format!("{node_id:#x}"),
+                    via = %info.via,
+                    error = %e,
+                    "keep-attached: redial failed"
+                );
+                ok = false;
+                refused = matches!(e, AdapterError::SessionRefused(_));
+            }
+        }
         let mut kept = self.redial.kept.lock();
         if let Some(entry) = kept.get_mut(&node_id) {
             entry.busy = false;
@@ -719,7 +733,7 @@ impl MeshNode {
                 entry.failures = 0;
                 entry.not_before = None;
             } else {
-                entry.failures = entry.failures.saturating_add(1);
+                entry.failures = failures_after(entry.failures, refused);
                 entry.not_before = Some(Instant::now() + backoff(node_id, entry.failures));
             }
         }
@@ -813,6 +827,14 @@ mod tests {
             );
         }
         assert!(backoff(1, 30) <= REDIAL_BACKOFF_CAP);
+    }
+
+    #[test]
+    fn a_refusal_goes_straight_to_the_longest_wait() {
+        assert_eq!(failures_after(0, false), 1);
+        assert!(backoff(1, failures_after(0, false)) <= REDIAL_BACKOFF_BASE);
+        assert!(backoff(1, failures_after(0, true)) >= REDIAL_BACKOFF_CAP * 3 / 4);
+        assert_eq!(failures_after(30, true), 31);
     }
 
     #[test]
