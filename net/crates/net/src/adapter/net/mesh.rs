@@ -846,12 +846,13 @@ fn dispose_abandoned_rtc_groups(
             );
             continue;
         }
+        // WIRE-11: the receive half is latched — its later frames
+        // are refused rather than delivered past the hole, and the
+        // consumer is told once. The peer's `StreamReset` clears it. First,
+        // while it is known how far the half had come.
+        session.latch_recv_failed(stream_id);
         session.reset_rx_stream(stream_id);
         reassembly.retire_stream(group.session_id, stream_id, group.epoch, u64::MAX, now);
-        // WIRE-11: and the receive half is latched — its later frames
-        // are refused rather than delivered past the hole, and the
-        // consumer is told once. The peer's `StreamReset` clears it.
-        session.latch_recv_failed(stream_id);
         tracing::warn!(
             session_id = group.session_id,
             stream_id = format!("{stream_id:#x}"),
@@ -39698,7 +39699,10 @@ impl MeshNode {
         // WIRE-11: a receive half this side gave up on takes nothing more
         // that would ride its cursor — not a sequence, not credit, not an
         // ack. The feedback frames are the credit loop itself, and pass.
-        if charge_bytes && session.is_recv_failed(stream_id) {
+        let unreliable = parsed.header.subprotocol_id == 0
+            && parsed.header.event_count > 0
+            && !parsed.header.flags.is_reliable();
+        if charge_bytes && session.refuses_packet(stream_id, seq, unreliable) {
             return InboundDisposition::Drop;
         }
         // **NR4.** The lifetime that ACCEPTS the sequence, captured

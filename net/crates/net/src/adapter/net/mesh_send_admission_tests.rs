@@ -324,6 +324,26 @@ async fn a_loss_does_not_stop_a_stream_reopened_as_fire_and_forget() {
     expect_delivered(&seen, &want, "what followed the last loss").await;
 }
 
+/// A receive half that failed waits for a reset. A sender that is
+/// fire-and-forget has nothing to reset, so its next packet opens the half
+/// again. A reliable sender's packets are refused until it gives up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_receive_half_goes_on_with_a_sender_that_keeps_nothing() {
+    const STREAM: u64 = 0xC3B1;
+    let (a, b, seen) = pair(STREAM).await;
+    let at_b = b.peers.get(&a.node_id()).unwrap().session.clone();
+    publish(&a, b.node_id(), STREAM, false, b"before").await;
+    expect_delivered(&seen, &[b"before"], "an open stream").await;
+    at_b.latch_recv_failed(STREAM);
+    publish(&a, b.node_id(), STREAM, false, b"after").await;
+    let want: [&[u8]; 2] = [b"before", b"after"];
+    expect_delivered(&seen, &want, "what is new").await;
+    at_b.latch_recv_failed(STREAM);
+    publish(&a, b.node_id(), STREAM, true, b"reliable").await;
+    expect_delivered(&seen, &want, "nothing reliable").await;
+    assert!(at_b.is_recv_failed(STREAM));
+}
+
 /// PERF_AUDIT_2026_12_17 §1 — a sender waiting out a full window resumes on
 /// the grant, not on the retry timer.
 ///

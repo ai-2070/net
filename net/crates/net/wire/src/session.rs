@@ -374,8 +374,10 @@ pub struct NetSession {
     send_failed: parking_lot::Mutex<std::collections::HashMap<u64, Option<u64>>>,
     /// Stream ids whose RECEIVE half this side gave up on (WIRE-11): their
     /// non-feedback frames are refused. Cleared by the peer's
-    /// `StreamReset` — the fresh receive half the latch waits for.
-    recv_failed: parking_lot::Mutex<std::collections::HashSet<u64>>,
+    /// `StreamReset` — the fresh receive half the latch waits for — or by a
+    /// packet that shows that none will come ([`Self::refuses_packet`]). With
+    /// each, the first sequence past all that the half had accepted.
+    recv_failed: parking_lot::Mutex<std::collections::HashMap<u64, u64>>,
     fills: parking_lot::Mutex<Fills>,
     /// Acknowledgements owed to the peer for its resets.
     reset_acks: parking_lot::Mutex<Vec<StreamResetAck>>,
@@ -523,7 +525,7 @@ impl NetSession {
             peer_created_streams: AtomicUsize::new(0),
             receive_terminals: parking_lot::Mutex::new(Vec::new()),
             send_failed: parking_lot::Mutex::default(),
-            recv_failed: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            recv_failed: Default::default(),
             latched: AtomicUsize::new(0),
             stream_terminals: parking_lot::Mutex::new(Vec::new()),
             fills: parking_lot::Mutex::new(Fills {
@@ -827,9 +829,17 @@ impl NetSession {
     }
 
     /// Latch `stream_id`'s receive half abandoned (WIRE-11). `true` the
-    /// first time, which also queues the one terminal record.
+    /// first time, which also queues the one terminal record. Call it before
+    /// [`Self::reset_rx_stream`], which forgets how far the half had come.
     pub fn latch_recv_failed(&self, stream_id: u64) -> bool {
-        let new = self.recv_failed.lock().insert(stream_id);
+        let end = self.rx_end(stream_id);
+        let new = match self.recv_failed.lock().entry(stream_id) {
+            std::collections::hash_map::Entry::Vacant(half) => {
+                half.insert(end);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        };
         if new {
             self.latched.fetch_add(1, Ordering::AcqRel);
             self.stream_terminals
@@ -842,7 +852,7 @@ impl NetSession {
     /// The peer reset its send half: the fresh receive half the receive
     /// latch was waiting for. `true` when a latch was cleared.
     pub fn clear_recv_failed(&self, stream_id: u64) -> bool {
-        let cleared = self.recv_failed.lock().remove(&stream_id);
+        let cleared = self.recv_failed.lock().remove(&stream_id).is_some();
         if cleared {
             self.latched.fetch_sub(1, Ordering::AcqRel);
         }
@@ -859,7 +869,61 @@ impl NetSession {
     /// Whether `stream_id`'s receive half is latched abandoned.
     #[inline]
     pub fn is_recv_failed(&self, stream_id: u64) -> bool {
-        self.latched.load(Ordering::Acquire) != 0 && self.recv_failed.lock().contains(&stream_id)
+        self.latched.load(Ordering::Acquire) != 0
+            && self.recv_failed.lock().contains_key(&stream_id)
+    }
+
+    /// Whether `stream_id`'s receive half is latched abandoned and stays so with
+    /// this packet, which is then to be dropped.
+    ///
+    /// `unreliable` is for a packet that carries events of the application and
+    /// not the reliable flag. A sender that is reliable flags all of those, so
+    /// one that lies past everything the half had accepted, of which at least
+    /// one was reliable, says that the sender has closed the stream and opened it
+    /// again as fire-and-forget. It will not reset what it did not keep. The
+    /// reader has been told of the break, and nothing below is waited for: the
+    /// half goes on with this packet. A late one from before the break lies
+    /// below.
+    pub fn refuses_packet(&self, stream_id: u64, seq: u64, unreliable: bool) -> bool {
+        if self.latched.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        {
+            let mut failed = self.recv_failed.lock();
+            let Some(end) = failed.get(&stream_id) else {
+                return false;
+            };
+            if !unreliable || seq < *end || seq >= ReliableStream::SEQUENCE_END {
+                return true;
+            }
+            failed.remove(&stream_id);
+        }
+        self.latched.fetch_sub(1, Ordering::AcqRel);
+        self.receive_from(stream_id, seq);
+        false
+    }
+
+    /// The first sequence past all that `stream_id`'s receive half accepted,
+    /// open or closed.
+    pub fn rx_end(&self, stream_id: u64) -> u64 {
+        if let Some(state) = self.streams.get(&stream_id) {
+            return state.with_reliability(|r| r.rx_end());
+        }
+        let closed = self.closed_tx.lock();
+        closed.tails.get(&stream_id).map_or(0, |t| t.1.next_seq)
+    }
+
+    /// Nothing below `seq` is waited for any more, whether `stream_id` is open
+    /// or is opened by the packet with it.
+    pub fn receive_from(&self, stream_id: u64, seq: u64) {
+        if let Some(state) = self.streams.get(&stream_id) {
+            if state.with_reliability(|r| r.concede_rx_below(seq)) {
+                state.end_rx_lifetime_at(seq);
+                self.forget_held_below(&state, seq);
+            }
+        } else if let Some(tail) = self.closed_tx.lock().tails.get_mut(&stream_id) {
+            tail.1.next_seq = tail.1.next_seq.max(seq);
+        }
     }
 
     /// The first sequence `stream_id` may still send: where a receiver that
@@ -1026,7 +1090,12 @@ impl NetSession {
         }
         drop(state);
         if new {
-            self.clear_recv_failed(reset.stream_id);
+            // One from before the half failed, which a receiver that had
+            // forgotten the stream takes for new, does not say what is lost.
+            let failed = self.recv_failed.lock().get(&reset.stream_id).copied();
+            if failed.is_some_and(|end| end <= reset.resume_at) {
+                self.clear_recv_failed(reset.stream_id);
+            }
         }
         let ack = StreamResetAck {
             stream_id: reset.stream_id,
@@ -1734,13 +1803,7 @@ impl NetSession {
                 state.note_tx_bytes_sent(req.bytes);
                 None
             } else if !state.try_acquire_tx_credit(req.bytes)
-                && !((state.settle(mode.ack_frontier())
-                    // The peer has every packet that was kept. What it is not
-                    // known to have was not, and if that came last, nobody will
-                    // ask for it.
-                    || reliable
-                        && !mode.has_pending()
-                        && state.write_off_after_horizon(SystemClock::now()) > 0)
+                && !(state.write_off_lost(&**mode, reliable)
                     && state.try_acquire_tx_credit(req.bytes))
             {
                 if gated {
@@ -2985,7 +3048,7 @@ impl NetSession {
     /// they had reached the buffer yet.
     ///
     /// The local consumer is told as well, and the half stays latched until the
-    /// peer resets it ([`Self::latch_recv_failed`]).
+    /// peer resets it or shows that it will not ([`Self::refuses_packet`]).
     pub fn evict_idle_streams(
         &self,
         max_idle: Duration,
@@ -4157,6 +4220,13 @@ impl StreamState {
                     .tx_bytes_sent
                     .load(Ordering::Acquire)
                     .saturating_sub(c.carried_sent);
+                // Any of these that a reset or time wrote off are open again,
+                // as it is not known which: they are settled once the receiver
+                // has every sequence. No report counted in this before, so that
+                // only a write-off can have gone past what was carried.
+                if self.max_consumed_seen() > c.carried_sent {
+                    self.tx_unsettled.store(true, Ordering::Release);
+                }
                 self.tx_bytes_sent.store(own, Ordering::Release);
                 self.max_consumed_seen.store(0, Ordering::Release);
                 self.tx_written_off.store(0, Ordering::Release);
@@ -5063,11 +5133,33 @@ impl StreamState {
         self.write_off_after_horizon(now)
     }
 
+    /// A send was refused for want of credit: write off what is known to be
+    /// lost. Under the lock of `reliability`, as `mode` says. Returns whether
+    /// there was any.
+    fn write_off_lost(&self, mode: &dyn ReliabilityMode, reliable: bool) -> bool {
+        // Whoever holds it is applying a grant, and that comes first.
+        if let Some(mut continued) = self.continued.try_lock() {
+            if self.settle(mode.ack_frontier()) {
+                if let Some(continued) = continued.as_mut() {
+                    self.withhold(continued);
+                }
+                return true;
+            }
+        }
+        // The peer has every packet that was kept. What it is not known to have
+        // was not, and if that came last, nobody will ask for it.
+        reliable && !mode.has_pending() && self.write_off_after_horizon(SystemClock::now()) > 0
+    }
+
     /// See [`Self::reclaim_lost_fire_and_forget_credit`].
     fn write_off_after_horizon(&self, now: Instant) -> u64 {
         if self.opened_window == 0 {
             return 0;
         }
+        // As in `write_off_lost`.
+        let Some(mut continued) = self.continued.try_lock() else {
+            return 0;
+        };
         let Some(mut checkpoint) = self.tx_reclaim_checkpoint.try_lock() else {
             // Another caller holds the checkpoint: it is the winner.
             return 0;
@@ -5081,6 +5173,9 @@ impl StreamState {
         let lost = self.apply_consumed_total(checkpoint.sent.min(sent_now));
         if lost > 0 {
             self.tx_written_off.fetch_add(lost, Ordering::AcqRel);
+            if let Some(continued) = continued.as_mut() {
+                self.withhold(continued);
+            }
         }
         *checkpoint = ReclaimCheckpoint {
             sent: sent_now,
@@ -5115,11 +5210,21 @@ impl StreamState {
     /// The packet with `seq`, just taken, goes out without the reliable flag.
     /// Before the stream is reliable that need not be said.
     pub fn note_unkept(&self, seq: u64) {
-        if self.tx_promoted() {
+        // The first reliable send was cancelled, and its sequence is this one:
+        // the boundary is the next one that is taken for a reliable packet, and
+        // the peer will not ask for this one (see `promote_tx_at`).
+        let boundary = &self.tx_mode_boundary;
+        let next = seq.saturating_add(1);
+        if boundary
+            .compare_exchange(seq, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.tx_unsettled.store(true, Ordering::Release);
+        } else if self.tx_promoted() {
             let acknowledged = self.with_reliability(|r| r.ack_frontier());
             let mut unkept = self.unkept.lock();
             unkept.forget_below(acknowledged.unwrap_or(0));
-            unkept.add(seq, seq.saturating_add(1));
+            unkept.add(seq, next);
         }
     }
 
@@ -9554,6 +9659,149 @@ mod tests {
         assert!(next.flags().is_mode_boundary());
     }
 
+    /// The first reliable send was cancelled, and a control frame took its
+    /// sequence: the next reliable one is the first, and says so.
+    #[test]
+    fn a_control_frame_does_not_take_the_boundary() {
+        let (session, _) = admission_session(55, false, 1000);
+        session.next_tx_seq_charged(55, 100).commit();
+        drop(admit(&session, request(55, 1, 100, true)));
+        let control = session.next_tx_seq_charged(55, 100);
+        assert_eq!(control.seq(), 1);
+        control.commit();
+        let first = admit(&session, request(55, 1, 100, true));
+        assert_eq!(first.seq(), 2);
+        assert!(first.flags().is_mode_boundary());
+        // One that is cancelled gives it back.
+        drop(first);
+        drop(session.next_tx_seq_charged(55, 100));
+        let first = admit(&session, request(55, 1, 100, true));
+        assert_eq!(first.seq(), 2);
+        assert!(first.flags().is_mode_boundary());
+    }
+
+    /// Nor does a reset from before the failure open the half.
+    #[test]
+    fn an_old_reset_does_not_clear_a_later_failure() {
+        let (receiver, _) = admission_session(1, false, 1000);
+        for seq in [0, 1, 3] {
+            let stream = receiver.get_or_create_stream_for_packet(61, true, None);
+            assert!(stream.with_reliability(|r| r.on_receive(seq)));
+        }
+        receiver.evict_idle_streams(Duration::from_secs(3600), 0, "test");
+        let failed_after = |resume_at| {
+            receiver.apply_stream_reset(StreamReset {
+                stream_id: 61,
+                resume_at,
+            });
+            receiver.is_recv_failed(61)
+        };
+        assert!(failed_after(1));
+        assert!(!failed_after(4));
+    }
+
+    /// The same for a half that is still open, as after a group of fragments was
+    /// lost: it goes on with the packet, not at the start.
+    #[test]
+    fn a_failed_half_that_is_open_goes_on_with_the_packet() {
+        let (receiver, _) = admission_session(1, false, 1000);
+        let next_after = |seq, reliable| {
+            let stream = receiver.get_or_create_stream_for_packet(56, reliable, None);
+            stream.with_reliability(|r| {
+                assert!(r.on_receive(seq));
+                r.rx_ack_seq()
+            })
+        };
+        assert_eq!((next_after(0, true), next_after(2, true)), (1, 1));
+        receiver.latch_recv_failed(56);
+        receiver.reset_rx_stream(56);
+        assert!(receiver.refuses_packet(56, 2, true));
+        assert!(!receiver.refuses_packet(56, 5, true));
+        assert_eq!(next_after(5, false), 6);
+    }
+
+    /// A reliable stream with 10,000 bytes sent and reported is closed and opened
+    /// again, with a window of 30,000: what the receiver is, is not known yet.
+    fn reopened_after_10_000_bytes(id: u64) -> Arc<NetSession> {
+        let (sender, _) = admission_session(id, true, 30_000);
+        send_kept(&sender, id, 10_000);
+        grant(&sender, id, 10_000);
+        sender.close_stream(id);
+        sender.open_stream_full(id, true, 1, 30_000);
+        sender
+    }
+
+    fn send_kept(sender: &Arc<NetSession>, id: u64, bytes: u32) {
+        let mut ticket = admit(sender, request(id, 1, bytes, true));
+        let d = tx_descriptor(&ticket);
+        ticket.commit(bytes, || d);
+    }
+
+    /// The peer has everything, and counts `consumed` bytes.
+    fn grant(sender: &NetSession, id: u64, consumed: u64) {
+        let state = sender.try_stream(id).expect("open");
+        let next = state.current_tx_seq();
+        state.apply_grant(consumed, next);
+        state.with_reliability(|r| r.on_ack(next, next));
+    }
+
+    /// A reset wrote off what was lost since the stream was opened again. Then
+    /// the receiver turns out to have forgotten the stream, and the ledger starts
+    /// over. What was lost stays lost.
+    #[test]
+    fn a_new_receiver_does_not_undo_a_write_off() {
+        let sender = reopened_after_10_000_bytes(57);
+        send_kept(&sender, 57, 3_000); // lost
+        for acknowledged in [1, 2] {
+            // The second time it is known that nothing is on its way.
+            sender.begin_stream_reset(57);
+            let open = sender.try_stream(57).expect("open");
+            open.with_reliability(|r| r.on_ack(acknowledged, 2));
+            drop(open);
+            sender.on_stream_reset_ack(StreamResetAck {
+                stream_id: 57,
+                resume_at: 2,
+            });
+        }
+        send_kept(&sender, 57, 1_000);
+        grant(&sender, 57, 1_000);
+        let state = sender.try_stream(57).expect("open");
+        assert!(state.continued.lock().is_none());
+        assert_eq!(state.tx_credit_remaining(), 30_000);
+    }
+
+    /// While the receiver is not known, time opens no more of the window than a
+    /// reset does.
+    #[test]
+    fn a_late_write_off_keeps_to_the_bound_of_an_unknown_receiver() {
+        let sender = reopened_after_10_000_bytes(58);
+        sender.next_tx_seq_charged(58, 9_990).commit(); // lost
+        let _sent = (0..3)
+            .find_map(|_| {
+                let_a_horizon_pass(&sender.try_stream(58).expect("open"));
+                match sender.admit_tx(request(58, 1, 5_000, true)) {
+                    TxAdmission::Admitted(ticket) => Some(ticket),
+                    _ => None,
+                }
+            })
+            .expect("written off");
+        let left = sender.try_stream(58).expect("open").tx_credit_remaining();
+        assert!(left as usize + 5_000 <= crate::protocol::MAX_PACKET_SIZE);
+    }
+
+    /// The control frame in place of the first reliable packet was lost. Nobody
+    /// asks for it, and it is written off with the first grant for the rest.
+    #[test]
+    fn what_was_lost_before_a_moved_boundary_is_written_off() {
+        let (sender, _) = admission_session(59, false, 1_000);
+        drop(admit(&sender, request(59, 1, 100, true)));
+        sender.next_tx_seq_charged(59, 200).commit(); // lost
+        send_kept(&sender, 59, 100);
+        grant(&sender, 59, 100);
+        let state = sender.try_stream(59).expect("open");
+        assert_eq!(state.tx_credit_remaining(), 1_000);
+    }
+
     /// Both ends of one stream and what is on its way between them, for
     /// [`the_window_is_whole_once_all_is_settled`].
     struct Ledger {
@@ -9570,6 +9818,8 @@ mod tests {
         loose: bool,
         /// Bytes and flags of what was sent.
         sent: std::collections::HashMap<u64, (u32, PacketFlags)>,
+        /// Those of `sent` that are not the application's.
+        controls: std::collections::HashSet<u64>,
         tickets: Vec<(TxTicket, u32)>,
         packets: Vec<u64>,
         grants: Vec<(u64, u64)>,
@@ -9581,8 +9831,15 @@ mod tests {
         reset_acks: Vec<StreamResetAck>,
         random: u64,
         /// Whether the receiver evicts and closes its stream at any time, and
-        /// remembers it. Otherwise it forgets one that it closed.
+        /// remembers it.
         evicts: bool,
+        /// Whether it may have forgotten the stream when the sender opens it
+        /// again.
+        forgets: bool,
+        /// Whether its application closes it with a packet missing. What is
+        /// sent again of that is acknowledged and not counted, so that the
+        /// window stays smaller.
+        closes_early: bool,
         /// Whether either side ends anything but by closing.
         ends: bool,
         /// What the receiver's reader got.
@@ -9608,6 +9865,7 @@ mod tests {
                 changes: false,
                 loose: false,
                 sent: Default::default(),
+                controls: Default::default(),
                 tickets: vec![],
                 packets: vec![],
                 grants: vec![],
@@ -9618,6 +9876,8 @@ mod tests {
                 reset_acks: vec![],
                 random: seed,
                 evicts: false,
+                forgets: true,
+                closes_early: false,
                 ends: true,
                 delivered: vec![],
                 given_up: Default::default(),
@@ -9691,6 +9951,7 @@ mod tests {
             let debit = self.sender.next_tx_seq_charged(Self::ID, bytes);
             if sent {
                 self.sent.insert(debit.seq(), (bytes, PacketFlags::NONE));
+                self.controls.insert(debit.seq());
                 if !lost {
                     self.packets.push(debit.seq());
                 }
@@ -9705,7 +9966,8 @@ mod tests {
 
         /// What the dispatch path of the core does with a packet.
         fn dispatch(&mut self, seq: u64, bytes: u32, flags: PacketFlags, payload: usize) {
-            if self.receiver.is_recv_failed(Self::ID) {
+            let unreliable = !flags.is_reliable() && payload > 0 && !self.controls.contains(&seq);
+            if self.receiver.refuses_packet(Self::ID, seq, unreliable) {
                 return;
             }
             let boundary = flags.is_mode_boundary().then_some(seq);
@@ -9729,16 +9991,9 @@ mod tests {
             };
             let held = stream.reliable_mode() && seq >= ack;
             drop(stream);
-            for report in self.receiver.collect_gap_reports(false, 0) {
-                let nack = StreamNack {
-                    stream_id: report.stream_id,
-                    next_expected: report.nack.next_expected,
-                    missing_bitmap: report.nack.missing_bitmap,
-                };
-                if self.nacks.last() != Some(&nack) {
-                    self.nacks.push(nack);
-                }
-            }
+            // Behind what a boundary has just set free.
+            let held = held || self.receiver.holds_in_order(Self::ID);
+            self.ask();
             if accepted && held {
                 let mut frame = held_frame(payload);
                 frame.parsed.header.sequence = seq;
@@ -9749,6 +10004,20 @@ mod tests {
                 self.delivered.push(seq);
             }
             self.release();
+        }
+
+        /// For what the receiver misses, as a node does every 25 ms.
+        fn ask(&mut self) {
+            for report in self.receiver.collect_gap_reports(false, 0) {
+                let nack = StreamNack {
+                    stream_id: report.stream_id,
+                    next_expected: report.nack.next_expected,
+                    missing_bitmap: report.nack.missing_bitmap,
+                };
+                if self.nacks.last() != Some(&nack) {
+                    self.nacks.push(nack);
+                }
+            }
         }
 
         fn release(&mut self) {
@@ -9808,10 +10077,7 @@ mod tests {
             let gone = 0..stream.with_reliability(|r| r.rx_end());
             let gapped = stream.with_reliability(|r| r.rx_accepted_undelivered());
             drop(stream);
-            if gapped && !self.reliable {
-                return; // See `reopen`.
-            }
-            if self.below(3) == 0 {
+            if self.below(3) == 0 && (self.closes_early || !gapped) {
                 self.receiver.close_stream(Self::ID);
             } else {
                 self.receiver
@@ -9876,9 +10142,7 @@ mod tests {
             let reported = tail.max_consumed_seen - tail.written_off;
             self.loose |= reported <= crate::protocol::MAX_PACKET_SIZE as u64;
             if self.changes {
-                // A receive half that failed waits for a reset, which a sender
-                // that keeps nothing has no reason for.
-                self.reliable = self.below(2) == 0 || self.receiver.is_recv_failed(Self::ID);
+                self.reliable = self.below(2) == 0;
                 for nack in std::mem::take(&mut self.nacks) {
                     self.nack(nack); // Before it is open again.
                 }
@@ -9890,9 +10154,9 @@ mod tests {
                 let unacked = self.sender.unacked_resets.lock();
                 unacked.get(&Self::ID).map(|reset| reset.resume_at)
             };
-            let forgets = !self.evicts && self.below(2) == 0;
+            let forgets = self.forgets && self.below(2) == 0;
             if forgets && awaited.is_none_or(|at| at == next) {
-                self.receiver.close_stream(Self::ID);
+                self.evict();
                 *self.receiver.closed_tx.lock() = Default::default();
                 self.loose = false;
                 self.packets.clear();
@@ -9950,7 +10214,10 @@ mod tests {
                         }
                     }
                     _ => {
-                        if let Some(seq) = self.pick(|l| &mut l.fillers) {
+                        // The replay window lets no copy of one in.
+                        if !self.fillers.is_empty() {
+                            let at = self.below(self.fillers.len());
+                            let seq = self.fillers.swap_remove(at);
                             self.filler(seq);
                         }
                     }
@@ -10065,7 +10332,8 @@ mod tests {
                     self.arrive(seq);
                 }
                 self.wait_for_fills();
-                // The last one says it all.
+                self.nacks.clear();
+                self.ask();
                 if let Some(nack) = std::mem::take(&mut self.nacks).pop() {
                     self.nack(nack);
                 }
@@ -10103,6 +10371,7 @@ mod tests {
             ][seed as usize % 4];
             let mut ledger = Ledger::new(seed, reliable, marked, promotes);
             ledger.changes = seed % 3 == 0;
+            ledger.evicts = seed % 5 > 2;
             let when = |at: &str| format!("seed {seed}, {at}");
             for step in 0..ledger.below(200) {
                 ledger.step();
@@ -10118,6 +10387,9 @@ mod tests {
             assert!(ledger.admit_in_time(), "{}", when("it can send"));
             ledger.commit(0, false);
             ledger.drain();
+            if ledger.sender.is_send_failed(Ledger::ID) {
+                continue; // The receive half had failed, and refused it.
+            }
             let last = {
                 let stream = ledger.receiver.try_stream(Ledger::ID).expect("open");
                 let ack = stream.with_reliability(|r| r.rx_ack_seq());
@@ -10166,6 +10438,8 @@ mod tests {
             link.evicts = true;
             link.ends = seed % 5 > 0;
             link.changes = seed % 3 == 0;
+            link.forgets = seed % 7 > 4;
+            link.closes_early = true;
             for _ in 0..link.below(200) {
                 link.step();
             }
@@ -10314,6 +10588,52 @@ mod tests {
         assert!(send(false, 1_000) < 30_000, "it could be a late one");
         sender.streams.get_mut(&52).expect("open").tx_opened_at -= GRANT_QUARANTINE_WINDOW;
         assert_eq!(send(false, 1_000), 30_000);
+    }
+
+    /// An eviction threw away what the receiver had acknowledged, and the sender,
+    /// fire-and-forget by now, has nothing to reset. What it sends next opens
+    /// the half again. A late packet from before does not, nor a control frame.
+    #[test]
+    fn a_failed_half_goes_on_with_a_sender_that_keeps_nothing() {
+        let (sender, _) = admission_session(54, true, 1000);
+        let (receiver, _) = admission_session(1, false, 1000);
+        let send = |reliable| {
+            let mut ticket = admit(&sender, request(54, 1, 100, reliable));
+            let (seq, flags, d) = (ticket.seq(), ticket.flags(), tx_descriptor(&ticket));
+            ticket.commit(100, || d);
+            (seq, flags)
+        };
+        let arrives = |(seq, flags): (u64, PacketFlags)| {
+            if receiver.refuses_packet(54, seq, !flags.is_reliable()) {
+                return false;
+            }
+            let boundary = flags.is_mode_boundary().then_some(seq);
+            let stream =
+                receiver.get_or_create_stream_for_packet(54, flags.is_reliable(), boundary);
+            stream.with_reliability(|r| r.on_receive(seq))
+        };
+        assert!(arrives(send(true)));
+        sender
+            .try_stream(54)
+            .expect("open")
+            .with_reliability(|r| r.on_ack(1, 1));
+        sender.close_stream(54);
+        sender.open_stream_with(54, false, 1);
+        let late = send(false);
+        assert!(arrives(send(false)));
+        receiver.evict_idle_streams(Duration::from_secs(3600), 0, "test");
+        assert!(receiver.is_recv_failed(54));
+        let told = [(54, StreamTerminalCause::ReceiveAbandoned)];
+        assert_eq!(receiver.take_stream_terminals(), told);
+        assert!(!arrives(late));
+        assert!(
+            receiver.refuses_packet(54, 3, false),
+            "a reliable or control one"
+        );
+        assert!(arrives(send(false)));
+        assert!(!receiver.is_recv_failed(54));
+        let stream = receiver.try_stream(54).expect("open");
+        assert!(!stream.with_reliability(|r| r.rx_accepted_undelivered()));
     }
 
     /// The runs of what was not kept, against a plain set.

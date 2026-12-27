@@ -56,6 +56,7 @@ use net_wire::cap_part::{
     Emitted, NotHeld, Now as PartsNow, Part, PartEmitter, RepairMessage, SentMark,
 };
 use net_wire::channel::membership::{self, AckReason, MembershipMsg};
+use net_wire::reliability::ReliableStream;
 use net_wire::route_codec::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use net_wire::stream_window::{
     StreamWindow, SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_RESET_ACK,
@@ -807,7 +808,8 @@ pub struct LeafNode {
     /// a delayed tail being acknowledged into a group whose head
     /// was just reaped. A peer RESET **clears** it — that is the
     /// peer's send half restarting, which is exactly the case a
-    /// new receive cursor is correct for.
+    /// new receive cursor is correct for. So does a new packet of a
+    /// sender that is fire-and-forget by now and never resets.
     recv_failed: PeerSet<(u64, u64)>,
     /// The org-scoped streaming **caller** half: one sans-IO state
     /// machine per shape, its frames pumped onto the event plane
@@ -4018,8 +4020,25 @@ impl LeafNode {
         if !crate::session::is_stream_control(subprotocol_id)
             && self.recv_failed.contains(&(incarnation, opened.stream_id))
         {
-            self.counters.drop_for(DropReason::StreamFailed);
-            return;
+            // Unless its sender is fire-and-forget by now, and so has no
+            // such loop. See `NetSession::refuses_packet`: this is the same
+            // for a leaf, whose wire half stays open and says how far it came.
+            let (stream_id, seq) = (opened.stream_id, opened.sequence);
+            let goes_on = !opened.reliable
+                && subprotocol_id == SUBPROTOCOL_EVENT_PLANE
+                && !opened.events.is_empty()
+                && (session.wire().rx_end(stream_id)..ReliableStream::SEQUENCE_END).contains(&seq);
+            if !goes_on {
+                self.counters.drop_for(DropReason::StreamFailed);
+                return;
+            }
+            session.wire().receive_from(stream_id, seq);
+            self.recv_failed.remove(&(incarnation, stream_id));
+            let mut stream = RxStream::new(Reliability::FireAndForget);
+            stream.resume_at(seq, &self.counters);
+            self.rx_streams.insert((incarnation, stream_id), stream);
+            self.reassembler
+                .retire_stream(incarnation, stream_id, seq, &self.counters);
         }
 
         // **Admission before acknowledgement.** A fragment the
@@ -7963,6 +7982,43 @@ mod tests {
         assert_eq!(drained(&mut node), (vec![], failed));
         node.on_datagram(ANCHOR, send(b"on"), clock::now());
         assert_eq!(drained(&mut node), (vec![b"on".to_vec()], vec![]));
+    }
+
+    /// The receive half of a stream ended, and its sender has opened it again as
+    /// fire-and-forget: it has nothing to reset. Its next message is delivered,
+    /// but none that was sent before the half ended.
+    #[test]
+    fn a_failed_stream_goes_on_with_a_sender_that_keeps_nothing() {
+        const STREAM: u64 = crate::stream::LEAF_STREAM_DISCRIMINATOR | 29;
+        let (mut node, anchor) = connected();
+        node.drain_events();
+        let send = |reliable, payload: &[u8]| {
+            anchor_packet(
+                &anchor,
+                STREAM,
+                SUBPROTOCOL_EVENT_PLANE,
+                29,
+                reliable,
+                payload,
+            )
+        };
+        let _lost = send(true, b"lost");
+        let late = send(false, b"late");
+        for _ in 0..=crate::stream::MAX_REORDER_HELD {
+            node.on_datagram(ANCHOR, send(true, b"held"), clock::now());
+        }
+        let ended = vec![(STREAM, StreamFailure::ReorderOverflow)];
+        assert_eq!(drained(&mut node), (vec![], ended));
+        for refused in [late, send(true, b"reliable")] {
+            node.on_datagram(ANCHOR, refused, clock::now());
+        }
+        assert_eq!(drained(&mut node), (vec![], vec![]));
+        let _lost = send(false, b"lost");
+        for payload in [b"new", b"and"] {
+            node.on_datagram(ANCHOR, send(false, payload), clock::now());
+        }
+        let new = vec![b"new".to_vec(), b"and".to_vec()];
+        assert_eq!(drained(&mut node), (new, vec![]));
     }
 
     /// What `net_wire::reliability::StreamMode` promises of a receive half,
