@@ -217,6 +217,12 @@ impl ReplicaCohort {
         self.fences.get(&replica).and_then(|f| f.held(island))
     }
 
+    /// One replica restarts, and has abstained: it knows of nothing.
+    #[cfg(test)]
+    pub(crate) fn restart(&mut self, replica: NodeId) {
+        self.fences.insert(replica, FenceLedger::new());
+    }
+
     /// Advance one replica's fence for `island` to `epoch`, holding no
     /// proposal. Test-only.
     #[cfg(test)]
@@ -628,19 +634,17 @@ pub async fn commit_active(
 /// re-acked. Returns whether a strict majority of `set` acked within this
 /// round.
 ///
-/// This is the execution fence of the plan's *Renewal is execution
-/// fencing*: an owner that can no longer reach a majority gets `false` at
-/// its next renewal and stops its step, while every replica that acked its
-/// last good renewal keeps refusing a successor until [`ACTIVE_LEASE`]
-/// after that ack. A replica that still holds the proposal renews it
-/// without re-proving authority; one that does not must be shown the
-/// original authority again.
+/// For an owner that stops its work on the first `false`.
+/// [`ExclusiveIsland`](super::ExclusiveIsland) and the workflow layer's
+/// `ClaimGuard` ask again instead, for as long as the replicas that acked
+/// the last good renewal are sure to hold the island for them
+/// ([`renewal`](super::renewal)). A replica that still holds the proposal
+/// renews it without re-proving authority; one that does not must be shown
+/// the original authority again.
 ///
 /// A renewal short of a majority withdraws the ballot from the replicas
 /// that acked it: the owner stops on `false`, so those partial leases
 /// would otherwise block a successor for a lease on behalf of nobody.
-///
-/// [`ACTIVE_LEASE`]: super::quorum::ACTIVE_LEASE
 pub async fn renew_through_quorum(
     quorum: &dyn QuorumTransport,
     set: &ReplicaSet,

@@ -42,9 +42,9 @@ pub use shard::{
 };
 pub use state::{StatusCounts, WorkflowState};
 pub use step::{
-    acquire_step, Acquired, ActiveClaim, CapabilityRequirement, ClaimGuard, ClaimPipeline,
-    ClaimResult, ClaimedStep, GangClaimContext, GangClaimPipeline, Reachability, SharedCohort,
-    StepError, StepKind, START_CONFIRM_TIMEOUT,
+    acquire_step, Acquired, ActiveClaim, CapabilityRequirement, ClaimGuard, ClaimHold,
+    ClaimPipeline, ClaimResult, ClaimedStep, GangClaimContext, GangClaimPipeline, Reachability,
+    SharedCohort, StepError, StepKind, START_CONFIRM_TIMEOUT,
 };
 pub use trigger::{Action, Trigger, TriggerEngine, TriggerWorld};
 pub use types::{TaskId, TaskState, TaskStatus};
