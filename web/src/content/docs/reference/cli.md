@@ -69,7 +69,7 @@ allow only that port. The tunnel is not designed to traverse proxies.
 | `channel issue-grant` | Offline: the channel root delegates publish/subscribe on one channel to the enrolling node (`up --channel-grant`). |
 | `channel invite / join` | Standalone channel links for a device already on the mesh (one active credential per channel; a rejoin takes a fresh link). |
 | `channel serve / status / publish / leave` | Gate a channel on the running node; credential state, subscribe ACK and publish readiness; one publish through the node's own gate; leave the channel relation. |
-| `wrap --joined <dir>` / `mcp serve --joined <dir>` | Run a provider or consumer as the enrolled device. `up` must be stopped. An explicit `--node-addr/--node-pubkey/--node-id` names the peer. |
+| `wrap --joined <dir>` / `mcp serve --joined <dir>` | Run a provider or consumer as the enrolled device. `up` must be stopped. An explicit `--node-addr/--node-pubkey/--node-id` names the peer. A device that belongs to an organization connects to its members only; `--partner-org <ORG_HEX>` (repeatable) adds a partner's, `--accept-non-members` lifts that. |
 
 Every root stays offline:
 - `subnet issue-issuer` and `channel issue-grant` delegate bounded issuance

@@ -238,7 +238,7 @@ net-mesh down                                     # drain + stop, and verify
 
 ### Enrolled consumers (`--joined`)
 
-`wrap --joined <state-dir>` and `mcp serve --joined <state-dir>` run as the enrolled device: they load the device identity, mesh PSK and enrolled contact from the join. They **refuse while `up` owns the join** (stop it first) and **refuse `--psk-hex`** (the PSK comes from the join); `--inspect-target` is not available with `--joined`. An explicit `--node-addr`/`--node-pubkey`/`--node-id` names the peer; without them the enrolled contact is used.
+`wrap --joined <state-dir>` and `mcp serve --joined <state-dir>` run as the enrolled device: they load the device identity, mesh PSK and enrolled contact from the join. They **refuse while `up` owns the join** (stop it first) and **refuse `--psk-hex`** (the PSK comes from the join); `--membership` is refused too (the device shows its own) and `--inspect-target` is not available with `--joined`. A device that belongs to an organization connects to its members only; `--partner-org <ORG_HEX>` and `--accept-non-members` work as on `up`. An explicit `--node-addr`/`--node-pubkey`/`--node-id` names the peer; without them the enrolled contact is used.
 
 ### Blind relay (`relay serve`)
 

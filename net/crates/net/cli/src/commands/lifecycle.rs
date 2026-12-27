@@ -1544,14 +1544,10 @@ pub struct UpArgs {
 
 impl UpArgs {
     fn session_membership(&self) -> Result<SessionMembership, CliError> {
-        if self.accept_non_members || self.enroll {
-            return Ok(SessionMembership::Anyone);
-        }
-        let partners = self.partner_orgs.iter();
-        let partners = partners.map(|org| super::enrollment::parse_org_id(org));
-        Ok(SessionMembership::Members {
-            partners: partners.collect::<Result<_, _>>().map_err(invalid_args)?,
-        })
+        super::joined::session_membership(
+            &self.partner_orgs,
+            self.accept_non_members || self.enroll,
+        )
     }
 }
 

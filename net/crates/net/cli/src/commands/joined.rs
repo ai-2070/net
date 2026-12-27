@@ -21,6 +21,7 @@ use std::time::Duration;
 use net::adapter::net::behavior::enrollment_storage::StorageError;
 use net_sdk::enrollment::bundle::MeshContact;
 use net_sdk::enrollment::device::{DeviceJoin, DeviceJoinError};
+use net_sdk::mesh::SessionMembership;
 
 use crate::error::{connection_failure, generic, invalid_args, CliError};
 
@@ -32,6 +33,49 @@ pub(crate) struct JoinedGuard {
     _join: DeviceJoin,
 }
 
+/// Whom an enrolled device accepts, and is accepted by, once it belongs to an
+/// organization. The same flags as `up` has.
+#[derive(clap::Args, Debug, Default)]
+pub struct JoinedPolicyArgs {
+    /// Another organization whose members this device may connect to; repeat
+    /// for several. A device that belongs to an organization connects to
+    /// current members of that organization only. The partner's nodes list
+    /// this device's organization in the same way.
+    #[arg(
+        long = "partner-org",
+        value_name = "ORG_HEX",
+        requires = "joined",
+        conflicts_with = "accept_non_members"
+    )]
+    pub partner_orgs: Vec<String>,
+
+    /// Connect to anyone who has the mesh key, although this device belongs to
+    /// an organization.
+    #[arg(long, requires = "joined")]
+    pub accept_non_members: bool,
+}
+
+impl JoinedPolicyArgs {
+    pub(crate) fn session_membership(&self) -> Result<SessionMembership, CliError> {
+        session_membership(&self.partner_orgs, self.accept_non_members)
+    }
+}
+
+/// The policy that `--partner-org` and `--accept-non-members` ask for.
+pub(crate) fn session_membership(
+    partner_orgs: &[String],
+    accept_non_members: bool,
+) -> Result<SessionMembership, CliError> {
+    if accept_non_members {
+        return Ok(SessionMembership::Anyone);
+    }
+    let partners = partner_orgs.iter();
+    let partners = partners.map(|org| super::enrollment::parse_org_id(org));
+    Ok(SessionMembership::Members {
+        partners: partners.collect::<Result<_, _>>().map_err(invalid_args)?,
+    })
+}
+
 /// Validate the peer flags next to `--joined`: the PSK always comes from
 /// the join (`--psk-hex` is refused), and a peer is either the enrolled
 /// contact (no peer flags) or named completely. Returns the named peer.
@@ -41,6 +85,11 @@ pub(crate) fn peer_override(
     if args.psk_hex.is_some() {
         return Err(invalid_args(
             "--joined supplies the PSK from the join; drop --psk-hex",
+        ));
+    }
+    if args.membership.is_some() {
+        return Err(invalid_args(
+            "--joined shows the membership the device itself has; drop --membership",
         ));
     }
     if args.inspect_target {
@@ -78,6 +127,7 @@ pub(crate) async fn attach(
     state_root: &Path,
     bind: &str,
     peer: Option<MeshContact>,
+    accepts: SessionMembership,
 ) -> Result<(net_sdk::Mesh, &'static str, JoinedGuard), CliError> {
     let join_dir = state_root.join(super::enrollment::JOIN_SUBDIR);
     if !join_dir.exists() {
@@ -115,6 +165,7 @@ pub(crate) async fn attach(
         .identity(join.identity().clone())
         // Reachable by peers that learn of it through the hub.
         .announce_noise_key(true)
+        .session_membership(accepts)
         .build()
         .await
         .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;

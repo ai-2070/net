@@ -351,6 +351,34 @@ fn a_device_joins_an_org_only_with_the_operators_root_signed_approval() {
     assert_attached(&node.ready, &org);
     assert_eq!(agent.json(&["node", "status"])["org"], org.as_str());
     drop(node);
+
+    // `--joined` runs as the same member: it reaches the node it enrolled
+    // with, and a device outside the org only when it is told to.
+    let bystander = Fx::new();
+    bystander.join(&token_of(&operator.json(&["invite", "create"])));
+    let other = bystander.up(&[]);
+    let serve = |extra: &[&str]| {
+        let mut child = agent.base();
+        child.args(["mcp", "serve", "--joined"]).arg(agent.state());
+        let out = child.args(extra).stdin(Stdio::null()).output().unwrap();
+        (out.status.success(), stderr_of(&out))
+    };
+    let (ok, said) = serve(&[]);
+    assert!(ok, "{said}");
+    let node_id = other.ready["node_id"].to_string();
+    let node_id = node_id.trim_matches('"');
+    let peer = [
+        "--node-addr",
+        other.ready["bind"].as_str().unwrap(),
+        "--node-pubkey",
+        other.ready["public_key"].as_str().unwrap(),
+        "--node-id",
+        node_id,
+    ];
+    let (ok, said) = serve(&peer);
+    assert!(!ok && said.contains("no organization membership"), "{said}");
+    let (ok, said) = serve(&[&peer[..], &["--accept-non-members"]].concat());
+    assert!(ok, "{said}");
 }
 
 #[test]
