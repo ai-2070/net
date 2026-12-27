@@ -57,6 +57,15 @@ use window::{in_runs, speaks_of_sent, Numbered, Window};
 ///   or held behind a missing one. What is missing is asked for and waited for,
 ///   and nothing else is: its sender keeps it until it is acknowledged or given
 ///   up on. What does not fit is not accepted, and so sent again.
+/// - **Without the reliable flag on a reliable half.** It stays reliable if the
+///   sender closes the stream and opens it again as fire-and-forget, and control
+///   frames may ride on it. Such a packet is held in order like the others, but
+///   nobody kept it: asked for one that is lost, its sender answers with an
+///   empty packet of that sequence
+///   ([`NetSession::answer_nack`](crate::session::NetSession::answer_nack)),
+///   and the half goes on. A loss costs a round trip, and the reader is not
+///   told, as of any fire-and-forget loss. Only the sender knows what it kept, so
+///   a missing reliable packet is never given up on for this.
 /// - **A reset** (`StreamReset`) gives up on what is below the sequence it
 ///   names. That is not waited for any more, and what was held of it is dropped,
 ///   acknowledged or not, and the reader told. Everything from there on is

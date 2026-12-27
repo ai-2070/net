@@ -7968,7 +7968,8 @@ mod tests {
     /// What `net_wire::reliability::StreamMode` promises of a receive half,
     /// held against the whole inbound path: messages of one or more packets,
     /// lost, sent again and arriving in any order, on a stream that becomes
-    /// reliable, whose sender gives up and goes on, and closes and opens it.
+    /// reliable, whose sender gives up and goes on, and closes it and opens it in
+    /// either mode. The peer answers the NACKs as `NetSession::answer_nack` does.
     #[test]
     fn what_is_sent_reaches_the_consumer_once_and_in_order() {
         const STREAM: u64 = crate::stream::LEAF_STREAM_DISCRIMINATOR | 28;
@@ -8088,7 +8089,10 @@ mod tests {
                     }
                     11 if !reliable && below(4) == 0 => (reliable, boundary) = (true, true),
                     // Closed and opened again with nothing outstanding.
-                    11 if owed.is_empty() => boundary = reliable,
+                    11 if owed.is_empty() => {
+                        reliable = below(2) == 0;
+                        boundary = reliable;
+                    }
                     _ => {}
                 }
                 if step + 2 == steps + 200 || last {
@@ -8108,6 +8112,27 @@ mod tests {
                     for seq in packets.drain(..) {
                         let packet = build(&anchor, seq, &pieces[seq as usize]);
                         node.on_datagram(ANCHOR, packet, clock::now());
+                    }
+                }
+                if last || below(6) == 0 {
+                    // A NACK names 65 at most.
+                    for _ in 0..=pieces.len() / 65 {
+                        let session = node.sessions.get(ANCHOR).expect("session");
+                        let Some(nack) = session.gap_nacks().pop() else {
+                            break;
+                        };
+                        let behind = (0..64).filter(|bit| nack.missing_bitmap >> bit & 1 > 0);
+                        let named = behind.map(|bit| nack.next_expected + 1 + bit);
+                        for seq in std::iter::once(nack.next_expected).chain(named) {
+                            if pieces[seq as usize].flags.is_reliable() {
+                                assert!(!last, "seed {seed}: {seq} has arrived");
+                                continue;
+                            }
+                            let mut builder = anchor.thread_local_pool().get();
+                            let filler = builder.build(STREAM, seq, &[], PacketFlags::NONE);
+                            drop(builder);
+                            node.on_datagram(ANCHOR, filler, clock::now());
+                        }
                     }
                 }
                 let (data, failed) = drained(&mut node);

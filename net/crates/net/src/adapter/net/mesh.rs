@@ -38095,19 +38095,7 @@ impl MeshNode {
                         continue;
                     }
                 };
-                // Don't resurrect a recently-closed stream's send state.
-                if session.is_grant_quarantined(sn.stream_id) {
-                    continue;
-                }
-                let Some(state) = session.try_stream(sn.stream_id) else {
-                    continue;
-                };
-                let nack = super::protocol::NackPayload {
-                    next_expected: sn.next_expected,
-                    missing_bitmap: sn.missing_bitmap,
-                };
-                let descriptors = state.with_reliability(|r| r.on_nack(&nack));
-                drop(state);
+                let descriptors = session.answer_nack(&sn);
                 resend_from_dispatch(session, descriptors, &parsed, from_node, ctx);
             }
             return;

@@ -278,6 +278,52 @@ fn reliable_stream(a: &MeshNode, b: &MeshNode, stream_id: u64, window: u32) -> S
     .expect("open_stream")
 }
 
+/// What the docs of [`MeshNode::open_stream`] say to do to change a stream's
+/// config: close it and open it again. The receiver still has it as reliable,
+/// and asks for every packet; one that was sent fire-and-forget nobody kept.
+/// It used to wait for that one for good, with all that followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loss_does_not_stop_a_stream_reopened_as_fire_and_forget() {
+    const STREAM: u64 = 0xC3B0;
+    let (a, b, seen) = pair(STREAM).await;
+    let send = async |stream: &Stream, body: &'static [u8]| {
+        a.send_on_stream(stream, &[Bytes::from_static(body)])
+            .await
+            .expect("send");
+    };
+    let stream = reliable_stream(&a, &b, STREAM, DEFAULT_STREAM_WINDOW_BYTES);
+    send(&stream, b"reliable").await;
+    let session = a.peers.get(&b.node_id()).unwrap().session.clone();
+    while session
+        .try_stream(STREAM)
+        .is_some_and(|s| s.with_reliability(|r| r.has_outstanding()))
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    a.close_stream(b.node_id(), STREAM);
+    let stream = a
+        .open_stream(b.node_id(), STREAM, StreamConfig::new())
+        .expect("open again");
+    lose_once(&a, STREAM, &[2]);
+    for body in [b"one", b"two", b"six"] {
+        send(&stream, body).await;
+    }
+    expect_delivered(
+        &seen,
+        &[b"reliable", b"one", b"six"],
+        "all but the lost one",
+    )
+    .await;
+    // And with the stream closed there is still an answer.
+    lose_once(&a, STREAM, &[4]);
+    for body in [b"4th", b"5th"] {
+        send(&stream, body).await;
+    }
+    a.close_stream(b.node_id(), STREAM);
+    let want: [&[u8]; 4] = [b"reliable", b"one", b"six", b"5th"];
+    expect_delivered(&seen, &want, "what followed the last loss").await;
+}
+
 /// PERF_AUDIT_2026_12_17 §1 — a sender waiting out a full window resumes on
 /// the grant, not on the retry timer.
 ///
