@@ -1,0 +1,181 @@
+.claude/skills/net-event-bus/bindings/c.md
+  s_5647c68b3f7b3a::t_ed9780754c6064 22,133
+.claude/skills/net-event-bus/bindings/go.md
+  s_5647c68b3f7b3a::t_d7b2241e5573db 97
+.claude/skills/net-event-bus/cli.md
+  s_5647c68b3f7b3a::t_9e28545efedfb2 220,265
+.claude/skills/net-event-bus/examples/net_org_streaming.c
+  s_5647c68b3f7b3a::t_d204017188b179 115-127,246,255-256,310-312
+.claude/skills/net-event-bus/org.md
+  s_5647c68b3f7b3a::t_f1d00dfadd53e0 104,511,517
+.github/workflows/ci.yml
+  s_5647c68b3f7b3a::t_bfba0586e2133b 1485
+go/cmd/org-matrix-peer/main.go
+  s_5647c68b3f7b3a::t_c343e7588fda13 329-335,601-603,751-762
+go/org.go
+  s_5647c68b3f7b3a::t_3784660c18d92a 131-133,254-255,1817-1853
+go/org_streaming_opening_vectors_test.go
+  s_5647c68b3f7b3a::t_47da3e0b5149bc 602
+go/org_test.go
+  s_5647c68b3f7b3a::t_2e784a746abf1d 400-401,815-827
+go/subnet_live_test.go
+  s_5647c68b3f7b3a::t_b822d99a282771 203-204
+net/crates/net/.config/nextest.toml
+  s_5647c68b3f7b3a::t_c8d048d7345c28 118
+net/crates/net/bindings/go/net-ffi/exports.baseline
+  s_5647c68b3f7b3a::t_76966ff8c3d0fe 31,481
+net/crates/net/bindings/go/net-ffi/exports.shipped.baseline
+  s_5647c68b3f7b3a::t_88f14a22695b88 26,468
+net/crates/net/bindings/go/org-ffi/src/lib.rs
+  s_5647c68b3f7b3a::t_0615d16e5516dd 82-83,217-218,2098-2142
+net/crates/net/bindings/go/org-ffi/tests/subnet_live_c_abi.rs
+  s_5647c68b3f7b3a::t_fa951eaf101ce4 81-86,307-320
+net/crates/net/bindings/node/org.ts
+  s_5647c68b3f7b3a::t_cb605ae0c49c84 48,76
+net/crates/net/bindings/node/src/org.rs
+  s_5647c68b3f7b3a::t_89e416ec4af6d2 451-473
+net/crates/net/bindings/node/test/org_binding.test.ts
+  s_5647c68b3f7b3a::t_0d0588209e1846 19,187-190
+net/crates/net/bindings/node/test/org_live.test.ts
+  s_5647c68b3f7b3a::t_401ada1edac104 49,146-148,884-885
+net/crates/net/bindings/node/test/subnet_live.test.ts
+  s_5647c68b3f7b3a::t_6c5ffe1dfd1285 38,223-224
+net/crates/net/bindings/python/python/net/__init__.py
+  s_5647c68b3f7b3a::t_40878b4d6a5eae 1025,1050
+net/crates/net/bindings/python/python/net/_net.pyi
+  s_5647c68b3f7b3a::t_2bc09821758166 6264-6272
+net/crates/net/bindings/python/src/lib.rs
+  s_5647c68b3f7b3a::t_82b39418d2bb2c 4987
+net/crates/net/bindings/python/src/org_serve.rs
+  s_5647c68b3f7b3a::t_fc73b9f36e5f70 281-304
+net/crates/net/bindings/python/tests/test_org_binding.py
+  s_5647c68b3f7b3a::t_429781dbfe0490 134-137
+net/crates/net/bindings/python/tests/test_org_live.py
+  s_5647c68b3f7b3a::t_89059166879699 278-285
+net/crates/net/bindings/python/tests/test_subnet_live.py
+  s_5647c68b3f7b3a::t_8342219d652828 216-218
+net/crates/net/cli/src/commands/aggregator.rs
+  s_5647c68b3f7b3a::t_87a4448b7ffba7 76-80
+net/crates/net/cli/src/commands/joined.rs
+  s_5647c68b3f7b3a::t_d86352a59c8fcf 121-134
+net/crates/net/cli/src/commands/lifecycle.rs
+  s_5647c68b3f7b3a::t_5633aedeea4680 53,1529-1555,3434,3598,3646-3647,3690-3691
+net/crates/net/cli/src/commands/org.rs
+  s_5647c68b3f7b3a::t_4c759a545d711f 1492-1515
+net/crates/net/cli/src/commands/subnet.rs
+  s_5647c68b3f7b3a::t_9d2fca68b3bed5 554
+net/crates/net/cli/src/config.rs
+  s_5647c68b3f7b3a::t_207df2a7ae3ffa 76-81
+net/crates/net/cli/src/context.rs
+  s_5647c68b3f7b3a::t_da96ad2a5bb485 52-53,328-336,344-347,422,462-464
+net/crates/net/cli/tests/cross_org_protected_workflow.rs
+  s_5647c68b3f7b3a::t_9d2550202bf222 12,110-112,118,125
+net/crates/net/cli/tests/org_attach.rs
+  s_5647c68b3f7b3a::t_e88dc658cac849 1-88
+net/crates/net/docs/ORGANIZATIONS.md
+  s_5647c68b3f7b3a::t_125bc8b635df30 45-88,361
+net/crates/net/examples/c/org_call.c
+  s_5647c68b3f7b3a::t_bbb7bd863725b3 212-216
+net/crates/net/include/net_org.h
+  s_5647c68b3f7b3a::t_088c10d4d0d50a 125,127,567-578
+net/crates/net/sdk-py/examples/org_streaming_consumer.py
+  s_5647c68b3f7b3a::t_4a7472d4e6c401 153-160
+net/crates/net/sdk-py/src/net_sdk/__init__.py
+  s_5647c68b3f7b3a::t_db5070a8202559 395,422
+net/crates/net/sdk-py/src/net_sdk/org/__init__.py
+  s_5647c68b3f7b3a::t_a5ad197f04d23b 45,64,323-333,560
+net/crates/net/sdk-ts/src/index.ts
+  s_5647c68b3f7b3a::t_1e91f35fef3485 596
+net/crates/net/sdk-ts/src/org/index.ts
+  s_5647c68b3f7b3a::t_737ff591db2713 71,339-365
+net/crates/net/sdk-ts/test/org_consumer/org_streaming_consumer.ts
+  s_5647c68b3f7b3a::t_c0af476790c7a9 45,346-348
+net/crates/net/sdk/examples/agent_swarm/main.rs
+  s_5647c68b3f7b3a::t_33fdb0c1b89cc1 22-25,27-28,49,284-289,291-312,315-316
+net/crates/net/sdk/examples/agent_swarm/swarm.rs
+  s_5647c68b3f7b3a::t_c023fdd2279c2f 19,24,64-65,181-190,242-244,673,679-706,714,750-753,777-781,833-839,849-867,877-880,882-896,923,938,941,943-944,948
+net/crates/net/sdk/examples/gpu_federation/federation.rs
+  s_5647c68b3f7b3a::t_b89389dc9f8f60 31,36,541-542,665,697-699,2127,2129-2130,2132-2133
+net/crates/net/sdk/examples/org_matrix_peer.rs
+  s_5647c68b3f7b3a::t_db89ed1a4f82ff 26-27,179-187,210-212,299
+net/crates/net/sdk/src/error.rs
+  s_5647c68b3f7b3a::t_9f23fdd01748dd 54-60,245
+net/crates/net/sdk/src/mesh.rs
+  s_5647c68b3f7b3a::t_6d2890c09329d4 56,283,326,680-689,801,1064-1079
+net/crates/net/sdk/src/org/tests_live.rs
+  s_5647c68b3f7b3a::t_4307d9c5c82e13 236-237,281-283,550-551,1977-1979,2072-2075,2453-2455,2494-2496
+net/crates/net/sdk/tests/agent_swarm.rs
+  s_5647c68b3f7b3a::t_6bfec4c394fb51 25,56-57,152,154-155,157
+net/crates/net/sdk/tests/enrollment_org.rs
+  s_5647c68b3f7b3a::t_d62de4eace04cf 675-676,827-830
+net/crates/net/sdk/tests/org_exact_sensing.rs
+  s_5647c68b3f7b3a::t_c709d2b9aa7ee3 196-197
+net/crates/net/sdk/tests/org_streaming.rs
+  s_5647c68b3f7b3a::t_8072bdef55e9c9 178-179
+net/crates/net/sdk/tests/sensing_consumer.rs
+  s_5647c68b3f7b3a::t_e8feef6bef5365 3384
+net/crates/net/src/adapter/net/handshake_payload.rs
+  s_5647c68b3f7b3a::t_3914d15a37fa78 27-31,34,48-52,66,74-76,94,361-492,509-561
+net/crates/net/src/adapter/net/mesh.rs
+  s_5647c68b3f7b3a::t_e755f54ac01839 1329,1340,1866,1889,1980,1982-1983,2000,2049-2131,4043-4046,4913-4915,5121,5405-5410,5909,5927-5955,14141-14171,16817,18654-18661,18663,18790,19091,27617,27675,30673,30693,30764,30789,30891,30897,30901-30911,30914,30922,30946,30995,31002-31132,32050,32093,34167-34170,37017-37018,37030,37107-37129,37143-37158,37177,37184-37211,37234,37241,37631,37639-37648,37955,38359-38367,41056,41779-41781,61270,61315-61320,61402-61403,61408,61418,61497,61505,61537,61683,61690,61726,62392,62404,62406,62428-62430,62433-62434,62472,62537,62633,62671,62695,62788,62896,62901,62928-62933,62935,62945,62968,69146,69150,70313,70808
+net/crates/net/src/adapter/net/mod.rs
+  s_5647c68b3f7b3a::t_968a3f52f47483 63,303
+net/crates/net/src/adapter/net/session_membership.rs
+  s_5647c68b3f7b3a::t_098567b1109837 1-265
+net/crates/net/src/bus.rs
+  s_5647c68b3f7b3a::t_4715528d9a578e 50
+net/crates/net/src/error.rs
+  s_5647c68b3f7b3a::t_abc59f7838e4a1 55-60
+net/crates/net/tests/c_abi/SURFACE.md
+  s_5647c68b3f7b3a::t_fb25b79460d91a 20,654
+net/crates/net/tests/capability_org_parts.rs
+  s_5647c68b3f7b3a::t_2e6080bdaff7cd 60-62
+net/crates/net/tests/cross_lang_org/matrix/PROTOCOL.md
+  s_5647c68b3f7b3a::t_b65ec64c6aa2ac 60-64,80-81
+net/crates/net/tests/cross_lang_org/matrix/driver.mjs
+  s_5647c68b3f7b3a::t_0fa3be63139269 258-261,375
+net/crates/net/tests/cross_lang_org/matrix/driver.py
+  s_5647c68b3f7b3a::t_abb23105331efa 186-188,345,347
+net/crates/net/tests/cross_lang_org/mixed_pair/caller.py
+  s_5647c68b3f7b3a::t_69278eff2f2465 165
+net/crates/net/tests/cross_lang_org/mixed_pair/provider.py
+  s_5647c68b3f7b3a::t_81f3da415a88c7 133
+net/crates/net/tests/integration_nrpc_protected.rs
+  s_5647c68b3f7b3a::t_6e80c4e719568f 84-86
+net/crates/net/tests/org_ownership.rs
+  s_5647c68b3f7b3a::t_156e4a811cef1d 56-58
+net/crates/net/tests/org_rpc_streaming/fixture.rs
+  s_5647c68b3f7b3a::t_496e6f35e0d16f 47-49
+net/crates/net/tests/org_scoped_cross_process.rs
+  s_5647c68b3f7b3a::t_39d2ce0b9d8d65 190-194
+net/crates/net/tests/sensing_org_exact_seam.rs
+  s_5647c68b3f7b3a::t_8da161ec74a3d0 122-124
+net/crates/net/tests/sensing_org_leader_three_node.rs
+  s_5647c68b3f7b3a::t_f59527adc1f77c 87-89
+net/crates/net/tests/sensing_org_three_node.rs
+  s_5647c68b3f7b3a::t_6495e594913850 74-76
+net/crates/net/tests/session_membership.rs
+  s_5647c68b3f7b3a::t_15a5b50f76abd3 1-249
+web/src/content/docs/guides/gpu-federation.md
+  s_5647c68b3f7b3a::t_cc5dade8d6898b 44-47
+web/src/content/docs/guides/private-capabilities.md
+  s_5647c68b3f7b3a::t_29a4c7dab8b1fb 93-112
+web/src/content/docs/guides/protected-streaming.md
+  s_5647c68b3f7b3a::t_218d3e27ac94bd 45-47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5994f869438fcfff34309c4c4807498c1afedbb6",
+  "prompts": {},
+  "sessions": {
+    "s_5647c68b3f7b3a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "82353ec5-3286-4586-8eda-bcf99068574c",
+        "model": "unknown"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}

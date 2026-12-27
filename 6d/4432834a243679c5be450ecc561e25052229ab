@@ -1,0 +1,26 @@
+net/crates/net/src/adapter/net/redial.rs
+  s_23cc144f43afd8::t_8131e1aff5ca93 31,41-43,289-299,711-723,736,832-837
+  s_23cc144f43afd8::t_2360d6c95c7791 838-839
+net/crates/net/docs/ORGANIZATIONS.md
+  s_23cc144f43afd8::t_8131e1aff5ca93 57-58
+net/crates/net/cli/src/commands/enrollment.rs
+  s_23cc144f43afd8::t_1157632d3ee653 17,2264-2301
+  s_23cc144f43afd8::t_8131e1aff5ca93 1810-1813
+  s_23cc144f43afd8::t_c048a27a4a9fe6 2302
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6d4432834a243679c5be450ecc561e25052229ab",
+  "prompts": {},
+  "sessions": {
+    "s_23cc144f43afd8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d3a7f7c2-bef2-4760-aa6a-17e6a9c1d89b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
