@@ -22,21 +22,37 @@ no-generation-check|reservation|s/if incoming.generation <= entry.generation {/i
 takeover-before-deadline|reservation|s/&& now() >= \*deadline {/{/
 takeover-after-deadline-only|reservation|s/now() >= \*deadline/now() > *deadline/
 takeover-in-another-name|reservation|s/if \*new_holder == publisher && now/if now/
+tie-break-by-id|reservation|s/&& now() >= \*deadline {/\&\& (publisher < entry.node_id || now() >= *deadline) {/
+tie-break-by-deadline|reservation|s/&& now() >= \*deadline {/\&\& (matches!(incoming.payload.state, ReservationState::Reserved { until_unix_us, .. } if until_unix_us < *deadline) || now() >= *deadline) {/
 active-taken-over|reservation|/Active{H} cannot be changed by anyone but H/,/^        }/s/MergeAction::Reject/MergeAction::Replace/
 wrong-resource|reservation|s/^        payload.resource_id$/        payload.resource_id \& 0xffff/
 retention-half|reservation|s/.div_ceil(1_000_000)/.div_ceil(2_000_000)/
 retention-without-spare|reservation|s/^        + 1;/        + 0;/
 retention-overflows|reservation|s/.saturating_sub(now_unix_us)/ - now_unix_us/
+retention-without-limit|reservation|s/^        Some(MAX_TTL_SECS)$/        Some(u32::MAX)/
+heard-same-generation|reservation|s/incoming.generation > entry.generation/incoming.generation >= entry.generation/
+heard-for-another|reservation|s/ \&\& names_only(to, publisher)//
+heard-earlier-acquisition|reservation|s/=> acquisition < held,/=> acquisition < held \&\& false,/
+heard-later-acquisition-refused|reservation|s/=> acquisition < held,/=> acquisition != held,/
+heard-release-refused|reservation|s/ReservationState::Free | ReservationState::Released { .. } => true,/ReservationState::Free | ReservationState::Released { .. } => false,/
+heard-release-before-deadline|reservation|s/=> now() >= \*until_unix_us,/=> now() > 0 || *until_unix_us > 0,/
+heard-release-of-a-running-job|reservation|s/ReservationState::Active { .. } | ReservationState::Activated { .. } => false,/ReservationState::Active { .. } | ReservationState::Activated { .. } => true,/
 lease-for-nobody|lease|s/holder: self.node_id,/holder: 0,/
 lease-says-acquired|lease|s/ApplyOutcome::Rejected => TaskLeaseOutcome::Contended/ApplyOutcome::Rejected => TaskLeaseOutcome::Acquired/
 lease-same-generation|lease|s/self.generation += 1;/{}/
 release-says-freed|lease|s/ApplyOutcome::Inserted | ApplyOutcome::Replaced$/ApplyOutcome::Inserted | ApplyOutcome::Replaced | ApplyOutcome::Rejected/
 theorem-table-lets-others-start|rules|s/(Reserved { until_unix_us, .. }, Reserved { .. }) => at/(Reserved { until_unix_us, .. }, _) => at/
 theorem-takeover-at-deadline|theorems|s/before(r, e, events, i) matches Some(c) ==> c.fresh(at as int) }/true }/
+theorem-tie-break-too-early|theorems|s/^        at + quiet <= later, a.fresh/        at <= later, a.fresh/
+theorem-tie-break-late|theorems|s/a.fresh(later as int), b.fresh(later as int),/a.fresh(later as int),/
+theorem-tie-break-by-id|theorems|s/ ensures fold_rule(r).keeps_holders(r, 0) {}/ ensures forall|a: Claim, b: Claim, at: u64, later: u64| reserves(r, a) \&\& reserves(r, b) ==> fold_rule(r).holder_after(a, at, b, later) == fold_rule(r).holder_after(b, at, a, later) {}/
+theorem-both-same-holder|theorems|s/requires a != b, holds/requires holds/
 theorem-holder-may-release|theorems|s/if claim.publisher == holder { claim.holder() is Some }/if claim.publisher == holder { true }/
 theorem-entry-may-go|theorems|s/^        Event::Gone => false,/        Event::Gone => true,/
-theorem-any-last-word|theorems|s/c.generation < top.generation && publisher_may(c.about.state, top.about.state)/c.generation < top.generation/
-theorem-older-last-word|theorems|s/c.generation < top.generation && publisher_may/publisher_may/
+theorem-any-last-word|theorems|s/c.generation < top.generation \&\& !earlier_acquisition(c.about.state, top.about.state)/c.generation < top.generation/
+theorem-older-last-word|theorems|s/c.generation < top.generation \&\& !earlier/!earlier/
+theorem-last-word-of-its-own|theorems|s/claim.publisher == top.publisher ==> !own,/true,/
+theorem-release-before-claim|theorems|s/^        claim.generation < release.generation, /        /
 theorem-disputed|theorems|s/^    &&& undisputed(r, e, events, top.publisher)$//
 theorem-twice-after-another|theorems|s/ matches Some(c) && c.publisher == again.publisher)/ is Some)/
 theorem-clock-too-far-ahead|theorems|s/&& owner_clock\[i\] + ahead < until)/\&\& owner_clock[i] < until)/

@@ -3256,6 +3256,10 @@ mod mesh_bindings {
 
         /// Reserve `island` until `until_unix_us` (wall-clock micros).
         /// Returns `"won"` / `"lost"`.
+        ///
+        /// Not a lock: `"won"` means this node had heard of no other
+        /// holder. Another node that claimed at the same time can hold the
+        /// island too, and neither is told.
         fn reserve_island(
             &self,
             py: Python<'_>,
@@ -3284,7 +3288,7 @@ mod mesh_bindings {
 
         /// Match + reserve the first available island in one call.
         /// Returns its id, or `None` when nothing matched / all
-        /// contended.
+        /// contended. Not a lock, as for `reserve_island`.
         #[pyo3(signature = (tags_all, until_unix_us, tags_any=Vec::new(), tag_groups_all=Vec::new(), region=None, min_units=None, max_load=None, max_p50_latency_us=None, require_all=Vec::new(), require_any=Vec::new(), selection=None, load_band_target=None, prefer_capability=None))]
         #[allow(clippy::too_many_arguments)]
         fn claim_island(

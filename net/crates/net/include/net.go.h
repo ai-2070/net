@@ -448,6 +448,8 @@ int      net_mesh_start(net_meshnode_t* handle);
  *     "load": 0.1, "p50_latency_us": 800 }   // host forced to this node
  *
  * reserve/release write the outcome to *out_outcome: 0 = won, 1 = lost.
+ * reserve/claim are not a lock: another node that claimed at the same time
+ * can hold the island too, and neither is told.
  */
 #define NET_ERR_GANG_INVALID  -140  /* bad or unparseable criteria / record JSON */
 

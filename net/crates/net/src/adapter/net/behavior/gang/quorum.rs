@@ -1,8 +1,8 @@
 //! Partition-safe `→ Active` commit (plan §6 / Phase D) — the
 //! correctness bar.
 //!
-//! `Reserved` stays AP/optimistic (revocable; a reconcile discards a
-//! losing reserve, nothing spent). Only the `→ Active` edge — the one
+//! `Reserved` stays AP/optimistic: two nodes can each hold it in their
+//! own view until one gives it up, with nothing spent. Only the `→ Active` edge — the one
 //! that starts irreversible GPU compute — is made CP:
 //!
 //! ```text

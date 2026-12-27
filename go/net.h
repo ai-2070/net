@@ -433,7 +433,9 @@ int      net_mesh_start(net_meshnode_t* handle);
  *    "prefer_capability":"model:2a"}
  * record_json: {"id":1,"units":[0,1,2,3],"capabilities":["model:2a"],
  *   "load":0.1,"p50_latency_us":800}   (host forced to this node)
- * reserve/release write *out_outcome: 0 = won, 1 = lost. */
+ * reserve/release write *out_outcome: 0 = won, 1 = lost.
+ * reserve/claim are not a lock: another node that claimed at the same time
+ * can hold the island too, and neither is told. */
 #define NET_ERR_GANG_INVALID  -140  /* bad or unparseable criteria / record JSON */
 
 int      net_mesh_publish_island_topology(net_meshnode_t* handle,

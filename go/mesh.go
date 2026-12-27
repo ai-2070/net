@@ -1657,7 +1657,11 @@ func (m *MeshNode) MatchIslands(crit GangCriteria) ([]uint64, error) {
 }
 
 // ReserveIsland reserves island until untilUnixUs (wall-clock micros).
-// Returns "won" if this node now holds it, "lost" otherwise.
+// Returns "won" if this node had heard of no other holder, "lost" otherwise.
+//
+// It is not a lock: another node that claimed at the same time can hold the
+// island too. Neither is told, and reserving again in time returns "won" to
+// both.
 func (m *MeshNode) ReserveIsland(island, untilUnixUs uint64) (string, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -1691,7 +1695,7 @@ func (m *MeshNode) ReleaseIsland(island uint64) (string, error) {
 
 // ClaimIsland matches + reserves the first available island in one
 // call. Returns (id, true, nil) on success, or (0, false, nil) when
-// nothing matched / all contended.
+// nothing matched / all contended. It is not a lock, as for ReserveIsland.
 func (m *MeshNode) ClaimIsland(crit GangCriteria, untilUnixUs uint64) (uint64, bool, error) {
 	data, err := json.Marshal(crit)
 	if err != nil {

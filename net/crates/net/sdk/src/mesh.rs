@@ -1855,7 +1855,7 @@ impl Mesh {
     //
     // The peer-aware Thunderdome surface; value types live in
     // [`crate::gang`]. `Reserved` is optimistic/AP — the CP `→ Active`
-    // commit is a separate (currently Rust-only) primitive.
+    // commit is a separate primitive of the core crate, not in this SDK.
 
     /// Publish this node's island-topology record — the host
     /// self-announcing one island's unit set, resident capabilities, and
@@ -1882,8 +1882,18 @@ impl Mesh {
 
     /// Reserve `island` (optimistic AP CAS on the reservation fold)
     /// until `until_unix_us` (wall-clock micros). [`ClaimOutcome::Won`]
-    /// if this node now holds it, [`ClaimOutcome::Lost`] if already
-    /// held by someone with a live reservation.
+    /// if this node had heard of no other holder, [`ClaimOutcome::Lost`]
+    /// if it knows of someone with a live reservation.
+    ///
+    /// **Winning is not exclusive.** Another node that reserved the island
+    /// before it heard of this one holds it too, in its own view. Neither
+    /// is told, and reserving again in time returns `Won` to both. Work
+    /// that must not run twice needs the quorum commit of the core crate
+    /// (`acquire_step` in `net::adapter::net::cortex::workflow`), which
+    /// this SDK does not wrap.
+    ///
+    /// Peers keep a reservation for a day at most, however far ahead the
+    /// deadline is. Reserve again before that to hold it for longer.
     ///
     /// [`ClaimOutcome::Won`]: crate::gang::ClaimOutcome::Won
     /// [`ClaimOutcome::Lost`]: crate::gang::ClaimOutcome::Lost
@@ -1908,7 +1918,8 @@ impl Mesh {
     /// Match and reserve the first available island in one call — the
     /// node-level "schedule a single-island gang against my own folds"
     /// loop. Returns the claimed island, or `None` when nothing matched
-    /// or every match was contended in this node's view.
+    /// or every match was contended in this node's view. Another node can
+    /// hold the island too: see [`Self::reserve_island`].
     pub async fn claim_island(
         &self,
         criteria: &crate::gang::MatchCriteria,
@@ -1956,7 +1967,8 @@ impl Mesh {
     /// **Readiness is not a reservation.** A provider sensed ready can still
     /// lose the claim: its island may already be held, and the next island in
     /// the sensed order is tried exactly as [`Self::claim_island`] would try
-    /// it.
+    /// it. Another node can hold the island too: see
+    /// [`Self::reserve_island`].
     pub async fn claim_island_sensed(
         &self,
         criteria: &crate::gang::MatchCriteria,

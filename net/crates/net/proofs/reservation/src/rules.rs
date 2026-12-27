@@ -69,16 +69,43 @@ pub open spec fn verdict(entry: Option<Claim>, heard: Claim, at: u64) -> MergeAc
     else { MergeAction::Replace }
 }
 
-/// What happens to a node's entry for one resource: it hears an announcement, while its clock shows
-/// `at`, or the entry leaves the fold: its retention is over, or its publisher is evicted.
-pub ghost enum Event { Hear { claim: Claim, at: u64 }, Gone }
+/// `to` renews or releases an acquisition before the one that runs in `from`.
+pub open spec fn earlier_acquisition(from: ReservationState, to: ReservationState) -> bool {
+    use ReservationState::*;
+    match (from, to) {
+        (Activated { acquisition: a, .. }, Activated { acquisition: b, .. } | Released { acquisition: b }) => b < a,
+        _ => false,
+    }
+}
+/// What the merge says of an announcement from a peer, which may have been overtaken by a later one, or
+/// follow one that was lost. A later word of the entry's publisher is taken, unless it is about an
+/// earlier acquisition. A release by anybody else is taken where a reservation by them would be. For
+/// the rest it is the table.
+pub open spec fn heard_verdict(entry: Option<Claim>, heard: Claim, at: u64) -> MergeAction {
+    match entry {
+        Some(e) if e.publisher == heard.publisher =>
+            if is_late(entry, heard) || !heard.own() || earlier_acquisition(e.about.state, heard.about.state) { MergeAction::Reject } else { MergeAction::Replace },
+        Some(e) if heard.holder() is None =>
+            if e.holder() is None || (e.about.state matches ReservationState::Reserved { until_unix_us, .. } && at >= until_unix_us) { MergeAction::Replace } else { MergeAction::Reject },
+        _ => verdict(entry, heard, at),
+    }
+}
+
+/// What happens to a node's entry for one resource: an announcement, while its clock shows `at`, which
+/// is the node's own or one it hears from a peer; or the entry leaves the fold: its retention is over,
+/// or its publisher is evicted.
+pub ghost enum Event { Hear { claim: Claim, at: u64, own: bool }, Gone }
+/// What the merge says of it.
+pub open spec fn decided(entry: Option<Claim>, claim: Claim, at: u64, own: bool) -> MergeAction {
+    if own { verdict(entry, claim, at) } else { heard_verdict(entry, claim, at) }
+}
 
 /// The announcement is about `resource`, and not one that the runtime refuses for its generation.
 pub open spec fn concerns(resource: u64, c: Claim) -> bool { c.about.resource_id == resource && c.generation != 0 }
 pub open spec fn after(resource: u64, entry: Option<Claim>, event: Event) -> Option<Claim> {
     match event {
         Event::Gone => None,
-        Event::Hear { claim, at } => if concerns(resource, claim) && !(verdict(entry, claim, at) is Reject) { Some(claim) } else { entry },
+        Event::Hear { claim, at, own } => if concerns(resource, claim) && !(decided(entry, claim, at, own) is Reject) { Some(claim) } else { entry },
     }
 }
 /// The entry after all of `events`.
@@ -90,9 +117,9 @@ pub open spec fn before(resource: u64, entry: Option<Claim>, events: Seq<Event>,
 
 /// An entry with the retention `ttl`, or the default one if there is none, is kept past `until` by a
 /// fold that takes it in at `now`: more than the microseconds left. Or it is kept for the most seconds
-/// that there are.
-pub open spec fn outlives(ttl: Option<u32>, until: u64, now: u64, default_secs: u64) -> bool {
-    match ttl { Some(s) => s == u32::MAX || now + s * 1_000_000 > until, None => now + default_secs * 1_000_000 > until }
+/// that a fold keeps one.
+pub open spec fn outlives(ttl: Option<u32>, until: u64, now: u64, default_secs: u64, most: u32) -> bool {
+    match ttl { Some(s) => s <= most && (s == most || now + s * 1_000_000 > until), None => now + default_secs * 1_000_000 > until }
 }
 
 /// The entry names nobody but its publisher as holder.

@@ -64,6 +64,55 @@
 //! the state-machine rules in [`ReservationFold::merge`] gate
 //! whether the transition is legal.
 //!
+//! ## What a peer hears
+//!
+//! The table is for the node that acts: [`super::Fold::apply`] holds
+//! this node's own announcements to it, and only what that accepted is
+//! broadcast. A peer hears those announcements late, twice, out of
+//! order, or not at all, so [`super::Fold::apply_heard`] does not ask
+//! that one follows from the last one heard:
+//!
+//! - From the publisher of the entry, a later generation is the later
+//!   word, whatever the step between was. It may still name only the
+//!   publisher, and may not go back to an earlier acquisition (GANG-06).
+//! - From anybody else, a claim follows the table. `Free` or `Released`
+//!   is taken wherever that publisher's `Reserved` would be: over a free
+//!   resource, and over a reservation past its deadline. It says that a
+//!   claim came before it, and taking it refuses that claim when it
+//!   arrives late.
+//!
+//! One entry remembers one publisher's generation. A claim that arrives
+//! after its release *and* after another publisher's word is still taken,
+//! and is kept until its retention is over.
+//!
+//! ## Two nodes that claim at the same time
+//!
+//! A node keeps the reservation it heard first until it is released or
+//! its deadline passes. So if two nodes reserve a free resource before
+//! they hear of each other, both hold it, each in its own view, and
+//! every other node believes the one it heard first. Nobody is told, and
+//! as long as both renew in time it stays that way. It ends when one of
+//! them releases the resource or lets its deadline pass: the next renewal
+//! of the other is then taken by every node that knows.
+//!
+//! There is no tie-break, on purpose. For all nodes to agree whatever the
+//! order, one of the two claims has to win also where it is heard second,
+//! and a node cannot tell a claim that arrives late from one that was
+//! made late. All there is to compare, the node id, the generation, the
+//! deadline and the time, is chosen by the claimant. So any peer could
+//! take any reservation from a holder that had it undisturbed. That no
+//! rule does both is proved (`no_tie_break` in `proofs/reservation`).
+//!
+//! `Reserved` therefore means only that this node has heard of nobody
+//! else. It is good for choosing a resource and for keeping most others
+//! away from it, not for work that two nodes must never do at once. For
+//! that, reserve and then commit through a quorum of the resource's
+//! replicas, and keep renewing there:
+//! [`commit_active`](crate::adapter::net::behavior::gang::commit_active),
+//! which the workflow layer's `acquire_step` calls. The proof of it is
+//! the quorum's answer and not the `Activated` entry in a fold, which any
+//! node can announce over a free resource.
+//!
 //! ## TTL-driven takeover
 //!
 //! The `until_unix_us` field on `Reserved` carries the
@@ -74,6 +123,10 @@
 //! evicts the entry from the primary store altogether) — a
 //! caller can deliberately set the fold TTL larger than the
 //! reservation deadline so the Free state lingers for queries.
+//!
+//! No entry is kept for longer than [`ReservationFold::MAX_TTL`]
+//! without a new announcement, whatever its deadline: a holder that
+//! went away cannot keep a resource for good.
 
 use std::time::Duration;
 
@@ -270,7 +323,9 @@ pub fn live_holder_of(
 /// `ttl_secs`, or `None` when [`ReservationFold::DEFAULT_TTL`] already
 /// covers it. The default is 30 s, independent of `until_unix_us`, so a
 /// 60 s reservation used to vanish at 30 s and a second claimant could
-/// take a resource still reserved.
+/// take a resource still reserved. At most
+/// [`ReservationFold::MAX_TTL`], which no fold exceeds: a holder that
+/// needs longer reserves again before that.
 #[cfg_attr(verus_only, verus_spec())]
 pub(crate) fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
     ttl_secs_at(until_unix_us, current_timestamp_micros())
@@ -278,16 +333,25 @@ pub(crate) fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
 
 /// [`reservation_ttl_secs`] when the clock shows `now_unix_us`.
 #[cfg_attr(verus_only, verus_spec(r =>
-    ensures outlives(r, until_unix_us, now_unix_us, secs_of(<ReservationFold as FoldKind>::DEFAULT_TTL)),
+    ensures outlives(r, until_unix_us, now_unix_us, secs_of(<ReservationFold as FoldKind>::DEFAULT_TTL), MAX_TTL_SECS),
 ))]
 fn ttl_secs_at(until_unix_us: u64, now_unix_us: u64) -> Option<u32> {
     let remaining_secs = until_unix_us
         .saturating_sub(now_unix_us)
         .div_ceil(1_000_000)
         + 1;
-    (remaining_secs > ReservationFold::DEFAULT_TTL.as_secs())
-        .then_some(u32::try_from(remaining_secs).unwrap_or(u32::MAX))
+    if remaining_secs <= ReservationFold::DEFAULT_TTL.as_secs() {
+        None
+    } else if remaining_secs < MAX_TTL_SECS as u64 {
+        Some(remaining_secs as u32)
+    } else {
+        Some(MAX_TTL_SECS)
+    }
 }
+
+/// [`ReservationFold::MAX_TTL`] in seconds: a day.
+#[cfg_attr(verus_only, verus_verify)]
+const MAX_TTL_SECS: u32 = 24 * 60 * 60;
 
 /// Marker type for the [`FoldKind`] impl. `ReservationFold`
 /// itself carries no state — that lives in the
@@ -309,6 +373,10 @@ impl FoldKind for ReservationFold {
     /// take the reservation over.
     #[cfg_attr(verus_only, verifier::external_body)]
     const DEFAULT_TTL: Duration = Duration::from_secs(30);
+    /// A day. A deadline or a `ttl_secs` further ahead, and a running
+    /// job that nobody renews, hold a resource no longer than this.
+    #[cfg_attr(verus_only, verifier::external_body)]
+    const MAX_TTL: Duration = Duration::from_secs(MAX_TTL_SECS as u64);
 
     type Key = ResourceId;
     type Payload = ReservationAnnouncement;
@@ -334,6 +402,15 @@ impl FoldKind for ReservationFold {
         incoming: &SignedAnnouncement<Self::Payload>,
     ) -> MergeAction {
         merge_at(existing, incoming, current_timestamp_micros)
+    }
+
+    /// What a peer hears — see "What a peer hears" in the module doc.
+    #[cfg_attr(verus_only, verus_spec())]
+    fn merge_heard(
+        existing: Option<&FoldEntry<Self>>,
+        incoming: &SignedAnnouncement<Self::Payload>,
+    ) -> MergeAction {
+        merge_heard_at(existing, incoming, current_timestamp_micros)
     }
 
     #[cfg_attr(verus_only, verifier::external_body)]
@@ -459,6 +536,60 @@ fn merge_at(
         // Reserved{H} → anything-non-Reserved by ≠H is
         // rejected; only the holder can complete or release.
         (ReservationState::Reserved { .. }, _) => MergeAction::Reject,
+    }
+}
+
+/// [`ReservationFold::merge_heard`] with the clock injected, which is
+/// read only over another publisher's reservation.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires now.requires(()),
+    ensures (forall|at: u64| r == #[trigger] heard_verdict(existing_of(existing), heard_of(*incoming), at))
+        || exists|at: u64| #[trigger] now.ensures((), at) && r == heard_verdict(existing_of(existing), heard_of(*incoming), at),
+))]
+fn merge_heard_at(
+    existing: Option<&FoldEntry<ReservationFold>>,
+    incoming: &SignedAnnouncement<ReservationAnnouncement>,
+    now: impl FnOnce() -> u64,
+) -> MergeAction {
+    let publisher = incoming.node_id;
+    let to = &incoming.payload.state;
+    let Some(entry) = existing else {
+        return merge_at(existing, incoming, now);
+    };
+    let from = &entry.payload.state;
+
+    let accepted = if entry.node_id == publisher {
+        incoming.generation > entry.generation && names_only(to, publisher) && !goes_back(from, to)
+    } else if to.is_free() {
+        match from {
+            ReservationState::Free | ReservationState::Released { .. } => true,
+            ReservationState::Reserved { until_unix_us, .. } => now() >= *until_unix_us,
+            ReservationState::Active { .. } | ReservationState::Activated { .. } => false,
+        }
+    } else {
+        return merge_at(existing, incoming, now);
+    };
+    if accepted {
+        MergeAction::Replace
+    } else {
+        MergeAction::Reject
+    }
+}
+
+/// Is `to` about an acquisition before the one running in `from`? Its
+/// holder numbers them upwards, so a renewal or a release that names an
+/// earlier one was signed late, by a stale copy of a claim (GANG-06).
+#[cfg_attr(verus_only, verus_spec(r => ensures r == earlier_acquisition(*from, *to)))]
+fn goes_back(from: &ReservationState, to: &ReservationState) -> bool {
+    use ReservationState::*;
+    match (from, to) {
+        (
+            Activated {
+                acquisition: held, ..
+            },
+            Activated { acquisition, .. } | Released { acquisition },
+        ) => acquisition < held,
+        _ => false,
     }
 }
 
@@ -1517,9 +1648,10 @@ mod tests {
         assert_eq!(outcome, ApplyOutcome::Inserted);
     }
 
-    /// `apply` keeps an announcement if and only if `merge` takes it, and is
-    /// otherwise without effect: what `proofs/reservation` takes for granted
-    /// of it. Over random announcements for a few resources.
+    /// `apply` keeps an announcement if and only if `merge` takes it, and
+    /// `apply_heard` if and only if `merge_heard` does. They are otherwise
+    /// without effect: what `proofs/reservation` takes for granted of them.
+    /// Over random announcements for a few resources.
     #[test]
     fn apply_does_what_merge_says() {
         use rand::{RngExt, SeedableRng};
@@ -1559,10 +1691,20 @@ mod tests {
                 })
             };
             let before = [entry(0), entry(1), entry(2)];
+            let heard = rng.random_ratio(1, 2);
             let verdict = fold.with_state(|s| {
-                ReservationFold::merge(s.entries.get(&ann.payload.resource_id), &ann)
+                let existing = s.entries.get(&ann.payload.resource_id);
+                if heard {
+                    ReservationFold::merge_heard(existing, &ann)
+                } else {
+                    ReservationFold::merge(existing, &ann)
+                }
             });
-            let outcome = fold.apply(ann.clone());
+            let outcome = if heard {
+                fold.apply_heard(ann.clone())
+            } else {
+                fold.apply(ann.clone())
+            };
             let mut after = before;
             if ann.generation == 0 {
                 assert!(outcome.is_err());
@@ -1585,5 +1727,273 @@ mod tests {
             }
         }
         assert!(taken > 1_000, "{taken} were taken");
+    }
+
+    // ----------------------------------------------------------
+    // What a peer hears: late, twice, out of order, or not at all.
+    // ----------------------------------------------------------
+
+    fn say(
+        node: NodeId,
+        generation: u64,
+        state: ReservationState,
+    ) -> SignedAnnouncement<ReservationAnnouncement> {
+        SignedAnnouncement::placeholder(
+            ReservationFold::KIND_ID,
+            0,
+            node,
+            generation,
+            EnvelopeMeta::default(),
+            ReservationAnnouncement {
+                resource_id: 7,
+                state,
+            },
+        )
+    }
+
+    fn reserved(holder: NodeId, until_unix_us: u64) -> ReservationState {
+        ReservationState::Reserved {
+            holder,
+            until_unix_us,
+        }
+    }
+
+    /// The publisher, generation and state a peer ends with.
+    fn after_hearing(
+        anns: &[&SignedAnnouncement<ReservationAnnouncement>],
+    ) -> (NodeId, u64, ReservationState) {
+        let fold = new_fold();
+        for ann in anns {
+            fold.apply_heard((*ann).clone()).expect("heard");
+        }
+        kept(&fold)
+    }
+
+    fn kept(fold: &Fold<ReservationFold>) -> (NodeId, u64, ReservationState) {
+        fold.with_state(|s| {
+            let e = &s.entries[&7];
+            (e.node_id, e.generation, e.payload.state.clone())
+        })
+    }
+
+    #[test]
+    fn a_release_heard_before_its_reservation_still_releases() {
+        let until = fresh_deadline_us();
+        let r1 = say(1, 1, reserved(1, until));
+        let f2 = say(1, 2, ReservationState::Free);
+        let r3 = say(1, 3, reserved(1, until));
+        let f4 = say(1, 4, ReservationState::Free);
+        assert_eq!(after_hearing(&[&r1, &f2, &f4, &r3]).1, 4);
+        // The first reservation lost, or everything the wrong way round.
+        assert_eq!(after_hearing(&[&f2, &f4, &r3]).1, 4);
+        assert_eq!(after_hearing(&[&f4, &r3, &f2, &r1]).1, 4);
+
+        // Another node had it before, and freed it or let it run out.
+        let free = say(2, 9, ReservationState::Free);
+        assert_eq!(after_hearing(&[&free, &f4, &r3]).1, 4);
+        let ran_out = say(2, 9, reserved(2, expired_deadline_us()));
+        assert_eq!(after_hearing(&[&ran_out, &f4, &r3]).1, 4);
+
+        // The same for an acquisition.
+        let a3 = say(1, 3, activated(1, 3));
+        let d4 = say(1, 4, ReservationState::Released { acquisition: 3 });
+        assert_eq!(after_hearing(&[&free, &d4, &a3]).1, 4);
+    }
+
+    #[test]
+    fn a_reservation_heard_before_the_release_before_it_is_kept() {
+        let a1 = say(1, 1, activated(1, 1));
+        let d2 = say(1, 2, ReservationState::Released { acquisition: 1 });
+        let r3 = say(1, 3, reserved(1, fresh_deadline_us()));
+        for heard in [vec![&a1, &r3, &d2], vec![&a1, &r3], vec![&r3, &d2, &a1]] {
+            assert_eq!(after_hearing(&heard).1, 3);
+        }
+        // So nobody else gets the resource before the deadline.
+        let fold = new_fold();
+        for ann in [a1, r3, d2] {
+            fold.apply_heard(ann).expect("heard");
+        }
+        let other = say(9, 1, reserved(9, fresh_deadline_us()));
+        assert_eq!(fold.apply_heard(other).unwrap(), ApplyOutcome::Rejected);
+    }
+
+    /// Two nodes reserve a free resource at the same time. Each peer keeps
+    /// the one it hears first, through any number of renewals, until one of
+    /// the two gives up. "Two nodes that claim at the same time" in the
+    /// module docs says why there is no tie-break.
+    #[test]
+    fn two_claims_at_once_split_the_views_until_one_gives_up() {
+        let until = fresh_deadline_us();
+        let (a, b) = (
+            |generation| say(1, generation, reserved(1, until)),
+            |generation| say(2, generation, reserved(2, until)),
+        );
+        let (one, other) = (new_fold(), new_fold());
+        let hear = |ann: SignedAnnouncement<_>| {
+            for fold in [&one, &other] {
+                fold.apply_heard(ann.clone()).expect("heard");
+            }
+        };
+        one.apply_heard(a(1)).expect("heard");
+        other.apply_heard(b(1)).expect("heard");
+        hear(b(1));
+        hear(a(1));
+        for generation in 2..20 {
+            hear(a(generation));
+            hear(b(generation));
+        }
+        assert_eq!((kept(&one).0, kept(&other).0), (1, 2));
+
+        // At its deadline `a` can be replaced where it was believed.
+        let late = |now| one.with_state(|s| merge_heard_at(s.entries.get(&7), &b(20), || now));
+        assert_eq!(late(until - 1), MergeAction::Reject);
+        assert_eq!(late(until), MergeAction::Replace);
+
+        // Or it releases: the next renewal of `b` is taken by both.
+        hear(say(1, 20, ReservationState::Free));
+        hear(b(21));
+        assert_eq!((kept(&one).0, kept(&other).0), (2, 2));
+    }
+
+    /// Whatever id, generation and deadline a claimant picks, it does not
+    /// get a resource that another node holds. A tie-break would let it.
+    #[test]
+    fn no_choice_of_numbers_takes_a_reservation() {
+        const HOLDER: NodeId = 1 << 40;
+        for state in [reserved(HOLDER, fresh_deadline_us()), activated(HOLDER, 5)] {
+            let fold = new_fold();
+            fold.apply_heard(say(HOLDER, 5, state.clone())).unwrap();
+            for node in [0, 1, HOLDER - 1, HOLDER + 1, u64::MAX] {
+                for generation in [1, 4, 5, 6, u64::MAX] {
+                    for until in [0, 1, fresh_deadline_us() - 1, u64::MAX] {
+                        for claim in [reserved(node, until), activated(node, until)] {
+                            fold.apply_heard(say(node, generation, claim)).unwrap();
+                        }
+                    }
+                }
+            }
+            assert_eq!(kept(&fold), (HOLDER, 5, state));
+        }
+    }
+
+    #[test]
+    fn what_is_heard_from_others_frees_nothing_that_is_held() {
+        let free = say(2, 99, ReservationState::Free);
+        let released = say(2, 99, ReservationState::Released { acquisition: 1 });
+        for state in [
+            reserved(1, fresh_deadline_us()),
+            ReservationState::Active {
+                holder: 1,
+                job_id: 7,
+            },
+            activated(1, 1),
+        ] {
+            let held = say(1, 1, state);
+            assert_eq!(after_hearing(&[&held, &free, &released]).0, 1);
+        }
+    }
+
+    /// GANG-06 holds for what is heard: a word on an earlier acquisition,
+    /// signed late, does not touch the one that runs.
+    #[test]
+    fn an_earlier_acquisition_is_not_heard_over_a_later_one() {
+        let running = say(1, 5, activated(1, 5));
+        let release = say(1, 6, ReservationState::Released { acquisition: 2 });
+        let renewal = say(1, 7, activated(1, 2));
+        assert_eq!(after_hearing(&[&running, &release, &renewal]).1, 5);
+        // The later acquisition itself, whose release before it was lost.
+        let next = say(1, 9, activated(1, 9));
+        assert_eq!(after_hearing(&[&running, &next]).1, 9);
+    }
+
+    /// A node acts at random and broadcasts what its own fold accepts. A
+    /// peer that hears some of it, repeated and in any order, ends with
+    /// what the node said last, if that arrived.
+    #[test]
+    fn a_peer_ends_with_the_last_word_in_any_order() {
+        use rand::seq::SliceRandom;
+        use rand::{RngExt, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x0DE2);
+        for _ in 0..2_000 {
+            let own = new_fold();
+            let mut said = Vec::new();
+            for generation in 1..=rng.random_range(2..12u64) {
+                let state = match rng.random_range(0..5) {
+                    0 => ReservationState::Free,
+                    1 => reserved(1, fresh_deadline_us()),
+                    2 => ReservationState::Active {
+                        holder: 1,
+                        job_id: 7,
+                    },
+                    3 => activated(1, generation),
+                    _ => match kept_if_any(&own) {
+                        Some(ReservationState::Activated { acquisition, .. }) => {
+                            ReservationState::Released { acquisition }
+                        }
+                        _ => ReservationState::Free,
+                    },
+                };
+                let ann = say(1, generation, state);
+                if own.apply(ann.clone()).unwrap() != ApplyOutcome::Rejected {
+                    said.push(ann);
+                }
+            }
+            let last = said.last().expect("the first is accepted").clone();
+            let mut heard: Vec<_> = said
+                .iter()
+                .filter(|_| rng.random_ratio(2, 3))
+                .chain(said.iter().filter(|a| a.generation % 3 == 0))
+                .chain([&last])
+                .collect();
+            heard.shuffle(&mut rng);
+            assert_eq!(after_hearing(&heard), kept(&own), "heard {heard:?}");
+        }
+    }
+
+    fn kept_if_any(fold: &Fold<ReservationFold>) -> Option<ReservationState> {
+        fold.with_state(|s| s.entries.get(&7).map(|e| e.payload.state.clone()))
+    }
+
+    /// The signed dispatch, where peers' announcements arrive, uses the
+    /// rule for what is heard.
+    #[test]
+    fn the_dispatch_hears() {
+        let fold = Arc::new(new_fold());
+        let registry = FoldRegistry::new();
+        registry.register(fold.clone());
+        let kp = EntityKeypair::generate();
+        let node = kp.entity_id().node_id();
+        let until = fresh_deadline_us();
+        for (generation, state) in [
+            (1, activated(node, 1)),
+            (3, reserved(node, until)),
+            (2, ReservationState::Released { acquisition: 1 }),
+        ] {
+            let bytes = sign_res(&kp, node, generation, 7, state).encode().unwrap();
+            registry.dispatch(&bytes, kp.entity_id()).expect("dispatch");
+        }
+        assert_eq!(kept(&fold), (node, 3, reserved(node, until)));
+    }
+
+    /// One announcement held a free resource for 136 years.
+    #[test]
+    fn no_announcement_holds_a_resource_for_more_than_a_day() {
+        assert_eq!(reservation_ttl_secs(u64::MAX), Some(MAX_TTL_SECS));
+        for state in [reserved(1, u64::MAX), activated(1, 1)] {
+            for heard in [false, true] {
+                let mut ann = say(1, 1, state.clone());
+                ann.ttl_secs = Some(u32::MAX);
+                let fold = new_fold();
+                if heard {
+                    fold.apply_heard(ann).unwrap();
+                } else {
+                    fold.apply(ann).unwrap();
+                }
+                fold.with_state(|s| {
+                    let e = &s.entries[&7];
+                    assert_eq!(e.expires_at - e.received_at, ReservationFold::MAX_TTL);
+                });
+            }
+        }
     }
 }

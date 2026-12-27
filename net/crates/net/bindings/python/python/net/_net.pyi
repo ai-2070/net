@@ -1602,7 +1602,11 @@ class NetMesh:
         ...
     def reserve_island(self, island: int, until_unix_us: int) -> str:
         """Reserve ``island`` until ``until_unix_us`` (wall-clock
-        micros). Returns ``"won"`` / ``"lost"``."""
+        micros). Returns ``"won"`` / ``"lost"``.
+
+        Not a lock: ``"won"`` means this node had heard of no other
+        holder. Another node that claimed at the same time can hold the
+        island too, and neither is told."""
         ...
     def release_island(self, island: int) -> str:
         """Release ``island``. Returns ``"won"`` / ``"lost"``
@@ -1626,7 +1630,7 @@ class NetMesh:
     ) -> Optional[int]:
         """Match + reserve the first available island in one call.
         Returns its id, or ``None`` when nothing matched / all
-        contended."""
+        contended. Not a lock, as for ``reserve_island``."""
         ...
 
     # -- Placement filters ------------------------------------------

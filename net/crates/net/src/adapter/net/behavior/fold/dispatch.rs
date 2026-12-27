@@ -120,7 +120,7 @@ impl<K: FoldKind> FoldDispatch for FoldDispatchAdapter<K> {
             });
         }
 
-        Ok(self.fold.apply(ann)?)
+        Ok(self.fold.apply_heard(ann)?)
     }
 }
 

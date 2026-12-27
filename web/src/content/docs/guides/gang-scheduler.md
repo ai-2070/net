@@ -10,8 +10,10 @@ licensed seat — one holder at a time, and two nodes that both believe they hol
 it is a corruption bug, not a performance problem.
 
 The gang-claim scheduler is the surface for that: publish what you have, match
-what you need, and claim it atomically under contention. It is deliberately
-_not_ a job scheduler — it decides **who holds a resource**, and stops there.
+what you need, and claim it. A claim keeps out every node that has heard of it,
+but it is not a lock: read [what it does not guarantee](#what-this-does-and-does-not-guarantee)
+before you start work that must not run twice. It is deliberately _not_ a job
+scheduler — it decides **who holds a resource**, and stops there.
 What runs once you hold it is the [task lifecycle](/docs/guides/task-lifecycle).
 
 ## Islands and units
@@ -188,14 +190,13 @@ string shown in parentheses.
 ## Claim it
 
 `claim_island` (`claimIsland` in TypeScript, `ClaimIsland` in Go) runs the match
-and reserves the first available result in one call. This is the operation that
-has to be atomic:
+and reserves the first available result in one call:
 
 ```rust
 let held = mesh.claim_island(&criteria, until_unix_us).await?;
 
 match held {
-    Some(island) => { /* we hold it until `until_unix_us` */ }
+    Some(island) => { /* ours until `until_unix_us`, as far as this node knows */ }
     None => { /* nothing matched, or every match was contended */ }
 }
 ```
@@ -205,7 +206,7 @@ const untilUnixUs = BigInt(Date.now()) * 1000n + 60_000_000n;
 const island = await node.claimIsland(criteria, untilUnixUs);
 
 if (island !== null) {
-  // we hold it until `untilUnixUs`
+  // ours until `untilUnixUs`, as far as this node knows
 } else {
   // nothing matched, or every match was contended
 }
@@ -215,7 +216,7 @@ if (island !== null) {
 island = node.claim_island(["gpu:h100"], until_unix_us, min_units=8, max_load=0.7)
 
 if island is not None:
-    ...  # we hold it until `until_unix_us`
+    ...  # ours until `until_unix_us`, as far as this node knows
 else:
     ...  # nothing matched, or every match was contended
 ```
@@ -226,7 +227,7 @@ if err != nil {
 	return err
 }
 if found {
-	// we hold `island` until `untilUnixUs`
+	// ours until `untilUnixUs`, as far as this node knows
 } else {
 	// nothing matched, or every match was contended
 }
@@ -281,12 +282,19 @@ and try elsewhere, not to retry the same island.
 
 ## What this does and does not guarantee
 
-**Atomic, not consensus.** The claim is a compare-and-swap against the
-reservation fold. Under a partition, two sides can each believe they hold an
-island that the other also claims — the fold converges when the partition heals,
-and one side learns it lost. If double-booking across a partition is
-unacceptable for your resource, you need a quorum, and a bare gang claim is the
-wrong primitive.
+**Atomic in one node, not across nodes.** The claim is a compare-and-swap
+against this node's reservation fold. Two nodes that claim the same island
+before they hear of each other, at the same moment or on two sides of a
+partition, both win. Neither is told, also not when the partition heals, and as
+long as both renew in time each goes on believing that it holds the island. It
+ends when one of them releases it or lets its deadline pass.
+
+There is no tie-break, because every one can be cheated: whatever it compared, a
+peer could choose its numbers so as to take an island that another node already
+holds. If two holders are unacceptable for your resource, you need a quorum, and
+a bare claim is the wrong primitive. The core Rust crate has one: `acquire_step`
+in `cortex::workflow` starts a step only after a majority of the island's
+replicas agreed, and stops it when they no longer do. The SDKs do not wrap it.
 
 **Local view, converging.** Matching and claiming read _this node's_ folds. A node sees its own announced capabilities and published islands
 immediately; peer-hosted islands appear only once their announcements converge
@@ -294,9 +302,9 @@ over the mesh. On an isolated node, only self-hosted islands match — which is
 also why an empty match result on a freshly-started node usually means "not
 converged yet", not "nothing exists".
 
-**Advisory discovery, binding claim.** Matching tells you who _can_. Only the
-claim is exclusive. Nothing stops a peer that ignores the scheduler entirely
-from using its own hardware.
+**Advisory discovery.** Matching tells you who _can_, and holds nothing. Only a
+claim keeps others away, once they have heard of it. Nothing stops a peer that
+ignores the scheduler entirely from using its own hardware.
 
 ## Where to go next
 

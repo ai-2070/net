@@ -108,6 +108,11 @@ pub trait FoldKind: Send + Sync + Sized + 'static {
     /// `ttl_secs` overrides this when present.
     const DEFAULT_TTL: Duration;
 
+    /// The longest this fold keeps an entry that nobody renews,
+    /// whatever `ttl_secs` its announcement asks for. Default: no
+    /// limit.
+    const MAX_TTL: Duration = Duration::MAX;
+
     /// Indexing key. Must be hashable + cloneable +
     /// serializable so the snapshot envelope can round-trip
     /// keys without an additional codec. `Debug` is required so
@@ -175,6 +180,18 @@ pub trait FoldKind: Send + Sync + Sized + 'static {
             Some(e) if incoming.generation > e.generation => MergeAction::Replace,
             _ => MergeAction::Reject,
         }
+    }
+
+    /// [`Self::merge`] for an announcement heard from a peer
+    /// ([`Fold::apply_heard`]) rather than made here. A fold whose
+    /// `merge` refuses what a publisher may not do *next* overrides
+    /// this: a peer can miss the step between, or hear it late.
+    /// Default: the same.
+    fn merge_heard(
+        existing: Option<&FoldEntry<Self>>,
+        incoming: &SignedAnnouncement<Self::Payload>,
+    ) -> MergeAction {
+        Self::merge(existing, incoming)
     }
 
     /// Evaluate a [`Self::Query`] against the current
@@ -438,6 +455,25 @@ impl<K: FoldKind> Fold<K> {
     /// method trusts the caller. Tests bypass dispatch with
     /// [`SignedAnnouncement::placeholder`]-stamped envelopes.
     pub fn apply(&self, ann: SignedAnnouncement<K::Payload>) -> Result<ApplyOutcome, FoldError> {
+        self.apply_by(ann, K::merge)
+    }
+
+    /// [`Self::apply`] for an announcement heard from a peer, which
+    /// [`FoldKind::merge_heard`] decides on. The signed dispatch
+    /// ([`FoldDispatchAdapter`]) uses it; a node's own announcements go
+    /// through [`Self::apply`].
+    pub fn apply_heard(
+        &self,
+        ann: SignedAnnouncement<K::Payload>,
+    ) -> Result<ApplyOutcome, FoldError> {
+        self.apply_by(ann, K::merge_heard)
+    }
+
+    fn apply_by(
+        &self,
+        ann: SignedAnnouncement<K::Payload>,
+        merge: impl FnOnce(Option<&FoldEntry<K>>, &SignedAnnouncement<K::Payload>) -> MergeAction,
+    ) -> Result<ApplyOutcome, FoldError> {
         if ann.generation == 0 {
             self.metrics.on_reject();
             return Err(FoldError::InvalidGeneration {
@@ -460,7 +496,7 @@ impl<K: FoldKind> Fold<K> {
         let mut index = self.index.write();
 
         let existing = state.entries.get(&key);
-        let action = K::merge(existing, &ann);
+        let action = merge(existing, &ann);
 
         match action {
             MergeAction::Insert => {
@@ -1110,7 +1146,8 @@ fn build_entry<K: FoldKind>(ann: SignedAnnouncement<K::Payload>) -> FoldEntry<K>
     let ttl = ann
         .ttl_secs
         .map(|s| Duration::from_secs(s as u64))
-        .unwrap_or(K::DEFAULT_TTL);
+        .unwrap_or(K::DEFAULT_TTL)
+        .min(K::MAX_TTL);
     FoldEntry {
         node_id: ann.node_id,
         generation: ann.generation,

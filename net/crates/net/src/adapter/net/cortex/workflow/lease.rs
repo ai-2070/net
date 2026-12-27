@@ -11,6 +11,12 @@
 //! plain reservation primitive, and never touches the gang-claim
 //! machinery.
 //!
+//! "At most one" is as far as this node has heard. If two nodes do ask for
+//! the same task before they hear of each other, for instance to take over
+//! from a dead owner, both acquire it, and neither is told
+//! ("Two nodes that claim at the same time" in the docs of the reservation
+//! fold). What must not run twice needs the quorum of a gang claim.
+//!
 //! Failover falls out of the reservation TTL: the owner renews its
 //! `Reserved` before `until_unix_us`; if it dies and stops renewing,
 //! the deadline lapses and any node may take the lease over with a
