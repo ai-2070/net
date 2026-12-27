@@ -22,7 +22,11 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - **A removed entry stays removed** (`stays_removed` in [`src/removal.rs`](src/removal.rs)). After a
   receiver took in a removal, and whatever arrives then, the stream does not hold that entry at that
   version or an older one, if it is complete or does not say that it had to forget something. This
-  holds while the stream stands and what it knows of the entry has not expired.
+  holds while the stream stands and until the removal itself expires, also when a record with an
+  earlier expiry took its place, or was there first.
+- **Nor does it come back unnoticed after that** (`removed_until_told_again`, the same file). When the
+  removal has expired and the stream still stands, the stream is not complete until every part of the
+  revision that removed the entry, or of a later one that said something of it, has arrived again.
 - **The invariant** (`from_new`). For a new receiver and after any calls: the byte count is right,
   bytes, entries and what is remembered of others are within their budgets, bitmaps count right,
   and every unfinished entry belongs to a tracked revision of the standing era.
@@ -35,9 +39,11 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
 - **Any sequence of calls** (`any_requests` in [`src/emit.rs`](src/emit.rs)). Whatever is announced and
   whatever the clock does below 2^63, the era and revision do not go back, one version stands for one
   set of entries, and no two parts handed out for one place differ in more than hop count, expiry and
-  signature.
+  signature. Whatever expiries are asked for, no part or refresh of a revision expires before a part
+  of its era that was handed out before that revision was made.
 - **One peer** (`any_visits`). A peer that is given what `catch_up` returns for its last mark has every
-  part of the era held then, but for expiries.
+  part of the era held then, each until the latest refresh expires or later, whatever it missed in
+  between.
 - **One call** (`sync`, `renew_held`, `catch_up`, `lookup`). A revision's records turn the old set of
   entries into the new one; held parts are renewed to the latest refresh; a `Want` is answered with
   the parts it asks for and no others.
@@ -57,13 +63,14 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
   `ReplayWindow` admit none a second time.
 - **Exact.** The hop window refuses a number only if it was admitted before or one more than 128
   above it was. The packet window refuses one only if it was admitted before, one 1024 or more above
-  it was, it is `u64::MAX`, or `u64::MAX - 1` was admitted.
+  it was, or it is not below `COUNTER_LIMIT`, where senders stop. So admitting one makes
+  it refuse only that one and those 1024 or more below it.
 - **`route_hop::open`** succeeds only if the tag it computes equals the one in the packet.
 
 ### Reliable streams
 
-About [`../src/reliability`](../src/reliability), which `ReliableStream` calls. Sequence numbers are
-those up to 66 below `u64::MAX`.
+About [`../src/reliability`](../src/reliability), which `ReliableStream` calls. This holds for any
+sequence numbers. None from `SEQUENCE_END` on, 65 below `u64::MAX`, is taken in or continued at.
 
 - **What is acknowledged has arrived** (`any_arrivals` and `acknowledged_has_arrived` in
   [`src/reliable_received.rs`](src/reliable_received.rs)). Packets arrive in any order, with any losses
@@ -71,17 +78,20 @@ those up to 66 below `u64::MAX`.
   range was taken in, or the sender waived it: it is below a `MODE_BOUNDARY` or the `resume_at` of a
   `StreamReset`, or below where the stream started over. Nothing else is ever passed over.
 - **Repeats and room.** A number is not taken in twice. One that is new is refused only if it is not
-  the lowest missing one, and is beyond the horizon or 32 ranges are held already. The ranges are in
-  order, disjoint, not adjacent and never more than 32.
+  the lowest missing one, and is beyond the horizon or 32 ranges are held already, or if it is
+  `SEQUENCE_END` or above. The ranges are in order, disjoint, not adjacent and never more than 32.
 - **NACKs.** There is one if and only if a number below something that arrived is missing. It names
   exactly the missing ones up to 64 above the lowest, and `missing_sequences`
   ([`src/reliable_nack.rs`](src/reliable_nack.rs)) gives exactly those, each once.
 - **The retransmit window** (`any_calls` in [`src/reliable_window.rs`](src/reliable_window.rs)). Let
   sends, reservations and acknowledgements with any numbers and ranges come in any order. A packet that
-  was sent stays, unless the receiver said that it has it, a reset was acknowledged after it, a packet
-  sent without a slot took its place, or the stream gave up on it or a later one and says so. Slots
-  reserved are those that callers still hold, and packets and slots together stay within the limit, or
-  one above it if a packet was ever sent without a slot.
+  was sent stays, unless the receiver said that it has it, a reset that names a later one was
+  acknowledged after it, a packet sent without a slot took its place, or the stream gave up on it or
+  a later one and says so. An acknowledgement of a number that was not handed out yet when it arrived
+  is not applied, so none counts for a packet sent later. An applied one takes every packet it covers
+  at once, and the packets stay in the order of their numbers, which is how a NACK finds them. Slots
+  reserved are those that callers still hold, and packets and slots together stay within the limit,
+  or one above it if a packet was ever sent without a slot.
 
 ### The small wire formats
 
@@ -105,27 +115,29 @@ those up to 66 below `u64::MAX`.
 
 ## What is not
 
-- That a removed entry stays removed once the record that replaced the removal has expired. If
-  revision 2 brings the entry back with a shorter expiry than the removal in revision 1 had, a late
-  revision 0 is taken in after that, and the stream says that it is complete.
+- That a removed entry stays away once the removal has expired, unless a refresh extended it: an older
+  record that arrives late brings it back, in a stream that says it is not complete. That what arrives
+  again says the same as the first time is the origin's part (`any_requests`).
 - That a removal which itself arrives in slices is remembered.
 - Anything about a stream after it was evicted, forgotten, or idle until it lapsed.
 - That a part is what its origin signed: the caller checks signatures.
 - That the loop in `receive_inner` that evicts streams ends.
 - Completeness, and the limits per peer.
-- Anything about expiries in what `catch_up` gives a peer, or in what the emitter announces over time.
+- That the emitter makes a refresh in time, or that what is given to a peer arrives.
 - That a tag or a signature is hard to forge, that comparing it takes constant time, and anything
   about `SharedHopReplayWindow`, which uses atomics.
 - Of reliable streams: when a packet is sent again, the congestion window, and the marks on a packet
   that decide both. That what `on_receive` took in is delivered, and that the caller does not take in
-  what it has no room for. That what a peer says it has is true. That an acknowledged packet leaves at once if it is behind 32 others
-  that are not acknowledged.
+  what it has no room for. That what a peer says it has is true. That the caller of `on_ack` reads
+  the next number to hand out under the lock of the stream.
 - That a relay calls `forward`, or that a caller asks `validate`: `from_bytes` does not look at the
   version, the lengths or the flags.
 - `PacketFlags` but for its byte, and which error is given.
 - `Assembly::open` with a header that `decode` did not give. How much memory the allocator gives for an
   `Assembly`: what is asked for is at most the prefix and the total.
-- That a jump forward of the packet window is bounded: `is_valid` bounds it, `commit` does not.
+- A bound on how far the packet window may jump ahead: there is none. A peer that jumps to just below
+  `COUNTER_LIMIT` has no newer counter left to send with.
+- That a sender stops at `COUNTER_LIMIT`: `next_tx_counter` uses an atomic, and a unit test covers it.
 
 ## What it takes for granted
 
@@ -152,7 +164,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, about 20 s once Verus's library is built
-    ./mutants.sh                   # 152 broken versions, each of which has to be refused
+    ./mutants.sh                   # 187 broken versions, each of which has to be refused
 
 ## When you change the code
 

@@ -914,13 +914,18 @@ impl OrgParts {
             }
             Emitted::Revision { .. } | Emitted::Nothing => {}
         }
-        if emitted != Emitted::Nothing {
-            // The last refresh is gone: only the newest is ever handed out.
-            own.sealed.retain(|(_, _, _, refresh), _| refresh.is_none());
-        }
         // What this sync signed: an era's, a revision's or a keep-alive's own
         // parts.
         let new = own.emitter.take_broadcast();
+        if new
+            .iter()
+            .filter_map(|part| part_id_of(part))
+            .any(|((_, _, _, refresh), _)| refresh.is_some())
+        {
+            // The last refresh is gone: only the newest is ever handed out. (A
+            // revision keeps it, for the members that were not sent it.)
+            own.sealed.retain(|(_, _, _, refresh), _| refresh.is_none());
+        }
         let now = if reflood { own.emitter.full_era() } else { new };
         let (_, resealed) = own.seal(&now, reflood);
         drop(guard);

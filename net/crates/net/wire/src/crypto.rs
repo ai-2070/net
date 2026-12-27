@@ -598,7 +598,9 @@ fn packet_key(key: &[u8; 32]) -> Box<AeadKey> {
 /// - Counter never repeats within a session (AtomicU64)
 /// - Each session has a unique per-direction key, so (key, nonce) pairs
 ///   never collide across sessions regardless of prefix entropy
-/// - 2^64 packets before rollover (unreachable in practice)
+/// - A sender that has used all counters up (nearly 2^64 packets, not
+///   reached in practice) gets an error for every packet: the counter does
+///   not start again at 0
 ///
 /// When used inside a `PacketPool`, the TX counter should be shared across
 /// all ciphers in the pool via `with_shared_tx_counter()` to prevent nonce
@@ -637,12 +639,34 @@ pub struct PacketCipher {
     rx_window: Mutex<ReplayWindow>,
 }
 
+/// The packet counters of a session are those below this one. A sender refuses
+/// to seal a packet with any other, and a receiver admits no other.
+///
+/// The counters left over keep the arithmetic on both sides away from the end
+/// of `u64`. A sender takes its counter with one `fetch_add`, which goes past
+/// the limit by one for each thread that asks at the same moment: it would
+/// take 2^32 of them to come round to 0 and use a nonce twice.
+#[cfg_attr(verus_only, verus_verify)]
+const COUNTER_LIMIT: u64 = u64::MAX - 0x1_0000_0000;
+
 /// Sliding-window replay protection.
 ///
 /// Bit `i` of `bitmap` is set iff counter `rx_counter - 1 - i` has been
 /// committed (decrypted and accepted). `rx_counter` is `1 + highest_seen`,
 /// starting at 0 meaning "nothing received yet". The bitmap is only
 /// meaningful once `rx_counter > 0`.
+///
+/// How far a counter may jump ahead is not limited: a session that lost any
+/// number of packets in a row goes on without a new handshake. A jump admits
+/// no replay. What it moves out of the window is refused for its age, seen or
+/// not, so a peer that skips ahead only gives up the packets that it skipped.
+///
+/// Counters from [`COUNTER_LIMIT`] up are refused and change nothing. A peer
+/// can still jump to just below it. Nothing newer than that can follow, so it
+/// has then ended what it can send in this session, but for the late ones the
+/// window still reaches: it needs a new handshake. Only the peer can do that,
+/// as the packet has to be sealed with its key, and no other session is
+/// affected.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug)]
 struct ReplayWindow {
@@ -653,18 +677,6 @@ struct ReplayWindow {
 #[cfg_attr(verus_only, verus_verify)]
 impl ReplayWindow {
     const WINDOW_SIZE: u64 = 1024;
-    /// Maximum forward jump in counter values that this window
-    /// will accept on a single packet. Pre-fix this was 65_536,
-    /// far past `WINDOW_SIZE`. Any jump greater than `WINDOW_SIZE`
-    /// forced the bitmap to be zeroed (since the bitmap has
-    /// `BITMAP_WORDS × 64 = WINDOW_SIZE` bits), erasing the
-    /// "seen" markers for the previous `WINDOW_SIZE - 1` counters
-    /// — those sequence numbers became replayable until the new
-    /// window had been populated. Cap the forward jump at
-    /// `WINDOW_SIZE` so any gap that would discard replay state
-    /// is rejected; the peer must re-handshake to legitimately
-    /// resume past such a gap.
-    const MAX_FORWARD: u64 = Self::WINDOW_SIZE;
     const BITMAP_WORDS: usize = 16;
 
     #[cfg_attr(verus_only, verus_spec(w => ensures w.rx_counter == 0))]
@@ -675,54 +687,12 @@ impl ReplayWindow {
         }
     }
 
-    /// Read-only check: is `received` in range and not yet committed?
-    #[cfg_attr(verus_only, verus_spec(yes =>
-        ensures yes <==> received != u64::MAX && !self.is_past(received) && !self.has(received)
-            && received - self.rx_counter <= 1024,
-    ))]
-    fn is_valid(&self, received: u64) -> bool {
-        // Reject the ceiling counter unconditionally. If `commit`
-        // accepted `received == u64::MAX`, `rx_counter` would
-        // saturate at `u64::MAX` (since `rx_counter = received
-        // .saturating_add(1)` clamps), and the early-return guard
-        // at the top of `commit` would then refuse every
-        // subsequent packet — permanent receive-path poisoning
-        // from a single authenticated packet. The session is
-        // already designed to re-handshake long before counter
-        // exhaustion (2^64 packets is unreachable in practice),
-        // so excising the ceiling value costs nothing and closes
-        // the poisoning vector at the gate. `commit` retains its
-        // own `rx_counter == u64::MAX` early return as a
-        // defense-in-depth backstop in case a future caller skips
-        // `is_valid`.
-        if received == u64::MAX {
-            return false;
-        }
-        if received >= self.rx_counter {
-            received.saturating_sub(self.rx_counter) <= Self::MAX_FORWARD
-        } else {
-            let age = self.rx_counter - 1 - received;
-            if age >= Self::WINDOW_SIZE {
-                return false;
-            }
-            let word = (age / 64) as usize;
-            let bit = age % 64;
-            self.bitmap[word] & (1u64 << bit) == 0
-        }
-    }
-
     /// Commit `received` as seen. Returns `true` iff this call was the one
     /// that marked it — a `false` return means the counter was already
     /// committed by a concurrent caller (replay detected at commit time) or
     /// is outside the retained window.
     ///
-    /// Once `rx_counter` has saturated at `u64::MAX` the session has
-    /// exhausted its 64-bit nonce space; further commits are refused
-    /// so a crafted `received == u64::MAX` cannot be "re-committed"
-    /// repeatedly and bypass replay detection. In practice this
-    /// boundary is unreachable (2^64 packets per session), but we
-    /// prefer an explicit refusal to a subtle ambiguity at the
-    /// ceiling.
+    /// Counters from [`COUNTER_LIMIT`] up are refused.
     #[cfg_attr(verus_only, verus_spec(yes =>
         ensures
             yes <==> old(self).admits(received),
@@ -732,28 +702,13 @@ impl ReplayWindow {
                 (#[trigger] final(self).has(n) <==> n == received || old(self).has(n)),
     ))]
     fn commit(&mut self, received: u64) -> bool {
-        // Refuse the ceiling counter directly. `is_valid` is the
-        // primary gate (see `ReplayWindow::is_valid`) but if a
-        // future caller skips it and invokes `commit` directly,
-        // accepting `received == u64::MAX` here would saturate
-        // `rx_counter` (line below: `received.saturating_add(1)`)
-        // and the subsequent-commit guard would then reject every
-        // legitimate packet. Refusing at the top prevents the
-        // saturation in the first place.
-        if received == u64::MAX {
-            return false;
-        }
-        if self.rx_counter == u64::MAX {
+        if received >= COUNTER_LIMIT {
             return false;
         }
         if received >= self.rx_counter {
-            // saturating_add guards `received == u64::MAX` (with
-            // rx_counter == 0 the `+ 1` would panic in debug and wrap
-            // in release). shift_bitmap_up already clamps at
-            // BITMAP_WORDS * 64, so a saturated value is still safe.
-            let shift = (received - self.rx_counter).saturating_add(1);
+            let shift = received - self.rx_counter + 1;
             self.shift_bitmap_up(shift);
-            self.rx_counter = received.saturating_add(1);
+            self.rx_counter = received + 1;
             #[cfg(verus_only)]
             proof_decl! { let ghost shifted = self.bitmap@; }
             self.bitmap[0] |= 1u64;
@@ -793,10 +748,8 @@ impl ReplayWindow {
         tracing::warn!(
             shift,
             window_size = Self::WINDOW_SIZE,
-            max_forward = Self::MAX_FORWARD,
-            "anti-replay bitmap reset on large forward jump; \
-             prior {} counters lost replay tracking",
-            Self::WINDOW_SIZE,
+            "a packet counter jumped past the whole anti-replay window; \
+             what is still on its way from before the jump will be refused",
         );
     }
 
@@ -810,16 +763,9 @@ impl ReplayWindow {
         if shift == 0 {
             return;
         }
-        // Pre-fix this branch silently zeroed the bitmap
-        // when a legitimate jump exceeded `WINDOW_SIZE` (1024
-        // packets). `MAX_FORWARD` is 65_536, so a single packet
-        // accepted with `received - rx_counter > 1024` clears the
-        // last 64-ish thousand counters' replay tracking — those
-        // sequence numbers can be replayed undetected. Operators
-        // should know when this happens so they can investigate
-        // (a misbehaving peer, a debug-only fast-forward, or
-        // adversarial packet injection mid-stream). Log at warn
-        // before zeroing.
+        // Nothing seen so far stays in the window. Dropping the marks lets no
+        // packet in again, as `commit` refuses all of those for their age. It
+        // is logged because many packets were lost, or the peer skipped them.
         if shift >= (Self::BITMAP_WORDS as u64) * 64 {
             Self::warn_bitmap_reset(shift);
             self.bitmap = [0; Self::BITMAP_WORDS];
@@ -924,18 +870,20 @@ impl PacketCipher {
         }
     }
 
-    /// Generate the next nonce for sending. Per crypto-session
-    /// perf #138, starts from the pre-built `nonce_template` (which
-    /// already has the session prefix in bytes 0..4) and only
-    /// overwrites the counter bytes 4..12 — eliminates the
-    /// per-call zero-init + prefix memcpy of the legacy form.
+    /// Take the counter for the next packet. No two calls get the same one,
+    /// on however many threads and through however many ciphers that share it.
     #[inline]
-    #[allow(dead_code)]
-    fn next_tx_nonce(&self) -> [u8; NONCE_SIZE] {
+    fn next_tx_counter(&self) -> Result<u64, CryptoError> {
         let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
-        let mut nonce = self.nonce_template;
-        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
-        nonce
+        if counter < COUNTER_LIMIT {
+            return Ok(counter);
+        }
+        // Back to the limit, so that asking again and again does not take it
+        // round to 0 either.
+        self.tx_counter.store(COUNTER_LIMIT, Ordering::Relaxed);
+        Err(CryptoError::Encryption(
+            "the session has used up its packet counters".to_string(),
+        ))
     }
 
     /// Construct a nonce from received counter value. Mirrors the
@@ -960,7 +908,7 @@ impl PacketCipher {
     /// Appends authentication tag to the buffer.
     #[inline]
     pub fn encrypt_in_place(&self, aad: &[u8], buffer: &mut BytesMut) -> Result<u64, CryptoError> {
-        let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
+        let counter = self.next_tx_counter()?;
         let nonce = self.nonce_from_counter(counter);
 
         let tag = self
@@ -988,7 +936,7 @@ impl PacketCipher {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<(u64, [u8; 16]), CryptoError> {
-        let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
+        let counter = self.next_tx_counter()?;
         let nonce = self.nonce_from_counter(counter);
 
         let tag = self
@@ -1003,7 +951,7 @@ impl PacketCipher {
     /// Returns (ciphertext, nonce_counter).
     #[inline]
     pub fn encrypt(&self, aad: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, u64), CryptoError> {
-        let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
+        let counter = self.next_tx_counter()?;
         let nonce = self.nonce_from_counter(counter);
 
         let mut ciphertext = Vec::with_capacity(plaintext.len() + TAG_SIZE);
@@ -1073,10 +1021,11 @@ impl PacketCipher {
     /// buffer, truncated to plaintext length. On the fallback path
     /// it's a fresh allocation wrapping the decrypted `Vec`.
     ///
-    /// The contract for callers: pre-replay-check (`is_valid_rx_counter`),
-    /// then call this method, then commit (`update_rx_counter`)
-    /// only on success. The fast path doesn't change that contract
-    /// — it's a pure swap for the inner `decrypt` call.
+    /// The contract for callers: call this method, then
+    /// [`Self::try_admit_rx_counter`] only on success, and drop the
+    /// packet if that refuses the counter. The fast path doesn't
+    /// change that contract — it's a pure swap for the inner
+    /// `decrypt` call.
     #[inline]
     pub fn decrypt_to_bytes(
         &self,
@@ -1144,10 +1093,8 @@ impl PacketCipher {
     ///
     /// Returns `true` if the counter was genuinely novel; `false` if it was
     /// already committed by a concurrent caller or has slid out of the
-    /// replay window. On `false`, the caller MUST drop the packet — this
-    /// closes the TOCTOU race between [`Self::is_valid_rx_counter`] and
-    /// this call when two threads decrypt the same replayed packet
-    /// concurrently.
+    /// replay window. On `false`, the caller MUST drop the packet: of two
+    /// threads that decrypt the same packet concurrently, one gets `true`.
     #[inline]
     pub fn update_rx_counter(&self, received: u64) -> bool {
         let mut w = self.rx_window.lock();
@@ -1157,29 +1104,14 @@ impl PacketCipher {
     /// Validate-and-commit a received counter in a single Mutex
     /// acquisition.
     ///
-    /// Per crypto-session perf #132 — the legacy RX hot path called
-    /// `is_valid_rx_counter` (lock+unlock) before decrypt and
-    /// `update_rx_counter` (lock+unlock) after decrypt: two
-    /// parking_lot Mutex ops per packet, on every inbound packet.
-    /// `try_admit_rx_counter` does the equivalent post-decrypt
-    /// validate-and-commit under a single lock — `commit` already
-    /// rejects out-of-window / already-seen / u64::MAX counters
-    /// internally, so the pre-decrypt `is_valid_rx_counter` probe is
-    /// redundant for safety. Replays are caught at commit time
-    /// either way; the only behavioral change is that replayed
-    /// packets pay AEAD verify before being rejected (cheaper than
-    /// burning a Mutex lock op on every non-replay).
+    /// Called after the packet has been decrypted (crypto-session perf
+    /// #132): a replay pays for the AEAD before it is refused, and every
+    /// other packet saves a lock. There is no check of the counter before
+    /// that, and none of how far it is ahead: see `ReplayWindow`.
     ///
-    /// Returns `true` exactly when [`Self::update_rx_counter`] would
-    /// return `true` on the same input — same novelty semantics,
-    /// same window contract, half the lock ops at 1 M pps. The
-    /// production RX paths (`mesh.rs`, `mod.rs`,
-    /// `session.rs::verify_and_touch_heartbeat`) call this instead
-    /// of the legacy two-step.
-    ///
-    /// The legacy `is_valid_rx_counter` + `update_rx_counter` pair
-    /// stays exposed for fuzz / regression tests that exercise the
-    /// validate-then-commit boundary as two observable steps.
+    /// The same as [`Self::update_rx_counter`]. The production RX paths
+    /// (`mesh.rs`, `mod.rs`, `session.rs::verify_and_touch_heartbeat`, the
+    /// leaf) call this one.
     #[inline]
     pub fn try_admit_rx_counter(&self, received: u64) -> bool {
         let mut w = self.rx_window.lock();
@@ -1199,15 +1131,6 @@ impl PacketCipher {
     pub fn is_behind_rx_window(&self, received: u64) -> bool {
         let newest = self.rx_window.lock().rx_counter;
         newest.saturating_sub(received) > ReplayWindow::WINDOW_SIZE
-    }
-
-    /// Check if a received counter is in the accept range and has not yet
-    /// been committed. Does not change state; callers still race with
-    /// [`Self::update_rx_counter`], which returns `false` on replay.
-    #[inline]
-    pub fn is_valid_rx_counter(&self, received: u64) -> bool {
-        let w = self.rx_window.lock();
-        w.is_valid(received)
     }
 }
 
@@ -1732,171 +1655,38 @@ mod tests {
         let session_id = 0x1234567890ABCDEF_u64;
         let cipher = PacketCipher::new(&key, session_id);
 
-        // Counter 0 should be valid initially
-        assert!(cipher.is_valid_rx_counter(0));
+        assert!(cipher.update_rx_counter(100));
 
-        // Update to counter 100
-        cipher.update_rx_counter(100);
+        // Ahead of the highest, and late but within the window
+        assert!(cipher.update_rx_counter(101));
+        assert!(cipher.update_rx_counter(200));
+        assert!(cipher.update_rx_counter(50));
 
-        // Counter 101 and above should be valid
-        assert!(cipher.is_valid_rx_counter(101));
-        assert!(cipher.is_valid_rx_counter(200));
-
-        // Counter within replay window should still be valid
-        assert!(cipher.is_valid_rx_counter(50)); // Within 1024 window
-
-        // Very old counter should be invalid (but we have a large window)
-        cipher.update_rx_counter(2000);
-        assert!(!cipher.is_valid_rx_counter(0)); // Too old
-
-        // Regression: far-future counters were accepted without limit.
-        // A valid packet with counter = u64::MAX would advance rx_counter,
-        // denying all subsequent legitimate packets.
-        assert!(
-            !cipher.is_valid_rx_counter(u64::MAX),
-            "counter far beyond MAX_FORWARD should be rejected"
-        );
-        // rx_counter is 2001 after update_rx_counter(2000), so
-        // MAX_FORWARD boundary is 2001 + WINDOW_SIZE (1024) = 3025.
-        // Pre-fix MAX_FORWARD was 65_536 (far past WINDOW_SIZE);
-        // any jump > WINDOW_SIZE forced the bitmap to be zeroed,
-        // erasing replay state for the previous 1023 counters.
-        assert!(
-            cipher.is_valid_rx_counter(3025),
-            "counter at MAX_FORWARD boundary should be accepted"
-        );
-        assert!(
-            !cipher.is_valid_rx_counter(3026),
-            "counter just past MAX_FORWARD should be rejected"
-        );
+        // Never seen, but the window no longer reaches back to it
+        assert!(cipher.update_rx_counter(2000));
+        assert!(!cipher.update_rx_counter(0));
     }
 
-    /// Pin: a forward jump greater than `WINDOW_SIZE` is rejected
-    /// before it can zero the bitmap. Pre-fix `MAX_FORWARD` was
-    /// 65_536 — a single authenticated packet whose counter
-    /// jumped past `rx_counter + WINDOW_SIZE` would clear the
-    /// bitmap, marking the previous 1023 counters as
-    /// "unseen" and replayable.
+    /// A session that lost any number of packets goes on, and what was
+    /// admitted before the jump stays refused.
     #[test]
-    fn replay_window_rejects_jump_beyond_window_size() {
-        let key = [0x42u8; 32];
-        let cipher = PacketCipher::new(&key, 0xCAFEu64);
-
-        // Burn 100 counters in.
-        for c in 0..100u64 {
-            cipher.update_rx_counter(c);
+    fn a_jump_of_any_size_is_admitted_and_lets_no_replay_in() {
+        for jump in [1, 1022, 1023, 1024, 1025, 65_537, 1 << 40] {
+            let cipher = PacketCipher::new(&[0x42; 32], 0xCAFE);
+            (0..100).for_each(|n| assert!(cipher.try_admit_rx_counter(n)));
+            let top = 99 + jump;
+            assert!(cipher.try_admit_rx_counter(top), "jump of {jump}");
+            for seen in (0..100).chain([top]) {
+                assert!(!cipher.try_admit_rx_counter(seen), "{seen}, {jump}");
+            }
+            assert!(cipher.try_admit_rx_counter(top + 1), "the next in order");
+            // One that the jump passed over still counts while the window
+            // reaches back to it.
+            if jump > 1023 {
+                assert!(cipher.try_admit_rx_counter(top + 1 - 1023));
+                assert!(!cipher.try_admit_rx_counter(top + 1 - 1024));
+            }
         }
-        // rx_counter is now 100. A jump of WINDOW_SIZE = 1024
-        // (target = 100 + 1024 = 1124) is the boundary; one past
-        // (1125) must be rejected.
-        assert!(
-            cipher.is_valid_rx_counter(1124),
-            "counter at WINDOW_SIZE boundary must still be accepted"
-        );
-        assert!(
-            !cipher.is_valid_rx_counter(1125),
-            "counter past WINDOW_SIZE must be rejected — accepting it \
-             would zero the bitmap and re-open the prior {} counters \
-             to replay",
-            1024,
-        );
-
-        // After committing a counter near the boundary, prior
-        // counters in the window are still tracked (not zeroed).
-        cipher.update_rx_counter(1124);
-        // 1124 was just committed; replaying it must fail.
-        assert!(
-            !cipher.is_valid_rx_counter(1124),
-            "just-committed counter must remain non-replayable"
-        );
-        // A counter from before the jump (e.g. 99) is now far
-        // behind rx_counter. With WINDOW_SIZE=1024, age = 1125 -
-        // 1 - 99 = 1025 > 1024, so it's outside the window and
-        // rejected as too-old (correct — these old counters were
-        // already committed before the jump and the bitmap still
-        // tracks them within the window).
-        assert!(
-            !cipher.is_valid_rx_counter(99),
-            "counter from before the jump must reject as too-old"
-        );
-    }
-
-    /// Regression: `received == u64::MAX` must be rejected at
-    /// `is_valid` AND at `commit`. Pre-fix the absolute ceiling
-    /// could be committed: `rx_counter` saturated at
-    /// `u64::MAX`, then commit's `rx_counter == u64::MAX` early
-    /// return rejected every subsequent legitimate packet —
-    /// permanent receive-path poisoning from a single
-    /// authenticated packet that happened to ride the ceiling
-    /// nonce.
-    ///
-    /// The trigger requires `rx_counter` to be within
-    /// `MAX_FORWARD` of `u64::MAX` already (otherwise
-    /// `is_valid`'s `MAX_FORWARD` ceiling already rejects), so
-    /// reproducing it via the public API is gated behind
-    /// committing one packet near the ceiling. We exercise both
-    /// the `is_valid` gate and the `commit` defense-in-depth
-    /// guard.
-    #[test]
-    fn replay_window_ceiling_counter_does_not_poison_receive_path() {
-        let key = [0x42u8; 32];
-        let cipher = PacketCipher::new(&key, 0xC0FFEEu64);
-
-        // Walk rx_counter up to u64::MAX - 1 in one accepted
-        // commit. We can't use `update_rx_counter` directly here
-        // because it must clear `is_valid`; we cheat by locking
-        // the inner ReplayWindow and setting `rx_counter`
-        // directly so the next commit sees a near-ceiling state.
-        // Visibility note: ReplayWindow is mod-private but this
-        // test lives in the same `mod tests`, so we can reach
-        // the field.
-        {
-            let mut w = cipher.rx_window.lock();
-            // Set the window to "everything just before the
-            // ceiling has already been seen": rx_counter sits
-            // at u64::MAX - MAX_FORWARD so that `is_valid` would
-            // accept any counter in [u64::MAX - MAX_FORWARD,
-            // u64::MAX - MAX_FORWARD + MAX_FORWARD] = […, u64::MAX].
-            w.rx_counter = u64::MAX - ReplayWindow::MAX_FORWARD;
-        }
-
-        // is_valid for `u64::MAX` must reject (the ceiling
-        // guard) — even though arithmetic-wise it's within
-        // MAX_FORWARD.
-        assert!(
-            !cipher.is_valid_rx_counter(u64::MAX),
-            "u64::MAX must be rejected by is_valid even when in MAX_FORWARD range"
-        );
-
-        // commit for `u64::MAX` must also reject directly. Pre-
-        // fix this would saturate rx_counter to u64::MAX and
-        // poison the receive path; post-fix the early return
-        // refuses without mutating state.
-        assert!(
-            !cipher.update_rx_counter(u64::MAX),
-            "commit on u64::MAX must reject — accepting it saturates rx_counter and poisons the receive path"
-        );
-
-        // Confirm rx_counter was not advanced to u64::MAX (the
-        // poisoning state). It remains at the pre-test value.
-        let post = cipher.rx_window.lock().rx_counter;
-        assert_eq!(
-            post,
-            u64::MAX - ReplayWindow::MAX_FORWARD,
-            "rx_counter must not have been mutated by the rejected u64::MAX commit"
-        );
-
-        // A legitimate counter just below the ceiling still
-        // works — we haven't broken the normal accept path.
-        let safe = u64::MAX - 1;
-        assert!(
-            cipher.is_valid_rx_counter(safe),
-            "u64::MAX - 1 must still be acceptable when in MAX_FORWARD range"
-        );
-        assert!(
-            cipher.update_rx_counter(safe),
-            "u64::MAX - 1 must still commit when in MAX_FORWARD range"
-        );
     }
 
     #[test]
@@ -2001,21 +1791,15 @@ mod tests {
         // wrapped to 0 when received == u64::MAX. Saturating_add
         // closed that wrap, but saturating still let rx_counter
         // reach u64::MAX — and once there, the receive path was
-        // permanently dead (every subsequent counter rejected by
-        // the `rx_counter == u64::MAX` early return). The current
-        // fix refuses `received == u64::MAX` outright at both
-        // `is_valid` and `commit`, so the wrap-arithmetic path
-        // is now unreachable.
+        // permanently dead. `commit` refuses it, as it does every
+        // counter from COUNTER_LIMIT up.
         let key = [0x42u8; 32];
         let cipher = PacketCipher::new(&key, 0x1234);
 
         // Advance counter to a high value first
         assert!(cipher.update_rx_counter(1000));
 
-        // u64::MAX is rejected outright now — both at is_valid
-        // (the gate) and at commit (defense-in-depth). The
-        // refusal happens before any saturating arithmetic so
-        // wrap-to-0 is unreachable by construction.
+        // The refusal happens before any arithmetic on it.
         assert!(
             !cipher.update_rx_counter(u64::MAX),
             "u64::MAX must be rejected at commit; pre-fix it was \
@@ -2035,7 +1819,7 @@ mod tests {
 
     #[test]
     fn test_replay_bitmap_rejects_duplicate_counter() {
-        // Regression: `is_valid_rx_counter` used to only check that a
+        // Regression: the replay check used to only test that a
         // received counter fell inside a ±window around the max seen
         // value and did not track which specific counters had already
         // been processed. An attacker could replay a decrypted packet
@@ -2046,34 +1830,61 @@ mod tests {
         let cipher = PacketCipher::new(&key, 0x1234);
 
         // First delivery: novel → accepted and committed.
-        assert!(cipher.is_valid_rx_counter(100));
         assert!(cipher.update_rx_counter(100));
 
-        // Replay of the same counter: rejected on both sides.
-        assert!(
-            !cipher.is_valid_rx_counter(100),
-            "replayed counter must fail the validity check"
-        );
-        assert!(
-            !cipher.update_rx_counter(100),
-            "replayed counter must fail the commit-time check too, \
-             closing the TOCTOU race between check and commit"
-        );
+        // Replay of the same counter: rejected.
+        assert!(!cipher.update_rx_counter(100));
 
         // Out-of-order but distinct counter within the window: accepted once.
-        assert!(cipher.is_valid_rx_counter(50));
         assert!(cipher.update_rx_counter(50));
         // Same counter replayed: rejected.
-        assert!(!cipher.is_valid_rx_counter(50));
         assert!(!cipher.update_rx_counter(50));
 
         // Counters outside the window after the peer advances far ahead
         // remain rejected.
         assert!(cipher.update_rx_counter(10_000));
         assert!(
-            !cipher.is_valid_rx_counter(100),
+            !cipher.update_rx_counter(100),
             "counter that has slid out of the window is no longer valid"
         );
+    }
+
+    /// A sender that has used every counter up stops. Going round to 0 would
+    /// use nonces a second time under the same key.
+    #[test]
+    fn a_sender_stops_at_the_end_of_its_counter() {
+        for start in [COUNTER_LIMIT - 1, u64::MAX - 1, u64::MAX] {
+            let counter = Arc::new(AtomicU64::new(start));
+            let tx = PacketCipher::with_shared_tx_counter(&[7; 32], 1, counter);
+            if start < COUNTER_LIMIT {
+                let (sealed, last) = tx.encrypt(b"", b"last").unwrap();
+                let rx = PacketCipher::new(&[7; 32], 1);
+                assert_eq!(rx.decrypt(last, b"", &sealed).unwrap(), b"last");
+                assert!(rx.try_admit_rx_counter(last), "the window takes it");
+            }
+            for _ in 0..3 {
+                assert!(tx.encrypt(b"", b"x").is_err());
+                assert!(tx.encrypt_in_place(b"", &mut BytesMut::new()).is_err());
+                assert!(tx.encrypt_in_place_detached(b"", &mut []).is_err());
+                assert_eq!(tx.current_tx_counter(), COUNTER_LIMIT);
+            }
+        }
+    }
+
+    /// The highest counter that is admitted leaves the window in order: what
+    /// is above it was never usable, and the late ones below still count.
+    #[test]
+    fn the_last_counter_leaves_the_late_ones_welcome() {
+        let cipher = PacketCipher::new(&[7; 32], 1);
+        let last = COUNTER_LIMIT - 1;
+        assert!(cipher.try_admit_rx_counter(last));
+        for n in [last, COUNTER_LIMIT, u64::MAX - 1, u64::MAX, last - 1024] {
+            assert!(!cipher.try_admit_rx_counter(n), "{n}");
+        }
+        for late in last - 1023..last {
+            assert!(cipher.try_admit_rx_counter(late));
+            assert!(!cipher.try_admit_rx_counter(late), "a replay");
+        }
     }
 
     /// Refused for its age, and not for having been seen.
@@ -2108,26 +1919,20 @@ mod tests {
         // The earlier counters must still be rejected as replays.
         for c in [10u64, 20, 30, 530] {
             assert!(
-                !cipher.is_valid_rx_counter(c),
-                "counter {c} should remain marked as seen after window slide"
-            );
-            assert!(
                 !cipher.update_rx_counter(c),
-                "commit of already-seen counter {c} must return false"
+                "counter {c} should remain marked as seen after window slide"
             );
         }
 
         // A never-seen counter still inside the window is accepted.
-        assert!(cipher.is_valid_rx_counter(25));
         assert!(cipher.update_rx_counter(25));
     }
 
     #[test]
     fn test_replay_commit_rejects_out_of_window_counter() {
         // A counter that has already slid out of the 1024-wide retained
-        // window must be rejected by both `is_valid_rx_counter` and
-        // `update_rx_counter`. Otherwise an attacker could resurrect a
-        // very old, previously-decrypted packet once the bitmap no
+        // window must be rejected. Otherwise an attacker could resurrect
+        // a very old, previously-decrypted packet once the bitmap no
         // longer remembers it.
         let key = [0x42u8; 32];
         let cipher = PacketCipher::new(&key, 0x1234);
@@ -2136,16 +1941,8 @@ mod tests {
         assert!(cipher.update_rx_counter(5_000));
 
         // Counter 100 is now 4899 behind rx_counter-1 (= 4999), far past
-        // the 1024 window. Both the read-only check and the commit must
-        // reject it.
-        assert!(
-            !cipher.is_valid_rx_counter(100),
-            "out-of-window counter must fail validity"
-        );
-        assert!(
-            !cipher.update_rx_counter(100),
-            "out-of-window counter must also fail at commit time"
-        );
+        // the 1024 window.
+        assert!(!cipher.update_rx_counter(100));
     }
 
     #[test]
@@ -2157,8 +1954,8 @@ mod tests {
         //
         // The earlier fix added a `rx_counter == u64::MAX` early
         // return so subsequent commits were refused. The newer
-        // fix goes further: `received == u64::MAX` is refused at
-        // the gate, so `rx_counter` never reaches the ceiling.
+        // fix goes further: every counter from COUNTER_LIMIT up is
+        // refused, so `rx_counter` never reaches the ceiling.
         // Both the original "no replay accepted" property and the
         // stronger "ceiling never reachable" property hold.
         let key = [0x42u8; 32];
@@ -2177,18 +1974,6 @@ mod tests {
         assert!(
             !cipher.update_rx_counter(u64::MAX),
             "second commit of u64::MAX must also be rejected"
-        );
-
-        // The receive path's actual gate against far-future
-        // counters is `is_valid_rx_counter` (see session.rs:671),
-        // not `update_rx_counter`. is_valid catches `u64::MAX - 1`
-        // here because `MAX_FORWARD == WINDOW_SIZE == 1024` and
-        // `u64::MAX - 1` is well past that boundary. The
-        // production code calls `is_valid_rx_counter` *before*
-        // `update_rx_counter` so this is the right gate.
-        assert!(
-            !cipher.is_valid_rx_counter(u64::MAX - 1),
-            "u64::MAX - 1 from rx_counter=0 must reject at is_valid (past MAX_FORWARD)"
         );
     }
 

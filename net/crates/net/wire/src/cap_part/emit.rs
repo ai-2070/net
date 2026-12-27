@@ -24,7 +24,20 @@
 //!   revision and its `part_count`, with the new expiry. A revision also
 //!   carries a refresh when the last extension is more than half a TTL
 //!   old, so a change landing on a keep-alive tick does not leave the
-//!   unchanged entries unextended.
+//!   unchanged entries unextended. The latest refresh is kept when a
+//!   revision follows it, for the peers that were not sent it
+//!   ([`PartEmitter::catch_up`]).
+//! - **Expiries do not go back within an era.** An announcement that asks
+//!   for an earlier expiry than the era has signed already (a shorter TTL)
+//!   is signed with that one. A changed entry then lasts as long as the
+//!   unchanged ones were promised to, the refreshes resume when they have
+//!   something to extend, and no record expires before an older one it
+//!   replaces. It sends no part. A new era for the shorter expiry would
+//!   cost the whole set at each change between two TTLs, and a node's own
+//!   announce and keep-alive may well use two. The shorter TTL takes effect
+//!   as the promise already given runs out, or with the next era. No
+//!   expiry is signed for more than a day ahead, as receivers hold no part
+//!   for longer.
 //! - **Renewal before a hand-out (review after v0.48).** A receiver
 //!   refuses an expired part before anything else, refreshes
 //!   notwithstanding, so parts held as first signed are useless one TTL
@@ -53,6 +66,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::receiver::MAX_TTL_SECS;
 use super::{
     encode_refresh_part, pack_records, renew_part, EntryKind, EntryRecord, PartError, PartHeader,
     UnsignedPart, Want,
@@ -268,11 +282,16 @@ struct EraState {
     /// The expiry of the era's latest refresh, which the held parts are
     /// renewed to ([`PartEmitter::renew_held`]); 0 before the first one.
     renew_to: u32,
-    /// The latest refresh of the current revision: `(expiry, bytes)`.
+    /// The latest refresh: `(expiry, bytes)`.
     refresh: Option<(u32, Bytes)>,
+    /// The revision `refresh` names: the current one, or an earlier one if
+    /// a revision followed. What that revision changed expires no earlier.
+    refresh_revision: u32,
     /// The expiry every live entry is extended to at least (the era's
     /// full emission or the latest refresh).
     covered_expiry: u32,
+    /// The latest expiry signed in the era. None signed later is before it.
+    latest_expiry: u32,
     /// The era fence the era was started under.
     fence: Vec<u8>,
 }
@@ -459,7 +478,8 @@ pub struct SentMark {
     pub era: u64,
     /// The highest revision of it sent.
     pub revision: u32,
-    /// The expiry of the refresh sent with it, if any.
+    /// The expiry of the latest refresh when it was sent, if any: all the
+    /// peer has of the era lasts until then.
     pub refresh: Option<u32>,
 }
 
@@ -562,7 +582,9 @@ impl PartEmitter {
     /// entries are `entries` (the `node` entry first), valid until
     /// `expiry` (unix seconds) for `ttl_secs`. `fence` is the era fence
     /// (a change starts a new era). Announcements not newer than the last
-    /// one synced change nothing, unless no era is held.
+    /// one synced change nothing, unless no era is held. An `expiry` before
+    /// the latest one signed in the era counts as that one, and one more than
+    /// a day ahead as a day (see the module docs).
     ///
     /// THEOREM. If this succeeds for an announcement it takes up, the emitter
     /// asserts exactly the set `entries`. Either that is the set it asserted
@@ -608,6 +630,8 @@ impl PartEmitter {
         self.entity = entity;
         self.origin = Some(origin);
         self.synced_version = Some(version);
+        let longest = (now_unix_ms / 1000).saturating_add(u64::from(MAX_TTL_SECS));
+        let expiry = u64::from(expiry).min(longest) as u32;
 
         let Some(state) = self.state.as_ref() else {
             return self.start_era(entries, fence, expiry, now_unix_ms, sign);
@@ -640,8 +664,9 @@ impl PartEmitter {
         let revision = state.revision + 1;
         let era = state.era;
         let refresh_due = state.covered_expiry < expiry.saturating_sub(ttl_secs / 2);
+        let signed_until = expiry.max(state.latest_expiry);
         let records = records_of(&upserts, &tombstones);
-        let parts = self.sign_revision(era, revision, &records, expiry, sign)?;
+        let parts = self.sign_revision(era, revision, &records, signed_until, sign)?;
         let count = parts.len();
 
         let Some(state) = self.state.as_mut() else {
@@ -649,10 +674,10 @@ impl PartEmitter {
         };
         state.revision = revision;
         state.revisions.push(parts);
-        state.signed_until.push(expiry);
+        state.signed_until.push(signed_until);
         state.live = live_of(entries);
         state.tombstoned = tombstoned_after;
-        state.refresh = None;
+        state.latest_expiry = signed_until;
         #[cfg(verus_only)]
         proof! {
             let was = old(self).state->0;
@@ -662,10 +687,16 @@ impl PartEmitter {
             }
             assert(state.sized());
             assert(state.wf(old(self).scope));
+            assert(state.grew_from(was));
         }
+        #[cfg(verus_only)]
+        proof_decl! { let ghost revised = *state; }
         self.counters.revisions_emitted += 1;
         if refresh_due {
-            self.make_refresh(expiry, sign)?;
+            let refreshed = self.make_refresh(expiry, sign);
+            #[cfg(verus_only)]
+            proof! { self.state->0.grew_on(revised, old(self).state->0); }
+            refreshed?;
         }
         #[cfg(verus_only)]
         proof! {
@@ -719,7 +750,9 @@ impl PartEmitter {
             signed_until: vec![expiry],
             renew_to: 0,
             refresh: None,
+            refresh_revision: 0,
             covered_expiry: expiry,
+            latest_expiry: expiry,
             fence: fence.to_vec(),
         });
         self.counters.eras_started += 1;
@@ -744,17 +777,20 @@ impl PartEmitter {
         Ok(Emitted::Refresh)
     }
 
-    /// A refresh of the current revision, valid until `expiry`. The era's
+    /// A refresh of the current revision, valid until `expiry`, or until the
+    /// latest expiry signed in the era if that is later. The era's
     /// held parts are to be renewed to it before they are handed out
     /// ([`Self::renew_held`]).
     #[cfg_attr(verus_only, verus_spec(r =>
         requires old(self).wf(), old(self).counters.parts_signed < u64::MAX, old(self).counters.refreshes_emitted < u64::MAX,
+            old(self).state matches Some(s) ==> expiry > s.covered_expiry,
         ensures final(self).wf(), final(self).only_refreshed(*old(self)),
     ))]
     fn make_refresh(&mut self, expiry: u32, sign: Signer<'_>) -> Result<(), PartError> {
         let Some(state) = self.state.as_ref() else {
             return Ok(());
         };
+        let expiry = expiry.max(state.latest_expiry);
         let header = PartHeader {
             hop_count: 0,
             entity_id: self.entity,
@@ -777,8 +813,10 @@ impl PartEmitter {
         self.counters.refreshes_emitted += 1;
         if let Some(state) = self.state.as_mut() {
             state.refresh = Some((expiry, bytes));
-            state.covered_expiry = state.covered_expiry.max(expiry);
+            state.refresh_revision = state.revision;
+            state.covered_expiry = expiry;
             state.renew_to = expiry;
+            state.latest_expiry = expiry;
         }
         self.refresh_broadcast = false;
         Ok(())
@@ -842,7 +880,7 @@ impl PartEmitter {
             *final(self) == (PartEmitter { counters: EmitCounters { parts_signed: final(self).counters.parts_signed, ..old(self).counters }, ..*old(self) }),
             old(self).counters.parts_signed <= final(self).counters.parts_signed <= old(self).counters.parts_signed + u16::MAX,
             r matches Ok(parts) ==> parts@.len() <= u16::MAX && (records@.len() > 0 ==> parts@.len() > 0)
-                && is_revision(parts@, old(self).scope, era, revision, expiry) && carries(parts@, old(self).scope, recs(records@)),
+                && is_revision(parts@, old(self).scope, era, revision, expiry) && none_after(parts@, expiry) && carries(parts@, old(self).scope, recs(records@)),
     ))]
     fn sign_revision(
         &mut self,
@@ -859,7 +897,7 @@ impl PartEmitter {
                 invariant
                     *self == *old(self), count == packed@.len(), it.seq().len() == packed@.len(),
                     forall|i: int| 0 <= i < packed@.len() ==> #[trigger] it.seq()[i] == (i as usize, &packed@[i]),
-                    out@.len() == it.index(),
+                    out@.len() == it.index(), none_after(out@, expiry),
                     forall|n: int| 0 <= n < out@.len() ==> is_part(bytes_view(&#[trigger] out@[n]), self.scope, era, revision, n, count as int, expiry)
                         && body_of(bytes_view(&out@[n])) == packed@[n].laid().1 && (bytes_view(&out@[n])[2] == 1) == packed@[n].laid().0,
         ))]
@@ -911,7 +949,7 @@ impl PartEmitter {
 
     /// The parts a broadcast sends now: every revision of the current era
     /// not yet handed to a broadcast (the whole era after an era change),
-    /// then the current refresh if it was not. Empty when nothing is new.
+    /// then the latest refresh if it was not. Empty when nothing is new.
     #[cfg_attr(verus_only, verus_spec(out =>
         requires old(self).wf(),
         ensures
@@ -950,8 +988,11 @@ impl PartEmitter {
     /// The parts ONE peer lacks, given what it was sent (`mark`, from the
     /// last call for that peer; `None` for a peer sent nothing yet): the
     /// whole current era when `mark` is of another era, else the
-    /// revisions after the one it was sent, then the current refresh if
-    /// it is not the one it was sent. Returns the peer's new mark (`None`
+    /// revisions after the one it was sent, then the latest refresh if
+    /// it is not the one it was sent, also when a revision followed that
+    /// refresh: the entries that revision did not change need it. (A peer
+    /// given the whole era needs a refresh of an earlier revision for
+    /// nothing: its parts are renewed.) Returns the peer's new mark (`None`
     /// while no era is held). Unlike [`Self::take_broadcast`], whose
     /// cursor is shared, a node announcing to its peers one at a time
     /// keeps one mark per peer, so every peer — a new session, a second
@@ -962,7 +1003,8 @@ impl PartEmitter {
     ///
     /// THEOREM. The parts are all of every revision after the mark's if the
     /// mark is of the held era, and all of the era otherwise; then the refresh
-    /// held, unless the mark names its expiry. None expires before the latest
+    /// held, unless the mark names its expiry, or all of the era was given and
+    /// the refresh is of an earlier revision. None expires before the latest
     /// refresh, if `renew_held` succeeded since that refresh or the mark is not
     /// behind. This does not panic for a mark below revision `u32::MAX`.
     #[cfg_attr(verus_only, verus_spec(r =>
@@ -995,7 +1037,12 @@ impl PartEmitter {
             Some(mark) if mark.era == state.era => mark.refresh,
             _ => None,
         };
-        if refresh != sent_refresh || from == 0 {
+        let lacks_refresh = if from == 0 {
+            state.refresh_revision == state.revision
+        } else {
+            refresh != sent_refresh
+        };
+        if lacks_refresh {
             if let Some((_, bytes)) = &state.refresh {
                 out.push(bytes.clone());
             }
@@ -1013,7 +1060,8 @@ impl PartEmitter {
     }
 
     /// Everything of the current era, for a newly attached direct peer:
-    /// every revision's parts in order, then the current refresh. As held:
+    /// every revision's parts in order, then the current revision's refresh,
+    /// if there is one. As held:
     /// run [`Self::renew_held`] first.
     #[cfg_attr(verus_only, verus_spec(out =>
         requires self.wf(), self.ready(None),
@@ -1033,8 +1081,10 @@ impl PartEmitter {
         #[cfg(verus_only)]
         proof! { state.vouches_all(self.scope); }
         let mut out = state.parts_from(0);
-        if let Some((_, refresh)) = &state.refresh {
-            out.push(refresh.clone());
+        if state.refresh_revision == state.revision {
+            if let Some((_, refresh)) = &state.refresh {
+                out.push(refresh.clone());
+            }
         }
         #[cfg(verus_only)]
         proof! { assert(views(out@) =~= state.lacking(None)); }
@@ -1042,16 +1092,18 @@ impl PartEmitter {
     }
 
     /// One part from which a peer learns the current era and revision
-    /// (and repairs the rest with `Want`s): the current refresh, else the
-    /// first part of the current revision.
+    /// (and repairs the rest with `Want`s): the current revision's refresh,
+    /// else the first part of the current revision.
     #[cfg_attr(verus_only, verus_spec(r =>
         requires self.wf(),
         ensures r matches Some(b) ==> self.gives(seq![bytes_view(&b)]) && self.at() == Some((slot(bytes_view(&b)).era, slot(bytes_view(&b)).revision)),
     ))]
     pub fn beacon(&self) -> Option<Bytes> {
         let state = self.state.as_ref()?;
-        if let Some((_, refresh)) = &state.refresh {
-            return Some(refresh.clone());
+        if state.refresh_revision == state.revision {
+            if let Some((_, refresh)) = &state.refresh {
+                return Some(refresh.clone());
+            }
         }
         let parts = state.revisions.get(state.revision as usize)?;
         Some(parts.first()?.clone())

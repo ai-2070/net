@@ -20,7 +20,8 @@ impl Call<'_> {
     pub(super) open spec fn did(self, b: CapPartReceiver, a: CapPartReceiver) -> bool {
         match self {
             Call::Receive { origin, part, now, .. } => exists|accepted: bool| #[trigger] a.received(b, StreamId { origin, scope: part.header.scope },
-                (part.header.era, part.header.revision), now.secs(), accepted),
+                (part.header.era, part.header.revision), now.secs(), accepted)
+                && a.regains(b, StreamId { origin, scope: part.header.scope }, part),
             Call::Tick { now } => a.aged(b, now.secs()),
             _ => a.undisturbed(b),
         }
@@ -71,6 +72,7 @@ pub(super) fn any_calls(rx: &mut CapPartReceiver, calls: Vec<Call<'_>>, Ghost(s)
         states@.len() == calls@.len() + 1, states@[0] == *old(rx), states@[calls@.len() as int] == *final(rx),
         stood(states@, calls@, s) ==> fenced(*final(rx), *old(rx), s),
         forall|i: int| 0 <= i < calls@.len() ==> (#[trigger] calls@[i]).did(states@[i], states@[i + 1]),
+        forall|i: int| 0 <= i < states@.len() ==> (#[trigger] states@[i]).wf(),
 {
     let ghost all = calls@;
     let ghost mut states = seq![*rx];
@@ -79,6 +81,7 @@ pub(super) fn any_calls(rx: &mut CapPartReceiver, calls: Vec<Call<'_>>, Ghost(s)
             forall|i: int| 0 <= i < all.len() ==> (#[trigger] all[i] matches Call::Receive { part, .. } ==> part.in_range()),
             stood(states, all.take(it.index() as int), s) ==> fenced(*rx, *old(rx), s),
             forall|i: int| 0 <= i < it.index() ==> (#[trigger] all[i]).did(states[i], states[i + 1]),
+            forall|i: int| 0 <= i < states.len() ==> (#[trigger] states[i]).wf(),
     {
         let ghost (before, n, earlier) = (*rx, it.index() as int, states);
         match call {

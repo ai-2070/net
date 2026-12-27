@@ -274,7 +274,9 @@ impl PacketBuilder {
 
         // Encrypt the in-place payload region. ChaCha20-Poly1305
         // encryption cannot fail with valid inputs — an error
-        // here indicates memory corruption or a cipher library bug.
+        // here indicates memory corruption or a cipher library bug,
+        // or a session that has used up its packet counters (nearly
+        // 2^64), which must not go out under a counter used before.
         let (counter, tag) = match self
             .cipher
             .encrypt_in_place_detached(&aad, &mut self.packet[HEADER_SIZE..])

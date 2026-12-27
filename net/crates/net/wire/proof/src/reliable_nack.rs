@@ -9,8 +9,8 @@ pub open spec fn has_bit(bits: u64, i: u64) -> bool { bits & (1u64 << i) != 0 }
 pub open spec fn names(next: u64, bits: u64, n: u64) -> bool {
     n == next || next < n <= next + 64 && has_bit(bits, (n - next - 1) as u64)
 }
-/// The number that bit `i` stands for. There is none above `u64::MAX`.
-pub open spec fn number_at(next: u64, i: u64) -> u64 { if next + 1 + i > u64::MAX { u64::MAX } else { (next + 1 + i) as u64 } }
+/// The number that bit `i` stands for, if there is one: none is above `u64::MAX`.
+pub open spec fn number_at(next: u64, i: u64) -> Option<u64> { if next + 1 + i > u64::MAX { None } else { Some((next + 1 + i) as u64) } }
 
 pub proof fn lowest(bits: u64, k: u32)
     requires bits != 0, k == u64_trailing_zeros(bits)
@@ -38,7 +38,7 @@ impl Missing {
         &&& !b.started ==> self.bits == b.bits && r == Some(b.next_expected)
         &&& b.started && b.bits == 0 ==> self == b && r is None
         &&& b.started && b.bits != 0 ==> exists|k: u64| {
-            &&& k < 64 && #[trigger] has_bit(b.bits, k) && r == Some(number_at(b.next_expected, k))
+            &&& k < 64 && #[trigger] has_bit(b.bits, k) && r == number_at(b.next_expected, k)
             &&& forall|i: u64| i < k ==> !#[trigger] has_bit(b.bits, i)
             &&& forall|i: u64| i < 64 ==> (#[trigger] has_bit(self.bits, i) <==> has_bit(b.bits, i) && i != k)
         }
@@ -56,14 +56,12 @@ proof fn fewer(a: u64, b: u64, k: u64, i: nat)
 { if i < 64 { assert(has_bit(a, i as u64) <==> has_bit(b, i as u64) && i != k); fewer(a, b, k, i + 1); } }
 
 /// THEOREM. The sequences that `NackPayload::missing_sequences` gives for a NACK are the ones it
-/// names, each once and in ascending order, if the next expected one is at least 64 below
-/// `u64::MAX`. For any other NACK they are at most 65, the last ones `u64::MAX`, and nothing overflows.
+/// names, each once and in ascending order, and at most 65. This holds for any NACK: a bit for a number
+/// above `u64::MAX` names none.
 fn missing_sequences(next: u64, bits: u64) -> (all: Vec<u64>)
     ensures all@.len() <= 65,
-        next <= u64::MAX - 64 ==> {
-            &&& forall|n: u64| #[trigger] all@.contains(n) <==> names(next, bits, n)
-            &&& forall|i: int, j: int| 0 <= i < j < all@.len() ==> #[trigger] all@[i] < #[trigger] all@[j]
-        },
+        forall|n: u64| #[trigger] all@.contains(n) <==> names(next, bits, n),
+        forall|i: int, j: int| 0 <= i < j < all@.len() ==> #[trigger] all@[i] < #[trigger] all@[j],
 {
     let mut missing = Missing::new(next, bits);
     let mut all: Vec<u64> = Vec::new();
@@ -74,7 +72,7 @@ fn missing_sequences(next: u64, bits: u64) -> (all: Vec<u64>)
             missing.next_expected == next, from <= 64,
             !missing.started ==> missing.bits == bits && all@.len() == 0 && from == 0,
             forall|i: u64| i < 64 ==> (#[trigger] has_bit(missing.bits, i) <==> has_bit(bits, i) && i >= from),
-            missing.started && next <= u64::MAX - 64 ==> {
+            missing.started ==> {
                 &&& forall|n: u64| #[trigger] all@.contains(n) <==> names(next, bits, n) && n <= next + from
                 &&& forall|i: int, j: int| 0 <= i < j < all@.len() ==> #[trigger] all@[i] < #[trigger] all@[j]
             },
@@ -84,8 +82,17 @@ fn missing_sequences(next: u64, bits: u64) -> (all: Vec<u64>)
         let Some(n) = missing.advance() else {
             proof {
                 assert forall|i: u64| i < 64 implies !#[trigger] has_bit(0, i) by { assert(0u64 & (1u64 << i) == 0) by (bit_vector); }
-                assert forall|n: u64| names(next, bits, n) && next <= u64::MAX - 64 implies n <= next + from by {
-                    if n != next { assert(!has_bit(b.bits, (n - next - 1) as u64)); }
+                assert forall|n: u64| #[trigger] names(next, bits, n) implies n <= next + from by {
+                    if n != next {
+                        let i = (n - next - 1) as u64;
+                        if b.bits != 0 {
+                            // Naming stopped at a bit whose number is too high, and `n` is not.
+                            let k = choose|k: u64| k < 64 && #[trigger] has_bit(b.bits, k) && number_at(next, k) is None
+                                && (forall|i: u64| i < k ==> !#[trigger] has_bit(b.bits, i));
+                            assert(i < k);
+                        }
+                        assert(!has_bit(b.bits, i));
+                    }
                 }
             }
             return all;
@@ -97,7 +104,7 @@ fn missing_sequences(next: u64, bits: u64) -> (all: Vec<u64>)
                 if had.contains(m) { let i = had.index_of(m); assert(all@[i] == m); }
             }
             if b.started {
-                let k = choose|k: u64| k < 64 && #[trigger] has_bit(b.bits, k) && n == number_at(next, k)
+                let k = choose|k: u64| k < 64 && #[trigger] has_bit(b.bits, k) && Some(n) == number_at(next, k)
                     && (forall|i: u64| i < k ==> !#[trigger] has_bit(b.bits, i))
                     && (forall|i: u64| i < 64 ==> (#[trigger] has_bit(missing.bits, i) <==> has_bit(b.bits, i) && i != k));
                 fewer(missing.bits, b.bits, k, 0);
@@ -105,7 +112,7 @@ fn missing_sequences(next: u64, bits: u64) -> (all: Vec<u64>)
                 assert forall|i: u64| i < 64 implies (#[trigger] has_bit(missing.bits, i) <==> has_bit(bits, i) && i >= from) by {
                     if i < k { assert(!has_bit(b.bits, i)); }
                 }
-                if next <= u64::MAX - 64 {
+                {
                     assert forall|m: u64| #[trigger] all@.contains(m) <==> names(next, bits, m) && m <= next + from by {
                         assert(had.contains(m) <==> names(next, bits, m) && m <= next + was);
                         if m > next && m <= next + from { assert(has_bit(b.bits, (m - next - 1) as u64) <==> has_bit(bits, (m - next - 1) as u64) && m - next - 1 >= was); }

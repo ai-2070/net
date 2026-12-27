@@ -43,13 +43,8 @@ impl Missing {
         #[cfg(verus_only)]
         proof! { lowest(self.bits, bit); }
         self.bits &= self.bits - 1;
-        // `next_expected + 1 + bit` cannot overflow in any realistic
-        // stream (2^64 packets is far beyond any deployment).
-        Some(
-            self.next_expected
-                .saturating_add(1)
-                .saturating_add(bit as u64),
-        )
+        // Past `u64::MAX` there is no number, and none for a later bit.
+        self.next_expected.checked_add(bit as u64 + 1)
     }
 }
 

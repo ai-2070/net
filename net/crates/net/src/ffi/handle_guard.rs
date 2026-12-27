@@ -292,6 +292,28 @@ mod tests {
         assert_eq!(g.active_ops.load(Ordering::SeqCst), 0);
     }
 
+    /// A thread that is in an op on `g` when this returns, and stays in it
+    /// until the flag is set.
+    fn hold_an_op(g: &Arc<HandleGuard>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let (entered, release) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (g, entered_op, release_op) = (g.clone(), entered.clone(), release.clone());
+        let worker = std::thread::spawn(move || {
+            let op = g.try_enter().expect("op must enter");
+            entered_op.store(true, Ordering::SeqCst);
+            while !release_op.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(op);
+        });
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        (release, worker)
+    }
+
     /// A `_free` racing an in-flight op must wait for the op to
     /// finish before returning success. Without the guard, `_free`
     /// would be an unconditional `Box::from_raw` and the op's
@@ -304,10 +326,13 @@ mod tests {
         let g_op = g.clone();
         let started = Arc::new(AtomicBool::new(false));
         let started_op = started.clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let ended_op = ended.clone();
         let worker = std::thread::spawn(move || {
             let op = g_op.try_enter().expect("op must enter before free");
             started_op.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(50));
+            ended_op.store(true, Ordering::SeqCst);
             drop(op);
         });
 
@@ -320,14 +345,11 @@ mod tests {
         // begin_free MUST block until the op drops. A pre-fix free
         // would return immediately with the op still running →
         // subsequent inner-drop UAFs the op.
-        let t0 = Instant::now();
-        let drained = g.begin_free(Duration::from_secs(2));
-        let elapsed = t0.elapsed();
+        let drained = g.begin_free(Duration::from_secs(20));
         assert!(drained, "begin_free must drain within deadline");
         assert!(
-            elapsed >= Duration::from_millis(40),
-            "begin_free returned in {:?} — must have waited for the in-flight op",
-            elapsed,
+            ended.load(Ordering::SeqCst),
+            "begin_free returned while the op was still running",
         );
         worker.join().unwrap();
     }
@@ -338,20 +360,8 @@ mod tests {
     #[test]
     fn begin_free_times_out_when_op_outlasts_deadline() {
         let g = Arc::new(HandleGuard::new());
-        let g_op = g.clone();
-        let release = Arc::new(AtomicBool::new(false));
-        let release_op = release.clone();
-        let worker = std::thread::spawn(move || {
-            let op = g_op.try_enter().expect("op must enter");
-            while !release_op.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            drop(op);
-        });
+        let (release, worker) = hold_an_op(&g);
 
-        // Brief sleep to let the worker enter; deadline is shorter
-        // than the worker's hold time.
-        std::thread::sleep(Duration::from_millis(20));
         let drained = g.begin_free(Duration::from_millis(50));
         assert!(!drained, "deadline expired with op still in flight");
         // freeing is still set even on timeout — future ops bail.
@@ -426,17 +436,7 @@ mod tests {
 
         // Op held past the deadline → TimedOut for the winner.
         let g2 = Arc::new(HandleGuard::new());
-        let g2_op = g2.clone();
-        let release = Arc::new(AtomicBool::new(false));
-        let release_op = release.clone();
-        let worker = std::thread::spawn(move || {
-            let op = g2_op.try_enter().expect("op must enter");
-            while !release_op.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            drop(op);
-        });
-        std::thread::sleep(Duration::from_millis(20));
+        let (release, worker) = hold_an_op(&g2);
         assert_eq!(
             g2.begin_free_detailed(Duration::from_millis(40)),
             BeginFree::TimedOut
@@ -459,18 +459,8 @@ mod tests {
     #[test]
     fn begin_free_returns_false_after_timed_out_first_call() {
         let g = Arc::new(HandleGuard::new());
-        let g_op = g.clone();
-        let release = Arc::new(AtomicBool::new(false));
-        let release_op = release.clone();
-        let worker = std::thread::spawn(move || {
-            let op = g_op.try_enter().expect("op must enter");
-            while !release_op.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            drop(op);
-        });
+        let (release, worker) = hold_an_op(&g);
 
-        std::thread::sleep(Duration::from_millis(20));
         // First call times out (op still in flight) — returns false
         // but freeing is set.
         assert!(!g.begin_free(Duration::from_millis(40)));

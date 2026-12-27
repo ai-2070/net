@@ -359,6 +359,98 @@ async fn a_sack_range_ack_wakes_the_streams_waiters() {
     assert!(waiter.wait(Duration::from_secs(10)).await);
 }
 
+/// What was sent after a reset can overtake it. The receiver has acknowledged
+/// it and holds it behind what the reset gives up on, and has to deliver it
+/// once the reset arrives, as well as what follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_packet_that_overtakes_the_reset_before_it_is_delivered() {
+    const STREAM: u64 = 0xC3A7;
+    let (a, b, seen) = pair(STREAM).await;
+    let stream = reliable_stream(&a, &b, STREAM, DEFAULT_STREAM_WINDOW_BYTES);
+    let session = a.peers.get(&b.node_id()).unwrap().session.clone();
+    session.resume_after_reset(STREAM);
+    // Sequence 0 is given out and never sent.
+    let never_sent = admit_batch(&session, STREAM, &[(Vec::new(), 100)]).expect("admitted");
+    a.send_on_stream(&stream, &[Bytes::from_static(b"held")])
+        .await
+        .expect("send");
+    let receiver = b.peers.get(&a.node_id()).unwrap().session.clone();
+    for _ in 0..500 {
+        if receiver.holds_in_order(STREAM) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(receiver.holds_in_order(STREAM));
+    // The reset names the sequence before it.
+    let reset = StreamReset {
+        stream_id: STREAM,
+        resume_at: 1,
+    };
+    let packet = session.thread_local_pool().get().build_subprotocol(
+        CONTROL_STREAM_ID,
+        session.next_control_tx_seq(),
+        &[Bytes::copy_from_slice(&reset.encode())],
+        PacketFlags::NONE,
+        SUBPROTOCOL_STREAM_RESET,
+    );
+    let addr = a.peers.get(&b.node_id()).unwrap().addr();
+    a.sink.send(&packet, addr).await.expect("send the reset");
+    expect_delivered(&seen, &[b"held"], "it was acknowledged").await;
+    a.send_on_stream(&stream, &[Bytes::from_static(b"next")])
+        .await
+        .expect("send");
+    expect_delivered(&seen, &[b"held", b"next"], "and the stream goes on").await;
+    drop(never_sent);
+}
+
+/// Acknowledgements of what was never sent do not count for what is sent
+/// later: the first packet is lost, and still arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledgement_from_the_future_costs_no_packet() {
+    const STREAM: u64 = 0xC3A6;
+    let (a, b, seen) = pair(STREAM).await;
+    let stream = reliable_stream(&a, &b, STREAM, DEFAULT_STREAM_WINDOW_BYTES);
+    let (addr, session) = {
+        let peer = b.peers.get(&a.node_id()).expect("b's session with a");
+        (peer.addr(), peer.session.clone())
+    };
+    let window = StreamWindow {
+        stream_id: STREAM,
+        total_consumed: 0,
+        ack_seq: 1_000,
+    };
+    let ranges = StreamAckRanges {
+        stream_id: STREAM,
+        ack_seq: 0,
+        ranges: vec![(1, 1_000)],
+    };
+    for (subprotocol_id, event) in [
+        (
+            SUBPROTOCOL_STREAM_WINDOW,
+            Bytes::copy_from_slice(&window.encode()),
+        ),
+        (SUBPROTOCOL_STREAM_ACK, Bytes::from(ranges.encode())),
+    ] {
+        let mut waiter = a.watch_stream(&stream).expect("a watch");
+        let packet = session.thread_local_pool().get().build_subprotocol(
+            CONTROL_STREAM_ID,
+            session.next_control_tx_seq(),
+            &[event],
+            PacketFlags::NONE,
+            subprotocol_id,
+        );
+        b.sink.send(&packet, addr).await.expect("send the ack");
+        assert!(waiter.wait(Duration::from_secs(10)).await, "a handled it");
+    }
+
+    lose_once(&a, STREAM, &[0]);
+    a.send_on_stream(&stream, &[Bytes::from_static(b"first")])
+        .await
+        .expect("send");
+    expect_delivered(&seen, &[b"first"], "the lost packet").await;
+}
+
 /// `max_retries` still bounds the wait when wakeups keep coming but never
 /// free enough credit. Counting a wakeup as a retry would end it too early;
 /// letting one restart the backoff step would never end it.

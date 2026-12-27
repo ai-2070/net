@@ -222,6 +222,11 @@ impl State {
         self.window / self.streams.max(1)
     }
 
+    /// Whether what is really under way leaves room for a lost packet.
+    fn may_resend(&self) -> bool {
+        self.in_flight.saturating_sub(self.lost) < self.window
+    }
+
     /// Whether a stream with `own` bytes in flight may send another packet.
     fn has_room(&mut self, own: u64) -> bool {
         // Every stream may always have one packet in flight, so none starves
@@ -371,12 +376,23 @@ impl PathShare {
         self.path.state.lock().lost += bytes;
     }
 
+    /// The bytes in flight and those of them that are lost.
+    #[cfg(test)]
+    pub(crate) fn counted(&self) -> (u64, u64) {
+        (self.in_flight, self.lost)
+    }
+
+    /// Whether the window has room for a lost packet.
+    pub(crate) fn may_resend(&self) -> bool {
+        self.path.state.lock().may_resend()
+    }
+
     /// Send `bytes` of the lost again, if the window has room beside what is
     /// really under way, or `now_or_never`.
     pub(crate) fn try_resend(&mut self, bytes: u64, now_or_never: bool) -> bool {
         let path = Arc::clone(&self.path);
         let mut state = path.state.lock();
-        if !now_or_never && state.in_flight.saturating_sub(state.lost) >= state.window {
+        if !now_or_never && !state.may_resend() {
             return false;
         }
         self.found(&mut state.lost, bytes);

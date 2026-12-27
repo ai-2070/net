@@ -3,7 +3,7 @@
 use super::nack::{has_bit, names};
 use vstd::std_specs::bits::*;
 verus! {
-/// The proofs are for sequence numbers below this. The arithmetic goes up to 65 above the next one.
+/// The end of the sequence numbers, `SEQUENCE_END`. The arithmetic goes up to 65 above the next one.
 pub open spec fn top() -> u64 { (u64::MAX - 65) as u64 }
 
 /// Each run has a number in it, and there is one between any two runs that is in neither.
@@ -240,15 +240,11 @@ pub enum Event {
     /// This number arrives.
     Packet(u64),
     /// The sender says that it will not send what is missing below this one: it gave up on it
-    /// (`StreamReset`), or sent it without keeping a copy (`MODE_BOUNDARY`).
+    /// (`StreamReset`), or sent it without keeping a copy (`MODE_BOUNDARY`). It counts only if it is not
+    /// above `top()`, and the same goes for `Restart`.
     Waived(u64),
     /// The stream starts over at this number.
     Restart(u64),
-}
-impl Event {
-    pub open spec fn in_range(self) -> bool {
-        match self { Event::Packet(n) => n < top(), Event::Waived(b) => b <= top(), Event::Restart(b) => b <= top() }
-    }
 }
 /// What `Received` answers and reports after one event.
 pub struct Report {
@@ -268,8 +264,8 @@ pub open spec fn known(events: Seq<Event>, reports: Seq<Report>, i: int, n: u64)
     if i <= 0 { false } else {
         match events[i - 1] {
             Event::Packet(m) => reports[i - 1].taken && m == n || known(events, reports, i - 1, n),
-            Event::Waived(b) => n < b || known(events, reports, i - 1, n),
-            Event::Restart(b) => n < b,
+            Event::Waived(b) => n < b <= top() || known(events, reports, i - 1, n),
+            Event::Restart(b) => if b <= top() { n < b } else { known(events, reports, i - 1, n) },
         }
     }
 }
@@ -309,8 +305,8 @@ pub open spec fn nacks_right(events: Seq<Event>, reports: Seq<Report>, i: int) -
 /// lowest number that is not known.
 pub open spec fn takes_right(events: Seq<Event>, reports: Seq<Report>, i: int, horizon: u64) -> bool {
     events[i] matches Event::Packet(n) ==> {
-        &&& reports[i].taken ==> !known(events, reports, i, n) && n - ack_before(reports, i) <= horizon
-        &&& !reports[i].taken ==> known(events, reports, i, n)
+        &&& reports[i].taken ==> n < top() && !known(events, reports, i, n) && n - ack_before(reports, i) <= horizon
+        &&& !reports[i].taken ==> known(events, reports, i, n) || n >= top()
             || n != ack_before(reports, i) && (n - ack_before(reports, i) > horizon || held_before(reports, i) == 32)
     }
 }
@@ -324,11 +320,11 @@ pub open spec fn takes_right(events: Seq<Event>, reports: Seq<Report>, i: int, h
 /// - `build_nack` gives a NACK if and only if something is missing below what is known, and the NACK
 ///   names exactly what is, up to 64 above the lowest.
 /// - A packet that is known is refused as a repeat. One that is not is refused only if it is not the
-///   lowest missing one, and is more than `horizon` above that or 32 ranges are held.
+///   lowest missing one, and is more than `horizon` above that or 32 ranges are held; or if its number is
+///   `top()` or above, which is 65 below `u64::MAX`.
 ///
-/// This holds for sequence numbers below `top()`, which is 65 below `u64::MAX`.
+/// The numbers in the events can be any. Nothing panics or wraps.
 fn any_arrivals(events: &[Event], horizon: u64, most: usize) -> (reports: Vec<Report>)
-    requires forall|i: int| 0 <= i < events@.len() ==> (#[trigger] events@[i]).in_range()
     ensures reports@.len() == events@.len(),
         forall|i: int| 0 <= i < events@.len() ==> #[trigger] acknowledges_right(events@, reports@, i, most),
         forall|i: int| 0 <= i < events@.len() ==> #[trigger] well_formed(reports@[i], most),
@@ -340,7 +336,6 @@ fn any_arrivals(events: &[Event], horizon: u64, most: usize) -> (reports: Vec<Re
     let mut at = 0;
     while at < events.len()
         invariant at <= events@.len(), reports@.len() == at, rx.wf(), rx.counted() <= at,
-            forall|i: int| 0 <= i < events@.len() ==> (#[trigger] events@[i]).in_range(),
             forall|n: u64| #[trigger] rx.has(n) <==> known(events@, reports@, at as int, n),
             rx.head() == ack_before(reports@, at as int), rx.runs().len() == held_before(reports@, at as int),
             forall|i: int| 0 <= i < at ==> #[trigger] acknowledges_right(events@, reports@, i, most),
@@ -349,7 +344,6 @@ fn any_arrivals(events: &[Event], horizon: u64, most: usize) -> (reports: Vec<Re
             forall|i: int| 0 <= i < at ==> #[trigger] takes_right(events@, reports@, i, horizon),
         decreases events@.len() - at
     {
-        assert(events@[at as int].in_range());
         let ghost (was, earlier) = (rx, reports@);
         let taken = match events[at] {
             Event::Packet(n) => rx.on_receive(n, horizon),
@@ -457,7 +451,7 @@ impl Received {
 pub open spec fn arrived_at(events: Seq<Event>, reports: Seq<Report>, j: int, n: u64) -> bool { events[j] == Event::Packet(n) && reports[j].taken }
 /// The sender waived `n` with event `j`, or the stream started over above it.
 pub open spec fn waived_at(events: Seq<Event>, j: int, n: u64) -> bool {
-    match events[j] { Event::Packet(_) => false, Event::Waived(b) => n < b, Event::Restart(b) => n < b }
+    match events[j] { Event::Packet(_) => false, Event::Waived(b) => n < b <= top(), Event::Restart(b) => n < b <= top() }
 }
 proof fn why_known(events: Seq<Event>, reports: Seq<Report>, i: int, n: u64)
     requires 0 <= i <= events.len(), known(events, reports, i, n)
@@ -476,7 +470,6 @@ proof fn stays_known(events: Seq<Event>, reports: Seq<Report>, i: int, j: int, n
 /// in a range, there is an event up to then with which it was taken in, or waived. And no number is taken
 /// in twice unless the stream started over in between.
 fn acknowledged_has_arrived(events: &[Event], horizon: u64, most: usize) -> (reports: Vec<Report>)
-    requires forall|i: int| 0 <= i < events@.len() ==> (#[trigger] events@[i]).in_range()
     ensures reports@.len() == events@.len(),
         forall|i: int, n: u64| 0 <= i < events@.len() && #[trigger] acknowledged(reports@[i], n) ==>
             exists|j: int| 0 <= j <= i && (#[trigger] arrived_at(events@, reports@, j, n) || waived_at(events@, j, n)),

@@ -1271,13 +1271,8 @@ impl NetAdapter {
         let counter = u64::from_le_bytes(parsed.header.nonce[4..12].try_into().unwrap_or([0u8; 8]));
         let rx_cipher = session.rx_cipher();
         let payload = std::mem::take(&mut parsed.payload);
-        // Per crypto-session perf #132: collapsed the pre-decrypt
-        // `is_valid_rx_counter` + post-decrypt `update_rx_counter`
-        // two-step into one `try_admit_rx_counter` call. See
-        // `mesh.rs::process_local_packet` for the full rationale —
-        // the contract is identical (replays still rejected, TOCTOU
-        // still closed), and the redundant Mutex lock on every
-        // non-replay packet is gone.
+        // The counter is checked and marked as seen in one step, after the
+        // AEAD: see `mesh.rs::process_local_packet`.
         let decrypted = match rx_cipher.decrypt_to_bytes(counter, &aad, payload) {
             Ok(d) => {
                 if !rx_cipher.try_admit_rx_counter(counter) {
@@ -2372,36 +2367,28 @@ mod tests {
         );
     }
 
+    /// A session that lost more packets in a row than the replay window is
+    /// wide goes on without a new handshake, and a replay from before the
+    /// gap is still refused.
     #[test]
-    fn test_process_packet_far_future_counter_rejected() {
-        // Verify that a packet with a counter far beyond MAX_FORWARD is
-        // rejected, preventing an attacker from advancing the rx_counter
-        // and denying subsequent legitimate packets.
-        use std::sync::Arc;
-
-        let (_init_keys, resp_keys) = make_session_keys();
-
-        // Build a valid packet, then manually tamper the nonce counter
-        // to a huge value. The AEAD will fail because the nonce doesn't
-        // match, but we're testing that is_valid_rx_counter rejects it
-        // before even attempting decryption.
-        let resp_session = Arc::new(NetSession::new(
-            resp_keys,
-            PeerAddr::Udp("127.0.0.1:5000".parse().unwrap()),
-            4,
-            false,
-        ));
-
-        // Directly test the cipher's counter validation
-        let rx_cipher = resp_session.rx_cipher();
-        assert!(
-            !rx_cipher.is_valid_rx_counter(u64::MAX),
-            "counter at u64::MAX must be rejected (far beyond MAX_FORWARD)"
-        );
-        assert!(
-            rx_cipher.is_valid_rx_counter(0),
-            "counter 0 should be valid initially"
-        );
+    fn a_gap_wider_than_the_replay_window_does_not_end_the_session() {
+        let (init_keys, resp_keys) = make_session_keys();
+        let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let session = Arc::new(NetSession::new(resp_keys, PeerAddr::Udp(source), 4, false));
+        let inbound: InboundQueues = unbounded_queue();
+        let mut builder = PacketBuilder::new(&init_keys.tx_key, init_keys.session_id);
+        let mut packet =
+            |n: u64| builder.build(0, n, &[Bytes::from_static(b"x")], PacketFlags::NONE);
+        let arrive = |packet: Bytes| {
+            NetAdapter::process_packet(packet, source, &session, &inbound, 1);
+            inbound.shards.get(&0).unwrap().len()
+        };
+        let first = packet(0);
+        assert_eq!(arrive(first.clone()), 1);
+        (1..5_000).for_each(|n| drop(packet(n))); // lost
+        assert_eq!(arrive(packet(5_000)), 2);
+        assert_eq!(arrive(packet(5_001)), 3);
+        assert_eq!(arrive(first), 3, "a replay");
     }
 
     /// Regression: BUG_REPORT.md #5 — `process_packet` previously

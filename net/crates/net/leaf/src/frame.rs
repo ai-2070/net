@@ -419,16 +419,31 @@ impl Reassembler {
     /// fresh cursor, behind the `PeerReset` the consumer was already
     /// given. Nothing is reported as abandoned: the reset **is** the
     /// stream's terminal disposition, and the caller owns it.
-    pub fn retire_stream(&mut self, scope: u64, stream_id: u64, counters: &LeafCounters) {
+    ///
+    /// Only what begins below `below`, where the reset lets the
+    /// stream go on: a later group overtook the reset, and is still
+    /// coming.
+    pub fn retire_stream(
+        &mut self,
+        scope: u64,
+        stream_id: u64,
+        below: u64,
+        counters: &LeafCounters,
+    ) {
         let before = self.groups.len();
-        self.groups
-            .retain(|(s, _), p| *s != scope || !p.sequenced || p.first.stream_id != stream_id);
+        self.groups.retain(|(s, _), p| {
+            *s != scope
+                || !p.sequenced
+                || p.first.stream_id != stream_id
+                || p.first.sequence >= below
+        });
         // The names of groups that completed on the lifetime being
         // ended go too: the peer may restart the id from sequence
         // zero, and a remembered span from before the reset would
         // then overlap the fresh lifetime's own sequences.
-        self.completed
-            .retain(|(s, _), c| *s != scope || !c.sequenced || c.stream_id != stream_id);
+        self.completed.retain(|(s, _), c| {
+            *s != scope || !c.sequenced || c.stream_id != stream_id || c.first >= below
+        });
         for _ in 0..(before - self.groups.len()) {
             counters.drop_for(DropReason::StreamFailed);
         }
@@ -1480,14 +1495,14 @@ mod tests {
             )
             .is_none());
         assert_eq!(r.outstanding(), 3);
-        r.retire_stream(1, 4, &c);
+        r.retire_stream(1, 4, 1_000, &c);
         assert_eq!(r.outstanding(), 2, "only stream 4's group goes");
         assert_eq!(c.drops(DropReason::StreamFailed), 1);
         assert!(
             r.take_abandoned().is_empty(),
             "the reset is the disposition; retirement must not add a second one"
         );
-        r.retire_stream(2, 4, &c);
+        r.retire_stream(2, 4, 1_000, &c);
         assert_eq!(r.outstanding(), 2, "another scope's stream 4 is not ours");
     }
 

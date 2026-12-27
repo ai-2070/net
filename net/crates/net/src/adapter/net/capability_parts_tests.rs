@@ -593,6 +593,58 @@ fn the_repair_client_waits_for_quiet_then_asks_each_source_in_order() {
     assert_eq!(wants.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![11]);
 }
 
+/// Contact is lost for longer than a TTL: revision 0 expires, revision 1
+/// still stands. The origin reads incomplete, and nobody is asked. The next
+/// refresh makes that one repair: a `Want` for revision 0 alone, whose answer
+/// is not dropped as seen before.
+///
+/// Inverse: ask as soon as something expires, and every peer of an origin
+/// that died asks for what nobody has any more.
+#[test]
+fn what_expired_costs_one_want_once_the_origin_is_heard_of_again() {
+    let kp = EntityKeypair::generate();
+    let origin = kp.node_id();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let (era, start) = (era(), unix_ms());
+    let after = |ms: u64| Now {
+        mono_ms: ms,
+        unix_ms: start + ms,
+    };
+    let part = |revision, entry, longer| {
+        let mut header = header(&kp, era, revision, 0, 1);
+        header.expiry += longer;
+        records_part(&kp, &header, &[entry])
+    };
+    feed(&parts, 11, &part(0, node_entry(), 0), after(0));
+    feed(&parts, 11, &part(1, tool_entry("t"), 60), after(0));
+    let pass = |ms| {
+        parts
+            .housekeeping(after(ms), &fold, &no_session, false)
+            .wants
+    };
+    for ms in (310_000..330_000).step_by(500) {
+        assert!(pass(ms).is_empty(), "nobody is asked at {ms}");
+    }
+    assert_eq!(parts.entry_count(origin), 1);
+
+    let mut refresh = header(&kp, era, 1, 0, 1);
+    refresh.expiry += 330;
+    feed(&parts, 11, &refresh_part(&kp, &refresh), after(330_000));
+    assert!(pass(330_100).is_empty(), "within the quiet period");
+    let wants = pass(330_600);
+    assert_eq!(wants.len(), 1);
+    assert_eq!(wants[0].0, 11);
+    assert_eq!(wants[0].1.target.revision, 0);
+    assert_eq!(wants[0].1.ranges, vec![PartRange::single(0)]);
+    let answer = feed(&parts, 11, &part(0, node_entry(), 330), after(330_700));
+    assert_eq!(answer.expect("taken").verdict, PartVerdict::Accepted);
+    assert_eq!(parts.entry_count(origin), 2);
+    assert!((331_000..345_000)
+        .step_by(500)
+        .all(|ms| pass(ms).is_empty()));
+}
+
 /// Slice 8 changed the end of the rounds: once the window from the first
 /// round has passed with the part still missing, the revision is asked
 /// for again by a SLOW retry — 5 s, then 10 s, 20 s, capped at 30 s, while

@@ -255,6 +255,8 @@ pub enum RepairError {
 }
 
 #[cfg(test)]
+mod emit_tests;
+#[cfg(test)]
 mod receiver_tests;
 #[cfg(test)]
 mod tests;

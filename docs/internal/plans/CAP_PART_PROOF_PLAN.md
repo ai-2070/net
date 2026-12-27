@@ -74,6 +74,9 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
      (`mesh.rs`, `mod.rs`), the leaf and the heartbeat call `try_admit_rx_counter` alone. A jump of any
      size is admitted. A test comment in `crypto.rs` still names it as the gate.
 
+   Both are fixed since. Counters from `COUNTER_LIMIT` up are neither sent nor admitted, and
+   `MAX_FORWARD` is gone: a jump stays unlimited, so that no loss forces a new handshake.
+
 6. **A removed entry stays removed**, a third pull request, 2026-12-26: `stays_removed`, and that the
    loop in `apply_slice` ends. Proved by: `cargo nocap check`, 26 theorems, and 8 more broken
    versions. Old and new receiver again gave the same results on 60,000 random traces.
@@ -81,7 +84,8 @@ Speed, before and after, on one Windows machine (release build, median of 15): 1
    The condition on expiry is needed. Revision 1 removes an entry, revision 2 brings it back with an
    earlier expiry, that expires, and then revision 0 arrives late: the old entry is taken in and the
    stream says that it is complete. It needs an origin that shortens its expiry between revisions.
-   Not fixed here.
+   *Fixed since:* no such origin comes from here any more, and a receiver remembers the removal until
+   it expires itself. The theorem lost that condition.
 
 7. **The emitter**, a fourth pull request, 2026-12-26: its versions go forward, one version stands for one
    set of entries, and it answers what is asked. `pack_records`, `renew_part` and `PackedPart::encode` are

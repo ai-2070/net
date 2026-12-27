@@ -433,7 +433,7 @@ pub(super) fn on_control(
                 };
                 stream.apply_grant(grant.total_consumed, grant.ack_seq);
                 feedback.resend.extend(stream.with_reliability(|r| {
-                    r.on_ack(grant.ack_seq);
+                    r.on_ack(grant.ack_seq, stream.current_tx_seq());
                     r.take_resends()
                 }));
                 feedback.acknowledged = true;
@@ -448,7 +448,7 @@ pub(super) fn on_control(
                     continue;
                 };
                 feedback.resend.extend(stream.with_reliability(|r| {
-                    r.on_ack_ranges(ack.ack_seq, &ack.ranges);
+                    r.on_ack_ranges(ack.ack_seq, &ack.ranges, stream.current_tx_seq());
                     r.take_resends()
                 }));
                 feedback.acknowledged = true;

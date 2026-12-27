@@ -14,8 +14,8 @@ SHARDS=${SHARDS:-1} SHARD=${SHARD:-0}
 mutations() {
   cat <<'LIST'
 stale-records-apply|receiver|s/if state.is_stale(&key, version) {/if false {/
-stale-off-by-one|receiver||(e.era, e.revision) >= version,|(e.era, e.revision) > version,|
-removal-not-remembered|receiver|/|| knows(&self.removed_unheld, key, version)/d
+stale-off-by-one|receiver|s/(e.era, e.revision) >= version \&\&/(e.era, e.revision) > version \&\&/
+removal-not-remembered|receiver|/|| knows(&self.removed_unheld, key, version, until)/d
 remembered-without-bound|receiver|s/if state.refused.contains_key(&key) || state.may_remember(&self.profile) {/if true {/
 bytes-not-counted|receiver|s/self.held_bytes -= old.body.len();/{}/
 no-byte-cap|receiver|s/if over_count || over_bytes {/if over_count {/
@@ -60,6 +60,12 @@ emit-lookup-any-era|emit|s/ || want.target.era != state.era {/ {/
 emit-lookup-any-number|emit|s/if range.contains(number as u16) {/if true {/
 emit-renew-forgets-a-part|emit|/fn renew_parts/,/^}/s/let mut number = 0;/let mut number = 1;/
 emit-refresh-of-revision-0|emit|/fn make_refresh/,/^    }/s/revision: state.revision,/revision: 0,/
+emit-expiry-goes-back|emit|s/let signed_until = expiry.max(state.latest_expiry);/let signed_until = expiry;/
+emit-refresh-goes-back|emit|s/let expiry = expiry.max(state.latest_expiry);/{}/
+emit-refresh-lost-to-a-revision|emit|s/state.tombstoned = tombstoned_after;/state.tombstoned = tombstoned_after; state.refresh = None;/
+emit-refresh-not-given|emit|s/^            refresh != sent_refresh$/            false/
+emit-beacon-of-an-old-revision|emit|/pub fn beacon/,/^    }/s/if state.refresh_revision == state.revision {/if true {/
+theorem-expiry-rises|emission|s/==> expiry_of(out\[j\]) >= expiry_of(out\[i\])/==> expiry_of(out[j]) > expiry_of(out[i])/
 emit-theorem-too-strong|emission|s/a.0 == b.0 \&\& a.1 <= b.1/a.0 == b.0 \&\& a.1 < b.1/
 theorem-without-lapse|fencing|s/==> !(#.trigger. calls.i.).reopens(states.i., s)$/==> (#[trigger] calls[i]) == calls[i]/
 theorem-too-strong|fencing|s/version_of(k).0 >= b.streams/version_of(k).0 > b.streams/
@@ -80,19 +86,32 @@ hop-mark-not-kept|route_hop|s/self.seen |= bit;/{}/
 hop-tag-unchecked|route_hop|s/if !bool::from(subtle/if false \&\& !bool::from(subtle/
 hop-length-unchecked|route_hop|s/if buf.len() < ROUTE_HOP_OVERHEAD + ROUTING_HEADER_SIZE {/if buf.len() < ROUTING_HEADER_SIZE {/
 packet-mark-not-kept|crypto|s/self.bitmap.word. |= mask;/{}/
-packet-shift-off-by-one|crypto|s/(received - self.rx_counter).saturating_add(1);/received - self.rx_counter;/
+packet-shift-off-by-one|crypto|s/let shift = received - self.rx_counter + 1;/let shift = received - self.rx_counter;/
 packet-carry-lost|crypto|s/if i > word_shift {/if i > word_shift + 1 {/
 packet-window-too-wide|crypto|s/if age >= Self::WINDOW_SIZE {/if age > Self::WINDOW_SIZE {/
-packet-ceiling-admitted|crypto|/fn commit/,/fn warn_bitmap_reset/s/if received == u64::MAX {/if false {/
+packet-any-counter-admitted|crypto|s/if received >= COUNTER_LIMIT {/if false {/
+packet-last-but-one-ends-it|crypto|s/if received >= COUNTER_LIMIT {/if received == u64::MAX || self.rx_counter == u64::MAX {/
+packet-limit-admitted|crypto|s/if received >= COUNTER_LIMIT {/if received > COUNTER_LIMIT {/
 theorem-hop-width|replay|s/calls@.i., 128)/calls@[i], 127)/
-theorem-ignores-spent|replay_packet|s/^            && !step_admitted(steps, said, i, (u64::MAX - 1) as u64),$/            ,/
-removal-dropped-at-cap|receiver|s/state.removed_unheld.insert(key, removal);/{}/
+theorem-ignores-limit|replay_packet|/^    &&& counters\[i\] < COUNTER_LIMIT$/d
+removal-dropped-at-cap|receiver|s/self.removed_unheld.insert(key, known);/{}/
 forgotten-without-saying|receiver|s/state.refused_overflow = Some(era);/{}/
+memory-full-without-saying|receiver|s/self.refused_overflow = Some(version.0);/{}/
+memory-without-bound|receiver|s/if !self.may_remember(profile) {/if false {/
+memory-shortened|receiver|s/known.expiry = expiry.max(held.expiry);/{}/
+replaced-removal-forgotten|receiver|s/if known_until > expiry {/if false {/
+late-removal-forgotten|receiver|s/if record.body.is_none() \&\& !state.is_known(&key, version, expiry) {/if false {/
+removal-shorter-than-what-it-removes|receiver|s/let lasting = expiry.max(known_until);/let lasting = expiry;/
 sweep-clears-its-own-note|receiver|s/| at < era,$/| at <= era,/
-complete-though-forgotten|receiver|/&& self.refused_overflow.is_none()/d
+complete-though-forgotten|receiver|s/ \&\& self.refused_overflow.is_none() \&\& whole$/ \&\& whole/
+complete-though-expired|receiver|s/x.is_full() \&\& !x.lapsed,/x.is_full(),/
+expired-entry-not-noted|receiver|s/^ *lapsed.push(entry.revision);/{}/
+expired-removal-not-noted|receiver|s/let mut lapsed = expired_revisions(&state.tombstones, era, secs);/let mut lapsed: Vec<u32> = Vec::new();/
+expired-revision-kept|receiver|s/^ *bitmap.lapsed = true;/bitmap.lapsed = false;/
+theorem-told-by-a-later-one|removal|s/calls@\[from\] is Tick && u >= v.1/calls@[from] is Tick \&\& u > v.1/
 removals-expire-at-once|receiver|/state.removed_unheld.retain(/,/);/s/u64::from(t.expiry) > secs/false/
 queue-keeps-partial|receiver|s/^            forget_partial(queue, id);/            {}/
-stays-removed-after-expiry|removal|s/ &&& outlasts(states, calls@, s, k, v)$//
+stays-removed-after-expiry|removal|s/ &&& outlasts(states, calls@, s, k, v, old(rx).*$//
 stays-removed-when-forgotten|removal|s/&&& final(rx).streams@.s..complete || .*is None$/\&\&\& true/
 rx-gap-acknowledged|received|s/if start == self.next_expected {/if true {/
 rx-gap-waived|received|s/if start <= self.next_expected {/if start <= self.next_expected + 1 {/
@@ -104,21 +123,37 @@ rx-next-one-refused|received|s/if seq == self.next_expected {/if false {/
 nack-names-received|received|s/^        (!sack) & mask$/        mask/
 nack-names-what-is-to-come|received|s/let mask = if beyond {/let mask = if true {/
 nack-gap-not-named|received|s/^                beyond = true;$/                beyond = false;/
-missing-off-by-one|nack|s/^                .saturating_add(1)$/                .saturating_add(0)/
+rx-past-the-last-number|received|s/if seq >= SEQUENCE_END {/if false {/
+rx-boundary-past-the-end|received|s/ || boundary > SEQUENCE_END {/ {/
+rx-start-past-the-end|received|s/if next_expected > SEQUENCE_END {/if false {/
+missing-off-by-one|nack|s/checked_add(bit as u64 + 1)/checked_add(bit as u64)/
+missing-the-last-again|nack|s/^        self.next_expected.checked_add(bit as u64 + 1)$/        Some(self.next_expected.saturating_add(bit as u64 + 1))/
 missing-without-the-first|nack|s|return Some(self.next_expected);|return Some(self.bits);|
 missing-named-twice|nack|s/self.bits &= self.bits - 1;/self.bits \&= self.bits;/
 tx-ack-takes-the-next|window|s/if front.seq() >= ack_seq {/if front.seq() > ack_seq {/
-tx-straggler-not-acknowledged|window|s/if self.pending\[idx\].seq() < ack_seq {/if self.pending[idx].seq() <= ack_seq {/
+tx-registered-out-of-order|window|s/if len > 0 && self.pending.len - 1..seq() > packet.seq() {/if false {/
+tx-found-one-late|window|s/if self.pending.middle..seq() < seq {/if self.pending[middle].seq() <= seq {/
+tx-unsent-acknowledged|window|s/^    ack_seq <= next_seq$/    true/
+tx-unsent-range-acknowledged|window|s/if ranges.at..1 > next_seq {/if false {/
 tx-range-one-too-long|window|s/if seq >= start \&\& seq < end {/if seq >= start \&\& seq <= end {/
 tx-gives-up-silently|window|s/_ => Some(seq),/_ => None,/
 tx-reservation-not-counted|window|s/self.reserved += positions;/{}/
 tx-reserved-over-the-limit|window|s/if self.in_flight() + positions > self.max_pending {/if self.pending.len() + positions > self.max_pending {/
 tx-releases-all|window|s/self.reserved.saturating_sub(positions)/0/
 tx-evicts-with-room|window|s/if self.in_flight() >= self.max_pending {/if true {/
-theorem-nothing-waived|reliable_received|s/Event::Waived(b) => n < b || known/Event::Waived(b) => known/
+tx-sacked-run-too-long|window|s/self.pending.to..seq() < end {/self.pending[to].seq() <= end {/
+tx-run-moves-too-few|window|s/^            while at > 0 {/            while at > 1 {/
+tx-run-leaves-one|window|s/while popped < gone {/while popped + 1 < gone {/
+tx-run-takes-one-more|window|s/self.pending.truncate(len - gone);/self.pending.truncate(len - gone - 1);/
+tx-found-past-the-last|window|s/if high > 0 && self.pending.high - 1..seq() < seq {/if high > 0 \&\& self.pending[high - 1].seq() <= seq {/
+tx-reset-takes-the-next|window|s/if front.seq() >= below {/if front.seq() > below {/
+tx-reset-forgets-a-later-failure|window|s/Some(seq) if seq >= below => Some(seq),/Some(seq) if false => Some(seq),/
+theorem-reset-takes-all|reliable_window|s/matches Call::Resume(below) \&\& n < below) || log/matches Call::Resume(below) \&\& n + 1 < below) || log/
+theorem-nothing-waived|reliable_received|s/Event::Waived(b) => n < b <= top() || known/Event::Waived(b) => known/
 theorem-fewer-ranges|reliable_received|s/<= r.held <= 32$/<= r.held <= 31/
 theorem-names-more|reliable_nack|s/next < n <= next + 64 \&\&/next < n <= next + 63 \&\&/
-theorem-never-evicts|reliable_window|s/calls\[j\] is Resume || log\[j\].evicted == Some(n)/calls[j] is Resume/
+theorem-unsent-by-one-more|reliable_window|s/Call::Ack(_, next) => next <= n,/Call::Ack(_, next) => next <= n + 1,/
+theorem-never-evicts|reliable_window|s/ || log\[j\].evicted == Some(n) }/ }/
 theorem-never-gives-up|reliable_window|s/==> r.0.tracks(n) || no_less(r.0.given_up(), Some(n))$/==> r.0.tracks(n)/
 theorem-limit-never-passed|reliable_window|s/r.0.taken() <= r.0.limit() + 1,/r.0.taken() <= r.0.limit(),/
 net-header-short|protocol|s/if data.len() < HEADER_SIZE {/if data.len() < HEADER_SIZE - 1 {/

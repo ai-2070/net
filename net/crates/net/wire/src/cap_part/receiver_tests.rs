@@ -1817,15 +1817,17 @@ fn removed_while_full(cap: usize, refused_first: bool) -> CapPartReceiver {
 }
 
 /// A removal is remembered though the stream was full when it came: an older
-/// record that arrives late does not bring the entry back. Nothing is missing
-/// then, so the stream is complete.
+/// record that arrives late does not bring the entry back. All that is missing
+/// then is the revision that had said `a`, which expired.
 #[test]
 fn an_entry_removed_while_the_stream_was_full_does_not_come_back() {
     for cap in [1, 8] {
         for refused_first in [true, false] {
             let rx = removed_while_full(cap, refused_first);
             assert!(held_ids(&rx).is_empty(), "cap {cap}, {refused_first}");
-            assert!(rx.is_complete(stream()), "cap {cap}, {refused_first}");
+            let missing = rx.missing(stream());
+            assert_eq!(missing.len(), 1, "cap {cap}, {refused_first}");
+            assert_eq!(missing[0].revision, u32::from(!refused_first));
             assert_incomplete_tracked(&rx);
         }
     }
@@ -1935,4 +1937,244 @@ fn a_second_swept_before_the_clock_stepped_back_is_swept_again() {
     assert_eq!(held_ids(&rx), [""]);
     rx.tick(ahead);
     assert!(held_ids(&rx).is_empty(), "expired by the second it is");
+}
+
+// ──────────────── expiries that go back between revisions ────────────────
+
+/// An expiry that has passed a minute after `now()`.
+const SOON: u32 = EXPIRY - 250;
+
+fn tool<'a>(id: &'a str, body: &'a [u8]) -> EntryRecord<'a> {
+    EntryRecord::upsert(EntryKind::TOOL, id, body)
+}
+
+fn gone(id: &str) -> EntryRecord<'_> {
+    EntryRecord::tombstone(EntryKind::TOOL, id)
+}
+
+/// Deliver revision `revision` of `ERA`, one part.
+fn give(
+    rx: &mut CapPartReceiver,
+    revision: u32,
+    records: &[EntryRecord<'_>],
+    expiry: u32,
+    at: Now,
+) {
+    for part in emit(ERA, revision, records, expiry) {
+        assert_eq!(deliver(rx, &part, at), PartVerdict::Accepted);
+    }
+}
+
+/// An origin should not sign a record with an earlier expiry than one it
+/// replaces. If it does, a removal still keeps an older record out for as
+/// long as it would have stood itself: when the record that brought the
+/// entry back has expired, when the removal arrived after that record, and
+/// when a shorter removal took its place.
+///
+/// Inverse: forget the removal with the record that replaced it. The late
+/// revision 0 brings `k` back.
+#[test]
+fn a_removal_outlasts_a_shorter_lived_record_that_replaced_it() {
+    let b = body("b", 50);
+    let expired = later(now(), 60_000);
+    for order in [[1, 2], [2, 1]] {
+        for second in [tool("k", &b), gone("k")] {
+            let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+            for revision in order {
+                match revision {
+                    1 => give(&mut rx, 1, &[gone("k")], EXPIRY, now()),
+                    _ => give(&mut rx, 2, &[second], SOON, now()),
+                }
+            }
+            assert_eq!(held_ids(&rx).len(), usize::from(!second.is_tombstone()));
+            rx.tick(expired);
+            assert!(held_ids(&rx).is_empty(), "revision 2 has expired");
+            give(&mut rx, 0, &[tool("k", &b)], EXPIRY, expired);
+            assert!(held_ids(&rx).is_empty(), "revision 1 had removed it");
+            // What only revision 2 said has expired: that is asked for again,
+            // and taken.
+            let missing = rx.missing(stream());
+            assert!(!missing.is_empty() || second.is_tombstone());
+            for m in missing {
+                assert_eq!(m.revision, 2);
+                give(&mut rx, 2, &[second], EXPIRY, expired);
+            }
+            assert_eq!(held_ids(&rx).len(), usize::from(!second.is_tombstone()));
+            assert!(rx.is_complete(stream()));
+            // A newer record is news all the same.
+            give(&mut rx, 3, &[tool("k", &b)], EXPIRY, expired);
+            assert_eq!(held_ids(&rx), ["k"]);
+            assert!(rx.is_complete(stream()));
+        }
+    }
+}
+
+/// A removal signed for less long than the entry it removes keeps that
+/// entry's older versions out for as long as the entry would have stood.
+#[test]
+fn a_short_removal_lasts_as_long_as_what_it_removed() {
+    let (a, b) = (body("a", 50), body("b", 50));
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    give(&mut rx, 1, &[tool("k", &b)], EXPIRY, now());
+    give(&mut rx, 2, &[gone("k")], SOON, now());
+    let expired = later(now(), 60_000);
+    rx.tick(expired);
+    give(&mut rx, 0, &[tool("k", &a)], EXPIRY, expired);
+    assert!(held_ids(&rx).is_empty());
+    assert!(rx.is_complete(stream()));
+}
+
+/// What is remembered that way is bounded with the rest. Past the bound the
+/// stream is not complete until its era ends. For an origin whose expiries do
+/// not go back nothing is remembered that way, however often entries come and
+/// go.
+#[test]
+fn removals_that_outlast_their_records_are_bounded() {
+    let profile = ReceiverProfile {
+        max_entries_per_stream: 2,
+        ..ReceiverProfile::NATIVE
+    };
+    let b = body("b", 50);
+    for (expiry, complete) in [(EXPIRY, true), (SOON, false)] {
+        let mut rx = CapPartReceiver::new(profile);
+        give(&mut rx, 0, &[tool("a", &b)], EXPIRY, now());
+        for round in 0..5 {
+            let r = 2 * round;
+            give(&mut rx, r + 1, &[gone("a"), gone("b")], EXPIRY, now());
+            let both = [tool("a", &b), tool("b", &b)];
+            give(&mut rx, r + 2, &both, expiry, now());
+        }
+        assert!(rx.is_complete(stream()), "two keys can be remembered");
+        // Two more removals fit only where none is.
+        give(&mut rx, 11, &[gone("c"), gone("d")], EXPIRY, now());
+        assert_eq!(held_ids(&rx), ["a", "b"]);
+        assert_eq!(rx.is_complete(stream()), complete);
+        for part in emit(ERA + 1, 0, &[tool("a", &b)], EXPIRY) {
+            deliver(&mut rx, &part, now());
+        }
+        assert!(rx.is_complete(stream()), "until the era ends");
+    }
+}
+
+// ──────────── what expires while its stream stands ────────────
+
+/// A peer loses revision 0 and every refresh. The removal in revision 1
+/// expires, revision 2 still stands, and then a renewed revision 0 brings the
+/// removed entry back. The stream does not say that it is complete: it asks
+/// for revision 1 again, and with that the entry goes.
+///
+/// Inverse: keep revision 1 as received. `k` is back, and the stream says
+/// that it is complete.
+#[test]
+fn a_removal_that_expired_is_asked_for_again() {
+    let b = body("b", 50);
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    let later_on = EXPIRY + 300;
+    give(&mut rx, 1, &[gone("k")], EXPIRY, now());
+    give(&mut rx, 2, &[tool("m", &b)], later_on, now());
+    let t = later(now(), 310_000);
+    rx.tick(t);
+    give(&mut rx, 0, &[tool("k", &b)], later_on, t);
+    assert_eq!(held_ids(&rx), ["k", "m"], "nothing here says otherwise");
+    assert!(!rx.is_complete(stream()));
+    let missing: Vec<u32> = rx.missing(stream()).iter().map(|m| m.revision).collect();
+    assert_eq!(missing, [1]);
+    give(&mut rx, 1, &[gone("k")], later_on, t);
+    assert_eq!(held_ids(&rx), ["m"]);
+    assert!(rx.is_complete(stream()));
+}
+
+/// Contact is lost for longer than a TTL. What expires meanwhile makes the
+/// stream incomplete, and nobody is asked for it: the origin may be gone. If
+/// it is, the stream ends like any other. If a refresh comes, what expired is
+/// missing, and nothing else is.
+#[test]
+fn what_expired_is_asked_for_once_the_stream_is_heard_of_again() {
+    let b = body("b", 50);
+    let long = EXPIRY + 60;
+    for origin_lives in [true, false] {
+        let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+        give(&mut rx, 0, &[tool("a", &b), tool("b", &b)], EXPIRY, now());
+        give(&mut rx, 1, &[tool("b", &b)], long, now());
+        assert!(rx.is_complete(stream()));
+        rx.take_events();
+
+        let t = later(now(), 310_000);
+        rx.tick(t);
+        assert_eq!(held_ids(&rx), ["b"]);
+        assert!(!rx.is_complete(stream()));
+        assert!(rx.missing(stream()).is_empty(), "nobody is asked yet");
+        assert!(!rx.holds_part(stream(), ERA, 0, 0), "a copy is welcome");
+        assert!(rx.holds_part(stream(), ERA, 1, 0));
+        rx.tick(later(t, 1_000));
+        assert_eq!(
+            rx.take_events().len(),
+            2,
+            "one entry left, and that is news once"
+        );
+
+        if origin_lives {
+            assert_eq!(
+                deliver(&mut rx, &refresh(ERA, 1, 1, EXPIRY + 600), t),
+                PartVerdict::Accepted
+            );
+            let wants = rx.wants(stream());
+            assert_eq!(wants.len(), 1);
+            assert_eq!(wants[0].target.revision, 0);
+            give(&mut rx, 0, &[tool("a", &b), tool("b", &b)], EXPIRY + 600, t);
+            assert_eq!(held_ids(&rx), ["a", "b"]);
+            assert!(rx.is_complete(stream()));
+            assert!(rx.wants(stream()).is_empty());
+        } else {
+            let end = later(t, 60_000);
+            rx.tick(end);
+            assert_eq!(rx.streams().count(), 0, "it ended");
+        }
+    }
+}
+
+/// A copy of a part that stands is word of the stream too, also if this peer
+/// has that part; and so is a new copy of what expired.
+#[test]
+fn any_part_of_the_era_is_word_of_the_stream() {
+    let b = body("b", 50);
+    let long = EXPIRY + 60;
+    for revision in [0, 1] {
+        let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+        give(&mut rx, 0, &[tool("a", &b)], EXPIRY, now());
+        give(&mut rx, 1, &[tool("b", &b)], long, now());
+        let t = later(now(), 310_000);
+        rx.tick(t);
+        let id = ["a", "b"][revision as usize];
+        let copy = emit(ERA, revision, &[tool(id, &b)], long).remove(0);
+        let verdict = deliver(&mut rx, &copy, t);
+        if revision == 0 {
+            assert_eq!(verdict, PartVerdict::Accepted);
+            assert!(rx.is_complete(stream()));
+        } else {
+            assert_eq!(verdict, PartVerdict::Duplicate);
+            assert_eq!(rx.missing(stream()).len(), 1);
+        }
+    }
+}
+
+/// Refreshes do not extend an era from the future, so its entries expire
+/// however often it is heard of. The stream says that it is not complete, and
+/// does not ask for the era time and again.
+#[test]
+fn an_era_from_the_future_is_not_asked_for_again() {
+    let b = body("b", 50);
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    let era = ERA + 60_000;
+    for part in emit(era, 0, &[tool("a", &b)], EXPIRY) {
+        assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+    }
+    deliver(&mut rx, &refresh(era, 0, 1, EXPIRY + 150), now());
+    assert!(rx.is_complete(stream()));
+    let t = later(now(), 310_000);
+    rx.tick(t);
+    deliver(&mut rx, &refresh(era, 0, 1, EXPIRY + 300), t);
+    assert!(held_ids(&rx).is_empty());
+    assert!(!rx.is_complete(stream()));
+    assert!(rx.missing(stream()).is_empty());
 }

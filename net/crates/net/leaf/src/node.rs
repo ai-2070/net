@@ -4560,7 +4560,7 @@ impl LeafNode {
                     // Including the clamp against our own
                     // `tx_bytes_sent` watermark that stops a hostile
                     // grant underflowing it.
-                    stream.apply_authoritative_grant(grant.total_consumed);
+                    stream.apply_grant(grant.total_consumed, grant.ack_seq);
                 }
                 session.apply_ack(grant.stream_id, grant.ack_seq);
                 self.flush_rpc_frames();
@@ -4586,15 +4586,12 @@ impl LeafNode {
                 }
             }
             Decoded::StreamReset(reset) => {
-                // The peer's send half gave up: nothing else is
-                // coming under the sequences it was using, and it
-                // may restart the id from zero — which is why the
-                // *whole* receive half goes, the wire's cursor and
-                // reliability ranges included
-                // (`NetSession::reset_rx_stream`, the same call the
-                // native ingress makes on a RESET). Dropping only
-                // the leaf's own `RxStream` left the wire refusing
-                // the restarted sequence zero as a duplicate.
+                // The peer's send half gave up on what is below
+                // `resume_at` and may go on there. The wire's cursor
+                // moves there (`NetSession::apply_stream_reset`), and
+                // the consumer's has to move with it: one that started
+                // over at zero held whatever came next behind a gap
+                // that nothing fills.
                 //
                 // The stream's retained fragments go with it, and
                 // that is not the same table: a reset starts a new
@@ -4608,15 +4605,25 @@ impl LeafNode {
                 // this stream's groups: another stream's are its
                 // own lifetime, and the sequence-less control
                 // groups belong to no stream at all.
+                let mut released = None;
                 if let Some(session) = self.sessions.get(peer) {
                     let incarnation = session.incarnation();
                     if !session.wire().apply_stream_reset(reset) {
                         // A repeat: acknowledged again, and nothing else.
                         return;
                     }
-                    self.rx_streams.remove(&(incarnation, reset.stream_id));
-                    self.reassembler
-                        .retire_stream(incarnation, reset.stream_id, &self.counters);
+                    let stream = self
+                        .rx_streams
+                        .entry((incarnation, reset.stream_id))
+                        .or_insert_with(|| RxStream::new(Reliability::Reliable));
+                    let records = stream.resume_at(reset.resume_at, &self.counters);
+                    released = Some((incarnation, records));
+                    self.reassembler.retire_stream(
+                        incarnation,
+                        reset.stream_id,
+                        reset.resume_at,
+                        &self.counters,
+                    );
                     // A fresh receive half is exactly what an
                     // overflow-terminated one needed, so this
                     // clears that verdict. The send half's is a
@@ -4629,6 +4636,9 @@ impl LeafNode {
                     stream_id: reset.stream_id,
                     reason: StreamFailure::PeerReset,
                 });
+                if let Some((incarnation, records)) = released {
+                    self.deliver_records(peer, incarnation, now, Vec::new(), records);
+                }
             }
             // A leaf serves few membership requests — but it serves
             // them truthfully. A caller's `ensure_reply_subscription`
@@ -7887,6 +7897,72 @@ mod tests {
             .expect("the send half survives the peer's reset");
         node.stream_send(handle, b"mine").expect("send");
         assert_eq!(node.take_outbound().len(), 1);
+    }
+
+    /// After a reset the peer goes on where the reset says. What it sent from
+    /// there on may have overtaken the reset: it was acknowledged, so it is
+    /// delivered, and so is a message of which only the head had arrived.
+    #[test]
+    fn a_stream_goes_on_after_a_reset_with_what_overtook_it() {
+        const STREAM: u64 = crate::stream::LEAF_STREAM_DISCRIMINATOR | 27;
+        let reset = |anchor: &NetSession, resume_at| {
+            anchor_packet(
+                anchor,
+                net_wire::session::CONTROL_STREAM_ID,
+                SUBPROTOCOL_STREAM_RESET,
+                0,
+                false,
+                &net_wire::stream_window::StreamReset {
+                    stream_id: STREAM,
+                    resume_at,
+                }
+                .encode(),
+            )
+        };
+        let failed = vec![(STREAM, StreamFailure::PeerReset)];
+        let (mut node, anchor) = connected();
+        node.drain_events();
+        let send = |payload: &[u8]| {
+            anchor_packet(&anchor, STREAM, SUBPROTOCOL_EVENT_PLANE, 27, true, payload)
+        };
+        let part = |offset, flags, payload: &[u8]| {
+            let plane = SUBPROTOCOL_EVENT_PLANE;
+            anchor_fragment(&anchor, STREAM, plane, 27, true, 9, offset, flags, payload)
+        };
+        let first = send(b"first");
+        let _lost = send(b"lost");
+        let old_head = send(b"old");
+        let held = send(b"held");
+        let head = part(0, crate::frame::FRAG_FRAGMENTED, b"head-");
+        let tail = part(
+            5,
+            crate::frame::FRAG_FRAGMENTED | crate::frame::FRAG_LAST,
+            b"tail",
+        );
+        for packet in [first, old_head, held, head] {
+            node.on_datagram(ANCHOR, packet, clock::now());
+        }
+        assert_eq!(drained(&mut node), (vec![b"first".to_vec()], vec![]));
+
+        node.on_datagram(ANCHOR, reset(&anchor, 3), clock::now());
+        assert_eq!(
+            drained(&mut node),
+            (vec![b"held".to_vec()], failed.clone()),
+            "what was given up on is told, and what came after is delivered"
+        );
+        node.on_datagram(ANCHOR, tail, clock::now());
+        node.on_datagram(ANCHOR, send(b"next"), clock::now());
+        assert_eq!(
+            drained(&mut node),
+            (vec![b"head-tail".to_vec(), b"next".to_vec()], vec![])
+        );
+
+        // The usual case: nothing overtook it.
+        let _lost = send(b"lost");
+        node.on_datagram(ANCHOR, reset(&anchor, 8), clock::now());
+        assert_eq!(drained(&mut node), (vec![], failed));
+        node.on_datagram(ANCHOR, send(b"on"), clock::now());
+        assert_eq!(drained(&mut node), (vec![b"on".to_vec()], vec![]));
     }
 
     /// **A group's plane belongs to its first fragment.** Same

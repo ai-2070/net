@@ -32,7 +32,7 @@ use net_wire::parsed_packet::ParsedPacket;
 use net_wire::peer_addr::{PeerAddr, RtcPeerId};
 use net_wire::pool::PacketBuilder;
 use net_wire::protocol::{EventFrame, PacketFlags, HEADER_SIZE, TAG_SIZE};
-use net_wire::reliability::RetransmitDescriptor;
+use net_wire::reliability::{ReliableStream, RetransmitDescriptor};
 use net_wire::session::NetSession;
 use net_wire::stream_window::{
     StreamAckRanges, StreamNack, StreamWindow, SUBPROTOCOL_STREAM_ACK, SUBPROTOCOL_STREAM_NACK,
@@ -951,10 +951,13 @@ impl LeafSession {
     }
 
     /// Apply a peer's cumulative ack: prune the retransmit window
-    /// and the stamps that belong to it.
+    /// and the stamps that belong to it. One of what was not sent yet
+    /// does neither.
     pub fn apply_ack(&self, stream_id: u64, ack_seq: u64) {
         if let Some(stream) = self.session.try_stream(stream_id) {
-            stream.with_reliability(|r| r.on_ack(ack_seq));
+            if !stream.with_reliability(|r| r.on_ack(ack_seq, stream.current_tx_seq())) {
+                return;
+            }
         }
         self.retire_acked_stamps(stream_id, ack_seq);
     }
@@ -962,7 +965,10 @@ impl LeafSession {
     /// Apply a peer's SACK ranges, then its cumulative ack.
     pub fn apply_ack_ranges(&self, ack: &StreamAckRanges) {
         if let Some(stream) = self.session.try_stream(ack.stream_id) {
-            stream.with_reliability(|r| r.on_ack_ranges(ack.ack_seq, &ack.ranges));
+            let next = || stream.current_tx_seq();
+            if !stream.with_reliability(|r| r.on_ack_ranges(ack.ack_seq, &ack.ranges, next())) {
+                return;
+            }
         }
         self.retire_acked_stamps(ack.stream_id, ack.ack_seq);
     }
@@ -1042,7 +1048,9 @@ impl LeafSession {
                 .header
                 .flags
                 .is_mode_boundary()
-                .then_some(parsed.header.sequence),
+                .then_some(parsed.header.sequence)
+                // The wire ignores such a boundary, so the consumer has to.
+                .filter(|seq| *seq < ReliableStream::SEQUENCE_END),
             fragment_id: parsed.header.fragment_id,
             fragment_offset: parsed.header.fragment_offset,
             frag_flags: parsed.header.frag_flags,
@@ -1208,6 +1216,57 @@ mod tests {
         let events = EventFrame::read_events(plain, parsed.header.event_count);
         assert_eq!(events.len(), 1);
         assert_eq!(&events[0][..], &payload[..], "payload rides verbatim");
+    }
+
+    /// An acknowledgement of what was not sent yet leaves a packet, and the
+    /// header its rebuild needs, where they are (finding 14).
+    #[test]
+    fn an_acknowledgement_of_what_was_not_sent_takes_nothing() {
+        const STREAM: u64 = 0x0002_0000_0000_0003;
+        let (leaf, _peer) = established();
+        let send = || {
+            leaf.build_packets(STREAM, 0, 0, 0, true, b"x")
+                .expect("build")
+        };
+        let ranges = |ack_seq, range| StreamAckRanges {
+            stream_id: STREAM,
+            ack_seq,
+            ranges: vec![range],
+        };
+        send();
+        leaf.apply_ack(STREAM, 1_000);
+        leaf.apply_ack_ranges(&ranges(1, (2, 1_000)));
+        send();
+        let nack = StreamNack {
+            stream_id: STREAM,
+            next_expected: 0,
+            missing_bitmap: 1,
+        };
+        assert_eq!(leaf.nack_retransmits(&nack).len(), 2);
+
+        leaf.apply_ack_ranges(&ranges(0, (1, 2)));
+        leaf.apply_ack(STREAM, 1);
+        let wire = leaf.wire().try_stream(STREAM).expect("open");
+        assert!(!wire.with_reliability(|r| r.has_pending()));
+    }
+
+    /// A boundary where the sequence numbers end is none, for the wire and for
+    /// the consumer that reads it here (finding 15).
+    #[test]
+    fn a_boundary_past_the_last_sequence_is_not_reported() {
+        let (leaf, peer) = established();
+        let end = ReliableStream::SEQUENCE_END;
+        for (seq, stated) in [(end - 1, Some(end - 1)), (end, None), (u64::MAX, None)] {
+            let packet = peer.thread_local_pool().get().build_subprotocol(
+                9,
+                seq,
+                &[Bytes::from_static(b"x")],
+                PacketFlags::RELIABLE.with(PacketFlags::MODE_BOUNDARY),
+                0,
+            );
+            let opened = leaf.open_packet(&packet).expect("opens");
+            assert_eq!((opened.sequence, opened.mode_boundary), (seq, stated));
+        }
     }
 
     /// Fragmentation stamps the header fields and consumes one

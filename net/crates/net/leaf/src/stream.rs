@@ -373,6 +373,25 @@ impl RxStream {
         out
     }
 
+    /// The peer gave up on everything below `resume_at` and goes on
+    /// there. What is held from before is dropped, as the consumer is
+    /// told of a break; what came after it overtook the reset, was
+    /// acknowledged, and is returned as far as it is in order now.
+    pub fn resume_at(&mut self, resume_at: u64, counters: &LeafCounters) -> Vec<StreamRecord> {
+        self.mode = StreamMode::Reliable {
+            boundary: resume_at,
+            signalled: true,
+        };
+        if resume_at > self.next_expected {
+            self.next_expected = resume_at;
+            let above = self.held.split_off(&resume_at);
+            for old in core::mem::replace(&mut self.held, above).into_values() {
+                counters.drop_n(DropReason::StreamFailed, old.payloads.len() as u64);
+            }
+        }
+        self.drain()
+    }
+
     /// Make this stream reliable if it is not already, returning
     /// whether the mode was upgraded. The conservative boundary —
     /// see [`Self::promote`].

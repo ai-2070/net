@@ -23,7 +23,17 @@ pub(super) open spec fn has_number<P: Numbered>(packets: Seq<P>, n: u64) -> bool
 /// `a` is a number that is not less than `b`, if `b` is one.
 pub(super) open spec fn no_less(a: Option<u64>, b: Option<u64>) -> bool { b matches Some(n) ==> (a matches Some(m) && m >= n) }
 
+/// The packets are in the order of their numbers.
+pub(super) open spec fn in_order<P: Numbered>(packets: Seq<P>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < packets.len() ==> (#[trigger] packets[i]).number() <= (#[trigger] packets[j]).number()
+}
+/// An acknowledgement of nothing from `next` on.
+pub(super) open spec fn only_below(ack: u64, ranges: Seq<(u64, u64)>, next: u64) -> bool {
+    ack <= next && forall|i: int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).1 <= next
+}
+
 impl<P: Numbered> Window<P> {
+    pub(super) closed spec fn wf(self) -> bool { in_order(self.pending@) }
     pub(super) closed spec fn packets_view(self) -> Seq<P> { self.pending@ }
     pub(super) closed spec fn ranges_view(self) -> Seq<(u64, u64)> { self.sacked@ }
     pub(super) closed spec fn promised(self) -> int { self.reserved as int }
@@ -57,9 +67,12 @@ impl<P: Numbered> Window<P> {
         &&& forall|n: u64| #[trigger] self.tracks(n) ==> b.tracks(n)
         &&& forall|n: u64| #[trigger] b.tracks(n) ==> self.tracks(n) || no_less(self.abandoned_seq, Some(n))
     }
-    pub(super) closed spec fn restarted(self, b: Self) -> bool {
-        self.pending@.len() == 0 && self.sacked@.len() == 0 && self.abandoned_seq is None
-            && self == (Window { pending: self.pending, sacked: self.sacked, abandoned_seq: None, ..b })
+    /// `self` is `b` without the packets below `below`, and without what was given up on there.
+    pub(super) closed spec fn written_off(self, b: Self, below: u64) -> bool {
+        &&& self == (Window { pending: self.pending, abandoned_seq: self.abandoned_seq, ..b })
+        &&& self.abandoned_seq == match b.abandoned_seq { Some(n) if n >= below => Some(n), _ => None }
+        &&& self.pending@.len() <= b.pending@.len()
+        &&& forall|p: P| #[trigger] self.pending@.contains(p) <==> b.pending@.contains(p) && p.number() >= below
     }
 }
 
@@ -74,23 +87,71 @@ proof fn taken_out<P>(s: Seq<P>, at: int)
     assert forall|p: P| #[trigger] r.contains(p) implies s.contains(p) by { let i = r.index_of(p); assert(s[if i < at { i } else { i + 1 }] == p); }
     assert forall|p: P| #[trigger] s.contains(p) && p != s[at] implies r.contains(p) by { let i = s.index_of(p); assert(r[if i < at { i } else { i - 1 }] == p); }
 }
+proof fn put_in<P: Numbered>(s: Seq<P>, at: int, x: P)
+    requires in_order(s), 0 <= at <= s.len(), forall|i: int| 0 <= i < at ==> (#[trigger] s[i]).number() < x.number(),
+        forall|i: int| at <= i < s.len() ==> (#[trigger] s[i]).number() >= x.number(),
+    ensures in_order(s.insert(at, x))
+{
+    let r = s.insert(at, x);
+    assert forall|i: int, j: int| 0 <= i < j < r.len() implies (#[trigger] r[i]).number() <= (#[trigger] r[j]).number() by {
+        if i != at { assert(r[i] == s[if i < at { i } else { i - 1 }]); }
+        if j != at { assert(r[j] == s[if j < at { j } else { j - 1 }]); }
+    }
+}
+proof fn put_last<P: Numbered>(s: Seq<P>, x: P)
+    requires in_order(s), s.len() > 0 ==> s.last().number() <= x.number()
+    ensures in_order(s.push(x)), s.push(x) == s.insert(s.len() as int, x)
+{ assert(s.push(x) =~= s.insert(s.len() as int, x)); }
+/// The first `kept` of `now` are in order, and not after the packets of `old` from `at` on.
+spec fn kept_in_order<P: Numbered>(old: Seq<P>, now: Seq<P>, at: int, kept: int) -> bool {
+    &&& forall|i: int, j: int| 0 <= i < j < kept ==> (#[trigger] now[i]).number() <= (#[trigger] now[j]).number()
+    &&& forall|i: int, j: int| 0 <= i < kept && at <= j < old.len() ==> (#[trigger] now[i]).number() <= (#[trigger] old[j]).number()
+}
+/// One step of `retain` leaves it so.
+proof fn still_in_order<P: Numbered>(o: Seq<P>, b: Seq<P>, a: Seq<P>, was: int, at: int, kept: int)
+    requires in_order(o), 0 <= was <= at < o.len() == b.len() == a.len(), kept_in_order(o, b, at, was),
+        forall|i: int| 0 <= i < was ==> #[trigger] a[i] == b[i],
+        kept == was || kept == was + 1 && a[was].number() == o[at].number(),
+    ensures kept_in_order(o, a, at + 1, kept)
+{
+    assert forall|i: int, j: int| 0 <= i < j < kept implies (#[trigger] a[i]).number() <= (#[trigger] a[j]).number() by {
+        assert(a[i] == b[i]); if j < was { assert(a[j] == b[j]); } else { assert(b[i].number() <= o[at].number()); }
+    }
+    assert forall|i: int, j: int| 0 <= i < kept && at + 1 <= j < o.len() implies (#[trigger] a[i]).number() <= (#[trigger] o[j]).number() by {
+        if i < was { assert(a[i] == b[i]); } else { assert(o[at].number() <= o[j].number()); }
+    }
+}
 proof fn contains_push<P>(s: Seq<P>, x: P) ensures forall|p: P| #[trigger] s.push(x).contains(p) <==> s.contains(p) || p == x
 {
     assert forall|p: P| #[trigger] s.push(x).contains(p) <==> s.contains(p) || p == x by {
         if s.contains(p) { assert(s.push(x)[s.index_of(p)] == p); } if p == x { assert(s.push(x)[s.len() as int] == p); }
     }
 }
-/// One step of `acknowledge_sacked`: packet `at` of `b` is moved to the end of the kept ones, or not.
-proof fn one_judged<P: Numbered>(o: Seq<P>, b: Seq<P>, a: Seq<P>, runs: Seq<(u64, u64)>, was: int, at: int, kept: int)
-    requires 0 <= was <= at < o.len() == b.len() == a.len(), b[at] == o[at],
-        kept == if within(runs, o[at].number()) { was } else { was + 1 },
-        a == (if kept == was || was == at { b } else { b.update(was, b[at]).update(at, b[was]) }),
-        forall|p: P| #[trigger] b.take(was).contains(p) <==> o.take(at).contains(p) && !within(runs, p.number()),
-    ensures forall|p: P| #[trigger] a.take(kept).contains(p) <==> o.take(at + 1).contains(p) && !within(runs, p.number()),
+/// One step of `acknowledge_sacked`: the packets of run `left`, which are those from `from` up to `to`, go.
+proof fn one_run<P: Numbered>(o: Seq<P>, b: Seq<P>, a: Seq<P>, runs: Seq<(u64, u64)>, left: int, from: int, to: int)
+    requires in_order(b), 0 <= left < runs.len(), 0 <= from <= to <= b.len(), a == b.take(from) + b.skip(to) || from == to && a == b,
+        forall|i: int| 0 <= i < from ==> (#[trigger] b[i]).number() < runs[left].0,
+        forall|i: int| from <= i < b.len() ==> (#[trigger] b[i]).number() >= runs[left].0,
+        forall|i: int| from <= i < to ==> (#[trigger] b[i]).number() < runs[left].1,
+        to < b.len() ==> b[to].number() >= runs[left].1,
+        forall|p: P| #[trigger] b.contains(p) <==> o.contains(p) && !within(runs.skip(left + 1), p.number()),
+    ensures in_order(a), a.len() <= b.len(), forall|p: P| #[trigger] a.contains(p) <==> o.contains(p) && !within(runs.skip(left), p.number()),
 {
-    assert(o.take(at + 1) =~= o.take(at).push(o[at]));
-    contains_push(o.take(at), o[at]);
-    if kept != was { assert(a.take(kept) =~= b.take(was).push(o[at])); contains_push(b.take(was), o[at]); }
+    reveal(within);
+    let (here, later) = (runs.skip(left), runs.skip(left + 1));
+    assert(a =~= b.take(from) + b.skip(to));
+    let from_b = |i: int| if i < from { i } else { i + to - from };
+    assert forall|i: int| 0 <= i < a.len() implies #[trigger] a[i] == b[from_b(i)] by {}
+    assert forall|i: int, j: int| 0 <= i < j < a.len() implies (#[trigger] a[i]).number() <= (#[trigger] a[j]).number() by { assert(a[i] == b[from_b(i)] && a[j] == b[from_b(j)]); }
+    assert forall|n: u64| #[trigger] within(here, n) <==> within(later, n) || runs[left].0 <= n < runs[left].1 by {
+        if within(here, n) { let i = choose|i: int| 0 <= i < here.len() && (#[trigger] here[i]).0 <= n < here[i].1; if i > 0 { assert(later[i - 1] == here[i]); } }
+        if within(later, n) { let i = choose|i: int| 0 <= i < later.len() && (#[trigger] later[i]).0 <= n < later[i].1; assert(here[i + 1] == later[i]); }
+        if runs[left].0 <= n < runs[left].1 { assert(here[0] == runs[left]); }
+    }
+    assert forall|p: P| #[trigger] a.contains(p) <==> b.contains(p) && !(runs[left].0 <= p.number() < runs[left].1) by {
+        if a.contains(p) { let i = a.index_of(p); assert(a[i] == b[from_b(i)]); assert(b.contains(p)); if i >= from { assert(b[to].number() <= b[from_b(i)].number()); } }
+        if b.contains(p) && !(runs[left].0 <= p.number() < runs[left].1) { let i = b.index_of(p); assert(!(from <= i < to)); assert(a[if i < from { i } else { i - (to - from) }] == p); }
+    }
 }
 proof fn number_push<P: Numbered>(s: Seq<P>, x: P) ensures forall|n: u64| #[trigger] has_number(s.push(x), n) <==> has_number(s, n) || n == x.number()
 {
@@ -98,6 +159,17 @@ proof fn number_push<P: Numbered>(s: Seq<P>, x: P) ensures forall|n: u64| #[trig
         if has_number(s, n) { let i = choose|i: int| 0 <= i < s.len() && (#[trigger] s[i]).number() == n; assert(s.push(x)[i] == s[i]); }
         if n == x.number() { assert(s.push(x)[s.len() as int] == x); }
         if has_number(s.push(x), n) { let i = choose|i: int| 0 <= i < s.len() + 1 && (#[trigger] s.push(x)[i]).number() == n; if i < s.len() { assert(s[i] == s.push(x)[i]); } }
+    }
+}
+proof fn number_insert<P: Numbered>(s: Seq<P>, at: int, x: P)
+    requires 0 <= at <= s.len()
+    ensures forall|n: u64| #[trigger] has_number(s.insert(at, x), n) <==> has_number(s, n) || n == x.number()
+{
+    let r = s.insert(at, x);
+    assert forall|n: u64| #[trigger] has_number(r, n) <==> has_number(s, n) || n == x.number() by {
+        if has_number(s, n) { let i = choose|i: int| 0 <= i < s.len() && (#[trigger] s[i]).number() == n; assert(r[if i < at { i } else { i + 1 }] == s[i]); }
+        if n == x.number() { assert(r[at] == x); }
+        if has_number(r, n) { let i = choose|i: int| 0 <= i < r.len() && (#[trigger] r[i]).number() == n; if i != at { assert(s[if i < at { i } else { i - 1 }] == r[i]); } }
     }
 }
 /// One step of `retain`: packet `at`, maybe with new marks, is moved to the end of the kept ones, or not.
@@ -123,14 +195,15 @@ pub(super) enum Call {
     Release(usize),
     /// The packet with this number was sent without a slot.
     Send(u64),
-    /// An acknowledgement of everything below this number.
-    Ack(u64),
+    /// An acknowledgement of everything below the first number arrives. The second is the next one that
+    /// the sender will hand out then.
+    Ack(u64, u64),
     /// One that has these ranges as well.
-    AckRanges(u64, Vec<(u64, u64)>),
+    AckRanges(u64, Vec<(u64, u64)>, u64),
     /// The timeout gives up on the packets with these numbers. Any others may be sent again.
     TimedOut(Vec<u64>),
-    /// The receiver acknowledged a reset: what was sent before is written off.
-    Resume,
+    /// The receiver acknowledged a reset: what is below the number it names is written off.
+    Resume(u64),
     Grow(usize),
 }
 /// What came of a call.
@@ -160,12 +233,20 @@ pub(super) open spec fn grown(calls: Seq<Call>, limit: int, i: int) -> int decre
 pub(super) open spec fn sent(calls: Seq<Call>, log: Seq<Outcome>, i: int, n: u64) -> bool {
     calls[i] == Call::Send(n) || calls[i] == Call::Register(n) && log[i].done
 }
-/// Call `j` says that the receiver has `n`.
+/// Call `j` says that the receiver has `n`, and says so only of numbers handed out by then.
 pub(super) open spec fn says_received(calls: Seq<Call>, j: int, n: u64) -> bool {
-    match calls[j] { Call::Ack(a) => n < a, Call::AckRanges(a, r) => n < a || within(r@, n), _ => false }
+    match calls[j] {
+        Call::Ack(a, next) => a <= next && n < a,
+        Call::AckRanges(a, r, next) => only_below(a, r@, next) && (n < a || within(r@, n)),
+        _ => false,
+    }
 }
-/// Call `j` took the slot of packet `n`, or came after a reset that wrote it off.
-pub(super) open spec fn displaced(calls: Seq<Call>, log: Seq<Outcome>, j: int, n: u64) -> bool { calls[j] is Resume || log[j].evicted == Some(n) }
+/// With call `j` an acknowledgement arrived before `n` was handed out.
+pub(super) open spec fn before_handed_out(calls: Seq<Call>, j: int, n: u64) -> bool {
+    match calls[j] { Call::Ack(_, next) => next <= n, Call::AckRanges(_, _, next) => next <= n, _ => false }
+}
+/// Call `j` took the slot of packet `n`, or acknowledged a reset that wrote it off.
+pub(super) open spec fn displaced(calls: Seq<Call>, log: Seq<Outcome>, j: int, n: u64) -> bool { (calls[j] matches Call::Resume(below) && n < below) || log[j].evicted == Some(n) }
 /// Why packet `n`, sent with call `i`, is not kept.
 pub(super) open spec fn ended(calls: Seq<Call>, log: Seq<Outcome>, i: int, j: int, n: u64) -> bool {
     says_received(calls, j, n) || i < j && displaced(calls, log, j, n)
@@ -192,8 +273,11 @@ impl Keep<Sent> for GiveUpOn<'_> {
 /// THEOREM. Make any calls on a new window, in any order: send, reserve and give back slots, and let
 /// acknowledgements arrive with any numbers and any ranges, for what was sent or was not, old or new.
 /// - A packet that was sent can still be sent again, unless an acknowledgement says that the receiver
-///   has it, a reset was acknowledged after it, a packet sent without a slot took its place, or the
+///   has it, a reset that names a later one was acknowledged after it, a packet sent without a slot took its place, or the
 ///   stream has given up on it or a later one, which `abandoned_seq` then says.
+/// - An acknowledgement that arrived before a number was handed out is never the reason that the packet
+///   with that number cannot be sent again. One that beat the registration of its packet can be.
+/// - The packets are in the order of their numbers, in which a NACK looks for them.
 /// - The window has no packet that was not sent.
 /// - Reserved slots are exactly those reserved and neither used nor given back.
 /// - Packets and reserved slots together are not above the limit, or one above it if a packet was ever
@@ -208,6 +292,8 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
     ensures r.1@.len() == calls@.len(),
         forall|i: int, n: u64| 0 <= i < calls@.len() && #[trigger] sent(calls@, r.1@, i, n) ==> r.0.tracks(n) || no_less(r.0.given_up(), Some(n))
             || exists|j: int| 0 <= j < calls@.len() && #[trigger] ended(calls@, r.1@, i, j, n),
+        forall|j: int, n: u64| 0 <= j < calls@.len() && #[trigger] says_received(calls@, j, n) ==> !before_handed_out(calls@, j, n),
+        r.0.wf(),
         forall|n: u64| #[trigger] r.0.tracks(n) ==> exists|i: int| 0 <= i < calls@.len() && #[trigger] sent(calls@, r.1@, i, n),
         r.0.given_up() is Some ==> exists|i: int| 0 <= i < calls@.len() && #[trigger] calls@[i] is TimedOut,
         r.0.promised() == owed(calls@, r.1@, calls@.len() as int),
@@ -221,7 +307,7 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
     proof { reveal(within); }
     let mut at = 0;
     while at < calls.len()
-        invariant at <= calls@.len(), log@.len() == at,
+        invariant at <= calls@.len(), log@.len() == at, window.wf(),
             forall|i: int| 0 <= i < calls@.len() ==> match #[trigger] calls@[i] {
                 Call::Reserve(n) => n <= usize::MAX - grown(calls@, limit as int, i) - 1,
                 Call::Grow(n) => n < usize::MAX,
@@ -257,14 +343,19 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
                 if let Some(oldest) = window.make_room() { outcome.evicted = Some(oldest.seq()); }
                 window.push(Sent(*n));
             }
-            Call::Ack(a) => window.acknowledge_below(*a, &mut Unheard),
-            Call::AckRanges(a, ranges) => {
-                window.acknowledge_below(*a, &mut Unheard);
-                window.set_sacked(ranges);
-                window.acknowledge_sacked(&mut Unheard);
+            Call::Ack(a, next) => {
+                let none: Vec<(u64, u64)> = Vec::new();
+                if speaks_of_sent(*a, &none, *next) { window.acknowledge_below(*a, &mut Unheard); }
+            }
+            Call::AckRanges(a, ranges, next) => {
+                if speaks_of_sent(*a, ranges, *next) {
+                    window.acknowledge_below(*a, &mut Unheard);
+                    window.set_sacked(ranges);
+                    window.acknowledge_sacked(&mut Unheard);
+                }
             }
             Call::TimedOut(numbers) => window.retain(&mut GiveUpOn(numbers)),
-            Call::Resume => window.forget_sent(),
+            Call::Resume(below) => window.forget_below(*below),
             Call::Grow(n) => window.grow(*n),
         }
         log.push(outcome);
@@ -275,25 +366,30 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
             let gone = |n: u64| says_received(c, at as int, n) || displaced(c, now, at as int, n);
             // What this call did to the packets.
             match c[at as int] {
-                Call::Register(n) => { number_push(was.packets_view(), Sent(n)); }
+                Call::Register(n) => {
+                    if now[at as int].done && !was.reported(n) {
+                        let i = choose|i: int| 0 <= i <= was.packets_view().len() && window.packets_view() == #[trigger] was.packets_view().insert(i, Sent(n));
+                        number_insert(was.packets_view(), i, Sent(n));
+                    }
+                }
                 Call::Send(n) => {
-                    let left = window.packets_view().drop_last();
-                    assert(window.packets_view() =~= left.push(Sent(n)));
                     if was.packets_view().len() > 0 { taken_out(was.packets_view(), 0); }
-                    assert(left =~= if outcome.evicted is Some { was.packets_view()[1..] } else { was.packets_view() });
+                    let left = if outcome.evicted is Some { was.packets_view()[1..] } else { was.packets_view() };
+                    let i = choose|i: int| 0 <= i <= left.len() && window.packets_view() == #[trigger] left.insert(i, Sent(n));
                     if outcome.evicted is Some { assert(gone(was.packets_view()[0].0)); }
                     by_number(left, was.packets_view(), gone);
-                    number_push(left, Sent(n));
+                    number_insert(left, i, Sent(n));
                 }
-                Call::Ack(a) => { by_number(window.packets_view(), was.packets_view(), gone); }
-                Call::AckRanges(a, r) => { by_number(window.packets_view(), was.packets_view(), gone); }
+                Call::Ack(a, _) => { by_number(window.packets_view(), was.packets_view(), gone); }
+                Call::AckRanges(a, r, _) => { by_number(window.packets_view(), was.packets_view(), gone); }
+                Call::Resume(below) => { by_number(window.packets_view(), was.packets_view(), gone); }
                 _ => {}
             }
             assert forall|n: u64| #[trigger] was.tracks(n) implies window.tracks(n) || gone(n) || no_less(window.given_up(), Some(n)) by {}
             assert forall|n: u64| #[trigger] window.tracks(n) implies was.tracks(n) || sent(c, now, at as int, n) by {}
             assert forall|n: u64| #[trigger] sent(c, now, at as int, n) implies window.tracks(n) || was.reported(n) by {}
             assert forall|n: u64| #[trigger] window.reported(n) implies was.reported(n) || says_received(c, at as int, n) by { reveal(within); }
-            assert(no_less(window.given_up(), was.given_up()) || c[at as int] is Resume);
+            assert(no_less(window.given_up(), was.given_up()) || (c[at as int] matches Call::Resume(below) && was.given_up() matches Some(m) && m < below));
             // And so what holds after it.
             assert forall|n: u64| #[trigger] window.reported(n) implies exists|j: int| 0 <= j < at + 1 && #[trigger] says_received(c, j, n) by {
                 if says_received(c, at as int, n) {} else { let j = choose|j: int| 0 <= j < at && #[trigger] says_received(c, j, n); assert(says_received(c, j, n)); }
@@ -308,7 +404,7 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
                     if exists|j: int| 0 <= j < at && #[trigger] ended(c, earlier, i, j, n) {
                         let j = choose|j: int| 0 <= j < at && #[trigger] ended(c, earlier, i, j, n);
                         assert(now[j] == earlier[j]); assert(ended(c, now, i, j, n));
-                    } else if gone(n) || c[at as int] is Resume { assert(ended(c, now, i, at as int, n)); }
+                    } else if gone(n) || !no_less(window.given_up(), was.given_up()) && no_less(was.given_up(), Some(n)) { assert(ended(c, now, i, at as int, n)); }
                 }
             }
             assert forall|n: u64| #[trigger] window.tracks(n) implies exists|i: int| 0 <= i < at + 1 && #[trigger] sent(c, now, i, n) by {
@@ -317,6 +413,13 @@ fn any_calls(calls: &[Call], limit: usize) -> (r: (Window<Sent>, Vec<Outcome>))
             if window.given_up() is Some && !(c[at as int] is TimedOut) { let i = choose|i: int| 0 <= i < at && #[trigger] c[i] is TimedOut; assert(c[i] is TimedOut); }
         }
         at += 1;
+    }
+    proof {
+        assert forall|j: int, n: u64| 0 <= j < calls@.len() && #[trigger] says_received(calls@, j, n) implies !before_handed_out(calls@, j, n) by {
+            if let Call::AckRanges(a, r, next) = calls@[j] {
+                if n >= a { let i = choose|i: int| 0 <= i < r@.len() && (#[trigger] r@[i]).0 <= n < r@[i].1; assert(r@[i].1 <= next); }
+            }
+        }
     }
     (window, log)
 }
