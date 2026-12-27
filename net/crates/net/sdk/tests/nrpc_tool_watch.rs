@@ -378,7 +378,8 @@ async fn tool_watch_overflow_over_the_wire_drops_deltas_and_emits_resync() {
                 .filter(|d| d.tool_id.starts_with("flood_"))
                 .count()
                 == flood,
-            Duration::from_secs(20),
+            // 1 s on a laptop, 10 to 21 s on a busy CI runner.
+            Duration::from_secs(60),
         )
         .await,
         "the server never materialized the flood from the wire: {:?}",
