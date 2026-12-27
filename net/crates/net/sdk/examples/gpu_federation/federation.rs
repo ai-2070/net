@@ -28,12 +28,12 @@ use net_sdk::capabilities::{
 };
 use net_sdk::gang::{IslandRecord, UnitSet};
 use net_sdk::identity::Identity;
-use net_sdk::mesh::{Mesh, MeshBuilder, NoiseStaticKey};
+use net_sdk::mesh::{Mesh, MeshBuilder, NoiseStaticKey, SessionMembership};
 use net_sdk::mesh_rpc::{RequestStreamTyped, RpcError, RpcStatus, ServeHandle};
 use net_sdk::mesh_rpc_resilience::default_retryable;
 use net_sdk::org::types::{
     CapabilityAuthorityId, CoarseAdmissionReason, DispatcherScope, GrantRights, GrantTargetScope,
-    NodeAuthority, OrgAudienceSecret, OrgCapabilityGrant, OrgDispatcherGrant, OrgKeypair,
+    NodeAuthority, OrgAudienceSecret, OrgCapabilityGrant, OrgDispatcherGrant, OrgId, OrgKeypair,
     OrgMembershipCert, OwnerAudienceCredential,
 };
 use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgDuplexCall, OrgSdkError};
@@ -538,6 +538,8 @@ pub struct Org {
     dir: tempfile::TempDir,
     /// Every member so far.
     members: Mutex<HashMap<String, Pass>>,
+    /// Whose members may connect to ours, and ours to them.
+    partners: Vec<OrgId>,
 }
 
 /// What a partner hands over to share one model: the grant, and the key that
@@ -660,6 +662,7 @@ impl Org {
             psk: rand::random(),
             dir: tempfile::tempdir()?,
             members: Mutex::new(HashMap::new()),
+            partners: Vec::new(),
         })
     }
 
@@ -691,6 +694,9 @@ impl Org {
         let dir = self.dir.path().join(name);
         std::fs::create_dir_all(&dir)?;
         let mesh = pass.enter(&dir, "127.0.0.1:0", sensing).await?;
+        mesh.set_session_membership(SessionMembership::Members {
+            partners: self.partners.clone(),
+        });
         Ok((mesh, pass))
     }
 
@@ -2118,11 +2124,13 @@ impl Federation {
         apart: Duration,
         sensing: bool,
     ) -> Result<Self, Error> {
-        let org = Org::new()?;
+        let mut org = Org::new()?;
         let mut partner = Org::new()?;
-        // One mesh, so one network key. It admits a node to the network and
-        // says nothing about what it may call.
+        // One mesh, so one network key, and each lists the other. That admits
+        // a node to the network and says nothing about what it may call.
         partner.psk = org.psk;
+        org.partners.push(partner.keypair.org_id());
+        partner.partners.push(org.keypair.org_id());
         let mut shared = HashMap::new();
         for (spec, _) in specs.iter().filter(|(spec, _)| spec.partner) {
             for model in &spec.models {

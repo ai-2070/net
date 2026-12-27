@@ -35,7 +35,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const binding: any = await import('../index')
-const { NetMesh, OrgCredentials, OrgClient, installOrgAuthority, serveSubnetExported } = binding
+const { NetMesh, OrgCredentials, OrgClient, installOrgAuthority, setSessionMembership, serveSubnetExported } = binding
 
 // Probe the ROOT entry before touching `../subnet`, which refuses at import on
 // a feature-off build.
@@ -220,6 +220,8 @@ describe.skipIf(!HAS_SUBNET)('S4 — live subnet-exported call through the Node 
       })
       installOrgAuthority(caller, p(manifest.caller.authority_dir))
       installOrgAuthority(foreign, p(manifest.foreign_caller.authority_dir))
+      setSessionMembership(provider, [Buffer.from(manifest.foreign_caller.org_id_hex, 'hex')])
+      setSessionMembership(foreign, [Buffer.from(manifest.provider.org_id_hex, 'hex')])
 
       await handshake(caller, provider)
       await handshake(foreign, provider)

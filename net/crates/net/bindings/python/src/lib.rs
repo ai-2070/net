@@ -4984,6 +4984,8 @@ fn _net(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(org_serve::serve_org_client_stream, m)?)?;
         m.add_function(wrap_pyfunction!(org_serve::serve_org_duplex, m)?)?;
         m.add_function(wrap_pyfunction!(org_serve::install_org_authority, m)?)?;
+        m.add_function(wrap_pyfunction!(org_serve::set_session_membership, m)?)?;
+        m.add_function(wrap_pyfunction!(org_serve::present_membership, m)?)?;
         m.add_function(wrap_pyfunction!(
             org_serve::install_provider_grant_audience,
             m

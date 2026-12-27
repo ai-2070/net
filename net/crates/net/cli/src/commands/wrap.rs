@@ -151,6 +151,10 @@ pub struct WrapArgs {
     #[arg(long, value_name = "DIR", conflicts_with_all = ["identity", "listen"])]
     pub joined: Option<PathBuf>,
 
+    /// Whom that device connects to.
+    #[command(flatten)]
+    pub joined_policy: crate::commands::joined::JoinedPolicyArgs,
+
     /// The mesh peer to join.
     #[command(flatten)]
     pub remote: RemoteAttachArgs,
@@ -170,6 +174,7 @@ pub async fn run(
     let profile =
         crate::deadline::run_optional(deadline, resolve_profile(config_path, profile_name)).await?;
 
+    let accepts = args.joined_policy.session_membership()?;
     let joined_peer = match &args.joined {
         Some(_) => crate::commands::joined::peer_override(&args.remote)?,
         None => None,
@@ -316,7 +321,8 @@ pub async fn run(
     let (mesh, _joined_guard) = crate::deadline::run_optional(deadline, async {
         if let Some(dir) = &args.joined {
             let (mesh, path, guard) =
-                crate::commands::joined::attach(dir, &joined_bind, joined_peer.clone()).await?;
+                crate::commands::joined::attach(dir, &joined_bind, joined_peer.clone(), accepts)
+                    .await?;
             eprintln!("net-mesh wrap: running as the enrolled device ({path} attach)");
             return Ok((mesh, Some(guard)));
         }

@@ -42,7 +42,7 @@ Teardown order for every shape: ``client.close()`` -> ``serve_handle.close()``
 from __future__ import annotations
 
 import importlib
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 # The wheel's native org surface (``net._net`` via ``net/__init__.py``).
 from net import (  # type: ignore[attr-defined]
@@ -61,6 +61,8 @@ from net import (  # type: ignore[attr-defined]
     serve_org_client_stream as _serve_org_client_stream,
     serve_org_duplex as _serve_org_duplex,
     serve_org_streaming as _serve_org_streaming,
+    present_membership as _present_membership,
+    set_session_membership as _set_session_membership,
 )
 
 HANDLER_DROP_CONTRACT = """\
@@ -319,6 +321,25 @@ def install_org_authority(mesh: Any, authority_dir: str) -> None:
     _install_org_authority(_native_mesh(mesh), authority_dir)
 
 
+def set_session_membership(
+    mesh: Any, partners: Sequence[bytes] = (), *, anyone: bool = False
+) -> None:
+    """Say whose sessions this node accepts once it belongs to an organization:
+    its own organization's current members (the default), those of ``partners``
+    (32 raw bytes each; their nodes have to list this one's organization as
+    well), or, with ``anyone``, everyone with the mesh key. Applies to new
+    sessions."""
+    _set_session_membership(_native_mesh(mesh), list(partners), anyone=anyone)
+
+
+def present_membership(mesh: Any, membership: bytes) -> None:
+    """Show a membership certificate (wire bytes, as in the credentials) when
+    this node connects. For a node that no organization has adopted, such as a
+    client: a node that belongs to an organization accepts its members only. The
+    certificate has to name this node's identity."""
+    _present_membership(_native_mesh(mesh), membership)
+
+
 def install_provider_grant_audience(
     mesh: Any, grant: bytes, audience_secret_path: str
 ) -> None:
@@ -545,6 +566,8 @@ __all__ = [
     "OrgServeHandle",
     "install_org_authority",
     "install_provider_grant_audience",
+    "present_membership",
+    "set_session_membership",
     "serve_org",
     "serve_org_streaming",
     "serve_org_client_stream",

@@ -28,6 +28,8 @@
 # edited: net_compute_runtime_set_migration_limits and net_compute_set_chunk_dispatcher added by hand (intended C-ABI addition, LARGE_DAEMON_MIGRATION_PLAN.md phase 5: large daemon moves)
 # edited: net_compute_frozen_daemons_json and net_compute_bring_back added by hand (intended C-ABI addition: the frozen copy of a daemon that has been handed over)
 # edited: net_mesh_claim_island_exclusive and net_island_claim_{island,fencing_token,check,wait_lost,release,free} added by hand (intended C-ABI addition, EXCLUSIVE_ISLAND_CLAIM_PLAN.md: an island held by one node at a time)
+# edited: net_org_set_session_membership added by hand (intended C-ABI addition: whose sessions a node accepts)
+# edited: net_org_present_membership added by hand (intended C-ABI addition: the certificate a client shows)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -463,6 +465,7 @@ net_org_free_cstring
 net_org_install_authority
 net_org_install_provider_grant_audience
 net_org_prepare
+net_org_present_membership
 net_org_reserve_cancel_token
 net_org_reserve_handler_id
 net_org_response_free
@@ -477,6 +480,7 @@ net_org_set_callback_free
 net_org_set_client_streaming_handler_dispatcher
 net_org_set_duplex_handler_dispatcher
 net_org_set_handler_dispatcher
+net_org_set_session_membership
 net_org_set_streaming_handler_dispatcher
 net_parse_token
 net_poll

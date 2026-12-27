@@ -101,6 +101,7 @@ net-mesh org grant-capability --org-key ~/orgs/org-b.toml \
 Then, **at node startup**, in code:
 
 - **Every org node**: `install_org_authority(<authority-dir>)` — loads the adopted files, self-verifies them against *this node's own identity*, installs the authority and its revocation store, and enables owner-cert emission.
+- **Nodes that work with another organization**: list it with `MeshBuilder::session_membership(SessionMembership::Members { partners })` (Python `set_session_membership`, TypeScript `setSessionMembership`, Go `SetSessionMembership`, C `net_org_set_session_membership`, `net-mesh up --partner-org`), **on both sides**. A node that belongs to an organization accepts sessions from current members of that organization only, so without this a cross-org caller cannot even connect: the handshake fails with `session refused`. A client that no organization adopted shows its certificate with `Mesh::present_membership` (Python `present_membership`, TypeScript `presentMembership`, Go `PresentMembership`, C `net_org_present_membership`).
 - **`Granted` providers only**: `install_provider_grant_audience(<grant bytes>, <secret path>)` so the service can seal its encrypted announcements. A `SameOrg` provider does not need this — it seals under the owner audience the authority already carries.
 
 > **A `Granted` service registers before its audience exists, on purpose.** `serve_org(.., Granted, ..)` succeeds immediately and admission protection is live from that instant; the service is simply *encrypted and undiscoverable* until `install_provider_grant_audience` runs, which triggers a coherent re-announce. Failing the registration instead would break valid startup ordering and dynamic grant installation. If a granted service is "not found," check the audience install before you check the grant.
@@ -114,7 +115,8 @@ carry in a join token — and the org root still never reaches a node:
 - **`org invite <ORG> --state-dir <DIR>`** — mints a standalone link (org
   membership only, for a device already on the mesh). `--for <ENTITY>` binds it
   to one device, `--out` writes it to an owner-only file instead of stdout. It
-  is always approval-gated.
+  is always approval-gated. The node itself must belong to `<ORG>` (`node adopt`
+  into `<DIR>/authority`), because a device that joined accepts members only.
 - **`org approve --org-key <root> --subject <ENTITY>`** — signs the membership
   here, with the offline root, for exactly the device that claimed the invite,
   and hands it to the running enrolling node, which delivers it. `--audience`
@@ -507,13 +509,13 @@ The byte rows take `OrgStreamingHandler` / `OrgClientStreamingHandler` / `OrgDup
 
 ### C (`net_org.h`, `libnet`)
 
-Its own header next to `net_rpc.h`, with an **independently versioned ABI** at `NET_ORG_ABI_VERSION 0x0003`:
+Its own header next to `net_rpc.h`, with an **independently versioned ABI** at `NET_ORG_ABI_VERSION 0x0004`:
 
 ```c
 if (net_org_check_abi_version(NET_ORG_ABI_VERSION) != NET_ORG_OK) abort();
 ```
 
-The check is **exact equality, not `>=`**: an older expectation is refused rather than waved on, so pin the macro from the header you compiled against and hard-fail on mismatch. The `0x0001 → 0x0002` delta *is* the streaming surface — a consumer built against `0x0001` must rebuild. `0x0003` adds `net_org_prepare`, which readies a service's providers ahead of the first call.
+The check is **exact equality, not `>=`**: an older expectation is refused rather than waved on, so pin the macro from the header you compiled against and hard-fail on mismatch. The `0x0001 → 0x0002` delta *is* the streaming surface — a consumer built against `0x0001` must rebuild. `0x0003` adds `net_org_prepare`, which readies a service's providers ahead of the first call, and `0x0004` adds `net_org_set_session_membership`.
 
 Link `-lnet` and nothing else. The org surface wraps `Arc<MeshNode>` handles minted elsewhere in the same library, and both live in `libnet`:
 

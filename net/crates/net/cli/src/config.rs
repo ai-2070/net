@@ -73,6 +73,12 @@ pub struct Profile {
     #[serde(default)]
     pub identity: Option<PathBuf>,
 
+    /// Path to the identity's organization membership certificate (from
+    /// `net-mesh org issue-cert`), shown when attaching to a remote daemon.
+    /// A daemon that belongs to an organization accepts members only.
+    #[serde(default)]
+    pub membership: Option<PathBuf>,
+
     /// Path to the NetDB store. Defaults to
     /// `$XDG_DATA_HOME/net/netdb.redex` when absent.
     #[serde(default)]

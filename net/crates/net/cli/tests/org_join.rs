@@ -191,6 +191,41 @@ fn org_keygen(dir: &Path, name: &str) -> (PathBuf, String) {
     (key, v["org_id_hex"].as_str().unwrap().to_string())
 }
 
+/// Start the operator's node as a member of the org, as an org invite needs:
+/// first start to learn its entity, then issue and adopt its membership, then
+/// start again.
+fn up_as_member(operator: &Fx, org_key: &Path, audience: Option<&Path>) -> Up {
+    let entity = operator.up(&["--enroll", "--no-port-mapping"]).ready["entity_id"].clone();
+    let entity = entity.as_str().unwrap();
+    let cert = operator.tmp.path().join("operator-cert.json");
+    let issued = Command::new(env!("CARGO_BIN_EXE_net-mesh"))
+        .args(["org", "issue-cert", "--org-key"])
+        .arg(org_key)
+        .args(["--member", entity, "--out"])
+        .arg(&cert)
+        .output()
+        .unwrap();
+    assert!(issued.status.success(), "{issued:?}");
+    let mut adopt = operator.base();
+    adopt
+        .args(["node", "adopt", "--cert"])
+        .arg(&cert)
+        .args(["--entity", entity, "--authority-dir"])
+        .arg(operator.state().join("authority"));
+    if let Some(audience) = audience {
+        adopt.arg("--audience").arg(audience);
+    }
+    let adopted = adopt.output().unwrap();
+    assert!(adopted.status.success(), "{adopted:?}");
+    operator.up(&["--enroll", "--no-port-mapping"])
+}
+
+/// A member device attached to the node it enrolled with.
+fn assert_attached(ready: &Value, org: &str) {
+    assert_eq!(ready["org"], org, "{ready}");
+    assert_eq!(ready["joined"]["attached"], true, "{ready}");
+}
+
 /// Poll `node status` until `done` holds.
 fn wait_for_status(fx: &Fx, what: &str, done: impl Fn(&Value) -> bool) -> Value {
     let mut last = Value::Null;
@@ -215,7 +250,18 @@ fn a_device_joins_an_org_only_with_the_operators_root_signed_approval() {
     std::fs::create_dir_all(&keys).unwrap();
     let (org_key, org) = org_keygen(&keys, "org.toml");
     let (other_key, _) = org_keygen(&keys, "other-org.toml");
-    let _op = operator.up(&["--enroll", "--no-port-mapping"]);
+
+    // A device that joined the org would refuse a node that is no member of
+    // it, so that such a node hands out no invite.
+    let op = operator.up(&["--enroll", "--no-port-mapping"]);
+    let refused = operator.run(&["invite", "create", "--org", &org]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        stderr_of(&refused).contains("not a member of any org"),
+        "{refused:?}"
+    );
+    drop(op);
+    let _op = up_as_member(&operator, &org_key, None);
 
     // An org invite: always approval-gated.
     let created = operator.json(&["invite", "create", "--org", &org]);
@@ -302,9 +348,37 @@ fn a_device_joins_an_org_only_with_the_operators_root_signed_approval() {
 
     // Its `up` installs the membership; status reports it live.
     let node = agent.up(&[]);
-    assert_eq!(node.ready["org"], org.as_str(), "{}", node.ready);
+    assert_attached(&node.ready, &org);
     assert_eq!(agent.json(&["node", "status"])["org"], org.as_str());
     drop(node);
+
+    // `--joined` runs as the same member: it reaches the node it enrolled
+    // with, and a device outside the org only when it is told to.
+    let bystander = Fx::new();
+    bystander.join(&token_of(&operator.json(&["invite", "create"])));
+    let other = bystander.up(&[]);
+    let serve = |extra: &[&str]| {
+        let mut child = agent.base();
+        child.args(["mcp", "serve", "--joined"]).arg(agent.state());
+        let out = child.args(extra).stdin(Stdio::null()).output().unwrap();
+        (out.status.success(), stderr_of(&out))
+    };
+    let (ok, said) = serve(&[]);
+    assert!(ok, "{said}");
+    let node_id = other.ready["node_id"].to_string();
+    let node_id = node_id.trim_matches('"');
+    let peer = [
+        "--node-addr",
+        other.ready["bind"].as_str().unwrap(),
+        "--node-pubkey",
+        other.ready["public_key"].as_str().unwrap(),
+        "--node-id",
+        node_id,
+    ];
+    let (ok, said) = serve(&peer);
+    assert!(!ok && said.contains("no organization membership"), "{said}");
+    let (ok, said) = serve(&[&peer[..], &["--accept-non-members"]].concat());
+    assert!(ok, "{said}");
 }
 
 #[test]
@@ -313,7 +387,7 @@ fn a_device_already_on_the_mesh_joins_an_org_with_a_standalone_link() {
     let keys = operator.tmp.path().join("keys");
     std::fs::create_dir_all(&keys).unwrap();
     let (org_key, org) = org_keygen(&keys, "org.toml");
-    let _op = operator.up(&["--enroll", "--no-port-mapping"]);
+    let _op = up_as_member(&operator, &org_key, None);
 
     // A device joined the mesh only: no org yet.
     let created = operator.json(&["invite", "create"]);
@@ -376,7 +450,7 @@ fn a_device_already_on_the_mesh_joins_an_org_with_a_standalone_link() {
     // Adopted durably: the next start installs it again.
     drop(node);
     let node = agent.up(&[]);
-    assert_eq!(node.ready["org"], org.as_str(), "{}", node.ready);
+    assert_attached(&node.ready, &org);
     drop(node);
 }
 
@@ -414,31 +488,8 @@ fn org_remove_applies_a_root_signed_floor_at_each_named_node() {
         .unwrap();
     assert!(minted.status.success(), "{minted:?}");
 
-    // The operator's node becomes an org member itself: first start to learn
-    // its entity, then issue and adopt its membership, then start again.
-    let op = operator.up(&["--enroll", "--no-port-mapping"]);
-    let op_entity = op.ready["entity_id"].as_str().unwrap().to_string();
-    drop(op);
-    let cert = keys.join("operator-cert.json");
-    let issued = Command::new(env!("CARGO_BIN_EXE_net-mesh"))
-        .args(["org", "issue-cert", "--org-key"])
-        .arg(&org_key)
-        .args(["--member", &op_entity, "--out"])
-        .arg(&cert)
-        .output()
-        .unwrap();
-    assert!(issued.status.success(), "{issued:?}");
-    let adopted = operator
-        .base()
-        .args(["node", "adopt", "--cert"])
-        .arg(&cert)
-        .args(["--entity", &op_entity, "--authority-dir"])
-        .arg(operator.state().join("authority"))
-        .arg("--audience")
-        .arg(&audience)
-        .output()
-        .unwrap();
-    assert!(adopted.status.success(), "{adopted:?}");
+    // The operator's node becomes an org member itself.
+    let op = up_as_member(&operator, &org_key, Some(&audience));
     assert_eq!(
         std::fs::read(
             operator
@@ -449,7 +500,6 @@ fn org_remove_applies_a_root_signed_floor_at_each_named_node() {
         .unwrap(),
         std::fs::read(&audience).unwrap()
     );
-    let op = operator.up(&["--enroll", "--no-port-mapping"]);
     assert_eq!(op.ready["org"], org.as_str(), "{}", op.ready);
 
     // An enrolled member device.
@@ -469,7 +519,7 @@ fn org_remove_applies_a_root_signed_floor_at_each_named_node() {
     ]);
     agent.join(&token_of(&created));
     let node = agent.up(&[]);
-    assert_eq!(node.ready["org"], org.as_str(), "{}", node.ready);
+    assert_attached(&node.ready, &org);
 
     // A mesh-only bystander.
     let bystander = Fx::new();
@@ -622,7 +672,7 @@ fn org_leave_holds_until_an_approved_rejoin() {
     let keys = operator.tmp.path().join("keys");
     std::fs::create_dir_all(&keys).unwrap();
     let (org_key, org) = org_keygen(&keys, "org.toml");
-    let _op = operator.up(&["--enroll", "--no-port-mapping"]);
+    let _op = up_as_member(&operator, &org_key, None);
     let approve = |offer: &str, device: &str| {
         operator.json(&[
             "org",
@@ -642,7 +692,7 @@ fn org_leave_holds_until_an_approved_rejoin() {
     approve(created["offer_id"].as_str().unwrap(), &device);
     agent.join(&token_of(&created));
     let node = agent.up(&[]);
-    assert_eq!(node.ready["org"], org.as_str(), "{}", node.ready);
+    assert_attached(&node.ready, &org);
 
     // Leave: recorded, and the running node stops.
     let left = agent.json(&["org", "leave"]);
@@ -679,7 +729,7 @@ fn org_leave_holds_until_an_approved_rejoin() {
     });
     drop(node);
     let node = agent.up(&[]);
-    assert_eq!(node.ready["org"], org.as_str(), "{}", node.ready);
+    assert_attached(&node.ready, &org);
     drop(node);
 
     // Offline: the departure is recorded directly, and holds at the next start.

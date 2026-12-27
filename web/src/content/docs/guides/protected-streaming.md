@@ -42,6 +42,9 @@ use futures::StreamExt;
 use net_sdk::org::{OrgAccess, OrgCaller};
 
 mesh.install_org_authority(Path::new("/etc/net/authority"))?;
+// Callers from another organization can connect only if it is listed here,
+// and this one is listed on their side.
+mesh.set_session_membership(SessionMembership::Members { partners: vec![caller_org] });
 
 // unary
 mesh.serve_org("customer.read", OrgAccess::Granted,

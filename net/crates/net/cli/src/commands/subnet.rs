@@ -221,6 +221,16 @@ pub struct RemoveArgs {
     /// Not needed with `--state-dir`.
     #[arg(long = "psk-hex", value_name = "HEX", conflicts_with = "state_dir")]
     pub psk_hex: Option<String>,
+    /// The identity to attach with, for verifiers that belong to an
+    /// organization. Defaults to the profile `identity`, and is used together
+    /// with a membership only.
+    #[arg(long, value_name = "PATH", conflicts_with = "state_dir")]
+    pub identity: Option<PathBuf>,
+    /// Membership certificate (from `net-mesh org issue-cert`) of that
+    /// identity. A verifier that belongs to an organization accepts members
+    /// only. Defaults to the profile `membership`.
+    #[arg(long, value_name = "PATH", conflicts_with = "state_dir")]
+    pub membership: Option<PathBuf>,
     /// Reach the verifiers through this operator's running `up` node (its
     /// state directory) instead of attaching with the PSK. The requests are
     /// still signed here and the attestations verified here; the node only
@@ -296,7 +306,7 @@ pub async fn run(
         SubnetCommand::Inspect(args) => run_inspect(args, output).await,
         SubnetCommand::Remove(args) => {
             let profile = resolve_profile(config_path, profile_name).await?;
-            run_remove(args, profile.psk_hex, profile_name, output).await
+            run_remove(args, profile, profile_name, output).await
         }
         SubnetCommand::Invite(args) => {
             parse_subnet_path(&args.scope)?;
@@ -533,11 +543,13 @@ async fn ask_verifier(
     contact: &VerifierContact,
     request: &net::adapter::net::subnet::floor_status::FloorStatusRequest,
     psk: [u8; 32],
+    member: Option<(net_sdk::identity::Identity, PathBuf)>,
     rights: SubnetRights,
     minimum_generation: u32,
     wait: std::time::Duration,
 ) -> serde_json::Value {
     use net::adapter::net::SubnetFloorQueryError;
+    let (identity, membership) = member.unzip();
     let entity = hex::encode(contact.entity.as_bytes());
     let remote = crate::context::RemoteAttach {
         bind: if contact.addr.ip().is_loopback() {
@@ -551,9 +563,10 @@ async fn ask_verifier(
         public_key: contact.noise_pubkey,
         node_id: contact.entity.node_id(),
         psk,
+        membership,
     };
     let outcome = tokio::time::timeout(wait, async {
-        let mesh = crate::context::build_attached_mesh(None, &remote)
+        let mesh = crate::context::build_attached_mesh(identity, &remote)
             .await
             .map_err(|e| SubnetFloorQueryError::NoAnswer(e.to_string()))?;
         let result = mesh
@@ -677,7 +690,7 @@ fn classify(
 
 async fn run_remove(
     args: RemoveArgs,
-    profile_psk: Option<String>,
+    profile: crate::config::Profile,
     profile_name: &str,
     output: Option<OutputFormat>,
 ) -> Result<(), CliError> {
@@ -728,7 +741,7 @@ async fn run_remove(
     let psk = match &node_dir {
         Some(_) => None,
         None => {
-            let psk_raw = args.psk_hex.clone().or(profile_psk).ok_or_else(|| {
+            let psk_raw = args.psk_hex.clone().or(profile.psk_hex).ok_or_else(|| {
                 invalid_args(
                     "the mesh PSK is required to reach verifiers: pass --psk-hex, set the \
                      profile psk_hex, or go through the operator's node with --state-dir",
@@ -736,6 +749,18 @@ async fn run_remove(
             })?;
             Some(crate::context::parse_psk_hex(&psk_raw)?)
         }
+    };
+    let member = match args.membership.clone().or(profile.membership) {
+        Some(membership) if node_dir.is_none() => {
+            let identity = args.identity.clone().or(profile.identity).ok_or_else(|| {
+                invalid_args("--membership needs the identity it names: pass --identity <PATH>")
+            })?;
+            // A bad file is an error of this command, not of each verifier.
+            super::org::load_membership(&membership).await?;
+            let identity = crate::context::load_operator_identity(&identity).await?;
+            Some((identity, membership))
+        }
+        _ => None,
     };
     let root = load_subnet_key(&args.root_key, args.insecure_permissions).await?;
     let scope = SubnetRef {
@@ -786,6 +811,7 @@ async fn run_remove(
                     contact,
                     &request,
                     psk,
+                    member.clone(),
                     rights,
                     args.minimum_generation,
                     args.wait,

@@ -68,6 +68,8 @@ import {
   classifyOrgError,
   installOrgAuthority as nativeInstallOrgAuthority,
   installProviderGrantAudience as nativeInstallProviderGrantAudience,
+  presentMembership as nativePresentMembership,
+  setSessionMembership as nativeSetSessionMembership,
   serveOrgClientStreamTyped,
   serveOrgDuplexTyped,
   serveOrgStreamingTyped,
@@ -330,6 +332,47 @@ export class OrgClient {
 export function installOrgAuthority(mesh: MeshNode | NetMesh, authorityDir: string): void {
   try {
     nativeInstallOrgAuthority(nativeMesh(mesh), authorityDir)
+  } catch (e) {
+    throw classifyOrgError(e)
+  }
+}
+
+/** Whose sessions a node that belongs to an organization accepts. */
+export interface SessionMembership {
+  /**
+   * Other organizations whose members may connect, 32 bytes each. Their
+   * nodes have to list this node's organization as well.
+   */
+  partners?: Buffer[]
+  /**
+   * Accept everyone who has the mesh key. A member that was expelled can
+   * then still connect; only its protected calls are refused.
+   */
+  anyone?: boolean
+}
+
+/**
+ * Change whose sessions a node accepts once it belongs to an organization.
+ * By default, only current members of that organization. Applies to new
+ * sessions; open ones stay.
+ */
+export function setSessionMembership(mesh: MeshNode | NetMesh, policy: SessionMembership): void {
+  try {
+    nativeSetSessionMembership(nativeMesh(mesh), policy.partners ?? [], policy.anyone)
+  } catch (e) {
+    throw classifyOrgError(e)
+  }
+}
+
+/**
+ * Show a membership certificate (wire bytes, as in the credentials) when the
+ * node connects. For a node that no organization has adopted, such as a
+ * client: a node that belongs to an organization accepts its members only. The
+ * certificate has to name this node's identity.
+ */
+export function presentMembership(mesh: MeshNode | NetMesh, membership: Buffer): void {
+  try {
+    nativePresentMembership(nativeMesh(mesh), membership)
   } catch (e) {
     throw classifyOrgError(e)
   }

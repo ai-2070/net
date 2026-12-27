@@ -3381,7 +3381,7 @@ async fn a_cancelled_wait_consumes_no_edge_and_leaves_the_watch_open() {
     let fallback = observation.fallback_deadline_for_test();
 
     {
-        let mut pending = Box::pin(observation.changed());
+        let mut pending = std::pin::pin!(observation.changed());
         assert!(
             futures::poll!(pending.as_mut()).is_pending(),
             "precondition: the wait is really pending"

@@ -599,6 +599,7 @@ func TestStreamingOpeningVectors_MixedPair_GoCallerPythonProvider(t *testing.T) 
 	if err := InstallOrgAuthority(caller, path(m.Caller.AuthorityDir)); err != nil {
 		t.Fatalf("install caller authority: %v", err)
 	}
+	listPartner(t, caller, m.Provider.OrgIDHex)
 	membership, err := os.ReadFile(path(m.Caller.MembershipPath))
 	if err != nil {
 		t.Fatal(err)

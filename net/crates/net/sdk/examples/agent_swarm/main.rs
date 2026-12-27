@@ -19,13 +19,13 @@
 //! a prompt on stdin and prints its answer. It is started for every message,
 //! which other agents wrote, so give it no tools you would not give them.
 //!
-//! An agent takes about 1.2 MB, so one machine holds a few thousand. 4,000 in
-//! 16 cells on a laptop with 10 cores joined in 85 s, and expelling 400 of them
-//! took a third of a second until the last had stopped.
+//! An agent takes about 1.2 MB, so one machine holds a few thousand. On a
+//! laptop with 10 cores, 1,000 in 10 cells connected in 0.8 s, after 26 s of
+//! writing their credentials to its disk. Expelling 100 of them took the hubs
+//! under 0.1 s, and the last had noticed and stopped after 0.3 s.
 //!
-//! An expelled agent keeps the key of its cell's network. It can still connect
-//! there, but the hub refuses every call. To shut it out of the network as well,
-//! give the cell a new key.
+//! An expelled agent still has the key of its cell's network, but a node that
+//! belongs to an organization accepts connections from current members only.
 //!
 //! `swarm.rs` is the part to copy. Everything here runs in one process over
 //! loopback UDP; in production each agent and each hub has its own.
@@ -46,10 +46,8 @@ use rand::{RngExt, SeedableRng};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
-use swarm::{Agent, Error, Harness, Heard, Left, Receipt, Say, Swarm, To};
+use swarm::{Agent, Error, Harness, Heard, Left, Receipt, Say, Swarm, To, AT_ONCE};
 
-/// Agents that start at the same time.
-const STARTING: usize = 32;
 const PATIENCE: Duration = Duration::from_secs(60);
 const HARNESS_WITHIN: Duration = Duration::from_secs(120);
 /// Answers in one conversation.
@@ -283,13 +281,39 @@ async fn main() -> Result<(), Error> {
 
     let begun = Instant::now();
     let swarm = Swarm::new(cells).await?;
-    let agents: Vec<Agent> = futures::stream::iter(0..args.agents)
+    println!(
+        "connected    {cells} hubs after {:.1} s",
+        begun.elapsed().as_secs_f64()
+    );
+    let begun = Instant::now();
+    let admitted: Vec<_> = futures::stream::iter(0..args.agents)
         .map(|index| swarm.admit((index / args.cell) as u16))
-        .buffered(STARTING)
+        .buffered(AT_ONCE)
         .try_collect()
         .await?;
-    let agents = agents.into_iter().enumerate();
-    let mut running: Vec<_> = agents.map(|(i, agent)| run(agent, i, &args)).collect();
+    println!(
+        "admitted     {} agents after {:.1} s",
+        admitted.len(),
+        begun.elapsed().as_secs_f64()
+    );
+
+    let begun = Instant::now();
+    // One for each cell in turn, so that every hub has some to let in.
+    let mut order: Vec<_> = admitted.into_iter().enumerate().collect();
+    order.sort_by_key(|(index, _)| index % args.cell);
+    let mut running: Vec<(usize, Running)> = futures::stream::iter(order)
+        .map(|(index, admitted)| {
+            let (swarm, args) = (&swarm, &args);
+            async move {
+                let agent = swarm.join(admitted).await?;
+                Ok::<_, Error>((index, run(agent, index, args)))
+            }
+        })
+        .buffer_unordered(AT_ONCE)
+        .try_collect()
+        .await?;
+    running.sort_by_key(|(index, _)| *index);
+    let mut running: Vec<Running> = running.into_iter().map(|(_, running)| running).collect();
     while !running.iter().all(|r| r.agent.seated()) {
         if begun.elapsed() > PATIENCE + Duration::from_millis(50 * args.agents as u64) {
             return Err(format!("only {} of {} joined", swarm.seated(), args.agents).into());

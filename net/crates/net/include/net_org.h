@@ -122,8 +122,10 @@ extern "C" {
  *            dispatcher), and net_org_serve_{streaming,client_stream,duplex}.
  *            ADDITIVE — every 0x0001 symbol keeps its signature.
  *   0x0003 — net_org_prepare. ADDITIVE.
+ *   0x0004 — net_org_set_session_membership and net_org_present_membership.
+ *            ADDITIVE.
  */
-#define NET_ORG_ABI_VERSION 0x0003
+#define NET_ORG_ABI_VERSION 0x0004
 
 /* Returns the ABI version the loaded library was built with. */
 uint32_t net_org_abi_version(void);
@@ -562,6 +564,28 @@ void net_org_serve_handle_free(NetOrgServeHandle** handle);
 int net_org_install_authority(net_compute_mesh_arc_t* mesh_arc,
                               const char* dir_ptr, size_t dir_len,
                               char** out_err);
+
+/* Say whose sessions a node that belongs to an organization accepts: its
+ * own organization's current members (the default), those of the partners,
+ * or, with `anyone` non-zero, everyone with the mesh key. `partners` is
+ * `partners_len` bytes, 32 for each organization's id; NULL with 0 means
+ * none. The partner's nodes have to list this one's organization as well.
+ * It applies to new sessions. `mesh_arc` is CONSUMED (mint a fresh clone
+ * per call; do NOT free it). */
+int net_org_set_session_membership(net_compute_mesh_arc_t* mesh_arc,
+                                   const uint8_t* partners,
+                                   size_t partners_len, int anyone,
+                                   char** out_err);
+
+/* Show a membership certificate when connecting, on a node that no
+ * organization has adopted, such as a client. A node that belongs to an
+ * organization accepts its members only. `cert` is the certificate's wire
+ * bytes, and it has to name this node's identity; otherwise
+ * NET_ORG_ERR_PROVISION with a plain message on `*out_err`. `mesh_arc` is
+ * CONSUMED (mint a fresh clone per call; do NOT free it). */
+int net_org_present_membership(net_compute_mesh_arc_t* mesh_arc,
+                               const uint8_t* cert, size_t cert_len,
+                               char** out_err);
 
 /* Install a PROVIDER grant audience so a granted service can seal
  * envelopes. The grant crosses as wire bytes; its secret crosses as a

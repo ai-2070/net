@@ -415,6 +415,17 @@ impl Drop for ScrubbedBytes {
     }
 }
 
+/// A membership that expired or was revoked: see [`NodeAuthority::open_ended`].
+#[derive(Debug, Clone)]
+pub struct EndedMembership {
+    /// The organization the node belonged to.
+    pub owner_org: OrgId,
+    /// The skew its certificates were verified with.
+    pub verification_skew_secs: u64,
+    /// The revocations that had reached the node.
+    pub revocation: Arc<OrgRevocationStore>,
+}
+
 /// Errors from adoption / startup authority loading.
 #[derive(Debug)]
 pub enum OrgAuthorityError {
@@ -1098,6 +1109,26 @@ impl NodeAuthority {
             config,
             audience,
             revocation,
+        })
+    }
+
+    /// Read what is left of a membership in `dir` that [`Self::open`] refused
+    /// because it expired or was revoked. It gives this node no authority. It
+    /// says which organization the node still answers to, so that the certificate
+    /// is not verified here: whoever writes to this directory decides that.
+    pub fn open_ended(dir: &Path) -> Result<EndedMembership, OrgAuthorityError> {
+        let dir = normalize_authority_dir(dir).map_err(|e| OrgAuthorityError::Io {
+            path: dir.display().to_string(),
+            reason: format!("normalize authority directory: {e}"),
+        })?;
+        ensure_secure_authority_dir(&dir)?;
+        let path = dir.join(OWNER_MEMBERSHIP_FILE);
+        let config = parse_membership(&read_required(&path)?, &path)?;
+        let revocation = OrgRevocationStore::open_existing(dir.join(REVOCATION_STATE_FILE))?;
+        Ok(EndedMembership {
+            owner_org: config.owner_org,
+            verification_skew_secs: config.verification_skew_secs,
+            revocation: Arc::new(revocation),
         })
     }
 

@@ -41,6 +41,10 @@ let mesh = MeshBuilder::new("0.0.0.0:7000", &psk)?
 mesh.install_org_authority(Path::new("/etc/net/authority"))?;
 ```
 
+From here on the node accepts sessions from your organization's members only. To
+federate with another organization, list it on both sides with
+`set_session_membership`.
+
 Serve **one service per model**. Readiness is tracked per capability, so this makes
 it a fact about one model at one site:
 

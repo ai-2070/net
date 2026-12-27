@@ -1489,6 +1489,30 @@ async fn run_keygen(args: KeygenArgs, output: Option<OutputFormat>) -> Result<()
 // issue-cert
 // =========================================================================
 
+/// Read a certificate that `org issue-cert` wrote.
+pub(crate) async fn load_membership(path: &Path) -> Result<OrgMembershipCert, CliError> {
+    let text = tokio::fs::read_to_string(path).await.map_err(|e| {
+        generic(format!(
+            "failed to read certificate file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let file: OrgCertFile = serde_json::from_str(&text).map_err(|e| {
+        invalid_args(format!(
+            "certificate file {} failed to parse: {e}",
+            path.display()
+        ))
+    })?;
+    if file.version != ORG_FILE_VERSION {
+        return Err(invalid_args(format!(
+            "certificate file {} has unsupported version {}",
+            path.display(),
+            file.version
+        )));
+    }
+    Ok(file.cert)
+}
+
 async fn run_issue_cert(args: IssueCertArgs, output: Option<OutputFormat>) -> Result<(), CliError> {
     let keypair = load_org_key(&args.org_key, args.insecure_permissions).await?;
     let member = parse_entity_hex(&args.member)?;

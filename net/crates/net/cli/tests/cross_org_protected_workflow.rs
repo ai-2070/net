@@ -9,6 +9,7 @@
 //! its uncredentialed attempt and admitted on its credentialed one, each
 //! exactly once; every admitted call is attributed to the caller acting for
 //! A under B's grant on B's provider. No invocation is retried.
+use net_sdk::mesh::SessionMembership;
 use net_sdk::{
     capabilities::CapabilitySet,
     identity::Identity,
@@ -106,17 +107,22 @@ async fn two_org_granted_native_denial_then_authorized_generated_call() {
     // its own org; no audience is shared.
     let org_a = OrgKeypair::generate();
     let org_b = OrgKeypair::generate();
+    let partner = |org: &OrgKeypair| SessionMembership::Members {
+        partners: vec![org.org_id()],
+    };
     let provider_identity = Identity::generate();
     let caller_identity = Identity::generate();
     let provider = MeshBuilder::new("127.0.0.1:0", &[0x54; 32])
         .unwrap()
         .identity(provider_identity.clone())
+        .session_membership(partner(&org_a))
         .build()
         .await
         .unwrap();
     let caller = MeshBuilder::new("127.0.0.1:0", &[0x54; 32])
         .unwrap()
         .identity(caller_identity.clone())
+        .session_membership(partner(&org_b))
         .build()
         .await
         .unwrap();

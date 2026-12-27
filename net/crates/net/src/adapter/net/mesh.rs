@@ -1325,6 +1325,7 @@ mod redial;
 mod relay_announcements;
 #[cfg(feature = "cortex")]
 use super::behavior::service_descriptor::ServiceDescriptor;
+use super::handshake_payload::{Carrier, MembershipProof};
 use super::reroute::{ReroutePolicy, RoutesThrough};
 use super::route::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use super::router::{NetRouter, RouterConfig};
@@ -1335,6 +1336,7 @@ use super::session::{
     StreamLifetime, StreamState, StreamTerminalCause, TxAdmission, TxCallReservation, TxRequest,
     CONTROL_STREAM_ID,
 };
+use super::session_membership::{MembershipGate, SessionMembership};
 #[cfg(feature = "cortex")]
 use super::single_flight::SingleFlight;
 use super::stream::{Stream, StreamConfig, StreamError, StreamStats};
@@ -1839,7 +1841,6 @@ fn rtc_ingress_is_well_formed(data: &Bytes) -> bool {
 /// Every sidecar a peer-eviction has to unwind, in one place, so the
 /// RTC close path runs the *same* transaction the failure sweep runs
 /// rather than a second, thinner one (R3-E).
-#[cfg(feature = "webrtc")]
 #[derive(Clone)]
 struct PeerEvictionCtx {
     session_routing: Arc<NodeSessionRouting>,
@@ -1861,6 +1862,7 @@ struct PeerEvictionCtx {
     /// outlives every session in it, so nothing but this — and the
     /// group TTL, which only runs when traffic arrives — ever frees
     /// a closed peer's held bytes.
+    #[cfg(feature = "webrtc")]
     rtc_reassembly: Arc<super::rtc::RtcReassembly>,
     peer_transitions: PeerTransitions,
     /// The failure detector, so an evicted peer's record for the exact
@@ -1872,7 +1874,6 @@ struct PeerEvictionCtx {
     failure_detector: Arc<FailureDetector>,
 }
 
-#[cfg(feature = "webrtc")]
 impl PeerEvictionCtx {
     /// Remove the peer whose **exact session id** is `session_id`,
     /// as one serialized transition (R-B).
@@ -1884,6 +1885,7 @@ impl PeerEvictionCtx {
     /// entry and the other finds nothing, and neither can touch a
     /// successor, because both match on identity rather than on the
     /// node id alone.
+    #[cfg(feature = "webrtc")]
     #[cfg_attr(
         not(all(feature = "webrtc", any(test, feature = "fixtures"))),
         allow(dead_code)
@@ -1974,7 +1976,10 @@ impl PeerEvictionCtx {
                     #[cfg(feature = "webrtc")]
                     self.provisional_endpoints.remove(&old_info.addr());
                     // N3 + NR3, on the exact-session path.
+                    #[cfg(feature = "webrtc")]
                     retire_session_receive_lifetime(&self.rtc_reassembly, &old_info.session);
+                    #[cfg(not(feature = "webrtc"))]
+                    retire_session_lifetime(&old_info.session);
                     // PART-03, on the exact-session path.
                     self.failure_detector
                         .remove_for_incarnation(node_id, session_id);
@@ -1991,6 +1996,7 @@ impl PeerEvictionCtx {
     /// evicting a successor installed in the meantime.
     ///
     /// Returns the node id it evicted.
+    #[cfg(feature = "webrtc")]
     fn evict_endpoint(&self, addr: PeerAddr) -> Option<u64> {
         let node_id = *self.addr_to_node.get(&addr)?.value();
         let peers = &self.peers;
@@ -2036,6 +2042,170 @@ impl PeerEvictionCtx {
             },
         );
         evicted.then_some(node_id)
+    }
+}
+
+/// What a node holds about a peer beyond its session, and the failure detector
+/// clears when the peer fails. A session that ends for its membership is gone
+/// from the detector, so nothing else would clear it: the peer would stay on
+/// the channel rosters, and after a reconnect this node would take itself for
+/// subscribed to the replies of a peer that may have restarted.
+#[derive(Clone)]
+struct PeerState {
+    roster: Arc<SubscriberRoster>,
+    subscriber_chains: Arc<SubscriptionMap<RetainedChain>>,
+    subscription_generations: Arc<SubscriptionGenerations>,
+    peer_subnets: Arc<DashMap<u64, SubnetId>>,
+    subnet_challenges: Arc<SubnetChallengeStore>,
+    subnet_contexts: Arc<SubnetContextStore>,
+    origin_hash_to_node: Arc<DashMap<u64, u64>>,
+    capability_fold: Arc<super::behavior::fold::Fold<super::behavior::fold::CapabilityFold>>,
+    capability_parts: Arc<capability_parts::CapabilityParts>,
+    #[cfg(feature = "cortex")]
+    reply_cache: PeerReplyCache,
+}
+
+/// Ends the sessions of members whose certificate no longer holds. Apart from
+/// the node, so that the callback of a revocation can own one.
+#[derive(Clone)]
+struct MembershipEnforcer {
+    local_node_id: u64,
+    sink: PeerSink,
+    partition_filter: PartitionFilter,
+    gate: Arc<MembershipGate>,
+    eviction: PeerEvictionCtx,
+    state: PeerState,
+    identity_challenges: Arc<super::identity::IdentityChallengeStore>,
+    peer_identity_sessions: Arc<DashMap<u64, u64>>,
+    #[cfg(feature = "cortex")]
+    protected_call_registry_key: u64,
+    #[cfg(feature = "webrtc")]
+    rtc_driver: Option<super::rtc::RtcDriverHandle>,
+}
+
+impl MembershipEnforcer {
+    /// Bind an installed session to the certificate it was accepted on.
+    /// `false`: the certificate was revoked since the check, and the session
+    /// must end. A revocation after this finds the session by itself.
+    ///
+    /// Two handshakes with one peer can finish together, and the one whose
+    /// session was replaced may get here last. It must not overwrite the
+    /// record of the live session, which no revocation would find then. So the
+    /// two steps are one transition of the peer, as every install is.
+    #[must_use]
+    fn admit(
+        &self,
+        peer: u64,
+        session_id: u64,
+        cert: Option<super::behavior::org::OrgMembershipCert>,
+    ) -> bool {
+        self.eviction.peer_transitions.with(peer, || {
+            let live = self.eviction.peers.get(&peer);
+            if live.is_some_and(|info| info.session.session_id() == session_id) {
+                self.gate.record(peer, session_id, cert.clone());
+            }
+        });
+        !cert.is_some_and(|cert| self.gate.is_revoked(&cert))
+    }
+
+    fn enforce(&self) {
+        for (peer, session_id) in self.gate.ended() {
+            self.end(peer, session_id);
+        }
+    }
+
+    /// End a session whose membership no longer holds, and tell the peer.
+    fn end(&self, peer: u64, session_id: u64) {
+        let Some((route, session)) = self.drop_session(peer, session_id) else {
+            return;
+        };
+        let filtered = self.partition_filter.contains(&route.addr);
+        let sink = self.sink.clone();
+        #[cfg(feature = "webrtc")]
+        let rtc_driver = self.rtc_driver.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if !filtered {
+                    let ended = super::handshake_payload::ProbeKind::Ended;
+                    send_probe_on(&sink, &route, &session, ended, 0).await;
+                }
+                #[cfg(feature = "webrtc")]
+                // Behind a relay, the address is the relay's.
+                if let (Some(driver), PeerAddr::Rtc(id), None) =
+                    (rtc_driver, route.addr, route.header)
+                {
+                    let _ = driver.close(id).await;
+                }
+            });
+        }
+        tracing::info!(
+            peer = format!("{peer:#x}"),
+            "ended the session of a peer whose organization membership no longer holds"
+        );
+    }
+
+    /// Forget `peer`'s session and what depends on it, provided it is still
+    /// `session_id`.
+    fn drop_session(&self, peer: u64, session_id: u64) -> Option<(WireRoute, Arc<NetSession>)> {
+        self.gate.forget(peer, session_id);
+        let (route, session) = self.eviction.peers.get(&peer).and_then(|info| {
+            (info.session.session_id() == session_id).then(|| {
+                (
+                    info.wire_route(self.local_node_id),
+                    Arc::clone(&info.session),
+                )
+            })
+        })?;
+        if !self.eviction.evict_session(peer, session_id) {
+            return None;
+        }
+        #[cfg(feature = "cortex")]
+        super::cortex::rpc::org_registry_retire_session(
+            self.protected_call_registry_key,
+            peer,
+            session_id,
+            session.handshake_binding(),
+        );
+        self.identity_challenges.forget_peer(peer);
+        self.peer_identity_sessions
+            .remove_if(&peer, |_, proven| *proven == session_id);
+        self.forget_state(peer);
+        Some((route, session))
+    }
+
+    /// Clear [`PeerState`] and the entity pin of a peer without a session. One
+    /// transition, so that it cannot clear what a new session has set up.
+    fn forget_state(&self, peer: u64) {
+        let (eviction, state) = (&self.eviction, &self.state);
+        commit_peer_transition(
+            &eviction.session_routing,
+            &eviction.routing_registry,
+            &eviction.peers,
+            &eviction.peer_entity_ids,
+            TransitionScope::Node(peer),
+            || {
+                if eviction.peers.contains_key(&peer) {
+                    return ((), false);
+                }
+                state.roster.remove_peer(peer);
+                state.subscription_generations.remove_peer(peer);
+                state.subscriber_chains.remove_peer(peer);
+                #[cfg(feature = "cortex")]
+                state.reply_cache.on_session_replaced(peer);
+                state.peer_subnets.remove(&peer);
+                state.subnet_challenges.forget_peer(peer);
+                state.subnet_contexts.forget_peer(peer);
+                state.capability_fold.evict_node(peer, "membership ended");
+                state.capability_parts.on_origin_failed(peer);
+                let entity = eviction.peer_entity_ids.remove(&peer);
+                if let Some((_, entity)) = &entity {
+                    state
+                        .origin_hash_to_node
+                        .remove_if(&entity.origin_hash(), |_, node| *node == peer);
+                }
+                ((), entity.is_some())
+            },
+        );
     }
 }
 
@@ -3950,6 +4120,10 @@ struct DispatchCtx {
     redial: Arc<redial::Redial>,
     /// The incarnations accepted in restart proofs (slice 3).
     restart_gate: Arc<redial::RestartGate>,
+    membership: Arc<MembershipGate>,
+    membership_enforcer: MembershipEnforcer,
+    #[cfg(feature = "webrtc")]
+    enrolls_browsers: bool,
     /// Pushes owed to single-hop routed initiators, sent on their first
     /// authenticated packet (slice 4).
     first_inbound_push: Arc<redial::FirstInboundPush>,
@@ -4816,6 +4990,9 @@ pub struct MeshNodeConfig {
     /// construction — configured authority never silently degrades
     /// to an un-adopted node.
     pub node_authority_dir: Option<std::path::PathBuf>,
+    /// Whose sessions this node accepts once it belongs to an organization:
+    /// by default only those of current members of that organization.
+    pub session_membership: SessionMembership,
     /// OA-1: attach the installed authority's owner certificate to
     /// this node's own capability announcements from startup.
     /// `false` (the default) keeps announcements byte-identical to
@@ -5021,6 +5198,7 @@ impl MeshNodeConfig {
             continuity_factor: 3,
             sensing_owner_root: None,
             node_authority_dir: None,
+            session_membership: SessionMembership::default(),
             emit_owner_cert: false,
             sensing_incarnation: None,
             token_sweep_interval: Duration::from_secs(30),
@@ -5301,6 +5479,12 @@ impl MeshNodeConfig {
     /// [`Self::sensing_owner_root`].
     pub fn with_sensing_owner_root(mut self, root: sensing::AudienceScopeCommitment) -> Self {
         self.sensing_owner_root = Some(root);
+        self
+    }
+
+    /// Set [`Self::session_membership`].
+    pub fn with_session_membership(mut self, policy: SessionMembership) -> Self {
+        self.session_membership = policy;
         self
     }
 
@@ -5802,6 +5986,7 @@ struct HeldRoutedMsg1 {
     msg2: Vec<u8>,
     source: PeerAddr,
     hop_count: u8,
+    cert: Option<super::behavior::org::OrgMembershipCert>,
 }
 
 /// The incumbent a probe round asked about, and when it started.
@@ -5819,17 +6004,35 @@ struct PendingReplacement {
 }
 
 /// A routed initiation's result: keys, session binding, hop count, and the
-/// flags byte msg2 carried (`None` from an older responder; NHS-02).
-type RoutedHandshakeOutcome = Result<
-    (
-        SessionKeys,
-        [u8; 32],
-        u8,
-        Option<u8>,
-        Option<super::handshake_payload::Msg2Identity>,
-    ),
-    CryptoError,
->;
+/// payload of msg2.
+type RoutedHandshakeOutcome = Result<(SessionKeys, [u8; 32], u8, Vec<u8>), CryptoError>;
+
+fn refused_initiator(peer: u64, refusal: super::handshake_payload::Refusal) -> AdapterError {
+    AdapterError::SessionRefused(format!(
+        "this node does not accept node {peer:#x}: {refusal}"
+    ))
+}
+
+/// The same for a direct handshake: keys, session binding, the peer's flags
+/// and its membership.
+type DirectSession = (
+    SessionKeys,
+    [u8; 32],
+    Option<u8>,
+    Option<super::behavior::org::OrgMembershipCert>,
+);
+
+/// A session that a routed handshake agreed on and nothing has installed yet:
+/// keys, session binding, hop count, msg2's flags (`None` from an older
+/// responder; NHS-02), the responder's entity and its membership.
+type RoutedSession = (
+    SessionKeys,
+    [u8; 32],
+    u8,
+    Option<u8>,
+    Option<EntityId>,
+    Option<super::behavior::org::OrgMembershipCert>,
+);
 
 /// In-flight initiator handshake. The dispatch loop consumes this when a
 /// routed msg2 arrives for `peer_node_id`: it pulls the Noise state out,
@@ -14015,6 +14218,37 @@ fn snapshot_peers(
         .collect()
 }
 
+/// Send one [`ProbeKind`](super::handshake_payload::ProbeKind) message on
+/// `session`.
+async fn send_probe_on(
+    sink: &PeerSink,
+    route: &WireRoute,
+    session: &Arc<NetSession>,
+    kind: super::handshake_payload::ProbeKind,
+    nonce: u64,
+) {
+    use super::handshake_payload::{encode_probe, SUBPROTOCOL_SESSION_PROBE};
+    let stream_id = u64::from(SUBPROTOCOL_SESSION_PROBE);
+    let events = vec![Bytes::copy_from_slice(&encode_probe(kind, nonce))];
+    let pool = session.thread_local_pool();
+    let mut builder = pool.get();
+    let debit = outbound_subprotocol_tx_seq(session, stream_id, SUBPROTOCOL_SESSION_PROBE, &events);
+    let packet = builder.build_subprotocol(
+        stream_id,
+        debit.seq(),
+        &events,
+        PacketFlags::NONE,
+        SUBPROTOCOL_SESSION_PROBE,
+    );
+    drop(builder);
+    if send_datagram(sink, &route.frame(&packet), route.addr)
+        .await
+        .is_ok()
+    {
+        debit.commit();
+    }
+}
+
 /// Send one event on subprotocol `subprotocol_id` — on the stream of the
 /// same id — through `peer`'s session, one packet: the send path of
 /// every announcement fan-out (forward, replay, capability-part repair).
@@ -16660,6 +16894,7 @@ pub struct MeshNode {
     redial: Arc<redial::Redial>,
     /// The incarnations accepted in restart proofs, per peer (slice 3).
     restart_gate: Arc<redial::RestartGate>,
+    membership: Arc<MembershipGate>,
     /// Pushes owed to single-hop routed initiators (slice 4).
     first_inbound_push: Arc<redial::FirstInboundPush>,
     /// Routed msg2 sent lately, said again to a resent msg1 (slice 8).
@@ -18496,8 +18731,16 @@ impl MeshNode {
             config.handshake_timeout,
             config.session_timeout,
         );
+        let identity = Arc::new(identity);
+        let authority_slot = Arc::new(ArcSwapOption::empty());
+        let membership = Arc::new(MembershipGate::new(
+            config.session_membership.clone(),
+            Arc::clone(&authority_slot),
+            Arc::clone(&org_revocation),
+            Arc::clone(&identity),
+        ));
         let node = Self {
-            identity: Arc::new(identity),
+            identity,
             static_keypair,
             node_id,
             #[cfg(feature = "cortex")]
@@ -18624,7 +18867,7 @@ impl MeshNode {
             migration_inbox: Arc::default(),
             migration_outbox: Arc::default(),
             org_revocation,
-            node_authority: Arc::new(ArcSwapOption::empty()),
+            node_authority: authority_slot,
             scoped_discovery,
             scoped_publication,
             scoped_ingest_counters,
@@ -18925,6 +19168,7 @@ impl MeshNode {
             capability_parts,
             redial,
             restart_gate: Arc::new(redial::RestartGate::new()),
+            membership,
             first_inbound_push: Arc::new(redial::FirstInboundPush::new()),
             msg2_copies: Arc::new(msg2_copies::Msg2Copies::new(msg2_patience)),
             early_ingress: Default::default(),
@@ -27450,6 +27694,7 @@ impl MeshNode {
         // lock) never runs afterward, and one mid-retraction keeps
         // teardown blocked until it finishes. The `still_installed` check
         // below remains the store-identity gate for the replacement case.
+        let enforcer = self.membership_enforcer();
         let subscription = store.subscribe_floors_raised(move |raised| {
             let installed = slot.load_full();
             let still_installed = match (&installed, me.upgrade()) {
@@ -27507,6 +27752,7 @@ impl MeshNode {
             // (Kyra OLB-2B-E3c closure). The two loops below are no-ops on an
             // empty slice, which is exactly right.
             move_routing_authority(&routing_authority, &routing_registry, || {});
+            enforcer.enforce();
             let retracted = scoped_publication
                 .gated_commit(&scoped_discovery, |s| s.note_floors_raised(raised));
             if retracted > 0 {
@@ -30504,7 +30750,7 @@ impl MeshNode {
         peer_pubkey: &[u8; 32],
         peer_node_id: u64,
     ) -> Result<u64, AdapterError> {
-        let (keys, handshake_hash, peer_flags) = self
+        let (keys, handshake_hash, peer_flags, cert) = self
             .handshake_initiator(PeerAddr::Udp(peer_addr), peer_pubkey, peer_node_id)
             .await?;
         let session_id = keys.session_id;
@@ -30524,6 +30770,7 @@ impl MeshNode {
             // Unconditional, so only shutdown refuses it (NHS-05).
             return Err(self.install_refused());
         }
+        self.admit_session(peer_node_id, session_id, cert)?;
         self.note_peer_flags(peer_node_id, session_id, peer_flags);
         // This node initiated, so it holds the peer's Noise key: it can
         // redial it (RECONNECTION_LATENCY_PLAN slice 2).
@@ -30594,7 +30841,7 @@ impl MeshNode {
         // its notification consumed; the claim taken here is what
         // the commit re-validates.
         let fence = self.rtc_install_fence(peer, plan.require_quiescent)?;
-        let (keys, handshake_hash, peer_flags) = self
+        let (keys, handshake_hash, peer_flags, cert) = self
             .handshake_initiator(peer_addr, peer_pubkey, peer_node_id)
             .await?;
         // H2: a pausable completed exchange — the witnesses need the
@@ -30619,6 +30866,7 @@ impl MeshNode {
         // published.
         self.confirm_rtc_install_or_evict(peer_node_id, outcome.session_id, &fence)?;
         if let Some(sid) = outcome.session_id {
+            self.admit_session(peer_node_id, sid, cert)?;
             self.note_peer_flags(peer_node_id, sid, peer_flags);
         }
 
@@ -30720,19 +30968,30 @@ impl MeshNode {
                 // side, and for the same reason: one malformed frame
                 // must not end the attempt.
                 if let Ok(p) = handshake.read_message(&payload) {
-                    return Ok(super::handshake_payload::decode_flags(&p));
+                    return Ok((p, msg1_ephemeral(&payload)));
                 }
             }
         })
         .await;
         drop(registration);
-        let peer_flags = match outcome {
+        let (msg1_payload, ephemeral) = match outcome {
             Ok(inner) => inner?,
             Err(_) => return Err(AdapterError::Connection("rtc handshake timeout".into())),
         };
+        let peer_flags = super::handshake_payload::decode_flags(&msg1_payload);
+        // A browser is enrolled instead, and until then may do nothing else.
+        let checked = if Self::enrolls_browsers(&self.config) {
+            Ok(None)
+        } else {
+            self.check_initiator(peer_node_id, &msg1_payload)
+        };
+        let answer = match &checked {
+            Ok(_) => self.direct_msg2_payload(&ephemeral.unwrap_or_default()),
+            Err(refusal) => super::handshake_payload::encode_refusal(*refusal),
+        };
 
         let msg2 = handshake
-            .write_message(&super::handshake_payload::encode_flags())
+            .write_message(&answer)
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {e}")))?;
         let mut builder = PacketBuilder::new(&[0u8; 32], 0);
         let packet = builder.build_handshake(&msg2);
@@ -30740,6 +30999,7 @@ impl MeshNode {
             .send(&packet, peer_addr)
             .await
             .map_err(|e| AdapterError::Connection(format!("send failed: {e}")))?;
+        let cert = checked.map_err(|refusal| refused_initiator(peer_node_id, refusal))?;
 
         let (keys, handshake_hash) = handshake
             .into_session_keys_with_binding()
@@ -30763,6 +31023,7 @@ impl MeshNode {
         // R-B, responder half: same post-publish re-read.
         self.confirm_rtc_install_or_evict(peer_node_id, outcome.session_id, &fence)?;
         if let Some(sid) = outcome.session_id {
+            self.admit_session(peer_node_id, sid, cert)?;
             self.note_peer_flags(peer_node_id, sid, peer_flags);
         }
         // **#7: the responder's failure-detector arming — the exact
@@ -30799,7 +31060,6 @@ impl MeshNode {
 
     /// The eviction context the close notifier and the installer's
     /// own post-publish re-read share (R-B).
-    #[cfg(feature = "webrtc")]
     fn peer_eviction_ctx(&self) -> PeerEvictionCtx {
         PeerEvictionCtx {
             session_routing: Arc::clone(&self.session_routing),
@@ -30812,10 +31072,165 @@ impl MeshNode {
             ack_ranges_peer_cache: Arc::clone(&self.ack_ranges_peer_cache),
             #[cfg(feature = "webrtc")]
             provisional_endpoints: Arc::clone(&self.provisional_endpoints),
+            #[cfg(feature = "webrtc")]
             rtc_reassembly: Arc::clone(&self.rtc_reassembly),
             peer_transitions: self.peer_transitions.clone(),
             failure_detector: Arc::clone(&self.failure_detector),
         }
+    }
+
+    fn membership_enforcer(&self) -> MembershipEnforcer {
+        MembershipEnforcer {
+            local_node_id: self.node_id,
+            sink: self.sink.clone(),
+            partition_filter: self.partition_filter.clone(),
+            gate: Arc::clone(&self.membership),
+            eviction: self.peer_eviction_ctx(),
+            state: PeerState {
+                roster: Arc::clone(&self.roster),
+                subscriber_chains: Arc::clone(&self.subscriber_chains),
+                subscription_generations: Arc::clone(&self.subscription_generations),
+                peer_subnets: Arc::clone(&self.peer_subnets),
+                subnet_challenges: Arc::clone(&self.subnet_challenges),
+                subnet_contexts: Arc::clone(&self.subnet_contexts),
+                origin_hash_to_node: Arc::clone(&self.origin_hash_to_node),
+                capability_fold: Arc::clone(&self.capability_fold),
+                capability_parts: Arc::clone(&self.capability_parts),
+                #[cfg(feature = "cortex")]
+                reply_cache: self.peer_reply_cache(),
+            },
+            identity_challenges: Arc::clone(&self.identity_challenges),
+            peer_identity_sessions: Arc::clone(&self.peer_identity_sessions),
+            #[cfg(feature = "cortex")]
+            protected_call_registry_key: self.protected_call_registry_key,
+            #[cfg(feature = "webrtc")]
+            rtc_driver: self.rtc_driver.clone(),
+        }
+    }
+
+    /// Whose sessions this node accepts: see
+    /// [`MeshNodeConfig::session_membership`].
+    pub fn session_membership(&self) -> Arc<SessionMembership> {
+        self.membership.policy()
+    }
+
+    /// Change whose sessions this node accepts. For new sessions: one that is
+    /// open stays until its certificate is revoked or expires.
+    pub fn set_session_membership(&self, policy: SessionMembership) {
+        self.membership.set_policy(policy);
+    }
+
+    /// For a node whose own membership expired or was revoked, so that it has no
+    /// authority to install: keep accepting current members of that
+    /// organization (and partners) only. Without this it would accept anyone
+    /// with the mesh key, those the organization expelled included. An
+    /// authority that is installed later takes over.
+    pub fn keep_ended_membership(&self, ended: super::behavior::org_authority::EndedMembership) {
+        self.membership.set_ended_membership(ended);
+    }
+
+    /// Show `cert` when connecting, for a node that no organization has adopted
+    /// ([`Self::install_node_authority`]), such as an operator's tool. It has to
+    /// name this node's identity.
+    pub fn present_membership(
+        &self,
+        cert: super::behavior::org::OrgMembershipCert,
+    ) -> Result<(), AdapterError> {
+        if cert.member != *self.identity.entity_id() {
+            return Err(AdapterError::Fatal(
+                "the membership certificate names another identity".into(),
+            ));
+        }
+        self.membership.set_credential(cert);
+        Ok(())
+    }
+
+    /// The certificate that `peer`'s current session was accepted on. `None`
+    /// if this node did not ask for one.
+    pub fn peer_membership(&self, peer: u64) -> Option<super::behavior::org::OrgMembershipCert> {
+        self.membership
+            .certificate(peer, self.peer_session_id(peer)?)
+    }
+
+    /// Check a responder by the msg2 it answered `ephemeral` with.
+    fn check_responder(
+        &self,
+        peer: u64,
+        ephemeral: &[u8; 32],
+        payload: &[u8],
+    ) -> Result<Option<super::behavior::org::OrgMembershipCert>, AdapterError> {
+        if let Some(refusal) = super::handshake_payload::decode_refusal(payload) {
+            return Err(AdapterError::SessionRefused(format!(
+                "node {peer:#x} does not accept this node: {refusal}"
+            )));
+        }
+        let proof = super::handshake_payload::decode_membership(payload, Carrier::Other);
+        let message = super::handshake_payload::msg2_membership_message(ephemeral, peer);
+        self.membership
+            .check(peer, proof.as_ref(), &message)
+            .map_err(|refusal| {
+                AdapterError::SessionRefused(format!(
+                    "this node does not accept node {peer:#x}: {refusal}"
+                ))
+            })
+    }
+
+    /// Check the initiator of a direct handshake.
+    fn check_initiator(
+        &self,
+        peer: u64,
+        payload: &[u8],
+    ) -> Result<Option<super::behavior::org::OrgMembershipCert>, super::handshake_payload::Refusal>
+    {
+        let proof = super::handshake_payload::decode_membership(payload, Carrier::Other);
+        let message =
+            super::handshake_payload::msg1_membership_message(&self.static_keypair.public, peer);
+        self.membership.check(peer, proof.as_ref(), &message)
+    }
+
+    /// The payload of a direct msg1 to the node with this static key.
+    fn direct_msg1_payload(&self, responder_static: &[u8; 32]) -> Vec<u8> {
+        let message =
+            super::handshake_payload::msg1_membership_message(responder_static, self.node_id);
+        super::handshake_payload::with_membership(
+            super::handshake_payload::encode_flags().to_vec(),
+            Carrier::Other,
+            self.membership.proof(&message).as_ref(),
+        )
+    }
+
+    /// The payload of a direct msg2 that accepts the initiator.
+    fn direct_msg2_payload(&self, ephemeral: &[u8; 32]) -> Vec<u8> {
+        let message = super::handshake_payload::msg2_membership_message(ephemeral, self.node_id);
+        super::handshake_payload::with_membership(
+            super::handshake_payload::encode_flags().to_vec(),
+            Carrier::Other,
+            self.membership.proof(&message).as_ref(),
+        )
+    }
+
+    /// Bind an installed session to the certificate it was accepted on.
+    fn admit_session(
+        &self,
+        peer: u64,
+        session_id: u64,
+        cert: Option<super::behavior::org::OrgMembershipCert>,
+    ) -> Result<(), AdapterError> {
+        let enforcer = self.membership_enforcer();
+        if enforcer.admit(peer, session_id, cert) {
+            return Ok(());
+        }
+        enforcer.end(peer, session_id);
+        Err(AdapterError::SessionRefused(format!(
+            "node {peer:#x} was revoked while it connected"
+        )))
+    }
+
+    /// Whether a browser's enrollment decides about sessions on RTC endpoints
+    /// instead of organization membership.
+    #[cfg(feature = "webrtc")]
+    fn enrolls_browsers(config: &MeshNodeConfig) -> bool {
+        config.rtc.as_ref().is_some_and(|rtc| rtc.serve_bootstrap)
     }
 
     /// The **post-publish** liveness re-read (R-B).
@@ -31735,7 +32150,7 @@ impl MeshNode {
             return Err(shut_down());
         }
         let mut reading = early_ingress::EarlyIngress::read_by_caller(self);
-        let (keys, handshake_hash, peer_endpoint, peer_flags) = tokio::select! {
+        let (peer_endpoint, (keys, handshake_hash, peer_flags, cert)) = tokio::select! {
             biased;
             _ = &mut shutdown_signal => return Err(shut_down()),
             responded = self.handshake_responder(peer_node_id, &mut reading) => responded?,
@@ -31778,6 +32193,7 @@ impl MeshNode {
         // here on, also when nothing on this node reads the socket next.
         drop(reading);
         let session_id = outcome.session_id.unwrap_or_default();
+        self.admit_session(peer_node_id, session_id, cert)?;
         self.note_peer_flags(peer_node_id, session_id, peer_flags);
 
         let peer_graph_id = node_id_to_graph_id(peer_node_id);
@@ -33851,6 +34267,10 @@ impl MeshNode {
             capability_parts: self.capability_parts.clone(),
             redial: self.redial.clone(),
             restart_gate: self.restart_gate.clone(),
+            membership: self.membership.clone(),
+            membership_enforcer: self.membership_enforcer(),
+            #[cfg(feature = "webrtc")]
+            enrolls_browsers: Self::enrolls_browsers(&self.config),
             first_inbound_push: self.first_inbound_push.clone(),
             msg2_copies: self.msg2_copies.clone(),
             require_signed_capabilities: self.config.require_signed_capabilities,
@@ -36697,8 +37117,8 @@ impl MeshNode {
         if let dashmap::mapref::entry::Entry::Occupied(mut slot) =
             ctx.pending_handshakes.entry(peer_routing_id)
         {
-            let (flags, identity) = match slot.get_mut().noise.read_message(&parsed.payload) {
-                Ok(payload) => super::handshake_payload::decode_msg2(&payload),
+            let payload = match slot.get_mut().noise.read_message(&parsed.payload) {
+                Ok(payload) => payload,
                 Err(e) => {
                     tracing::debug!(
                         error = %e,
@@ -36710,13 +37130,7 @@ impl MeshNode {
             let PendingHandshake { noise, tx } = slot.remove();
             let result = noise.into_session_keys_with_binding();
             let _ = tx.send(result.map(|(keys, handshake_hash)| {
-                (
-                    keys,
-                    handshake_hash,
-                    routing_header.hop_count,
-                    flags,
-                    identity,
-                )
+                (keys, handshake_hash, routing_header.hop_count, payload)
             }));
             return;
         }
@@ -36793,6 +37207,29 @@ impl MeshNode {
             return;
         }
 
+        let proof = super::handshake_payload::decode_membership(&msg1_payload, Carrier::RoutedMsg1);
+        let message = super::handshake_payload::msg1_membership_message(
+            &ctx.static_keypair.public,
+            peer_node_id,
+        );
+        let cert = match Self::check_routed_initiator(source, peer_node_id, proof, &message, ctx) {
+            Ok(cert) => cert,
+            Err(refusal) => {
+                tracing::debug!(
+                    peer = format!("{peer_node_id:#x}"),
+                    %refusal,
+                    "routed handshake: refused"
+                );
+                let refusal = super::handshake_payload::encode_refusal(refusal);
+                if let Ok(msg2) = noise.write_message(&refusal) {
+                    let msg2 = Self::routed_msg2(peer_node_id, &msg2, ctx);
+                    // One that does not get out is asked for again.
+                    let _ = ctx.sink.try_send(&msg2, source);
+                }
+                return;
+            }
+        };
+
         // Slice 4: this node's entity, signed over the initiator's ephemeral,
         // so the initiator pins us when the session is born.
         let identity = ctx
@@ -36806,14 +37243,22 @@ impl MeshNode {
                 entity: *ctx.signing_identity.entity_id().as_bytes(),
                 signature: signature.to_bytes(),
             });
-        let msg2 =
-            match noise.write_message(&super::handshake_payload::encode_msg2(identity.as_ref())) {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::warn!(error = %e, "routed handshake: write_message failed");
-                    return;
-                }
-            };
+        let message = super::handshake_payload::msg2_membership_message(
+            &initiator_ephemeral,
+            ctx.local_node_id,
+        );
+        let answer = super::handshake_payload::with_membership(
+            super::handshake_payload::encode_msg2(identity.as_ref()),
+            Carrier::Other,
+            ctx.membership.proof(&message).as_ref(),
+        );
+        let msg2 = match noise.write_message(&answer) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = %e, "routed handshake: write_message failed");
+                return;
+            }
+        };
         let (keys, handshake_hash) = match noise.into_session_keys_with_binding() {
             Ok(k) => k,
             Err(e) => {
@@ -36832,10 +37277,46 @@ impl MeshNode {
                 msg2,
                 source,
                 hop_count: routing_header.hop_count,
+                cert,
             },
             ctx,
             None,
         );
+    }
+
+    /// Whether the initiator of a routed handshake may have a session.
+    fn check_routed_initiator(
+        source: PeerAddr,
+        peer: u64,
+        proof: Option<MembershipProof>,
+        message: &[u8],
+        ctx: &DispatchCtx,
+    ) -> Result<Option<super::behavior::org::OrgMembershipCert>, super::handshake_payload::Refusal>
+    {
+        // A browser is enrolled instead, and until then may do nothing else.
+        // That is about the browser itself: a node whose handshake it relays
+        // was enrolled by nobody.
+        #[cfg(feature = "webrtc")]
+        if ctx.enrolls_browsers
+            && matches!(source, PeerAddr::Rtc(_))
+            && ctx.addr_to_node.get(&source).is_some_and(|n| *n == peer)
+        {
+            return Ok(None);
+        }
+        #[cfg(not(feature = "webrtc"))]
+        let _ = source;
+        ctx.membership.check(peer, proof.as_ref(), message)
+    }
+
+    /// The datagram that carries `msg2` to `peer`.
+    fn routed_msg2(peer: u64, msg2: &[u8], ctx: &DispatchCtx) -> bytes::BytesMut {
+        let mut builder = PacketBuilder::new(&[0u8; 32], 0);
+        let inner = builder.build_handshake(msg2);
+        let routing = RoutingHeader::new(peer, ctx.local_node_id as u32, DEFAULT_HANDSHAKE_TTL);
+        let mut routed = bytes::BytesMut::with_capacity(ROUTING_HEADER_SIZE + inner.len());
+        routed.extend_from_slice(&routing.to_bytes());
+        routed.extend_from_slice(&inner);
+        routed
     }
 
     /// Install the session a verified routed msg1 asked for and send its
@@ -36860,22 +37341,14 @@ impl MeshNode {
             msg2,
             source,
             hop_count,
+            cert,
         } = held;
         // Build the msg2 packet: Net header (handshake flag) + Noise
         // bytes, wrapped in a routing header with dest = FULL peer
         // node_id (from payload). The initiator's local_node_id check
         // on arrival matches the full u64, so we must put the full
         // value here.
-        let mut builder = PacketBuilder::new(&[0u8; 32], 0);
-        let inner = builder.build_handshake(&msg2);
-        let reply_routing = RoutingHeader::new(
-            peer_node_id,
-            ctx.local_node_id as u32,
-            DEFAULT_HANDSHAKE_TTL,
-        );
-        let mut routed = bytes::BytesMut::with_capacity(ROUTING_HEADER_SIZE + inner.len());
-        routed.extend_from_slice(&reply_routing.to_bytes());
-        routed.extend_from_slice(&inner);
+        let routed = Self::routed_msg2(peer_node_id, &msg2, ctx);
 
         // Register the new peer. The wire `addr` we record is `source`
         // — the immediate upstream peer that forwarded msg1. That is
@@ -37265,6 +37738,7 @@ impl MeshNode {
                         msg2,
                         source,
                         hop_count,
+                        cert,
                     },
                     incumbent,
                     ctx,
@@ -37272,6 +37746,16 @@ impl MeshNode {
             }
             return;
         };
+        if !ctx
+            .membership_enforcer
+            .admit(peer_node_id, registered_session_id, cert)
+        {
+            // Revoked since the check. The peer hears nothing and dials again,
+            // which tells it why.
+            ctx.membership_enforcer
+                .end(peer_node_id, registered_session_id);
+            return;
+        }
         // Slice 3: the incarnation this session was accepted under is the
         // floor a later restart proof from the same entity must beat.
         if let Some((entity, incarnation)) = verified_restart {
@@ -37569,7 +38053,6 @@ impl MeshNode {
         kind: super::handshake_payload::ProbeKind,
         nonce: u64,
     ) {
-        use super::handshake_payload::{encode_probe, SUBPROTOCOL_SESSION_PROBE};
         let Some((route, session)) = ctx.peers.get(&peer_node_id).and_then(|p| {
             (p.session.session_id() == session_id)
                 .then(|| (p.wire_route(ctx.local_node_id), Arc::clone(&p.session)))
@@ -37579,26 +38062,7 @@ impl MeshNode {
         if ctx.partition_filter.contains(&route.addr) {
             return;
         }
-        let stream_id = SUBPROTOCOL_SESSION_PROBE as u64;
-        let events = vec![Bytes::copy_from_slice(&encode_probe(kind, nonce))];
-        let pool = session.thread_local_pool();
-        let mut builder = pool.get();
-        let debit =
-            outbound_subprotocol_tx_seq(&session, stream_id, SUBPROTOCOL_SESSION_PROBE, &events);
-        let packet = builder.build_subprotocol(
-            stream_id,
-            debit.seq(),
-            &events,
-            PacketFlags::NONE,
-            SUBPROTOCOL_SESSION_PROBE,
-        );
-        drop(builder);
-        if send_datagram(&ctx.sink, &route.frame(&packet), route.addr)
-            .await
-            .is_ok()
-        {
-            debit.commit();
-        }
+        send_probe_on(&ctx.sink, &route, &session, kind, nonce).await;
     }
 
     /// Process a locally-destined packet: decrypt and queue events.
@@ -38001,6 +38465,15 @@ impl MeshNode {
                             *generation = generation.wrapping_add(1);
                         });
                     }
+                }
+                if let Some((ProbeKind::Ended, _)) = decoded {
+                    tracing::info!(
+                        peer = format!("{from_node:#x}"),
+                        "the peer ended this session"
+                    );
+                    ctx.membership_enforcer
+                        .drop_session(from_node, session.session_id());
+                    return;
                 }
                 if let Some((ProbeKind::Probe, nonce)) = decoded {
                     let ctx = ctx.clone();
@@ -40690,6 +41163,7 @@ impl MeshNode {
     /// Spawn heartbeat sender for all peers.
     fn spawn_heartbeat_loop(&self) -> JoinHandle<()> {
         let sink = self.sink.clone();
+        let membership_enforcer = self.membership_enforcer();
         let peers = self.peers.clone();
         let addr_to_node = self.addr_to_node.clone();
         let peer_addrs = self.peer_addrs.clone();
@@ -41411,6 +41885,9 @@ impl MeshNode {
                             &ack_ranges_peer_cache,
                             ACK_RANGES_CAP_CACHE_MAX_AGE,
                         );
+
+                        // Certificates expire without an event.
+                        membership_enforcer.enforce();
 
                         // Sweep idle streams per-session and enforce the
                         // per-session `max_streams` cap. Each session is
@@ -60900,7 +61377,7 @@ impl MeshNode {
         relay_addr: PeerAddr,
         dest_pubkey: &[u8; 32],
         dest_node_id: u64,
-    ) -> Result<(SessionKeys, [u8; 32], u8, Option<u8>, Option<EntityId>), AdapterError> {
+    ) -> Result<RoutedSession, AdapterError> {
         // Build msg1. Prologue uses *routing-identity* (32-bit) versions
         // of (self, dest) — that's what a malicious relay could see and
         // rewrite in the routing header, so binding those bits into the
@@ -60944,6 +61421,12 @@ impl MeshNode {
             self.node_id,
             proof.as_ref(),
             restart.as_ref(),
+        );
+        let message = super::handshake_payload::msg1_membership_message(dest_pubkey, self.node_id);
+        let payload = super::handshake_payload::with_membership(
+            payload,
+            Carrier::RoutedMsg1,
+            self.membership.proof(&message).as_ref(),
         );
         let msg1 = noise
             .write_message(&payload)
@@ -61026,11 +61509,13 @@ impl MeshNode {
                 return Err(AdapterError::Connection("handshake timeout".into()));
             }
         };
-        let (keys, handshake_hash, hops, flags, identity) = established;
+        let (keys, handshake_hash, hops, payload) = established;
+        let (flags, identity) = super::handshake_payload::decode_msg2(&payload);
         // Slice 4: the responder's entity, if its msg2 signed it over OUR
         // ephemeral (msg1's first 32 bytes) and it derives the node id we
         // dialed. Anything else is no identity: the session stands.
         let ephemeral: Option<[u8; 32]> = msg1.get(..32).and_then(|e| e.try_into().ok());
+        let cert = self.check_responder(dest_node_id, &ephemeral.unwrap_or_default(), &payload)?;
         let responder = identity.zip(ephemeral).and_then(|(id, ephemeral)| {
             let entity = EntityId::from_bytes(id.entity);
             if entity.node_id() != dest_node_id {
@@ -61040,7 +61525,7 @@ impl MeshNode {
             entity.verify_bytes(&message, &id.signature).ok()?;
             Some(entity)
         });
-        Ok((keys, handshake_hash, hops, flags, responder))
+        Ok((keys, handshake_hash, hops, flags, responder, cert))
     }
 
     /// Connect to `dest_node_id` via a routed handshake through
@@ -61119,7 +61604,7 @@ impl MeshNode {
         let begun = std::time::Instant::now();
         let window = self.session_rotation_defer_window();
         let mut attempt = 0;
-        let (keys, handshake_hash, hops, peer_flags, responder_identity) = loop {
+        let (keys, handshake_hash, hops, peer_flags, responder_identity, cert) = loop {
             attempt += 1;
             let started = begun.elapsed();
             match self
@@ -61127,6 +61612,7 @@ impl MeshNode {
                 .await
             {
                 Ok(established) => break established,
+                Err(e @ AdapterError::SessionRefused(_)) => return Err(e),
                 Err(e) if attempt < self.config.handshake_retries || started < window => {
                     tracing::warn!(
                         attempt,
@@ -61158,6 +61644,7 @@ impl MeshNode {
             // Unconditional, so only shutdown refuses it (NHS-05).
             return Err(self.install_refused());
         }
+        self.admit_session(dest_node_id, session_id, cert)?;
         self.note_peer_flags(dest_node_id, session_id, peer_flags);
         // Slice 4: pin the responder's entity from its msg2 now, so a first
         // call to it needs no corrective round trips.
@@ -61303,13 +61790,14 @@ impl MeshNode {
         direct: bool,
     ) -> Result<bool, AdapterError> {
         let mut attempt = 0;
-        let (keys, handshake_hash, hops, peer_flags, responder_identity) = loop {
+        let (keys, handshake_hash, hops, peer_flags, responder_identity, cert) = loop {
             attempt += 1;
             match self
                 .try_connect_via_once(PeerAddr::Udp(target_addr), dest_pubkey, dest_node_id)
                 .await
             {
                 Ok(established) => break established,
+                Err(e @ AdapterError::SessionRefused(_)) => return Err(e),
                 Err(e) if attempt < self.config.handshake_retries => {
                     tracing::debug!(attempt, error = %e, "upgrade handshake retry");
                     tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
@@ -61345,6 +61833,7 @@ impl MeshNode {
             }
             return Ok(false);
         }
+        self.admit_session(dest_node_id, session_id, cert)?;
         self.note_peer_flags(dest_node_id, session_id, peer_flags);
         // Slice 4: pin the responder's entity from its msg2 now, so a first
         // call to it needs no corrective round trips.
@@ -62010,7 +62499,7 @@ impl MeshNode {
         peer_addr: PeerAddr,
         peer_pubkey: &[u8; 32],
         peer_node_id: u64,
-    ) -> Result<(SessionKeys, [u8; 32], Option<u8>), AdapterError> {
+    ) -> Result<DirectSession, AdapterError> {
         // Prologue uses the 32-bit `routing_id` projection of the node
         // ids — the same projection routed handshakes use, so the two
         // paths share one prologue convention. Direct handshakes don't
@@ -62022,8 +62511,9 @@ impl MeshNode {
                 .map_err(|e| AdapterError::Fatal(format!("handshake init failed: {}", e)))?;
 
         let msg1 = handshake
-            .write_message(&super::handshake_payload::encode_flags())
+            .write_message(&self.direct_msg1_payload(peer_pubkey))
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {}", e)))?;
+        let ephemeral = msg1_ephemeral(&msg1).unwrap_or_default();
 
         // Deterministic in `msg1` — `build_handshake` stamps no counter
         // or nonce — so the retransmitted bytes are byte-identical.
@@ -62045,11 +62535,13 @@ impl MeshNode {
                 never = self.resend_msg1(peer_addr, &packet) => match never {},
             };
             match answered {
-                Ok(peer_flags) => {
+                Ok(payload) => {
+                    let peer_flags = super::handshake_payload::decode_flags(&payload);
+                    let cert = self.check_responder(peer_node_id, &ephemeral, &payload)?;
                     return handshake
                         .into_session_keys_with_binding()
-                        .map(|(keys, binding)| (keys, binding, peer_flags))
-                        .map_err(|e| AdapterError::Fatal(format!("key extraction failed: {}", e)))
+                        .map(|(keys, binding)| (keys, binding, peer_flags, cert))
+                        .map_err(|e| AdapterError::Fatal(format!("key extraction failed: {}", e)));
                 }
                 Err(e) if attempt < self.config.handshake_retries => {
                     tracing::warn!(attempt, error = %e, "mesh handshake failed, retransmitting");
@@ -62087,7 +62579,7 @@ impl MeshNode {
         packet: &Bytes,
         handshake: &mut NoiseHandshake,
         reading: &mut early_ingress::ReaderGuard,
-    ) -> Result<Option<u8>, AdapterError> {
+    ) -> Result<Vec<u8>, AdapterError> {
         use early_ingress::Verdict;
 
         let timeout = self.config.handshake_timeout;
@@ -62152,7 +62644,7 @@ impl MeshNode {
                     // made one spoofed handshake from the peer's
                     // address enough to end the attempt.
                     match handshake.read_message(&payload) {
-                        Ok(p) => return Ok(super::handshake_payload::decode_flags(&p)),
+                        Ok(p) => return Ok(p),
                         Err(e) => tracing::debug!(
                             %peer_addr,
                             error = %e,
@@ -62248,11 +62740,7 @@ impl MeshNode {
                     // one would hand an off-path sender a single
                     // garbage datagram as a denial primitive.
                     match handshake.read_message(&payload) {
-                        Ok(p) => {
-                            return Ok::<Option<u8>, AdapterError>(
-                                super::handshake_payload::decode_flags(&p),
-                            )
-                        }
+                        Ok(p) => return Ok::<Vec<u8>, AdapterError>(p),
                         Err(e) => {
                             tracing::debug!(
                                 %peer_addr,
@@ -62290,7 +62778,7 @@ impl MeshNode {
         &self,
         peer_node_id: u64,
         reading: &mut early_ingress::ReaderGuard,
-    ) -> Result<(SessionKeys, [u8; 32], PeerAddr, Option<u8>), AdapterError> {
+    ) -> Result<(PeerAddr, DirectSession), AdapterError> {
         // Rejection state for the WHOLE accept, not for one attempt.
         // The case that matters is a genuine key mismatch whose `msg1`
         // lands during an early attempt: the initiator's budget is not
@@ -62314,6 +62802,7 @@ impl MeshNode {
                 .await
             {
                 Ok(result) => return Ok(result),
+                Err(e @ AdapterError::SessionRefused(_)) => return Err(e),
                 Err(e) if attempt < self.config.handshake_retries => {
                     tracing::warn!(attempt, error = %e, "mesh accept failed, retrying");
                     tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
@@ -62406,7 +62895,7 @@ impl MeshNode {
         reading: &mut early_ingress::ReaderGuard,
         last_decrypt_reject: &mut Option<String>,
         last_paced_source: &mut Option<PeerAddr>,
-    ) -> Result<(SessionKeys, [u8; 32], PeerAddr, Option<u8>), AdapterError> {
+    ) -> Result<(PeerAddr, DirectSession), AdapterError> {
         use early_ingress::Verdict;
 
         let timeout = self.config.handshake_timeout;
@@ -62514,16 +63003,12 @@ impl MeshNode {
                     }
                 };
 
-                Verdict::Use((
-                    source,
-                    super::handshake_payload::decode_flags(&msg1_payload),
-                    msg1_ephemeral(&p.payload),
-                ))
+                Verdict::Use((source, msg1_payload, msg1_ephemeral(&p.payload)))
             }),
         )
         .await;
 
-        let (source, peer_flags, ephemeral) = match waited {
+        let (source, msg1_payload, ephemeral) = match waited {
             Ok(inner) => {
                 inner.map_err(|e| AdapterError::Connection(format!("recv failed: {}", e)))?
             }
@@ -62550,8 +63035,14 @@ impl MeshNode {
             }
         };
 
+        let peer_flags = super::handshake_payload::decode_flags(&msg1_payload);
+        let checked = self.check_initiator(peer_node_id, &msg1_payload);
+        let answer = match &checked {
+            Ok(_) => self.direct_msg2_payload(&ephemeral.unwrap_or_default()),
+            Err(refusal) => super::handshake_payload::encode_refusal(*refusal),
+        };
         let msg2 = handshake
-            .write_message(&super::handshake_payload::encode_flags())
+            .write_message(&answer)
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {}", e)))?;
 
         let mut builder = PacketBuilder::new(&[0u8; 32], 0);
@@ -62561,6 +63052,7 @@ impl MeshNode {
             .send(&packet, source)
             .await
             .map_err(|e| AdapterError::Connection(format!("send failed: {}", e)))?;
+        let cert = checked.map_err(|refusal| refused_initiator(peer_node_id, refusal))?;
 
         let (keys, handshake_hash) = handshake
             .into_session_keys_with_binding()
@@ -62583,7 +63075,7 @@ impl MeshNode {
             );
         }
 
-        Ok((keys, handshake_hash, source, peer_flags))
+        Ok((source, (keys, handshake_hash, peer_flags, cert)))
     }
 
     // ── NAT traversal ──────────────────────────────────────────────────
@@ -68761,11 +69253,11 @@ mod heartbeat_aead_tests {
     fn routed_handshake_uses_entry_api_for_atomic_insert() {
         let src = include_str!("mesh.rs");
         // Find `fn handle_routed_handshake` and scan to the next
-        // function definition (or 16 KB, whichever comes first).
+        // function definition (or 24 KB, whichever comes first).
         let start = src
             .find("fn handle_routed_handshake")
             .expect("handle_routed_handshake must exist");
-        let scan_end = (start + 16_000).min(src.len());
+        let scan_end = (start + 24_000).min(src.len());
         let body = &src[start..scan_end];
         assert!(
             body.contains("ctx.peers.entry(peer_node_id)"),
@@ -69928,7 +70420,7 @@ mod routed_handshake_pending_tests {
         // The genuine reply still finds its initiator and completes.
         let (parsed, header, source) = routed(&msg2, RESPONDER_ID, node.node_id);
         MeshNode::handle_routed_handshake(&parsed, &header, source, &ctx);
-        let (keys, binding, _hops, _flags, _identity) = rx
+        let (keys, binding, _hops, _payload) = rx
             .try_recv()
             .expect("the genuine msg2 resolves the waiter")
             .expect("the genuine msg2 completes the handshake");
@@ -70423,6 +70915,7 @@ mod routed_replacement_tests {
                         msg2: Vec::new(),
                         source: PeerAddr::Udp("127.0.0.1:9".parse().unwrap()),
                         hop_count: 0,
+                        cert: None,
                     },
                 },
             );
@@ -77092,6 +77585,10 @@ mod exact_expiry_timer_tests {
 #[cfg(test)]
 #[path = "org_routing_wiring_tests.rs"]
 mod org_routing_wiring_tests;
+
+#[cfg(test)]
+#[path = "session_membership_wiring_tests.rs"]
+mod session_membership_wiring_tests;
 
 #[cfg(test)]
 mod scoped_discovery_ignores_peer_subnets_tests {

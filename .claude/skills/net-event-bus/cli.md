@@ -217,6 +217,7 @@ net-mesh down                                     # drain + stop, and verify
 ```
 
 - **PSK.** `up` generates and keeps the mesh PSK on first start, or takes one from `--psk-from file:<path>` (32 raw bytes or 64 hex) / `--psk-from stdin` (piped, not a terminal). A literal PSK is **never** accepted on the command line.
+- **Who may connect to `up`**: a node adopted into an organization accepts current members of it only. `--partner-org <ORG_HEX>` (repeatable) adds another organization, which must list yours too; `--accept-non-members` turns the check off, and `--enroll` implies it.
 - **`up --enroll`** makes the node the enrollment owner: it serves join-token redemption and accepts `invite` operations. On first run it creates and keeps an issuer key, a ledger and a fixed port, and asks the router to forward that port unless `--no-port-mapping`. Extra flags: `--public-addr`, `--issuer-identity`, `--ledger`, `--domain-name`, `--relay`/`--no-relay`, `--subnet-issuer-grant`/`--subnet-issuer-key`, `--channel-grant` (repeatable).
 - **`enrollment init --issuer-identity <path> [--state-dir <dir>] [--ledger <dir>]`** creates an empty enrollment ledger (default `<state-dir>/ledger`; the ledger must not exist yet) bound to an issuer identity. Offline authoring — no node required.
 
@@ -237,7 +238,7 @@ net-mesh down                                     # drain + stop, and verify
 
 ### Enrolled consumers (`--joined`)
 
-`wrap --joined <state-dir>` and `mcp serve --joined <state-dir>` run as the enrolled device: they load the device identity, mesh PSK and enrolled contact from the join. They **refuse while `up` owns the join** (stop it first) and **refuse `--psk-hex`** (the PSK comes from the join); `--inspect-target` is not available with `--joined`. An explicit `--node-addr`/`--node-pubkey`/`--node-id` names the peer; without them the enrolled contact is used.
+`wrap --joined <state-dir>` and `mcp serve --joined <state-dir>` run as the enrolled device: they load the device identity, mesh PSK and enrolled contact from the join. They **refuse while `up` owns the join** (stop it first) and **refuse `--psk-hex`** (the PSK comes from the join); `--membership` is refused too (the device shows its own) and `--inspect-target` is not available with `--joined`. A device that belongs to an organization connects to its members only; `--partner-org <ORG_HEX>` and `--accept-non-members` work as on `up`. An explicit `--node-addr`/`--node-pubkey`/`--node-id` names the peer; without them the enrolled contact is used.
 
 ### Blind relay (`relay serve`)
 
@@ -261,7 +262,7 @@ The MCP bridge — conceptual model in `mcp.md`. Two roles:
 
 ## `net-mesh transfer`
 
-Seven verbs. **Receive/admin require remote attach**: `--node-addr <IP:PORT> --node-pubkey <HEX> --node-id <N> --psk-hex <HEX>`, each defaultable from the profile. Send verbs are local.
+Seven verbs. **Receive/admin require remote attach**: `--node-addr <IP:PORT> --node-pubkey <HEX> --node-id <N> --psk-hex <HEX>`, each defaultable from the profile. If the node belongs to an organization, also `--membership <cert.json>` (profile key `membership`) for the identity you attach with. Send verbs are local.
 
 | Verb | Shape |
 |---|---|
@@ -321,7 +322,7 @@ Two groups under one noun. **Offline authoring** against an **org root key** —
 | `org grant-capability --org-key <path> --grantee-org <hex> --capability <tag> (--invoke \| --discover --audience-out <path> \| --invoke --discover --sense --audience-out <path>) (--target-node <hex> \| --target-any-owned-by <hex>) [--ttl-secs N] --out <path>` | "org A holds these rights on capability C over target T." B→A, signed by the *provider* org. |
 | `org audience-keygen --org-key <path> --out <path> [--insecure-permissions]` | mints the org's shared owner audience once (owner-only) — the key members use to open the org's private announcements. Handed to members via `org approve --audience` / `node adopt --audience`. |
 | `org approve <OFFER-ID> --subject <hex> --org-key <path> [--generation N] [--audience <path>] [--ttl-secs N] [--insecure-permissions] [--state-dir <dir>]` | signs a *pending* invite's membership certificate here, with the offline root, for exactly the claiming device, and hands it to the running enrolling node. The root key never reaches a node. |
-| `org invite <ORG> [--state-dir <dir>] [--ttl <dur>] [--for <entity>] [--out <path>]` | a standalone org link (org membership only) for a device already on the mesh. Always approval-gated (`org approve`). |
+| `org invite <ORG> [--state-dir <dir>] [--ttl <dur>] [--for <entity>] [--out <path>]` | a standalone org link (org membership only) for a device already on the mesh. Always approval-gated (`org approve`). The node must be a member of `<ORG>` itself (`node adopt`): the device connects to members only once it joined. |
 | `org join <TOKEN> [--state-dir <dir>] [--yes]` | redeems a standalone org link through this device's running `up`; until the operator approves the node keeps asking by itself, then adopts the membership and installs it live. |
 | `org remove <MEMBER> --org-key <path> --minimum-generation <N> --verifier <NODE>... [--state-dir <dir>] [--wait <dur>] [--dry-run] [--insecure-permissions]` | signs a member floor with the org root (every membership cert of that member below `--minimum-generation` is revoked) and has each named node apply it. |
 | `org revoke-grant --org-key <path> [--grant <path>]... [--dispatcher-grant <path>]... [--verifier <NODE>]... [--out <path>] [--state-dir <dir>] [--wait <dur>] [--dry-run]` | withdraws grants this org issued before they expire: signs one grant-revocation bundle with the org root and has each named node apply it (new calls under a revoked grant are refused; live calls/streams under it are retired). Only the issuing org can revoke a grant. |
@@ -364,7 +365,7 @@ Three distinct groups under one noun — topology, offline authority, and live r
 | `subnet issue-delegated --issuer-grant <path> --issuer-key <path> --subject <hex> --scope <path> --rights <r,…> --out <path>` | one DELEGATED set — leaf framed *together with* its issuer grant. |
 | `subnet issue-control-fact (descriptor\|gateway-advertisement\|export-policy\|revocation-floor) --root-key <path> --authority <hex> --scope <path\|global> --topology-epoch N --revision N --out <path> [kind-specific args]` | one signed control fact. |
 | `subnet inspect <file>` | decode + summary of any subnet artifact, **without private material**; exits non-zero on malformed/non-canonical bytes. **Decode-only — it does not verify signatures.** |
-| `subnet remove --root-key <path> --authority <hex> --scope <path\|global> --topology-epoch N --revision N --subject <hex> [--rights attach] --minimum-generation N --verifier <CONTACT>... [--psk-hex <hex> \| --state-dir <dir>] [--dry-run] [--wait <dur>] [--insecure-permissions]` | signs a subject floor with the offline root and hands it to each named verifier; reported per verifier from its own signed attestation (`--state-dir` carries the requests through the operator's node). |
+| `subnet remove --root-key <path> --authority <hex> --scope <path\|global> --topology-epoch N --revision N --subject <hex> [--rights attach] --minimum-generation N --verifier <CONTACT>... [--psk-hex <hex> \| --state-dir <dir>] [--identity <path> --membership <cert>] [--dry-run] [--wait <dur>] [--insecure-permissions]` | signs a subject floor with the offline root and hands it to each named verifier; reported per verifier from its own signed attestation (`--state-dir` carries the requests through the operator's node). |
 | `subnet invite <SCOPE> [--rights <r,…>] [--state-dir <dir>] [--ttl <dur>] [--require-approval] [--for <entity>] [--out <path>]` | a standalone subnet link (the subnet relation only) for a device already on the mesh — redeemed over the device's own session, so **no PSK is delivered**. Needs `up --enroll` with a subnet issuer whose grant covers the scope. |
 | `subnet join <TOKEN> [--state-dir <dir>] [--yes] [--switch]` | redeems a standalone subnet link through this device's running `up`; keeps and presents the credentials (the verifier's verdict is reported) and the node renews/re-presents them itself. `--switch` makes it the ACTIVE attachment despite another at the verifier. |
 | `subnet members <SCOPE> [--state-dir <dir>] [--verifier <NODE> --root-key <path> --authority <hex>] [--wait <dur>] [--insecure-permissions]` | what the node issued for this scope (and its subtree) and which peers are admitted here right now — explicitly not a claim about other verifiers. |

@@ -193,6 +193,8 @@ async fn mesh_in_org_remembering(
             revocation: adopted.revocation.clone(),
         },
     };
+    // Who may connect is `session_membership.rs`'s subject in the core.
+    node.set_session_membership(net::adapter::net::SessionMembership::Anyone);
     node.install_node_authority(Arc::new(authority))
         .expect("install authority");
     node.set_owner_cert_emission(true)

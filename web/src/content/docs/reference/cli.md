@@ -69,7 +69,7 @@ allow only that port. The tunnel is not designed to traverse proxies.
 | `channel issue-grant` | Offline: the channel root delegates publish/subscribe on one channel to the enrolling node (`up --channel-grant`). |
 | `channel invite / join` | Standalone channel links for a device already on the mesh (one active credential per channel; a rejoin takes a fresh link). |
 | `channel serve / status / publish / leave` | Gate a channel on the running node; credential state, subscribe ACK and publish readiness; one publish through the node's own gate; leave the channel relation. |
-| `wrap --joined <dir>` / `mcp serve --joined <dir>` | Run a provider or consumer as the enrolled device. `up` must be stopped. An explicit `--node-addr/--node-pubkey/--node-id` names the peer. |
+| `wrap --joined <dir>` / `mcp serve --joined <dir>` | Run a provider or consumer as the enrolled device. `up` must be stopped. An explicit `--node-addr/--node-pubkey/--node-id` names the peer. A device that belongs to an organization connects to its members only; `--partner-org <ORG_HEX>` (repeatable) adds a partner's, `--accept-non-members` lifts that. |
 
 Every root stays offline:
 - `subnet issue-issuer` and `channel issue-grant` delegate bounded issuance
@@ -527,6 +527,8 @@ net-mesh org approve <OFFER-ID> --subject <ENTITY> --org-key <PATH> --state-dir 
                     [--generation <N>] [--audience <PATH>] [--ttl-secs <N>]
 ```
 
+The node that hands out the link must belong to the organization itself (`node adopt` into its `<DIR>/authority`). A device that joined connects to members only, so it would lose any other node.
+
 Org links are **always approval-gated**: until the operator runs `org approve`, the joining device's node keeps asking by itself, and once the membership is signed (with the offline org root) the device adopts it and installs it live. `--generation` re-admits a member after a revocation floor; `--audience` delivers the shared owner audience; `--ttl-secs` sets the certificate lifetime.
 
 ### `remove` / `members`
@@ -635,12 +637,13 @@ net-mesh subnet inspect <FILE>
 net-mesh subnet remove --root-key <PATH> --authority <HEX> --scope <PATH> \
                        --topology-epoch <N> --revision <N> --subject <HEX> \
                        --minimum-generation <N> --verifier <CONTACT> [--verifier …] \
-                       [--rights <attach>] [--state-dir <DIR>] [--dry-run]
+                       [--rights <attach>] [--state-dir <DIR>] [--dry-run] \
+                       [--identity <PATH> --membership <CERT>]
 net-mesh subnet members <SCOPE> --state-dir <DIR> \
                         [--verifier <NODE> --root-key <PATH> --authority <HEX> …]
 ```
 
-`remove` signs a subject floor with the offline root and hands it to each named verifier (`self`, or a contact), reporting each verifier's own signed attestation; `complete` holds only when every named verifier persisted the floor, and unnamed ones are never assumed. `members` reports what the node of `--state-dir` issued for the scope and the peers admitted to it there right now — not a global roster.
+`remove` signs a subject floor with the offline root and hands it to each named verifier (`self`, or a contact), reporting each verifier's own signed attestation; `complete` holds only when every named verifier persisted the floor, and unnamed ones are never assumed. Without `--state-dir` the command attaches to each verifier itself; one that belongs to an organization accepts members only, so give it an identity and that identity's membership certificate (or set both in the profile). `members` reports what the node of `--state-dir` issued for the scope and the peers admitted to it there right now — not a global roster.
 
 ### `invite` / `join` / `leave` / `activate`
 

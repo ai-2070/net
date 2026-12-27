@@ -593,6 +593,8 @@ export {
   classifyOrgError,
   installOrgAuthority,
   installProviderGrantAudience,
+  presentMembership,
+  setSessionMembership,
   serveOrg,
   serveOrgClientStream,
   serveOrgDuplex,

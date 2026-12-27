@@ -118,6 +118,10 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DIR", conflicts_with = "identity")]
     pub joined: Option<PathBuf>,
 
+    /// Whom that device connects to.
+    #[command(flatten)]
+    pub joined_policy: crate::commands::joined::JoinedPolicyArgs,
+
     /// The mesh peer to join.
     #[command(flatten)]
     pub remote: RemoteAttachArgs,
@@ -156,6 +160,7 @@ async fn run_serve(
     // An enrolled device (`--joined`) takes it, and its identity, from the join.
     if let Some(dir) = &args.joined {
         let peer = crate::commands::joined::peer_override(&args.remote)?;
+        let accepts = args.joined_policy.session_membership()?;
         let bind = args
             .remote
             .bind
@@ -164,7 +169,7 @@ async fn run_serve(
             .unwrap_or_else(|| crate::context::DEFAULT_SERVICE_BIND.to_string());
         let (mesh, _path, guard) = crate::deadline::run_optional(
             deadline,
-            crate::commands::joined::attach(dir, &bind, peer),
+            crate::commands::joined::attach(dir, &bind, peer, accepts),
         )
         .await?;
         let mesh = Arc::new(mesh);

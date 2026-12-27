@@ -162,6 +162,7 @@ def main() -> None:
         membership, dispatcher, [grant], [path(caller_role["grant_secret_path"])]
     )
     net.install_org_authority(mesh, path(caller_role["authority_dir"]))
+    net.set_session_membership(mesh, [bytes.fromhex(manifest["provider"]["org_id_hex"])])
     client = net.OrgClient.bind(mesh, credentials)
 
     proc = subprocess.Popen(

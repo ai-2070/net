@@ -49,6 +49,8 @@ pub struct RemoteAttach {
     pub public_key: [u8; 32],
     pub node_id: u64,
     pub psk: [u8; 32],
+    /// The membership certificate to show, naming the attach identity.
+    pub membership: Option<PathBuf>,
 }
 
 pub(crate) fn validate_endpoint(profile: &Profile) -> Result<(), CliError> {
@@ -323,6 +325,15 @@ pub(crate) async fn build_attached_mesh(
     validate_bind(remote.bind, remote.addr)?;
     let mut builder = net_sdk::MeshBuilder::new(&remote.bind.to_string(), &remote.psk)
         .map_err(|e| connection_failure(format!("mesh builder rejected bind address: {e}")))?;
+    let membership =
+        match &remote.membership {
+            Some(_) if identity.is_none() => return Err(invalid_args(
+                "a membership certificate needs the identity it names: pass --identity <PATH> or \
+                 set `identity` in the profile",
+            )),
+            Some(path) => Some(crate::commands::org::load_membership(path).await?),
+            None => None,
+        };
     if let Some(id) = identity {
         builder = builder.identity(id);
     }
@@ -330,6 +341,10 @@ pub(crate) async fn build_attached_mesh(
         .build()
         .await
         .map_err(|e| connection_failure(format!("mesh build failed: {e}")))?;
+    if let Some(membership) = membership {
+        mesh.present_membership(membership)
+            .map_err(|e| invalid_args(format!("--membership: {e}")))?;
+    }
     // `connect_via` registers a pending-initiator entry then
     // awaits msg2 from the dispatch loop, so start() must run
     // before the call — otherwise no consumer picks up msg2.
@@ -404,6 +419,7 @@ pub fn resolve_remote_attach(
         public_key,
         node_id,
         psk,
+        membership: profile.membership.clone(),
     }))
 }
 
@@ -443,6 +459,9 @@ pub(crate) fn resolve_attach_args(
         args.psk_hex.as_deref(),
     )?;
     if let Some(remote) = &mut remote {
+        if let Some(path) = &args.membership {
+            remote.membership = Some(path.clone());
+        }
         remote.bind = parse_bind_literal(
             args.bind
                 .as_deref()

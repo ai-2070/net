@@ -672,6 +672,8 @@ mod live {
                 revocation: adopted.revocation.clone(),
             },
         };
+        // Who may connect is `session_membership.rs`'s subject in the core.
+        node.set_session_membership(net::adapter::net::SessionMembership::Anyone);
         node.install_node_authority(Arc::new(authority)).unwrap();
         node.set_owner_cert_emission(true).unwrap();
         let mesh = Mesh::from_node_arc(node, configs, Some(identity.clone()));
@@ -822,6 +824,10 @@ mod live {
         provider.shutdown().await.unwrap();
         let (node, configs) = node_for(&p_id).await;
         let restarted = Mesh::from_node_arc(node, configs, Some(p_id.clone()));
+        // Who may connect is `session_membership.rs`'s subject in the core.
+        restarted
+            .node()
+            .set_session_membership(net::adapter::net::SessionMembership::Anyone);
         restarted.install_org_authority(&p_node_dir).unwrap();
         restarted.start().expect("mesh start");
         assert_eq!(

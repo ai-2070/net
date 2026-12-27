@@ -90,6 +90,27 @@ org.install_org_authority(mesh, "/etc/net/authority")
 err := net.InstallOrgAuthority(node, "/etc/net/authority")
 ```
 
+From then on the node has sessions with **current members of its own organization only**, so install the authority before you connect. Expelling a member closes its sessions and it cannot reconnect, even though it still has the mesh key. If you work with another organization, list it on both sides, or the two cannot connect:
+
+```rust
+mesh.set_session_membership(SessionMembership::Members { partners: vec![other_org] });
+```
+
+```typescript
+import { setSessionMembership } from '@net-mesh/sdk/org'
+
+setSessionMembership(mesh, { partners: [otherOrgId] })
+```
+
+```python
+org.set_session_membership(mesh, [other_org_id])
+```
+
+```go
+policy := net.SessionMembership{Partners: [][32]byte{otherOrgID}}
+err := net.SetSessionMembership(node, policy)
+```
+
 A provider serving a **granted** capability additionally installs the provider side of the grant, so it can seal announcements to that audience:
 
 ```rust

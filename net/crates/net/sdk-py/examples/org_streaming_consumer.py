@@ -151,6 +151,14 @@ def _live_pair(sc: _Scenario):
         org.install_org_authority(provider, sc.path(sc.provider["authority_dir"]))
         org.install_org_authority(caller, sc.path(sc.caller["authority_dir"]))
         if sc.kind == "granted":
+            # Two organizations: each side lists the other, or they cannot connect.
+            org.set_session_membership(
+                provider, [bytes.fromhex(sc.caller["org_id_hex"])]
+            )
+            org.set_session_membership(
+                caller, [bytes.fromhex(sc.provider["org_id_hex"])]
+            )
+        if sc.kind == "granted":
             with open(sc.path(sc.provider["grant_path"]), "rb") as f:
                 provider_grant = f.read()
             org.install_provider_grant_audience(

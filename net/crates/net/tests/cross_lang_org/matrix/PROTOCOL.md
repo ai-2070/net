@@ -57,8 +57,11 @@ else a driver wants to say goes to stderr.
    `127.0.0.1:0`, heartbeat 200 ms where the binding allows. Do NOT start it.
 2. Print `ID <node_id>` (the node's u64 id, decimal).
 3. Read one stdin line: `PROVIDER <addr> <public_key_hex> <node_id>`.
-4. `connect(addr, public_key, node_id)` (connect only; never `accept`), then
-   `start()`, then install `caller.authority_dir` as the org authority.
+4. Install `caller.authority_dir` as the org authority and list
+   `provider.org_id_hex` as a partner organization, then
+   `connect(addr, public_key, node_id)` (connect only; never `accept`), then
+   `start()`. The two belong to different organizations, so unless each side
+   lists the other they cannot connect.
 5. Bind org credentials from `membership_path`, `dispatcher_path`,
    `[grant_path]`, `[grant_secret_path]`.
 6. Call `granted_service` with the request for the shape. Discovery takes a
@@ -74,7 +77,8 @@ else a driver wants to say goes to stderr.
 
 1. Build the mesh node from `provider.seed_hex` and `psk_hex`, bound to
    `127.0.0.1:0`, heartbeat 200 ms where the binding allows.
-2. Install `provider.authority_dir` as the org authority.
+2. Install `provider.authority_dir` as the org authority and list
+   `caller.org_id_hex` as a partner organization.
 3. Start `accept(<caller-node-id>)` in the background.
 4. Print `READY <addr> <public_key_hex> <node_id>`: the bound address as
    `ip:port`, the Noise static public key as 64 lowercase hex, the u64 id.

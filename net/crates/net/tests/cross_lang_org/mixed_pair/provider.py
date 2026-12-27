@@ -130,6 +130,7 @@ def main() -> None:
 
     try:
         net.install_org_authority(mesh, path(provider["authority_dir"]))
+        net.set_session_membership(mesh, [bytes.fromhex(manifest["caller"]["org_id_hex"])])
         with open(path(provider["grant_path"]), "rb") as f:
             provider_grant = f.read()
         net.install_provider_grant_audience(

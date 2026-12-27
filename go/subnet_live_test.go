@@ -200,6 +200,8 @@ func TestLiveSubnetExportedCallFromAGeneratedScenario(t *testing.T) {
 			t.Fatalf("install org authority %s: %v", r.dir, err)
 		}
 	}
+	listPartner(t, provider, m.ForeignCaller.OrgIDHex)
+	listPartner(t, foreign, m.Provider.OrgIDHex)
 
 	// Gateway provisioning from the generated artifacts — wholesale.
 	creds, err := os.ReadFile(path(m.Provider.GatewayCredentialsPath))

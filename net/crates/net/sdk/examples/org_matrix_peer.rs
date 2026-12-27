@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::StreamExt;
 use net_sdk::identity::Identity;
+use net_sdk::mesh::SessionMembership;
+use net_sdk::org::types::OrgId;
 use net_sdk::org::{OrgAccess, OrgCaller, OrgCredentials, OrgSdkError};
 use net_sdk::{Mesh, MeshBuilder};
 
@@ -174,6 +176,15 @@ async fn main() {
     }
 }
 
+/// The two sides belong to different organizations, so each lists the other.
+fn partner(m: &serde_json::Value, role: &str) -> Result<SessionMembership, String> {
+    let id = hex_decode(field(m, role, "org_id_hex")).map_err(|()| "org id: not hex")?;
+    let id = id.try_into().map_err(|_| "org id: not 32 bytes")?;
+    Ok(SessionMembership::Members {
+        partners: vec![OrgId::from_bytes(id)],
+    })
+}
+
 async fn run_caller(args: &Args, m: &serde_json::Value) -> Result<String, String> {
     let mesh = build(m, "caller").await;
     line(&format!("ID {}", mesh.node_id()));
@@ -196,12 +207,13 @@ async fn run_caller(args: &Args, m: &serde_json::Value) -> Result<String, String
         .and_then(|b| b.try_into().ok())
         .ok_or("bad provider public key")?;
     let node_id: u64 = node_id.parse().map_err(|_| "bad provider node id")?;
+    mesh.install_org_authority(&args.manifest.join(field(m, "caller", "authority_dir")))
+        .map_err(|e| format!("install authority: {e}"))?;
+    mesh.set_session_membership(partner(m, "provider")?);
     mesh.connect(addr, &key, node_id)
         .await
         .map_err(|e| format!("connect: {e}"))?;
     mesh.start().map_err(|e| format!("start: {e}"))?;
-    mesh.install_org_authority(&args.manifest.join(field(m, "caller", "authority_dir")))
-        .map_err(|e| format!("install authority: {e}"))?;
     let read = |key: &str| {
         std::fs::read(args.manifest.join(field(m, "caller", key)))
             .map_err(|e| format!("read caller.{key}: {e}"))
@@ -284,6 +296,7 @@ async fn run_provider(args: &Args, m: &serde_json::Value) -> Result<String, Stri
     let mesh = build(m, "provider").await;
     mesh.install_org_authority(&args.manifest.join(field(m, "provider", "authority_dir")))
         .map_err(|e| format!("install authority: {e}"))?;
+    mesh.set_session_membership(partner(m, "caller")?);
     let caller_node_id = args.caller_node_id.ok_or("no caller node id")?;
     let node = mesh.node().clone();
     let accept = tokio::spawn(async move { node.accept(caller_node_id).await });

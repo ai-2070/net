@@ -16,11 +16,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
+use net_sdk::error::SdkError;
 use net_sdk::identity::{EntityId, Identity};
 use net_sdk::mesh::{Mesh, MeshBuilder, ProtectedCallLimits};
 use net_sdk::mesh_rpc::{RequestStreamTyped, ResponseSinkTyped, ServeHandle};
@@ -60,6 +61,8 @@ const MAX_REVOKED_AT_ONCE: usize = 1_000;
 const HEARTBEAT_MS: u64 = 15_000;
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 const JOIN_WITHIN: Duration = Duration::from_secs(30);
+/// Nodes that start, or connections that are made, at the same time.
+pub const AT_ONCE: usize = 32;
 const RETRY: Duration = Duration::from_millis(100);
 /// The generation of every first certificate. Revoking raises the floor above
 /// it, so an agent returns only with a new certificate.
@@ -175,7 +178,16 @@ impl Operator {
     async fn new() -> Result<Self, Error> {
         let keypair = OrgKeypair::generate();
         let backbone = rand::random();
-        let mesh = MeshBuilder::new("127.0.0.1:0", &backbone)?.build().await?;
+        // Hubs accept members only, so the operator's node is one as well.
+        let identity = Identity::generate();
+        let entity = identity.entity_id().clone();
+        let membership =
+            OrgMembershipCert::try_issue(&keypair, entity, GENERATION, MAX_ORG_GRANT_TTL_SECS)?;
+        let mesh = MeshBuilder::new("127.0.0.1:0", &backbone)?
+            .identity(identity)
+            .build()
+            .await?;
+        mesh.present_membership(membership)?;
         mesh.start()?;
         Ok(Self {
             audience: Arc::new(OwnerAudienceCredential::generate(keypair.org_id())),
@@ -227,8 +239,9 @@ impl Operator {
         Ok(Arc::new(adopted.await??))
     }
 
-    /// Expel members. Every hub ends their streams and refuses every call
-    /// they make from then on, whatever permissions they hold.
+    /// Expel members. Every hub ends their streams and their connections, and
+    /// accepts no new ones, whatever permissions they hold and even though
+    /// they still have the key of their cell's network.
     pub async fn expel(&self, members: &[EntityId]) -> Result<Receipt, Error> {
         let mut receipt = Receipt::default();
         for members in members.chunks(MAX_REVOKED_AT_ONCE) {
@@ -657,10 +670,38 @@ pub trait Harness: Send + 'static {
 /// Why an agent is no longer in the swarm.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Left {
-    /// Its hub refuses it.
+    /// Its hub refuses its calls, or to connect at all.
     Revoked,
     /// Its own credentials do not hold up, for example because they expired.
     Credentials(String),
+}
+
+/// Where a node can be reached.
+#[derive(Clone)]
+struct Door {
+    id: u64,
+    address: String,
+    key: [u8; 32],
+}
+
+impl Door {
+    fn of(mesh: &Mesh) -> Self {
+        Self {
+            id: mesh.node_id(),
+            address: mesh.local_addr().to_string(),
+            key: *mesh.public_key(),
+        }
+    }
+
+    /// Connect `from` to this node, unless it is.
+    async fn reach(&self, from: &Mesh) -> Result<(), SdkError> {
+        if from.node().peer_session_id(self.id).is_none() {
+            from.connect_via(&self.address, &self.key, self.id).await?;
+        }
+        // To this node only. Announcing capabilities would also do it, but
+        // the whole cell would have to check the signature.
+        Ok(from.node().prove_identity_to(self.id).await?)
+    }
 }
 
 pub struct Agent {
@@ -670,7 +711,7 @@ pub struct Agent {
     pub talk: OrgDispatcherGrant,
     pub deploy: OrgDispatcherGrant,
     mesh: Mesh,
-    hub: u64,
+    hub: Door,
     talks: OrgClient,
     deploys: OrgClient,
     seated: AtomicBool,
@@ -706,6 +747,10 @@ impl Agent {
         });
         let mut refusals = 0;
         loop {
+            // Does nothing while the hub still knows this connection.
+            if let Err(SdkError::SessionRefused(_)) = self.connect().await {
+                return Left::Revoked;
+            }
             let ended = self
                 .sit(room, &hears, &mut answered, &mut outbox, &mut refusals)
                 .await;
@@ -729,6 +774,11 @@ impl Agent {
         }
     }
 
+    /// Connect to the hub, unless it is connected.
+    pub async fn connect(&self) -> Result<(), SdkError> {
+        self.hub.reach(&self.mesh).await
+    }
+
     /// One stream, from its opening to its end.
     async fn sit(
         &self,
@@ -738,8 +788,6 @@ impl Agent {
         outbox: &mut mpsc::Receiver<Say>,
         refusals: &mut u32,
     ) -> Result<(), OrgSdkError> {
-        // Does nothing while the hub still knows this connection.
-        let _ = self.mesh.node().prove_identity_to(self.hub).await;
         let call = self.talks.call_duplex::<Up, Down>(TALK).await?;
         let (mut up, mut down) = call.into_split();
         up.send(&Up::Enter { room: room.into() }).await?;
@@ -782,6 +830,13 @@ impl Agent {
 // The swarm
 // ---------------------------------------------------------------------------
 
+/// An agent of this organization that has not joined yet.
+pub struct Admitted {
+    cell: u16,
+    pass: Pass,
+    authority: Arc<NodeAuthority>,
+}
+
 pub struct Swarm {
     pub operator: Operator,
     pub hubs: Vec<Hub>,
@@ -791,16 +846,25 @@ impl Swarm {
     /// `cells` hubs that can reach each other, and no agents yet.
     pub async fn new(cells: u16) -> Result<Self, Error> {
         let mut operator = Operator::new().await?;
-        let mut hubs: Vec<Hub> = Vec::new();
-        for cell in 0..cells {
-            let (hub, entity) = Hub::open(&operator, cell).await?;
-            let earlier = hubs.iter().map(|h| &h.backbone);
-            for other in earlier.chain([&operator.mesh]) {
-                attach(other, &hub.backbone).await?;
-            }
-            operator.hubs.push(entity);
-            hubs.push(hub);
-        }
+        let opened: Vec<_> = futures::stream::iter(0..cells)
+            .map(|cell| Hub::open(&operator, cell))
+            .buffered(AT_ONCE)
+            .try_collect()
+            .await?;
+        let (mut hubs, entities): (Vec<_>, Vec<_>) = opened.into_iter().unzip();
+        // Nearest neighbors first, so that no hub has to answer all of the
+        // others at once.
+        let backbone = |cell: usize| &hubs[cell].backbone;
+        let count = hubs.len();
+        let pairs = (1..count).flat_map(|apart| (apart..count).map(move |to| (to - apart, to)));
+        let between = pairs.map(|(from, to)| (backbone(from), backbone(to)));
+        let from_operator = (0..count).map(|to| (&operator.mesh, backbone(to)));
+        futures::stream::iter(between.chain(from_operator))
+            .map(|(from, to)| attach(from, to))
+            .buffer_unordered(AT_ONCE)
+            .try_collect::<()>()
+            .await?;
+        operator.hubs = entities;
         for hub in &mut hubs {
             let own = hub.state.cell;
             for cell in (0..cells).filter(|cell| *cell != own) {
@@ -810,11 +874,26 @@ impl Swarm {
         Ok(Self { operator, hubs })
     }
 
-    /// Admit an agent and connect it to its cell's hub.
-    pub async fn admit(&self, cell: u16) -> Result<Agent, Error> {
-        let hub = &self.hubs[usize::from(cell)];
-        let pass = self.operator.admit(hub.psk)?;
+    /// Admit an agent and set up its machine, which waits for the disk. It
+    /// is done once; the agent can join at any time after.
+    pub async fn admit(&self, cell: u16) -> Result<Admitted, Error> {
+        let pass = self.operator.admit(self.hubs[usize::from(cell)].psk)?;
         let authority = self.operator.adopt(&pass).await?;
+        Ok(Admitted {
+            cell,
+            pass,
+            authority,
+        })
+    }
+
+    /// Connect an agent to its cell's hub.
+    pub async fn join(&self, admitted: Admitted) -> Result<Agent, Error> {
+        let Admitted {
+            cell,
+            pass,
+            authority,
+        } = admitted;
+        let hub = &self.hubs[usize::from(cell)];
         let mesh = enter(&pass, &pass.psk, authority, None).await?;
         attach(&mesh, &hub.cell).await?;
         // One permission each, so that either can go without the other.
@@ -841,7 +920,7 @@ impl Swarm {
             deploys: client(&deploy)?,
             talk,
             deploy,
-            hub: hub.cell.node_id(),
+            hub: Door::of(&hub.cell),
             mesh,
             seated: AtomicBool::new(false),
             heard: AtomicU64::new(0),
@@ -856,24 +935,16 @@ impl Swarm {
 /// Connect `from` to `to`, and again whenever the connection is lost. A hub
 /// that many agents join at once can be slow to answer, so this keeps trying.
 async fn attach(from: &Mesh, to: &Mesh) -> Result<(), Error> {
-    let (address, id) = (to.local_addr().to_string(), to.node_id());
+    let to = Door::of(to);
     let deadline = Instant::now() + JOIN_WITHIN;
     loop {
-        let attached = async {
-            if from.node().peer_session_id(id).is_none() {
-                from.connect_via(&address, to.public_key(), id).await?;
-            }
-            // To this node only. Announcing capabilities would also do it, but
-            // the whole cell would have to check the signature.
-            from.node().prove_identity_to(id).await?;
-            Ok::<_, Error>(())
-        };
-        match attached.await {
+        match to.reach(from).await {
             Ok(()) => break,
-            Err(error) if Instant::now() > deadline => return Err(error),
+            Err(error @ SdkError::SessionRefused(_)) => return Err(error.into()),
+            Err(error) if Instant::now() > deadline => return Err(error.into()),
             Err(_) => tokio::time::sleep(RETRY).await,
         }
     }
-    from.keep_attached(id);
+    from.keep_attached(to.id);
     Ok(())
 }

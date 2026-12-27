@@ -42,6 +42,57 @@ They're separate on purpose: visibility key material is not membership, and
 must not ride certificate-renewal semantics. Types: `NodeAuthority`,
 `NodeAuthorityConfig`, `OrgKeypair`.
 
+## Who may connect
+
+The mesh key (PSK) is shared by everyone on a mesh and cannot be taken back
+from one of them. So a node that belongs to an organization has sessions with
+**current members of that organization only**, whichever side dials. This is on
+by default from the moment the authority is installed.
+
+Each side of a handshake shows its membership certificate, with a signature by
+the member over that handshake. The other side checks that the organization is
+its own, that the signature is the certificate's member's and that member is
+the node connecting, and that the certificate is signed, in its time and at or
+above the revocation floor. A refused dialer gets `SessionRefused` with the
+reason; the dial does not try again. A peer that is kept attached is dialed
+again every few seconds, so that a renewed certificate reconnects it.
+
+| To | Do |
+|---|---|
+| Work with another organization | List it on **both** sides: `SessionMembership::Members { partners }`, or `net-mesh up --partner-org` |
+| Connect a client no organization adopted | Show its certificate: `Mesh::present_membership` (`present_membership` in Python, `presentMembership` in TypeScript, `PresentMembership` in Go, `net_org_present_membership` in C), or `--membership` on the CLI |
+| Accept anyone who has the mesh key | `SessionMembership::Anyone`, or `net-mesh up --accept-non-members` |
+
+`net-mesh up --enroll` accepts non-members, because a joining device is not a
+member yet. The device accepts members only from the moment it has joined, so
+the enrolling node has to belong to the organization itself (`net-mesh node
+adopt`) before it creates an org invite.
+
+- **Expulsion ends the session.** When a floor is raised past a member's
+  certificate, or the certificate expires, open sessions with that member end
+  and it is told so. Its open calls end with a connection error, and
+  reconnecting is refused under the same identity and under any new one.
+  Renew certificates before they expire: a session lives no longer than the
+  certificate it was accepted on.
+- **Install the authority before connecting.** The rule applies to sessions
+  opened after it is set. Those already open stay.
+- **A node whose own membership ended** keeps accepting current members of that
+  organization only, also after a restart. They refuse it until it is a member
+  again. `org leave`, or `--accept-non-members`, opens it to everyone.
+- **A node with no organization** accepts anyone, but an organization's node
+  refuses it.
+
+What it does not cover:
+
+- **Relaying.** A refused node that has a session with some other node that
+  accepts it can still have packets relayed. The destination refuses it.
+- **Browsers.** On a node that serves browser bootstrap, WebRTC sessions are
+  exempt: a browser is enrolled over its session. Protected calls still check
+  its credentials. The exemption is the browser's own: a node that connects
+  through it shows a certificate like any other.
+
+`session_membership.rs` has the check, `handshake_payload.rs` the encoding.
+
 ## Admission
 
 Admission is **provider-local, per-service, bound at registration, and always
@@ -314,6 +365,7 @@ thing in every binding. CLI provisioning is `net org keygen` / `issue-cert` /
 
 | File | Purpose |
 |---|---|
+| `session_membership.rs` | Who may have a session with an organization's node |
 | `behavior/org.rs` | `OrgId`, `OrgKeypair`, `OrgMembershipCert`, revocation floors |
 | `behavior/org_authority.rs` | Node authority scaffold, the three provisioned files |
 | `behavior/org_admission.rs` | `OrgAdmission` modes and the ordered checks |

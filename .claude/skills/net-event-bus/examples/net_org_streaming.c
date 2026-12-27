@@ -112,6 +112,19 @@ static void join2(char* out, size_t cap, const char* dir, const char* rel) {
     if (snprintf(out, cap, "%s/%s", dir, rel) >= (int)cap) die("path too long", rel);
 }
 
+/* Let members of another organization connect to `node`. */
+static void list_partner(net_meshnode_t* node, const char* org_hex) {
+    uint8_t org[32];
+    char* err = NULL;
+    for (int i = 0; i < 32; i++) {
+        unsigned byte;
+        if (sscanf(org_hex + 2 * i, "%2x", &byte) != 1) die("organization id", org_hex);
+        org[i] = (uint8_t)byte;
+    }
+    if (net_org_set_session_membership(net_mesh_arc_clone(node), org, sizeof org, 0, &err) != 0)
+        die("list the partner organization", err);
+}
+
 static void sleep_ms(int ms) {
 #ifdef _WIN32
     Sleep((unsigned long)ms);
@@ -230,6 +243,7 @@ int main(void) {
     /* 2. Pull the manifest's bytes-and-PATHS (role blocks: `provider` then
      *    `caller` — the generator's field order). */
     char psk_hex[128], service[128];
+    char prov_org[128], call_org[128];
     char prov_seed[128], prov_auth[512], prov_grant[512], prov_secret[512];
     char call_seed[128], call_auth[512], call_mem[512], call_disp[512], call_grant[512], call_secret[512];
     json_str(psk_hex, sizeof psk_hex, manifest, manifest, "psk_hex", NULL);
@@ -238,6 +252,8 @@ int main(void) {
     const char* c0 = strstr(manifest, "\"caller\"");
     if (!p0 || !c0) die("manifest role blocks missing", NULL);
     json_str(prov_seed, sizeof prov_seed, manifest, p0, "seed_hex", c0);
+    json_str(prov_org, sizeof prov_org, manifest, p0, "org_id_hex", c0);
+    json_str(call_org, sizeof call_org, manifest, c0, "org_id_hex", NULL);
     json_str(prov_auth, sizeof prov_auth, manifest, p0, "authority_dir", c0);
     json_str(prov_grant, sizeof prov_grant, manifest, p0, "grant_path", c0);
     json_str(prov_secret, sizeof prov_secret, manifest, p0, "grant_secret_path", c0);
@@ -291,6 +307,9 @@ int main(void) {
     if (net_org_install_authority(net_mesh_arc_clone(caller),
                                   call_auth_full, strlen(call_auth_full), &err) != 0)
         die("install caller authority", err);
+    /* Two organizations: each side lists the other, or they cannot connect. */
+    list_partner(provider, call_org);
+    list_partner(caller, prov_org);
     {
         size_t grant_len = 0;
         char* grant = read_file(prov_grant_full, &grant_len);

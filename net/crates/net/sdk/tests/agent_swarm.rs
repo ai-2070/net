@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use futures::FutureExt;
+use net_sdk::error::SdkError;
 use net_sdk::identity::Identity;
 use net_sdk::org::types::{CoarseAdmissionReason, DispatcherScope, OrgDispatcherGrant, OrgKeypair};
 use net_sdk::org::OrgSdkError;
@@ -52,7 +53,8 @@ struct Member {
 
 impl Member {
     async fn join(swarm: &Swarm, cell: u16) -> Self {
-        let agent = Arc::new(swarm.admit(cell).await.expect("admit"));
+        let admitted = swarm.admit(cell).await.expect("admit");
+        let agent = Arc::new(swarm.join(admitted).await.expect("join"));
         let (says, outbox) = mpsc::channel(16);
         let (ear, hears) = mpsc::unbounded_channel();
         let me = agent.clone();
@@ -147,14 +149,12 @@ async fn an_expelled_agent_is_cut_off_and_the_rest_stay() {
     let (ear, _hears) = mpsc::unbounded_channel();
     let again = tokio::time::timeout(PATIENCE, gone.run(ROOM, Ear(ear), outbox)).await;
     assert_eq!(again.expect("in time"), Left::Revoked);
-    let deployed = gone.deploy("v1").await;
+    let connected = gone.connect().await;
     assert!(
-        matches!(
-            deployed,
-            Err(OrgSdkError::AdmissionDenied(CoarseAdmissionReason::Denied))
-        ),
-        "{deployed:?}"
+        matches!(connected, Err(SdkError::SessionRefused(_))),
+        "{connected:?}"
     );
+    gone.deploy("v1").await.expect_err("out of reach");
     assert!(swarm.hubs[1].deploys().is_empty());
 
     // Messages for it end at the hub, and the others still talk.

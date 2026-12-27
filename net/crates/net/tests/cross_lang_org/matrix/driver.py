@@ -183,10 +183,11 @@ def run_caller(args) -> int:
         p_addr, p_pub, p_node = fields[1], fields[2], int(fields[3])
         _diag(role, f"provider at {p_addr} node {p_node}")
 
-        # 4. connect (never accept), start, install the authority.
+        # 4. Install the authority, connect (never accept), start.
+        net.install_org_authority(mesh, path(me["authority_dir"]))
+        net.set_session_membership(mesh, [bytes.fromhex(manifest["provider"]["org_id_hex"])])
         mesh.connect(p_addr, p_pub, p_node)
         mesh.start()
-        net.install_org_authority(mesh, path(me["authority_dir"]))
 
         # 5. Bind the credentials.
         credentials = net.OrgCredentials(
@@ -341,8 +342,9 @@ def run_provider(args) -> int:
     handle = None
     code = 1
     try:
-        # 2. Org authority.
+        # 2. Org authority, and the caller's organization as a partner.
         net.install_org_authority(mesh, path(me["authority_dir"]))
+        net.set_session_membership(mesh, [bytes.fromhex(manifest["caller"]["org_id_hex"])])
 
         # 3. accept(<caller>) in the background.
         accept_errors: list = []

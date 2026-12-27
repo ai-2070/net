@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
+use net::error::AdapterError;
 use net_sdk::bootstrap_credential::{Psk, TrustDomainId};
 use net_sdk::enrollment::bundle::{MembershipIssuer, MeshContact};
 use net_sdk::enrollment::invite::{
@@ -399,6 +400,7 @@ impl EnrollOwner {
             domain_name: self.plan.domain_name,
             bundles,
             org: self.org,
+            node: mesh.node().clone(),
         });
         Ok(RunningEnrollment {
             service,
@@ -846,9 +848,35 @@ pub(crate) struct EnrollContext {
     domain_name: String,
     bundles: Arc<NodeBundles>,
     org: Arc<OrgBook>,
+    node: Arc<net::adapter::net::MeshNode>,
 }
 
 impl EnrollContext {
+    /// A device that joins `org` accepts members of it only, and this node is
+    /// its contact. So this node has to be one.
+    fn require_member_of(
+        &self,
+        org: &net::adapter::net::behavior::org::OrgId,
+    ) -> Result<(), String> {
+        let own = self.node.node_authority().map(|a| a.owner_org());
+        if own == Some(*org) {
+            return Ok(());
+        }
+        let entity = hex::encode(self.node.entity_id().as_bytes());
+        let standing = match own {
+            Some(own) => format!("belongs to org {}", hex::encode(own.0)),
+            None => "is not a member of any org".to_string(),
+        };
+        Err(format!(
+            "this node {standing}, and a device that joins org {} connects to its members only: \
+             it would lose this node. Make this node a member first: `net-mesh org issue-cert \
+             --org-key <ORG ROOT> --member {entity} --out <CERT>`, then `net-mesh node adopt \
+             --cert <CERT> --entity {entity} --authority-dir <STATE DIR>/authority`, and start \
+             `up` again",
+            hex::encode(org.0),
+        ))
+    }
+
     /// Handle one `invite_*` control request. Blocking (ledger I/O).
     pub(crate) fn handle(&self, op: &str, request: &Value) -> Value {
         let result = match op {
@@ -907,6 +935,9 @@ impl EnrollContext {
             }),
             None => None,
         };
+        if let Some(offer) = &org {
+            self.require_member_of(&offer.org)?;
+        }
         let standalone_relations = usize::from(org.is_some())
             + usize::from(request["subnet"].is_string())
             + usize::from(request["channel"].is_string());
@@ -1806,6 +1837,10 @@ pub(crate) async fn attach_contact(
             .await;
             match attempt {
                 Ok(Ok(_)) => return Ok("direct"),
+                // The contact itself answered, and says the same over the relay.
+                Ok(Err(e @ AdapterError::SessionRefused(_))) => {
+                    return Err(format!("direct {addr}: {e}"))
+                }
                 Ok(Err(e)) => direct_failure = Some(format!("direct {addr}: {e}")),
                 Err(_) => {
                     direct_failure = Some(format!("direct {addr}: timed out"));
@@ -2255,5 +2290,44 @@ mod tests {
             2,
             "staging residue left behind"
         );
+    }
+
+    /// A refusal is the contact's answer, so that waiting out the budget would
+    /// only delay the message.
+    #[tokio::test]
+    async fn a_refused_attach_does_not_wait_out_its_budget() {
+        use net_sdk::org::types::{NodeAuthority, OrgKeypair, OrgMembershipCert};
+        const KEY: [u8; 32] = [0x5B; 32];
+        let build = |identity: Identity| async {
+            let builder = net_sdk::MeshBuilder::new("127.0.0.1:0", &KEY).unwrap();
+            builder.identity(identity).build().await.unwrap()
+        };
+        let owner = Identity::generate();
+        let entity = owner.entity_id().clone();
+        let dir = tempfile::tempdir().unwrap();
+        let authority = dir.path().join("authority");
+        let org = OrgKeypair::generate();
+        let cert = OrgMembershipCert::try_issue(&org, entity.clone(), 1, 3_600).unwrap();
+        NodeAuthority::adopt(&authority, cert, &entity, 0, None).unwrap();
+        let member = build(owner).await;
+        member.install_org_authority(&authority).unwrap();
+        member.start().unwrap();
+        let stranger = build(Identity::generate()).await;
+        stranger.start().unwrap();
+
+        let contact = MeshContact {
+            addr: Some(member.local_addr()),
+            noise_pubkey: *member.public_key(),
+            node_id: member.node_id(),
+            relay: None,
+        };
+        let started = std::time::Instant::now();
+        let refused = attach_contact(stranger.node(), &contact, Duration::from_secs(20)).await;
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.contains("no organization membership was shown"),
+            "{refused}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10), "{refused}");
     }
 }

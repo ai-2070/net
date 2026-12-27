@@ -397,6 +397,8 @@ func setupGrantedLive(t *testing.T) *livePair {
 	if err := InstallOrgAuthority(caller, path(m.Caller.AuthorityDir)); err != nil {
 		t.Fatalf("install caller authority: %v", err)
 	}
+	listPartner(t, provider, m.Caller.OrgIDHex)
+	listPartner(t, caller, m.Provider.OrgIDHex)
 
 	membership, err := os.ReadFile(path(m.Caller.MembershipPath))
 	if err != nil {
@@ -808,5 +810,18 @@ func TestNewOrgCredentialsRejectsNulInAudienceSecretPath(t *testing.T) {
 	})
 	if !errors.Is(err, ErrOrgCredentials) {
 		t.Fatalf("want ErrOrgCredentials for a NUL path, got %v", err)
+	}
+}
+
+// listPartner lets members of another organization connect.
+func listPartner(t *testing.T, node *MeshNode, orgHex string) {
+	t.Helper()
+	raw, err := hex.DecodeString(orgHex)
+	if err != nil || len(raw) != 32 {
+		t.Fatalf("organization id %q: %v", orgHex, err)
+	}
+	policy := SessionMembership{Partners: [][32]byte{[32]byte(raw)}}
+	if err := SetSessionMembership(node, policy); err != nil {
+		t.Fatalf("list partner: %v", err)
 	}
 }

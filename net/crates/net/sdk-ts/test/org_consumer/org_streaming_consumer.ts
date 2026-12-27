@@ -42,6 +42,7 @@ import {
   classifyOrgError,
   installOrgAuthority,
   installProviderGrantAudience,
+  setSessionMembership,
   serveOrg,
   serveOrgClientStream,
   serveOrgDuplex,
@@ -342,6 +343,9 @@ async function withGranted(
   try {
     installOrgAuthority(provider, join(dir, manifest.provider.authority_dir));
     installOrgAuthority(caller, join(dir, manifest.caller.authority_dir));
+    // Two organizations: each side lists the other, or they cannot connect.
+    setSessionMembership(provider, { partners: [Buffer.from(manifest.caller.org_id_hex, 'hex')] });
+    setSessionMembership(caller, { partners: [Buffer.from(manifest.provider.org_id_hex, 'hex')] });
     await handshake(caller, provider);
     await provider.start();
     await caller.start();
