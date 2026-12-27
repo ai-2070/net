@@ -40,8 +40,9 @@ use crate::adapter::net::{current_timestamp_micros, MeshNode};
 
 use super::active::{commit_reserved, vote_round, ActiveCommitOutcome, Proposal, Round};
 use super::claim::{
-    fresh_start_generation, release_acquisition, renew_active_island, reserve_announcement,
-    reserve_island_signed, ClaimError, ClaimOutcome, Claimant, ACTIVE_RENEW_INTERVAL,
+    epoch_limit, fresh_start_generation, release_acquisition, renew_active_island,
+    reserve_announcement, reserve_island_signed, ClaimError, ClaimOutcome, Claimant,
+    ACTIVE_RENEW_INTERVAL, GENERATION_BLOCK,
 };
 use super::quorum::{Ballot, Epoch, ReplicaSet, ACTIVE_LEASE};
 use super::MatchCriteria;
@@ -54,6 +55,30 @@ const _: () = assert!(EXCLUSIVE_HOLD.as_secs() + 10 <= ACTIVE_LEASE.as_secs());
 
 /// The pause before a renewal round without a majority is repeated.
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
+
+/// How many rounds in a row a voter that refuses is asked soon again, before
+/// the next regular renewal.
+const ASK_AGAIN: u32 = 10;
+
+/// How far ahead of the others a holder goes on after a voter refused, in
+/// terms: a second of the clock that they take theirs from.
+const LEAD: Epoch = 1_000_000 * GENERATION_BLOCK;
+
+/// How far a holder stays below the highest term that voters accept. The
+/// voters measure that by their own clocks, which may be behind by this much.
+const TERM_MARGIN: Epoch = 60 * 60 * 1_000_000 * GENERATION_BLOCK;
+
+/// The term to ask at after a voter refused `term` and reported `highest`:
+/// above both and above the clock, as others take their terms from the clock
+/// or go one above the highest they know. `None`: keep `term`. Above the limit
+/// all voters would refuse, also those that hold the claim, and anyone can
+/// bring a restarted voter close to it.
+fn raised_term(term: Epoch, highest: Epoch, now_us: u64) -> Option<Epoch> {
+    let clock = now_us.saturating_mul(GENERATION_BLOCK);
+    let raised = term.max(highest).max(clock).saturating_add(LEAD);
+    let limit = epoch_limit(now_us).saturating_sub(TERM_MARGIN);
+    (raised <= limit).then_some(raised)
+}
 
 /// How far ahead the deadline of the signed reservation is that a proposal
 /// carries. It is signed anew for every round, so it has to cover one trip
@@ -130,6 +155,9 @@ pub enum LossReason {
     Refused,
     /// The node was shut down.
     Shutdown,
+    /// The claim was released or dropped. Only a [`ClaimWatch`] that
+    /// outlives its claim reports this.
+    Released,
 }
 
 impl std::fmt::Display for ClaimLost {
@@ -138,6 +166,7 @@ impl std::fmt::Display for ClaimLost {
             LossReason::NoMajority => "no majority of its voters answered in time",
             LossReason::Refused => "a majority of its voters refused to renew it",
             LossReason::Shutdown => "the node was shut down",
+            LossReason::Released => "it was released",
         };
         write!(
             f,
@@ -184,49 +213,36 @@ enum Hold {
 #[must_use = "dropping an ExclusiveIsland releases the island"]
 #[derive(Debug)]
 pub struct ExclusiveIsland {
-    island: IslandId,
     token: u64,
-    state: watch::Receiver<Hold>,
+    watch: ClaimWatch,
     /// Dropping it ends the renewing task, which releases the island.
     stop: oneshot::Sender<()>,
     released: oneshot::Receiver<Result<(), ClaimLost>>,
 }
 
-impl ExclusiveIsland {
-    /// The island held.
-    pub fn island(&self) -> IslandId {
-        self.island
-    }
+/// Watches an [`ExclusiveIsland`] from elsewhere, for instance from a thread
+/// that does blocking work. It does not hold the claim.
+#[derive(Debug, Clone)]
+pub struct ClaimWatch {
+    island: IslandId,
+    state: watch::Receiver<Hold>,
+}
 
-    /// A number that is higher for every later holder of the island, on
-    /// whatever node, and stays the same for this claim.
-    ///
-    /// The voters see to that while they run. A voter that restarts
-    /// forgets, and then the wall clocks of the claimants do, which have to
-    /// agree within 30 s.
-    pub fn fencing_token(&self) -> u64 {
-        self.token
-    }
-
-    /// Whether the island is still held, as of now. Needs no runtime: for
-    /// blocking work, between its steps.
+impl ClaimWatch {
+    /// See [`ExclusiveIsland::check`]. A released claim is lost as well.
     pub fn check(&self) -> Result<(), ClaimLost> {
         let reason = match *self.state.borrow() {
             Hold::Until(until) if Instant::now() < until => return Ok(()),
             Hold::Until(_) => LossReason::NoMajority,
             Hold::Lost(reason) => reason,
         };
-        Err(self.lost_to(reason))
-    }
-
-    fn lost_to(&self, reason: LossReason) -> ClaimLost {
-        ClaimLost {
+        Err(ClaimLost {
             island: self.island,
             reason,
-        }
+        })
     }
 
-    /// Wait until the claim is lost.
+    /// Wait until the claim is lost or released.
     pub async fn lost(&self) -> ClaimLost {
         let mut state = self.state.clone();
         loop {
@@ -243,6 +259,40 @@ impl ExclusiveIsland {
                 () = tokio::time::sleep_until(until) => {}
             }
         }
+    }
+}
+
+impl ExclusiveIsland {
+    /// The island held.
+    pub fn island(&self) -> IslandId {
+        self.watch.island
+    }
+
+    /// A [`check`](Self::check) and [`lost`](Self::lost) for other threads and
+    /// tasks. It does not keep the claim.
+    pub fn watch(&self) -> ClaimWatch {
+        self.watch.clone()
+    }
+
+    /// A number that is higher for every later holder of the island, on
+    /// whatever node, and stays the same for this claim.
+    ///
+    /// The voters see to that while they run. A voter that restarts
+    /// forgets, and then the wall clocks of the claimants do, which have to
+    /// agree within 20 s.
+    pub fn fencing_token(&self) -> u64 {
+        self.token
+    }
+
+    /// Whether the island is still held, as of now. Needs no runtime: for
+    /// blocking work, between its steps.
+    pub fn check(&self) -> Result<(), ClaimLost> {
+        self.watch.check()
+    }
+
+    /// Wait until the claim is lost.
+    pub async fn lost(&self) -> ClaimLost {
+        self.watch.lost().await
     }
 
     /// Run `job` while the island is held.
@@ -279,12 +329,8 @@ impl ExclusiveIsland {
     ///
     /// `Err` says that the claim had been lost before.
     pub async fn release(self) -> Result<(), ClaimLost> {
-        let Self {
-            island,
-            stop,
-            released,
-            ..
-        } = self;
+        let island = self.island();
+        let Self { stop, released, .. } = self;
         drop(stop);
         released.await.unwrap_or(Err(ClaimLost {
             island,
@@ -315,9 +361,11 @@ pub(crate) async fn claim(
         let (stop, stopped) = oneshot::channel();
         let (done, released) = oneshot::channel();
         let guard = ExclusiveIsland {
-            island: holding.ballot.island,
-            token: holding.ballot.epoch,
-            state,
+            token: holding.ballot.acquisition,
+            watch: ClaimWatch {
+                island: holding.ballot.island,
+                state,
+            },
             stop,
             released,
         };
@@ -522,6 +570,8 @@ impl Holding {
             if !guard_gone {
                 let _ = stopped.await;
             }
+        } else {
+            tell.send_replace(Hold::Lost(LossReason::Released));
         }
         self.release().await;
         lost.map_or(Ok(()), |reason| {
@@ -537,10 +587,23 @@ impl Holding {
         let mut next = self.committed + ACTIVE_RENEW_INTERVAL;
         // When the last vote that each voter gave was asked for.
         let mut asked: HashMap<NodeId, Instant> = HashMap::new();
+        let mut asked_again = 0;
+        // The highest term that a voter reported when it refused last time.
+        let mut reported = None;
         loop {
             tokio::time::sleep_until(next.min(until)).await;
             if self.slot.node.is_shutdown() {
                 return LossReason::Shutdown;
+            }
+            // A voter that has restarted forgot this claim, and may ack others
+            // that ask before this one does. They get no majority, but leave
+            // the voter's term above ours, and it would refuse us for good. So
+            // the claim goes on at a higher term, which is the same proposal
+            // to the voters that hold it.
+            if let Some(term) = reported.and_then(|highest| {
+                raised_term(self.ballot.epoch, highest, current_timestamp_micros())
+            }) {
+                self.ballot.epoch = term;
             }
             let started = Instant::now();
             // Late answers do not count, as `check` has said that the island
@@ -549,7 +612,12 @@ impl Holding {
             if Instant::now() >= until {
                 return LossReason::NoMajority;
             }
-            let Ok(Round { acked, refused, .. }) = round else {
+            let Ok(Round {
+                acked,
+                refused,
+                highest,
+            }) = round
+            else {
                 return LossReason::NoMajority;
             };
             if refused > self.voters.len() - self.voters.quorum_threshold() {
@@ -564,8 +632,15 @@ impl Holding {
                 until = until.max(oldest + EXCLUSIVE_HOLD);
                 tell.send_replace(Hold::Until(until));
             }
-            next = if majority {
+            if majority {
                 self.refresh_entry();
+            }
+            reported = (refused > 0).then_some(highest);
+            // The voter may hold another's ballot right now, for the moment
+            // until that is withdrawn. Ask again soon, but not for ever: it can
+            // have a lasting reason, such as a reservation it knows of.
+            asked_again = if refused == 0 { 0 } else { asked_again + 1 };
+            next = if majority && asked_again % ASK_AGAIN == 0 {
                 started + ACTIVE_RENEW_INTERVAL
             } else {
                 Instant::now() + RETRY_PAUSE
@@ -658,9 +733,8 @@ mod tests {
     fn guard(hold: Hold) -> (ExclusiveIsland, watch::Sender<Hold>) {
         let (tell, state) = watch::channel(hold);
         let guard = ExclusiveIsland {
-            island: 7,
             token: 1,
-            state,
+            watch: ClaimWatch { island: 7, state },
             stop: oneshot::channel().0,
             released: oneshot::channel().1,
         };
@@ -669,6 +743,30 @@ mod tests {
 
     fn lost(reason: LossReason) -> ClaimLost {
         ClaimLost { island: 7, reason }
+    }
+
+    /// A rival that goes one above the holder every time cannot lead it to a
+    /// term that a voter refuses, not even one whose clock is an hour behind.
+    #[test]
+    fn a_rival_cannot_walk_a_holder_to_the_limit() {
+        const HOUR_US: u64 = 60 * 60 * 1_000_000;
+        let pause = RETRY_PAUSE.as_micros() as u64;
+        let mut now = 1_800_000_000_000_000;
+        let mut term = now * GENERATION_BLOCK;
+        let (mut raised, mut kept) = (0, 0);
+        for _ in 0..3 * 24 * HOUR_US / pause {
+            now += pause;
+            match raised_term(term, term + 1, now) {
+                Some(higher) => {
+                    assert!(higher > term + 1);
+                    term = higher;
+                    raised += 1;
+                }
+                None => kept += 1,
+            }
+            assert!(term <= epoch_limit(now - HOUR_US));
+        }
+        assert!(raised > 0 && kept > 0, "{raised} {kept}");
     }
 
     /// The hold ends by the clock, whether or not the renewing task runs.

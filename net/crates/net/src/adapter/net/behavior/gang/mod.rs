@@ -75,7 +75,9 @@ pub use claim::{
     ClaimOutcome, Claimant,
 };
 pub use contention::claim_first_available;
-pub use exclusive::{ClaimLost, ExclusiveClaimError, ExclusiveIsland, LossReason, EXCLUSIVE_HOLD};
+pub use exclusive::{
+    ClaimLost, ClaimWatch, ExclusiveClaimError, ExclusiveIsland, LossReason, EXCLUSIVE_HOLD,
+};
 pub use filter::{
     candidate_hosts, candidate_hosts_for, numeric_filter, select_islands, select_with_affinity,
     NumericFilter, SelectionPolicy,

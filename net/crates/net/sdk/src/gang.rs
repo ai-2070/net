@@ -69,8 +69,8 @@
 #![cfg_attr(not(feature = "cortex"), allow(rustdoc::broken_intra_doc_links))]
 
 pub use ::net::adapter::net::behavior::gang::{
-    ClaimError, ClaimLost, ClaimOutcome, ExclusiveClaimError, ExclusiveIsland, LossReason,
-    MatchCriteria, NumericFilter, SelectionPolicy, EXCLUSIVE_HOLD,
+    ClaimError, ClaimLost, ClaimOutcome, ClaimWatch, ExclusiveClaimError, ExclusiveIsland,
+    LossReason, MatchCriteria, NumericFilter, SelectionPolicy, EXCLUSIVE_HOLD,
 };
 
 pub use ::net::adapter::net::behavior::fold::{

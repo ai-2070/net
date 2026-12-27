@@ -8,6 +8,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use net::adapter::net::behavior::gang::{
+    reserve_announcement, Ballot, Proposal, QuorumTransport, Vote,
+};
 use net::adapter::Adapter;
 use net_sdk::capabilities::CapabilitySet;
 use net_sdk::gang::{
@@ -29,16 +32,47 @@ fn identity(n: u8) -> Identity {
 }
 
 async fn node(n: u8, voters: &[u8]) -> Arc<Mesh> {
-    let mesh = MeshBuilder::new("127.0.0.1:0", &PSK)
+    let mesh = fresh_node("127.0.0.1:0", n, voters).await.unwrap();
+    // A voter that has just started abstains for 30 s.
+    mesh.inner().gang_replica().end_abstention();
+    mesh
+}
+
+async fn fresh_node(bind: &str, n: u8, voters: &[u8]) -> net_sdk::error::Result<Arc<Mesh>> {
+    MeshBuilder::new(bind, &PSK)
         .unwrap()
         .identity(identity(n))
+        // A peer that restarts is let back in after three heartbeats.
+        .heartbeat_ms(500)
         .island_voters(voters.iter().map(|&v| identity(v).node_id()))
         .build()
         .await
-        .unwrap();
-    // A voter that has just started abstains for 30 s.
-    mesh.inner().gang_replica().end_abstention();
-    Arc::new(mesh)
+        .map(Arc::new)
+}
+
+/// Stop node `n` and start it again at the same address, as after a crash:
+/// it has forgotten everything but its identity. `peers` get it back.
+async fn restart(old: Arc<Mesh>, n: u8, voters: &[u8], peers: &[&Mesh]) -> Arc<Mesh> {
+    let bind = old.inner().local_addr().to_string();
+    old.inner().shutdown().await.expect("shut down");
+    drop(old);
+    // The port is free once the last task of the old node has ended.
+    let deadline = Instant::now() + SOON;
+    let new = loop {
+        match fresh_node(&bind, n, voters).await {
+            Ok(new) => break new,
+            Err(e) => assert!(Instant::now() < deadline, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    new.start().expect("start");
+    for peer in peers {
+        let addr = peer.inner().local_addr().to_string();
+        new.ensure_attached_via(&addr, peer.inner().public_key(), peer.node_id())
+            .await
+            .expect("connected again");
+    }
+    new
 }
 
 async fn connect(a: &Mesh, b: &Mesh) {
@@ -74,8 +108,21 @@ async fn cluster(nodes: &[&Arc<Mesh>], hubs: usize) {
     for node in nodes {
         node.start().expect("start");
     }
-    // Republished, as a host does: a record lives for 30 s.
-    let host = Arc::downgrade(nodes[0]);
+    host_island(nodes[0]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while nodes
+        .iter()
+        .any(|n| n.match_islands(&criteria()).is_empty())
+    {
+        assert!(Instant::now() < deadline, "everybody sees the island");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Publish the island, again and again, as a host does: a record lives for
+/// 30 s.
+fn host_island(host: &Arc<Mesh>) {
+    let host = Arc::downgrade(host);
     tokio::spawn(async move {
         while let Some(host) = host.upgrade() {
             let gpu = CapabilitySet::new().add_tag("gpu:h100");
@@ -94,14 +141,6 @@ async fn cluster(nodes: &[&Arc<Mesh>], hubs: usize) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while nodes
-        .iter()
-        .any(|n| n.match_islands(&criteria()).is_empty())
-    {
-        assert!(Instant::now() < deadline, "everybody sees the island");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 async fn claim(mesh: &Mesh) -> Option<ExclusiveIsland> {
@@ -178,7 +217,11 @@ async fn an_island_given_back_is_free_at_once() {
     let held = claim(&a).await.expect("free");
     assert_eq!(held.run(async { 7 }).await, Ok(7));
     held.check().expect("still held after a job");
+    let watch = held.watch();
+    watch.check().expect("held");
     held.release().await.expect("held until now");
+    assert_eq!(watch.check().unwrap_err().reason, LossReason::Released);
+    assert_eq!(watch.lost().await.reason, LossReason::Released);
     // This node may also make an ordinary reservation next.
     let until = u64::MAX;
     assert_eq!(
@@ -372,4 +415,151 @@ async fn one_node_holds_an_island_once() {
     );
     held.release().await.unwrap();
     assert!(claim(&h).await.is_some());
+}
+
+/// One voter of three restarts while the island is held, and another node
+/// keeps trying to get it. The claim goes on, the restarted voter takes part
+/// in it again, and then the claim survives the loss of another voter. The
+/// other node never wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_voter_takes_part_again() {
+    let voters = &[1, 2, 3];
+    let (h, v) = (node(1, voters).await, node(2, voters).await);
+    let w = node(3, voters).await;
+    let (a, b) = (node(4, voters).await, node(5, voters).await);
+    cluster(&[&h, &v, &w, &a, &b], 3).await;
+    let held = claim(&a).await.expect("free");
+
+    let rival = {
+        let b = b.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Ok(Some(_)) = b.claim_island_exclusive(&criteria()).await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let restarts = async {
+        let w = restart(w, 3, voters, &[&a, &b]).await;
+        let votes = || w.inner().gang_replica().highest_witnessed(ISLAND);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(votes(), 0, "it abstains");
+        w.inner().gang_replica().end_abstention();
+        // Until a renewal has reached it.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+
+        v.inner().shutdown().await.unwrap();
+        // Longer than the hold that the lost voter had a part in.
+        tokio::time::sleep(EXCLUSIVE_HOLD + SLACK).await;
+        w
+    };
+    let _w = held.run(restarts).await.expect("held throughout");
+    assert!(!rival.is_finished(), "nobody else ever wins");
+    held.release().await.expect("held throughout");
+    tokio::time::timeout(SOON, rival)
+        .await
+        .expect("free again")
+        .unwrap();
+}
+
+/// The host is the only voter and restarts. The claim ends, and nobody has
+/// the island until the host has abstained for the real 30 s, which is
+/// longer than any lease it can have forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_host_votes_for_nobody_for_30_s() {
+    let (h, a, b) = (node(1, &[]).await, node(2, &[]).await, node(3, &[]).await);
+    cluster(&[&h, &a, &b], 1).await;
+    let held = claim(&a).await.expect("free");
+    let started = Instant::now();
+    let (ended, taken) = tokio::join!(
+        async {
+            let lost = held.lost().await;
+            assert_eq!(lost.reason, LossReason::NoMajority);
+            started.elapsed()
+        },
+        async {
+            let h = restart(h, 1, &[], &[&a, &b]).await;
+            host_island(&h);
+            let next = claim_within(&b, Duration::from_secs(60)).await;
+            assert!(next.fencing_token() > held.fencing_token());
+            (started.elapsed(), h)
+        }
+    );
+    assert!(ended <= EXCLUSIVE_HOLD + SLACK, "ended after {ended:?}");
+    assert!(
+        taken.0 >= Duration::from_secs(30),
+        "taken after {:?}",
+        taken.0
+    );
+}
+
+/// Nobody can end a claim through a voter that has restarted. Voters refuse a
+/// term more than a day ahead of their clock. A peer keeps a restarted voter
+/// just below that, so that a holder which went above what the voter reports
+/// would be refused by all of them. The other two carry the claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_term_near_the_limit_does_not_end_a_claim() {
+    let voters = &[1, 2, 3];
+    let (h, v) = (node(1, voters).await, node(2, voters).await);
+    let w = node(3, voters).await;
+    let (a, b) = (node(4, voters).await, node(5, voters).await);
+    cluster(&[&h, &v, &w, &a, &b], 3).await;
+    let held = claim(&a).await.expect("free");
+    let w = restart(w, 3, voters, &[&a, &b]).await;
+    w.inner().gang_replica().end_abstention();
+
+    let terms_at = |ahead: Duration| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        (now + ahead).as_micros() as u64 * 1024
+    };
+    let day = Duration::from_secs(24 * 60 * 60);
+    let attack = async {
+        let peer = b.inner();
+        let mut acked = 0;
+        loop {
+            let epoch = terms_at(day - Duration::from_millis(20));
+            let ballot = Ballot {
+                island: ISLAND,
+                epoch,
+                holder: peer.node_id(),
+                acquisition: epoch,
+            };
+            let until = terms_at(Duration::from_secs(60)) / 1024;
+            let proposal = Proposal {
+                ballot,
+                authority: reserve_announcement(
+                    peer.entity_keypair(),
+                    peer.node_id(),
+                    epoch - 1,
+                    ISLAND,
+                    until,
+                )
+                .unwrap(),
+                proposer: peer.entity_keypair().entity_id().clone(),
+            };
+            let votes = peer
+                .solicit(&[w.node_id()], &proposal, peer.reservation_fold())
+                .await;
+            acked += votes.iter().filter(|(_, vote)| *vote == Vote::Ack).count();
+            peer.withdraw(&[w.node_id()], &ballot);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if acked > 100 && held.check().is_err() {
+                return;
+            }
+        }
+    };
+    // Over two renewals, and past the end of the first hold.
+    let attacked = tokio::time::timeout(EXCLUSIVE_HOLD + SLACK, held.run(attack)).await;
+    assert!(attacked.is_err(), "the claim ended: {attacked:?}");
+    held.check().expect("two of three carry it");
+    let reported = w.inner().gang_replica().highest_witnessed(ISLAND);
+    assert!(
+        reported > terms_at(day - 2 * SLACK),
+        "the attack took place"
+    );
+    held.release().await.expect("held throughout");
 }

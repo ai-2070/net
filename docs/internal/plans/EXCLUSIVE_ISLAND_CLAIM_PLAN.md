@@ -29,7 +29,7 @@ claim.release().await?;
 |---|---|
 | `claim_island_exclusive(&criteria)` | `Ok(Some(claim))`; `Ok(None)`: nothing matched or all of it is taken; `Err(TooFewVoters)`: not known |
 | `claim.run(job)` | runs the job, and drops it when the claim is lost |
-| `claim.lost()`, `claim.check()` | for a job that `run` cannot stop: a future to select on, and a question to ask between blocking steps |
+| `claim.lost()`, `claim.check()` | for a job that `run` cannot stop: a future to select on, and a question to ask between blocking steps. `claim.watch()` has both for another thread |
 | `claim.fencing_token()` | a number for the resource, higher for every later holder |
 | `claim.release()`, or drop | gives the island back |
 | `MeshBuilder::island_voters(ids)` | who votes, if not the island's host |
@@ -102,7 +102,7 @@ Not covered, between two looks at the clock:
 - **Work that has left the job**: a spawned process, a kernel that runs on the GPU. The job has to stop it when it is dropped. The 10 s are for that.
 - **A changed voter list**, as above.
 
-For these there is the **fencing token**. The caller hands it to the resource with each request, and the resource refuses one below the highest it has seen. The token is the epoch of the commit. Voters refuse an epoch that is not above the last one they accepted, so it rises from holder to holder. A restarted voter forgets, and then only the claimants' wall clocks order the tokens. As it also abstains for 30 s, clocks that agree within 30 s are enough.
+For these there is the **fencing token**. The caller hands it to the resource with each request, and the resource refuses one below the highest it has seen. The token is the epoch of the commit. Voters refuse an epoch that is not above the last one they accepted, so it rises from holder to holder. A term that the holder raises later is above its own token, and below that of the next holder. A restarted voter forgets, and then only the claimants' wall clocks order the tokens. As it also abstains for 30 s, clocks that agree within 20 s are enough.
 
 ## What changed in the core
 
@@ -111,7 +111,7 @@ No frame and no announcement changed.
 - `gang/exclusive.rs`: the guard and the task that renews. It uses `commit_active`'s votes, fences and frames. `commit_reserved` (commit, one retry above a later term, give the reserve back) moved out of `GangClaimPipeline`, which uses it too.
 - `FenceLedger::accept` refuses an epoch equal to the last one, unless it is the same proposal again. Before, a second holder could have the first one's epoch, which is no fencing number. A withdrawn proposal does not come back either, when its last renewal arrives after the withdrawal.
 - A voter refuses an epoch more than a day ahead of its clock. Before, one proposal at the top of the range left no higher epoch to anybody.
-- A renewal carries a newly signed reservation, so a voter that restarted takes part again.
+- A renewal carries a newly signed reservation, so a voter that restarted takes part again. That alone was not enough, which `a_restarted_voter_takes_part_again` showed: the voter could ack another claimant first, which got no majority, but left the voter's term above the holder's. It then refused every renewal, and the loss of a second voter ended the claim. After a refusal the holder now asks at a higher term, a second's worth of terms above its own, the reported one and the clock: other claimants take their terms from the clock, or go one above the highest they know, and would otherwise be ahead again. It stays an hour below the highest term that voters accept, which is a day ahead of their clocks: above that all of them would refuse, and a peer can bring a restarted voter close to it (`a_term_near_the_limit_does_not_end_a_claim`). With a voter beyond that, the claim keeps its term and goes on with the others. It also asks a voter that refused up to ten times more, 0.5 s apart, as the voter can hold the other's ballot for the moment until that is withdrawn. The token does not change.
 - `MeshNodeConfig::island_voters`.
 
 ## Left out
