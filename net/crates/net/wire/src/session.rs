@@ -4221,6 +4221,13 @@ impl StreamState {
                     .tx_bytes_sent
                     .load(Ordering::Acquire)
                     .saturating_sub(c.carried_sent);
+                // Any of these that a reset or time wrote off are open again,
+                // as it is not known which: they are settled once the receiver
+                // has every sequence. No report counted in this before, so that
+                // only a write-off can have gone past what was carried.
+                if self.max_consumed_seen() > c.carried_sent {
+                    self.tx_unsettled.store(true, Ordering::Release);
+                }
                 self.tx_bytes_sent.store(own, Ordering::Release);
                 self.max_consumed_seen.store(0, Ordering::Release);
                 self.tx_written_off.store(0, Ordering::Release);
@@ -9647,8 +9654,15 @@ mod tests {
         reset_acks: Vec<StreamResetAck>,
         random: u64,
         /// Whether the receiver evicts and closes its stream at any time, and
-        /// remembers it. Otherwise it forgets one that it closed.
+        /// remembers it.
         evicts: bool,
+        /// Whether it may have forgotten the stream when the sender opens it
+        /// again.
+        forgets: bool,
+        /// Whether its application closes it with a packet missing. What is
+        /// sent again of that is acknowledged and not counted, so that the
+        /// window stays smaller.
+        closes_early: bool,
         /// Whether either side ends anything but by closing.
         ends: bool,
         /// What the receiver's reader got.
@@ -9685,6 +9699,8 @@ mod tests {
                 reset_acks: vec![],
                 random: seed,
                 evicts: false,
+                forgets: true,
+                closes_early: false,
                 ends: true,
                 delivered: vec![],
                 given_up: Default::default(),
@@ -9877,7 +9893,7 @@ mod tests {
             let gone = 0..stream.with_reliability(|r| r.rx_end());
             let gapped = stream.with_reliability(|r| r.rx_accepted_undelivered());
             drop(stream);
-            if self.below(3) == 0 {
+            if self.below(3) == 0 && (self.closes_early || !gapped) {
                 self.receiver.close_stream(Self::ID);
             } else {
                 self.receiver
@@ -9954,9 +9970,9 @@ mod tests {
                 let unacked = self.sender.unacked_resets.lock();
                 unacked.get(&Self::ID).map(|reset| reset.resume_at)
             };
-            let forgets = !self.evicts && self.below(2) == 0;
+            let forgets = self.forgets && self.below(2) == 0;
             if forgets && awaited.is_none_or(|at| at == next) {
-                self.receiver.close_stream(Self::ID);
+                self.evict();
                 *self.receiver.closed_tx.lock() = Default::default();
                 self.loose = false;
                 self.packets.clear();
@@ -10167,6 +10183,7 @@ mod tests {
             ][seed as usize % 4];
             let mut ledger = Ledger::new(seed, reliable, marked, promotes);
             ledger.changes = seed % 3 == 0;
+            ledger.evicts = seed % 5 > 2;
             let when = |at: &str| format!("seed {seed}, {at}");
             for step in 0..ledger.below(200) {
                 ledger.step();
@@ -10230,6 +10247,8 @@ mod tests {
             link.evicts = true;
             link.ends = seed % 5 > 0;
             link.changes = seed % 3 == 0;
+            link.forgets = seed % 7 > 4;
+            link.closes_early = true;
             for _ in 0..link.below(200) {
                 link.step();
             }
