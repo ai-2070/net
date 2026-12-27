@@ -17,7 +17,7 @@ verify = true
 ed25519-dalek = "3"
 postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive", "rc"] }
-smallvec = "1.16"
+smallvec = "2"
 thiserror = "2"
 # The library of the Verus release that CI pins: the two move together.
 vstd = "=0.0.0-2026-12-20-0236"

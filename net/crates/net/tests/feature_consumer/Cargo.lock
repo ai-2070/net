@@ -1246,7 +1246,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "snow",
  "socket2",
  "str0m",
@@ -1422,7 +1422,7 @@ dependencies = [
  "instant",
  "libc",
  "redox_syscall 0.2.16",
- "smallvec",
+ "smallvec 1.16.4",
  "winapi",
 ]
 
@@ -1435,7 +1435,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.4",
  "windows-link 0.2.1",
 ]
 
@@ -1447,7 +1447,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec",
+ "smallvec 1.16.4",
  "windows-link 0.2.1",
 ]
 
@@ -1704,7 +1704,7 @@ dependencies = [
  "libm",
  "lru 0.7.8",
  "parking_lot 0.11.2",
- "smallvec",
+ "smallvec 1.16.4",
  "spin",
 ]
 
@@ -1936,6 +1936,12 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 
 [[package]]
 name = "snow"

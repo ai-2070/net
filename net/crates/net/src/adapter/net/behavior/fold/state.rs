@@ -239,7 +239,7 @@ const REV_RETIRED: u64 = u64::MAX;
 /// meaningful (the reverse index was a `HashSet` before it was a list).
 #[derive(Debug)]
 struct NodeKeys<Q> {
-    list: SmallVec<[Q; 1]>,
+    list: SmallVec<Q, 1>,
     /// `key → index into list`. Built when `list` grows past
     /// [`NODE_KEYS_INDEX_THRESHOLD`] and dropped when it shrinks to
     /// half of it; the hysteresis keeps a publisher hovering at the
@@ -574,7 +574,7 @@ impl<K: FoldKind> FoldState<K> {
     }
 
     /// Drop `node`'s record, returning the keys it owned.
-    pub(super) fn remove_node(&mut self, node: NodeId) -> Option<SmallVec<[K::Key; 1]>> {
+    pub(super) fn remove_node(&mut self, node: NodeId) -> Option<SmallVec<K::Key, 1>> {
         // The record retires its revision cell as it drops here.
         let mut record = self.by_node.remove(&node)?;
         Some(std::mem::take(&mut record.keys.list))
