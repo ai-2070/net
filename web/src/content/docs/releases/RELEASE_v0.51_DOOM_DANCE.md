@@ -187,6 +187,7 @@ A snapshot over 64 MiB is written to disk in 4 MiB chunks, encrypted for the tar
 - **A payment that settles late is not lost.** If the facilitator answered after the in-flight limit, 5 minutes by default, and the caller had tried again, the provider kept neither a record nor a bill.
 - **Subnet revocations count in any order.** One that a newer one had overtaken was dropped, and what it revoked stayed usable at that node.
 - **On Windows,** applying a revocation could fail with "Access is denied" while another thread was reading the file.
+- **On Linux,** if the directory of a running node's organization files was deleted, another node started in the same process could take over that node's revocations instead of its own, and fail to save new ones.
 
 ---
 
