@@ -1299,7 +1299,7 @@ async fn fold_withdrawal_reconciles_leader_demand() {
 /// Determinism note: the change must actually LAND in-window for the
 /// witness to discriminate (a late landing takes the leading edge
 /// and passes even without the fix), so the critical section polls
-/// at 2 ms and a precondition assert pins the landing time. Nodes
+/// at 2 ms, and is run again if a busy machine took too long. Nodes
 /// are bare-`start()` (no keep-alive re-announce loop) and the one
 /// registration's ttl is 9 s — nothing re-drives reconciliation
 /// inside the assertion window except the trailing edge itself.
@@ -1362,67 +1362,86 @@ async fn suppressed_in_window_fold_change_reconciles_at_the_window_boundary() {
     let spec = shared_spec(owner);
     let branch = ProviderInterestKey::new(spec.key(), p_id);
     let interest = spec.key();
-    // ONE registration, ttl far beyond every assertion below.
-    await_condition(Duration::from_secs(10), "provider-free path live", || {
-        let _ = a.register_capability_interest(&spec, r_id, Duration::from_millis(200), TTL * 6);
-        r.sensing_leader_branches(&interest) == Some(vec![p_id])
-            && p.sensing_live_streams() == 1
-            && a.sensing_projected(&branch) == ProjectedReadiness::Ready
-    })
-    .await;
-    // Let any setup-driven gate window at R lapse, so the unrelated
-    // announcement below is the LEADING edge of a fresh window.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut attempt = 0;
+    let t_stamp = loop {
+        attempt += 1;
+        // ONE registration, ttl far beyond every assertion below.
+        await_condition(Duration::from_secs(10), "provider-free path live", || {
+            let _ =
+                a.register_capability_interest(&spec, r_id, Duration::from_millis(200), TTL * 6);
+            r.sensing_leader_branches(&interest) == Some(vec![p_id])
+                && p.sensing_live_streams() == 1
+                && a.sensing_projected(&branch) == ProjectedReadiness::Ready
+        })
+        .await;
+        // Let any setup-driven gate window at R lapse, so the unrelated
+        // announcement below is the LEADING edge of a fresh window.
+        tokio::time::sleep(Duration::from_millis(250)).await;
 
-    // ── [1] Consume C's leading edge with an UNRELATED fold
-    //    announcement (A starts declaring an unrelated tag): the
-    //    all-ids reconciliation scan stamps C's gate with zero
-    //    sensing movement. ──
-    let unrelated = CapabilityId::new("unrelated.si61");
-    let t_stamp = std::time::Instant::now();
-    a.announce_capabilities(CapabilitySet::new().add_tag("unrelated.si61"))
-        .await
-        .expect("announce unrelated");
-    while !r
-        .sensing_candidate_snapshot(&unrelated)
-        .iter()
-        .any(|candidate| candidate.node_id == a_id)
-    {
-        assert!(
-            t_stamp.elapsed() < Duration::from_secs(2),
-            "harness: the unrelated announcement must reach R",
+        // ── [1] Consume C's leading edge with an UNRELATED fold
+        //    announcement (A starts declaring an unrelated tag): the
+        //    all-ids reconciliation scan stamps C's gate with zero
+        //    sensing movement. ──
+        let unrelated = CapabilityId::new(format!("unrelated.si61.{attempt}"));
+        let t_stamp = std::time::Instant::now();
+        a.announce_capabilities(CapabilitySet::new().add_tag(unrelated.as_str()))
+            .await
+            .expect("announce unrelated");
+        while !r
+            .sensing_candidate_snapshot(&unrelated)
+            .iter()
+            .any(|candidate| candidate.node_id == a_id)
+        {
+            assert!(
+                t_stamp.elapsed() < Duration::from_secs(2),
+                "harness: the unrelated announcement must reach R",
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            r.sensing_leader_branches(&interest),
+            Some(vec![p_id]),
+            "the unrelated announcement moves no sensing state",
         );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    assert_eq!(
-        r.sensing_leader_branches(&interest),
-        Some(vec![p_id]),
-        "the unrelated announcement moves no sensing state",
-    );
 
-    // ── [2] C's REAL membership change, inside the stamped window:
-    //    P stops declaring the capability. ──
-    p.announce_capabilities(CapabilitySet::new())
-        .await
-        .expect("announce empty");
-    while r
-        .sensing_candidate_snapshot(&cap)
-        .iter()
-        .any(|candidate| candidate.node_id == p_id)
-    {
+        // ── [2] C's REAL membership change, inside the stamped window:
+        //    P stops declaring the capability. ──
+        p.announce_capabilities(CapabilitySet::new())
+            .await
+            .expect("announce empty");
+        while r
+            .sensing_candidate_snapshot(&cap)
+            .iter()
+            .any(|candidate| candidate.node_id == p_id)
+        {
+            assert!(
+                t_stamp.elapsed() < Duration::from_secs(2),
+                "harness: the membership change must reach R",
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let landed = t_stamp.elapsed();
+        if landed < Duration::from_millis(80) {
+            break t_stamp;
+        }
+        // Too late: it took a leading edge of its own. Declare the capability
+        // again and start over.
         assert!(
-            t_stamp.elapsed() < Duration::from_secs(2),
-            "harness: the membership change must reach R",
+            attempt < 20,
+            "harness precondition: the membership change must land inside the \
+             capability's 100 ms gate window to exercise the trailing edge \
+             (landed at {landed:?} — machine overloaded?)",
         );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    let landed = t_stamp.elapsed();
-    assert!(
-        landed < Duration::from_millis(80),
-        "harness precondition: the membership change must land inside the \
-         capability's 100 ms gate window to exercise the trailing edge \
-         (landed at {landed:?} — machine overloaded?)",
-    );
+        await_condition(Duration::from_secs(3), "the late change is applied", || {
+            r.sensing_leader_branches(&interest)
+                .is_none_or(|branches| branches.is_empty())
+                && p.sensing_live_streams() == 0
+        })
+        .await;
+        p.announce_capabilities(CapabilitySet::new().add_tag("print.document"))
+            .await
+            .expect("announce P again");
+    };
 
     // ── [3] NO later announcement, NO consumer refresh: only the
     //    trailing edge can repair the suppressed change. ──

@@ -7377,6 +7377,7 @@ mod tests {
         const WINDOW: u32 = 64;
         const WRITERS: usize = 6;
         const ITERATIONS: usize = 50_000;
+        const READS: u64 = 1_000;
 
         let state = Arc::new(StreamState::new_full(false, 1, WINDOW));
         let stop = Arc::new(AtomicBool::new(false));
@@ -7417,9 +7418,16 @@ mod tests {
         let writers: Vec<_> = (0..WRITERS)
             .map(|_| {
                 let state = Arc::clone(&state);
+                let reader_loops = Arc::clone(&reader_loops);
                 thread::spawn(move || {
-                    for _ in 0..ITERATIONS {
+                    // And on until the reader has had its turn, which can take
+                    // a while on a busy machine.
+                    let mut i = 0;
+                    while i < ITERATIONS
+                        || reader_loops.load(std::sync::atomic::Ordering::Relaxed) <= READS
+                    {
                         let _ = state.on_bytes_consumed(WINDOW as u64);
+                        i += 1;
                     }
                 })
             })
@@ -7430,14 +7438,6 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         reader.join().unwrap();
-
-        // Sanity: the reader actually got CPU time. Without this,
-        // the assertion below would silently pass on a single-core
-        // / over-subscribed runner.
-        assert!(
-            reader_loops.load(std::sync::atomic::Ordering::Relaxed) > 1_000,
-            "reader did not get enough CPU time to exercise the race",
-        );
 
         // The strong invariant: outstanding never drops below the
         // priming window. Pre-fix this falls to 0 under contention.
