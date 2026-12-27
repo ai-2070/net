@@ -15,6 +15,7 @@ use crate::clock::{Clock, Instant, SystemClock};
 
 use crate::path::{Loss, Path, PathShare};
 use crate::protocol::{EventFrame, NackPayload, PacketFlags, HEADER_SIZE, TAG_SIZE};
+use crate::stream_window::NamedSeq;
 
 // The bookkeeping, apart from clocks and congestion: `proof/README.md` says
 // what is proved of it.
@@ -338,6 +339,12 @@ pub trait ReliabilityMode: Send + Sync {
         0
     }
 
+    /// The `ack_seq` of a grant for this receive half: its cumulative ack, or
+    /// for one that has none, how far it has seen ([`NamedSeq`]).
+    fn rx_grant_seq(&self) -> u64 {
+        self.rx_ack_seq()
+    }
+
     /// Sender-side: the peer's cumulative acknowledgement frontier
     /// as this sender applied it — every sequence below it was
     /// reported received. `None` when no cumulative ack has been
@@ -376,7 +383,8 @@ pub trait ReliabilityMode: Send + Sync {
     /// the lock that guards this mode: whatever the peer has was handed out
     /// before. An acknowledgement of a later sequence comes from a peer that
     /// lies, or from an earlier stream with this id, so nothing of it is
-    /// applied, and the answer is `false`. Applied, it would count for packets
+    /// applied, and the answer is `false`. So it is for an `ack_seq` that
+    /// acknowledges nothing ([`NamedSeq`]). Applied, it would count for packets
     /// not sent yet, which would then never be sent again.
     ///
     /// A sequence counts as handed out from its admission on, before its
@@ -537,6 +545,16 @@ pub trait ReliabilityMode: Send + Sync {
         0
     }
 
+    /// Receiver-side: one past the highest sequence that has arrived.
+    /// Default [`Self::rx_end`].
+    fn rx_seen(&self) -> u64 {
+        self.rx_end()
+    }
+
+    /// Receiver-side: go on after a half that had seen this much. Default
+    /// no-op.
+    fn resume_rx_seen(&mut self, _seen: u64) {}
+
     /// Receiver-side: what has arrived, if something is missing below
     /// [`Self::rx_end`]. Default `None`.
     fn rx_arrivals(&self) -> Option<Arrivals> {
@@ -648,6 +666,9 @@ pub struct FireAndForget {
     /// because nothing here retains the runs that would prove the
     /// hole was filled.
     next_contiguous: u64,
+    /// One past the highest sequence that has arrived. Only names it
+    /// ([`ReliabilityMode::rx_grant_seq`]): it proves nothing of the others.
+    seen: u64,
     /// Whether anything has arrived. Sequence 0 having arrived and
     /// nothing having arrived are different facts, and a frontier
     /// of 0 is both.
@@ -678,7 +699,22 @@ impl ReliabilityMode for FireAndForget {
         if seq == self.next_contiguous {
             self.next_contiguous += 1;
         }
+        self.seen = self.seen.max(seq.saturating_add(1));
         true
+    }
+
+    #[inline]
+    fn rx_grant_seq(&self) -> u64 {
+        NamedSeq::seen(self.seen).encode()
+    }
+
+    #[inline]
+    fn rx_seen(&self) -> u64 {
+        self.seen
+    }
+
+    fn resume_rx_seen(&mut self, seen: u64) {
+        self.seen = seen;
     }
 
     #[inline]
@@ -712,6 +748,7 @@ impl ReliabilityMode for FireAndForget {
     #[inline]
     fn reset_rx(&mut self) {
         self.next_contiguous = 0;
+        self.seen = 0;
         self.received = false;
     }
 
@@ -1763,6 +1800,9 @@ impl ReliabilityMode for ReliableStream {
     }
 
     fn on_ack(&mut self, ack_seq: u64, next_seq: u64) -> bool {
+        if !NamedSeq::decode(ack_seq).acknowledged {
+            return false;
+        }
         if !speaks_of_sent(ack_seq, &[], next_seq) {
             self.protocol_anomalies = self.protocol_anomalies.saturating_add(1);
             return false;
@@ -2869,7 +2909,7 @@ mod tests {
         let mut s = ReliableStream::new();
         s.on_send(descriptor(0, Bytes::new()));
         assert!(!s.on_ack(2, 1));
-        assert!(!s.on_ack(u64::MAX, 1));
+        assert!(!s.on_ack(u64::MAX >> 1, 1));
         assert!(!s.on_ack_ranges(1, &[(3, 4), (2, 3)], 3));
         assert!(!s.on_ack_ranges(4, &[], 3));
         assert_eq!(s.protocol_anomalies(), 4);

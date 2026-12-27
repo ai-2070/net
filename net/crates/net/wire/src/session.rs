@@ -33,7 +33,7 @@ use crate::reliability::{
     RetransmitDescriptor, StreamMode,
 };
 use crate::stream::{DEFAULT_STREAM_WINDOW_BYTES, LARGEST_STREAM_WINDOW_BYTES};
-use crate::stream_window::{StreamNack, StreamReset, StreamResetAck};
+use crate::stream_window::{NamedSeq, StreamNack, StreamReset, StreamResetAck, StreamWindow};
 
 /// How long a **fire-and-forget** stream's send credit may make no
 /// progress, with bytes outstanding, before those bytes are written off
@@ -52,11 +52,13 @@ pub const FIRE_AND_FORGET_RECLAIM_AFTER: Duration = Duration::from_secs(2);
 /// being credited by in-flight grants minted against the previous
 /// lifetime.
 ///
+/// Only for a stream that has forgotten the one before
+/// ([`MAX_CLOSED_TX_TAILS`]), and starts at sequence 0 again. Any other knows
+/// by the sequence that a grant names whether it is a late one
+/// ([`StreamState::apply_grant`]).
+///
 /// Sized to comfortably exceed grant RTT on LAN / typical mesh
-/// deployments. Callers that rapidly reopen the same `stream_id`
-/// will see a brief stall (the reopened stream won't receive
-/// grants until the quarantine expires) — an acceptable trade-off
-/// for correct credit accounting across lifetimes.
+/// deployments.
 pub const GRANT_QUARANTINE_WINDOW: Duration = Duration::from_secs(2);
 
 /// How many closed streams' tails, of both halves, one session remembers
@@ -83,9 +85,25 @@ pub struct ClosedTxTail {
     /// Bytes sent up to the last time it was known that the receiver has kept
     /// its stream: all, unless the predecessor closed before it was told.
     pub sent_to_known: u64,
-    /// Whether it sent anything reliable, so that grants acknowledge sequences
-    /// and tell by that which lifetime they are for.
-    pub named_grants: bool,
+    /// Grants that name no sequence past this one say nothing more: 0, or the
+    /// first sequence of the last lifetime whose receiver became known.
+    pub ledger_from: u64,
+}
+
+impl ClosedTxTail {
+    /// A grant that arrived after the close. All it counts was sent before.
+    fn note_grant(&mut self, total_consumed: u64, ack_seq: u64) {
+        if self.ledger_from > 0 && NamedSeq::decode(ack_seq).seq <= self.ledger_from {
+            return;
+        }
+        let total = total_consumed.min(self.tx_bytes_sent);
+        if total <= self.max_consumed_seen.saturating_sub(self.written_off) {
+            return;
+        }
+        // What it counts of the bytes written off was not lost.
+        self.written_off = self.written_off.min(self.tx_bytes_sent - total);
+        self.max_consumed_seen = self.max_consumed_seen.max(total + self.written_off);
+    }
 }
 
 /// What a closed stream's RECEIVE half leaves for its successor: the peer has
@@ -94,6 +112,8 @@ struct ClosedRxTail {
     /// The first sequence that the successor delivers
     /// ([`ReliabilityMode::rx_end`](crate::reliability::ReliabilityMode::rx_end)).
     next_seq: u64,
+    /// See [`ReliabilityMode::rx_seen`].
+    seen: u64,
     /// What had arrived, if anything was missing before that.
     arrivals: Option<Arrivals>,
     /// The bytes consumed, which the peer's credit counts on.
@@ -733,9 +753,8 @@ impl NetSession {
     /// begins — the successor's boundary is unclaimed, so its first
     /// reliable packet states it. The ledger continues too, and
     /// [`StreamState::apply_grant`] rebases it once if the receiver turns out
-    /// to be fresh. The grant quarantine is lifted for the id: the ack
-    /// rule there is what keeps a predecessor's late grant from crediting
-    /// the successor now.
+    /// to be fresh. The grant quarantine is lifted for the id: a grant names
+    /// a sequence, which tells there whether it is a predecessor's.
     ///
     /// The receive half goes on too, wherever the peer is by now. One that
     /// started over waited for all that the predecessor had delivered.
@@ -750,18 +769,23 @@ impl NetSession {
             }
             tail
         };
-        // The quarantine is lifted where grants are qualified by their ack
-        // instead. A fire-and-forget stream keeps it: nothing else would
-        // stop a predecessor's late grant crediting it.
         if let Some((sent, received, unkept)) = tail {
             state.continue_receiving(received);
             *state.tx_starts_at.get_mut() = sent.next_seq;
             *state.unkept.get_mut() = unkept;
-            if state.continue_from(sent) {
-                self.recently_closed.remove(&stream_id);
-            }
+            state.continue_from(sent);
+            self.recently_closed.remove(&stream_id);
         }
         state
+    }
+
+    /// A grant for a stream that is not open. If one with this id was closed,
+    /// what it had on its way has arrived, and does not count against the one
+    /// opened next.
+    pub fn note_late_grant(&self, grant: &StreamWindow) {
+        if let Some(tail) = self.closed_tx.lock().tails.get_mut(&grant.stream_id) {
+            tail.0.note_grant(grant.total_consumed, grant.ack_seq);
+        }
     }
 
     /// Take a stream out if it is there and `chosen`. What it leaves for a
@@ -2335,10 +2359,16 @@ impl Drop for TxTicket {
 struct Continuation {
     /// What was sent of the ledger before, which a fresh receiver has not got.
     carried_sent: u64,
-    /// The total that the receiver had reported to the predecessor.
+    /// What was sent before this lifetime. More than `carried_sent` if the
+    /// predecessor was not told either what its receiver is.
+    sent_before: u64,
+    /// The total that the receiver had reported of what was sent before. One
+    /// that kept its stream reports none below it for this lifetime.
     reported: u64,
     /// Credit held back until the receiver is known.
     withheld: u32,
+    /// Credit given beyond the window until then ([`StreamState::lend`]).
+    lent: u64,
 }
 
 /// Outcome of [`NetSession::close_stream_for_lifetime`].
@@ -3642,9 +3672,11 @@ pub struct StreamState {
     /// [`Self::unkept_prefix`]: by predecessors, and since this stream became
     /// reliable. Taken under the lock of `reliability`, or alone.
     unkept: parking_lot::Mutex<Unkept>,
-    /// The first sequence of a successor whose grants name sequences, or 0.
-    /// Only a grant that acknowledges it speaks for this lifetime.
+    /// The first sequence of a successor, or 0. Only a grant that names a
+    /// later one speaks for this lifetime.
     tx_first_seq: AtomicU64,
+    /// See [`ClosedTxTail::ledger_from`].
+    tx_ledger_from: AtomicU64,
     /// When this lifetime began.
     tx_opened_at: Instant,
     /// Bytes this sender has **written off as lost** on a
@@ -4077,6 +4109,7 @@ impl StreamState {
             tx_starts_at: AtomicU64::new(0),
             unkept: Default::default(),
             tx_first_seq: AtomicU64::new(0),
+            tx_ledger_from: AtomicU64::new(0),
             tx_opened_at: SystemClock::now(),
             fairness_weight: fairness_weight.max(1),
             tx_window: AtomicU32::new(tx_window),
@@ -4127,7 +4160,7 @@ impl StreamState {
             sent_to_known: self.continued.lock().map_or(sent, |c| c.carried_sent),
             max_consumed_seen: self.max_consumed_seen.load(Ordering::Acquire),
             written_off: self.tx_written_off.load(Ordering::Acquire),
-            named_grants: self.tx_promoted() || self.tx_first_seq.load(Ordering::Acquire) > 0,
+            ledger_from: self.tx_ledger_from.load(Ordering::Acquire),
         }
     }
 
@@ -4143,24 +4176,20 @@ impl StreamState {
     /// test unambiguous, fewer than `M` bytes go in flight until then — a
     /// fresh receiver cannot have consumed more than was sent.
     ///
-    /// A predecessor that was acknowledged less than one packet leaves too
-    /// little to reconcile against, and the ledger starts fresh. Returns
-    /// whether late grants for the predecessor can be told from others
-    /// ([`ClosedTxTail::named_grants`]).
-    fn continue_from(&self, tail: ClosedTxTail) -> bool {
+    /// A predecessor that was reported less than one packet leaves too little
+    /// for that test without starving the successor, so that nothing is kept
+    /// back. A fresh receiver may then be taken for one that kept its stream.
+    /// The window is a little too small after that, until the receiver has
+    /// everything ([`Self::settle`]) or for [`FIRE_AND_FORGET_RECLAIM_AFTER`].
+    fn continue_from(&self, tail: ClosedTxTail) {
         self.tx_seq.store(tail.next_seq, Ordering::Release);
-        if tail.named_grants {
-            self.tx_first_seq.store(tail.next_seq, Ordering::Release);
+        self.tx_first_seq.store(tail.next_seq, Ordering::Release);
+        self.tx_ledger_from
+            .store(tail.ledger_from, Ordering::Release);
+        if self.opened_window == 0 {
+            return;
         }
-        // Too little was ever acknowledged to hold the successor below it
-        // without starving it: under one packet, the ledger starts fresh.
-        // A receiver that kept its stream then reports a total including
-        // the predecessor's bytes, which the sent-watermark clamp bounds to
-        // a one-time overshoot of less than one packet.
         let reported = tail.max_consumed_seen.saturating_sub(tail.written_off);
-        if self.opened_window == 0 || reported <= crate::protocol::MAX_PACKET_SIZE as u64 {
-            return tail.named_grants;
-        }
         let in_flight = tail.tx_bytes_sent.saturating_sub(tail.max_consumed_seen);
         let window = u64::from(self.tx_window());
         self.tx_bytes_sent
@@ -4178,56 +4207,67 @@ impl StreamState {
             .store(window.saturating_sub(in_flight) as u32, Ordering::Release);
         let mut continued = Continuation {
             carried_sent: tail.sent_to_known,
+            sent_before: tail.tx_bytes_sent,
             reported,
             withheld: 0,
+            lent: 0,
         };
-        self.withhold(&mut continued);
+        self.bound(&mut continued);
         *self.continued.lock() = Some(continued);
-        tail.named_grants
     }
 
-    /// Apply an authoritative `StreamWindow` grant acknowledging sequences
-    /// below `ack_seq` — [`Self::apply_authoritative_grant`], first
-    /// resolving a continued ledger (RPC-04): a successor continuing a closed predecessor's ledger.
+    /// Apply an authoritative `StreamWindow` grant with this `ack_seq`
+    /// ([`NamedSeq`]) — [`Self::apply_authoritative_grant`], first resolving
+    /// the ledger that a successor continues (RPC-04).
     ///
-    /// A total only counts if its grant acknowledges
-    /// this lifetime's first sequence (its ack is past it): the
-    /// predecessor's grants ack at most up to that sequence and must not
-    /// be mistaken for a fresh receiver, nor count for one that is known.
-    /// If the predecessor sent nothing reliable, none was acknowledged: then
-    /// the caller keeps its grants away
-    /// ([`NetSession::is_grant_quarantined`]).
+    /// A total only counts for this lifetime if its grant names a sequence
+    /// past the first one: the receiver has seen a packet of it. A
+    /// predecessor's grants, however late, name at most that first one. They
+    /// must not be mistaken for a fresh receiver, and pay only for what was
+    /// sent before ([`Self::credit_predecessor`]).
     ///
-    /// A fire-and-forget receive half acknowledges none either. The peer has
-    /// one if it had closed the predecessor's, and this side sends nothing
-    /// reliable. Its grants count after [`GRANT_QUARANTINE_WINDOW`].
+    /// A receiver that names nothing (0) is of an older version. Its grants
+    /// count after [`GRANT_QUARANTINE_WINDOW`].
     pub fn apply_grant(&self, total_consumed: u64, ack_seq: u64) {
         let first_seq = self.tx_first_seq.load(Ordering::Acquire);
         let names_none = || {
             let open_for = SystemClock::now().saturating_duration_since(self.tx_opened_at);
             ack_seq == 0 && open_for >= GRANT_QUARANTINE_WINDOW
         };
-        if first_seq > 0 && ack_seq <= first_seq && !names_none() {
+        let mut continued = self.continued.lock();
+        let named = NamedSeq::decode(ack_seq);
+        if first_seq > 0 && named.seq <= first_seq && !names_none() {
             self.credit_grants_received.fetch_add(1, Ordering::Relaxed);
+            // An acknowledgement may wait for the first packet of this lifetime
+            // and count those after it. One from before the ledger is of a
+            // receiver that is gone.
+            let ledger_from = self.tx_ledger_from.load(Ordering::Acquire);
+            let counts = !named.acknowledged && named.seq > ledger_from;
+            if let Some(continued) = continued.as_mut().filter(|_| counts) {
+                self.credit_predecessor(continued, total_consumed);
+            }
             return;
         }
-        let mut continued = self.continued.lock();
+        // What was sent before a receiver that kept its stream saw a packet of
+        // this lifetime, and it has not got.
+        let mut left = 0;
         if let Some(c) = *continued {
             // Ordered against admissions, which take this lock to spend
             // credit.
             let _admissions = self.reliability.lock();
+            let own = self.tx_bytes_sent().saturating_sub(c.carried_sent);
             if total_consumed >= c.reported {
-                // The receiver kept its stream: the carried ledger stands.
-                let paid = self.retire_overdraft(c.withheld.into()) as u32;
-                self.tx_credit_remaining
-                    .fetch_add(c.withheld - paid, Ordering::AcqRel);
+                // The receiver kept its stream: the carried ledger stands. Or
+                // it is a fresh one that was sent as much as that.
+                left = c.sent_before;
+                if own >= c.reported {
+                    self.tx_unsettled.store(true, Ordering::Release);
+                }
+                self.release(c.withheld);
+                self.take_back(c.lent);
             } else {
                 // A fresh receiver: from here the ledger counts only this
                 // lifetime's bytes, which is what it counts.
-                let own = self
-                    .tx_bytes_sent
-                    .load(Ordering::Acquire)
-                    .saturating_sub(c.carried_sent);
                 // Any of these that a reset or time wrote off are open again,
                 // as it is not known which: they are settled once the receiver
                 // has every sequence. No report counted in this before, so that
@@ -4252,14 +4292,92 @@ impl StreamState {
                 self.tx_credit_remaining
                     .store(window.saturating_sub(own) as u32, Ordering::Release);
             }
+            self.tx_ledger_from.store(first_seq, Ordering::Release);
             *continued = None;
         }
         drop(continued);
         self.apply_authoritative_grant(total_consumed);
+        if left > 0 {
+            // Lost, or it comes yet, out of order: then a later total gives the
+            // credit for it back.
+            let _admissions = self.reliability.lock();
+            self.write_off(left);
+        }
         if self.tx_unsettled.load(Ordering::Relaxed) {
             let _admissions = self.reliability.lock();
             self.settle(Some(ack_seq));
         }
+    }
+
+    /// A grant from before this lifetime, while the receiver is not known: some
+    /// of what the predecessor had on its way has arrived. No more than that,
+    /// whatever the total says.
+    fn credit_predecessor(&self, continued: &mut Continuation, total_consumed: u64) {
+        let _admissions = self.reliability.lock();
+        let total = total_consumed.min(continued.sent_before);
+        // Past `sent_before`, all of it was settled by a write-off.
+        if total <= continued.reported || self.max_consumed_seen() > continued.sent_before {
+            return;
+        }
+        self.unbound(continued);
+        let written_off = self.tx_written_off();
+        let paid = (continued.sent_before - total).min(written_off);
+        // What it counts of the bytes written off was not lost.
+        self.tx_written_off.store(paid, Ordering::Release);
+        self.apply_consumed_total(total + paid);
+        continued.reported = total;
+        self.bound(continued);
+    }
+
+    /// Hold the credit to what a receiver that is not known may be sent. Undone
+    /// before anything opens the window.
+    fn bound(&self, continued: &mut Continuation) {
+        self.withhold(continued);
+        self.lend(continued);
+    }
+
+    fn unbound(&self, continued: &mut Continuation) {
+        self.release(std::mem::take(&mut continued.withheld));
+        self.take_back(std::mem::take(&mut continued.lent));
+    }
+
+    /// A predecessor's bytes may fill the window, and no grant for them come any
+    /// more: it was lost, or the receiver has forgotten the stream. Let this
+    /// lifetime send one packet all the same. The grant for that tells what
+    /// became of the others.
+    fn lend(&self, continued: &mut Continuation) {
+        let own = self.tx_bytes_sent().saturating_sub(continued.sent_before);
+        let least = self
+            .tx_window()
+            .min(crate::protocol::MAX_PACKET_SIZE as u32);
+        let least = u64::from(least).saturating_sub(own) as u32;
+        let had = self.tx_credit_remaining.fetch_max(least, Ordering::AcqRel);
+        if had < least {
+            let debt = self.overdraft.swap(0, Ordering::AcqRel);
+            continued.lent += u64::from(least - had) + debt;
+        }
+    }
+
+    /// Open what [`Self::withhold`] kept back, debt first.
+    fn release(&self, withheld: u32) {
+        let paid = self.retire_overdraft(withheld.into()) as u32;
+        self.tx_credit_remaining
+            .fetch_add(withheld - paid, Ordering::AcqRel);
+    }
+
+    /// Undo [`Self::lend`]: what of it was sent is debt.
+    fn take_back(&self, lent: u64) {
+        if lent == 0 {
+            return;
+        }
+        let spare = u32::try_from(lent).unwrap_or(u32::MAX);
+        let had = self
+            .tx_credit_remaining
+            .update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                c.saturating_sub(spare)
+            });
+        self.overdraft
+            .fetch_add(lent.saturating_sub(had.into()), Ordering::AcqRel);
     }
 
     /// Refresh last-activity timestamp. Called on every send and on
@@ -5147,9 +5265,13 @@ impl StreamState {
     fn write_off_lost(&self, mode: &dyn ReliabilityMode, reliable: bool) -> bool {
         // Whoever holds it is applying a grant, and that comes first.
         if let Some(mut continued) = self.continued.try_lock() {
-            if self.settle(mode.ack_frontier()) {
+            if self.settles(mode.ack_frontier()) {
                 if let Some(continued) = continued.as_mut() {
-                    self.withhold(continued);
+                    self.unbound(continued);
+                }
+                self.settle(mode.ack_frontier());
+                if let Some(continued) = continued.as_mut() {
+                    self.bound(continued);
                 }
                 return true;
             }
@@ -5178,12 +5300,17 @@ impl StreamState {
         let sent_now = self.tx_bytes_sent.load(Ordering::Acquire);
         // A refund after `t` can pull the watermark below `S`; those
         // bytes never reached the wire, so they are not lost.
-        let lost = self.apply_consumed_total(checkpoint.sent.min(sent_now));
-        if lost > 0 {
-            self.tx_written_off.fetch_add(lost, Ordering::AcqRel);
-            if let Some(continued) = continued.as_mut() {
-                self.withhold(continued);
-            }
+        let sent_then = checkpoint.sent.min(sent_now);
+        let mut continued = continued
+            .as_mut()
+            .filter(|_| sent_then > self.max_consumed_seen());
+        if let Some(continued) = continued.as_mut() {
+            self.unbound(continued);
+        }
+        let lost = self.apply_consumed_total(sent_then);
+        self.tx_written_off.fetch_add(lost, Ordering::AcqRel);
+        if let Some(continued) = continued.as_mut() {
+            self.bound(continued);
         }
         *checkpoint = ReclaimCheckpoint {
             sent: sent_now,
@@ -5345,9 +5472,11 @@ impl StreamState {
 
     /// What this stream's receive half leaves for a successor.
     fn rx_tail(&self) -> ClosedRxTail {
-        let (next_seq, arrivals) = self.with_reliability(|r| (r.rx_end(), r.rx_arrivals()));
+        let (next_seq, seen, arrivals) =
+            self.with_reliability(|r| (r.rx_end(), r.rx_seen(), r.rx_arrivals()));
         ClosedRxTail {
             next_seq,
+            seen,
             arrivals,
             consumed: self.rx_credit.consumed(),
             reset_at: self.rx_reset_at.load(Ordering::Acquire),
@@ -5358,6 +5487,7 @@ impl StreamState {
     fn continue_receiving(&mut self, tail: ClosedRxTail) {
         *self.rx_reset_at.get_mut() = tail.reset_at;
         self.rx_credit.continue_from(tail.consumed);
+        self.reliability.get_mut().resume_rx_seen(tail.seen);
         if let Some(arrivals) = tail.arrivals {
             self.ensure_reliable();
             let mode = self.reliability.get_mut();
@@ -5414,9 +5544,12 @@ impl StreamState {
         reliability.resume_send(resume_at);
         self.tx_resumed_at.store(resume_at, Ordering::Release);
         let before = self.tx_reset_bytes.load(Ordering::Acquire);
+        if let Some(continued) = continued.as_mut() {
+            self.unbound(continued);
+        }
         self.write_off(before);
         if let Some(continued) = continued.as_mut() {
-            self.withhold(continued);
+            self.bound(continued);
         }
         drop(continued);
         if self.tx_bytes_sent() > before {
@@ -5429,8 +5562,12 @@ impl StreamState {
     /// While the receiver is not known, fewer bytes of this lifetime than
     /// [`Continuation::reported`] may be on their way: keep back what a
     /// write-off opened beyond that. But a packet, as only the grant for one
-    /// tells what the receiver is.
+    /// tells what the receiver is. Nothing if too little was reported
+    /// ([`Self::continue_from`]).
     fn withhold(&self, continued: &mut Continuation) {
+        if continued.reported <= crate::protocol::MAX_PACKET_SIZE as u64 {
+            return;
+        }
         let own = self.tx_bytes_sent().saturating_sub(continued.carried_sent);
         let most = (continued.reported - 1).saturating_sub(own);
         let most = most.max(crate::protocol::MAX_PACKET_SIZE as u64);
@@ -5448,15 +5585,16 @@ impl StreamState {
     /// Once the receiver has every sequence handed out so far, nothing is on its
     /// way, and what it has not reported consumed was written off or is by now.
     /// The first such moment after `tx_unsettled` was set settles what was open.
-    /// Under the lock of `reliability`. Returns whether it did.
-    fn settle(&self, ack_frontier: Option<u64>) -> bool {
-        let open = self.tx_unsettled.load(Ordering::Acquire);
-        if !open || ack_frontier != Some(self.current_tx_seq()) {
-            return false;
+    /// Under the lock of `reliability`.
+    fn settle(&self, ack_frontier: Option<u64>) {
+        if self.settles(ack_frontier) {
+            self.tx_unsettled.store(false, Ordering::Release);
+            self.write_off(self.tx_bytes_sent());
         }
-        self.tx_unsettled.store(false, Ordering::Release);
-        self.write_off(self.tx_bytes_sent());
-        true
+    }
+
+    fn settles(&self, ack_frontier: Option<u64>) -> bool {
+        self.tx_unsettled.load(Ordering::Acquire) && ack_frontier == Some(self.current_tx_seq())
     }
 
     /// End the RECEIVE lifetime this stream has been tracking: drop
@@ -7494,7 +7632,8 @@ mod tests {
         let first_epoch = g.epoch_for_test();
         assert_eq!(session.try_stream(sid).unwrap().tx_credit_remaining(), 40);
 
-        // Close + reopen → fresh state with a new epoch + full credit.
+        // Close + reopen → fresh state with a new epoch. The window is less
+        // than a packet, which is open to it whatever is on its way.
         session.close_stream(sid);
         session.open_stream_full(sid, false, 1, 100);
         let second_epoch = session.try_stream(sid).unwrap().epoch();
@@ -7502,7 +7641,7 @@ mod tests {
         assert_eq!(
             session.try_stream(sid).unwrap().tx_credit_remaining(),
             100,
-            "fresh stream starts at full credit"
+            "a packet can be sent"
         );
 
         // Drop the stale guard — must NOT inflate the new stream's
@@ -7665,32 +7804,20 @@ mod tests {
         );
     }
 
+    /// Only the ids of closed streams, and of those opened again whose
+    /// predecessor is forgotten: any other knows a late grant by what it names.
     #[test]
-    fn test_regression_stale_grant_quarantined_after_close_reopen() {
-        // Regression (P1): a `StreamWindow` grant keyed only by
-        // stream_id could credit a reopened stream with credit
-        // minted against the previous lifetime's `StreamState`.
-        // Fix: `close_stream` stamps the stream_id into
-        // `recently_closed`; `is_grant_quarantined` tells the
-        // dispatcher to drop grants that arrive within
-        // `GRANT_QUARANTINE_WINDOW`.
+    fn grants_are_kept_away_from_a_stream_that_forgot_the_one_before() {
         let sid = 0x2077u64;
         let session = session_with_stream(sid, 100);
-
-        // Mid-flight: close the stream, reopen with the same id.
         session.close_stream(sid);
+        assert!(session.is_grant_quarantined(sid));
         session.open_stream_full(sid, false, 1, 100);
-
-        // An arriving grant for `sid` must be quarantined because
-        // the original lifetime was closed inside the window.
-        assert!(
-            session.is_grant_quarantined(sid),
-            "grants for recently-closed stream must be dropped"
-        );
-
-        // The reopened stream's credit is untouched — we don't call
-        // apply_authoritative_grant under quarantine.
-        assert_eq!(session.try_stream(sid).unwrap().tx_credit_remaining(), 100);
+        assert!(!session.is_grant_quarantined(sid));
+        session.close_stream(sid);
+        *session.closed_tx.lock() = Default::default();
+        session.open_stream_full(sid, false, 1, 100);
+        assert!(session.is_grant_quarantined(sid));
     }
 
     #[test]
@@ -9656,11 +9783,11 @@ mod tests {
             max_consumed_seen: 10_000,
             written_off: 0,
             sent_to_known: 10_000,
-            named_grants: false,
+            ledger_from: 0,
         });
         st.note_tx_bytes_sent(30_000);
         assert_eq!((st.tx_credit_remaining(), st.tx_overdraft()), (0, 20_001));
-        st.apply_grant(10_000, 0);
+        st.apply_grant(10_000, 6);
         assert_eq!((st.tx_credit_remaining(), st.tx_overdraft()), (70_000, 0));
     }
 
@@ -9881,9 +10008,6 @@ mod tests {
         promotes: bool,
         /// Whether it is opened again in either mode, whatever it was.
         changes: bool,
-        /// A kept receiver counts bytes from before a ledger that started
-        /// fresh, so it reports too much from then on.
-        loose: bool,
         /// Bytes and flags of what was sent.
         sent: std::collections::HashMap<u64, (u32, PacketFlags)>,
         /// Those of `sent` that are not the application's.
@@ -9930,7 +10054,6 @@ mod tests {
                 marked,
                 promotes,
                 changes: false,
-                loose: false,
                 sent: Default::default(),
                 controls: Default::default(),
                 tickets: vec![],
@@ -10049,8 +10172,9 @@ mod tests {
                 stream.on_bytes_consumed(bytes.into());
             }
             let left_behind = stream.is_left_behind(seq);
+            let named = stream.with_reliability(|r| r.rx_grant_seq());
+            self.grants.push((stream.rx_credit().consumed(), named));
             let ack = stream.with_reliability(|r| r.rx_ack_seq());
-            self.grants.push((stream.rx_credit().consumed(), ack));
             let ranges = stream.with_reliability(|r| r.build_ack_ranges(32));
             self.ranges.push((ack, ranges));
             let lifetime = StreamLifetime {
@@ -10214,9 +10338,6 @@ mod tests {
         fn reopen(&mut self) {
             self.sender.close_stream(Self::ID);
             self.reset();
-            let tail = self.sender.closed_tx.lock().tails[&Self::ID].0;
-            let reported = tail.max_consumed_seen - tail.written_off;
-            self.loose |= reported <= crate::protocol::MAX_PACKET_SIZE as u64;
             if self.changes {
                 self.reliable = self.below(2) == 0;
                 for nack in std::mem::take(&mut self.nacks) {
@@ -10234,7 +10355,6 @@ mod tests {
             if forgets && awaited.is_none_or(|at| at == next) {
                 self.evict();
                 *self.receiver.closed_tx.lock() = Default::default();
-                self.loose = false;
                 self.packets.clear();
                 self.fillers.clear();
                 self.nacks.clear();
@@ -10244,19 +10364,18 @@ mod tests {
             if self.below(2) == 0 {
                 self.control_messages();
             }
+            while !self.grants.is_empty() && self.below(3) > 0 {
+                let at = self.below(self.grants.len());
+                let (total_consumed, ack_seq) = self.grants.swap_remove(at);
+                self.sender.note_late_grant(&StreamWindow {
+                    stream_id: Self::ID,
+                    total_consumed,
+                    ack_seq,
+                });
+            }
             self.sender
                 .open_stream_full(Self::ID, self.reliable, 1, Self::WINDOW);
-            // Late grants that name no sequence are over by then.
-            self.grants.retain(|grant| grant.1 > 0);
-            self.sender
-                .streams
-                .get_mut(&Self::ID)
-                .expect("open")
-                .tx_opened_at -= GRANT_QUARANTINE_WINDOW;
-            if self.sender.is_grant_quarantined(Self::ID) {
-                self.grants.clear();
-                self.sender.recently_closed.clear();
-            }
+            assert!(!self.sender.is_grant_quarantined(Self::ID));
             if self.marked {
                 self.sender.resume_after_reset(Self::ID);
             }
@@ -10370,9 +10489,9 @@ mod tests {
             // Without what has been written off since, to go on at all.
             let resumed = state.tx_resumed_at.load(Ordering::Acquire) > 0;
             let strict = self.reliable && !self.promotes && !self.changes && !resumed;
-            let withheld = continued.map_or(0, |c| c.withheld);
+            let withheld = continued.map_or(0, |c| i128::from(c.withheld) - i128::from(c.lent));
             let left = i128::from(state.tx_credit_remaining())
-                + i128::from(withheld)
+                + withheld
                 + i128::from(state.tx_bytes_sent())
                 - i128::from(state.max_consumed_seen());
             let right = i128::from(state.tx_window()) + i128::from(state.tx_overdraft());
@@ -10381,7 +10500,8 @@ mod tests {
                 state.tx_credit_remaining() == 0 || state.tx_overdraft() == 0,
                 "{when}: debt is paid first"
             );
-            if let Some(c) = continued.filter(|_| strict) {
+            let bounded = |c: &Continuation| c.reported > crate::protocol::MAX_PACKET_SIZE as u64;
+            if let Some(c) = continued.filter(|c| strict && bounded(c)) {
                 let own = state.tx_bytes_sent() - c.carried_sent;
                 let credit = u64::from(state.tx_credit_remaining());
                 assert!(
@@ -10468,8 +10588,8 @@ mod tests {
             }
             let last = {
                 let stream = ledger.receiver.try_stream(Ledger::ID).expect("open");
-                let ack = stream.with_reliability(|r| r.rx_ack_seq());
-                (stream.rx_credit().consumed(), ack)
+                let named = stream.with_reliability(|r| r.rx_grant_seq());
+                (stream.rx_credit().consumed(), named)
             };
             ledger.check(&when("at the end"));
             let state = ledger.state();
@@ -10488,7 +10608,7 @@ mod tests {
             }
             ledger.grant(last);
             let left = ledger.state().tx_credit_remaining();
-            assert!(ledger.loose || left == 5_000, "{}: {left}", when("then"));
+            assert_eq!(left, 5_000, "{}", when("then"));
             settled += 1;
         }
         assert!(settled > 4_000, "{settled}");
@@ -10633,8 +10753,8 @@ mod tests {
 
     /// A stream that was reliable is opened again as fire-and-forget, for a
     /// receiver that evicted it: that one starts a fire-and-forget half, which
-    /// acknowledges no sequence. Its grants count all the same, once none of
-    /// before can still be on its way.
+    /// acknowledges no sequence. Its grants count all the same, as they name the
+    /// ones it has seen.
     #[test]
     fn a_fire_and_forget_successor_gets_its_credit_back() {
         let (sender, _) = admission_session(52, true, 30_000);
@@ -10648,7 +10768,7 @@ mod tests {
                 receiver.get_or_create_stream_for_packet(52, flags.is_reliable(), boundary);
             let ack = stream.with_reliability(|r| {
                 assert!(r.on_receive(seq));
-                r.rx_ack_seq()
+                r.rx_grant_seq()
             });
             let consumed = stream.on_bytes_consumed(bytes.into()).expect("counted");
             let state = sender.try_stream(52).expect("open");
@@ -10660,9 +10780,275 @@ mod tests {
         sender.close_stream(52);
         receiver.evict_idle_streams(Duration::from_secs(3600), 0, "test");
         sender.open_stream_full(52, false, 1, 30_000);
-        assert!(send(false, 1_000) < 30_000, "it could be a late one");
-        sender.streams.get_mut(&52).expect("open").tx_opened_at -= GRANT_QUARANTINE_WINDOW;
         assert_eq!(send(false, 1_000), 30_000);
+    }
+
+    /// Fire-and-forget on both sides: 40,000 bytes sent as sequences 0 to 3, of
+    /// which the first was reported, and the stream opened again.
+    fn reopened_with_30_000_on_their_way(id: u64) -> Arc<NetSession> {
+        let (sender, _) = admission_session(id, false, 60_000);
+        for _ in 0..4 {
+            sender.next_tx_seq_charged(id, 10_000).commit();
+        }
+        sender
+            .try_stream(id)
+            .expect("open")
+            .apply_grant(10_000, NamedSeq::seen(1).encode());
+        sender.close_stream(id);
+        sender.open_stream_full(id, false, 1, 60_000);
+        sender
+    }
+
+    /// `(tx_credit_remaining, withheld)` after a grant for `total` from a receive
+    /// half that has seen sequences below `seen`.
+    fn granted(sender: &NetSession, id: u64, total: u64, seen: u64) -> (u32, u32) {
+        let state = sender.try_stream(id).expect("open");
+        state.apply_grant(total, NamedSeq::seen(seen).encode());
+        let withheld = state.continued.lock().map_or(0, |c| c.withheld);
+        (state.tx_credit_remaining(), withheld)
+    }
+
+    /// A late grant pays for what was sent before the stream was opened again,
+    /// at once, and for nothing sent since, whatever it counts.
+    #[test]
+    fn a_late_grant_pays_only_for_what_was_sent_before() {
+        for total in [40_000, 45_000, u64::MAX] {
+            let sender = reopened_with_30_000_on_their_way(60);
+            let both = |(credit, withheld)| credit + withheld;
+            assert_eq!(both(granted(&sender, 60, 0, 1)), 30_000);
+            sender.next_tx_seq_charged(60, 5_000).commit();
+            assert_eq!(both(granted(&sender, 60, 25_000, 3)), 40_000);
+            assert_eq!(both(granted(&sender, 60, total, 4)), 55_000);
+            assert_eq!(both(granted(&sender, 60, total, 4)), 55_000);
+            // The receiver has seen the new one.
+            assert_eq!(granted(&sender, 60, 45_000, 5), (60_000, 0));
+            // Late ones of before do nothing now.
+            sender.next_tx_seq_charged(60, 5_000).commit();
+            assert_eq!(granted(&sender, 60, total, 4), (55_000, 0));
+        }
+    }
+
+    /// One that arrives while the stream is closed counts for the next.
+    #[test]
+    fn a_grant_for_a_closed_stream_is_not_forgotten() {
+        let sender = reopened_with_30_000_on_their_way(66);
+        sender.close_stream(66);
+        for (total_consumed, seen) in [(40_000, 4), (20_000, 2)] {
+            sender.note_late_grant(&StreamWindow {
+                stream_id: 66,
+                total_consumed,
+                ack_seq: NamedSeq::seen(seen).encode(),
+            });
+        }
+        sender.open_stream_full(66, false, 1, 60_000);
+        let (credit, withheld) = granted(&sender, 66, 0, 1);
+        assert_eq!(credit + withheld, 60_000);
+    }
+
+    /// A whole window was on its way when the stream was closed, and is lost, or
+    /// nobody reports it any more. The next lifetime sends a packet all the same,
+    /// and the grant for that opens the window, whether the receiver kept its
+    /// stream or not. All but the bytes of that one: it could be one of before
+    /// that was counted.
+    #[test]
+    fn a_window_that_is_lost_does_not_hold_up_the_next_lifetime() {
+        for total in [100, 5_100] {
+            let (sender, _) = admission_session(67, false, 60_000);
+            for bytes in [5_000, 55_000, 1_000] {
+                sender.next_tx_seq_charged(67, bytes).commit(); // Some of it debt.
+            }
+            sender.close_stream(67);
+            sender.open_stream_full(67, false, 1, 60_000);
+            sender.next_tx_seq_charged(67, 100).commit();
+            assert_eq!(granted(&sender, 67, total, 4), (59_900, 0), "{total}");
+        }
+    }
+
+    /// The receiver had forgotten the stream when it was opened again, so the
+    /// ledger counts from there. A grant from before that says nothing of what
+    /// has been sent since, in no later lifetime either.
+    #[test]
+    fn a_grant_from_before_the_ledger_pays_nothing() {
+        let sender = reopened_with_30_000_on_their_way(69);
+        for _ in 0..3 {
+            sender.next_tx_seq_charged(69, 3_000).commit(); // 4, 5, 6
+        }
+        assert_eq!(granted(&sender, 69, 3_000, 5), (54_000, 0));
+        sender.close_stream(69);
+        sender.note_late_grant(&StreamWindow {
+            stream_id: 69,
+            total_consumed: 40_000,
+            ack_seq: NamedSeq::seen(4).encode(),
+        });
+        sender.open_stream_full(69, false, 1, 60_000);
+        assert_eq!(granted(&sender, 69, 40_000, 4), (54_000, 0));
+        assert_eq!(granted(&sender, 69, 6_000, 6), (57_000, 0));
+    }
+
+    /// A receiver that had forgotten the stream is taken for one that kept it, as
+    /// it was sent more since than was reported before. Its total is too low for
+    /// that, which is made up for once it has everything.
+    #[test]
+    fn a_receiver_taken_for_one_that_kept_its_stream_costs_no_window_for_long() {
+        let (sender, _) = admission_session(70, true, 30_000);
+        send_kept(&sender, 70, 1_000);
+        grant(&sender, 70, 1_000);
+        sender.close_stream(70);
+        sender.open_stream_full(70, true, 1, 30_000);
+        for _ in 0..2 {
+            send_kept(&sender, 70, 2_000);
+        }
+        let state = sender.try_stream(70).expect("open");
+        // As if a first send, which made the stream reliable, was cancelled.
+        state.tx_unsettled.store(false, Ordering::Release);
+        state.apply_grant(2_000, 2);
+        assert_eq!(state.tx_credit_remaining(), 27_000);
+        state.apply_grant(4_000, 3);
+        assert_eq!(state.tx_credit_remaining(), 30_000);
+    }
+
+    /// However often a stream is closed and opened again, what no grant was seen
+    /// for grows by a packet each time, not by a window.
+    #[test]
+    fn reopening_does_not_get_around_the_window() {
+        let (sender, _) = admission_session(68, false, 60_000);
+        for reopened in 0..20 {
+            while let TxAdmission::Admitted(mut ticket) =
+                sender.admit_tx(request(68, 1, 1_000, false))
+            {
+                let d = tx_descriptor(&ticket);
+                ticket.commit(1_000, || d);
+            }
+            let sent = sender.try_stream(68).expect("open").tx_bytes_sent();
+            let packet = crate::protocol::MAX_PACKET_SIZE as u64;
+            assert!(sent <= 60_000 + reopened * packet, "{reopened}: {sent}");
+            sender.close_stream(68);
+            sender.open_stream_full(68, false, 1, 60_000);
+        }
+    }
+
+    /// The same with bytes that were taken for lost and arrived after all, and
+    /// with debt.
+    #[test]
+    fn a_late_grant_pays_debt_and_takes_a_write_off_back() {
+        let (sender, _) = admission_session(61, false, 20_000);
+        let send = |bytes| sender.next_tx_seq_charged(61, bytes).commit();
+        let balance = || {
+            let state = sender.try_stream(61).expect("open");
+            (
+                state.tx_credit_remaining(),
+                state.tx_overdraft(),
+                state.tx_written_off(),
+            )
+        };
+        send(10_000);
+        for _ in 0..2 {
+            let state = sender.try_stream(61).expect("open");
+            let_a_horizon_pass(&state);
+            state.reclaim_lost_fire_and_forget_credit(SystemClock::now());
+        }
+        assert_eq!(balance(), (20_000, 0, 10_000));
+        send(25_000);
+        sender.close_stream(61);
+        sender.open_stream_full(61, false, 1, 20_000);
+        // 5,000 more than the window are on their way, and one packet is lent.
+        assert_eq!(balance(), (8_192, 0, 10_000));
+        send(1_000);
+        granted(&sender, 61, 8_000, 1);
+        assert_eq!(balance(), (7_192, 0, 10_000));
+        // All of it arrived, also what was written off.
+        granted(&sender, 61, 35_000, 2);
+        assert_eq!(balance(), (19_000, 0, 0));
+        granted(&sender, 61, 36_000, 3);
+        assert_eq!(balance(), (20_000, 0, 0));
+    }
+
+    /// Grants of two lifetimes before, one of which sent nothing, are late ones
+    /// all the same.
+    #[test]
+    fn two_reopenings_in_a_row_know_the_grants_of_both_before() {
+        let sender = reopened_with_30_000_on_their_way(62);
+        let reopen = || {
+            sender.close_stream(62);
+            sender.open_stream_full(62, false, 1, 60_000);
+        };
+        reopen(); // That one sent nothing.
+        sender.next_tx_seq_charged(62, 1_000).commit();
+        reopen();
+        sender.next_tx_seq_charged(62, 2_000).commit();
+        let both = |(credit, withheld)| credit + withheld;
+        assert_eq!(both(granted(&sender, 62, 40_000, 4)), 57_000);
+        assert_eq!(both(granted(&sender, 62, 41_000, 5)), 58_000);
+        assert_eq!(granted(&sender, 62, 43_000, 6), (60_000, 0));
+    }
+
+    /// A cancelled send, the last before the close or the first after it, leaves
+    /// the first sequence where the successor began: what names it is late, and
+    /// what names the next is not.
+    #[test]
+    fn a_cancelled_send_does_not_move_where_a_lifetime_begins() {
+        for close_first in [false, true] {
+            let (sender, _) = admission_session(63, false, 20_000);
+            sender.next_tx_seq_charged(63, 1_000).commit();
+            let cancelled = admit(&sender, request(63, 1, 1_000, false));
+            assert_eq!(cancelled.seq(), 1);
+            let mut cancelled = Some(cancelled);
+            if !close_first {
+                drop(cancelled.take());
+            }
+            sender.close_stream(63);
+            sender.open_stream_full(63, false, 1, 20_000);
+            drop(cancelled.take());
+            drop(admit(&sender, request(63, 1, 1_000, false)));
+            let first = admit(&sender, request(63, 1, 1_000, false)).seq();
+            assert_eq!(first, if close_first { 2 } else { 1 });
+            sender.next_tx_seq_charged(63, 1_000).commit();
+            let known = || sender.try_stream(63).unwrap().continued.lock().is_none();
+            granted(&sender, 63, 1_000, first);
+            assert!(!known());
+            granted(&sender, 63, 2_000, first + 1);
+            assert!(known());
+        }
+    }
+
+    /// A mark on what a reliable stream sent, or a name for what was never sent,
+    /// acknowledges nothing, and opens no more than the window.
+    #[test]
+    fn a_nonsense_name_takes_no_packet() {
+        let (sender, _) = admission_session(64, true, 20_000);
+        for seen in [1, 1_000, u64::MAX >> 1] {
+            send_kept(&sender, 64, 100);
+            assert_eq!(granted(&sender, 64, u64::MAX, seen), (20_000, 0));
+            let state = sender.try_stream(64).expect("open");
+            let raw = NamedSeq::seen(seen).encode();
+            let next = state.current_tx_seq();
+            assert!(!state.with_reliability(|r| r.on_ack(raw, next)));
+            assert!(!state.with_reliability(|r| r.on_ack_ranges(raw, &[], next)));
+        }
+        let state = sender.try_stream(64).expect("open");
+        let kept = state.with_reliability(|r| r.get_timed_out_for_test().len());
+        assert_eq!(kept, 3);
+    }
+
+    /// The highest sequence seen, not where the first gap is, and it goes on
+    /// after this side has closed the stream. It proves nothing of the others.
+    #[test]
+    fn a_receive_half_that_waits_for_nothing_names_what_it_has_seen() {
+        let (receiver, _) = admission_session(65, false, 20_000);
+        let named = |seq| {
+            let stream = receiver.get_or_create_stream_for_packet(65, false, None);
+            stream.with_reliability(|r| {
+                r.on_receive(seq);
+                NamedSeq::decode(r.rx_grant_seq())
+            })
+        };
+        for (seq, seen) in [(5, 6), (0, 6), (9, 10)] {
+            assert_eq!(named(seq), NamedSeq::seen(seen));
+        }
+        receiver.close_stream(65);
+        assert_eq!(named(3), NamedSeq::seen(10));
+        let stream = receiver.try_stream(65).expect("open");
+        assert_eq!(stream.with_reliability(|r| r.rx_ack_seq()), 0);
     }
 
     /// An eviction threw away what the receiver had acknowledged, and the sender,

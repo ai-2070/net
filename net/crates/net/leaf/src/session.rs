@@ -35,8 +35,8 @@ use net_wire::protocol::{EventFrame, PacketFlags, HEADER_SIZE, TAG_SIZE};
 use net_wire::reliability::{ReliableStream, RetransmitDescriptor};
 use net_wire::session::NetSession;
 use net_wire::stream_window::{
-    StreamAckRanges, StreamNack, StreamWindow, SUBPROTOCOL_STREAM_ACK, SUBPROTOCOL_STREAM_NACK,
-    SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_WINDOW,
+    NamedSeq, StreamAckRanges, StreamNack, StreamWindow, SUBPROTOCOL_STREAM_ACK,
+    SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_WINDOW,
 };
 
 use crate::control_plane::NodeId;
@@ -905,7 +905,7 @@ impl LeafSession {
         }
         stream.update_rx_seq(sequence);
         let total_consumed = stream.on_bytes_consumed(u64::from(wire_bytes(event_bytes)))?;
-        let ack_seq = stream.with_reliability(|r| r.rx_ack_seq());
+        let ack_seq = stream.with_reliability(|r| r.rx_grant_seq());
         stream.note_grant_sent();
         Some(StreamWindow {
             stream_id,
@@ -962,8 +962,11 @@ impl LeafSession {
 
     /// Apply a peer's cumulative ack: prune the retransmit window
     /// and the stamps that belong to it. One of what was not sent yet
-    /// does neither.
+    /// does neither, nor does a grant that acknowledges nothing.
     pub fn apply_ack(&self, stream_id: u64, ack_seq: u64) {
+        if !NamedSeq::decode(ack_seq).acknowledged {
+            return;
+        }
         if let Some(stream) = self.session.try_stream(stream_id) {
             if !stream.with_reliability(|r| r.on_ack(ack_seq, stream.current_tx_seq())) {
                 return;
@@ -1238,6 +1241,7 @@ mod tests {
         leaf.apply_ack(STREAM, 1_000);
         leaf.apply_ack_ranges(&ranges(1, (2, 1_000)));
         send();
+        leaf.apply_ack(STREAM, NamedSeq::seen(2).encode());
         let nack = StreamNack {
             stream_id: STREAM,
             next_expected: 0,
@@ -1249,6 +1253,14 @@ mod tests {
         leaf.apply_ack(STREAM, 1);
         let wire = leaf.wire().try_stream(STREAM).expect("open");
         assert!(!wire.with_reliability(|r| r.has_pending()));
+        drop(wire);
+
+        // Nor does a name, whether the stream is open or not.
+        send();
+        leaf.wire().close_stream(STREAM);
+        let stamps = leaf.stamps.borrow().len();
+        leaf.apply_ack(STREAM, NamedSeq::seen(3).encode());
+        assert_eq!(leaf.stamps.borrow().len(), stamps);
     }
 
     /// A fire-and-forget packet has nothing to be sent again from: a peer that
