@@ -159,7 +159,9 @@ async fn fast_mesh(
 
     let entity = identity.entity_id().clone();
     let cert = OrgMembershipCert::try_issue(owner, entity.clone(), 1, 3600).expect("cert");
-    let dir = std::env::temp_dir().join(format!(
+    // Not in the system's temporary directory: in CI one of these was gone from
+    // there once, in the middle of a test, and nothing was found to have done it.
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "net-osdk-org-streaming-{tag}-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
@@ -2422,7 +2424,8 @@ impl Mixed {
         let floors = std::collections::BTreeMap::from([(member, 2u32)]);
         let bundle = OrgRevocationBundle::try_issue(&org_b(), &floors).expect("bundle");
         let store = self.provider.node().org_revocation_store().expect("store");
-        store.apply_bundle(&bundle).expect("apply");
+        let applied = store.apply_bundle(&bundle);
+        applied.unwrap_or_else(|e| panic!("apply: {e:?}{}", self.what_is_left()));
     }
 
     /// Withdraw the partner's grant.
@@ -2430,7 +2433,20 @@ impl Mixed {
         let revoked = [RevokedGrant::capability(&self.grant)];
         let bundle = OrgGrantRevocationBundle::try_issue(&org_b(), revoked).expect("bundle");
         let store = self.provider.node().org_revocation_store().expect("store");
-        store.apply_grant_revocations(&bundle).expect("apply");
+        let applied = store.apply_grant_revocations(&bundle);
+        applied.unwrap_or_else(|e| panic!("apply: {e:?}{}", self.what_is_left()));
+    }
+
+    /// What is in the nodes' directories, for a failure to apply.
+    fn what_is_left(&self) -> String {
+        let list = |dir: &std::path::PathBuf| {
+            let names = std::fs::read_dir(dir).map(|entries| {
+                let names = entries.flatten().map(|entry| entry.file_name());
+                names.collect::<Vec<_>>()
+            });
+            format!("\n  {}: {names:?}", dir.display())
+        };
+        self.dirs.iter().map(list).collect()
     }
 
     /// What `caller`, acting for `org`, signs to call `service` with `grant`.
