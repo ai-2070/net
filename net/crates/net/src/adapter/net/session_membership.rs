@@ -18,7 +18,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
 
 use super::behavior::org::{current_timestamp, OrgId, OrgMembershipCert};
-use super::behavior::org_authority::NodeAuthority;
+use super::behavior::org_authority::{EndedMembership, NodeAuthority};
 use super::behavior::org_revocation::OrgRevocationStore;
 use super::handshake_payload::{MembershipProof, Refusal};
 use super::identity::EntityKeypair;
@@ -58,6 +58,9 @@ pub(super) struct MembershipGate {
     authority: Arc<ArcSwapOption<NodeAuthority>>,
     revocation: Arc<ArcSwapOption<OrgRevocationStore>>,
     identity: Arc<EntityKeypair>,
+    /// Decides while there is no authority: a node whose own membership ended
+    /// does not open up to those its organization expelled.
+    ended_membership: ArcSwapOption<EndedMembership>,
     /// Shown by a node that no organization has adopted.
     credential: ArcSwapOption<OrgMembershipCert>,
     /// By node id.
@@ -76,6 +79,7 @@ impl MembershipGate {
             authority,
             revocation,
             identity,
+            ended_membership: ArcSwapOption::empty(),
             credential: ArcSwapOption::empty(),
             admitted: DashMap::new(),
         }
@@ -87,6 +91,22 @@ impl MembershipGate {
 
     pub(super) fn set_policy(&self, policy: SessionMembership) {
         self.policy.store(Arc::new(policy));
+    }
+
+    pub(super) fn set_ended_membership(&self, ended: EndedMembership) {
+        self.ended_membership.store(Some(Arc::new(ended)));
+    }
+
+    /// The organization this node answers to, and the skew it allows.
+    fn organization(&self) -> Option<(OrgId, u64)> {
+        if let Some(authority) = self.authority.load_full() {
+            return Some((
+                authority.owner_org(),
+                authority.config.verification_skew_secs,
+            ));
+        }
+        let ended = self.ended_membership.load_full()?;
+        Some((ended.owner_org, ended.verification_skew_secs))
     }
 
     pub(super) fn set_credential(&self, cert: OrgMembershipCert) {
@@ -114,11 +134,11 @@ impl MembershipGate {
         let SessionMembership::Members { partners } = &**self.policy.load() else {
             return Ok(None);
         };
-        let Some(authority) = self.authority.load_full() else {
+        let Some((organization, _)) = self.organization() else {
             return Ok(None);
         };
         let MembershipProof { cert, signature } = proof.ok_or(Refusal::NoProof)?;
-        if cert.org_id != authority.owner_org() && !partners.contains(&cert.org_id) {
+        if cert.org_id != organization && !partners.contains(&cert.org_id) {
             return Err(Refusal::OtherOrganization);
         }
         if cert.member.node_id() != peer || cert.member.verify_bytes(message, signature).is_err() {
@@ -130,10 +150,7 @@ impl MembershipGate {
 
     /// Whether `cert` is signed, in its time, and not revoked.
     fn stands(&self, cert: &OrgMembershipCert) -> Result<(), Refusal> {
-        let skew = self
-            .authority
-            .load_full()
-            .map_or(0, |authority| authority.config.verification_skew_secs);
+        let skew = self.organization().map_or(0, |(_, skew)| skew);
         cert.is_valid_with_skew(skew)
             .map_err(|_| Refusal::NotCurrent)?;
         match self.is_revoked(cert) {
@@ -143,8 +160,13 @@ impl MembershipGate {
     }
 
     pub(super) fn is_revoked(&self, cert: &OrgMembershipCert) -> bool {
-        self.revocation
-            .load_full()
+        let installed = self.revocation.load_full();
+        installed
+            .or_else(|| {
+                Some(Arc::clone(
+                    &self.ended_membership.load().as_ref()?.revocation,
+                ))
+            })
             .is_some_and(|store| cert.generation < store.floor_for(&cert.org_id, &cert.member))
     }
 
@@ -168,10 +190,7 @@ impl MembershipGate {
             return Vec::new();
         }
         let now = current_timestamp();
-        let skew = self
-            .authority
-            .load_full()
-            .map_or(0, |authority| authority.config.verification_skew_secs);
+        let skew = self.organization().map_or(0, |(_, skew)| skew);
         self.admitted
             .iter()
             .filter(|entry| {

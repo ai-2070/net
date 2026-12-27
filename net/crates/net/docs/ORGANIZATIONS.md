@@ -73,6 +73,9 @@ member yet.
   certificate it was accepted on.
 - **Install the authority before connecting.** The rule applies to sessions
   opened after it is set. Those already open stay.
+- **A node whose own membership ended** keeps accepting current members of that
+  organization only, also after a restart. They refuse it until it is a member
+  again. `org leave`, or `--accept-non-members`, opens it to everyone.
 - **A node with no organization** accepts anyone, but an organization's node
   refuses it.
 

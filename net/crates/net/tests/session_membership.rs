@@ -247,3 +247,51 @@ async fn a_node_that_was_not_adopted_can_show_a_membership() {
     guest.present_membership(own).expect("its own");
     dial(&guest, &hub).await.expect("member");
 }
+
+/// Losing its own membership does not open a node to those who were expelled.
+#[tokio::test]
+async fn a_node_whose_own_membership_ended_still_asks_for_one() {
+    let org = OrgKeypair::generate();
+    let (current, expelled) = (member(&org).await, member(&org).await);
+    let identity = EntityKeypair::generate();
+    let entity = identity.entity_id().clone();
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("authority");
+    let own = OrgMembershipCert::try_issue(&org, entity.clone(), 1, HOUR).expect("cert");
+    let authority = NodeAuthority::adopt(&path, own, &entity, 0, None).expect("adopt");
+    let floors = BTreeMap::from([(entity.clone(), 2), (expelled.entity_id().clone(), 2)]);
+    let bundle = OrgRevocationBundle::try_issue(&org, &floors).expect("bundle");
+    authority.revocation.apply_bundle(&bundle).expect("applied");
+    drop(authority);
+
+    // It starts again, and is no member any more.
+    assert!(NodeAuthority::open(&path, &entity).is_err());
+    let node = MeshNode::new(identity, config()).await.expect("node");
+    let node = Arc::new(node);
+    node.keep_ended_membership(NodeAuthority::open_ended(&path).expect("ended"));
+    node.start();
+    let stranger = outsider().await;
+    refused(
+        dial(&stranger, &node).await,
+        &node,
+        "no organization membership",
+    );
+    refused(
+        dial(&expelled, &node).await,
+        &node,
+        "expired or was revoked",
+    );
+    // A current member is let in, and refuses it in turn.
+    refused(dial(&current, &node).await, &current, "no organization");
+    current.set_session_membership(SessionMembership::Anyone);
+    dial(&current, &node).await.expect("a current member");
+
+    let foreign = member(&OrgKeypair::generate()).await;
+    let text = dial(&foreign, &node)
+        .await
+        .expect_err("foreign")
+        .to_string();
+    assert!(text.contains("an organization that is not"), "{text}");
+    node.set_session_membership(SessionMembership::Anyone);
+    dial(&stranger, &node).await.expect("anyone");
+}

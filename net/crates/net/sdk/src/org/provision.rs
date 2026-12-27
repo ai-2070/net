@@ -68,10 +68,27 @@ impl std::error::Error for OrgProvisionError {}
 /// authority plus its revocation store in one step. The node's identity must be
 /// the one the membership cert names — i.e. the mesh must have been built with
 /// the matching `identity_seed`.
+///
+/// A membership that expired or was revoked is an error, and nothing is
+/// installed. A caller that runs on without it still accepts current members of
+/// that organization only, unless the session membership says otherwise.
 pub fn install_org_authority_node(
     node: &Arc<MeshNode>,
     dir: &Path,
 ) -> Result<(), OrgProvisionError> {
+    use net::adapter::net::behavior::org_authority::OrgAuthorityError;
+    let installed = install_authority(node, dir);
+    if let Err(OrgProvisionError::Authority(
+        OrgAuthorityError::CertInvalid(_) | OrgAuthorityError::CertBelowFloor { .. },
+    )) = &installed
+    {
+        let ended = NodeAuthority::open_ended(dir).map_err(OrgProvisionError::Authority)?;
+        node.keep_ended_membership(ended);
+    }
+    installed
+}
+
+fn install_authority(node: &Arc<MeshNode>, dir: &Path) -> Result<(), OrgProvisionError> {
     let entity = node.entity_id().clone();
     let authority = NodeAuthority::open(dir, &entity).map_err(OrgProvisionError::Authority)?;
     node.install_node_authority(Arc::new(authority))

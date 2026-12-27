@@ -31120,6 +31120,15 @@ impl MeshNode {
         self.membership.set_policy(policy);
     }
 
+    /// For a node whose own membership expired or was revoked, so that it has no
+    /// authority to install: keep accepting current members of that
+    /// organization (and partners) only. Without this it would accept anyone
+    /// with the mesh key, those the organization expelled included. An
+    /// authority that is installed later takes over.
+    pub fn keep_ended_membership(&self, ended: super::behavior::org_authority::EndedMembership) {
+        self.membership.set_ended_membership(ended);
+    }
+
     /// Show `cert` when connecting, for a node that no organization has adopted
     /// ([`Self::install_node_authority`]), such as an operator's tool. It has to
     /// name this node's identity.
