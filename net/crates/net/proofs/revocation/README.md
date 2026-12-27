@@ -28,10 +28,12 @@ The comment that starts with `THEOREM` on each function says exactly what. In sh
   topology epoch.
 - **Replay.** The accepted facts, applied again in the order of acceptance, give the same floors,
   watermarks and auth epochs, and each is accepted again.
-- **Order.** Floors and watermarks depend only on the order of the facts that share a key. Within a key
-  the order matters: generation 5 at revision 1, then 3 at revision 2, leaves 5; the other way round
-  leaves 3. If every higher revision asks for at least as much of every right, no order matters, and
-  neither do repeats.
+- **Floors add up.** After any facts, the floor of a subtree, and that of a subject for each right, is
+  the highest generation that any of them asked for, with the highest revision of any. So neither order
+  nor repeats matter for what is held and refused, whatever the revisions, and a floor revokes from its
+  arrival on, whatever arrived before it. Only how often an auth epoch advanced depends on the order.
+- **Repeats.** A fact that was taken in before changes nothing when it comes again, whatever came
+  between, and is not logged again.
 
 ### The log ([`src/log.rs`](src/log.rs))
 
@@ -93,7 +95,7 @@ install the Rust version it names, and `cargo-nocap` as it does. Then, from this
 
     export NOCAP_VERUS_DIR=/path/to/verus
     cargo nocap check --locked     # the proofs, a few seconds once Verus's library is built
-    ./mutants.sh                   # 40 broken versions, each of which has to be refused
+    ./mutants.sh                   # 46 broken versions, each of which has to be refused
 
 The contracts are `#[cfg_attr(verus_only, ..)]` in the source. No other build sees them, and
 `net-mesh` does not depend on Verus. What to do when a change breaks a proof is in the README of the

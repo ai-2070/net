@@ -221,7 +221,7 @@ pub enum FloorApplyOutcome {
     NotRequested,
     /// The floor changed this verifier's state.
     Applied,
-    /// The floor verified but changed nothing (already held, or stale).
+    /// The floor verified but revoked nothing that was not revoked.
     Unchanged,
     /// The verifier refused the floor; the reason is the stable kind.
     Refused(SubnetAuthError),
@@ -274,7 +274,7 @@ pub struct FloorStatusAttestation {
     pub verifier: EntityId,
     /// What happened to a carried floor.
     pub apply: FloorApplyOutcome,
-    /// The subject's floor revision held after the answer (0 = none).
+    /// The highest revision of the subject's floors seen (0 = none).
     pub revision: u64,
     /// Per-right generations held (ATTACH, ROUTE, EXPORT); 0 = none.
     pub generations: [u32; 3],

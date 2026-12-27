@@ -26729,7 +26729,8 @@ impl MeshNode {
     /// a configuration bundle are the same bytes through the same
     /// checks: strict decode, authority config lookup, root-anchored
     /// signature, validity window where the kind has one, and
-    /// per-`(SubnetRef, kind)` revision monotonicity.
+    /// per-`(SubnetRef, kind)` revision monotonicity (floors of both
+    /// kinds add up in any order instead).
     ///
     /// Floors route into the S2 floor registry (advancing the auth
     /// epoch and dropping invalidated contexts); the three

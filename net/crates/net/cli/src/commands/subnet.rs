@@ -198,8 +198,9 @@ pub struct RemoveArgs {
     /// Topology epoch (explicit).
     #[arg(long = "topology-epoch")]
     pub topology_epoch: u32,
-    /// Subject-floor revision for `(scope, subject)`; must exceed any
-    /// earlier one for the verifiers to apply it.
+    /// Subject-floor revision for `(scope, subject)`: count up. Removals
+    /// add up, so earlier rights need not be named again, and no later
+    /// removal gives a right back, whatever its revision.
     #[arg(long)]
     pub revision: u64,
     /// The removed subject's full entity id (64 hex chars).
@@ -1374,7 +1375,9 @@ pub struct FactCommonArgs {
     #[arg(long = "topology-epoch")]
     pub topology_epoch: u32,
 
-    /// Monotonic revision within `(scope, fact kind)`.
+    /// Monotonic revision within `(scope, fact kind)`, per subject for a
+    /// subject floor. For floors of either kind only a count: they add up
+    /// in any order, and no later one lowers an earlier one.
     #[arg(long)]
     pub revision: u64,
 
@@ -1445,7 +1448,8 @@ pub struct FactFloorArgs {
     pub common: FactCommonArgs,
 
     /// Grants scoped to this subtree with generation BELOW this value
-    /// are revoked, monotonically.
+    /// are revoked. The highest value ever signed for the scope holds,
+    /// whatever the revisions.
     #[arg(long = "minimum-generation")]
     pub minimum_generation: u32,
 }
