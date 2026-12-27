@@ -142,32 +142,24 @@ impl MembershipGate {
         }
     }
 
-    fn is_revoked(&self, cert: &OrgMembershipCert) -> bool {
+    pub(super) fn is_revoked(&self, cert: &OrgMembershipCert) -> bool {
         self.revocation
             .load_full()
             .is_some_and(|store| cert.generation < store.floor_for(&cert.org_id, &cert.member))
     }
 
-    /// Remember what an installed session was accepted on. `false`: it has
-    /// been revoked since the check, and the session must end. A revocation
-    /// after this finds the session in [`Self::ended`].
-    #[must_use]
-    pub(super) fn admit(
-        &self,
-        peer: u64,
-        session_id: u64,
-        cert: Option<OrgMembershipCert>,
-    ) -> bool {
-        let Some(cert) = cert else {
-            self.admitted.remove(&peer);
-            return true;
-        };
-        let admitted = Admitted {
-            session_id,
-            cert: cert.clone(),
-        };
-        self.admitted.insert(peer, admitted);
-        !self.is_revoked(&cert)
+    /// Remember what `peer`'s installed session was accepted on. The caller
+    /// makes sure that it is the installed one
+    /// (`MembershipEnforcer::admit`).
+    pub(super) fn record(&self, peer: u64, session_id: u64, cert: Option<OrgMembershipCert>) {
+        match cert {
+            Some(cert) => {
+                self.admitted.insert(peer, Admitted { session_id, cert });
+            }
+            None => {
+                self.admitted.remove(&peer);
+            }
+        }
     }
 
     /// The sessions, by node id, whose certificate no longer holds.

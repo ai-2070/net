@@ -2063,6 +2063,30 @@ struct MembershipEnforcer {
 }
 
 impl MembershipEnforcer {
+    /// Bind an installed session to the certificate it was accepted on.
+    /// `false`: the certificate was revoked since the check, and the session
+    /// must end. A revocation after this finds the session by itself.
+    ///
+    /// Two handshakes with one peer can finish together, and the one whose
+    /// session was replaced may get here last. It must not overwrite the
+    /// record of the live session, which no revocation would find then. So the
+    /// two steps are one transition of the peer, as every install is.
+    #[must_use]
+    fn admit(
+        &self,
+        peer: u64,
+        session_id: u64,
+        cert: Option<super::behavior::org::OrgMembershipCert>,
+    ) -> bool {
+        self.eviction.peer_transitions.with(peer, || {
+            let live = self.eviction.peers.get(&peer);
+            if live.is_some_and(|info| info.session.session_id() == session_id) {
+                self.gate.record(peer, session_id, cert.clone());
+            }
+        });
+        !cert.is_some_and(|cert| self.gate.is_revoked(&cert))
+    }
+
     fn enforce(&self) {
         for (peer, session_id) in self.gate.ended() {
             self.end(peer, session_id);
@@ -31113,10 +31137,11 @@ impl MeshNode {
         session_id: u64,
         cert: Option<super::behavior::org::OrgMembershipCert>,
     ) -> Result<(), AdapterError> {
-        if self.membership.admit(peer, session_id, cert) {
+        let enforcer = self.membership_enforcer();
+        if enforcer.admit(peer, session_id, cert) {
             return Ok(());
         }
-        self.membership_enforcer().end(peer, session_id);
+        enforcer.end(peer, session_id);
         Err(AdapterError::SessionRefused(format!(
             "node {peer:#x} was revoked while it connected"
         )))
@@ -37643,7 +37668,7 @@ impl MeshNode {
             return;
         };
         if !ctx
-            .membership
+            .membership_enforcer
             .admit(peer_node_id, registered_session_id, cert)
         {
             // Revoked since the check. The peer hears nothing and dials again,
