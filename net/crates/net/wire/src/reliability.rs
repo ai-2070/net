@@ -45,6 +45,33 @@ use window::{in_runs, speaks_of_sent, Numbered, Window};
 /// So the split is a value, it is carried here, and it is
 /// **signalled** rather than inferred: see
 /// [`PacketFlags::MODE_BOUNDARY`].
+///
+/// # What a receive half promises
+///
+/// - **Fire-and-forget.** A packet is delivered when it arrives, at most once
+///   (the replay window lets no copy in). None is held, asked for or
+///   acknowledged, and nothing is ever waited for. The leaf's consumer drops
+///   one that a later one overtook.
+/// - **Reliable, from `boundary` on.** Each packet is delivered once and in the
+///   order of the sequences. It is acknowledged once it is accepted, delivered
+///   or held behind a missing one. What is missing is asked for and waited for,
+///   and nothing else is: its sender keeps it until it is acknowledged or given
+///   up on. What does not fit is not accepted, and so sent again.
+/// - **A reset** (`StreamReset`) gives up on what is below the sequence it
+///   names. That is not waited for any more, and what was held of it is dropped,
+///   acknowledged or not, and the reader told. Everything from there on is
+///   kept. It does not say in which mode the sender goes on: a fire-and-forget
+///   stream stays one.
+/// - **Closed or evicted**, the stream goes on where it stopped once it is
+///   opened again: after the last packet accepted. If an eviction threw away
+///   what was accepted and not delivered, the half has failed, which its reader
+///   is told: it accepts and acknowledges nothing until the peer, which gives
+///   up in time, resets the stream. This is remembered for
+///   [`MAX_CLOSED_TX_TAILS`](crate::session::MAX_CLOSED_TX_TAILS) streams of a
+///   session.
+///
+/// The property test `what_is_sent_arrives_once_and_in_order` in `session` holds
+/// a pair of sessions to that, and one in the leaf's `node` its consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamMode {
     /// Never retransmitted, never held. Every gap is a loss, and
@@ -490,6 +517,12 @@ pub trait ReliabilityMode: Send + Sync {
         None
     }
 
+    /// Receiver-side: where a stream goes on that is opened again: past
+    /// everything accepted, delivered or not. Default 0.
+    fn rx_end(&self) -> u64 {
+        0
+    }
+
     /// Receiver-side: the promotion boundary — expect
     /// `next_expected` next, with nothing recorded as missing below
     /// it.
@@ -619,6 +652,26 @@ impl ReliabilityMode for FireAndForget {
     #[inline]
     fn rx_resume_point(&self) -> Option<u64> {
         self.received.then_some(self.next_contiguous)
+    }
+
+    #[inline]
+    fn rx_end(&self) -> u64 {
+        self.next_contiguous
+    }
+
+    /// Nothing below is coming. It only matters if the stream becomes
+    /// reliable: then nothing below is waited for.
+    fn resume_rx_at(&mut self, next_expected: u64) {
+        self.received = true;
+        self.next_contiguous = next_expected;
+    }
+
+    fn concede_rx_below(&mut self, boundary: u64) -> bool {
+        let moves = boundary > self.next_contiguous;
+        if moves {
+            self.resume_rx_at(boundary);
+        }
+        moves
     }
 
     /// The peer gave up on its send half and may reopen this id
@@ -1844,6 +1897,11 @@ impl ReliabilityMode for ReliableStream {
     #[inline]
     fn rx_resume_point(&self) -> Option<u64> {
         Some(self.received.next_expected())
+    }
+
+    fn rx_end(&self) -> u64 {
+        let newest = self.received.ranges().back().map(|run| run.1);
+        newest.unwrap_or(self.received.next_expected())
     }
 
     fn resume_rx_at(&mut self, next_expected: u64) {
