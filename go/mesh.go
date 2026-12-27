@@ -308,6 +308,17 @@ type MeshConfig struct {
 	// Past it, a reliable event waits with its sender, which sends it again,
 	// and a fire-and-forget one is dropped. Zero keeps the default, 64 MiB.
 	InboundQueueBytes uint64 `json:"inbound_queue_bytes,omitempty"`
+	// IslandVoters are the ids of the nodes that vote on exclusive island
+	// claims (ClaimIslandExclusive). Empty means that the host of an island
+	// decides alone, which needs no setting, and that a claim ends when the
+	// host restarts. With an odd number of voters, say three, a claim
+	// survives the loss of the smaller half.
+	//
+	// It has to be the same on every node of the mesh: two nodes with
+	// different voters can both win one island. To change it, add or remove
+	// one voter on every node, and wait 30 seconds before the next. Every
+	// claimant has to be connected to the voters.
+	IslandVoters []uint64 `json:"island_voters,omitempty"`
 	// ProtectedCallLimits sets how many protected (org-admitted) calls to
 	// this node may be active at once. Nil keeps the defaults.
 	ProtectedCallLimits *ProtectedCallLimits `json:"protected_call_limits,omitempty"`
@@ -1661,7 +1672,7 @@ func (m *MeshNode) MatchIslands(crit GangCriteria) ([]uint64, error) {
 //
 // It is not a lock: another node that claimed at the same time can hold the
 // island too. Neither is told, and reserving again in time returns "won" to
-// both.
+// both. For work that must not run twice use ClaimIslandExclusive.
 func (m *MeshNode) ReserveIsland(island, untilUnixUs uint64) (string, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

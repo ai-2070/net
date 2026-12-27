@@ -300,20 +300,37 @@ match claim.run(job).await {
 claim.release().await?;
 ```
 
+```go
+claim, found, err := node.ClaimIslandExclusive(ctx, criteria)
+if err != nil || !found {
+	return err // not found: nothing matched, or all of it is taken
+}
+defer claim.Release()
+
+// The context is cancelled when the claim is lost.
+if err := train(claim.Context(), claim.Island(), claim.FencingToken()); err != nil {
+	return err
+}
+return claim.Release() // an ErrClaimLost if it was lost before
+```
+
+`run` drops the job when the claim is lost, in Rust. Go cannot stop a goroutine:
+the job has to follow the context, or ask `claim.Check()` between its steps.
+
 The claim renews itself, so there is no deadline to pass. If the node is cut
-off, `run` drops the job within 20 seconds, and at least 10 seconds before
-another node can have the island. Dropping the claim releases it too, and after
-a crash the island is free within 30 seconds.
+off, the loss is told within 20 seconds, and at least 10 seconds before another
+node can have the island: that is the time to stop in. After a crash the island is
+free within 30 seconds.
 
 **Who decides** is the island's host, which needs no setting. If the host restarts,
 the claim ends. To survive that, name an odd number of nodes that vote, with
-`MeshBuilder::island_voters`, the **same on every node** of the mesh: two nodes
+`MeshBuilder::island_voters` (`IslandVoters` in the Go config), the **same on every node** of the mesh: two nodes
 with different voters can both win. A node that has just started does not vote for
 30 seconds, and until enough do a claim fails with `TooFewVoters`.
 
 **What the claim cannot do** is take back what the job has already sent. A process
 that was paused may have a request on its way that arrives after the next holder
-has started. Hand `fencing_token()` to the resource with every request, and let it
+has started. Hand the fencing token to the resource with every request, and let it
 refuse a token lower than the highest it has seen: the token rises with every
 holder.
 

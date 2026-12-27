@@ -27,8 +27,8 @@ var ErrTooManyWaiting = errors.New("net: too many calls or stream reads waiting 
 // a process that needs more than 10,000 of them.
 type WaitLimits struct {
 	// Calls covers what waits for a call to proceed: Call, CallService and
-	// their typed, protected and sensed forms, opening a streaming call, and
-	// Send and Finish on one.
+	// their typed, protected and sensed forms, opening a streaming call,
+	// Send and Finish on one, and ClaimIslandExclusive.
 	Calls int
 	// Streams covers what waits for something to arrive, which an idle
 	// stream does indefinitely: Recv on a streaming call, a StreamInbox or a

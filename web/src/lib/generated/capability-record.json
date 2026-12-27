@@ -456,7 +456,7 @@
           "status": "supported"
         },
         "Go": {
-          "status": "not exposed"
+          "status": "supported"
         },
         "Node / TS": {
           "status": "not exposed"

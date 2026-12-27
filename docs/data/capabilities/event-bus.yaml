@@ -391,7 +391,8 @@ operations:
     Python:
       status: not exposed
     Go:
-      status: not exposed
+      status: supported
+      anchor: ClaimIslandExclusive
     C:
       status: supported
       anchor: net_mesh_claim_island_exclusive

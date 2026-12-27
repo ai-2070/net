@@ -293,12 +293,12 @@ inline:
   guides/gang-scheduler:
     rust: [IslandRecord, UnitSet, publish_island_topology, CapabilityFilter,
       CapabilityQuery, MatchCriteria, NumericFilter, SelectionPolicy, match_islands,
-      claim_island, release_island, ClaimOutcome]
+      claim_island, release_island, ClaimOutcome, claim_island_exclusive]
     typescript: [publishIslandTopology, IslandCriteria, matchIslands, claimIsland,
       releaseIsland]
     python: [publish_island_topology, match_islands, claim_island, release_island]
     go: [IslandRecord, PublishIslandTopology, GangCriteria, MatchIslands, ClaimIsland,
-      ReleaseIsland]
+      ReleaseIsland, ClaimIslandExclusive]
   payments/billing:
     rust: [BillingLog, PaymentEngine, with_billing_log, subscribe, read_all,
       verify_signature, SignedEnvelope, BillingEvent, from_json_bytes]
