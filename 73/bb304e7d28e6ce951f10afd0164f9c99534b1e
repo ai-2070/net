@@ -1,0 +1,21 @@
+net/crates/net/bindings/go/org-ffi/src/lib.rs
+  s_23cc144f43afd8::t_8d5c83d6e65c3e 2585,2588-2589
+web/src/content/docs/guides/private-capabilities.md
+  s_23cc144f43afd8::t_368cf7762c77ac 110-111
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "73bb304e7d28e6ce951f10afd0164f9c99534b1e",
+  "prompts": {},
+  "sessions": {
+    "s_23cc144f43afd8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d3a7f7c2-bef2-4760-aa6a-17e6a9c1d89b",
+        "model": "unknown"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
