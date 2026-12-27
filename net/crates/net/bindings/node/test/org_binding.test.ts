@@ -18,6 +18,7 @@ import {
   installOrgAuthority,
   setSessionMembership,
   installProviderGrantAudience,
+  presentMembership,
   NetMesh,
   OrgClient,
   OrgCredentials,
@@ -187,6 +188,7 @@ describe('org provisioning surface', () => {
       setSessionMembership(mesh, [Buffer.alloc(32, 7)])
       setSessionMembership(mesh, [], true)
       expect(() => setSessionMembership(mesh, [Buffer.alloc(31)])).toThrow('32 bytes')
+      expect(() => presentMembership(mesh, Buffer.alloc(8))).toThrow('membership certificate')
 
       // A nonexistent directory is refused (the error path marshals across FFI).
       expect(() => installOrgAuthority(mesh, '/no/such/authority/dir')).toThrow()

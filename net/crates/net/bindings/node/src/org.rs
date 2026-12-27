@@ -471,6 +471,19 @@ pub fn set_session_membership(
     Ok(())
 }
 
+/// Show a membership certificate (wire bytes, as in `OrgCredentials`) when this
+/// node connects. For a node that no organization has adopted, such as a client:
+/// a node that belongs to an organization accepts its members only. The
+/// certificate has to name this node's identity.
+#[napi]
+pub fn present_membership(mesh: &crate::NetMesh, membership: Buffer) -> Result<()> {
+    let cert = net_sdk::org::types::OrgMembershipCert::from_bytes(&membership)
+        .map_err(|e| Error::from_reason(format!("membership certificate: {e}")))?;
+    mesh.node_arc_clone()?
+        .present_membership(cert)
+        .map_err(|e| Error::from_reason(e.to_string()))
+}
+
 /// As a provider, refuse callers acting for `org` (32 raw bytes) unless this
 /// node holds signed revocation material from that org issued within
 /// `maxAgeSecs`; `null` lifts the requirement. Without it, a cross-org caller

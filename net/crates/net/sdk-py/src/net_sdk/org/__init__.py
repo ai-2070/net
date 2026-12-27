@@ -61,6 +61,7 @@ from net import (  # type: ignore[attr-defined]
     serve_org_client_stream as _serve_org_client_stream,
     serve_org_duplex as _serve_org_duplex,
     serve_org_streaming as _serve_org_streaming,
+    present_membership as _present_membership,
     set_session_membership as _set_session_membership,
 )
 
@@ -331,6 +332,14 @@ def set_session_membership(
     _set_session_membership(_native_mesh(mesh), list(partners), anyone=anyone)
 
 
+def present_membership(mesh: Any, membership: bytes) -> None:
+    """Show a membership certificate (wire bytes, as in the credentials) when
+    this node connects. For a node that no organization has adopted, such as a
+    client: a node that belongs to an organization accepts its members only. The
+    certificate has to name this node's identity."""
+    _present_membership(_native_mesh(mesh), membership)
+
+
 def install_provider_grant_audience(
     mesh: Any, grant: bytes, audience_secret_path: str
 ) -> None:
@@ -557,6 +566,7 @@ __all__ = [
     "OrgServeHandle",
     "install_org_authority",
     "install_provider_grant_audience",
+    "present_membership",
     "set_session_membership",
     "serve_org",
     "serve_org_streaming",

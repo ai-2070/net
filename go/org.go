@@ -131,6 +131,9 @@ extern int net_org_install_authority(void* mesh_arc,
 extern int net_org_set_session_membership(void* mesh_arc,
                                           const uint8_t* partners, size_t partners_len,
                                           int anyone, char** out_err);
+extern int net_org_present_membership(void* mesh_arc,
+                                      const uint8_t* cert, size_t cert_len,
+                                      char** out_err);
 extern int net_org_install_provider_grant_audience(
     void* mesh_arc,
     const uint8_t* grant_ptr, size_t grant_len,
@@ -251,7 +254,7 @@ import (
 //     dispatchers + trampolines, and ServeOrgStreaming / ServeOrgClientStream
 //     / ServeOrgDuplex. ADDITIVE.
 //   - 0x0003: Prepare. ADDITIVE.
-//   - 0x0004: SetSessionMembership. ADDITIVE.
+//   - 0x0004: SetSessionMembership and PresentMembership. ADDITIVE.
 const orgABIVersion uint32 = 0x0004
 
 func init() {
@@ -1848,6 +1851,26 @@ func SetSessionMembership(node *MeshNode, policy SessionMembership) error {
 	}
 	var errPtr *C.char
 	code := C.net_org_set_session_membership(arcPtr, (*C.uint8_t)(cIDs.ptr), cIDs.len, anyone, &errPtr)
+	return orgErrorFromCall(code, errPtr)
+}
+
+// PresentMembership shows a membership certificate (wire bytes, as in
+// OrgCredentialsConfig.Membership) when node connects. It is for a node that no
+// organization has adopted, such as a client: a node that belongs to an
+// organization accepts its members only. The certificate has to name this
+// node's identity.
+func PresentMembership(node *MeshNode, membership []byte) error {
+	if node == nil {
+		return errors.New("net.PresentMembership: node must be non-nil")
+	}
+	arcPtr := node.arcClonePtr()
+	if arcPtr == nil {
+		return errors.New("net.PresentMembership: node is shutting down or freed")
+	}
+	cCert, freeCert := bytesToCBytes(membership)
+	defer freeCert()
+	var errPtr *C.char
+	code := C.net_org_present_membership(arcPtr, cCert.ptr, cCert.len, &errPtr)
 	return orgErrorFromCall(code, errPtr)
 }
 

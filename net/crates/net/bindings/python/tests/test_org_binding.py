@@ -135,6 +135,8 @@ def test_provisioning_surface_exists_and_errors_on_bad_input() -> None:
         net.set_session_membership(mesh, anyone=True)
         with pytest.raises(ValueError):
             net.set_session_membership(mesh, [bytes(31)])
+        with pytest.raises(ValueError, match="membership certificate"):
+            net.present_membership(mesh, bytes(8))
         # Right-length but unsigned grant + a bogus secret path is refused —
         # proving grant bytes + a path both cross and the loader runs.
         with pytest.raises(Exception):

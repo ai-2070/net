@@ -24,6 +24,7 @@
 # edited: net_org_prepare added by hand (intended C-ABI addition: subscribing to replies ahead of the first call; mirrors exports.baseline)
 # edited: net_mesh_claim_island_exclusive and net_island_claim_{island,fencing_token,check,wait_lost,release,free} added by hand (intended C-ABI addition, EXCLUSIVE_ISLAND_CLAIM_PLAN.md: an island held by one node at a time)
 # edited: net_org_set_session_membership added by hand (intended C-ABI addition: whose sessions a node accepts)
+# edited: net_org_present_membership added by hand (intended C-ABI addition: the certificate a client shows)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -451,6 +452,7 @@ net_org_free_cstring
 net_org_install_authority
 net_org_install_provider_grant_audience
 net_org_prepare
+net_org_present_membership
 net_org_reserve_cancel_token
 net_org_reserve_handler_id
 net_org_response_free

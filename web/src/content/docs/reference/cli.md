@@ -637,12 +637,13 @@ net-mesh subnet inspect <FILE>
 net-mesh subnet remove --root-key <PATH> --authority <HEX> --scope <PATH> \
                        --topology-epoch <N> --revision <N> --subject <HEX> \
                        --minimum-generation <N> --verifier <CONTACT> [--verifier …] \
-                       [--rights <attach>] [--state-dir <DIR>] [--dry-run]
+                       [--rights <attach>] [--state-dir <DIR>] [--dry-run] \
+                       [--identity <PATH> --membership <CERT>]
 net-mesh subnet members <SCOPE> --state-dir <DIR> \
                         [--verifier <NODE> --root-key <PATH> --authority <HEX> …]
 ```
 
-`remove` signs a subject floor with the offline root and hands it to each named verifier (`self`, or a contact), reporting each verifier's own signed attestation; `complete` holds only when every named verifier persisted the floor, and unnamed ones are never assumed. `members` reports what the node of `--state-dir` issued for the scope and the peers admitted to it there right now — not a global roster.
+`remove` signs a subject floor with the offline root and hands it to each named verifier (`self`, or a contact), reporting each verifier's own signed attestation; `complete` holds only when every named verifier persisted the floor, and unnamed ones are never assumed. Without `--state-dir` the command attaches to each verifier itself; one that belongs to an organization accepts members only, so give it an identity and that identity's membership certificate (or set both in the profile). `members` reports what the node of `--state-dir` issued for the scope and the peers admitted to it there right now — not a global roster.
 
 ### `invite` / `join` / `leave` / `activate`
 

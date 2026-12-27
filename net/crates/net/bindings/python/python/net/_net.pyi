@@ -6272,6 +6272,13 @@ def set_session_membership(
     ``anyone``, everyone with the mesh key. Applies to new sessions."""
     ...
 
+def present_membership(mesh: Any, membership: bytes) -> None:
+    """Show a membership certificate (wire bytes) when this node connects. For a
+    node that no organization has adopted, such as a client: a node that belongs
+    to an organization accepts its members only. The certificate has to name
+    this node's identity; anything else raises ``ValueError``."""
+    ...
+
 def require_fresh_org_revocations(
     mesh: Any, org: bytes, max_age_secs: Optional[int]
 ) -> None:

@@ -80,7 +80,7 @@ use net::adapter::net::cortex::{RequestStream, RpcResponseSink};
 use net::adapter::net::identity::EntityId;
 use net::adapter::net::mesh_rpc::{RpcError, ServeError, ServeHandle};
 use net::adapter::net::{MeshNode, SessionMembership};
-use net_sdk::org::types::OrgId;
+use net_sdk::org::types::{OrgId, OrgMembershipCert};
 use net_sdk::org::{
     install_org_authority_node, install_provider_grant_audience_node, OrgAccess, OrgCaller,
     OrgClient, OrgCredentials, OrgErrorDomain, OrgHandlerError, OrgSdkError,
@@ -214,7 +214,8 @@ fn org_error_code(e: &OrgSdkError) -> c_int {
 ///     `net_org_serve_{streaming,client_stream,duplex}`. ADDITIVE — every
 ///     0x0001 symbol keeps its signature and semantics.
 ///   - **0x0003** — `net_org_prepare`. ADDITIVE.
-///   - **0x0004** — `net_org_set_session_membership`. ADDITIVE.
+///   - **0x0004** — `net_org_set_session_membership` and
+///     `net_org_present_membership`. ADDITIVE.
 pub const NET_ORG_ABI_VERSION: u32 = 0x0004;
 
 /// Return the ABI version this cdylib was built with.
@@ -2140,6 +2141,41 @@ pub extern "C" fn net_org_set_session_membership(
     })
 }
 
+/// Show a membership certificate when connecting, on a node that no
+/// organization has adopted. `cert` is the certificate's wire bytes, and it has
+/// to name this node's identity. Failure returns `NET_ORG_ERR_PROVISION` with a
+/// plain message. `mesh_arc` is **consumed** (a fresh clone per call; Go must
+/// NOT free it).
+#[unsafe(no_mangle)]
+pub extern "C" fn net_org_present_membership(
+    mesh_arc: *mut Arc<MeshNode>,
+    cert: *const u8,
+    cert_len: usize,
+    out_err: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(NET_ORG_ERR_NULL, {
+        if mesh_arc.is_null() {
+            return NET_ORG_ERR_NULL;
+        }
+        // SAFETY: `mesh_arc` is a boxed clone that the caller hands over.
+        let node: Arc<MeshNode> = unsafe { *Box::from_raw(mesh_arc) };
+        // SAFETY: the caller provides `cert_len` readable bytes.
+        let Some(cert) = (unsafe { copy_bytes_required(cert, cert_len) }) else {
+            return NET_ORG_ERR_NULL;
+        };
+        let shown = OrgMembershipCert::from_bytes(&cert)
+            .map_err(|e| e.to_string())
+            .and_then(|cert| node.present_membership(cert).map_err(|e| e.to_string()));
+        match shown {
+            Ok(()) => NET_ORG_OK,
+            Err(e) => {
+                write_err(out_err, format!("membership certificate: {e}"));
+                NET_ORG_ERR_PROVISION
+            }
+        }
+    })
+}
+
 /// Install a PROVIDER grant audience so a granted service can seal envelopes
 /// (§D9). The grant crosses as wire **bytes**; its secret crosses as a **path**
 /// — the same asymmetry credentials use, for the same reason. `mesh_arc` is
@@ -3127,6 +3163,42 @@ mod tests {
                 .block_on(MeshNode::new((**identity.keypair()).clone(), cfg))
                 .expect("MeshNode::new"),
         )
+    }
+
+    /// The certificate crosses as wire bytes, and only this node's own is
+    /// taken.
+    #[test]
+    fn a_node_shows_its_own_membership_certificate_only() {
+        let node = witness_node();
+        let org = net_sdk::org::types::OrgKeypair::generate();
+        let certify = |member: &EntityId| {
+            let cert = OrgMembershipCert::try_issue(&org, member.clone(), 1, 3_600);
+            cert.expect("cert").to_bytes()
+        };
+        let present = |cert: &[u8]| {
+            let mesh = Box::into_raw(Box::new(Arc::clone(&node)));
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let code = net_org_present_membership(mesh, cert.as_ptr(), cert.len(), &mut err);
+            if err.is_null() {
+                return (code, String::new());
+            }
+            let text = unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy();
+            let text = text.into_owned();
+            net_org_free_cstring(err);
+            (code, text)
+        };
+        assert_eq!(
+            present(&certify(node.entity_id())),
+            (NET_ORG_OK, String::new())
+        );
+        let other = net_sdk::identity::Identity::generate();
+        let (code, text) = present(&certify(other.entity_id()));
+        assert_eq!(code, NET_ORG_ERR_PROVISION);
+        assert!(text.contains("names another identity"), "{text}");
+        let (code, text) = present(&[0u8; 8]);
+        assert_eq!(code, NET_ORG_ERR_PROVISION);
+        assert!(text.contains("membership certificate"), "{text}");
+        assert_eq!(Arc::strong_count(&node), 1, "every clone was consumed");
     }
 
     /// Hand `call` a fresh boxed clone (exactly what `net_mesh_arc_clone`

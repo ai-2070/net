@@ -1021,6 +1021,7 @@ try:
         serve_org,
         serve_org_client_stream,
         serve_org_duplex,
+        present_membership,
         serve_org_streaming,
         set_session_membership,
     )
@@ -1046,6 +1047,7 @@ else:
             "serve_org",
             "serve_org_client_stream",
             "serve_org_duplex",
+            "present_membership",
             "serve_org_streaming",
             "set_session_membership",
         ]

@@ -68,6 +68,7 @@ import {
   classifyOrgError,
   installOrgAuthority as nativeInstallOrgAuthority,
   installProviderGrantAudience as nativeInstallProviderGrantAudience,
+  presentMembership as nativePresentMembership,
   setSessionMembership as nativeSetSessionMembership,
   serveOrgClientStreamTyped,
   serveOrgDuplexTyped,
@@ -358,6 +359,20 @@ export interface SessionMembership {
 export function setSessionMembership(mesh: MeshNode | NetMesh, policy: SessionMembership): void {
   try {
     nativeSetSessionMembership(nativeMesh(mesh), policy.partners ?? [], policy.anyone)
+  } catch (e) {
+    throw classifyOrgError(e)
+  }
+}
+
+/**
+ * Show a membership certificate (wire bytes, as in the credentials) when the
+ * node connects. For a node that no organization has adopted, such as a
+ * client: a node that belongs to an organization accepts its members only. The
+ * certificate has to name this node's identity.
+ */
+export function presentMembership(mesh: MeshNode | NetMesh, membership: Buffer): void {
+  try {
+    nativePresentMembership(nativeMesh(mesh), membership)
   } catch (e) {
     throw classifyOrgError(e)
   }
