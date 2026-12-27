@@ -110,10 +110,13 @@ describe('claimIslandExclusive, live', () => {
     claim.check();
     await expect(a.shutdown(), 'a node with a held claim').rejects.toThrow('outstanding');
 
-    const running = claim.run(() => new Promise(() => {}));
+    // Expected before the release: it can fail while that is still going on.
+    const running = expect(claim.run(() => new Promise(() => {}))).rejects.toMatchObject({
+      reason: 'released',
+    });
     await claim.release();
     await claim.release();
-    await expect(running).rejects.toMatchObject({ reason: 'released' });
+    await running;
     await vi.waitFor(() => expect(claim.signal.aborted).toBe(true));
     expect(claim.signal.reason).toBeInstanceOf(ClaimLostError);
     expect(() => claim.check()).toThrow(ClaimLostError);

@@ -85,7 +85,7 @@ Two prototypes, wire and core only, thrown away. **A** is the design above. **B*
 | `StreamState` | 768 bytes | 640 (A), 768 (B) |
 | Lines out / in, without tests, the leaf and the `Sequence` type | | 248 / 183 (A), 294 / 245 (B) |
 
-Reopening was measured over two nodes with a 40 ms round trip and a window of 64 KB. All of its gain is the quarantine of 2 s.
+Reopening was measured over two nodes with a window of 64 KB and a relay that waits 20 ms each way. With the timers of that machine it took about 77 ms from sending a packet to applying the grant for it. All of its gain is the quarantine of 2 s.
 
 What the design above gets wrong:
 
@@ -100,6 +100,18 @@ What the design above gets wrong:
 It would have made the faults with an old reset and with a window after two reopenings impossible, and in B also a stopped stream after reopening it as fire-and-forget and a failed half that nobody resets. Not those within one life: evictions by the receiver alone, control frames on a reliable stream, the cost of NACKs.
 
 **Decided by the owner, 2026-12-27:** not to go on with generations now. Take the gain in reopening by itself: if a fire-and-forget grant names a sequence in the field where it says 0 today, a late grant can be told from a new one and the quarantine can go. That is from reading and has to be shown. If faults between two lives of a stream keep coming, redraw this plan around B, with a sender that gives up also taking a new generation, which could remove most of the reset code.
+
+**The gain by itself, done 2026-12-27.** It holds. A fire-and-forget grant names one past the highest sequence that the receiver has seen, with the top bit of `ack_seq` set: that says it acknowledges nothing, and a reliable sender forgets no packet for it. A grant from before a reopening names at most the first sequence of the new life. It pays for what was sent before, and for nothing else. The ledger is now always carried over, and a new life may send at least one packet whatever is on its way.
+
+| | Before | After |
+|---|---|---|
+| Four windows after reopening, fire-and-forget to fire-and-forget | 4.3 s | 0.34 s |
+| The same, fire-and-forget to reliable | 2.5 s | 0.34 s |
+| The same, closed at once with 58 KB on their way, delivered or lost | 4.2 s / 2.5 s | 0.39 s |
+| The first window of that | 1 ms | 78 ms, one round trip |
+| Under way at most after n quick reopenings, nothing reported yet | n + 1 windows | 1 window and n packets |
+
+The quarantine is left only for a stream whose predecessor the session has forgotten, more than 4,096 closed streams ago. A receiver that names nothing (0), which only an older version does, gets its grants applied 2 s after the reopening.
 
 ## Risks
 

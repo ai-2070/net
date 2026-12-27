@@ -118,9 +118,71 @@ pub struct StreamWindow {
     pub total_consumed: u64,
     /// Receiver's cumulative reliable ack — the lowest sequence not yet
     /// contiguously received (`next_expected`). The sender prunes its
-    /// retransmit window of everything below this (H-9). 0 for
-    /// non-reliable receive streams (nothing to prune).
+    /// retransmit window of everything below this (H-9).
+    ///
+    /// With the top bit set it acknowledges nothing. The rest then names how
+    /// far a fire-and-forget receive half has seen, whatever it missed: one
+    /// past the highest sequence it took in. A sender that opened its stream
+    /// again tells by it whether the grant is from before. No sequence gets as
+    /// far as that bit: at a thousand million packets a second it takes 292
+    /// years. 0 if nothing has arrived.
+    ///
+    /// Only [`NamedSeq`] reads and writes this.
     pub ack_seq: u64,
+}
+
+/// What the `ack_seq` of a [`StreamWindow`] says. In the order of how much of
+/// the stream it speaks of, an acknowledgement before a mere name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NamedSeq {
+    /// Everything named is below this.
+    pub seq: u64,
+    /// Whether all of it has arrived.
+    pub acknowledged: bool,
+}
+
+impl NamedSeq {
+    const ONLY_SEEN: u64 = 1 << 63;
+
+    /// A receive half that waits for nothing has seen sequences below `seq`.
+    #[inline]
+    pub fn seen(seq: u64) -> Self {
+        Self {
+            seq,
+            acknowledged: seq == 0,
+        }
+    }
+
+    /// Read an `ack_seq`.
+    #[inline]
+    pub fn decode(ack_seq: u64) -> Self {
+        Self {
+            seq: ack_seq & !Self::ONLY_SEEN,
+            acknowledged: ack_seq & Self::ONLY_SEEN == 0,
+        }
+    }
+
+    /// The `ack_seq` that says this.
+    #[inline]
+    pub fn encode(self) -> u64 {
+        match self.acknowledged {
+            true => self.seq,
+            false => self.seq | Self::ONLY_SEEN,
+        }
+    }
+
+    /// The `ack_seq` for a grant that takes the place of an older one not sent
+    /// yet, which said `old`: the one that speaks of more of the stream. But an
+    /// acknowledgement does not give way to a name from before: the grant may
+    /// count more than what that had seen.
+    #[inline]
+    pub fn replace(old: u64, new: u64) -> u64 {
+        let (before, now) = (Self::decode(old), Self::decode(new));
+        if now.acknowledged && !before.acknowledged {
+            return new;
+        }
+        before.max(now).encode()
+    }
 }
 
 /// Errors produced by the codec. Shared by all three fixed-size
@@ -675,6 +737,22 @@ mod tests {
     }
 
     // ── StreamAckRanges (R-1) ────────────────────────────────────
+
+    #[test]
+    fn an_ack_seq_says_whether_it_acknowledges() {
+        for (raw, seq, acknowledged) in [
+            (0, 0, true),
+            (7, 7, true),
+            (1 << 63 | 7, 7, false),
+            (u64::MAX, u64::MAX >> 1, false),
+        ] {
+            let named = NamedSeq { seq, acknowledged };
+            assert_eq!(NamedSeq::decode(raw), named);
+            assert_eq!(named.encode(), raw);
+        }
+        assert_eq!(NamedSeq::seen(7).encode(), 1 << 63 | 7);
+        assert_eq!(NamedSeq::seen(0).encode(), 0, "nothing");
+    }
 
     fn ack(ack_seq: u64, ranges: &[(u64, u64)]) -> StreamAckRanges {
         StreamAckRanges {
