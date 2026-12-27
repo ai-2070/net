@@ -1,0 +1,23 @@
+net/crates/net/docs/ORGANIZATIONS.md
+  s_23cc144f43afd8::t_a6dc634b826895 85-86
+net/crates/net/src/adapter/net/mesh.rs
+  s_23cc144f43afd8::t_7eb4dbe76829ae 37185,37193-37194,37196-37199,37202-37203,77484-77487
+net/crates/net/src/adapter/net/session_membership_wiring_tests.rs
+  s_23cc144f43afd8::t_f3d06aaef503d1 1-49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "be3994baa195c6bf2ce650d92cd4d10d5341fc80",
+  "prompts": {},
+  "sessions": {
+    "s_23cc144f43afd8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d3a7f7c2-bef2-4760-aa6a-17e6a9c1d89b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
