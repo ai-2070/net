@@ -10,6 +10,8 @@ mod blob;
 mod capability_aggregation;
 #[cfg(feature = "cortex")]
 mod cortex;
+#[cfg(feature = "net")]
+mod island_claim;
 mod runtime_guard;
 #[cfg(feature = "dataforts")]
 mod transport;
@@ -1692,6 +1694,7 @@ mod mesh_bindings {
             capability_parts=None,
             peer_store=None,
             inbound_queue_bytes=None,
+            island_voters=None,
             protected_call_limits=None,
             admission_replay=None,
         ))]
@@ -1776,6 +1779,9 @@ mod mesh_bindings {
             // inbound_queue_bytes: the most event bytes held for the
             // receive calls; None = 64 MiB.
             inbound_queue_bytes: Option<usize>,
+            // island_voters: the node ids that vote on exclusive island
+            // claims, the same on every node; None = the island's host.
+            island_voters: Option<Vec<u64>>,
             // protected_call_limits / admission_replay: dicts of the
             // limits on protected (org-admitted) calls. An absent key
             // keeps its default, an unknown one is refused.
@@ -1824,6 +1830,9 @@ mod mesh_bindings {
                     ));
                 }
                 config = config.with_inbound_queue_bytes(bytes);
+            }
+            if let Some(voters) = island_voters {
+                config = config.with_island_voters(voters);
             }
             // `MeshNode::new` validates both sets of limits.
             #[cfg(feature = "cortex")]
@@ -3259,7 +3268,8 @@ mod mesh_bindings {
         ///
         /// Not a lock: `"won"` means this node had heard of no other
         /// holder. Another node that claimed at the same time can hold the
-        /// island too, and neither is told.
+        /// island too, and neither is told. For one holder at a time there is
+        /// ``claim_island_exclusive``.
         fn reserve_island(
             &self,
             py: Python<'_>,
@@ -3325,6 +3335,51 @@ mod mesh_bindings {
             )?;
             py.detach(|| self.runtime.block_on(node.claim_island(&mc, until_unix_us)))
                 .map_err(|e| PyRuntimeError::new_err(format!("gang: {}", e)))
+        }
+
+        /// Match islands and hold the first one that no other node holds.
+        /// Returns an ``ExclusiveIsland``, or ``None`` when nothing matched
+        /// or all of it is taken. Raises ``TooFewVotersError`` if too few of the
+        /// island's voters answered.
+        #[pyo3(signature = (tags_all, tags_any=Vec::new(), tag_groups_all=Vec::new(), region=None, min_units=None, max_load=None, max_p50_latency_us=None, require_all=Vec::new(), require_any=Vec::new(), selection=None, load_band_target=None, prefer_capability=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn claim_island_exclusive(
+            &self,
+            py: Python<'_>,
+            tags_all: Vec<String>,
+            tags_any: Vec<String>,
+            tag_groups_all: Vec<Vec<String>>,
+            region: Option<String>,
+            min_units: Option<usize>,
+            max_load: Option<f64>,
+            max_p50_latency_us: Option<u32>,
+            require_all: Vec<String>,
+            require_any: Vec<String>,
+            selection: Option<String>,
+            load_band_target: Option<f64>,
+            prefer_capability: Option<String>,
+        ) -> PyResult<Option<crate::island_claim::ExclusiveIsland>> {
+            let node = self.get_node()?;
+            let mc = build_gang_criteria(
+                tags_all,
+                tags_any,
+                tag_groups_all,
+                region,
+                min_units,
+                max_load,
+                max_p50_latency_us,
+                require_all,
+                require_any,
+                selection,
+                load_band_target,
+                prefer_capability,
+            )?;
+            let claim = py
+                .detach(|| self.runtime.block_on(node.claim_island_exclusive(&mc)))
+                .map_err(crate::island_claim::claim_error)?;
+            Ok(claim.map(|claim| {
+                crate::island_claim::ExclusiveIsland::new(claim, self.runtime.clone())
+            }))
         }
 
         /// **Test-only** helper for the groups test suite.
@@ -4524,6 +4579,56 @@ mod mesh_bindings {
             })
         }
 
+        /// Async twin of ``NetMesh.claim_island_exclusive``.
+        #[pyo3(signature = (tags_all, tags_any=Vec::new(), tag_groups_all=Vec::new(), region=None, min_units=None, max_load=None, max_p50_latency_us=None, require_all=Vec::new(), require_any=Vec::new(), selection=None, load_band_target=None, prefer_capability=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn claim_island_exclusive<'py>(
+            &self,
+            py: Python<'py>,
+            tags_all: Vec<String>,
+            tags_any: Vec<String>,
+            tag_groups_all: Vec<Vec<String>>,
+            region: Option<String>,
+            min_units: Option<usize>,
+            max_load: Option<f64>,
+            max_p50_latency_us: Option<u32>,
+            require_all: Vec<String>,
+            require_any: Vec<String>,
+            selection: Option<String>,
+            load_band_target: Option<f64>,
+            prefer_capability: Option<String>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let node = self.node.clone();
+            let mc = build_gang_criteria(
+                tags_all,
+                tags_any,
+                tag_groups_all,
+                region,
+                min_units,
+                max_load,
+                max_p50_latency_us,
+                require_all,
+                require_any,
+                selection,
+                load_band_target,
+                prefer_capability,
+            )?;
+            let runtime = self._runtime.clone();
+            // On the node's own runtime, where the claim renews itself. If the
+            // Python task is cancelled, a claim that is won after that finds
+            // nobody to take it and is released.
+            let claiming = self
+                ._runtime
+                .spawn(async move { node.claim_island_exclusive(&mc).await });
+            pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                let claim = claiming
+                    .await
+                    .map_err(|e| PyRuntimeError::new_err(format!("gang: {e}")))?
+                    .map_err(crate::island_claim::claim_error)?;
+                Ok(claim.map(|claim| crate::island_claim::ExclusiveIsland::new(claim, runtime)))
+            })
+        }
+
         /// Broadcast a capability announcement to every directly-
         /// connected peer and self-index for `find_nodes` matches.
         fn announce_capabilities<'py>(
@@ -4760,6 +4865,13 @@ fn _net(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mesh_bindings::AsyncNetMesh>()?;
     #[cfg(feature = "net")]
     m.add_class::<mesh_bindings::AsyncNetStream>()?;
+    #[cfg(feature = "net")]
+    {
+        use island_claim::{ClaimLostError, ExclusiveIsland, TooFewVotersError};
+        m.add_class::<ExclusiveIsland>()?;
+        m.add("ClaimLostError", m.py().get_type::<ClaimLostError>())?;
+        m.add("TooFewVotersError", m.py().get_type::<TooFewVotersError>())?;
+    }
     #[cfg(feature = "net")]
     m.add("BackpressureError", m.py().get_type::<BackpressureError>())?;
     #[cfg(feature = "net")]

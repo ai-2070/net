@@ -390,7 +390,8 @@ operations:
       status: supported
       anchor: claimIslandExclusive
     Python:
-      status: not exposed
+      status: supported
+      anchor: claim_island_exclusive
     Go:
       status: supported
       anchor: ClaimIslandExclusive

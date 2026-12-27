@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Literal, Optional, TypedDict
 
 from net_sdk.capability import CapabilitySnapshot
+from net_sdk.island_claim import ExclusiveIsland
 
 # The PyO3 module is `_net`; binding classes and exceptions come from it.
 # `BackpressureError`, `NotConnectedError` and `SessionSupersededError`
@@ -203,6 +204,7 @@ class MeshNode:
         capability_parts: Optional[bool] = None,
         peer_store: Optional[str] = None,
         inbound_queue_bytes: Optional[int] = None,
+        island_voters: Optional[List[int]] = None,
         protected_call_limits: Optional[ProtectedCallLimits] = None,
         admission_replay: Optional[AdmissionReplayLimits] = None,
     ) -> None:
@@ -245,6 +247,15 @@ class MeshNode:
           calls. Past it, a reliable event waits with its sender, which sends
           it again, and a fire-and-forget one is dropped. Default 64 MiB; must
           be greater than 0.
+        - ``island_voters``: the ids of the nodes that vote on
+          :meth:`claim_island_exclusive`. Unset, the host of an island decides
+          alone who holds it: that needs no setting, and a claim ends when the
+          host restarts. With an odd number of voters, say three, a claim
+          survives the loss of the smaller half. It has to be the same on every
+          node of the mesh: two nodes with different voters can both win one
+          island. To change it, add or remove one voter on every node, and wait
+          30 seconds before the next. Every claimant has to be connected to the
+          voters. A voter needs an ``identity_seed``, as its id comes from that.
         - ``protected_call_limits``: how many protected (org-admitted) calls
           may be active at once: ``max_active_node`` (4096),
           ``max_active_per_caller`` (256), ``max_active_per_org`` (512).
@@ -288,6 +299,7 @@ class MeshNode:
             capability_parts=capability_parts,
             peer_store=peer_store,
             inbound_queue_bytes=inbound_queue_bytes,
+            island_voters=island_voters,
             protected_call_limits=protected_call_limits,
             admission_replay=admission_replay,
         )
@@ -1008,7 +1020,8 @@ class MeshNode:
 
         Not a lock: another node that claimed at the same time can hold the
         island too. Neither is told, and reserving again in time returns
-        ``"won"`` to both."""
+        ``"won"`` to both. For work that must not run twice use
+        :meth:`claim_island_exclusive`."""
         return self._native.reserve_island(island_id, until_unix_us)
 
     def release_island(self, island_id: int) -> str:
@@ -1051,6 +1064,58 @@ class MeshNode:
             load_band_target=load_band_target,
             prefer_capability=prefer_capability,
         )
+
+    def claim_island_exclusive(
+        self,
+        tags_all: List[str],
+        *,
+        tags_any: Optional[List[str]] = None,
+        tag_groups_all: Optional[List[List[str]]] = None,
+        region: Optional[str] = None,
+        min_units: Optional[int] = None,
+        max_load: Optional[float] = None,
+        max_p50_latency_us: Optional[int] = None,
+        require_all: Optional[List[str]] = None,
+        require_any: Optional[List[str]] = None,
+        selection: Optional[str] = None,
+        load_band_target: Optional[float] = None,
+        prefer_capability: Optional[str] = None,
+    ) -> Optional[ExclusiveIsland]:
+        """Match islands and hold the first one that no other node holds, for
+        work that must not run twice. ``None`` when nothing matched or all of it
+        is taken: try again later.
+
+            >>> claim = node.claim_island_exclusive(["gpu:h100"])
+            >>> if claim is not None:
+            ...     with claim:
+            ...         for step in steps:
+            ...             claim.check()  # raises ClaimLostError
+            ...             step(token=claim.fencing_token)
+
+        The claim renews itself; :class:`ExclusiveIsland` says how a loss is
+        told and what is not guaranteed. The host of the island decides who
+        holds it, or the nodes in ``island_voters``. Raises
+        :class:`TooFewVotersError` if too few of them answer. This waits for the
+        votes, up to 2 seconds for each island tried, without the GIL.
+
+        `reserve_island` on another node does not see an exclusive claim: use one
+        or the other for an island. Release claims before :meth:`shutdown`, or
+        the island stays taken for 30 seconds, as it does after a crash."""
+        native = self._native.claim_island_exclusive(
+            tags_all,
+            tags_any=tags_any or [],
+            tag_groups_all=tag_groups_all or [],
+            region=region,
+            min_units=min_units,
+            max_load=max_load,
+            max_p50_latency_us=max_p50_latency_us,
+            require_all=require_all or [],
+            require_any=require_any or [],
+            selection=selection,
+            load_band_target=load_band_target,
+            prefer_capability=prefer_capability,
+        )
+        return None if native is None else ExclusiveIsland(native)
 
     # ── Stream API ───────────────────────────────────────────────────
 
@@ -1270,6 +1335,47 @@ class AsyncMeshNode:
             max_inflight=max_inflight,
             max_wait_ms=max_wait_ms,
         )
+
+    # ── Islands ──────────────────────────────────────────────────────
+
+    async def claim_island_exclusive(
+        self,
+        tags_all: List[str],
+        *,
+        tags_any: Optional[List[str]] = None,
+        tag_groups_all: Optional[List[List[str]]] = None,
+        region: Optional[str] = None,
+        min_units: Optional[int] = None,
+        max_load: Optional[float] = None,
+        max_p50_latency_us: Optional[int] = None,
+        require_all: Optional[List[str]] = None,
+        require_any: Optional[List[str]] = None,
+        selection: Optional[str] = None,
+        load_band_target: Optional[float] = None,
+        prefer_capability: Optional[str] = None,
+    ) -> Optional[ExclusiveIsland]:
+        """:meth:`MeshNode.claim_island_exclusive`. A call that is cancelled
+        leaves nothing claimed.
+
+            >>> claim = await node.claim_island_exclusive(["gpu:h100"])
+            >>> if claim is not None:
+            ...     async with claim:
+            ...         await claim.run(train(claim.fencing_token))"""
+        native = await self._native.claim_island_exclusive(
+            tags_all,
+            tags_any=tags_any or [],
+            tag_groups_all=tag_groups_all or [],
+            region=region,
+            min_units=min_units,
+            max_load=max_load,
+            max_p50_latency_us=max_p50_latency_us,
+            require_all=require_all or [],
+            require_any=require_any or [],
+            selection=selection,
+            load_band_target=load_band_target,
+            prefer_capability=prefer_capability,
+        )
+        return None if native is None else ExclusiveIsland(native)
 
     # ── Receiving ────────────────────────────────────────────────────
 

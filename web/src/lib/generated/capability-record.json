@@ -462,7 +462,7 @@
           "status": "supported"
         },
         "Python": {
-          "status": "not exposed"
+          "status": "supported"
         },
         "Rust": {
           "status": "supported"

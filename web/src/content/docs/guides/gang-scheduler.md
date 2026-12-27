@@ -313,6 +313,16 @@ if (claim !== null) {
 }
 ```
 
+```python
+claim = node.claim_island_exclusive(["gpu:h100"], min_units=8, max_load=0.7)
+
+if claim is not None:
+    with claim:                    # releases it, and raises if it was lost
+        for step in steps:
+            claim.check()          # raises ClaimLostError when it is lost
+            step(claim.island, claim.fencing_token)
+```
+
 ```go
 claim, found, err := node.ClaimIslandExclusive(ctx, criteria)
 if err != nil || !found {
@@ -327,9 +337,10 @@ if err := train(claim.Context(), claim.Island(), claim.FencingToken()); err != n
 return claim.Release() // an ErrClaimLost if it was lost before
 ```
 
-`run` drops the job when the claim is lost, in Rust. TypeScript and Go cannot stop
-a job from outside: it has to follow the signal or the context, or call `check()`
-between its steps.
+`run` drops the job when the claim is lost, in Rust, and in Python
+`await claim.run(coroutine)` cancels it. TypeScript, Go and a Python thread cannot be
+stopped from outside: the job has to follow the signal or the context, or call
+`check()` between its steps.
 
 The claim renews itself, so there is no deadline to pass. If the node is cut
 off, the loss is told within 20 seconds, and at least 10 seconds before another
@@ -338,9 +349,11 @@ free within 30 seconds.
 
 **Who decides** is the island's host, which needs no setting. If the host restarts,
 the claim ends. To survive that, name an odd number of nodes that vote, with
-`MeshBuilder::island_voters` (`islandVoters` in the TypeScript config, `IslandVoters` in Go), the **same on every node** of the mesh: two nodes
-with different voters can both win. A node that has just started does not vote for
-30 seconds, and until enough do a claim fails with `TooFewVoters`.
+`MeshBuilder::island_voters` (`islandVoters` in TypeScript, `island_voters` in
+Python and C, `IslandVoters` in Go), the **same on every node** of the mesh: two
+nodes with different voters can both win. A node that has just started does not vote for
+30 seconds, and until enough do a claim fails with `TooFewVoters`
+(`TooFewVotersError` in TypeScript and Python, `ErrTooFewVoters` in Go).
 
 **What the claim cannot do** is take back what the job has already sent. A process
 that was paused may have a request on its way that arrives after the next holder
@@ -350,8 +363,7 @@ holder.
 
 Ordinary reservations do not see exclusive claims, so use one or the other for an
 island. C has the same with `net_mesh_claim_island_exclusive`, see
-[Memory and Threading](/docs/sdk/c/memory-and-threading). The Python SDK does
-not have exclusive claims yet.
+[Memory and Threading](/docs/sdk/c/memory-and-threading).
 
 ## What this does and does not guarantee
 

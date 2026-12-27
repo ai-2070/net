@@ -995,6 +995,46 @@ class StreamTerminals:
     def __enter__(self) -> "StreamTerminals": ...
     def __exit__(self, *args: object) -> bool: ...
 
+class ClaimLostError(RuntimeError):
+    """An exclusive claim was lost: work on the island has to stop now. Another
+    node may get it 10 seconds later."""
+
+    island: int
+    reason: str
+    """``"no_majority"``, ``"refused"``, ``"shutdown"`` or ``"released"``."""
+
+class TooFewVotersError(RuntimeError):
+    """Too few of an island's voters answered to say whether it is taken. A
+    voter that has just started answers nobody for 30 seconds."""
+
+class ExclusiveIsland:
+    """An island that this node holds and no other node does. It renews itself.
+
+    Returned by :meth:`NetMesh.claim_island_exclusive`. Use it as a context
+    manager, or call :meth:`release` when the work is done. Ask :meth:`check`
+    between the steps of the work, or have a thread in :meth:`wait_lost`.
+    """
+
+    @property
+    def island(self) -> int: ...
+    @property
+    def fencing_token(self) -> int:
+        """A number that is higher for every later holder of the island."""
+        ...
+    def check(self) -> None:
+        """Raise :class:`ClaimLostError` unless the island is held right now."""
+        ...
+    def wait_lost(self, timeout: Optional[float] = None) -> bool:
+        """Wait until the claim is lost or released, for ``timeout`` seconds at
+        most. ``True`` if it was, ``False`` if the island is still held."""
+        ...
+    def release(self) -> None:
+        """Give the island back. Raises :class:`ClaimLostError` if the claim had
+        been lost before, or released."""
+        ...
+    def __enter__(self) -> "ExclusiveIsland": ...
+    def __exit__(self, *args: object) -> bool: ...
+
 class NetStream:
     """Opaque handle to an open mesh stream between this node and a peer."""
 
@@ -1063,6 +1103,7 @@ class NetMesh:
         capability_parts: Optional[bool] = None,
         peer_store: Optional[str] = None,
         inbound_queue_bytes: Optional[int] = None,
+        island_voters: Optional[List[int]] = None,
         protected_call_limits: Optional[Dict[str, int]] = None,
         admission_replay: Optional[Dict[str, int]] = None,
     ) -> None:
@@ -1079,6 +1120,9 @@ class NetMesh:
           calls. Past it, a reliable event waits with its sender, which sends
           it again, and a fire-and-forget one is dropped. Default 64 MiB; must
           be greater than 0.
+        - ``island_voters``: the ids of the nodes that vote on
+          ``claim_island_exclusive``, the same on every node of the mesh. Unset,
+          the host of an island decides alone.
         - ``protected_call_limits``: how many protected (org-admitted) calls
           may be active at once: ``max_active_node`` (4096),
           ``max_active_per_caller`` (256), ``max_active_per_org`` (512).
@@ -1606,7 +1650,8 @@ class NetMesh:
 
         Not a lock: ``"won"`` means this node had heard of no other
         holder. Another node that claimed at the same time can hold the
-        island too, and neither is told."""
+        island too, and neither is told. For one holder at a time there is
+        ``claim_island_exclusive``."""
         ...
     def release_island(self, island: int) -> str:
         """Release ``island``. Returns ``"won"`` / ``"lost"``
@@ -1631,6 +1676,26 @@ class NetMesh:
         """Match + reserve the first available island in one call.
         Returns its id, or ``None`` when nothing matched / all
         contended. Not a lock, as for ``reserve_island``."""
+        ...
+    def claim_island_exclusive(
+        self,
+        tags_all: List[str],
+        tags_any: List[str] = ...,
+        tag_groups_all: List[List[str]] = ...,
+        region: Optional[str] = None,
+        min_units: Optional[int] = None,
+        max_load: Optional[float] = None,
+        max_p50_latency_us: Optional[int] = None,
+        require_all: List[str] = ...,
+        require_any: List[str] = ...,
+        selection: Optional[str] = None,
+        load_band_target: Optional[float] = None,
+        prefer_capability: Optional[str] = None,
+    ) -> Optional[ExclusiveIsland]:
+        """Match islands and hold the first one that no other node holds, for
+        work that must not run twice. ``None`` when nothing matched or all of it
+        is taken. Raises :class:`TooFewVotersError` if too few of the island's
+        voters answered."""
         ...
 
     # -- Placement filters ------------------------------------------
@@ -4170,6 +4235,23 @@ class AsyncNetMesh:
     ) -> None: ...
     async def accept(self, peer_node_id: int) -> str: ...
     async def push_to(self, peer_addr: str, json: str) -> bool: ...
+    async def claim_island_exclusive(
+        self,
+        tags_all: List[str],
+        tags_any: List[str] = ...,
+        tag_groups_all: List[List[str]] = ...,
+        region: Optional[str] = None,
+        min_units: Optional[int] = None,
+        max_load: Optional[float] = None,
+        max_p50_latency_us: Optional[int] = None,
+        require_all: List[str] = ...,
+        require_any: List[str] = ...,
+        selection: Optional[str] = None,
+        load_band_target: Optional[float] = None,
+        prefer_capability: Optional[str] = None,
+    ) -> Optional[ExclusiveIsland]:
+        """See :meth:`NetMesh.claim_island_exclusive`."""
+        ...
     async def poll(self, limit: int) -> List[StoredEvent]: ...
     def arrival_mark(self) -> str:
         """Where the node's arrivals stand now, as an opaque token: take it

@@ -2,7 +2,9 @@
 
 ## Status
 
-**Part 1, the core and the Rust SDK, is done on branch `LZL0/exclusive-claims`, 2026-12-27**, for review before the bindings. It builds on the quorum of [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md). Part 2 is TypeScript, Python, Go and C, as sketched below.
+**Done on branch `LZL0/exclusive-claims`, 2026-12-27/28**: the core and the Rust SDK, then C, Go, TypeScript and Python. It builds on the quorum of [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md).
+
+Decided by the owner: the island's host votes by default, the list of voters belongs to the node's configuration, the wire stays as it is, exclusive claims are not announced, and `ClaimGuard` stays as it is.
 
 ## Why
 
@@ -40,14 +42,14 @@ Three choices make it hard to misuse:
 - **A loss cannot be read past.** `run` returns a `Result` and has already stopped the job. `release` returns `Err` as well if the claim was lost before, so a caller that ignored everything else still learns it.
 - **The claim belongs to the task that renews it**, from the first vote on. A caller cancelled at any point leaves nothing taken.
 
-The same shape in the other languages. In none of them can the SDK stop a job by force, so the signal that a language uses for that carries the loss. A finalizer is never the only way to release.
+The same shape in the other languages. In none of them can the SDK stop a job by force, so the signal that a language uses for that carries the loss. A finalizer is only a safety net: it releases the island and says so (a process warning, a `ResourceWarning`, a line in the log). C has none. While a claim is held, no thread of the host language waits: Go and Python ask ten times a second, which does not block, and Node is called back.
 
 | | Claim | Loss | Release |
 |---|---|---|---|
-| TypeScript | `await mesh.claimIslandExclusive(criteria)`: `ExclusiveIsland \| null` | `await claim.run(async (signal) => ..)` aborts `signal` and rejects with `ClaimLostError` at once; `claim.signal`, `claim.check()` | `await claim.release()`, `await using` |
-| Python | `mesh.claim_island_exclusive([..tags], ..)`: `ExclusiveIsland \| None` | async: `await claim.run(coro)` cancels it and raises `ClaimLost`; blocking: `claim.check()` raises it | `with claim:` / `async with claim:`, `claim.release()` |
+| TypeScript | `await mesh.claimIslandExclusive(criteria)`: `ExclusiveIsland \| null` | `await claim.run(async (signal) => ..)` aborts `signal` and rejects with `ClaimLostError` at once; `claim.signal`, `claim.check()` | `await claim.release()`, `await using`. `node.shutdown()` rejects while a claim is held |
+| Python | `mesh.claim_island_exclusive([..tags], ..)`: `ExclusiveIsland \| None` | async: `await claim.run(coro)` cancels it and raises `ClaimLostError`; blocking: `claim.check()` raises it, `claim.wait_lost(timeout)` | `with claim:` / `async with claim:`, `claim.release()` |
 | Go | `node.ClaimIslandExclusive(ctx, criteria)`: `(claim, found, err)` | `claim.Context()` is cancelled, with `ErrClaimLost` as its cause; `claim.Check()` | `claim.Release()`, which returns `ErrClaimLost` if it was lost |
-| C | `net_mesh_claim_island_exclusive(node, criteria_json, &found, &claim)` | `net_island_claim_check(claim)`, `net_island_claim_wait_lost(claim, timeout_ms)` | `net_island_claim_release(claim)`, which frees the handle |
+| C | `net_mesh_claim_island_exclusive(node, criteria_json, &found, &claim)` | `net_island_claim_check(claim)`, `net_island_claim_wait_lost(claim, timeout_ms)` | `net_island_claim_release(claim)`, which says if it had been lost, then `net_island_claim_free(claim)` |
 
 The token is above 2^53, so it is a `bigint` in TypeScript. The builder option is `islandVoters`, `island_voters`, `IslandVoters`, and a list in the node's JSON config in C.
 
