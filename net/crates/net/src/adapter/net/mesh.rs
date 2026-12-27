@@ -654,7 +654,7 @@ fn queue_stream_grant(
             entry.insert(grant);
         }
         Entry::Occupied(mut entry) => {
-            grant.ack_seq = grant.ack_seq.max(entry.get().ack_seq);
+            grant.ack_seq = NamedSeq::replace(entry.get().ack_seq, grant.ack_seq);
             entry.insert(grant);
         }
     }
@@ -1081,9 +1081,9 @@ fn build_session_control_events(
         // stale grant/NACK with a fresher SACK (or a NACK for a gap
         // that had already healed). The codec invariant "every range
         // strictly above `ack_seq`" holds because both come from this
-        // one snapshot. A non-reliable stream contributes a zero
-        // cumulative ack (H-9) and no gap frames; a closed one, and one
-        // opened anew since, the ack queued with the grant.
+        // one snapshot. A non-reliable stream contributes how far it has
+        // seen, which acknowledges nothing, and no gap frames; a closed
+        // one, and one opened anew since, the ack queued with the grant.
         let (ack_seq, nack, ranges) = session
             .try_stream(stream_id)
             .map(|s| {
@@ -1093,15 +1093,14 @@ fn build_session_control_events(
                     } else {
                         Vec::new()
                     };
-                    (r.rx_ack_seq(), r.build_nack(), ranges)
+                    (r.rx_grant_seq(), r.build_nack(), ranges)
                 })
             })
-            .unwrap_or((0, None, Vec::new()));
+            .unwrap_or((queued_ack, None, Vec::new()));
         // A stream opened anew has only gaps its sender has nothing for.
-        let (ack_seq, nack, ranges) = if ack_seq < queued_ack {
-            (queued_ack, None, Vec::new())
-        } else {
-            (ack_seq, nack, ranges)
+        let (ack_seq, nack, ranges) = match NamedSeq::replace(queued_ack, ack_seq) {
+            said if said == ack_seq => (ack_seq, nack, ranges),
+            queued => (queued, None, Vec::new()),
         };
         let payload = StreamWindow {
             stream_id,
@@ -1347,9 +1346,9 @@ use super::subnet::{
     SubnetRevocationFloor, SubnetSubjectFloor, VerifiedGatewayContextSet, VerifiedSubnetContext,
 };
 use super::subprotocol::stream_window::{
-    StreamAckRanges, StreamNack, StreamReset, StreamResetAck, StreamWindow, MAX_ACK_RANGES,
-    STREAM_WINDOW_SIZE, SUBPROTOCOL_STREAM_ACK, SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET,
-    SUBPROTOCOL_STREAM_RESET_ACK, SUBPROTOCOL_STREAM_WINDOW,
+    NamedSeq, StreamAckRanges, StreamNack, StreamReset, StreamResetAck, StreamWindow,
+    MAX_ACK_RANGES, STREAM_WINDOW_SIZE, SUBPROTOCOL_STREAM_ACK, SUBPROTOCOL_STREAM_NACK,
+    SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_RESET_ACK, SUBPROTOCOL_STREAM_WINDOW,
 };
 use super::subprotocol::MigrationSubprotocolHandler;
 use super::transport::{
@@ -1468,7 +1467,7 @@ impl InboundQueue {
             Entry::Occupied(mut entry) if entry.get().released.is_none() => {
                 let credit = entry.get_mut();
                 credit.consumed = consumed;
-                credit.ack_seq = credit.ack_seq.max(ack_seq);
+                credit.ack_seq = NamedSeq::replace(credit.ack_seq, ack_seq);
                 credit.reported
             }
             // The sender goes on, so it has the credit it was given back.
@@ -38028,20 +38027,20 @@ impl MeshNode {
                     Ok(grant) => {
                         // Quarantine guard: a grant that arrives for a
                         // stream closed within `GRANT_QUARANTINE_WINDOW`
-                        // is dropped, even if the stream has already been
-                        // reopened with the same id. Without this the
-                        // in-flight grant from the *previous* lifetime
-                        // would spuriously credit the new `StreamState`
-                        // and let the sender exceed its intended window.
-                        // Grants for closed / unknown streams are also
-                        // dropped silently — the sender will time out on
-                        // its own.
+                        // is dropped. One opened again since is only in it if
+                        // the session has forgotten the stream before, so that
+                        // `apply_grant` could not tell the late grants of that.
+                        // One for a stream that is closed counts for the next.
+                        let Some(state) = session.try_stream(grant.stream_id) else {
+                            session.note_late_grant(&grant);
+                            continue;
+                        };
                         if session.is_grant_quarantined(grant.stream_id) {
                             tracing::debug!(
                                 stream_id = format!("{:#x}", grant.stream_id),
                                 "dropping StreamWindow grant for recently-closed stream"
                             );
-                        } else if let Some(state) = session.try_stream(grant.stream_id) {
+                        } else {
                             state.apply_grant(grant.total_consumed, grant.ack_seq);
                             // Prune the retransmit window up to the peer's
                             // cumulative ack (H-9) — stops acked packets
@@ -39800,7 +39799,7 @@ impl MeshNode {
             let accepted;
             (accepted, ack_seq) = match no_room_after {
                 Some(next_expected) => (false, next_expected),
-                None => stream.with_reliability(|r| (r.on_receive(seq), r.rx_ack_seq())),
+                None => stream.with_reliability(|r| (r.on_receive(seq), r.rx_grant_seq())),
             };
             if accepted {
                 stream.update_rx_seq(seq);
@@ -71017,6 +71016,40 @@ mod stream_ack_batching_tests {
         assert!(nacks.is_empty() && ranges.is_empty());
         let sent = StreamWindow::decode(&entries[0].1).unwrap();
         assert_eq!((sent.total_consumed, sent.ack_seq), (100, 5));
+    }
+
+    /// A receive half that waits for nothing names what it has seen. It becomes
+    /// reliable before the drain, and its acknowledgement goes out, not the name
+    /// queued before. The other way round, with the half closed and opened anew,
+    /// the acknowledgement stays until the new one has seen more.
+    #[test]
+    fn a_name_and_an_acknowledgement_take_turns() {
+        let addr = "127.0.0.1:7010";
+        let s = session_at(addr);
+        let sent = |queued: &[u64]| {
+            let mut queue = HashMap::new();
+            for &ack_seq in queued {
+                let grant = PendingStreamGrant {
+                    ack_seq,
+                    ..pending(&s, addr, 100)
+                };
+                queue_stream_grant(&mut queue, 1, grant);
+            }
+            let (_, _, grants) = &group_grants_by_session(queue)[&s.session_id()];
+            let (entries, ..) = build_session_control_events(&s, grants, true);
+            StreamWindow::decode(&entries[0].1).unwrap().ack_seq
+        };
+        let seen = |seq| NamedSeq::seen(seq).encode();
+        assert_eq!(sent(&[seen(6), 2]), 2);
+        assert_eq!(sent(&[2, seen(6)]), seen(6));
+        assert_eq!(sent(&[6, seen(6)]), 6);
+        assert_eq!(sent(&[seen(7), seen(3)]), seen(7));
+
+        let half = |reliable| s.get_or_create_stream_for_packet(1, reliable, None);
+        half(false).with_reliability(|r| r.on_receive(8));
+        assert_eq!(sent(&[6]), seen(9));
+        half(true).with_reliability(|r| r.on_receive(0));
+        assert_eq!(sent(&[seen(9)]), 1);
     }
 
     /// Grant entries stay paired (stream id ↔ encoded event) so the

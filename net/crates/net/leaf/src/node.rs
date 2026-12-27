@@ -59,8 +59,8 @@ use net_wire::channel::membership::{self, AckReason, MembershipMsg};
 use net_wire::reliability::ReliableStream;
 use net_wire::route_codec::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use net_wire::stream_window::{
-    StreamWindow, SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET, SUBPROTOCOL_STREAM_RESET_ACK,
-    SUBPROTOCOL_STREAM_WINDOW,
+    NamedSeq, StreamWindow, SUBPROTOCOL_STREAM_NACK, SUBPROTOCOL_STREAM_RESET,
+    SUBPROTOCOL_STREAM_RESET_ACK, SUBPROTOCOL_STREAM_WINDOW,
 };
 
 /// One thing that happened, as the SDK sees it.
@@ -4476,12 +4476,13 @@ impl LeafNode {
     ///   failing with backpressure. An advance of the ack position
     ///   therefore goes out at once.
     ///
-    /// A fire-and-forget stream has no cumulative ack (`ack_seq`
-    /// stays 0), so its frames keep the volume cadence exactly.
+    /// A fire-and-forget stream has no cumulative ack (`ack_seq` only
+    /// names what was seen), so its frames keep the volume cadence.
     fn maybe_grant(&mut self, peer: NodeId, incarnation: u64, grant: StreamWindow) {
         let key = (incarnation, grant.stream_id);
         let acknowledged = self.acks_sent.get(&key).copied().unwrap_or(0);
-        if grant.ack_seq <= acknowledged {
+        let named = NamedSeq::decode(grant.ack_seq);
+        if !named.acknowledged || named.seq <= acknowledged {
             let last = self.grants_sent.get(&key).copied().unwrap_or(0);
             let threshold = self
                 .sessions
@@ -4489,6 +4490,9 @@ impl LeafNode {
                 .and_then(|s| s.wire().try_stream(grant.stream_id))
                 .map(|s| u64::from(s.rx_credit().window_bytes()) / 2)
                 .unwrap_or(0)
+                // A sender that opened the stream again sends no more than was
+                // reported before, until it hears from this one.
+                .min(if last > 0 { last / 2 } else { u64::MAX })
                 .max(1);
             if grant.total_consumed.saturating_sub(last) < threshold {
                 return;
@@ -4521,7 +4525,9 @@ impl LeafNode {
             self.counters.credit_grant_sent();
             let key = (incarnation, frame.stream_id);
             self.grants_sent.insert(key, frame.total_consumed);
-            self.acks_sent.insert(key, frame.ack_seq);
+            let named = NamedSeq::decode(frame.ack_seq);
+            let acknowledged = if named.acknowledged { named.seq } else { 0 };
+            self.acks_sent.insert(key, acknowledged);
         }
     }
 
@@ -4580,6 +4586,8 @@ impl LeafNode {
                     // `tx_bytes_sent` watermark that stops a hostile
                     // grant underflowing it.
                     stream.apply_grant(grant.total_consumed, grant.ack_seq);
+                } else {
+                    session.wire().note_late_grant(&grant);
                 }
                 session.apply_ack(grant.stream_id, grant.ack_seq);
                 self.flush_rpc_frames();
@@ -7774,6 +7782,34 @@ mod tests {
         a.stream_send(reopened, b"reply").expect("send");
         pump(&mut a, &mut b);
         assert_eq!(delivered(&mut b), vec![b"reply".to_vec()]);
+    }
+
+    /// A fire-and-forget stream closed just after its first grant and opened
+    /// again sends on, though nothing reports each packet of it.
+    #[test]
+    fn a_fire_and_forget_stream_opened_again_does_not_wait_for_a_grant() {
+        const STREAM: u64 = crate::stream::LEAF_STREAM_DISCRIMINATOR | 27;
+        let (mut a, mut b) = pair();
+        let bid = b.node_id();
+        let window = net_wire::stream::DEFAULT_STREAM_WINDOW_BYTES as usize;
+        for messages in [window / 2 / 4_096, 3 * window / 4_096] {
+            let mode = Reliability::FireAndForget;
+            let send = a
+                .open_stream(bid, "again", mode, Some(STREAM), Some(27))
+                .expect("open");
+            for n in 0..messages {
+                a.stream_send(send, &[0x7E; 4_096])
+                    .unwrap_or_else(|e| panic!("{n} of {messages}: {e:?}"));
+                pump(&mut a, &mut b);
+                pump(&mut b, &mut a);
+            }
+            assert_eq!(delivered(&mut b).len(), messages);
+            let wire = a.sessions.get(bid).expect("session").wire();
+            let grants = wire.try_stream(STREAM).expect("open");
+            assert!(grants.credit_grants_received() > 0);
+            drop(grants);
+            wire.close_stream(STREAM); // As a node does.
+        }
     }
 
     /// The field report's own shape, on the fire-and-forget mode
