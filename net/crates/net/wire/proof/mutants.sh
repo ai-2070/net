@@ -103,7 +103,12 @@ replaced-removal-forgotten|receiver|s/if known_until > expiry {/if false {/
 late-removal-forgotten|receiver|s/if record.body.is_none() \&\& !state.is_known(&key, version, expiry) {/if false {/
 removal-shorter-than-what-it-removes|receiver|s/let lasting = expiry.max(known_until);/let lasting = expiry;/
 sweep-clears-its-own-note|receiver|s/| at < era,$/| at <= era,/
-complete-though-forgotten|receiver|/&& self.refused_overflow.is_none()/d
+complete-though-forgotten|receiver|s/ \&\& self.refused_overflow.is_none() \&\& whole$/ \&\& whole/
+complete-though-expired|receiver|s/x.is_full() \&\& !x.lapsed,/x.is_full(),/
+expired-entry-not-noted|receiver|s/^ *lapsed.push(entry.revision);/{}/
+expired-removal-not-noted|receiver|s/let mut lapsed = expired_revisions(&state.tombstones, era, secs);/let mut lapsed: Vec<u32> = Vec::new();/
+expired-revision-kept|receiver|s/^ *bitmap.lapsed = true;/bitmap.lapsed = false;/
+theorem-told-by-a-later-one|removal|s/calls@\[from\] is Tick && u >= v.1/calls@[from] is Tick \&\& u > v.1/
 removals-expire-at-once|receiver|/state.removed_unheld.retain(/,/);/s/u64::from(t.expiry) > secs/false/
 queue-keeps-partial|receiver|s/^            forget_partial(queue, id);/            {}/
 stays-removed-after-expiry|removal|s/ &&& outlasts(states, calls@, s, k, v, old(rx).*$//

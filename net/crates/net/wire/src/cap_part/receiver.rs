@@ -20,7 +20,11 @@
 //!   the `part_count` every part carries. A stream is complete when every
 //!   revision `0 ..= r` of its era is, `r` being the highest revision any
 //!   part or refresh named. [`CapPartReceiver::missing`] and
-//!   [`CapPartReceiver::wants`] name what is not.
+//!   [`CapPartReceiver::wants`] name what is not. A revision that said
+//!   something which expired here, while the stream stands, is not complete
+//!   either: the refreshes were missed. Once a part or refresh of the era
+//!   arrives, its parts are missing again. Until then nobody is asked, as
+//!   the origin may be gone.
 //! - **Last writer wins, per entry, by `(era, revision)`** (§6), with
 //!   tombstones, so parts are order-independent within an era. What is
 //!   known of an entry is known until the latest expiry of the records
@@ -525,11 +529,14 @@ struct Bitmap {
     flowing_ms: u64,
     arrivals: u32,
     highest_arrived: Option<u16>,
+    /// Whether something this revision said has expired here, so that its
+    /// parts count as never received ([`StreamState::lapse`]).
+    lapsed: bool,
 }
 
 #[cfg_attr(verus_only, verus_verify)]
 impl Bitmap {
-    #[cfg_attr(verus_only, verus_spec(b => ensures b.wf(), b.part_count == part_count, b.have == 0))]
+    #[cfg_attr(verus_only, verus_spec(b => ensures b.wf(), b.part_count == part_count, b.have == 0, forall|p: int| !#[trigger] b.owns(p)))]
     fn new(part_count: u16) -> Self {
         let bitmap = Self {
             part_count,
@@ -540,9 +547,13 @@ impl Bitmap {
             flowing_ms: 0,
             arrivals: 0,
             highest_arrived: None,
+            lapsed: false,
         };
         #[cfg(verus_only)]
-        proof! { zeros_none(bitmap.bits@, part_count as nat); }
+        proof! {
+            zeros_none(bitmap.bits@, part_count as nat);
+            assert forall|p: int| !#[trigger] bitmap.owns(p) by { if 0 <= p < part_count { zero_bit((p % 64) as u64); assert(bitmap.bits@[p / 64] == 0); } }
+        }
         bitmap
     }
 
@@ -558,6 +569,7 @@ impl Bitmap {
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).wf(), part < old(self).part_count,
         ensures final(self).wf(), *final(self) == (Bitmap { bits: final(self).bits, have: final(self).have, ..*old(self) }),
+            forall|p: int| #[trigger] final(self).owns(p) ==> old(self).owns(p) || p == part,
     ))]
     fn set(&mut self, part: u16) {
         let i = usize::from(part);
@@ -578,6 +590,7 @@ impl Bitmap {
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).wf(), part < old(self).part_count,
         ensures final(self).wf(), final(self).part_count == old(self).part_count,
+            forall|p: int| #[trigger] final(self).owns(p) ==> old(self).owns(p) || p == part,
     ))]
     fn arrive(&mut self, part: u16, now_ms: u64) {
         let had = self.have;
@@ -598,6 +611,7 @@ impl Bitmap {
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).wf(), part < old(self).part_count,
         ensures final(self).wf(), final(self).part_count == old(self).part_count, final(self).full() ==> old(self).full(),
+            forall|p: int| #[trigger] final(self).owns(p) ==> old(self).owns(p),
     ))]
     fn clear(&mut self, part: u16) {
         let i = usize::from(part);
@@ -706,17 +720,50 @@ fn knows(
     )
 }
 
-/// The expiry `known` has for `key`, if it is of `era`; else 0.
+/// The revisions of `era` that said what of `known` has expired at `secs`.
+#[cfg_attr(verus_only, verus_spec(revisions =>
+    requires hash_map_inv(known),
+    ensures expired_named(known@, era, secs, revisions@),
+))]
+fn expired_revisions(known: &HashMap<EntryKey, Tombstone>, era: u64, secs: u64) -> Vec<u32> {
+    #[cfg(verus_only)]
+    proof! { broadcast use all_keys; }
+    let expired = known.values().filter(
+        #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (t.era == era && t.expiry <= secs)))]
+        |t: &&Tombstone| t.era == era && u64::from(t.expiry) <= secs,
+    );
+    let revisions: Vec<u32> = expired
+        .map(
+            #[cfg_attr(verus_only, verus_spec(r: u32 => ensures r == t.revision))]
+            |t: &Tombstone| t.revision,
+        )
+        .collect();
+    #[cfg(verus_only)]
+    proof! {
+        let all = IteratorSpec::remaining(&filter_iter(expired));
+        values_refs(known@, all);
+        assert forall|k: EntryKey| #[trigger] known@.contains_key(k) && known@[k].era == era && known@[k].expiry <= secs implies revisions@.contains(known@[k].revision) by {
+            let i = choose|i: int| 0 <= i < all.len() && *#[trigger] all[i] == known@[k];
+            kept_is_there(all, filter_keep(expired), IteratorSpec::remaining(&expired), i);
+            let j = choose|j: int| 0 <= j < IteratorSpec::remaining(&expired).len() && IteratorSpec::remaining(&expired)[j] == all[i];
+            assert(revisions@[j] == known@[k].revision);
+        }
+    }
+    revisions
+}
+
+/// The revision and the expiry `known` has for `key`, if it is of `era`; else
+/// zeros.
 #[cfg_attr(verus_only, verus_spec(r =>
     requires hash_map_inv(known),
-    ensures r == until_in(known@, *key, era),
+    ensures r.0 == said_in(known@, *key, era), r.1 == until_in(known@, *key, era),
 ))]
-fn expiry_in(known: &HashMap<EntryKey, Tombstone>, key: &EntryKey, era: u64) -> u32 {
+fn known_in(known: &HashMap<EntryKey, Tombstone>, key: &EntryKey, era: u64) -> (u32, u32) {
     #[cfg(verus_only)]
     proof! { broadcast use all_keys; }
     match known.get(key) {
-        Some(t) if t.era == era => t.expiry,
-        _ => 0,
+        Some(t) if t.era == era => (t.revision, t.expiry),
+        _ => (0, 0),
     }
 }
 
@@ -765,6 +812,8 @@ struct StreamState {
     skipped: HashSet<(EntryKey, u32)>,
     complete: bool,
     swept: bool,
+    /// Whether some revision has lapsed ([`Bitmap::lapsed`]).
+    lapsed: bool,
 }
 
 /// The key of `record` in `scope`.
@@ -838,6 +887,7 @@ impl StreamState {
             skipped: HashSet::new(),
             complete: false,
             swept: false,
+            lapsed: false,
         }
     }
 
@@ -898,6 +948,7 @@ impl StreamState {
             *final(self) == (StreamState { entries: final(self).entries, held_bytes: final(self).held_bytes, ..*old(self) }),
             final(self).maps_ok(), final(self).entries@ == old(self).entries@.remove(*key), final(self).held_bytes == total(final(self).entries@),
             final(self).held_bytes <= old(self).held_bytes, gone is Some <==> old(self).entries@.contains_key(*key),
+            gone is Some ==> gone->0 == old(self).entries@[*key],
     ))]
     fn remove_entry(&mut self, key: &EntryKey) -> Option<Entry> {
         #[cfg(verus_only)]
@@ -942,25 +993,28 @@ impl StreamState {
                 )
     }
 
-    /// Until when something is known of `key` in the current era: 0 if
-    /// nothing is. (Of an older era nothing need be known: none of its
-    /// records is taken in any more.)
+    /// The latest revision in which something is known of `key` in the current
+    /// era, and until when something is: zeros if nothing is. (Of an older
+    /// era nothing need be known: none of its records is taken in any more.)
     #[cfg_attr(verus_only, verus_spec(r =>
         requires self.maps_ok(),
-        ensures r == self.until(*key),
+        ensures r.0 == self.said(*key), r.1 == self.until(*key),
     ))]
-    fn known_until(&self, key: &EntryKey) -> u32 {
+    fn known(&self, key: &EntryKey) -> (u32, u32) {
         #[cfg(verus_only)]
         proof! { broadcast use all_keys; }
         let era = self.era;
         let entry = match self.entries.get(key) {
-            Some(e) if e.era == era => e.expiry,
-            _ => 0,
+            Some(e) if e.era == era => (e.revision, e.expiry),
+            _ => (0, 0),
         };
-        entry
-            .max(expiry_in(&self.tombstones, key, era))
-            .max(expiry_in(&self.refused, key, era))
-            .max(expiry_in(&self.removed_unheld, key, era))
+        let removal = known_in(&self.tombstones, key, era);
+        let refusal = known_in(&self.refused, key, era);
+        let remembered = known_in(&self.removed_unheld, key, era);
+        (
+            entry.0.max(removal.0).max(refusal.0).max(remembered.0),
+            entry.1.max(removal.1).max(refusal.1).max(remembered.1),
+        )
     }
 
     /// Remember that `key` is known at `version` until `expiry`, or at a later
@@ -1043,12 +1097,104 @@ impl StreamState {
         }
     }
 
-    #[cfg_attr(verus_only, verus_spec(r => ensures r ==> self.refused_overflow is None))]
+    /// Something that `revisions` said has expired here while the stream
+    /// stands: the refreshes that kept it alive elsewhere were missed. What is
+    /// gone cannot keep an older record out any more, nor can a stream without
+    /// it be complete, so those revisions count as never received.
+    ///
+    /// They are not asked for yet ([`Self::ask_again`]): most often the origin
+    /// is gone, and the rest of the stream is about to expire as well.
+    #[cfg_attr(verus_only, verus_spec(
+        requires btree_map_inv(&old(self).revisions),
+        ensures
+            *final(self) == (StreamState { revisions: final(self).revisions, lapsed: final(self).lapsed, ..*old(self) }),
+            btree_map_inv(&final(self).revisions), final(self).same_revisions(*old(self)),
+            forall|r: u32| #[trigger] final(self).revisions@.contains_key(r) ==>
+                final(self).revisions@[r] == (Bitmap { lapsed: final(self).revisions@[r].lapsed, ..old(self).revisions@[r] }),
+            forall|i: int, p: int| 0 <= i < revisions@.len() ==> !#[trigger] final(self).owns(#[trigger] revisions@[i], p),
+    ))]
+    fn lapse(&mut self, revisions: &[u32]) {
+        #[cfg_attr(verus_only, verus_spec(it =>
+                invariant
+                    it.seq().len() == revisions@.len(), forall|i: int| 0 <= i < revisions@.len() ==> *#[trigger] it.seq()[i] == revisions@[i],
+                    *self == (StreamState { revisions: self.revisions, lapsed: self.lapsed, ..*old(self) }),
+                    btree_map_inv(&self.revisions), self.same_revisions(*old(self)),
+                    forall|r: u32| #[trigger] self.revisions@.contains_key(r) ==> self.revisions@[r] == (Bitmap { lapsed: self.revisions@[r].lapsed, ..old(self).revisions@[r] }),
+                    forall|i: int, p: int| 0 <= i < it.index() ==> !#[trigger] self.owns(#[trigger] revisions@[i], p),
+        ))]
+        for revision in revisions {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost before = *self; }
+            if let Some(bitmap) = self.revisions.get_mut(revision) {
+                bitmap.lapsed = true;
+                self.lapsed = true;
+            }
+            #[cfg(verus_only)]
+            proof! {
+                self.one_changed(before, *old(self), *revision);
+                assert forall|i: int, p: int| 0 <= i < it.index() + 1 implies !#[trigger] self.owns(#[trigger] revisions@[i], p) by { if i < it.index() { assert(!before.owns(revisions@[i], p)); } }
+            }
+        }
+    }
+
+    /// The stream was heard of again in its era, so there is someone to ask:
+    /// the parts of the lapsed revisions are missing from now on.
+    #[cfg_attr(verus_only, verus_spec(
+        requires btree_map_inv(&old(self).revisions), forall|r: u32| #[trigger] old(self).revisions@.contains_key(r) ==> old(self).revisions@[r].wf(),
+        ensures
+            *final(self) == (StreamState { revisions: final(self).revisions, lapsed: false, ..*old(self) }),
+            btree_map_inv(&final(self).revisions), final(self).same_revisions(*old(self)),
+            forall|r: u32| #[trigger] final(self).revisions@.contains_key(r) ==> final(self).revisions@[r].wf()
+                && (!old(self).revisions@[r].lapsed ==> final(self).revisions@[r] == old(self).revisions@[r])
+                && (final(self).revisions@[r].full() ==> old(self).revisions@[r].full()),
+    ))]
+    fn ask_again(&mut self) {
+        #[cfg_attr(verus_only, verus_spec(
+                invariant
+                    *self == (StreamState { revisions: self.revisions, ..*old(self) }),
+                    btree_map_inv(&self.revisions), self.same_revisions(*old(self)),
+                    forall|r: u32| #[trigger] self.revisions@.contains_key(r) ==> self.revisions@[r].wf()
+                        && (!old(self).revisions@[r].lapsed ==> self.revisions@[r] == old(self).revisions@[r])
+                        && (self.revisions@[r].full() ==> old(self).revisions@[r].full()),
+        ))]
+        for revision in 0..=self.highest_revision {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost before = *self; }
+            if let Some(bitmap) = self.revisions.get_mut(&revision) {
+                if bitmap.lapsed {
+                    #[cfg(verus_only)]
+                    proof! { count_le(bits_of(bitmap.bits@), bitmap.part_count as nat); }
+                    *bitmap = Bitmap::new(bitmap.part_count);
+                }
+            }
+            #[cfg(verus_only)]
+            proof! { self.one_changed(before, *old(self), revision); }
+        }
+        self.lapsed = false;
+    }
+
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires btree_map_inv(&self.revisions),
+        ensures r ==> self.refused_overflow is None && self.whole(),
+    ))]
     fn compute_complete(&self) -> bool {
-        self.refused.is_empty()
-            && self.refused_overflow.is_none()
-            && (0..=self.highest_revision)
-                .all(|r: u32| self.revisions.get(&r).is_some_and(Bitmap::is_full))
+        let mut all = 0..=self.highest_revision;
+        #[cfg(verus_only)]
+        proof_decl! { let ghost numbers = IteratorSpec::remaining(&all); }
+        let whole = all.all(
+            #[cfg_attr(verus_only, verus_spec(b: bool =>
+                requires btree_map_inv(&self.revisions),
+                ensures b ==> self.revisions@.contains_key(r) && self.revisions@[r].full() && !self.revisions@[r].lapsed))]
+            |r: u32| {
+                self.revisions.get(&r).is_some_and(
+                    #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (x.full() && !x.lapsed)))]
+                    |x: &Bitmap| x.is_full() && !x.lapsed,
+                )
+            },
+        );
+        #[cfg(verus_only)]
+        proof! { if whole { assert forall|r: u32| r <= self.highest_revision implies #[trigger] self.revisions@.contains_key(r) && self.revisions@[r].full() && !self.revisions@[r].lapsed by { assert(numbers.len() == self.highest_revision + 1); assert(numbers[r as int] == r); } } }
+        self.refused.is_empty() && self.refused_overflow.is_none() && whole
     }
 }
 
@@ -1206,7 +1352,7 @@ impl CapPartReceiver {
             s.era == era
                 && s.revisions
                     .get(&revision)
-                    .is_some_and(|b| part_number < b.part_count && b.get(part_number))
+                    .is_some_and(|b| !b.lapsed && part_number < b.part_count && b.get(part_number))
         })
     }
 
@@ -1255,6 +1401,7 @@ impl CapPartReceiver {
             final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
                 (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
             verdict == PartVerdict::Accepted ==> final(self).buried(*old(self), StreamId { origin, scope: part.header.scope }, *part, now),
+            final(self).regains(*old(self), StreamId { origin, scope: part.header.scope }, *part),
     ))]
     pub fn receive(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
         self.expire_partials(now);
@@ -1294,7 +1441,7 @@ impl CapPartReceiver {
 
     #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause)]
     #[cfg_attr(verus_only, verifier::spinoff_prover)]
-    #[cfg_attr(verus_only, verifier::rlimit(40))]
+    #[cfg_attr(verus_only, verifier::rlimit(100))]
     #[cfg_attr(verus_only, verus_spec(verdict =>
         requires old(self).wf(), part.in_range(),
         ensures
@@ -1302,6 +1449,7 @@ impl CapPartReceiver {
             final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
                 (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
             verdict == PartVerdict::Accepted ==> final(self).buried(*old(self), StreamId { origin, scope: part.header.scope }, *part, now),
+            final(self).regains(*old(self), StreamId { origin, scope: part.header.scope }, *part),
     ))]
     fn receive_inner(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
         #[cfg(verus_only)]
@@ -1362,13 +1510,23 @@ impl CapPartReceiver {
             Some(_) => {}
         }
 
-        // From here on the stream is held, in the part's era.
+        // From here on the stream is held, in the part's era. What lapsed of
+        // it can be had again, as someone has a part of it that stands.
+        #[cfg(verus_only)]
+        proof_decl! { let ghost opened = *self; }
+        #[cfg(verus_only)]
+        proof! {
+            assert(opened.wf() && opened.streams@.contains_key(stream) && opened.streams@[stream].era == header.era);
+            if old(self).streams@.contains_key(stream) && old(self).streams@[stream].era < version.0 { opened.streams@[stream].started_keeps(old(self).streams@[stream], version.0); }
+            assert(opened.received(*old(self), stream, version, secs, true));
+        }
+        self.ask_again(stream);
         #[cfg(verus_only)]
         proof_decl! { let ghost begun = *self; }
         #[cfg(verus_only)]
         proof! {
             assert(begun.wf() && begun.streams@.contains_key(stream) && begun.streams@[stream].era == header.era);
-            if old(self).streams@.contains_key(stream) && old(self).streams@[stream].era < version.0 { begun.streams@[stream].started_keeps(old(self).streams@[stream], version.0); }
+            assert(begun.streams@[stream].regained(opened.streams@[stream], None));
             assert(begun.received(*old(self), stream, version, secs, true));
             assert forall|k: EntryKey| #[trigger] begun.streams@[stream].holds_at(k, version) implies old(self).streams@.contains_key(stream) && old(self).streams@[stream].holds_at(k, version) by {}
         }
@@ -1438,6 +1596,7 @@ impl CapPartReceiver {
             assert(noted.wf(profile));
             assert(noted.advance(begun.streams@[stream], version));
             assert(noted.keeps(begun.streams@[stream]));
+            assert(noted.regained(begun.streams@[stream], part.brings()));
         }
         match &part.payload {
             PartPayload::Refresh => {
@@ -1464,7 +1623,7 @@ impl CapPartReceiver {
                         invariant
                             it.seq().unref() =~= records@, self.interest == start.interest, stream.scope == header.scope,
                             applied_all(self.streams@[stream], start.streams@[stream], records@, it.index() as int, stream.scope, version, expiry, start.interest),
-                            self.sound(), self.moved(start, stream, version), version == (header.era, header.revision),
+                            self.sound(), self.moved(start, stream, version), version == (header.era, header.revision), header.revision <= start.streams@[stream].highest_revision,
                             start.streams@.contains_key(stream), start.streams@[stream].era == header.era,
                 ))]
                 for record in records {
@@ -1522,6 +1681,7 @@ impl CapPartReceiver {
             assert(applied.sound());
             assert(applied.grown(begun, stream, version));
             assert(applied.buried(*old(self), stream, *part, now));
+            assert(applied.streams@[stream].regained(begun.streams@[stream], part.brings()));
         }
         self.update_completeness(stream);
         #[cfg(verus_only)]
@@ -1540,6 +1700,40 @@ impl CapPartReceiver {
             assert(self.streams@[stream].keeps(settled.streams@[stream]) && settled.streams@[stream].keeps(applied.streams@[stream]));
         }
         PartVerdict::Accepted
+    }
+
+    /// What lapsed of `stream` is missing from now on
+    /// ([`StreamState::ask_again`]). An era from the future is left as it is:
+    /// refreshes do not extend it, so it would lapse time and again, and all
+    /// of it be asked for each time.
+    #[cfg_attr(verus_only, verus_spec(
+        requires old(self).wf(),
+        ensures
+            final(self).wf(), final(self).only(*old(self), stream), final(self).partials == old(self).partials,
+            old(self).streams@.contains_key(stream) ==> final(self).streams@[stream] == (StreamState {
+                revisions: final(self).streams@[stream].revisions, lapsed: final(self).streams@[stream].lapsed, ..old(self).streams@[stream] })
+                && final(self).streams@[stream].same_revisions(old(self).streams@[stream]),
+    ))]
+    fn ask_again(&mut self, stream: StreamId) {
+        #[cfg(verus_only)]
+        proof! { broadcast use all_keys; }
+        let Some(state) = self.streams.get_mut(&stream) else {
+            return;
+        };
+        if state.lapsed && !state.era_from_future {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost was = *state; }
+            state.ask_again();
+            #[cfg(verus_only)]
+            proof! {
+                assert(was.settled());
+                if was.complete { assert forall|r: u32| r <= state.highest_revision implies #[trigger] state.revisions@.contains_key(r) && state.revisions@[r].full() && !state.revisions@[r].lapsed by { assert(was.revisions@.contains_key(r)); } assert(state.refused_overflow is None); assert(whole(state.revisions@, state.highest_revision)); }
+                assert(state.complete == was.complete);
+                assert(state.swept_up()) by { if state.revisions@.contains_key(0) { assert(was.revisions@.contains_key(0)); } }
+                assert(state.settled());
+                assert(state.wf(self.profile));
+            }
+        }
     }
 
     /// Re-rank `stream` in the eviction order: whether it holds an entry
@@ -1743,7 +1937,7 @@ impl CapPartReceiver {
 
     /// Apply one whole record at `(era, revision)` (§6).
     #[cfg_attr(verus_only, verus_spec(
-        requires old(self).sound(), old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era,
+        requires old(self).sound(), old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era && revision <= old(self).streams@[stream].highest_revision,
         ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials_from(*old(self)),
             old(self).streams@.contains_key(stream)
                 ==> applied(final(self).streams@[stream], old(self).streams@[stream], *record, stream.scope, (era, revision), expiry, old(self).interest),
@@ -1783,7 +1977,7 @@ impl CapPartReceiver {
         }
         // What is known of the key until later than this record expires stays
         // known until then.
-        let known_until = state.known_until(&key);
+        let (known_revision, known_until) = state.known(&key);
         let lasting = expiry.max(known_until);
         // A newer record of a key this receiver refused, or knows to be
         // removed, supersedes that (it is remembered again below if it does
@@ -1868,13 +2062,15 @@ impl CapPartReceiver {
                 };
                 let replaced = state.insert_entry(key, entry.clone());
                 if known_until > expiry {
-                    state.remember(key, version, known_until, &self.profile);
+                    // At the version it was known at: this record expires
+                    // first, and must be taken again then.
+                    state.remember(key, (era, known_revision), known_until, &self.profile);
                 }
                 #[cfg(verus_only)]
                 proof! {
                     assert(state.maps_ok()); assert(state.held_bytes == total(state.entries@)); assert(state.held_bytes <= self.profile.max_stream_bytes);
                     assert(state.entries@.len() + state.tombstones@.len() <= self.profile.max_entries_per_stream);
-                    state.record_keeps(was, key, version, lasting);
+                    state.entry_keeps(was, key, version);
                 }
                 self.events.push(ReceiverEvent::EntryUpserted {
                     stream,
@@ -1890,7 +2086,7 @@ impl CapPartReceiver {
     /// is whole (rules 7, 9).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(verus_only, verus_spec(requires
-            old(self).sound(), old(self).streams@.contains_key(stream), old(self).streams@[stream].era == era,
+            old(self).sound(), old(self).streams@.contains_key(stream), old(self).streams@[stream].era == era, revision <= old(self).streams@[stream].highest_revision,
             old(self).streams@[stream].revisions@.contains_key(revision), part_number < old(self).streams@[stream].revisions@[revision].part_count,
             framing.slice_index < framing.slice_count,
             old(self).partials@.contains_key(PartialId { stream, key: framing.entry_key, era, revision })
@@ -1925,7 +2121,7 @@ impl CapPartReceiver {
                 return;
             };
             if wanted && !state.is_stale(&key, version) {
-                let lasting = expiry.max(state.known_until(&key));
+                let lasting = expiry.max(state.known(&key).1);
                 self.refuse_record(stream, key, (era, revision, lasting));
                 #[cfg(verus_only)]
                 proof! { self.streams@[stream].record_keeps(old(self).streams@[stream], key, version, lasting); }
@@ -2073,7 +2269,7 @@ impl CapPartReceiver {
     /// the key cannot come back in its place.
     #[cfg_attr(verus_only, verus_spec(requires
             old(self).sound(),
-            old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era && !old(self).streams@[stream].stale(key, (era, revision)),
+            old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era && revision <= old(self).streams@[stream].highest_revision && !old(self).streams@[stream].stale(key, (era, revision)),
         ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials == old(self).partials,
             old(self).streams@.contains_key(stream) ==> {
                 &&& final(self).streams@[stream].but_for(old(self).streams@[stream], key)
@@ -2187,14 +2383,14 @@ impl CapPartReceiver {
         }
         if let Some(bitmap) = state.revisions.get_mut(&id.revision) {
             #[cfg(verus_only)]
-            proof_decl! { let ghost part_count = bitmap.part_count; let ghost was_full = bitmap.full(); }
+            proof_decl! { let ghost part_count = bitmap.part_count; let ghost was_full = bitmap.full(); let ghost held = *bitmap; }
             let slices = partial.slices.iter().filter_map(
                 #[cfg_attr(verus_only, verus_spec(r => ensures r is Some ==> *s == Some(*r->0)))]
                 |s: &Option<(u16, Bytes)>| -> Option<&(u16, Bytes)> { s.as_ref() },
             );
             #[cfg_attr(verus_only, verus_spec(it =>
                     invariant
-                        bitmap.wf(), bitmap.part_count == part_count, bitmap.full() ==> was_full,
+                        bitmap.wf(), bitmap.part_count == part_count, bitmap.full() ==> was_full, forall|p: int| #[trigger] bitmap.owns(p) ==> held.owns(p),
                         forall|i: int| 0 <= i < it.seq().len() && it.snapshot@.produces()[i] ==> (#[trigger] it.seq()[i]).0 < part_count,
             ))]
             for (part_number, _) in slices {
@@ -2207,11 +2403,18 @@ impl CapPartReceiver {
         #[cfg(verus_only)]
         proof! {
             assert(cleared.sound());
-            assert(cleared.calm(*old(self)));
+            let (now, then) = (cleared.streams@[id.stream], old(self).streams@[id.stream]);
+            now.one_changed(then, then, id.revision);
+            assert(cleared.loose(*old(self)));
         }
         self.update_completeness(id.stream);
         #[cfg(verus_only)]
-        proof! { self.calm_calm(cleared, *old(self)); }
+        proof! {
+            self.loose_loose(cleared, *old(self));
+            assert forall|s: StreamId| #[trigger] old(self).streams@.contains_key(s) && old(self).streams@[s].settled() implies self.streams@[s].settled() by {
+                assert(cleared.streams@.contains_key(s)); if s != id.stream { assert(cleared.streams@[s] == old(self).streams@[s]); }
+            }
+        }
     }
 
     /// Returns how many partials were dropped.
@@ -2390,6 +2593,19 @@ impl CapPartReceiver {
             };
             #[cfg(verus_only)]
             proof_decl! { let ghost was = *state; }
+            // The revisions of its era whose word for something ends here.
+            let era = state.era;
+            let mut lapsed = expired_revisions(&state.tombstones, era, secs);
+            let mut of_refused = expired_revisions(&state.refused, era, secs);
+            let mut of_unheld = expired_revisions(&state.removed_unheld, era, secs);
+            #[cfg(verus_only)]
+            proof_decl! { let ghost (x, y, z) = (lapsed@, of_refused@, of_unheld@); }
+            lapsed.append(&mut of_refused);
+            lapsed.append(&mut of_unheld);
+            #[cfg(verus_only)]
+            proof_decl! { let ghost named = lapsed@; }
+            #[cfg(verus_only)]
+            proof! { assert(named =~= x + y + z); in_sum(x, y, z); }
             let mut gone: Vec<EntryKey> = state
                 .entries
                 .iter()
@@ -2415,11 +2631,25 @@ impl CapPartReceiver {
             #[cfg_attr(verus_only, verus_spec(it =>
                     invariant
                         forall|i: int| 0 <= i < it.seq().len() ==> was.entries@.contains_key(#[trigger] it.seq()[i]) && was.entries@[it.seq()[i]].expiry <= secs,
-                        state.wf(profile), state.settled(), state.thinned(was), state.aged(was, secs),
+                        state.wf(profile), state.settled(), state.thinned(was), era == was.era,
+                        named.len() <= lapsed@.len(), forall|i: int| 0 <= i < named.len() ==> #[trigger] lapsed@[i] == named[i],
+                        forall|k: EntryKey| #[trigger] state.entries@.contains_key(k) ==> was.entries@.contains_key(k) && state.entries@[k] == was.entries@[k],
+                        forall|k: EntryKey| #[trigger] was.entries@.contains_key(k) && !state.entries@.contains_key(k)
+                            ==> was.entries@[k].expiry <= secs && (was.entries@[k].era == era ==> lapsed@.contains(was.entries@[k].revision)),
                         *state == (StreamState { entries: state.entries, held_bytes: state.held_bytes, ..was }),
             ))]
             for key in gone {
+                #[cfg(verus_only)]
+                proof_decl! { let ghost earlier = lapsed@; }
                 if let Some(entry) = state.remove_entry(&key) {
+                    if entry.era == era {
+                        lapsed.push(entry.revision);
+                    }
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert forall|r: u32| #[trigger] earlier.contains(r) implies lapsed@.contains(r) by { let i = choose|i: int| 0 <= i < earlier.len() && earlier[i] == r; assert(lapsed@[i] == r); }
+                        if was.entries@[key].era == era { assert(lapsed@[earlier.len() as int] == was.entries@[key].revision); }
+                    }
                     self.events.push(ReceiverEvent::EntryRemoved {
                         stream,
                         key,
@@ -2451,7 +2681,7 @@ impl CapPartReceiver {
             }
             let refusals_lapsed = state.refused.len() != refusals;
             #[cfg(verus_only)]
-            proof! { assert(state.wf(profile)); assert(state.settled()); assert(state.thinned(was)); assert(state.aged(was, secs)); }
+            proof! { assert(state.wf(profile)); assert(state.settled()); assert(state.thinned(was)); }
             let idle = state.entries.is_empty()
                 && state.tombstones.is_empty()
                 && state.refused.is_empty()
@@ -2461,26 +2691,47 @@ impl CapPartReceiver {
                     #[cfg_attr(verus_only, verus_spec(b: bool => ensures b == (id.stream == stream)))]
                     |id: &PartialId| id.stream == stream,
                 );
+            if !idle {
+                #[cfg(verus_only)]
+                proof_decl! { let ghost left = *state; }
+                if !lapsed.is_empty() {
+                    state.lapse(&lapsed);
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    assert(state.wf(profile) && state.swept_up());
+                    state.lapse_aged(left, was, secs, named, lapsed@);
+                }
+            }
             #[cfg(verus_only)]
             proof_decl! { let ghost mid = *self; }
             #[cfg(verus_only)]
-            proof! { assert(mid.wf() && mid.thinner(before)); assert(mid.aged(before, secs)); }
+            proof! { assert(mid.sound() && mid.thinner(before)); assert(!idle ==> mid.aged(before, secs) && mid.streams@[stream].swept_up()); }
             if idle {
                 if let Some(state) = self.streams.remove(&stream) {
                     self.order.remove(&(state.rank, stream));
                     self.incomplete.remove(&stream);
                 }
+                #[cfg(verus_only)]
+                proof! { assert(self.aged(before, secs)); }
             } else {
                 self.touch(stream, false);
-                if refusals_lapsed {
+                #[cfg(verus_only)]
+                proof_decl! { let ghost ranked = *self; }
+                if refusals_lapsed || !lapsed.is_empty() {
                     self.update_completeness(stream);
+                }
+                #[cfg(verus_only)]
+                proof! {
+                    let (now, then) = (self.streams@[stream], mid.streams@[stream]);
+                    assert(mid.streams@.contains_key(stream)); assert(ranked.streams@.contains_key(stream)); assert(ranked.streams@[stream].revisions == then.revisions && ranked.streams@[stream].swept == then.swept); assert(then.swept_up()); assert(ranked.streams@[stream].swept_up()); assert(ranked.streams@[stream].same_known(then)); assert(now.same_known(ranked.streams@[stream])); assert(now.same_known(then)); assert(self.aged(mid, secs));
+                    self.aged_aged(mid, before, secs);
                 }
             }
             #[cfg(verus_only)]
             proof! {
                 self.thinner_thinner(mid, before);
                 self.thinner_thinner(before, *old(self));
-                self.aged_aged(mid, before, secs);
                 self.aged_aged(before, *old(self), secs);
             }
         }

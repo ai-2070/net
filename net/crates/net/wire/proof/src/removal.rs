@@ -12,6 +12,8 @@ pub(super) open spec fn has(m: Map<EntryKey, Tombstone>, k: EntryKey, w: (u64, u
 }
 /// Until when `m` has `k`, if at a version of `era`.
 pub(super) open spec fn until_in(m: Map<EntryKey, Tombstone>, k: EntryKey, era: u64) -> u32 { if m.contains_key(k) && m[k].era == era { m[k].expiry } else { 0 } }
+/// The revision at which `m` has `k`, if of `era`.
+pub(super) open spec fn said_in(m: Map<EntryKey, Tombstone>, k: EntryKey, era: u64) -> u32 { if m.contains_key(k) && m[k].era == era { m[k].revision } else { 0 } }
 pub(super) open spec fn later(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
 /// The stream could not remember some refusal or removal of `w`'s era or a later one.
 pub(super) open spec fn lost(overflow: Option<u64>, w: (u64, u32)) -> bool { overflow matches Some(at) && at >= w.0 }
@@ -44,6 +46,11 @@ impl StreamState {
     pub(super) open spec fn until(self, k: EntryKey) -> u32 {
         let entry = if self.entries@.contains_key(k) && self.entries@[k].era == self.era { self.entries@[k].expiry } else { 0 };
         later(later(later(entry, until_in(self.tombstones@, k, self.era)), until_in(self.refused@, k, self.era)), until_in(self.removed_unheld@, k, self.era))
+    }
+    /// The latest revision at which something is known of `k` in the stream's era.
+    pub(super) open spec fn said(self, k: EntryKey) -> u32 {
+        let entry = if self.entries@.contains_key(k) && self.entries@[k].era == self.era { self.entries@[k].revision } else { 0 };
+        later(later(later(entry, said_in(self.tombstones@, k, self.era)), said_in(self.refused@, k, self.era)), said_in(self.removed_unheld@, k, self.era))
     }
     /// What is remembered of `k`, once `v` is to be remembered until `expiry`.
     pub(super) open spec fn memory(self, k: EntryKey, v: (u64, u32), expiry: u32) -> Tombstone {
@@ -82,6 +89,19 @@ impl StreamState {
                 others(self.refused@, b.refused@, key, k); others(self.removed_unheld@, b.removed_unheld@, key, k); }
         }
     }
+    /// An entry of `key` was taken in at `v`. If something was known of the key for longer than it stands, that is remembered.
+    pub(super) proof fn entry_keeps(self, b: Self, key: EntryKey, v: (u64, u32))
+        requires self.but_for(b, key), self.holds_at(key, v), b.era == v.0, !b.stale(key, v), b.eras_ok(),
+            self.entries@[key].expiry >= b.until(key) || self.refused_overflow == Some(v.0) || has(self.removed_unheld@, key, (b.era, b.said(key)), b.until(key) as int),
+        ensures self.keeps(b), forall|k: EntryKey| #[trigger] self.holds_at(k, v) ==> k == key || b.holds_at(k, v),
+    {
+        reveal(recalled);
+        assert forall|k: EntryKey| #[trigger] self.holds_at(k, v) implies k == key || b.holds_at(k, v) by { if k != key { others(self.entries@, b.entries@, key, k); } }
+        assert forall|k: EntryKey, w: (u64, u32), t: int| #[trigger] b.recalls(k, w, t) implies self.recalls(k, w, t) by {
+            if k != key { others(self.entries@, b.entries@, key, k); others(self.tombstones@, b.tombstones@, key, k);
+                others(self.refused@, b.refused@, key, k); others(self.removed_unheld@, b.removed_unheld@, key, k); }
+        }
+    }
     /// A record that is old news changes nothing that is held, and a removal among them is known until it expires.
     pub(super) proof fn old_news(self, b: Self, k: EntryKey, v: (u64, u32), expiry: u32, removal: bool, p: ReceiverProfile)
         requires b.stale(k, v), b.wf(p), b.era == v.0, self.maps_ok(), self.refused@.len() + self.removed_unheld@.len() <= p.max_entries_per_stream,
@@ -109,7 +129,57 @@ impl StreamState {
         &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> b.entries@.contains_key(k) && self.entries@[k] == b.entries@[k]
         &&& forall|k: EntryKey| #[trigger] b.entries@.contains_key(k) && b.entries@[k].expiry > secs ==> self.entries@.contains_key(k)
         &&& outlived(self.tombstones@, b.tombstones@, secs) &&& outlived(self.refused@, b.refused@, secs) &&& outlived(self.removed_unheld@, b.removed_unheld@, secs)
+        &&& self.regained(b, None)
+        &&& forall|k: EntryKey| #[trigger] b.entries@.contains_key(k) && !self.entries@.contains_key(k) && b.entries@[k].era == b.era ==> self.lacks_all(b.entries@[k].revision)
+        &&& self.lapsed_with(b.tombstones@, self.tombstones@) &&& self.lapsed_with(b.refused@, self.refused@) &&& self.lapsed_with(b.removed_unheld@, self.removed_unheld@)
     }
+    /// No part of revision `r` counts as received.
+    pub(super) open spec fn lacks_all(self, r: u32) -> bool { forall|p: int| !#[trigger] self.owns(r, p) }
+    /// What was in `b` and is not in `a` any more, of the stream's era, takes the revision that said it with it.
+    pub(super) open spec fn lapsed_with(self, b: Map<EntryKey, Tombstone>, a: Map<EntryKey, Tombstone>) -> bool {
+        forall|k: EntryKey| #[trigger] b.contains_key(k) && !a.contains_key(k) && b[k].era == self.era ==> self.lacks_all(b[k].revision)
+    }
+    /// `m` had what expired taken out, and then the revisions that `all` names lapsed.
+    pub(super) proof fn lapse_aged(self, m: Self, b: Self, secs: u64, named: Seq<u32>, all: Seq<u32>)
+        requires
+            self.era == b.era, m.era == b.era, self.refused_overflow == b.refused_overflow,
+            self.entries@ == m.entries@, self.tombstones@ == m.tombstones@, self.refused@ == m.refused@, self.removed_unheld@ == m.removed_unheld@,
+            forall|k: EntryKey| #[trigger] m.entries@.contains_key(k) ==> b.entries@.contains_key(k) && m.entries@[k] == b.entries@[k],
+            forall|k: EntryKey| #[trigger] b.entries@.contains_key(k) && !m.entries@.contains_key(k)
+                ==> b.entries@[k].expiry <= secs && (b.entries@[k].era == b.era ==> all.contains(b.entries@[k].revision)),
+            outlived(m.tombstones@, b.tombstones@, secs), outlived(m.refused@, b.refused@, secs), outlived(m.removed_unheld@, b.removed_unheld@, secs),
+            expired_named(b.tombstones@, b.era, secs, named), expired_named(b.refused@, b.era, secs, named), expired_named(b.removed_unheld@, b.era, secs, named),
+            named.len() <= all.len(), forall|i: int| 0 <= i < named.len() ==> #[trigger] all[i] == named[i],
+            self.regained(b, None), forall|i: int, p: int| 0 <= i < all.len() ==> !#[trigger] self.owns(#[trigger] all[i], p),
+        ensures self.aged(b, secs)
+    {
+        assert forall|r: u32| #[trigger] all.contains(r) implies self.lacks_all(r) by { let i = choose|i: int| 0 <= i < all.len() && all[i] == r; assert(forall|p: int| !#[trigger] self.owns(all[i], p)); }
+        assert forall|r: u32| #[trigger] named.contains(r) implies all.contains(r) by { let i = choose|i: int| 0 <= i < named.len() && named[i] == r; assert(all[i] == r); }
+        assert forall|k: EntryKey| #[trigger] b.tombstones@.contains_key(k) && !self.tombstones@.contains_key(k) && b.tombstones@[k].era == self.era implies self.lacks_all(b.tombstones@[k].revision) by { assert(named.contains(b.tombstones@[k].revision)); }
+        assert forall|k: EntryKey| #[trigger] b.refused@.contains_key(k) && !self.refused@.contains_key(k) && b.refused@[k].era == self.era implies self.lacks_all(b.refused@[k].revision) by { assert(named.contains(b.refused@[k].revision)); }
+        assert forall|k: EntryKey| #[trigger] b.removed_unheld@.contains_key(k) && !self.removed_unheld@.contains_key(k) && b.removed_unheld@[k].era == self.era implies self.lacks_all(b.removed_unheld@[k].revision) by { assert(named.contains(b.removed_unheld@[k].revision)); }
+    }
+    /// After a tick the stream still recalls what it did, or all of a revision that said so, or something newer, counts as missing.
+    pub(super) proof fn aged_or_lapsed(self, b: Self, secs: u64, k: EntryKey, w: (u64, u32)) -> (u: u32)
+        requires self.aged(b, secs), b.recalls(k, w, 0), b.era == w.0, b.eras_ok()
+        ensures self.recalls(k, w, 0) || (w.1 <= u <= self.highest_revision && self.lacks_all(u))
+    {
+        reveal(recalled);
+        if has(b.tombstones@, k, w, 0) { b.tombstones@[k].revision } else if has(b.refused@, k, w, 0) { b.refused@[k].revision }
+        else if has(b.removed_unheld@, k, w, 0) { b.removed_unheld@[k].revision } else { b.entries@[k].revision }
+    }
+}
+pub(super) proof fn in_sum(x: Seq<u32>, y: Seq<u32>, z: Seq<u32>)
+    ensures forall|r: u32| #[trigger] x.contains(r) ==> (x + y + z).contains(r), forall|r: u32| #[trigger] y.contains(r) ==> (x + y + z).contains(r), forall|r: u32| #[trigger] z.contains(r) ==> (x + y + z).contains(r),
+{
+    let all = x + y + z;
+    assert forall|r: u32| #[trigger] x.contains(r) implies all.contains(r) by { let i = choose|i: int| 0 <= i < x.len() && x[i] == r; assert(all[i] == r); }
+    assert forall|r: u32| #[trigger] y.contains(r) implies all.contains(r) by { let i = choose|i: int| 0 <= i < y.len() && y[i] == r; assert(all[x.len() + i] == r); }
+    assert forall|r: u32| #[trigger] z.contains(r) implies all.contains(r) by { let i = choose|i: int| 0 <= i < z.len() && z[i] == r; assert(all[x.len() + y.len() + i] == r); }
+}
+/// `revisions` has the revision of each of `m` that is of `era` and has expired at `secs`.
+pub(super) open spec fn expired_named(m: Map<EntryKey, Tombstone>, era: u64, secs: u64, revisions: Seq<u32>) -> bool {
+    forall|k: EntryKey| #[trigger] m.contains_key(k) && m[k].era == era && m[k].expiry <= secs ==> revisions.contains(m[k].revision)
 }
 pub(super) open spec fn outlived(a: Map<EntryKey, Tombstone>, b: Map<EntryKey, Tombstone>, secs: u64) -> bool {
     &&& forall|k: EntryKey| #[trigger] a.contains_key(k) ==> b.contains_key(k) && a[k] == b[k]
@@ -247,6 +317,125 @@ fn stays_removed(rx: &mut CapPartReceiver, peer: u64, origin: u64, part: Part<'_
             if outlasts(states@, all, s, k, v, t) && states@[0].streams@[s].recalls(k, v, t) {
                 recalled_throughout(states@, all, s, k, v, t, all.len() as int);
                 reveal(recalled);
+            }
+        }
+    }
+    (verdict, states)
+}
+
+/// Among `calls` from `from` to before `to`, part `p` of revision `u` of `era` arrives for `s`.
+spec fn arrives(calls: Seq<Call<'_>>, s: StreamId, era: u64, u: u32, p: int, from: int, to: int) -> bool {
+    exists|j: int| from <= j < to && (#[trigger] calls[j] matches Call::Receive { origin, part, .. }
+        && s == (StreamId { origin, scope: part.header.scope }) && part.header.era == era && !(part.payload is Refresh) && part.header.revision == u && part.header.part_number == p)
+}
+/// Before call `n` a tick made the stream forget what it knew of an entry at revision `w.1` or later, and all it has
+/// received since of revision `u`, one that said such a thing, arrived after that tick, the call `from`.
+spec fn again(states: Seq<CapPartReceiver>, calls: Seq<Call<'_>>, s: StreamId, w: (u64, u32), n: int, from: int, u: u32) -> bool {
+    &&& 0 <= from < n &&& calls[from] is Tick &&& w.1 <= u <= states[n].streams@[s].highest_revision
+    &&& forall|p: int| #[trigger] states[n].streams@[s].owns(u, p) ==> arrives(calls, s, w.0, u, p, from, n)
+}
+proof fn recalled_or_again(states: Seq<CapPartReceiver>, calls: Seq<Call<'_>>, s: StreamId, k: EntryKey, w: (u64, u32), n: int)
+    requires 0 <= n <= calls.len(), states.len() == calls.len() + 1, stood(states, calls, s), states[0].streams@[s].recalls(k, w, 0),
+        forall|i: int| 0 <= i < calls.len() ==> (#[trigger] calls[i]).did(states[i], states[i + 1]),
+        forall|i: int| 0 <= i < states.len() ==> (#[trigger] states[i]).wf(), states[n].streams@[s].era == w.0,
+    ensures states[n].streams@[s].recalls(k, w, 0) || exists|from: int, u: u32| #[trigger] again(states, calls, s, w, n, from, u)
+    decreases n
+{
+    if n > 0 {
+        let (b, a, call) = (states[n - 1], states[n], calls[n - 1]);
+        assert(call.did(b, a)); assert(!call.reopens(b, s)); assert(a.streams@.contains_key(s)); assert(b.streams@.contains_key(s));
+        let (x, y) = (a.streams@[s], b.streams@[s]);
+        era_from_recall(states, calls, s, k, w, n - 1);
+        assert(y.era <= x.era) by {
+            match call { Call::Receive { origin, part, .. } => { if s == (StreamId { origin, scope: part.header.scope }) {} else { assert(x.same_known(y)); } }, Call::Tick { .. } => {}, _ => { assert(x.same_known(y)); } }
+        }
+        recalled_or_again(states, calls, s, k, w, n - 1);
+        if y.recalls(k, w, 0) {
+            match call {
+                Call::Receive { origin, part, .. } => { if s != (StreamId { origin, scope: part.header.scope }) { assert(x.same_known(y)); } }
+                Call::Tick { now } => {
+                    assert(b.wf());
+                    let u = x.aged_or_lapsed(y, now.secs(), k, w);
+                    if !x.recalls(k, w, 0) { assert(again(states, calls, s, w, n, n - 1, u)); }
+                }
+                _ => { assert(x.same_known(y)); }
+            }
+        } else {
+            let (from, u) = choose|from: int, u: u32| #[trigger] again(states, calls, s, w, n - 1, from, u);
+            let got = match call { Call::Receive { origin, part, .. } if s == (StreamId { origin, scope: part.header.scope }) && part.header.era == x.era => part.brings(), _ => None::<(u32, u16)> };
+            assert(x.regained(y, got)) by { if !(call is Receive) {} }
+            assert forall|p: int| #[trigger] x.owns(u, p) implies arrives(calls, s, w.0, u, p, from, n) by {
+                if y.owns(u, p) {
+                    assert(arrives(calls, s, w.0, u, p, from, n - 1));
+                    let j = choose|j: int| from <= j < n - 1 && (#[trigger] calls[j] matches Call::Receive { origin, part, .. }
+                        && s == (StreamId { origin, scope: part.header.scope }) && part.header.era == w.0 && !(part.payload is Refresh) && part.header.revision == u && part.header.part_number == p);
+                    assert(calls[j] is Receive);
+                } else { assert(calls[n - 1] == call); }
+            }
+            assert(again(states, calls, s, w, n, from, u));
+        }
+    }
+}
+/// The era of a stream that stood is not before that of what it recalled at the start.
+proof fn era_from_recall(states: Seq<CapPartReceiver>, calls: Seq<Call<'_>>, s: StreamId, k: EntryKey, w: (u64, u32), n: int)
+    requires 0 <= n <= calls.len(), states.len() == calls.len() + 1, stood(states, calls, s), states[0].streams@[s].recalls(k, w, 0),
+        forall|i: int| 0 <= i < calls.len() ==> (#[trigger] calls[i]).did(states[i], states[i + 1]),
+    ensures states[n].streams@[s].era >= w.0
+    decreases n
+{
+    reveal(recalled);
+    if n > 0 {
+        era_from_recall(states, calls, s, k, w, n - 1);
+        let (b, a, call) = (states[n - 1], states[n], calls[n - 1]);
+        assert(call.did(b, a)); assert(!call.reopens(b, s)); assert(a.streams@.contains_key(s)); assert(b.streams@.contains_key(s));
+        match call { Call::Receive { origin, part, .. } => { if s != (StreamId { origin, scope: part.header.scope }) { assert(a.streams@[s].same_known(b.streams@[s])); } }, Call::Tick { .. } => {}, _ => { assert(a.streams@[s].same_known(b.streams@[s])); } }
+    }
+}
+
+/// THEOREM. What was removed does not come back unnoticed, also once the removal has expired. Let a
+/// receiver accept a part that removes the entry `k`, and then make any calls in any order. If the
+/// stream stood throughout, is complete in the end, and is in that part's era, then one of these holds:
+/// - it holds no entry for `k` of that part's version or an older one;
+/// - at some tick it forgot what it knew of `k`, and every part of a revision that had said it, the one
+///   that removed `k` or a later one, has arrived again since. (An origin says the same again, so
+///   the removal, or what came after it, is known again: that is not part of this statement.)
+///
+/// The conditions on the part are those of `stays_removed`; there is none on expiries.
+fn removed_until_told_again(rx: &mut CapPartReceiver, peer: u64, origin: u64, part: Part<'_>, now: Now, calls: Vec<Call<'_>>, Ghost(k): Ghost<EntryKey>)
+    -> (r: (PartVerdict, Ghost<Seq<CapPartReceiver>>))
+    requires old(rx).wf(), part.in_range(),
+        forall|i: int| 0 <= i < calls@.len() ==> (#[trigger] calls@[i] matches Call::Receive { part, .. } ==> part.in_range()),
+    ensures ({
+        let (s, v, states) = (StreamId { origin, scope: part.header.scope }, (part.header.era, part.header.revision), r.1@);
+        let end = final(rx).streams@[s];
+        &&& states.len() == calls@.len() + 1 &&& states[calls@.len() as int] == *final(rx)
+        &&& {
+            &&& r.0 == PartVerdict::Accepted &&& part.removes(k, old(rx).interest)
+            &&& !(old(rx).streams@.contains_key(s) && old(rx).streams@[s].holds_at(k, v))
+            &&& stood(states, calls@, s) &&& end.complete &&& end.era == v.0
+        } ==> !(end.holds(k) && !newer(end.version_of(k), v))
+            || exists|from: int, u: u32| 0 <= from < calls@.len() && calls@[from] is Tick && u >= v.1 && end.revisions@.contains_key(u)
+                && forall|p: int| 0 <= p < end.revisions@[u].part_count ==> #[trigger] arrives(calls@, s, v.0, u, p, from, calls@.len() as int)
+    }),
+{
+    let ghost all = calls@;
+    let verdict = rx.receive(peer, origin, &part, now);
+    let states = any_calls(rx, calls, Ghost(StreamId { origin, scope: part.header.scope }));
+    proof {
+        let (s, v, n) = (StreamId { origin, scope: part.header.scope }, (part.header.era, part.header.revision), all.len() as int);
+        let t = old(rx).profile.clamped(part.header.expiry, now) as int;
+        if stood(states@, all, s) && states@[0].streams@[s].recalls(k, v, t) {
+            assert(states@[n].streams@.contains_key(s)); assert(rx.streams@[s].settled());
+            assert(states@[0].streams@[s].recalls(k, v, 0)) by { reveal(recalled); }
+            if rx.streams@[s].complete && rx.streams@[s].era == v.0 {
+                recalled_or_again(states@, all, s, k, v, n);
+                if rx.streams@[s].recalls(k, v, 0) { reveal(recalled); } else {
+                    let (from, u) = choose|from: int, u: u32| #[trigger] again(states@, all, s, v, n, from, u);
+                    let b = rx.streams@[s].revisions@[u];
+                    assert(states@[n] == *rx); assert(rx.streams@[s].revisions@.contains_key(u));
+                    assert(b.full() && !b.lapsed); full_holds(b.bits@, b.part_count as nat);
+                    assert forall|p: int| 0 <= p < b.part_count implies #[trigger] arrives(all, s, v.0, u, p, from, n) by { assert(rx.streams@[s].owns(u, p)); }
+                }
             }
         }
     }

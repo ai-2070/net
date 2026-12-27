@@ -62,6 +62,11 @@ impl Part<'_> {
     }
 }
 
+impl Part<'_> {
+    /// The revision and number of the part, if it is not a refresh.
+    pub open spec fn brings(self) -> Option<(u32, u16)> { if self.payload is Refresh { None } else { Some((self.header.revision, self.header.part_number)) } }
+}
+
 impl Partial {
     spec fn wf(self) -> bool {
         &&& self.slices@.len() == self.slice_count
@@ -73,12 +78,19 @@ impl Partial {
     }
 }
 
+spec fn own(lapsed: bool, part_count: u16, bits: Seq<u64>, p: int) -> bool { !lapsed && 0 <= p < part_count && bit(bits, p) }
+spec fn owned(m: Map<u32, Bitmap>, r: u32, p: int) -> bool { m.contains_key(r) && m[r].owns(p) }
+/// Every revision up to `highest` is tracked and there, and nothing one said has expired.
+spec fn whole(m: Map<u32, Bitmap>, highest: u32) -> bool { forall|r: u32| r <= highest ==> #[trigger] m.contains_key(r) && m[r].full() && !m[r].lapsed }
 impl Bitmap {
     spec fn wf(self) -> bool {
         &&& self.bits@.len() * 64 >= self.part_count
         &&& self.have == count(bits_of(self.bits@), self.part_count as nat)
     }
     spec fn full(self) -> bool { self.have == self.part_count }
+    /// Part `p` was received, and all that the revision said has stood since.
+    #[verifier::inline]
+    spec fn owns(self, p: int) -> bool { own(self.lapsed, self.part_count, self.bits@, p) }
 }
 
 /// The same tombstones, those of `v`'s era up to its revision extended to `expiry`.
@@ -116,12 +128,37 @@ impl StreamState {
         &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k)
                 ==> !self.tombstones@.contains_key(k) && !self.refused@.contains_key(k)
                     && (self.removed_unheld@.contains_key(k) ==> !newer((self.removed_unheld@[k].era, self.removed_unheld@[k].revision), self.version_of(k)))
+        &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) && self.entries@[k].era == self.era ==> self.entries@[k].revision <= self.highest_revision
+        &&& self.up_to_highest(self.tombstones@) &&& self.up_to_highest(self.refused@) &&& self.up_to_highest(self.removed_unheld@)
+    }
+    spec fn swept_up(self) -> bool { self.swept || !(self.revisions@.contains_key(0) && self.revisions@[0].full()) }
+    /// `self` is `m` but for revision `r`, where nothing was received since.
+    proof fn one_changed(self, m: Self, b: Self, r: u32)
+        requires m.same_revisions(b), self.highest_revision == m.highest_revision,
+            forall|x: u32| #[trigger] self.revisions@.contains_key(x) <==> m.revisions@.contains_key(x),
+            self.revisions@.contains_key(r) ==> self.revisions@[r].part_count == m.revisions@[r].part_count && forall|p: int| #[trigger] self.owns(r, p) ==> m.owns(r, p),
+            forall|x: u32| #[trigger] m.revisions@.contains_key(x) && x != r ==> self.revisions@[x] == m.revisions@[x],
+        ensures self.same_revisions(b)
+    {
+        assert forall|x: u32, p: int| #[trigger] self.owns(x, p) implies b.owns(x, p) by { assert(m.revisions@.contains_key(x)); assert(m.owns(x, p)); }
+        assert forall|x: u32| #[trigger] b.revisions@.contains_key(x) implies self.revisions@[x].part_count == b.revisions@[x].part_count by { assert(m.revisions@.contains_key(x)); }
+        assert forall|x: u32| #[trigger] self.revisions@.contains_key(x) <==> b.revisions@.contains_key(x) by { assert(self.revisions@.contains_key(x) == m.revisions@.contains_key(x)); }
+    }
+    spec fn up_to_highest(self, m: Map<EntryKey, Tombstone>) -> bool { forall|k: EntryKey| #[trigger] m.contains_key(k) && m[k].era == self.era ==> m[k].revision <= self.highest_revision }
+    #[verifier::inline]
+    spec fn whole(self) -> bool { whole(self.revisions@, self.highest_revision) }
+    #[verifier::inline]
+    spec fn owns(self, r: u32, p: int) -> bool { owned(self.revisions@, r, p) }
+    /// Nothing was received since `b` but `got`, a revision and a part of it.
+    pub closed spec fn regained(self, b: Self, got: Option<(u32, u16)>) -> bool {
+        &&& self.highest_revision >= b.highest_revision
+        &&& forall|r: u32, p: int| #[trigger] self.owns(r, p) ==> b.owns(r, p) || (got matches Some(x) && x.0 == r && x.1 == p)
     }
     /// The era sweep has run if it was due.
-    /// And a stream that says it is complete has forgotten no refusal or removal.
+    /// And a stream that says it is complete is whole, and has forgotten no refusal or removal.
     spec fn settled(self) -> bool {
-        &&& self.swept || !(self.revisions@.contains_key(0) && self.revisions@[0].full())
-        &&& self.complete ==> self.refused_overflow is None
+        &&& self.swept_up()
+        &&& self.complete ==> self.refused_overflow is None && self.whole()
     }
     pub closed spec fn stands_until(self) -> u32 { self.era_seen_until }
     /// Everything held of the stream has expired: only then is an older era taken.
@@ -135,11 +172,12 @@ impl StreamState {
     pub closed spec fn same_known(self, b: Self) -> bool {
         &&& self.era == b.era &&& self.era_seen_until == b.era_seen_until
         &&& self.entries@ == b.entries@ &&& self.tombstones@ == b.tombstones@ &&& self.refused@ == b.refused@
-        &&& self.removed_unheld@ == b.removed_unheld@ &&& self.refused_overflow == b.refused_overflow
+        &&& self.removed_unheld@ == b.removed_unheld@ &&& self.refused_overflow == b.refused_overflow &&& self.regained(b, None)
     }
     spec fn same_revisions(self, b: Self) -> bool {
         &&& forall|r: u32| #[trigger] self.revisions@.contains_key(r) <==> b.revisions@.contains_key(r)
         &&& forall|r: u32| #[trigger] b.revisions@.contains_key(r) ==> self.revisions@[r].part_count == b.revisions@[r].part_count
+        &&& self.highest_revision == b.highest_revision &&& self.regained(b, None)
     }
     /// What the era sweep may do: entries and refusals of older eras leave, and nothing else changes.
     /// With the last such entry it may drop the note that a refusal or removal of an older era was forgotten.
@@ -221,6 +259,7 @@ impl StreamState {
     /// The same but for entries, tombstones, refusals and removals.
     spec fn same_frame(self, b: Self) -> bool {
         &&& self.era == b.era &&& self.era_seen_until == b.era_seen_until &&& self.revisions == b.revisions &&& self.swept == b.swept
+        &&& self.highest_revision == b.highest_revision
     }
     proof fn swept_swept(self, m: Self, b: Self)
         requires self.swept_from(m), m.swept_from(b) ensures self.swept_from(b)
@@ -265,24 +304,41 @@ impl CapPartReceiver {
         &&& forall|s: StreamId| #[trigger] self.streams@.contains_key(s) ==> self.streams@[s].settled()
     }
     /// The same streams; a due sweep may have run, and where none was due nothing known has changed.
+    /// Parts may be missing that were there.
     spec fn calm(self, b: Self) -> bool {
+        &&& self.loose(b)
+        &&& forall|s: StreamId| #[trigger] b.streams@.contains_key(s) && b.streams@[s].settled() ==> self.streams@[s].settled()
+    }
+    /// The same, but whether streams say that they are complete is not settled.
+    spec fn loose(self, b: Self) -> bool {
         &&& self.profile == b.profile &&& self.interest == b.interest
         &&& forall|s: StreamId| #[trigger] self.streams@.contains_key(s) <==> b.streams@.contains_key(s)
         &&& forall|s: StreamId| #[trigger] b.streams@.contains_key(s) ==> self.streams@[s].swept_from(b.streams@[s])
-        &&& forall|s: StreamId| #[trigger] b.streams@.contains_key(s) && b.streams@[s].settled()
-                ==> self.streams@[s].settled() && self.streams@[s].same_known(b.streams@[s])
+        &&& forall|s: StreamId| #[trigger] b.streams@.contains_key(s) && b.streams@[s].swept_up()
+                ==> self.streams@[s].swept_up() && self.streams@[s].same_known(b.streams@[s])
+    }
+    proof fn loose_loose(self, m: Self, b: Self)
+        requires self.loose(m), m.loose(b) ensures self.loose(b)
+    {
+        assert forall|s: StreamId| #[trigger] b.streams@.contains_key(s) implies self.streams@[s].swept_from(b.streams@[s])
+            && (b.streams@[s].swept_up() ==> self.streams@[s].swept_up() && self.streams@[s].same_known(b.streams@[s])) by { assert(m.streams@.contains_key(s)); self.streams@[s].swept_swept(m.streams@[s], b.streams@[s]); }
     }
     proof fn calm_calm(self, m: Self, b: Self)
         requires self.calm(m), m.calm(b) ensures self.calm(b)
     {
-        assert forall|s: StreamId| #[trigger] b.streams@.contains_key(s) implies self.streams@[s].swept_from(b.streams@[s])
-            && (b.streams@[s].settled() ==> self.streams@[s].settled() && self.streams@[s].same_known(b.streams@[s])) by { assert(m.streams@.contains_key(s)); self.streams@[s].swept_swept(m.streams@[s], b.streams@[s]); }
+        self.loose_loose(m, b);
+        assert forall|s: StreamId| #[trigger] b.streams@.contains_key(s) && b.streams@[s].settled() implies self.streams@[s].settled() by { assert(m.streams@.contains_key(s)); }
     }
     /// Only stream `s` may have changed.
     spec fn only(self, b: Self, s: StreamId) -> bool {
         &&& self.profile == b.profile &&& self.interest == b.interest
         &&& forall|x: StreamId| #[trigger] self.streams@.contains_key(x) <==> b.streams@.contains_key(x)
         &&& forall|x: StreamId| #[trigger] b.streams@.contains_key(x) && x != s ==> self.streams@[x] == b.streams@[x]
+    }
+    /// If the era of `s` still stands, nothing of it was received but `part`, if that is of the era.
+    pub closed spec fn regains(self, b: Self, s: StreamId, part: Part<'_>) -> bool {
+        self.streams@.contains_key(s) && b.streams@.contains_key(s) && self.streams@[s].era == b.streams@[s].era
+            ==> self.streams@[s].regained(b.streams@[s], if part.header.era == self.streams@[s].era { part.brings() } else { None })
     }
     /// What `receive` does with a part of version `v` for stream `s`.
     pub closed spec fn received(self, b: Self, s: StreamId, v: (u64, u32), secs: u64, accepted: bool) -> bool {
