@@ -1,0 +1,19 @@
+net/crates/net/tests/sensing_org_coalesced.rs
+  s_77756dea984ca7::t_c5a5a60ce44a1f 244-252
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b25d37f0d3db18a075ddc5e957c95046b7b6aec7",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
