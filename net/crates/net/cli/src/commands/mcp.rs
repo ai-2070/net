@@ -43,7 +43,7 @@ use crate::prelude::{emit_value, OutputFormat};
 #[derive(Subcommand, Debug)]
 pub enum McpCommand {
     /// Run a stdio MCP server exposing the mesh's capabilities as meta-tools.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Approve / reject / list capability pins (local client consent).
     #[command(subcommand)]
     Pin(PinCommand),
@@ -139,7 +139,7 @@ pub async fn run(
         // Explicit inspection exits before protocol startup and, like `pin`,
         // uses the ordinary one-shot output pipeline.
         McpCommand::Serve(args) => {
-            run_serve(args, output, config_path, profile_name, deadline).await
+            run_serve(*args, output, config_path, profile_name, deadline).await
         }
         McpCommand::Pin(cmd) => run_pin(cmd, output, config_path, profile_name).await,
     }
