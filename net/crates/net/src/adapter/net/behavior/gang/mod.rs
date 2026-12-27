@@ -60,6 +60,7 @@ pub mod multi;
 pub mod placement;
 pub mod quorum;
 pub mod quorum_wire;
+pub mod renewal;
 pub mod schedule;
 
 #[cfg(test)]

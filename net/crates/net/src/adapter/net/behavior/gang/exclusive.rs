@@ -6,84 +6,27 @@
 //! [`ExclusiveIsland`]. A task of its own renews the claim, so the caller
 //! never does. The votes, the fences and the frames are those of
 //! [`active`](super::active) and [`quorum_wire`](super::quorum_wire).
-//!
-//! # The clock of a claim
-//!
-//! A voter that acked holds the island for its holder for
-//! [`ACTIVE_LEASE`] (30 s) from then. The holder counts from *before* it
-//! asked, and only [`EXCLUSIVE_HOLD`] (20 s). So it stops counting on the
-//! island at least 10 s before a majority can give it to another, as long
-//! as its clock and the voters' run at the same speed. Those 10 s are for
-//! the job to stop in.
-//!
-//! A renewal is due every 10 s. Votes are single datagrams, so a round
-//! without a majority is no proof of anything, and is repeated until the
-//! 20 s are over. Nothing is withdrawn meanwhile, unlike in
-//! [`renew_through_quorum`](super::renew_through_quorum): a voter that has
-//! dropped the ballot could vote for another while the job still runs. A
-//! majority of refusals does end the claim at once: those voters no longer
-//! hold the island for this node.
+//! How long a claim holds, and how it is renewed: [`renewal`](super::renewal).
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use crate::adapter::net::behavior::fold::{
-    IslandId, NodeId, ReservationAnnouncement, SignedAnnouncement,
-};
+use crate::adapter::net::behavior::fold::IslandId;
 use crate::adapter::net::{current_timestamp_micros, MeshNode};
 
-use super::active::{commit_reserved, vote_round, ActiveCommitOutcome, Proposal, Round};
+use super::active::{commit_reserved, ActiveCommitOutcome};
 use super::claim::{
-    epoch_limit, fresh_start_generation, release_acquisition, renew_active_island,
-    reserve_announcement, reserve_island_signed, ClaimError, ClaimOutcome, Claimant,
-    ACTIVE_RENEW_INTERVAL, GENERATION_BLOCK,
+    fresh_start_generation, release_acquisition, renew_active_island, reserve_island_signed,
+    ClaimError, ClaimOutcome, Claimant,
 };
-use super::quorum::{Ballot, Epoch, ReplicaSet, ACTIVE_LEASE};
+use super::quorum::{Ballot, ReplicaSet};
+pub use super::renewal::EXCLUSIVE_HOLD;
+use super::renewal::{Renewal, AUTHORITY_US};
 use super::MatchCriteria;
-
-/// How long a holder counts on an island after it asked for the votes that
-/// a majority gave: 10 s less than the voters hold it for
-/// ([`ACTIVE_LEASE`]). A holder that is cut off knows within this time.
-pub const EXCLUSIVE_HOLD: Duration = Duration::from_secs(20);
-const _: () = assert!(EXCLUSIVE_HOLD.as_secs() + 10 <= ACTIVE_LEASE.as_secs());
-
-/// The pause before a renewal round without a majority is repeated.
-const RETRY_PAUSE: Duration = Duration::from_millis(500);
-
-/// How many rounds in a row a voter that refuses is asked soon again, before
-/// the next regular renewal.
-const ASK_AGAIN: u32 = 10;
-
-/// How far ahead of the others a holder goes on after a voter refused, in
-/// terms: a second of the clock that they take theirs from.
-const LEAD: Epoch = 1_000_000 * GENERATION_BLOCK;
-
-/// How far a holder stays below the highest term that voters accept. The
-/// voters measure that by their own clocks, which may be behind by this much.
-const TERM_MARGIN: Epoch = 60 * 60 * 1_000_000 * GENERATION_BLOCK;
-
-/// The term to ask at after a voter refused `term` and reported `highest`:
-/// above both and above the clock, as others take their terms from the clock
-/// or go one above the highest they know. `None`: keep `term`. Above the limit
-/// all voters would refuse, also those that hold the claim, and anyone can
-/// bring a restarted voter close to it.
-fn raised_term(term: Epoch, highest: Epoch, now_us: u64) -> Option<Epoch> {
-    let clock = now_us.saturating_mul(GENERATION_BLOCK);
-    let raised = term.max(highest).max(clock).saturating_add(LEAD);
-    let limit = epoch_limit(now_us).saturating_sub(TERM_MARGIN);
-    (raised <= limit).then_some(raised)
-}
-
-/// How far ahead the deadline of the signed reservation is that a proposal
-/// carries. It is signed anew for every round, so it has to cover one trip
-/// and the difference between two wall clocks.
-const AUTHORITY_US: u64 = 60_000_000;
 
 /// The job id in the `Activated` entry. The entry serves this node's own
 /// readers, and a claim of this kind has no job.
@@ -357,13 +300,13 @@ pub(crate) async fn claim(
                 return;
             }
         };
-        let (tell, state) = watch::channel(Hold::Until(holding.committed + EXCLUSIVE_HOLD));
+        let (tell, state) = watch::channel(Hold::Until(holding.renewal.until()));
         let (stop, stopped) = oneshot::channel();
         let (done, released) = oneshot::channel();
         let guard = ExclusiveIsland {
-            token: holding.ballot.acquisition,
+            token: holding.renewal.ballot().acquisition,
             watch: ClaimWatch {
-                island: holding.ballot.island,
+                island: holding.renewal.ballot().island,
                 state,
             },
             stop,
@@ -398,7 +341,7 @@ async fn first_free(
             continue;
         };
         match Holding::take(&node, island, voters).await? {
-            Attempt::Taken(holding) => return Ok(Some(holding)),
+            Attempt::Taken(holding) => return Ok(Some(*holding)),
             Attempt::Busy => {}
             Attempt::Undecided { answered, needed } => {
                 undecided.get_or_insert(ExclusiveClaimError::TooFewVoters {
@@ -418,7 +361,7 @@ async fn first_free(
 
 /// What came of the attempt to take one island.
 enum Attempt {
-    Taken(Holding),
+    Taken(Box<Holding>),
     /// Another node, or another claim of this one, has it or is about to.
     Busy,
     Undecided {
@@ -430,13 +373,7 @@ enum Attempt {
 /// The island as this node's renewing task has it.
 struct Holding {
     slot: Slot,
-    voters: ReplicaSet,
-    ballot: Ballot,
-    /// The generation that every authority is signed at, below the epoch.
-    authority_generation: u64,
-    authority: SignedAnnouncement<ReservationAnnouncement>,
-    /// Just before the votes of the commit were asked for.
-    committed: Instant,
+    renewal: Renewal,
 }
 
 /// One claim of an island on this node at a time. Two of them would share
@@ -486,12 +423,12 @@ impl Holding {
         let Some(mut slot) = Slot::take(node, island) else {
             return Ok(Attempt::Busy);
         };
-        let authority_generation = slot.next_generation();
+        let generation = slot.next_generation();
         let (outcome, authority) = reserve_island_signed(
             node.reservation_fold(),
             node.entity_keypair(),
             node.node_id(),
-            authority_generation,
+            generation,
             island,
             current_timestamp_micros().saturating_add(AUTHORITY_US),
         )?;
@@ -517,14 +454,15 @@ impl Holding {
         slot.generation = claimant.generation;
         let (outcome, epoch, committed) = committed?;
         Ok(match outcome {
-            ActiveCommitOutcome::Committed => Attempt::Taken(Self {
+            ActiveCommitOutcome::Committed => Attempt::Taken(Box::new(Self {
                 slot,
-                ballot: ballot(island, epoch, node.node_id()),
-                voters,
-                authority_generation,
-                authority,
-                committed,
-            }),
+                renewal: Renewal::new(
+                    voters,
+                    Ballot::first(island, epoch, node.node_id()),
+                    authority,
+                    committed,
+                ),
+            })),
             ActiveCommitOutcome::LostReservation => Attempt::Busy,
             ActiveCommitOutcome::NoQuorum {
                 acks,
@@ -576,105 +514,38 @@ impl Holding {
         self.release().await;
         lost.map_or(Ok(()), |reason| {
             Err(ClaimLost {
-                island: self.ballot.island,
+                island: self.renewal.ballot().island,
                 reason,
             })
         })
     }
 
     async fn renew_until_lost(&mut self, tell: &watch::Sender<Hold>) -> LossReason {
-        let mut until = self.committed + EXCLUSIVE_HOLD;
-        let mut next = self.committed + ACTIVE_RENEW_INTERVAL;
-        // When the last vote that each voter gave was asked for.
-        let mut asked: HashMap<NodeId, Instant> = HashMap::new();
-        let mut asked_again = 0;
-        // The highest term that a voter reported when it refused last time.
-        let mut reported = None;
+        let node = self.slot.node.clone();
+        let voters = self.renewal.voters().members().to_vec();
         loop {
-            tokio::time::sleep_until(next.min(until)).await;
-            if self.slot.node.is_shutdown() {
+            tokio::time::sleep_until(self.renewal.due()).await;
+            if node.is_shutdown() {
                 return LossReason::Shutdown;
             }
-            // A voter that has restarted forgot this claim, and may ack others
-            // that ask before this one does. They get no majority, but leave
-            // the voter's term above ours, and it would refuse us for good. So
-            // the claim goes on at a higher term, which is the same proposal
-            // to the voters that hold it.
-            if let Some(term) = reported.and_then(|highest| {
-                raised_term(self.ballot.epoch, highest, current_timestamp_micros())
-            }) {
-                self.ballot.epoch = term;
+            let round = self
+                .renewal
+                .round(
+                    node.as_ref(),
+                    &voters,
+                    node.entity_keypair(),
+                    node.reservation_fold(),
+                )
+                .await;
+            match round {
+                Ok(true) => {
+                    tell.send_replace(Hold::Until(self.renewal.until()));
+                    self.refresh_entry();
+                }
+                Ok(false) => {}
+                Err(reason) => return reason,
             }
-            let started = Instant::now();
-            // Late answers do not count, as `check` has said that the island
-            // is lost.
-            let round = tokio::time::timeout_at(until, self.ask()).await;
-            if Instant::now() >= until {
-                return LossReason::NoMajority;
-            }
-            let Ok(Round {
-                acked,
-                refused,
-                highest,
-            }) = round
-            else {
-                return LossReason::NoMajority;
-            };
-            if refused > self.voters.len() - self.voters.quorum_threshold() {
-                return LossReason::Refused;
-            }
-            let majority = self.voters.has_quorum(acked.len());
-            asked.extend(acked.into_iter().map(|voter| (voter, started)));
-            // A majority holds the island from the oldest of its newest votes.
-            let mut votes: Vec<Instant> = asked.values().copied().collect();
-            votes.sort_unstable_by(|a, b| b.cmp(a));
-            if let Some(&oldest) = votes.get(self.voters.quorum_threshold() - 1) {
-                until = until.max(oldest + EXCLUSIVE_HOLD);
-                tell.send_replace(Hold::Until(until));
-            }
-            if majority {
-                self.refresh_entry();
-            }
-            reported = (refused > 0).then_some(highest);
-            // The voter may hold another's ballot right now, for the moment
-            // until that is withdrawn. Ask again soon, but not for ever: it can
-            // have a lasting reason, such as a reservation it knows of.
-            asked_again = if refused == 0 { 0 } else { asked_again + 1 };
-            next = if majority && asked_again % ASK_AGAIN == 0 {
-                started + ACTIVE_RENEW_INTERVAL
-            } else {
-                Instant::now() + RETRY_PAUSE
-            };
         }
-    }
-
-    /// One round of votes, with a newly signed reservation: a voter that no
-    /// longer has the ballot, after a restart for instance, asks for one
-    /// that has not expired.
-    async fn ask(&mut self) -> Round {
-        let node = &self.slot.node;
-        if let Ok(authority) = reserve_announcement(
-            node.entity_keypair(),
-            node.node_id(),
-            self.authority_generation,
-            self.ballot.island,
-            current_timestamp_micros().saturating_add(AUTHORITY_US),
-        ) {
-            self.authority = authority;
-        }
-        let proposal = Proposal {
-            ballot: self.ballot,
-            authority: self.authority.clone(),
-            proposer: node.entity_keypair().entity_id().clone(),
-        };
-        vote_round(
-            node.as_ref(),
-            &self.voters,
-            self.voters.members(),
-            &proposal,
-            node.reservation_fold(),
-        )
-        .await
     }
 
     /// Keep the entry in this node's fold, by which its own `reserve_island`
@@ -687,13 +558,13 @@ impl Holding {
             node.entity_keypair(),
             node.node_id(),
             generation,
-            self.ballot.island,
+            self.renewal.ballot().island,
             NO_JOB,
-            self.ballot.acquisition,
+            self.renewal.ballot().acquisition,
         );
         if !matches!(kept, Ok(ClaimOutcome::Won)) {
             tracing::debug!(
-                island = self.ballot.island,
+                island = self.renewal.ballot().island,
                 ?kept,
                 "exclusive claim: no entry"
             );
@@ -708,25 +579,18 @@ impl Holding {
             node.entity_keypair(),
             node.node_id(),
             generation,
-            self.ballot.island,
-            self.ballot.acquisition,
+            self.renewal.ballot().island,
+            self.renewal.ballot().acquisition,
         );
-        node.send_gang_withdraw(self.voters.members(), &self.ballot)
+        node.send_gang_withdraw(self.renewal.voters().members(), self.renewal.ballot())
             .await;
-    }
-}
-
-fn ballot(island: IslandId, epoch: Epoch, holder: NodeId) -> Ballot {
-    Ballot {
-        island,
-        epoch,
-        holder,
-        acquisition: epoch,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// A guard with nobody who renews it.
@@ -743,30 +607,6 @@ mod tests {
 
     fn lost(reason: LossReason) -> ClaimLost {
         ClaimLost { island: 7, reason }
-    }
-
-    /// A rival that goes one above the holder every time cannot lead it to a
-    /// term that a voter refuses, not even one whose clock is an hour behind.
-    #[test]
-    fn a_rival_cannot_walk_a_holder_to_the_limit() {
-        const HOUR_US: u64 = 60 * 60 * 1_000_000;
-        let pause = RETRY_PAUSE.as_micros() as u64;
-        let mut now = 1_800_000_000_000_000;
-        let mut term = now * GENERATION_BLOCK;
-        let (mut raised, mut kept) = (0, 0);
-        for _ in 0..3 * 24 * HOUR_US / pause {
-            now += pause;
-            match raised_term(term, term + 1, now) {
-                Some(higher) => {
-                    assert!(higher > term + 1);
-                    term = higher;
-                    raised += 1;
-                }
-                None => kept += 1,
-            }
-            assert!(term <= epoch_limit(now - HOUR_US));
-        }
-        assert!(raised > 0 && kept > 0, "{raised} {kept}");
     }
 
     /// The hold ends by the clock, whether or not the renewing task runs.

@@ -4,7 +4,7 @@
 
 **Done on branch `LZL0/exclusive-claims`, 2026-12-27/28**: the core and the Rust SDK, then C, Go, TypeScript and Python. It builds on the quorum of [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md).
 
-Decided by the owner: the island's host votes by default, the list of voters belongs to the node's configuration, the wire stays as it is, exclusive claims are not announced, and `ClaimGuard` stays as it is.
+Decided by the owner: the island's host votes by default, the list of voters belongs to the node's configuration, the wire stays as it is, and exclusive claims are not announced. `ClaimGuard` was to stay as it is; since 2026-12-27 it shares the renewal (`gang/renewal.rs`).
 
 ## Why
 
@@ -72,7 +72,7 @@ Every node votes; nothing has to be switched on. A claimant needs a session with
 
 So a holder that is cut off stops within 20 s, and at least 10 s before anybody else can have the island. After a crash the island is free within 30 s.
 
-The workflow's `ClaimGuard` gives up at the first round without a majority. Votes are single datagrams. At 1% loss, with three remote voters, about one round in 800 has no majority, and a job of an hour has 360 rounds: a third of such jobs would be stopped for nothing. `ExclusiveIsland` therefore repeats the round while it still holds, and withdraws nothing meanwhile.
+Votes are single datagrams, so a round without a majority proves nothing, and the workflow's `ClaimGuard` used to give up at the first one. At 1% loss, with three remote voters, about one round in 800 has no majority, and a job of an hour has 360 rounds: a third of such jobs would be stopped for nothing. So the round is repeated while the holder still holds, and nothing is withdrawn meanwhile.
 
 ## What the caller sees when it fails
 
@@ -110,6 +110,7 @@ For these there is the **fencing token**. The caller hands it to the resource wi
 
 No frame and no announcement changed.
 
+- `gang/renewal.rs`: the clock and the rounds of a claim, for `ExclusiveIsland` and `ClaimGuard`. `ClaimGuard` does not sit on `ExclusiveIsland`, because it has no node: it borrows folds and a key, is given its voters, works over any `ClaimPipeline`, and renews on the task that runs the step.
 - `gang/exclusive.rs`: the guard and the task that renews. It uses `commit_active`'s votes, fences and frames. `commit_reserved` (commit, one retry above a later term, give the reserve back) moved out of `GangClaimPipeline`, which uses it too.
 - `FenceLedger::accept` refuses an epoch equal to the last one, unless it is the same proposal again. Before, a second holder could have the first one's epoch, which is no fencing number. A withdrawn proposal does not come back either, when its last renewal arrives after the withdrawal.
 - A voter refuses an epoch more than a day ahead of its clock. Before, one proposal at the top of the range left no higher epoch to anybody.

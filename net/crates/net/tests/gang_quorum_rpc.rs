@@ -20,9 +20,10 @@ use net::adapter::net::behavior::gang::{
     MatchCriteria, NumericFilter, QuorumTransport, ReplicaSet, SelectionPolicy,
 };
 use net::adapter::net::cortex::workflow::{
-    CapabilityRequirement, ClaimPipeline, ClaimResult, GangClaimContext, GangClaimPipeline,
-    Reachability,
+    acquire_step, Acquired, CapabilityRequirement, ClaimPipeline, ClaimResult, ClaimedStep,
+    GangClaimContext, GangClaimPipeline, Reachability, WorkflowAdapter,
 };
+use net::adapter::net::redex::Redex;
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig};
 
 const PSK: [u8; 32] = [0x5a; 32];
@@ -325,5 +326,81 @@ async fn replicas_without_the_quorum_subprotocol_fail_closed() {
             ClaimResult::Rejected
         ),
         "one vote of three is no quorum"
+    );
+}
+
+/// An outage around the time of a renewal does not stop a workflow step.
+/// When the replicas stay away, the step stops before another node can have
+/// the island.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_survives_an_outage_and_stops_before_its_successor_starts() {
+    let (a, b, c) = (build_node().await, build_node().await, build_node().await);
+    connect_pair(&a, &b).await;
+    connect_pair(&a, &c).await;
+    connect_pair(&b, &c).await;
+    start_all(&[&a, &b, &c]);
+    for node in [&a, &b, &c] {
+        node.gang_replica().end_abstention();
+        prime_gpu(node);
+    }
+    let replicas = [a.node_id(), b.node_id(), c.node_id()];
+    let cut = || {
+        for replica in [&b, &c] {
+            a.block_peer(replica.local_addr());
+            replica.block_peer(a.local_addr());
+        }
+    };
+    let heal = || {
+        for replica in [&b, &c] {
+            a.unblock_peer(&replica.local_addr());
+            replica.unblock_peer(&a.local_addr());
+        }
+    };
+    let redex = Redex::new();
+    let wf = WorkflowAdapter::open(&redex, 0x0F10_0A47).await.unwrap();
+    let seq = wf.submit(1).unwrap();
+    wf.wait_for_seq(seq).await.unwrap();
+
+    let mut owner = pipeline(&a, &replicas);
+    let mut rival = pipeline(&b, &replicas);
+    let started = tokio::time::Instant::now();
+    let mut guard = match acquire_step(&wf, &mut owner, 1, &requirement())
+        .await
+        .unwrap()
+    {
+        Acquired::Running(guard) => guard,
+        other => panic!("{other:?}"),
+    };
+    // The renewal is due after 10 s.
+    let outage = async {
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        cut();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        heal();
+        tokio::time::sleep(Duration::from_secs(9)).await;
+    };
+    assert_eq!(
+        guard.run(outage).await.unwrap(),
+        ClaimedStep::Completed(()),
+        "held after {:?}",
+        started.elapsed()
+    );
+    assert!(guard.is_held());
+
+    cut();
+    let cut_at = tokio::time::Instant::now();
+    let outcome = guard.run(std::future::pending::<()>()).await.unwrap();
+    assert_eq!(outcome, ClaimedStep::Lost);
+    let stopped = cut_at.elapsed();
+    assert!(
+        stopped < Duration::from_secs(21),
+        "stopped after {stopped:?}"
+    );
+    assert!(
+        matches!(
+            rival.claim(&requirement()).await.unwrap(),
+            ClaimResult::Rejected
+        ),
+        "the replicas still hold the island for the owner"
     );
 }

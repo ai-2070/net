@@ -144,11 +144,8 @@ impl<'a> QuorumWitness<'a> {
 pub const ACTIVE_LEASE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a proposer waits for a replica's vote before counting it
-/// absent. With the renewal cadence it bounds how long an owner cut off
-/// from its majority keeps running: it stops by its last good renewal plus
-/// [`ACTIVE_RENEW_INTERVAL`](super::claim::ACTIVE_RENEW_INTERVAL) plus
-/// this, which must stay well inside [`ACTIVE_LEASE`] so no replica can
-/// have accepted a successor by then.
+/// absent. Several rounds have to fit between the time a renewal is due and
+/// the end of the hold ([`EXCLUSIVE_HOLD`](super::EXCLUSIVE_HOLD)).
 pub const ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One proposal's identity for one island: the term it proposes, and
@@ -166,6 +163,18 @@ pub struct Ballot {
     /// The acquisition it would commit (the epoch it was first
     /// proposed at).
     pub acquisition: u64,
+}
+
+impl Ballot {
+    /// The first proposal of an acquisition, which is numbered by its epoch.
+    pub(crate) fn first(island: IslandId, epoch: Epoch, holder: NodeId) -> Self {
+        Self {
+            island,
+            epoch,
+            holder,
+            acquisition: epoch,
+        }
+    }
 }
 
 /// A replica's answer to a ballot.
