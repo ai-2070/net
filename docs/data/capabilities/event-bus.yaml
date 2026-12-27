@@ -387,7 +387,8 @@ operations:
       status: supported
       anchor: claim_island_exclusive
     Node / TS:
-      status: not exposed
+      status: supported
+      anchor: claimIslandExclusive
     Python:
       status: not exposed
     Go:

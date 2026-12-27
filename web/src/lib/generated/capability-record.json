@@ -459,7 +459,7 @@
           "status": "supported"
         },
         "Node / TS": {
-          "status": "not exposed"
+          "status": "supported"
         },
         "Python": {
           "status": "not exposed"

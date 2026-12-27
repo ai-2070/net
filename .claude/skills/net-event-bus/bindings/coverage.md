@@ -99,7 +99,7 @@ A mode is written after the status: `supported · core-only`.
 | nRPC — optional validation against a service description | supported | supported | supported | supported | partial |
 | nRPC — select providers by contract or schema fingerprint | supported | supported | supported | not exposed | not exposed |
 | Gang-claim scheduler | supported | supported | supported | supported | supported |
-| Exclusive island claim (one holder at a time) | supported | not exposed | not exposed | supported | supported |
+| Exclusive island claim (one holder at a time) | supported | supported | not exposed | supported | supported |
 | A2A — agent task handoff | supported | supported | supported | not exposed | not exposed |
 | A2A — paid task admission (prepare → purchase → submit) | supported | supported | supported | not exposed | not exposed |
 | Organization capability auth | supported | supported | supported | supported | supported |
@@ -150,7 +150,7 @@ should not infer one binding's API from another's.
 | nRPC — optional validation against a service description | `serve_rpc_typed_validated` | `compileServiceValidator` | `schema_violation` | `CompileServiceValidator` | `net_rpc_service_validator_compile` |
 | nRPC — select providers by contract or schema fingerprint | `find_service_nodes_matching` | `contractHeader` | `contract_header` | — | — |
 | Gang-claim scheduler | `claim_island` | `claimIsland` | `claim_island` | `ClaimIsland` | `net_mesh_claim_island` |
-| Exclusive island claim (one holder at a time) | `claim_island_exclusive` | — | — | `ClaimIslandExclusive` | `net_mesh_claim_island_exclusive` |
+| Exclusive island claim (one holder at a time) | `claim_island_exclusive` | `claimIslandExclusive` | — | `ClaimIslandExclusive` | `net_mesh_claim_island_exclusive` |
 | A2A — agent task handoff | `serve_a2a` | `serveA2a` | `serve_a2a` | — | — |
 | A2A — paid task admission (prepare → purchase → submit) | `serve_a2a_configured` | `serveA2aConfigured` | `serve_a2a_configured` | — | — |
 | Organization capability auth | `serve_org` | `serveOrgTyped` | `serve_org_typed` | `ServeOrgBytes` | `net_org_call` |

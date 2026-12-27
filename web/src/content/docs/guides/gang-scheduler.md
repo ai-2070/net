@@ -300,6 +300,19 @@ match claim.run(job).await {
 claim.release().await?;
 ```
 
+```typescript
+const claim = await node.claimIslandExclusive(criteria);
+
+if (claim !== null) {
+  try {
+    // `signal` is aborted when the claim is lost, and `run` rejects.
+    await claim.run((signal) => train(claim.island, claim.fencingToken, signal));
+  } finally {
+    await claim.release();
+  }
+}
+```
+
 ```go
 claim, found, err := node.ClaimIslandExclusive(ctx, criteria)
 if err != nil || !found {
@@ -314,8 +327,9 @@ if err := train(claim.Context(), claim.Island(), claim.FencingToken()); err != n
 return claim.Release() // an ErrClaimLost if it was lost before
 ```
 
-`run` drops the job when the claim is lost, in Rust. Go cannot stop a goroutine:
-the job has to follow the context, or ask `claim.Check()` between its steps.
+`run` drops the job when the claim is lost, in Rust. TypeScript and Go cannot stop
+a job from outside: it has to follow the signal or the context, or call `check()`
+between its steps.
 
 The claim renews itself, so there is no deadline to pass. If the node is cut
 off, the loss is told within 20 seconds, and at least 10 seconds before another
@@ -324,7 +338,7 @@ free within 30 seconds.
 
 **Who decides** is the island's host, which needs no setting. If the host restarts,
 the claim ends. To survive that, name an odd number of nodes that vote, with
-`MeshBuilder::island_voters` (`IslandVoters` in the Go config), the **same on every node** of the mesh: two nodes
+`MeshBuilder::island_voters` (`islandVoters` in the TypeScript config, `IslandVoters` in Go), the **same on every node** of the mesh: two nodes
 with different voters can both win. A node that has just started does not vote for
 30 seconds, and until enough do a claim fails with `TooFewVoters`.
 
@@ -336,8 +350,8 @@ holder.
 
 Ordinary reservations do not see exclusive claims, so use one or the other for an
 island. C has the same with `net_mesh_claim_island_exclusive`, see
-[Memory and Threading](/docs/sdk/c/memory-and-threading). The other SDKs do not have
-exclusive claims yet.
+[Memory and Threading](/docs/sdk/c/memory-and-threading). The Python SDK does
+not have exclusive claims yet.
 
 ## What this does and does not guarantee
 
