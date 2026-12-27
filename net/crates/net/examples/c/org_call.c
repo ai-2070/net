@@ -133,6 +133,7 @@ int main(void) {
         CLM_FN(net_org_install_provider_grant_audience),
         CLM_FN(net_org_credentials_new),
         CLM_FN(net_org_bind),
+        CLM_FN(net_org_set_session_membership),
         CLM_FN(net_org_set_callback_free),
         CLM_FN(net_org_set_handler_dispatcher),
         CLM_FN(net_org_serve),

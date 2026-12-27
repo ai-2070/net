@@ -305,6 +305,7 @@ int main(void) {
         CLM_FN(net_org_install_authority),
         CLM_FN(net_org_credentials_new),
         CLM_FN(net_org_bind),
+        CLM_FN(net_org_set_session_membership),
         CLM_FN(net_org_set_callback_free),
         CLM_FN(net_org_set_handler_dispatcher),
         CLM_FN(net_org_call_exported),
@@ -320,11 +321,11 @@ int main(void) {
     char psk[80], service[128], export_name[128], unknown_export[128], access[32], auth_hex[80], root_hex[80];
     char bind_auth_hex[80], p_seed[80], p_org[80], p_auth[256], p_gw[256];
     char c_seed[80], c_entity[80], c_org[80], c_auth[256], c_mem[256], c_disp[256];
-    char f_seed[80], f_auth[256], f_mem[256], f_disp[256], why[512];
+    char f_seed[80], f_org[80], f_auth[256], f_mem[256], f_disp[256], why[512];
     char attach_json[64], bind_path_json[64], tail[1536], prov_addr[32], c_addr[32], f_addr[32];
     int attach[4], bind_path[4], boundary[4], n_attach, n_bind, n_boundary, attempt;
     uint64_t life = 0, epoch = 0;
-    uint8_t provider_org[32], caller_org[32], caller_entity[32], bind_authority[32];
+    uint8_t provider_org[32], caller_org[32], foreign_org[32], caller_entity[32], bind_authority[32];
     unsigned char* manifest;
     const char *prov, *callr, *foreign_b, *binding;
     size_t len = 0;
@@ -386,10 +387,12 @@ int main(void) {
                      cu_json_str(callr, foreign_b, "membership_path", c_mem, sizeof c_mem) == 0 &&
                      cu_json_str(callr, foreign_b, "dispatcher_path", c_disp, sizeof c_disp) == 0 &&
                      cu_json_str(foreign_b, NULL, "seed_hex", f_seed, sizeof f_seed) == 0 &&
+                     cu_json_str(foreign_b, NULL, "org_id_hex", f_org, sizeof f_org) == 0 &&
                      cu_json_str(foreign_b, NULL, "authority_dir", f_auth, sizeof f_auth) == 0 &&
                      cu_json_str(foreign_b, NULL, "membership_path", f_mem, sizeof f_mem) == 0 &&
                      cu_json_str(foreign_b, NULL, "dispatcher_path", f_disp, sizeof f_disp) == 0 &&
-                     hex32(c_entity, caller_entity) == 0 && hex32(c_org, caller_org) == 0);
+                     hex32(c_entity, caller_entity) == 0 && hex32(c_org, caller_org) == 0 &&
+                     hex32(f_org, foreign_org) == 0);
     }
     free(manifest);
     CU_CHECK("scenario: the same-org caller is in the provider's organization",
@@ -413,6 +416,12 @@ int main(void) {
     CU_CHECK_RC("net_org_install_authority: provider", install_authority(provider, dir, p_auth), NET_ORG_OK);
     CU_CHECK_RC("net_org_install_authority: caller", install_authority(caller, dir, c_auth), NET_ORG_OK);
     CU_CHECK_RC("net_org_install_authority: foreign caller", install_authority(foreign, dir, f_auth), NET_ORG_OK);
+    /* The foreign caller connects, and is then refused by the service: each
+     * side lists the other's organization, or they cannot connect. */
+    CU_CHECK_RC("net_org_set_session_membership: provider",
+                net_org_set_session_membership(net_mesh_arc_clone(provider), foreign_org, 32, 0, &err), NET_ORG_OK);
+    CU_CHECK_RC("net_org_set_session_membership: foreign caller",
+                net_org_set_session_membership(net_mesh_arc_clone(foreign), provider_org, 32, 0, &err), NET_ORG_OK);
 
     {
         static const uint8_t junk[3] = {1, 2, 3};
