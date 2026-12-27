@@ -75,7 +75,9 @@ use window::{in_runs, speaks_of_sent, Numbered, Window};
 ///   opened again: after the last packet accepted. If an eviction threw away
 ///   what was accepted and not delivered, the half has failed, which its reader
 ///   is told: it accepts and acknowledges nothing until the peer, which gives
-///   up in time, resets the stream. This is remembered for
+///   up in time, resets the stream, or sends something new of the application
+///   without the reliable flag. Then it is fire-and-forget by now, has nothing to
+///   give up on, and the half goes on from there. All this is remembered for
 ///   [`MAX_CLOSED_TX_TAILS`](crate::session::MAX_CLOSED_TX_TAILS) streams of a
 ///   session.
 ///
