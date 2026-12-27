@@ -2,7 +2,7 @@
 
 ## Status
 
-**Planned, 2026-12-27.** For the release after 0.51. The design decisions are made; slice 0 decides whether it is done at all: the owner wants it if both the code and the performance gain by it.
+**In progress since 2026-12-27**, at slice 0. For the release after 0.51. The design decisions are made; slice 0 decides whether it is done at all: the owner wants it if both the code and the performance gain by it.
 
 ## The gap
 
@@ -66,7 +66,7 @@ All three were settled by the owner on 2026-12-27, as recommended.
 4. **Proofs.** The sequence bounds in `wire/proof` for the split, and a new theorem: nothing of an earlier generation changes a stream. *Proves it:* `cargo nocap check`, and a broken version of the code for each new rule.
 5. **Docs.** `open_stream`, `StreamMode`, the transport docs, and the measured result in this plan.
 
-Each slice is one pull request and leaves `master` working. Slices 2 and 3 go into the same release.
+All slices are made on the branch `LZL0/stream-generation-plan`. Each is committed and pushed when it is done and leaves the tree working, and one pull request at the end brings all of them to `master`. Of slice 0 only the results are committed, here.
 
 ## Risks
 
