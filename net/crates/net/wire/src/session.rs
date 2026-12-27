@@ -29,8 +29,8 @@ use crate::pool::SharedLocalPool;
 use crate::protocol::{NackPayload, PacketFlags};
 use crate::reliability::nack::Missing;
 use crate::reliability::{
-    create_reliability_mode, ReliabilityMode, ReliableStream, ReserveOutcome, RetransmitDescriptor,
-    StreamMode,
+    create_reliability_mode, Arrivals, ReliabilityMode, ReliableStream, ReserveOutcome,
+    RetransmitDescriptor, StreamMode,
 };
 use crate::stream::{DEFAULT_STREAM_WINDOW_BYTES, LARGEST_STREAM_WINDOW_BYTES};
 use crate::stream_window::{StreamNack, StreamReset, StreamResetAck};
@@ -90,11 +90,12 @@ pub struct ClosedTxTail {
 
 /// What a closed stream's RECEIVE half leaves for its successor: the peer has
 /// not closed anything, and goes on.
-#[derive(Debug, Clone, Copy)]
 struct ClosedRxTail {
-    /// The first sequence the successor waits for
+    /// The first sequence that the successor delivers
     /// ([`ReliabilityMode::rx_end`](crate::reliability::ReliabilityMode::rx_end)).
     next_seq: u64,
+    /// What had arrived, if anything was missing before that.
+    arrivals: Option<Arrivals>,
     /// The bytes consumed, which the peer's credit counts on.
     consumed: u64,
     /// See `StreamState::rx_reset_at`: a copy of a reset is known for one.
@@ -185,7 +186,7 @@ struct Fills {
 const FILL_AGAIN_AFTER: Duration = Duration::from_millis(100);
 const MAX_FILLS: usize = 1024;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ClosedTxTails {
     tails: std::collections::HashMap<u64, (ClosedTxTail, ClosedRxTail, Unkept)>,
     order: std::collections::VecDeque<u64>,
@@ -922,7 +923,9 @@ impl NetSession {
                 self.forget_held_below(&state, seq);
             }
         } else if let Some(tail) = self.closed_tx.lock().tails.get_mut(&stream_id) {
-            tail.1.next_seq = tail.1.next_seq.max(seq);
+            if seq >= tail.1.next_seq {
+                (tail.1.next_seq, tail.1.arrivals) = (seq, None);
+            }
         }
     }
 
@@ -3117,7 +3120,7 @@ impl NetSession {
     /// follows would be delivered as if nothing were missing.
     fn end_evicted(&self, stream_id: u64, state: &StreamState) -> (usize, bool) {
         let discarded = self.forget_in_order_hold(state);
-        let accepted_undelivered = state.with_reliability(|r| r.rx_accepted_undelivered());
+        let accepted_undelivered = state.accepted_undelivered();
         if discarded > 0 || accepted_undelivered {
             self.latch_recv_failed(stream_id);
             self.note_receive_terminal(stream_id);
@@ -3625,6 +3628,10 @@ pub struct StreamState {
     resumes: AtomicBool,
     /// `resume_at` of the last reset the peer sent; `u64::MAX` before any.
     rx_reset_at: AtomicU64,
+    /// Where a predecessor of this receive half stopped that was closed with
+    /// something missing. What arrives below is accepted like the rest, and not
+    /// delivered.
+    rx_left_below: AtomicU64,
     /// A successor's unresolved continuation (RPC-04): `Some` from
     /// [`Self::continue_from`] until the first grant that names this
     /// lifetime tells a receiver that kept its stream from a fresh one.
@@ -4085,6 +4092,7 @@ impl StreamState {
             overdraft: AtomicU64::new(0),
             resumes: AtomicBool::new(false),
             rx_reset_at: AtomicU64::new(u64::MAX),
+            rx_left_below: AtomicU64::new(0),
             continued: parking_lot::Mutex::new(None),
             tx_written_off: AtomicU64::new(0),
             tx_reclaim_checkpoint: parking_lot::Mutex::new(ReclaimCheckpoint {
@@ -5319,10 +5327,28 @@ impl StreamState {
         }
     }
 
+    /// Whether a packet with `seq`, which arrives now, is from before a close by
+    /// this side ([`NetSession::close_stream`]): it is counted and acknowledged,
+    /// for its sender, and not delivered.
+    #[inline]
+    pub fn is_left_behind(&self, seq: u64) -> bool {
+        seq < self.rx_left_below.load(Ordering::Relaxed)
+    }
+
+    /// Whether this receive half has accepted anything that it still has to
+    /// deliver.
+    fn accepted_undelivered(&self) -> bool {
+        self.with_reliability(|r| {
+            r.rx_accepted_undelivered() && !self.is_left_behind(r.rx_end() - 1)
+        })
+    }
+
     /// What this stream's receive half leaves for a successor.
     fn rx_tail(&self) -> ClosedRxTail {
+        let (next_seq, arrivals) = self.with_reliability(|r| (r.rx_end(), r.rx_arrivals()));
         ClosedRxTail {
-            next_seq: self.with_reliability(|r| r.rx_end()),
+            next_seq,
+            arrivals,
             consumed: self.rx_credit.consumed(),
             reset_at: self.rx_reset_at.load(Ordering::Acquire),
         }
@@ -5332,7 +5358,13 @@ impl StreamState {
     fn continue_receiving(&mut self, tail: ClosedRxTail) {
         *self.rx_reset_at.get_mut() = tail.reset_at;
         self.rx_credit.continue_from(tail.consumed);
-        if tail.next_seq > 0 {
+        if let Some(arrivals) = tail.arrivals {
+            self.ensure_reliable();
+            let mode = self.reliability.get_mut();
+            mode.resume_rx_with(arrivals);
+            *self.rx_mode_boundary.get_mut() = mode.rx_ack_seq();
+            *self.rx_left_below.get_mut() = tail.next_seq;
+        } else if tail.next_seq > 0 {
             self.reliability.get_mut().resume_rx_at(tail.next_seq);
             if *self.reliable_mode.get_mut() {
                 *self.rx_mode_boundary.get_mut() = tail.next_seq;
@@ -9680,6 +9712,42 @@ mod tests {
         assert!(first.flags().is_mode_boundary());
     }
 
+    /// The application closed a stream that it receives, with packets missing.
+    /// They are waited for, acknowledged and counted, once each, and not
+    /// delivered. That is no failure, also if the stream is evicted meanwhile.
+    #[test]
+    fn what_a_closed_stream_missed_is_counted_once_and_not_delivered() {
+        let (receiver, _) = admission_session(1, false, 1000);
+        // Accepted, for the reader, the next to acknowledge, and bytes counted.
+        let arrive = |seq, reliable| {
+            let stream = receiver.get_or_create_stream_for_packet(62, reliable, None);
+            let accepted = stream.with_reliability(|r| r.on_receive(seq));
+            if accepted {
+                stream.on_bytes_consumed(100);
+            }
+            let next = stream.with_reliability(|r| r.rx_ack_seq());
+            let read = accepted && !stream.is_left_behind(seq);
+            (accepted, read, next, stream.rx_credit().consumed())
+        };
+        assert_eq!(arrive(0, true), (true, true, 1, 100));
+        assert_eq!(arrive(3, true), (true, true, 1, 200));
+        receiver.close_stream(62);
+        assert_eq!(arrive(3, true), (false, false, 1, 200), "it had this one");
+        assert_eq!(arrive(2, true), (true, false, 1, 300));
+        receiver.evict_idle_streams(Duration::from_secs(3600), 0, "test");
+        assert!(!receiver.is_recv_failed(62));
+        // Also for a control frame, which need not be reliable.
+        assert_eq!(arrive(1, false), (true, false, 4, 400));
+        assert_eq!(arrive(1, false), (false, false, 4, 400), "a copy");
+        // Closed again: a late copy starts a half that does not take it.
+        receiver.close_stream(62);
+        assert_eq!(arrive(1, false), (false, false, 0, 400));
+        // What is new is the reader's, and is missed if an eviction takes it.
+        assert_eq!(arrive(5, true), (true, true, 4, 500));
+        receiver.evict_idle_streams(Duration::from_secs(3600), 0, "test");
+        assert!(receiver.is_recv_failed(62));
+    }
+
     /// Nor does a reset from before the failure open the half.
     #[test]
     fn an_old_reset_does_not_clear_a_later_failure() {
@@ -9836,14 +9904,13 @@ mod tests {
         /// Whether it may have forgotten the stream when the sender opens it
         /// again.
         forgets: bool,
-        /// Whether its application closes it with a packet missing. What is
-        /// sent again of that is acknowledged and not counted, so that the
-        /// window stays smaller.
-        closes_early: bool,
         /// Whether either side ends anything but by closing.
         ends: bool,
         /// What the receiver's reader got.
         delivered: Vec<u64>,
+        /// The receiver closed or evicted a reliable half that had come so far.
+        /// None of before is the reader's any more.
+        left_below: u64,
         /// What it was told that it does not get: the peer gave up on it, or
         /// this side threw it away.
         given_up: std::collections::BTreeSet<u64>,
@@ -9877,9 +9944,9 @@ mod tests {
                 random: seed,
                 evicts: false,
                 forgets: true,
-                closes_early: false,
                 ends: true,
                 delivered: vec![],
+                left_below: 0,
                 given_up: Default::default(),
             };
             if marked {
@@ -9981,6 +10048,7 @@ mod tests {
             if accepted {
                 stream.on_bytes_consumed(bytes.into());
             }
+            let left_behind = stream.is_left_behind(seq);
             let ack = stream.with_reliability(|r| r.rx_ack_seq());
             self.grants.push((stream.rx_credit().consumed(), ack));
             let ranges = stream.with_reliability(|r| r.build_ack_ranges(32));
@@ -9994,14 +10062,16 @@ mod tests {
             // Behind what a boundary has just set free.
             let held = held || self.receiver.holds_in_order(Self::ID);
             self.ask();
-            if accepted && held {
+            if left_behind {
+                // Neither held nor delivered.
+            } else if accepted && held {
                 let mut frame = held_frame(payload);
                 frame.parsed.header.sequence = seq;
                 assert!(self
                     .receiver
                     .hold_in_order_frame(Self::ID, seq, lifetime, frame));
             } else if accepted && payload > 0 {
-                self.delivered.push(seq);
+                self.deliver(seq);
             }
             self.release();
         }
@@ -10020,10 +10090,15 @@ mod tests {
             }
         }
 
+        fn deliver(&mut self, seq: u64) {
+            assert!(seq >= self.left_below, "{seq} is of a closed stream");
+            self.delivered.push(seq);
+        }
+
         fn release(&mut self) {
             while let Some(frame) = self.receiver.take_in_order_frame(Self::ID) {
                 if !frame.decrypted.is_empty() {
-                    self.delivered.push(frame.parsed.header.sequence);
+                    self.deliver(frame.parsed.header.sequence);
                 }
             }
         }
@@ -10075,9 +10150,9 @@ mod tests {
                 return;
             };
             let gone = 0..stream.with_reliability(|r| r.rx_end());
-            let gapped = stream.with_reliability(|r| r.rx_accepted_undelivered());
+            let gapped = stream.accepted_undelivered();
             drop(stream);
-            if self.below(3) == 0 && (self.closes_early || !gapped) {
+            if self.below(3) == 0 {
                 self.receiver.close_stream(Self::ID);
             } else {
                 self.receiver
@@ -10085,6 +10160,7 @@ mod tests {
                 assert!(!gapped || self.receiver.is_recv_failed(Self::ID));
             }
             if gapped {
+                self.left_below = gone.end;
                 self.given_up.extend(gone);
             }
         }
@@ -10439,7 +10515,6 @@ mod tests {
             link.ends = seed % 5 > 0;
             link.changes = seed % 3 == 0;
             link.forgets = seed % 7 > 4;
-            link.closes_early = true;
             for _ in 0..link.below(200) {
                 link.step();
             }
