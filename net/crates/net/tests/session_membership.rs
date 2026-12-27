@@ -76,6 +76,14 @@ fn connected(a: &MeshNode, b: &MeshNode) -> bool {
     a.peer_session_id(b.node_id()).is_some()
 }
 
+/// By the handshake alone: no node here announces anything, and a protected
+/// call from a peer whose entity is unknown is refused.
+#[track_caller]
+fn knows(node: &MeshNode, peer: &MeshNode) {
+    let entity = node.peer_entity_id(peer.node_id());
+    assert_eq!(entity.as_ref(), Some(peer.entity_id()));
+}
+
 #[track_caller]
 fn refused(dialed: Result<(), AdapterError>, by: &MeshNode, why: &str) {
     let Err(AdapterError::SessionRefused(text)) = dialed else {
@@ -109,6 +117,8 @@ async fn members_connect_and_know_each_other() {
     assert_eq!(held.member, *b.entity_id());
     let held = b.peer_membership(a.node_id()).expect("held");
     assert_eq!(held.member, *a.entity_id());
+    knows(&a, &b);
+    knows(&b, &a);
 }
 
 /// `connect` and `accept`, before either node runs.
@@ -133,6 +143,8 @@ async fn a_direct_handshake_asks_the_same() {
     accepted.expect("member");
     assert!(a.peer_membership(b.node_id()).is_some());
     assert!(b.peer_membership(a.node_id()).is_some());
+    knows(&a, &b);
+    knows(&b, &a);
 
     let (dialed, accepted) = meet(c.clone(), b.clone()).await;
     refused(dialed, &c, "no organization membership");

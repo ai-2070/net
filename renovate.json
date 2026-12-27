@@ -33,6 +33,20 @@
         "str0m"
       ],
       "allowedVersions": "<0.25"
+    },
+    {
+      "description": "natsim installs its browsers under Node 22: the zip extractor of the pinned Playwright 1.56 hangs on Node 26 (microsoft/playwright#40724), and the job then runs into its time limit. Drop this together with that pin.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchFileNames": [
+        ".github/workflows/natsim.yml"
+      ],
+      "matchDepNames": [
+        "node"
+      ],
+      "matchCurrentValue": "/^22/",
+      "enabled": false
     }
   ]
 }

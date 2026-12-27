@@ -241,6 +241,15 @@ impl Mesh {
             }) && (!direct_consumer_provider || a.peer_entity_id(p.node_id()).is_some())
         })
         .await;
+        // Members know each other as soon as they connect, which is before A
+        // has heard of P. Without a route to P, A cannot elect it.
+        if direct_consumer_provider || !relays.is_empty() {
+            await_condition(Duration::from_secs(5), "A has a route to P", || {
+                let routes = a.router().routing_table();
+                routes.lookup(p.node_id()).is_some()
+            })
+            .await;
+        }
         // The verifying-hop origin pin: A verifies P's signatures against P.
         a.test_pin_peer_entity(p.node_id(), p.entity_id().clone());
         let far = now_secs() + 3600;

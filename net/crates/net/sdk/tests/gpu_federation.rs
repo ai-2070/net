@@ -786,7 +786,8 @@ async fn a_restarted_site_is_seen_again_at_once() {
     assert_eq!(back.node_id(), a, "the same node");
     let begun = Instant::now();
     while !federation.ingresses[0].ranked(MODEL).unwrap().contains(&a) {
-        assert!(begun.elapsed() < Duration::from_secs(6), "still not seen");
+        // Usually 4 s, and a lost packet adds one or two. The renewal is at 15 s.
+        assert!(begun.elapsed() < Duration::from_secs(10), "still not seen");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

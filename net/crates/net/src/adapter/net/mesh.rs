@@ -31209,7 +31209,8 @@ impl MeshNode {
         )
     }
 
-    /// Bind an installed session to the certificate it was accepted on.
+    /// Bind an installed session to the certificate it was accepted on, and
+    /// the peer to the entity that it names.
     fn admit_session(
         &self,
         peer: u64,
@@ -31217,7 +31218,14 @@ impl MeshNode {
         cert: Option<super::behavior::org::OrgMembershipCert>,
     ) -> Result<(), AdapterError> {
         let enforcer = self.membership_enforcer();
+        let member = cert.as_ref().map(|cert| cert.member.clone());
         if enforcer.admit(peer, session_id, cert) {
+            // The member signed this very handshake. Without the pin its calls
+            // are refused until it announces something, which a node that only
+            // calls others may never do.
+            if let Some(member) = member {
+                let _ = Self::pin_announced_entity(peer, &member, &self.dispatch_ctx());
+            }
             return Ok(());
         }
         enforcer.end(peer, session_id);
@@ -37746,6 +37754,7 @@ impl MeshNode {
             }
             return;
         };
+        let member = cert.as_ref().map(|cert| cert.member.clone());
         if !ctx
             .membership_enforcer
             .admit(peer_node_id, registered_session_id, cert)
@@ -37755,6 +37764,10 @@ impl MeshNode {
             ctx.membership_enforcer
                 .end(peer_node_id, registered_session_id);
             return;
+        }
+        // As in `admit_session`.
+        if let Some(member) = member {
+            let _ = Self::pin_announced_entity(peer_node_id, &member, ctx);
         }
         // Slice 3: the incarnation this session was accepted under is the
         // floor a later restart proof from the same entity must beat.

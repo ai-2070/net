@@ -27,11 +27,13 @@ max_block_bytes = 64
 
 # The same keep-the-outer-box tombstone, larger because these handles carry
 # more in the box itself (src/ffi/redis_dedup.rs net_redis_dedup_free holds
-# its inner value inline; src/ffi/mesh.rs net_mesh_stream_inbox_free and
+# its inner value inline; src/ffi/mesh.rs net_mesh_stream_inbox_free,
+# net_island_claim_free and
 # src/ffi/aggregator.rs net_fold_query_client_free).
 [[direct]]
 name = "handle tombstone, larger box"
-constructors = ["net_redis_dedup_new", "net_mesh_open_stream_inbox", "net_mesh_open_stream_terminals", "net_fold_query_client_new"]
+constructors = ["net_redis_dedup_new", "net_mesh_open_stream_inbox", "net_mesh_open_stream_terminals", "net_fold_query_client_new",
+                "net_mesh_claim_island_exclusive"]
 max_block_bytes = 128
 
 # No indirect leak is accepted. D-C5-1 (a MeshNode never reclaimed after
