@@ -2,7 +2,7 @@
 
 ## Status
 
-**Planned, 2026-12-27.** For the release after 0.51. Slice 0 decides whether it is done at all: the owner wants it if both the code and the performance gain by it.
+**Planned, 2026-12-27.** For the release after 0.51. The design decisions are made; slice 0 decides whether it is done at all: the owner wants it if both the code and the performance gain by it.
 
 ## The gap
 
@@ -44,9 +44,11 @@ They have one cause, so more of them are likely.
 
 ### Decisions
 
-1. **How to split, and who counts.** Recommended: 24 bits of generation and 40 of counter, with one count of generations for the whole session, so that no closed stream has to be remembered for its next number. That is 16.7 million openings in a session and 1.1 trillion packets in a generation. With 16 and 48 bits the count has to be one per stream id, and is lost with the stream. Running out of either ends the session, as running out of nonces does.
-2. **Old peers.** Recommended: raise the protocol `VERSION` to 2, so that packets of an old peer are refused and not misread. There is no install base to keep.
-3. **Reliable data still on its way when the stream is opened again.** Recommended: the new generation ends the old one, and the reader is told. Who wants all of it delivered uses `close_stream_graceful`, as today.
+All three were settled by the owner on 2026-12-27, as recommended.
+
+1. **How to split, and who counts.** 24 bits of generation and 40 of counter, with one count of generations for the whole session, so that no closed stream has to be remembered for its next number. That is 16.7 million openings in a session and 1.1 trillion packets in a generation. Rejected: with 16 and 48 bits the count would have to be one per stream id, and would be lost with the stream. Running out of either ends the session, as running out of nonces does.
+2. **Old peers.** The protocol `VERSION` goes to 2, so that packets of an old peer are refused and not misread. There is no install base to keep.
+3. **Reliable data still on its way when the stream is opened again.** The new generation ends the old one, and the reader is told. Who wants all of it delivered uses `close_stream_graceful`, as today.
 
 ### Rejected
 
