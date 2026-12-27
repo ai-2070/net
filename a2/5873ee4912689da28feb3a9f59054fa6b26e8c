@@ -1,0 +1,31 @@
+web/src/content/docs/start/install/python.md
+  s_77756dea984ca7::t_84e5e799e7561c 8
+.github/workflows/ci.yml
+  s_77756dea984ca7::t_84e5e799e7561c 5847,5854
+.github/scripts/check-c-abi.py
+  s_77756dea984ca7::t_84e5e799e7561c 66
+web/src/content/docs/start/install/_shared.md
+  s_77756dea984ca7::t_84e5e799e7561c 29
+web/src/content/docs/start/install/typescript.md
+  s_77756dea984ca7::t_84e5e799e7561c 8,44
+web/src/content/docs/start/install/rust.md
+  s_77756dea984ca7::t_84e5e799e7561c 11,15-16,56
+net/crates/net/tests/c_abi/breaks.toml
+  s_77756dea984ca7::t_84e5e799e7561c 5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a25873ee4912689da28feb3a9f59054fa6b26e8c",
+  "prompts": {},
+  "sessions": {
+    "s_77756dea984ca7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "25cb0676-594b-4dec-97f6-75e3ae96672f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
