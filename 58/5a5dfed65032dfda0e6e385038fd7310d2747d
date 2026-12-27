@@ -1,0 +1,33 @@
+net/crates/net/cli/src/commands/joined.rs
+  s_23cc144f43afd8::t_88890a2b1020aa 24,44-49
+  s_23cc144f43afd8::t_ee71605f955ca8 36-43,50-78,90-94,130,168
+net/crates/net/cli/src/commands/wrap.rs
+  s_23cc144f43afd8::t_88890a2b1020aa 177
+  s_23cc144f43afd8::t_ee71605f955ca8 154-157,324-325
+net/crates/net/cli/src/commands/lifecycle.rs
+  s_23cc144f43afd8::t_ee71605f955ca8 1547-1550
+web/src/content/docs/reference/cli.md
+  s_23cc144f43afd8::t_88890a2b1020aa 72
+net/crates/net/cli/tests/org_join.rs
+  s_23cc144f43afd8::t_ee71605f955ca8 354-381
+.claude/skills/net-event-bus/cli.md
+  s_23cc144f43afd8::t_61b1c784ff66d2 241
+net/crates/net/cli/src/commands/mcp.rs
+  s_23cc144f43afd8::t_ee71605f955ca8 121-124,163,172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "585a5dfed65032dfda0e6e385038fd7310d2747d",
+  "prompts": {},
+  "sessions": {
+    "s_23cc144f43afd8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d3a7f7c2-bef2-4760-aa6a-17e6a9c1d89b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
