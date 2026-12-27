@@ -2,7 +2,7 @@
 
 ## Status
 
-**Stopped after slice 0, 2026-12-27**: its condition is not met, see the end of "The slices". For the release after 0.51. The design decisions are made; slice 0 decides whether it is done at all: the owner wants it if both the code and the performance gain by it.
+**Shelved after slice 0, 2026-12-27**: its condition is not met, see the end of "The slices". The gain in reopening is taken by itself, on the branch `LZL0/reopen-at-once`, for the release after 0.51. What follows is the plan as it was: for the release after 0.51. The design decisions are made; slice 0 decides whether it is done at all: the owner wants it if both the code and the performance gain by it.
 
 ## The gap
 
@@ -70,7 +70,7 @@ All slices are made on the branch `LZL0/stream-generation-plan`. Each is committ
 
 ### Slice 0: done 2026-12-27, the condition is not met
 
-Two of three hold: a packet costs no more, and reopening is much faster. More code going than coming is too close to count. The shape in "The design" also loses data. **Slices 1 to 5 are not started**; the owner decides how to go on.
+Two of three hold: a packet costs no more, and reopening is much faster. More code going than coming is too close to count. The shape in "The design" also loses data. **Slices 1 to 5 are not started.**
 
 Two prototypes, wire and core only, thrown away. **A** is the design above. **B** has one bit of the generation that says "reliable", so that the mode is fixed for a life, and a stream that becomes reliable takes a new generation. Medians, versions run in turn on one machine, with a spread of about 3% in the rows for one packet:
 
@@ -99,7 +99,7 @@ What the design above gets wrong:
 
 It would have made the faults with an old reset and with a window after two reopenings impossible, and in B also a stopped stream after reopening it as fire-and-forget and a failed half that nobody resets. Not those within one life: evictions by the receiver alone, control frames on a reliable stream, the cost of NACKs.
 
-**Recommended:** not to go on with generations now. Take the gain in reopening by itself: if a fire-and-forget grant names a sequence in the field where it says 0 today, a late grant can be told from a new one and the quarantine can go. That is from reading and has to be shown. If faults between two lives of a stream keep coming, redraw this plan around B, with a sender that gives up also taking a new generation, which could remove most of the reset code.
+**Decided by the owner, 2026-12-27:** not to go on with generations now. Take the gain in reopening by itself: if a fire-and-forget grant names a sequence in the field where it says 0 today, a late grant can be told from a new one and the quarantine can go. That is from reading and has to be shown. If faults between two lives of a stream keep coming, redraw this plan around B, with a sender that gives up also taking a new generation, which could remove most of the reset code.
 
 ## Risks
 
