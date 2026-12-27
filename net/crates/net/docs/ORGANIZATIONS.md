@@ -64,7 +64,9 @@ again every few seconds, so that a renewed certificate reconnects it.
 | Accept anyone who has the mesh key | `SessionMembership::Anyone`, or `net-mesh up --accept-non-members` |
 
 `net-mesh up --enroll` accepts non-members, because a joining device is not a
-member yet.
+member yet. The device accepts members only from the moment it has joined, so
+the enrolling node has to belong to the organization itself (`net-mesh node
+adopt`) before it creates an org invite.
 
 - **Expulsion ends the session.** When a floor is raised past a member's
   certificate, or the certificate expires, open sessions with that member end

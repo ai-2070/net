@@ -400,6 +400,7 @@ impl EnrollOwner {
             domain_name: self.plan.domain_name,
             bundles,
             org: self.org,
+            node: mesh.node().clone(),
         });
         Ok(RunningEnrollment {
             service,
@@ -847,9 +848,35 @@ pub(crate) struct EnrollContext {
     domain_name: String,
     bundles: Arc<NodeBundles>,
     org: Arc<OrgBook>,
+    node: Arc<net::adapter::net::MeshNode>,
 }
 
 impl EnrollContext {
+    /// A device that joins `org` accepts members of it only, and this node is
+    /// its contact. So this node has to be one.
+    fn require_member_of(
+        &self,
+        org: &net::adapter::net::behavior::org::OrgId,
+    ) -> Result<(), String> {
+        let own = self.node.node_authority().map(|a| a.owner_org());
+        if own == Some(*org) {
+            return Ok(());
+        }
+        let entity = hex::encode(self.node.entity_id().as_bytes());
+        let standing = match own {
+            Some(own) => format!("belongs to org {}", hex::encode(own.0)),
+            None => "is not a member of any org".to_string(),
+        };
+        Err(format!(
+            "this node {standing}, and a device that joins org {} connects to its members only: \
+             it would lose this node. Make this node a member first: `net-mesh org issue-cert \
+             --org-key <ORG ROOT> --member {entity} --out <CERT>`, then `net-mesh node adopt \
+             --cert <CERT> --entity {entity} --authority-dir <STATE DIR>/authority`, and start \
+             `up` again",
+            hex::encode(org.0),
+        ))
+    }
+
     /// Handle one `invite_*` control request. Blocking (ledger I/O).
     pub(crate) fn handle(&self, op: &str, request: &Value) -> Value {
         let result = match op {
@@ -908,6 +935,9 @@ impl EnrollContext {
             }),
             None => None,
         };
+        if let Some(offer) = &org {
+            self.require_member_of(&offer.org)?;
+        }
         let standalone_relations = usize::from(org.is_some())
             + usize::from(request["subnet"].is_string())
             + usize::from(request["channel"].is_string());

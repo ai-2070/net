@@ -527,6 +527,8 @@ net-mesh org approve <OFFER-ID> --subject <ENTITY> --org-key <PATH> --state-dir 
                     [--generation <N>] [--audience <PATH>] [--ttl-secs <N>]
 ```
 
+The node that hands out the link must belong to the organization itself (`node adopt` into its `<DIR>/authority`). A device that joined connects to members only, so it would lose any other node.
+
 Org links are **always approval-gated**: until the operator runs `org approve`, the joining device's node keeps asking by itself, and once the membership is signed (with the offline org root) the device adopts it and installs it live. `--generation` re-admits a member after a revocation floor; `--audience` delivers the shared owner audience; `--ttl-secs` sets the certificate lifetime.
 
 ### `remove` / `members`

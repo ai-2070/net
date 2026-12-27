@@ -115,7 +115,8 @@ carry in a join token — and the org root still never reaches a node:
 - **`org invite <ORG> --state-dir <DIR>`** — mints a standalone link (org
   membership only, for a device already on the mesh). `--for <ENTITY>` binds it
   to one device, `--out` writes it to an owner-only file instead of stdout. It
-  is always approval-gated.
+  is always approval-gated. The node itself must belong to `<ORG>` (`node adopt`
+  into `<DIR>/authority`), because a device that joined accepts members only.
 - **`org approve --org-key <root> --subject <ENTITY>`** — signs the membership
   here, with the offline root, for exactly the device that claimed the invite,
   and hands it to the running enrolling node, which delivers it. `--audience`
