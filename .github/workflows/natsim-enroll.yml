@@ -20,6 +20,9 @@ name: natsim-enroll
 
 on:
   push:
+    # Branches only: GitHub does not apply `paths` to tag pushes, so without
+    # this filter every release tag runs the workflow again on one commit.
+    branches: ["**"]
     paths:
       - ".github/workflows/natsim-enroll.yml"
       - "net/crates/net/tests/natsim/enroll/**"
