@@ -217,6 +217,7 @@ net-mesh down                                     # drain + stop, and verify
 ```
 
 - **PSK.** `up` generates and keeps the mesh PSK on first start, or takes one from `--psk-from file:<path>` (32 raw bytes or 64 hex) / `--psk-from stdin` (piped, not a terminal). A literal PSK is **never** accepted on the command line.
+- **Who may connect to `up`**: a node adopted into an organization accepts current members of it only. `--partner-org <ORG_HEX>` (repeatable) adds another organization, which must list yours too; `--accept-non-members` turns the check off, and `--enroll` implies it.
 - **`up --enroll`** makes the node the enrollment owner: it serves join-token redemption and accepts `invite` operations. On first run it creates and keeps an issuer key, a ledger and a fixed port, and asks the router to forward that port unless `--no-port-mapping`. Extra flags: `--public-addr`, `--issuer-identity`, `--ledger`, `--domain-name`, `--relay`/`--no-relay`, `--subnet-issuer-grant`/`--subnet-issuer-key`, `--channel-grant` (repeatable).
 - **`enrollment init --issuer-identity <path> [--state-dir <dir>] [--ledger <dir>]`** creates an empty enrollment ledger (default `<state-dir>/ledger`; the ledger must not exist yet) bound to an issuer identity. Offline authoring — no node required.
 
@@ -261,7 +262,7 @@ The MCP bridge — conceptual model in `mcp.md`. Two roles:
 
 ## `net-mesh transfer`
 
-Seven verbs. **Receive/admin require remote attach**: `--node-addr <IP:PORT> --node-pubkey <HEX> --node-id <N> --psk-hex <HEX>`, each defaultable from the profile. Send verbs are local.
+Seven verbs. **Receive/admin require remote attach**: `--node-addr <IP:PORT> --node-pubkey <HEX> --node-id <N> --psk-hex <HEX>`, each defaultable from the profile. If the node belongs to an organization, also `--membership <cert.json>` (profile key `membership`) for the identity you attach with. Send verbs are local.
 
 | Verb | Shape |
 |---|---|

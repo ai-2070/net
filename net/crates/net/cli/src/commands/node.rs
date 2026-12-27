@@ -29,7 +29,7 @@ use net_sdk::org::NodeAuthority;
 use serde::Serialize;
 
 use crate::commands::identity::{parse_entity_hex, read_identity_file};
-use crate::commands::org::{OrgCertFile, OrgFloorsFile, ORG_FILE_VERSION};
+use crate::commands::org::{OrgFloorsFile, ORG_FILE_VERSION};
 use crate::error::{generic, invalid_args, sdk, CliError};
 use crate::prelude::{emit_value, OutputFormat};
 
@@ -176,25 +176,7 @@ async fn run_adopt(
     }
 
     // Load the certificate envelope.
-    let cert_text = tokio::fs::read_to_string(&args.cert).await.map_err(|e| {
-        generic(format!(
-            "failed to read certificate file {}: {e}",
-            args.cert.display()
-        ))
-    })?;
-    let cert_file: OrgCertFile = serde_json::from_str(&cert_text).map_err(|e| {
-        invalid_args(format!(
-            "certificate file {} failed to parse: {e}",
-            args.cert.display()
-        ))
-    })?;
-    if cert_file.version != ORG_FILE_VERSION {
-        return Err(invalid_args(format!(
-            "certificate file {} has unsupported version {}",
-            args.cert.display(),
-            cert_file.version
-        )));
-    }
+    let cert = super::org::load_membership(&args.cert).await?;
 
     // Parse the optional floors bundle BEFORE the ceremony — it
     // participates in pre-write certificate validation inside
@@ -265,19 +247,13 @@ async fn run_adopt(
         // The org's shared audience rather than a node-local one.
         Some(audience) => NodeAuthority::adopt_with_audience(
             &dir,
-            cert_file.cert,
+            cert,
             &entity,
             args.skew_secs,
             floors_bundle.as_ref(),
             audience,
         ),
-        None => NodeAuthority::adopt(
-            &dir,
-            cert_file.cert,
-            &entity,
-            args.skew_secs,
-            floors_bundle.as_ref(),
-        ),
+        None => NodeAuthority::adopt(&dir, cert, &entity, args.skew_secs, floors_bundle.as_ref()),
     }
     .map_err(|e| sdk(format!("adopt refused: {e}")))?;
     // An explicit, authorized adoption ends a recorded `org leave`.

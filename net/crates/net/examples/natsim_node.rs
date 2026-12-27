@@ -47,7 +47,7 @@ fn main() {
 mod natsim {
 
     use std::collections::HashMap;
-    use std::net::{IpAddr, SocketAddr};
+    use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
@@ -58,6 +58,7 @@ mod natsim {
     const PSK: [u8; 32] = [0x42u8; 32];
 
     /// The result of one unsolicited STUN binding request (R8).
+    #[cfg(feature = "webrtc")]
     #[derive(Default)]
     struct StunProbe {
         ok: bool,
@@ -99,7 +100,7 @@ mod natsim {
     /// precisely what this probe exists not to be. Binding `local`
     /// makes the reply about the node.
     #[cfg(feature = "webrtc")]
-    async fn stun_probe(target: &str, local: IpAddr) -> StunProbe {
+    async fn stun_probe(target: &str, local: std::net::IpAddr) -> StunProbe {
         use net::adapter::net::rtc::{parse_xor_mapped_address, STUN_MAGIC_COOKIE};
 
         let mut probe = StunProbe {
@@ -146,10 +147,6 @@ mod natsim {
         probe
     }
 
-    #[cfg(not(feature = "webrtc"))]
-    async fn stun_probe(_target: &str, _local: IpAddr) -> StunProbe {
-        StunProbe::default()
-    }
     /// How long coordination waits (files, reflex visibility) may take.
     const COORD_TIMEOUT: Duration = Duration::from_secs(60);
     // How long a joiner keeps re-running the classification sweep

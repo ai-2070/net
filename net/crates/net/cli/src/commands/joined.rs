@@ -118,6 +118,20 @@ pub(crate) async fn attach(
         .build()
         .await
         .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
+    // A device that also joined an organization runs as its member.
+    let authority = state_root.join(super::lifecycle::AUTHORITY_SUBDIR);
+    if authority.exists() && super::lifecycle::read_org_left(&authority).is_none() {
+        use net::adapter::net::behavior::org_authority::OrgAuthorityError;
+        use net_sdk::org::OrgProvisionError;
+        match mesh.install_org_authority(&authority) {
+            // A membership that ended leaves the device on the mesh without it.
+            Ok(())
+            | Err(OrgProvisionError::Authority(
+                OrgAuthorityError::CertBelowFloor { .. } | OrgAuthorityError::CertInvalid(_),
+            )) => {}
+            Err(e) => return Err(generic(format!("org authority: {e}"))),
+        }
+    }
     mesh.start()
         .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
     let contact = peer.unwrap_or_else(|| bundle.contact().clone());

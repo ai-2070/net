@@ -278,6 +278,30 @@ pub fn install_provider_grant_audience(
     .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
 }
 
+/// Say whose sessions this node accepts once it belongs to an organization:
+/// its own organization's current members, those of ``partners`` (32 raw bytes
+/// each; their nodes have to list this one's organization as well), or, with
+/// ``anyone``, everyone with the mesh key. Applies to new sessions.
+#[pyfunction]
+#[pyo3(signature = (mesh, partners = Vec::new(), *, anyone = false))]
+pub fn set_session_membership(
+    mesh: &crate::mesh_bindings::NetMesh,
+    partners: Vec<Vec<u8>>,
+    anyone: bool,
+) -> PyResult<()> {
+    let partners: Vec<_> = partners
+        .into_iter()
+        .map(|org| <[u8; 32]>::try_from(org).map(net_sdk::org::types::OrgId::from_bytes))
+        .collect::<Result<_, _>>()
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("a partner must be 32 bytes"))?;
+    let policy = match anyone {
+        true => net_sdk::mesh::SessionMembership::Anyone,
+        false => net_sdk::mesh::SessionMembership::Members { partners },
+    };
+    mesh.node_arc_clone()?.set_session_membership(policy);
+    Ok(())
+}
+
 /// As a provider, refuse callers acting for ``org`` (32 raw bytes) unless
 /// this node holds signed revocation material from that org issued within
 /// ``max_age_secs``; ``None`` lifts the requirement. Without it, a cross-org

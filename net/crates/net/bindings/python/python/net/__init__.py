@@ -1022,6 +1022,7 @@ try:
         serve_org_client_stream,
         serve_org_duplex,
         serve_org_streaming,
+        set_session_membership,
     )
 except ImportError:
     # `org` feature not compiled in; the symbols stay undefined.
@@ -1046,6 +1047,7 @@ else:
             "serve_org_client_stream",
             "serve_org_duplex",
             "serve_org_streaming",
+            "set_session_membership",
         ]
     )
 

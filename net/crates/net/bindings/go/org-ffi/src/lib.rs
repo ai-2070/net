@@ -79,7 +79,8 @@ use tokio::runtime::Runtime;
 use net::adapter::net::cortex::{RequestStream, RpcResponseSink};
 use net::adapter::net::identity::EntityId;
 use net::adapter::net::mesh_rpc::{RpcError, ServeError, ServeHandle};
-use net::adapter::net::MeshNode;
+use net::adapter::net::{MeshNode, SessionMembership};
+use net_sdk::org::types::OrgId;
 use net_sdk::org::{
     install_org_authority_node, install_provider_grant_audience_node, OrgAccess, OrgCaller,
     OrgClient, OrgCredentials, OrgErrorDomain, OrgHandlerError, OrgSdkError,
@@ -213,7 +214,8 @@ fn org_error_code(e: &OrgSdkError) -> c_int {
 ///     `net_org_serve_{streaming,client_stream,duplex}`. ADDITIVE — every
 ///     0x0001 symbol keeps its signature and semantics.
 ///   - **0x0003** — `net_org_prepare`. ADDITIVE.
-pub const NET_ORG_ABI_VERSION: u32 = 0x0003;
+///   - **0x0004** — `net_org_set_session_membership`. ADDITIVE.
+pub const NET_ORG_ABI_VERSION: u32 = 0x0004;
 
 /// Return the ABI version this cdylib was built with.
 #[unsafe(no_mangle)]
@@ -2090,6 +2092,51 @@ pub extern "C" fn net_org_install_authority(
                 NET_ORG_ERR_PROVISION
             }
         }
+    })
+}
+
+/// Say whose sessions a node that belongs to an organization accepts: its own
+/// organization's current members (the default), those of the partners, or
+/// everyone with the mesh key.
+///
+/// `partners` is `partners_len` bytes: 32 for each organization's id. NULL with
+/// 0 means none. With `anyone` non-zero, membership is not asked for and
+/// `partners` is ignored. It applies to new sessions. `mesh_arc` is
+/// **consumed** (a fresh clone per call; Go must NOT free it).
+#[unsafe(no_mangle)]
+pub extern "C" fn net_org_set_session_membership(
+    mesh_arc: *mut Arc<MeshNode>,
+    partners: *const u8,
+    partners_len: usize,
+    anyone: c_int,
+    out_err: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(NET_ORG_ERR_NULL, {
+        if mesh_arc.is_null() {
+            return NET_ORG_ERR_NULL;
+        }
+        // SAFETY: `mesh_arc` is a boxed clone that the caller hands over.
+        let node: Arc<MeshNode> = unsafe { *Box::from_raw(mesh_arc) };
+        if anyone != 0 {
+            node.set_session_membership(SessionMembership::Anyone);
+            return NET_ORG_OK;
+        }
+        let ids = match partners_len {
+            0 => Vec::new(),
+            // SAFETY: the caller provides `partners_len` readable bytes.
+            _ => match unsafe { copy_bytes_required(partners, partners_len) } {
+                Some(ids) => ids,
+                None => return NET_ORG_ERR_NULL,
+            },
+        };
+        let (ids, rest) = ids.as_chunks::<32>();
+        if !rest.is_empty() {
+            write_err(out_err, "partners must be 32 bytes each".into());
+            return NET_ORG_ERR_PROVISION;
+        }
+        let partners = ids.iter().copied().map(OrgId::from_bytes).collect();
+        node.set_session_membership(SessionMembership::Members { partners });
+        NET_ORG_OK
     })
 }
 

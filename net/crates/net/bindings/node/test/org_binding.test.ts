@@ -16,6 +16,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   installOrgAuthority,
+  setSessionMembership,
   installProviderGrantAudience,
   NetMesh,
   OrgClient,
@@ -182,6 +183,10 @@ describe('org provisioning surface', () => {
       // The functions the org surface is non-functional without.
       expect(typeof installOrgAuthority).toBe('function')
       expect(typeof installProviderGrantAudience).toBe('function')
+
+      setSessionMembership(mesh, [Buffer.alloc(32, 7)])
+      setSessionMembership(mesh, [], true)
+      expect(() => setSessionMembership(mesh, [Buffer.alloc(31)])).toThrow('32 bytes')
 
       // A nonexistent directory is refused (the error path marshals across FFI).
       expect(() => installOrgAuthority(mesh, '/no/such/authority/dir')).toThrow()

@@ -50,6 +50,7 @@ use clap::Args;
 use net::adapter::net::behavior::enrollment_storage::{EnrollmentStorage, StorageError};
 use net_sdk::bootstrap_credential::Psk;
 use net_sdk::identity::Identity;
+use net_sdk::mesh::SessionMembership;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -1525,6 +1526,33 @@ pub struct UpArgs {
     /// revocations have reached this node (counted and logged once).
     #[arg(long = "require-fresh-revocations", value_name = "ORG_HEX=DURATION")]
     pub require_fresh_revocations: Vec<String>,
+
+    /// Another organization whose members may connect; repeat for several.
+    /// Once this node belongs to an organization it accepts current members
+    /// of that organization only. The partner's nodes list this node's
+    /// organization in the same way.
+    #[arg(long = "partner-org", value_name = "ORG_HEX", conflicts_with_all = ["accept_non_members", "enroll"])]
+    pub partner_orgs: Vec<String>,
+
+    /// Accept anyone who has the mesh key, although this node belongs to an
+    /// organization. A member that was expelled can then still connect; only
+    /// its protected calls are refused. Implied by `--enroll`, because a
+    /// device that joins is not a member yet.
+    #[arg(long)]
+    pub accept_non_members: bool,
+}
+
+impl UpArgs {
+    fn session_membership(&self) -> Result<SessionMembership, CliError> {
+        if self.accept_non_members || self.enroll {
+            return Ok(SessionMembership::Anyone);
+        }
+        let partners = self.partner_orgs.iter();
+        let partners = partners.map(|org| super::enrollment::parse_org_id(org));
+        Ok(SessionMembership::Members {
+            partners: partners.collect::<Result<_, _>>().map_err(invalid_args)?,
+        })
+    }
 }
 
 /// Parse `--require-fresh-revocations ORG_HEX=DURATION` values.
@@ -3403,6 +3431,7 @@ pub async fn run_up(
     // Resolve and validate everything before any filesystem or network effect.
     let profile = crate::context::resolve_profile(config_path, profile_name).await?;
     let fresh_revocations = parse_fresh_revocations(&args.require_fresh_revocations)?;
+    let session_membership = args.session_membership()?;
     let state = state_dir(args.state_dir, profile_name)?;
     let source = PskSource::parse(args.psk_from.as_deref())?;
     let bind_raw = args
@@ -3566,6 +3595,7 @@ pub async fn run_up(
         .identity(identity.clone())
         .noise_static_key(net::adapter::net::NoiseStaticKey::from_private(noise_key))
         .try_port_mapping(port_mapping)
+        .session_membership(session_membership)
         // Managed nodes announce their Noise key, so a peer that learns of
         // them through a hub can reach them (`ensure_session`).
         .announce_noise_key(true);
@@ -3590,8 +3620,6 @@ pub async fn run_up(
     for (org, age) in &fresh_revocations {
         mesh.node().require_fresh_org_revocations(*org, Some(*age));
     }
-    mesh.start()
-        .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
     // Channels served from this state directory (`channel serve`) are gated
     // again before anything is served; an unreadable record fails closed.
     for served in super::channel::read_served(&state).map_err(generic)? {
@@ -3615,7 +3643,8 @@ pub async fn run_up(
         channel_issuers.push((name, issuer));
     }
     // An adopted org membership (from `join` / `org join`, or `node adopt`
-    // into this state directory) is installed before anything is served.
+    // into this state directory) is installed before the node starts, so that
+    // a member that was expelled cannot connect in between.
     let authority_dir = state.join(AUTHORITY_SUBDIR);
     // A membership that has ENDED (revoked by a floor, or expired) leaves the
     // node running without it — removal from an org is not removal from the
@@ -3658,6 +3687,8 @@ pub async fn run_up(
     } else {
         (None, None)
     };
+    mesh.start()
+        .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
     // Any node may be asked, by a holder of the authority, what it observes.
     let _members = net_sdk::members::serve_members(mesh.node())
         .map_err(|e| generic(format!("members service: {e}")))?;

@@ -187,8 +187,11 @@ fn node_config() -> MeshNodeConfig {
     // in-process green recipe and the cross-process red ones. The witness must
     // run where the defect runs.
     let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
-    let mut cfg =
-        MeshNodeConfig::new(addr, PSK).with_heartbeat_interval(Duration::from_millis(200));
+    let mut cfg = MeshNodeConfig::new(addr, PSK)
+        // Not every node here is a member of one organization; who may connect
+        // is `session_membership.rs`'s subject.
+        .with_session_membership(net::adapter::net::SessionMembership::Anyone)
+        .with_heartbeat_interval(Duration::from_millis(200));
     cfg.configured_identity = true;
     cfg
 }

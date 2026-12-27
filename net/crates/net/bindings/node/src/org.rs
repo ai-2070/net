@@ -448,6 +448,29 @@ pub fn install_provider_grant_audience(
     .map_err(|e| Error::from_reason(e.to_string()))
 }
 
+/// Say whose sessions this node accepts once it belongs to an organization: its
+/// own organization's current members, those of `partners` (32 raw bytes each;
+/// their nodes have to list this one's organization as well), or, with `anyone`,
+/// everyone with the mesh key. Applies to new sessions.
+#[napi]
+pub fn set_session_membership(
+    mesh: &crate::NetMesh,
+    partners: Vec<Buffer>,
+    anyone: Option<bool>,
+) -> Result<()> {
+    let partners = partners
+        .iter()
+        .map(|org| <[u8; 32]>::try_from(org.as_ref()).map(net_sdk::org::types::OrgId::from_bytes))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| Error::from_reason("a partner must be 32 bytes"))?;
+    let policy = match anyone {
+        Some(true) => net_sdk::mesh::SessionMembership::Anyone,
+        _ => net_sdk::mesh::SessionMembership::Members { partners },
+    };
+    mesh.node_arc_clone()?.set_session_membership(policy);
+    Ok(())
+}
+
 /// As a provider, refuse callers acting for `org` (32 raw bytes) unless this
 /// node holds signed revocation material from that org issued within
 /// `maxAgeSecs`; `null` lifts the requirement. Without it, a cross-org caller

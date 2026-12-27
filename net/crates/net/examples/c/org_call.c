@@ -209,6 +209,11 @@ int main(void) {
     snprintf(path_b, sizeof path_b, "%s/%s", dir, c_auth);
     rc = net_org_install_authority(net_mesh_arc_clone(caller), path_b, strlen(path_b), &err);
     CU_CHECK_RC("net_org_install_authority: caller", rc, NET_ORG_OK);
+    /* Two organizations: each side lists the other, or they cannot connect. */
+    rc = net_org_set_session_membership(net_mesh_arc_clone(provider), caller_org, 32, 0, &err);
+    CU_CHECK_RC("net_org_set_session_membership: provider", rc, NET_ORG_OK);
+    rc = net_org_set_session_membership(net_mesh_arc_clone(caller), provider_org, 32, 0, &err);
+    CU_CHECK_RC("net_org_set_session_membership: caller", rc, NET_ORG_OK);
     {
         unsigned char* grant = scenario_file(dir, p_grant, &len);
         snprintf(secret_full, sizeof secret_full, "%s/%s", dir, p_secret);

@@ -51,6 +51,13 @@ pub enum SdkError {
     #[error("adapter error: {0}")]
     Adapter(String),
 
+    /// One side of a handshake refused the other because of its organization
+    /// membership: none was shown, it is another organization's, or it was
+    /// revoked. Trying again does not help until the membership or the policy
+    /// changes ([`crate::mesh::MeshBuilder::session_membership`]).
+    #[error("session refused: {0}")]
+    SessionRefused(String),
+
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
@@ -235,6 +242,7 @@ impl From<net::error::AdapterError> for SdkError {
             net::error::AdapterError::AnnounceRefused(refusal) => {
                 SdkError::AnnounceRefused(refusal)
             }
+            net::error::AdapterError::SessionRefused(why) => SdkError::SessionRefused(why),
             other => SdkError::Adapter(other.to_string()),
         }
     }

@@ -52,6 +52,12 @@ pub enum AdapterError {
     #[error("connection error: {0}")]
     Connection(String),
 
+    /// One side of a handshake refused the other: no current membership in an
+    /// organization it accepts. Dialing again does not help until that
+    /// changes.
+    #[error("session refused: {0}")]
+    SessionRefused(String),
+
     /// The adapter has been shut down. Distinct from `Connection`
     /// so callers (and the bus's retry classifier) can tell a "we
     /// asked this adapter to stop" reject from a transport failure;

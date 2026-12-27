@@ -255,12 +255,13 @@ async function runCaller(args) {
     }
     const [, addr, pubHex, nodeIdStr] = f
 
-    // 4. Connect only (never accept: start() rejects with an accept in
-    //    flight), start, then install the authority.
+    // 4. Install the authority, then connect only (never accept: start()
+    //    rejects with an accept in flight) and start.
+    native.installOrgAuthority(mesh, p(m.caller.authority_dir))
+    native.setSessionMembership(mesh, [Buffer.from(m.provider.org_id_hex, 'hex')])
     await mesh.connect(addr, pubHex.toLowerCase(), BigInt(nodeIdStr))
     log('connected to provider')
     await mesh.start()
-    native.installOrgAuthority(mesh, p(m.caller.authority_dir))
 
     // 5. Credentials (audience secret by PATH).
     const credentials = native.OrgCredentials.create({
@@ -371,6 +372,7 @@ async function runProvider(args) {
   let announceLoop
   try {
     native.installOrgAuthority(mesh, p(m.provider.authority_dir))
+    native.setSessionMembership(mesh, [Buffer.from(m.caller.org_id_hex, 'hex')])
 
     // 3-4. Arm accept in the background, then advertise.
     let acceptErr

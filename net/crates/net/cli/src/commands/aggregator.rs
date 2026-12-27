@@ -73,6 +73,11 @@ pub struct RemoteAttachArgs {
     /// common case.
     #[arg(long, value_parser = crate::parsers::parse_hex32_string)]
     pub psk_hex: Option<String>,
+    /// Membership certificate (from `net-mesh org issue-cert`) of the identity
+    /// this command uses. A remote daemon that belongs to an organization
+    /// accepts members only. Overrides profile `membership`.
+    #[arg(long, value_name = "PATH")]
+    pub membership: Option<PathBuf>,
 }
 
 impl RemoteAttachArgs {

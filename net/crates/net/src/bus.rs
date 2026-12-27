@@ -47,6 +47,7 @@ fn replay_outcome(outcome: ShutdownOutcome) -> Result<(), AdapterError> {
         AdapterError::Fatal(m) => AdapterError::Fatal(m.clone()),
         AdapterError::Backpressure => AdapterError::Backpressure,
         AdapterError::Connection(m) => AdapterError::Connection(m.clone()),
+        AdapterError::SessionRefused(m) => AdapterError::SessionRefused(m.clone()),
         AdapterError::Shutdown => AdapterError::Shutdown,
         AdapterError::AnnounceRefused(r) => AdapterError::AnnounceRefused(r.clone()),
         // `serde_json::Error` is not `Clone`; keep its message.

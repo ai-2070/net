@@ -17,7 +17,7 @@ both.
 | `net_mcp.h` | 22 | 20 | 20 |
 | `net_meshdb.h` | 28 | 25 | 25 |
 | `net_meshos.h` | 23 | 22 | 22 |
-| `net_org.h` | 31 | 18 | 22 |
+| `net_org.h` | 32 | 19 | 23 |
 | `net_rpc.h` | 85 | 10 | 17 |
 | `net_sensing.h` | 16 | 0 | 0 |
 | `net_subnet.h` | 4 | 3 | 3 |
@@ -651,6 +651,7 @@ both.
 | `net_org_set_client_streaming_handler_dispatcher` | – | – | – |
 | `net_org_set_duplex_handler_dispatcher` | – | – | – |
 | `net_org_set_handler_dispatcher` | org_call, subnet | – | – |
+| `net_org_set_session_membership` | org_call | – | net_org_streaming |
 | `net_org_set_streaming_handler_dispatcher` | – | – | net_org_streaming |
 
 ## `net_rpc.h`

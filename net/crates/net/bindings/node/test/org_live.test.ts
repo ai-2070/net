@@ -46,6 +46,7 @@ const {
   serveOrgClientStream,
   OrgAccess,
   installOrgAuthority,
+  setSessionMembership,
   installProviderGrantAudience,
   MeshRpc,
 } = binding
@@ -142,6 +143,9 @@ describe.skipIf(!HAS_ORG)('X2 — live cross-org call through the Node binding',
       // Both nodes load their adopted authority (the binding startup step).
       installOrgAuthority(provider, p(manifest.provider.authority_dir))
       installOrgAuthority(caller, p(manifest.caller.authority_dir))
+      // Two organizations: each side lists the other, or they cannot connect.
+      setSessionMembership(provider, [Buffer.from(manifest.caller.org_id_hex, 'hex')])
+      setSessionMembership(caller, [Buffer.from(manifest.provider.org_id_hex, 'hex')])
 
       await handshake(caller, provider)
       await provider.start()
@@ -877,6 +881,8 @@ describe.skipIf(!HAS_S4)('S4 — granted streaming: call AND serve through the N
     caller = await meshFromSeed(manifest.caller.seed_hex, manifest.psk_hex)
     installOrgAuthority(provider, join(dir, manifest.provider.authority_dir))
     installOrgAuthority(caller, join(dir, manifest.caller.authority_dir))
+    setSessionMembership(provider, [Buffer.from(manifest.caller.org_id_hex, 'hex')])
+    setSessionMembership(caller, [Buffer.from(manifest.provider.org_id_hex, 'hex')])
     await handshake(caller, provider)
     await provider.start()
     await caller.start()

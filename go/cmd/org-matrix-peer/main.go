@@ -326,15 +326,18 @@ func runCaller(o options, m *manifest) int {
 		return resultFail(1, "bad provider node id %q: %v", fields[3], err)
 	}
 
-	// 4. connect (never accept), start, install the authority.
+	// 4. Install the authority, connect (never accept), start.
+	if err := net.InstallOrgAuthority(node, m.path(m.Caller.AuthorityDir)); err != nil {
+		return resultFail(1, "install caller authority: %v", err)
+	}
+	if err := listPartner(node, m.Provider.OrgIDHex); err != nil {
+		return resultFail(1, "list the provider's organization: %v", err)
+	}
 	if err := node.Connect(providerAddr, providerPub, providerID); err != nil {
 		return resultFail(1, "connect: %v", err)
 	}
 	if err := node.Start(); err != nil {
 		return resultFail(1, "start: %v", err)
-	}
-	if err := net.InstallOrgAuthority(node, m.path(m.Caller.AuthorityDir)); err != nil {
-		return resultFail(1, "install caller authority: %v", err)
 	}
 
 	// 5. Bind credentials.
@@ -595,6 +598,9 @@ func runProvider(o options, m *manifest) int {
 	if err := net.InstallOrgAuthority(node, m.path(m.Provider.AuthorityDir)); err != nil {
 		return failAfterShutdown("install provider authority: %v", err)
 	}
+	if err := listPartner(node, m.Caller.OrgIDHex); err != nil {
+		return failAfterShutdown("list the caller's organization: %v", err)
+	}
 	pub, err := node.PublicKey()
 	if err != nil {
 		return failAfterShutdown("public key: %v", err)
@@ -741,4 +747,16 @@ func runProvider(o options, m *manifest) int {
 	}
 	protocol("RESULT ok calls=1")
 	return 0
+}
+
+// listPartner lets members of the other side's organization connect.
+func listPartner(node *net.MeshNode, orgHex string) error {
+	raw, err := hex.DecodeString(orgHex)
+	if err != nil {
+		return err
+	}
+	if len(raw) != 32 {
+		return fmt.Errorf("organization id is %d bytes, not 32", len(raw))
+	}
+	return net.SetSessionMembership(node, net.SessionMembership{Partners: [][32]byte{[32]byte(raw)}})
 }

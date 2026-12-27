@@ -78,6 +78,12 @@ fn facts() -> &'static Mutex<HashMap<u64, HandlerFacts>> {
     FACTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn bytes_of(hex: &str) -> Vec<u8> {
+    let digits = (0..hex.len()).step_by(2);
+    let byte = |at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex");
+    digits.map(byte).collect()
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -298,6 +304,20 @@ fn live_subnet_exported_call_through_the_c_abi() {
             &mut err,
         );
         assert_eq!(rc, NET_ORG_OK, "install authority: {}", take_err(err));
+        // The foreign caller connects, and is then refused by the service.
+        let partners = [&m.provider.org_id_hex, &m.foreign_caller.org_id_hex];
+        let partners: Vec<u8> = partners.into_iter().flat_map(|hex| bytes_of(hex)).collect();
+        let set = |len: usize| {
+            // SAFETY: as above.
+            let arc = unsafe { net_mesh_arc_clone(h) };
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc =
+                net_org::net_org_set_session_membership(arc, partners.as_ptr(), len, 0, &mut err);
+            (rc, take_err(err))
+        };
+        assert_ne!(set(33).0, NET_ORG_OK, "ids are 32 bytes each");
+        let (rc, text) = set(partners.len());
+        assert_eq!(rc, NET_ORG_OK, "session membership: {text}");
     }
 
     // Gateway provisioning — wholesale, from the generated artifacts.

@@ -128,6 +128,9 @@ extern void     net_org_serve_handle_free(NetOrgServeHandle** handle);
 extern int net_org_install_authority(void* mesh_arc,
                                      const char* dir_ptr, size_t dir_len,
                                      char** out_err);
+extern int net_org_set_session_membership(void* mesh_arc,
+                                          const uint8_t* partners, size_t partners_len,
+                                          int anyone, char** out_err);
 extern int net_org_install_provider_grant_audience(
     void* mesh_arc,
     const uint8_t* grant_ptr, size_t grant_len,
@@ -248,7 +251,8 @@ import (
 //     dispatchers + trampolines, and ServeOrgStreaming / ServeOrgClientStream
 //     / ServeOrgDuplex. ADDITIVE.
 //   - 0x0003: Prepare. ADDITIVE.
-const orgABIVersion uint32 = 0x0003
+//   - 0x0004: SetSessionMembership. ADDITIVE.
+const orgABIVersion uint32 = 0x0004
 
 func init() {
 	if C.net_org_check_abi_version(C.uint32_t(orgABIVersion)) != C.NET_ORG_OK {
@@ -1807,6 +1811,43 @@ func InstallOrgAuthority(node *MeshNode, dir string) error {
 	defer C.free(cDir.ptr)
 	var errPtr *C.char
 	code := C.net_org_install_authority(arcPtr, (*C.char)(cDir.ptr), cDir.len, &errPtr)
+	return orgErrorFromCall(code, errPtr)
+}
+
+// SessionMembership says whose sessions a node that belongs to an organization
+// accepts, and whom it connects to. The zero value is the default: current
+// members of its own organization only.
+type SessionMembership struct {
+	// Partners are other organizations whose members may connect. Their nodes
+	// have to list this node's organization as well.
+	Partners [][32]byte
+	// Anyone accepts everyone who has the mesh key. A member that was expelled
+	// can then still connect; only its protected calls are refused.
+	Anyone bool
+}
+
+// SetSessionMembership changes whose sessions node accepts. It applies to new
+// sessions; open ones stay.
+func SetSessionMembership(node *MeshNode, policy SessionMembership) error {
+	if node == nil {
+		return errors.New("net.SetSessionMembership: node must be non-nil")
+	}
+	arcPtr := node.arcClonePtr()
+	if arcPtr == nil {
+		return errors.New("net.SetSessionMembership: node is shutting down or freed")
+	}
+	ids := make([]byte, 0, 32*len(policy.Partners))
+	for _, partner := range policy.Partners {
+		ids = append(ids, partner[:]...)
+	}
+	cIDs, freeIDs := bytesToCBytes(ids)
+	defer freeIDs()
+	var anyone C.int
+	if policy.Anyone {
+		anyone = 1
+	}
+	var errPtr *C.char
+	code := C.net_org_set_session_membership(arcPtr, (*C.uint8_t)(cIDs.ptr), cIDs.len, anyone, &errPtr)
 	return orgErrorFromCall(code, errPtr)
 }
 

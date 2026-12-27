@@ -57,6 +57,9 @@ const TEST_BUFFER_SIZE: usize = 256 * 1024;
 fn test_config() -> MeshNodeConfig {
     let addr = "127.0.0.1:0".parse().expect("addr");
     let mut cfg = MeshNodeConfig::new(addr, PSK)
+        // Not every node here is a member of one organization; who may connect
+        // is `session_membership.rs`'s subject.
+        .with_session_membership(net::adapter::net::SessionMembership::Anyone)
         .with_heartbeat_interval(Duration::from_millis(200))
         .with_session_timeout(Duration::from_secs(5))
         .with_handshake(4, Duration::from_secs(4))

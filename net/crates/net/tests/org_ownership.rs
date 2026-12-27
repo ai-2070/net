@@ -53,6 +53,9 @@ const PSK: [u8; 32] = [0x42u8; 32];
 fn test_config() -> MeshNodeConfig {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut cfg = MeshNodeConfig::new(addr, PSK)
+        // Not every node here is a member of one organization; who may connect
+        // is `session_membership.rs`'s subject.
+        .with_session_membership(net::adapter::net::SessionMembership::Anyone)
         .with_heartbeat_interval(Duration::from_millis(200))
         .with_session_timeout(Duration::from_secs(5))
         .with_handshake(3, Duration::from_secs(2))

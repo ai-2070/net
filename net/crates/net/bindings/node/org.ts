@@ -45,6 +45,7 @@ import {
   installOrgAuthority,
   installProviderGrantAudience,
   requireFreshOrgRevocations,
+  setSessionMembership,
   foreignRevocationUnverifiedAdmissions,
 } from './index'
 import type { JsRequestStream, JsResponseSink, NetMesh, OrgCaller, OrgRequest, OrgServeHandle } from './index'
@@ -72,6 +73,7 @@ export {
   installOrgAuthority,
   installProviderGrantAudience,
   requireFreshOrgRevocations,
+  setSessionMembership,
   foreignRevocationUnverifiedAdmissions,
 }
 export {

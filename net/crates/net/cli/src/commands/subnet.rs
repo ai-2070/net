@@ -551,6 +551,7 @@ async fn ask_verifier(
         public_key: contact.noise_pubkey,
         node_id: contact.entity.node_id(),
         psk,
+        membership: None,
     };
     let outcome = tokio::time::timeout(wait, async {
         let mesh = crate::context::build_attached_mesh(None, &remote)

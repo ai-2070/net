@@ -6263,6 +6263,15 @@ def install_provider_grant_audience(
     so a ``"granted"`` service can seal envelopes."""
     ...
 
+def set_session_membership(
+    mesh: Any, partners: Sequence[bytes] = ..., *, anyone: bool = False
+) -> None:
+    """Say whose sessions this node accepts once it belongs to an organization:
+    its own organization's current members, those of ``partners`` (32 raw bytes
+    each; their nodes have to list this one's organization as well), or, with
+    ``anyone``, everyone with the mesh key. Applies to new sessions."""
+    ...
+
 def require_fresh_org_revocations(
     mesh: Any, org: bytes, max_age_secs: Optional[int]
 ) -> None:

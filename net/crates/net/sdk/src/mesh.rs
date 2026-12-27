@@ -53,6 +53,7 @@ pub use net::adapter::net::behavior::org_admission_replay::AdmissionReplayConfig
 pub use net::adapter::net::cortex::rpc::CallLimits as ProtectedCallLimits;
 /// The key [`MeshBuilder::noise_static_key`] takes.
 pub use net::adapter::net::NoiseStaticKey;
+pub use net::adapter::net::SessionMembership;
 /// Per-stream inbound types: one event with its authenticated sender,
 /// and the pull queue [`Mesh::open_stream_inbox`] returns.
 pub use net::adapter::net::{StreamInboundEvent, StreamInbox, StreamTerminal, StreamTerminalCause};
@@ -279,6 +280,7 @@ pub struct MeshBuilder {
     /// `None` keeps the core's default.
     #[cfg(feature = "cortex")]
     protected_call_limits: Option<ProtectedCallLimits>,
+    session_membership: SessionMembership,
 }
 
 impl MeshBuilder {
@@ -321,6 +323,7 @@ impl MeshBuilder {
             admission_replay: None,
             #[cfg(feature = "cortex")]
             protected_call_limits: None,
+            session_membership: SessionMembership::default(),
         })
     }
 
@@ -674,6 +677,16 @@ impl MeshBuilder {
         self
     }
 
+    /// Whose sessions this node accepts, and whom it connects to, once it
+    /// belongs to an organization. By default only current members of that
+    /// organization: list the others it works with in
+    /// [`SessionMembership::Members`], on both sides. A node without an
+    /// organization accepts anyone who has the mesh key.
+    pub fn session_membership(mut self, policy: SessionMembership) -> Self {
+        self.session_membership = policy;
+        self
+    }
+
     /// Build the mesh node.
     pub async fn build(self) -> Result<Mesh> {
         // Use the caller's identity if one was set, otherwise mint an
@@ -785,6 +798,7 @@ impl MeshBuilder {
         if let Some(replay) = self.admission_replay {
             config = config.with_admission_replay_config(replay);
         }
+        config = config.with_session_membership(self.session_membership);
         #[cfg(feature = "cortex")]
         if let Some(limits) = self.protected_call_limits {
             config = config.with_protected_call_limits(limits);
@@ -1045,6 +1059,22 @@ impl Mesh {
     /// [`Self::keep_attached_via`]).
     pub fn keep_attached(&self, node_id: u64) -> bool {
         self.node.keep_attached(node_id)
+    }
+
+    /// Change the policy set with [`MeshBuilder::session_membership`]. It
+    /// applies to new sessions; open ones stay.
+    pub fn set_session_membership(&self, policy: SessionMembership) {
+        self.node.set_session_membership(policy);
+    }
+
+    /// Show `membership` when connecting, on a node that no organization has
+    /// adopted, such as an operator's tool. It has to name this node's
+    /// identity.
+    pub fn present_membership(
+        &self,
+        membership: net::adapter::net::behavior::org::OrgMembershipCert,
+    ) -> Result<()> {
+        Ok(self.node.present_membership(membership)?)
     }
 
     /// [`Self::keep_attached`], dialing `node_id` at `via` (the peer itself

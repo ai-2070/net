@@ -213,6 +213,9 @@ def test_live_subnet_exported_call_from_a_generated_scenario() -> None:
         net.install_org_authority(provider, path(prov["authority_dir"]))
         net.install_org_authority(caller, path(call["authority_dir"]))
         net.install_org_authority(foreign, path(foreign_role["authority_dir"]))
+        # The foreign caller connects, and is then refused by the service.
+        net.set_session_membership(provider, [bytes.fromhex(foreign_role["org_id_hex"])])
+        net.set_session_membership(foreign, [bytes.fromhex(prov["org_id_hex"])])
 
         # Gateway provisioning from the generated artifacts — wholesale.
         net_subnet.admin.install_gateway_credentials(

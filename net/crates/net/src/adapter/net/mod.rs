@@ -60,6 +60,7 @@ mod failure;
 mod handshake_payload;
 pub mod identity;
 mod mesh;
+mod session_membership;
 // nRPC glue + metrics depend on the cortex fold types (RpcServerFold,
 // RpcClientPending, etc.) and the per-channel-hash inbound dispatcher
 // hook the cortex layer wires up. They're meaningless without
@@ -299,6 +300,7 @@ pub use route::{
     ROUTING_HEADER_SIZE,
 };
 pub use router::{FairScheduler, NetRouter, RouteAction, RouterConfig, RouterError, RouterStats};
+pub use session_membership::SessionMembership;
 // Send-loop drain instrument (NRPC_SEND_LOOP_BATCHING_PLAN). Re-exported only
 // so the in-repo integration tests (which compile as external crates) can
 // drive it; `#[doc(hidden)]` keeps it out of the crate's documented surface.

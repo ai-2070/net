@@ -24,8 +24,14 @@
 //! a flags byte comes from an old peer. Bytes past what this version
 //! reads are ignored, for later fields.
 //!
+//! Any of them can end with the sender's **membership proof** (220 bytes):
+//! its certificate and a signature. A responder that does not accept it
+//! answers with a msg2 that says so and installs nothing. See
+//! `session_membership.rs`.
+//!
 //! See `docs/internal/plans/NHS02_ROUTED_REPLACEMENT_DESIGN.md`.
 
+use super::behavior::org::OrgMembershipCert;
 use super::crypto::ROTATION_TAG_SIZE;
 
 /// This node answers incumbency probes (`0x0A03`).
@@ -38,6 +44,11 @@ pub(super) const FLAG_RESTART: u8 = 0x04;
 /// A routed msg2 only: the responder's [`Msg2Identity`] follows the flags
 /// (RECONNECTION_LATENCY_PLAN slice 4).
 pub(super) const FLAG_IDENTITY: u8 = 0x08;
+
+/// Any message: the sender's [`MembershipProof`] follows the fields above.
+pub(super) const FLAG_MEMBERSHIP: u8 = 0x10;
+/// A msg2 only: there is no session, and the [`Refusal`] follows the flags.
+pub(super) const FLAG_REFUSED: u8 = 0x20;
 
 /// The flags this node sends: it answers incumbency probes.
 pub(super) const LOCAL_FLAGS: u8 = FLAG_ANSWERS_PROBE;
@@ -52,7 +63,7 @@ pub(crate) const SUBPROTOCOL_SESSION_PROBE: u16 = 0x0A03;
 /// Encoded size of a probe message: kind (1) and nonce (8).
 pub(super) const PROBE_MESSAGE_SIZE: usize = 9;
 
-/// The two incumbency-probe messages.
+/// The messages about the session they are sent on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProbeKind {
     /// "Do you still hold this session?"
@@ -60,6 +71,9 @@ pub(super) enum ProbeKind {
     /// "Yes." Any authenticated packet on the session answers too; this
     /// one exists so an idle holder has something to send.
     Ack = 1,
+    /// "I ended this session." Sent once, so that the holder need not wait
+    /// for its timeout to find out.
+    Ended = 2,
 }
 
 /// Encode a probe message.
@@ -77,6 +91,7 @@ pub(super) fn decode_probe(payload: &[u8]) -> Option<(ProbeKind, u64)> {
     let kind = match kind {
         0 => ProbeKind::Probe,
         1 => ProbeKind::Ack,
+        2 => ProbeKind::Ended,
         _ => return None,
     };
     let (nonce, _) = rest.split_first_chunk::<8>()?;
@@ -343,6 +358,138 @@ pub(super) fn decode_msg2(payload: &[u8]) -> (Option<u8>, Option<Msg2Identity>) 
     (flags, identity)
 }
 
+/// The sender's membership certificate, with its member's signature over
+/// [`msg1_membership_message`] or [`msg2_membership_message`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MembershipProof {
+    pub(super) cert: OrgMembershipCert,
+    pub(super) signature: [u8; 64],
+}
+
+const MSG1_MEMBERSHIP_DOMAIN: &[u8] = b"net-mesh/msg1-membership/v1";
+const MSG2_MEMBERSHIP_DOMAIN: &[u8] = b"net-mesh/msg2-membership/v1";
+
+/// What the initiator signs. Only the holder of the responder's static key
+/// can read it, and it is worth nothing to any other node. A copy of the
+/// whole msg1 gives no session to whoever sends it, who lacks the ephemeral
+/// key.
+pub(super) fn msg1_membership_message(responder_static: &[u8; 32], node_id: u64) -> Vec<u8> {
+    [
+        MSG1_MEMBERSHIP_DOMAIN,
+        responder_static,
+        &node_id.to_le_bytes(),
+    ]
+    .concat()
+}
+
+/// What the responder signs: the initiator's ephemeral key binds it to this
+/// handshake.
+pub(super) fn msg2_membership_message(initiator_ephemeral: &[u8; 32], node_id: u64) -> Vec<u8> {
+    [
+        MSG2_MEMBERSHIP_DOMAIN,
+        initiator_ephemeral,
+        &node_id.to_le_bytes(),
+    ]
+    .concat()
+}
+
+/// Which message a payload belongs to, which decides where its flags are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Carrier {
+    RoutedMsg1,
+    /// A direct msg1, or any msg2.
+    Other,
+}
+
+impl Carrier {
+    fn flags_at(self) -> usize {
+        match self {
+            Self::RoutedMsg1 => 8,
+            Self::Other => 0,
+        }
+    }
+}
+
+/// `payload` with `proof`, if any, as its last field.
+pub(super) fn with_membership(
+    mut payload: Vec<u8>,
+    carrier: Carrier,
+    proof: Option<&MembershipProof>,
+) -> Vec<u8> {
+    if let (Some(proof), Some(flags)) = (proof, payload.get_mut(carrier.flags_at())) {
+        *flags |= FLAG_MEMBERSHIP;
+        payload.extend_from_slice(&proof.cert.to_bytes());
+        payload.extend_from_slice(&proof.signature);
+    }
+    payload
+}
+
+/// The membership proof in `payload`, not verified. One that is cut short or
+/// malformed reads as none.
+pub(super) fn decode_membership(payload: &[u8], carrier: Carrier) -> Option<MembershipProof> {
+    let at = carrier.flags_at();
+    let flags = *payload.get(at)?;
+    if flags & FLAG_MEMBERSHIP == 0 {
+        return None;
+    }
+    let size = |flag: u8, size: usize| if flags & flag != 0 { size } else { 0 };
+    let before = match carrier {
+        Carrier::RoutedMsg1 => {
+            size(FLAG_PROOF, PROOF_SIZE) + size(FLAG_RESTART, RESTART_PROOF_SIZE)
+        }
+        Carrier::Other => size(FLAG_IDENTITY, MSG2_IDENTITY_SIZE),
+    };
+    let rest = payload.get(at + 1 + before..)?;
+    let (cert, rest) = rest.split_at_checked(OrgMembershipCert::WIRE_SIZE)?;
+    Some(MembershipProof {
+        cert: OrgMembershipCert::from_bytes(cert).ok()?,
+        signature: *rest.first_chunk()?,
+    })
+}
+
+/// Why one side of a handshake does not accept the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// It showed no membership certificate.
+    NoProof = 1,
+    /// Its organization is neither this node's nor a partner.
+    OtherOrganization = 2,
+    /// The certificate names someone else, or it cannot sign as the member.
+    NotTheMember = 3,
+    /// The certificate has expired, was revoked or is not signed.
+    NotCurrent = 4,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoProof => "no organization membership was shown",
+            Self::OtherOrganization => "a member of an organization that is not accepted here",
+            Self::NotTheMember => "the membership certificate belongs to another node",
+            Self::NotCurrent => "the membership has expired or was revoked",
+        })
+    }
+}
+
+/// The payload of a msg2 that refuses the initiator.
+pub(super) fn encode_refusal(refusal: Refusal) -> Vec<u8> {
+    vec![LOCAL_FLAGS | FLAG_REFUSED, refusal as u8]
+}
+
+/// Whether a msg2 refuses this node, and why. A reason this version does not
+/// know reads as [`Refusal::NoProof`].
+pub(super) fn decode_refusal(payload: &[u8]) -> Option<Refusal> {
+    if payload.first()? & FLAG_REFUSED == 0 {
+        return None;
+    }
+    Some(match payload.get(1) {
+        Some(2) => Refusal::OtherOrganization,
+        Some(3) => Refusal::NotTheMember,
+        Some(4) => Refusal::NotCurrent,
+        _ => Refusal::NoProof,
+    })
+}
+
 /// The flags a msg2 or direct msg1 carried; `None` from an old peer.
 pub(super) fn decode_flags(payload: &[u8]) -> Option<u8> {
     payload.first().copied()
@@ -357,6 +504,59 @@ mod tests {
             session_id: 0x1122_3344_5566_7788,
             tag: [0xAB; ROTATION_TAG_SIZE],
         }
+    }
+
+    fn membership() -> MembershipProof {
+        use super::super::behavior::org::{OrgKeypair, OrgMembershipCert};
+        use super::super::identity::EntityKeypair;
+        let member = EntityKeypair::generate();
+        let entity = member.entity_id().clone();
+        let cert = OrgMembershipCert::try_issue(&OrgKeypair::generate(), entity, 1, 60);
+        MembershipProof {
+            cert: cert.expect("cert"),
+            signature: member.sign(b"message").to_bytes(),
+        }
+    }
+
+    #[test]
+    fn a_membership_follows_the_other_fields() {
+        let shown = membership();
+        let same = |decoded: Option<MembershipProof>| {
+            let decoded = decoded.expect("a membership");
+            assert_eq!(decoded.cert.to_bytes(), shown.cert.to_bytes());
+            assert_eq!(decoded.signature, shown.signature);
+        };
+        for proof in [None, Some(&proof())] {
+            let bare = encode_routed_msg1(0xA11CE, proof);
+            assert!(decode_membership(&bare, Carrier::RoutedMsg1).is_none());
+            let payload = with_membership(bare, Carrier::RoutedMsg1, Some(&shown));
+            same(decode_membership(&payload, Carrier::RoutedMsg1));
+            let msg1 = decode_routed_msg1(&payload).expect("msg1");
+            assert_eq!((msg1.node_id, msg1.proof.as_ref()), (0xA11CE, proof));
+            for cut in 1..=shown.cert.to_bytes().len() + 64 {
+                let short = &payload[..payload.len() - cut];
+                assert!(decode_membership(short, Carrier::RoutedMsg1).is_none());
+            }
+        }
+        let payload = with_membership(vec![LOCAL_FLAGS], Carrier::Other, Some(&shown));
+        same(decode_membership(&payload, Carrier::Other));
+        assert_eq!(decode_refusal(&payload), None);
+    }
+
+    #[test]
+    fn a_refusal_round_trips() {
+        for refusal in [
+            Refusal::NoProof,
+            Refusal::OtherOrganization,
+            Refusal::NotTheMember,
+            Refusal::NotCurrent,
+        ] {
+            assert_eq!(decode_refusal(&encode_refusal(refusal)), Some(refusal));
+        }
+        assert_eq!(decode_refusal(&[]), None);
+        assert_eq!(decode_refusal(&[LOCAL_FLAGS]), None);
+        let later = [LOCAL_FLAGS | FLAG_REFUSED, 99];
+        assert_eq!(decode_refusal(&later), Some(Refusal::NoProof));
     }
 
     #[test]

@@ -233,6 +233,8 @@ async fn fast_mesh(
             revocation: authority.revocation.clone(),
         },
     };
+    // Who may connect is `session_membership.rs`'s subject in the core.
+    node.set_session_membership(net::adapter::net::SessionMembership::Anyone);
     node.install_node_authority(Arc::new(authority))
         .expect("install authority");
     node.set_owner_cert_emission(true)
@@ -276,6 +278,9 @@ async fn provisioned_mesh(tag: &str, owner: &OrgKeypair) -> (Mesh, Identity, std
 
     let mesh = Mesh::from_node_arc(node, channel_configs, Some(identity.clone()));
     // The STARTUP step a binding performs: load the adopted files and install.
+    // Who may connect is `session_membership.rs`'s subject in the core.
+    mesh.node()
+        .set_session_membership(net::adapter::net::SessionMembership::Anyone);
     mesh.install_org_authority(&dir)
         .expect("install_org_authority loads and installs the adopted dir");
     // Owner-cert emission needs the authority installed first.
@@ -542,6 +547,8 @@ async fn subnet_provider_mesh(
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let authority = NodeAuthority::adopt(&dir, cert, &entity, 0, None).expect("adopt");
+    // Who may connect is `session_membership.rs`'s subject in the core.
+    node.set_session_membership(net::adapter::net::SessionMembership::Anyone);
     node.install_node_authority(Arc::new(authority))
         .expect("install authority");
     node.set_owner_cert_emission(true)
@@ -1967,6 +1974,9 @@ async fn mesh_from_manifest_role(
     node.set_channel_configs(channel_configs.clone());
     let node = Arc::new(node);
     let mesh = Mesh::from_node_arc(node, channel_configs, Some(identity));
+    // Who may connect is `session_membership.rs`'s subject in the core.
+    mesh.node()
+        .set_session_membership(net::adapter::net::SessionMembership::Anyone);
     mesh.install_org_authority(authority_dir)
         .expect("install_org_authority from the generated directory");
     mesh.node()
@@ -2059,6 +2069,10 @@ async fn live_s4_cell_from_a_generated_scenario() {
     let channel_configs = Arc::new(ChannelConfigRegistry::new());
     node.set_channel_configs(channel_configs.clone());
     let provider = Mesh::from_node_arc(Arc::new(node), channel_configs, Some(identity));
+    // Who may connect is `session_membership.rs`'s subject in the core.
+    provider
+        .node()
+        .set_session_membership(net::adapter::net::SessionMembership::Anyone);
     provider
         .install_org_authority(&dir.join(&manifest.provider.authority_dir))
         .expect("install the generated org authority");
@@ -2436,6 +2450,9 @@ async fn install_org_authority_unblocks_binding() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = NodeAuthority::adopt(&dir, cert, &entity, 0, None).expect("adopt");
 
+    // Who may connect is `session_membership.rs`'s subject in the core.
+    mesh.node()
+        .set_session_membership(net::adapter::net::SessionMembership::Anyone);
     mesh.install_org_authority(&dir).expect("install succeeds");
     // Now the SAME credentials get past the authority check (to member binding,
     // which passes because the membership names this entity).
@@ -2474,6 +2491,9 @@ async fn install_org_authority_refuses_a_foreign_directory() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = NodeAuthority::adopt(&dir, cert, &stranger, 0, None).expect("adopt");
 
+    // Who may connect is `session_membership.rs`'s subject in the core.
+    mesh.node()
+        .set_session_membership(net::adapter::net::SessionMembership::Anyone);
     mesh.install_org_authority(&dir)
         .expect_err("an authority adopted for another entity must be refused");
     let _ = std::fs::remove_dir_all(&dir);
