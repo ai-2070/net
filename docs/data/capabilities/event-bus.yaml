@@ -381,6 +381,22 @@ operations:
       anchor: net_mesh_claim_island
       evidence:
       - net/crates/net/examples/c/islands.c
+- operation: Exclusive island claim (one holder at a time)
+  bindings:
+    Rust:
+      status: supported
+      anchor: claim_island_exclusive
+    Node / TS:
+      status: not exposed
+    Python:
+      status: not exposed
+    Go:
+      status: not exposed
+    C:
+      status: supported
+      anchor: net_mesh_claim_island_exclusive
+      evidence:
+      - net/crates/net/examples/c/exclusive_island.c
 - operation: A2A — agent task handoff
   bindings:
     Rust:

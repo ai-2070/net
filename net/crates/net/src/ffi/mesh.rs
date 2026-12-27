@@ -608,6 +608,10 @@ struct MeshNewConfig {
     /// refused: the node would drop everything sent to it.
     #[serde(default)]
     inbound_queue_bytes: Option<std::num::NonZeroUsize>,
+    /// The node ids that vote on exclusive island claims, the same on every
+    /// node (`MeshNodeConfig::island_voters`). Unset: the island's host.
+    #[serde(default)]
+    island_voters: Vec<u64>,
     /// How many protected calls may be active at once
     /// (`MeshNodeConfig::with_protected_call_limits`).
     #[serde(default)]
@@ -744,6 +748,7 @@ pub unsafe extern "C" fn net_mesh_new(
     if let Some(bytes) = cfg.inbound_queue_bytes {
         node_cfg = node_cfg.with_inbound_queue_bytes(bytes.get());
     }
+    node_cfg = node_cfg.with_island_voters(cfg.island_voters);
     // `MeshNode::new` validates both sets of limits.
     if let Some(set) = cfg.protected_call_limits {
         #[cfg(feature = "cortex")]
@@ -5296,7 +5301,8 @@ pub unsafe extern "C" fn net_mesh_match_islands(
 /// Reserve `island` until `until_unix_us`. On success writes `0` (won)
 /// or `1` (lost) to `*out_outcome`. Won is this node's view: another node
 /// that had not heard of this one can hold the island too, and neither is
-/// told ([`MeshNode::reserve_island`]).
+/// told ([`MeshNode::reserve_island`]). For one holder at a time there is
+/// [`net_mesh_claim_island_exclusive`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn net_mesh_reserve_island(
     handle: *mut MeshNodeHandle,
@@ -5401,6 +5407,217 @@ pub unsafe extern "C" fn net_mesh_claim_island(
         }
         Ok(None) => 0,
         Err(e) => adapter_err_to_code(&e),
+    }
+}
+
+/// An exclusive claim was lost, or it was released before.
+pub(crate) const NET_ERR_ISLAND_CLAIM_LOST: c_int = -141;
+/// Too few of an island's voters answered to say whether it is taken.
+pub(crate) const NET_ERR_ISLAND_TOO_FEW_VOTERS: c_int = -142;
+
+/// FFI handle for an exclusive claim of an island
+/// ([`ExclusiveIsland`](crate::adapter::net::behavior::gang::ExclusiveIsland)).
+///
+/// The claim keeps the node alive, so the handle may outlive its
+/// `net_meshnode_t`: after `net_mesh_shutdown` the claim reads as lost.
+pub struct IslandClaimHandle {
+    /// `None` once released.
+    claim: ManuallyDrop<
+        parking_lot::Mutex<Option<crate::adapter::net::behavior::gang::ExclusiveIsland>>,
+    >,
+    watch: ManuallyDrop<crate::adapter::net::behavior::gang::ClaimWatch>,
+    island: u64,
+    token: u64,
+    guard: HandleGuard,
+}
+
+fn claim_status(
+    status: Result<(), crate::adapter::net::behavior::gang::ClaimLost>,
+    out_reason: *mut c_int,
+) -> c_int {
+    use crate::adapter::net::behavior::gang::LossReason;
+    let (code, reason) = match status {
+        Ok(()) => (0, 0),
+        Err(lost) => (
+            NET_ERR_ISLAND_CLAIM_LOST,
+            match lost.reason {
+                LossReason::NoMajority => 1,
+                LossReason::Refused => 2,
+                LossReason::Shutdown => 3,
+                LossReason::Released => 4,
+            },
+        ),
+    };
+    if !out_reason.is_null() {
+        // SAFETY: not null, and the caller gave room for one int.
+        unsafe { *out_reason = reason };
+    }
+    code
+}
+
+/// Match islands by `criteria_json` and hold the first one that no other node
+/// holds. On success `*out_found` is 1 and `*out_claim` is the claim, or
+/// `*out_found` is 0 when nothing matched or all of it is taken. See
+/// [`MeshNode::claim_island_exclusive`].
+///
+/// Blocks for the votes: up to 2 s for each island tried.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_claim_island_exclusive(
+    handle: *mut MeshNodeHandle,
+    criteria_json: *const c_char,
+    out_found: *mut c_int,
+    out_claim: *mut *mut IslandClaimHandle,
+) -> c_int {
+    use crate::adapter::net::behavior::gang::ExclusiveClaimError;
+    if handle.is_null() || criteria_json.is_null() || out_found.is_null() || out_claim.is_null() {
+        return NetError::NullPointer.into();
+    }
+    // SAFETY: neither is null. Set on every path that returns from here on.
+    unsafe {
+        *out_found = 0;
+        *out_claim = std::ptr::null_mut();
+    }
+    let h = unsafe { &*handle };
+    // Not held while waiting for the votes: see `HandleGuard`, step 3.
+    let node = match h.guard.try_enter() {
+        Some(_op) => Arc::clone(&h.inner),
+        None => return NetError::ShuttingDown.into(),
+    };
+    let Some(js) = (unsafe { c_str_to_string(criteria_json) }) else {
+        return NetError::InvalidUtf8.into();
+    };
+    let parsed: GangCriteriaJson = match serde_json::from_str(&js) {
+        Ok(c) => c,
+        Err(_) => return NET_ERR_GANG_INVALID,
+    };
+    let Some(criteria) = build_gang_criteria(parsed) else {
+        return NET_ERR_GANG_INVALID;
+    };
+    match block_on(async move { node.claim_island_exclusive(&criteria).await }) {
+        Ok(None) => 0,
+        Ok(Some(claim)) => {
+            let handle = Box::new(IslandClaimHandle {
+                island: claim.island(),
+                token: claim.fencing_token(),
+                watch: ManuallyDrop::new(claim.watch()),
+                claim: ManuallyDrop::new(parking_lot::Mutex::new(Some(claim))),
+                guard: HandleGuard::new(),
+            });
+            // SAFETY: neither is null.
+            unsafe {
+                *out_found = 1;
+                *out_claim = Box::into_raw(handle);
+            }
+            0
+        }
+        Err(ExclusiveClaimError::TooFewVoters { .. }) => NET_ERR_ISLAND_TOO_FEW_VOTERS,
+        Err(ExclusiveClaimError::Shutdown) => NetError::ShuttingDown.into(),
+        Err(ExclusiveClaimError::Claim(_)) => NetError::Unknown.into(),
+    }
+}
+
+/// The island that `claim` is for, also after it was lost. 0 for NULL or a
+/// freed claim.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_island_claim_island(claim: *mut IslandClaimHandle) -> u64 {
+    // SAFETY: a claim is never deallocated, see `net_island_claim_free`.
+    match unsafe { claim.as_ref() } {
+        Some(h) => h.guard.try_enter().map_or(0, |_op| h.island),
+        None => 0,
+    }
+}
+
+/// The claim's fencing token, also after it was lost. 0, which is no token,
+/// for NULL or a freed claim.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_island_claim_fencing_token(claim: *mut IslandClaimHandle) -> u64 {
+    // SAFETY: as in `net_island_claim_island`.
+    match unsafe { claim.as_ref() } {
+        Some(h) => h.guard.try_enter().map_or(0, |_op| h.token),
+        None => 0,
+    }
+}
+
+/// 0 while the island is held, or `NET_ERR_ISLAND_CLAIM_LOST`. Does not wait.
+/// `out_reason` may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_island_claim_check(
+    claim: *mut IslandClaimHandle,
+    out_reason: *mut c_int,
+) -> c_int {
+    // SAFETY: as in `net_island_claim_island`.
+    let Some(h) = (unsafe { claim.as_ref() }) else {
+        return NetError::NullPointer.into();
+    };
+    match h.guard.try_enter() {
+        Some(_op) => claim_status(h.watch.check(), out_reason),
+        None => NetError::ShuttingDown.into(),
+    }
+}
+
+/// Wait until the claim is lost or released, or for `timeout_ms`. Returns as
+/// `net_island_claim_check` does then.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_island_claim_wait_lost(
+    claim: *mut IslandClaimHandle,
+    timeout_ms: u32,
+    out_reason: *mut c_int,
+) -> c_int {
+    // SAFETY: as in `net_island_claim_island`.
+    let Some(h) = (unsafe { claim.as_ref() }) else {
+        return NetError::NullPointer.into();
+    };
+    // Not held while waiting, so that a `_free` meanwhile can go on.
+    let watch = match h.guard.try_enter() {
+        Some(_op) => crate::adapter::net::behavior::gang::ClaimWatch::clone(&h.watch),
+        None => return NetError::ShuttingDown.into(),
+    };
+    let timeout = std::time::Duration::from_millis(timeout_ms.into());
+    block_on(async {
+        let _ = tokio::time::timeout(timeout, watch.lost()).await;
+    });
+    claim_status(watch.check(), out_reason)
+}
+
+/// Give the island back. 0, or `NET_ERR_ISLAND_CLAIM_LOST` if the claim had
+/// been lost before, or released.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_island_claim_release(claim: *mut IslandClaimHandle) -> c_int {
+    // SAFETY: as in `net_island_claim_island`.
+    let Some(h) = (unsafe { claim.as_ref() }) else {
+        return NetError::NullPointer.into();
+    };
+    let held = match h.guard.try_enter() {
+        Some(_op) => h.claim.lock().take(),
+        None => return NetError::ShuttingDown.into(),
+    };
+    match held {
+        Some(held) => claim_status(block_on(held.release()), std::ptr::null_mut()),
+        None => NET_ERR_ISLAND_CLAIM_LOST,
+    }
+}
+
+/// Free the claim, and release the island first if that was not done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_island_claim_free(claim: *mut IslandClaimHandle) {
+    // SAFETY: the box stays, as the guard asks for; only its fields go.
+    let Some(h) = (unsafe { claim.as_ref() }) else {
+        return;
+    };
+    if !h.guard.begin_free(FFI_HANDLE_FREE_DEADLINE) {
+        return;
+    }
+    // SAFETY: this call won the free, and no other is in the handle.
+    let (held, watch) = unsafe {
+        let h = &mut *claim;
+        (
+            ManuallyDrop::take(&mut h.claim),
+            ManuallyDrop::take(&mut h.watch),
+        )
+    };
+    drop(watch);
+    if let Some(held) = held.into_inner() {
+        let _ = block_on(held.release());
     }
 }
 
@@ -6888,12 +7105,14 @@ mod tests {
         };
         let (code, out) = build(serde_json::json!({
             "inbound_queue_bytes": 1_000_000,
+            "island_voters": [1, u64::MAX],
             "protected_call_limits": { "max_active_per_caller": 77 },
             "admission_replay": { "max_entries_per_caller": 99, "fair_share_from_percent": 0 },
         }));
         assert_eq!(code, 0);
         let config = unsafe { &*out }.inner.config();
         assert_eq!(config.inbound_queue_bytes, 1_000_000);
+        assert_eq!(config.island_voters, [1, u64::MAX]);
         assert_eq!(config.protected_call_limits.max_active_per_caller, 77);
         assert_eq!(config.protected_call_limits.max_active_node, 4096);
         assert_eq!(config.admission_replay.max_entries_per_caller, 99);

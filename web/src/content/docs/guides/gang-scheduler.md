@@ -283,7 +283,7 @@ and try elsewhere, not to retry the same island.
 ## Hold it exclusively
 
 For work that must not run twice, such as a training run or the only writer to a
-device, the Rust SDK has `claim_island_exclusive`. It takes the same criteria,
+device, there is `claim_island_exclusive`. It takes the same criteria,
 and returns an island that no other node holds:
 
 ```rust
@@ -318,7 +318,9 @@ refuse a token lower than the highest it has seen: the token rises with every
 holder.
 
 Ordinary reservations do not see exclusive claims, so use one or the other for an
-island. The other SDKs do not have exclusive claims yet.
+island. C has the same with `net_mesh_claim_island_exclusive`, see
+[Memory and Threading](/docs/sdk/c/memory-and-threading). The other SDKs do not have
+exclusive claims yet.
 
 ## What this does and does not guarantee
 

@@ -450,6 +450,26 @@
       },
       "domain": "event-bus"
     },
+    "Exclusive island claim (one holder at a time)": {
+      "bindings": {
+        "C": {
+          "status": "supported"
+        },
+        "Go": {
+          "status": "not exposed"
+        },
+        "Node / TS": {
+          "status": "not exposed"
+        },
+        "Python": {
+          "status": "not exposed"
+        },
+        "Rust": {
+          "status": "supported"
+        }
+      },
+      "domain": "event-bus"
+    },
     "Facilitator — verify / settle": {
       "bindings": {
         "C": {

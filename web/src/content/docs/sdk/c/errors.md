@@ -58,6 +58,11 @@ The `int` returns from `net.h` are drawn from this set:
 | `NET_ERR_SHUTTING_DOWN` | -8 | Handle is shutting down |
 | `NET_ERR_UNKNOWN` | -99 | Unclassified failure |
 
+Two codes of `net.go.h` belong to exclusive island claims:
+`NET_ERR_ISLAND_CLAIM_LOST` (-141), upon which the work on the island has to stop,
+and `NET_ERR_ISLAND_TOO_FEW_VOTERS` (-142), which says that it is not known whether
+the island is taken.
+
 The other headers add their own ranges — `NET_ERR_REDEX` and friends in
 `net_cortex.h`, the MeshDB codes in `net_meshdb.h`. Each header declares the
 codes for its own surface; they all resolve out of the same `libnet`.
