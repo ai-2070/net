@@ -2686,7 +2686,7 @@ jobs:
   rust-sdk-tests:
     name: Rust SDK tests
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       # sccache trial job #3 of 3 (see the note in `integration-net-core`).
       SCCACHE_GHA_ENABLED: "true"
@@ -4430,7 +4430,7 @@ jobs:
   python-tests:
     name: Python bindings tests (pytest)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: net/crates/net/bindings/python
@@ -5755,7 +5755,10 @@ jobs:
     # "No cache found" for this key on master, hours after a run that saved
     # one, and no entry with the key exists: the repository holds 11.2 GB of
     # caches (2026-10-06) against GitHub's default 10 GB.
-    timeout-minutes: 75
+    #
+    # On f561a059d (2026-12-26) a cold build took 17 minutes, and 75 minutes
+    # ran out in the last lane.
+    timeout-minutes: 100
     defaults:
       run:
         shell: bash
@@ -7340,7 +7343,7 @@ jobs:
     # cannot reach them.
     name: WebRTC feature (native driver)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: net/crates/net

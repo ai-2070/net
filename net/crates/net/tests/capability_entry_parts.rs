@@ -1363,7 +1363,9 @@ async fn a_part_lost_past_the_part_ttl_is_repaired_from_the_origin() {
 /// attaches to R only, past the part TTL. R's cache held the era's parts
 /// as first signed, so its replay carried expired parts only (and the
 /// refresh). R now withholds them, fetches unexpired copies from its own
-/// source and passes them on: C completes from the replay alone.
+/// source and passes them on: C completes from the replay alone. C asks
+/// for nothing here, or it would, half a second after the last part, if
+/// a slow R is still fetching.
 #[tokio::test]
 async fn a_late_attacher_through_a_relay_past_the_part_ttl_gets_the_era() {
     let (a, started) = origin_with_short_ttl().await;
@@ -1375,10 +1377,11 @@ async fn a_late_attacher_through_a_relay_past_the_part_ttl_gets_the_era() {
     past_the_part_ttl(&a, started).await;
 
     let (c, _) = build_node().await;
+    c.withhold_capability_wants_for_test();
     handshake(&r, &c).await;
     c.start();
     assert!(
-        wait_for(Duration::from_secs(10), || complete(&c, a_id)
+        wait_for(Duration::from_secs(20), || complete(&c, a_id)
             && tool_ids(&c, a_id).len() == 200)
         .await,
         "the late attacher behind R never got A's era: {:?} / R {:?}",
@@ -1389,10 +1392,6 @@ async fn a_late_attacher_through_a_relay_past_the_part_ttl_gets_the_era() {
     assert_eq!(
         c_stats.parts_refused, 0,
         "nothing expired reached C: {c_stats:?}"
-    );
-    assert_eq!(
-        c_stats.wants_sent, 0,
-        "the replay carried the era, renewed: {c_stats:?}"
     );
 }
 
