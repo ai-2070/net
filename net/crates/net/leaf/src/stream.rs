@@ -295,7 +295,8 @@ impl RxStream {
     /// adjustment, because the fire-and-forget half already advanced
     /// it past every sequence it skipped or delivered.
     ///
-    /// The first signalled boundary is final. Promotion happens
+    /// The first signalled boundary is final, until a reset. One below
+    /// the cursor of a late copy states nothing. Promotion happens
     /// once, so a second signal naming a different one can only be
     /// a retransmit of the first — or a peer asking this consumer to
     /// concede reliable sequences it is already holding.
@@ -304,6 +305,7 @@ impl RxStream {
         signalled: Option<u64>,
         counters: &LeafCounters,
     ) -> Vec<StreamRecord> {
+        let signalled = signalled.filter(|boundary| *boundary >= self.next_expected);
         let boundary = match (self.mode, signalled) {
             (
                 StreamMode::Reliable {
@@ -377,11 +379,16 @@ impl RxStream {
     /// there. What is held from before is dropped, as the consumer is
     /// told of a break; what came after it overtook the reset, was
     /// acknowledged, and is returned as far as it is in order now.
+    ///
+    /// The mode stays: a reset does not say that what follows is
+    /// reliable, and a fire-and-forget stream never waits.
     pub fn resume_at(&mut self, resume_at: u64, counters: &LeafCounters) -> Vec<StreamRecord> {
-        self.mode = StreamMode::Reliable {
-            boundary: resume_at,
-            signalled: true,
-        };
+        if self.mode.is_reliable() {
+            self.mode = StreamMode::Reliable {
+                boundary: resume_at,
+                signalled: false,
+            };
+        }
         if resume_at > self.next_expected {
             self.next_expected = resume_at;
             let above = self.held.split_off(&resume_at);
@@ -527,6 +534,19 @@ mod tests {
     /// The H5 property from `rtc_repairs.rs`, at the unit level:
     /// every payload arrives, and reordered by seq they are exactly
     /// what was sent.
+    /// Neither a reset nor a late packet from before it outranks what the
+    /// next stream says of itself.
+    #[test]
+    fn a_boundary_stated_after_a_reset_counts() {
+        let counters = LeafCounters::new();
+        let mut stream = RxStream::new(Reliability::Reliable);
+        stream.resume_at(19, &counters);
+        stream.promote(Some(10), &counters);
+        assert_eq!(stream.next_expected(), 19);
+        stream.promote(Some(30), &counters);
+        assert_eq!(stream.next_expected(), 30);
+    }
+
     #[test]
     fn a_reliable_stream_delivers_in_sequence_order_whatever_the_arrival_order() {
         let c = LeafCounters::new();

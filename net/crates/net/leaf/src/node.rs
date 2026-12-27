@@ -4615,7 +4615,7 @@ impl LeafNode {
                     let stream = self
                         .rx_streams
                         .entry((incarnation, reset.stream_id))
-                        .or_insert_with(|| RxStream::new(Reliability::Reliable));
+                        .or_insert_with(|| RxStream::new(Reliability::FireAndForget));
                     let records = stream.resume_at(reset.resume_at, &self.counters);
                     released = Some((incarnation, records));
                     self.reassembler.retire_stream(
@@ -7963,6 +7963,189 @@ mod tests {
         assert_eq!(drained(&mut node), (vec![], failed));
         node.on_datagram(ANCHOR, send(b"on"), clock::now());
         assert_eq!(drained(&mut node), (vec![b"on".to_vec()], vec![]));
+    }
+
+    /// What `net_wire::reliability::StreamMode` promises of a receive half,
+    /// held against the whole inbound path: messages of one or more packets,
+    /// lost, sent again and arriving in any order, on a stream that becomes
+    /// reliable, whose sender gives up and goes on, and closes and opens it.
+    #[test]
+    fn what_is_sent_reaches_the_consumer_once_and_in_order() {
+        const STREAM: u64 = crate::stream::LEAF_STREAM_DISCRIMINATOR | 28;
+        const RESET: u16 = SUBPROTOCOL_STREAM_RESET;
+        const PLANE: u16 = SUBPROTOCOL_EVENT_PLANE;
+        struct Piece {
+            message: u64,
+            part: u16,
+            parts: u16,
+            flags: PacketFlags,
+        }
+        let build = |anchor: &NetSession, seq: u64, piece: &Piece| {
+            let text = format!("{:06}", piece.message);
+            let len = 6 / piece.parts;
+            let offset = piece.part * len;
+            let mut builder = anchor.thread_local_pool().get();
+            if piece.parts > 1 {
+                let last = piece.part + 1 == piece.parts;
+                let last = if last { crate::frame::FRAG_LAST } else { 0 };
+                let flags = crate::frame::FRAG_FRAGMENTED | last;
+                builder.set_fragment(piece.message as u16 + 1, offset, flags);
+            }
+            let text = &text.as_bytes()[usize::from(offset)..usize::from(offset + len)];
+            let events = [Bytes::copy_from_slice(text)];
+            builder.build_subprotocol(STREAM, seq, &events, piece.flags, PLANE)
+        };
+        let mut arrived = 0;
+        for seed in 0..1_500u64 {
+            let (mut node, anchor) = connected();
+            node.drain_events();
+            let mut random = seed;
+            let mut below = move |n: usize| {
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (random >> 33) as usize % n
+            };
+            let mut reliable = seed % 3 > 0;
+            let mut boundary = reliable;
+            let mut pieces: Vec<Piece> = vec![];
+            // Those on their way, those that have to arrive, and the resets.
+            let mut packets: Vec<u64> = vec![];
+            let mut owed = std::collections::BTreeSet::new();
+            let mut resets: Vec<u64> = vec![];
+            let mut given_up = 0;
+            let mut messages = 0;
+            let mut got: Vec<u64> = vec![];
+            let steps = below(60);
+            for step in 0..steps + 200 {
+                let last = step + 1 == steps + 200;
+                let settles = step >= steps && !last;
+                match if settles { 4 + below(5) } else { below(12) } {
+                    choice if choice < 4 || last => {
+                        let parts = [1, 1, 2, 3][below(4)];
+                        let parts = if reliable && owed.len() < 8 { parts } else { 1 };
+                        for part in 0..parts {
+                            let flags = match (reliable, std::mem::take(&mut boundary)) {
+                                (true, true) => {
+                                    PacketFlags::RELIABLE.with(PacketFlags::MODE_BOUNDARY)
+                                }
+                                (true, false) => PacketFlags::RELIABLE,
+                                _ => PacketFlags::NONE,
+                            };
+                            let seq = pieces.len() as u64;
+                            if reliable {
+                                owed.insert(seq);
+                            }
+                            if last || below(4) > 0 {
+                                packets.push(seq);
+                            }
+                            pieces.push(Piece {
+                                message: messages,
+                                part,
+                                parts,
+                                flags,
+                            });
+                        }
+                        messages += 1;
+                    }
+                    4..=7 if !packets.is_empty() => {
+                        let seq = packets.swap_remove(below(packets.len()));
+                        node.on_datagram(
+                            ANCHOR,
+                            build(&anchor, seq, &pieces[seq as usize]),
+                            clock::now(),
+                        );
+                        // Its acknowledgement may be lost.
+                        if below(4) > 0 {
+                            owed.remove(&seq);
+                        }
+                    }
+                    4..=8 if !owed.is_empty() => {
+                        let again = owed.iter().nth(below(owed.len()));
+                        packets.extend(again);
+                    }
+                    9 if !resets.is_empty() => {
+                        // One of the last ones, again too.
+                        let resume_at = resets[below(resets.len())];
+                        let stream_id = STREAM;
+                        let frame = net_wire::stream_window::StreamReset {
+                            stream_id,
+                            resume_at,
+                        }
+                        .encode();
+                        let control = net_wire::session::CONTROL_STREAM_ID;
+                        let packet = anchor_packet(&anchor, control, RESET, 0, false, &frame);
+                        node.on_datagram(ANCHOR, packet, clock::now());
+                    }
+                    10 => {
+                        // The sender gives up, and may open the stream anew.
+                        if below(3) == 0 && !pieces.is_empty() {
+                            given_up = pieces.len() as u64;
+                            resets.push(given_up);
+                            owed.clear();
+                            boundary = reliable && below(2) == 0;
+                        }
+                    }
+                    11 if !reliable && below(4) == 0 => (reliable, boundary) = (true, true),
+                    // Closed and opened again with nothing outstanding.
+                    11 if owed.is_empty() => boundary = reliable,
+                    _ => {}
+                }
+                if step + 2 == steps + 200 || last {
+                    // Whatever is still on its way arrives, the reset first.
+                    if let Some(&resume_at) = resets.last() {
+                        let stream_id = STREAM;
+                        let frame = net_wire::stream_window::StreamReset {
+                            stream_id,
+                            resume_at,
+                        }
+                        .encode();
+                        let control = net_wire::session::CONTROL_STREAM_ID;
+                        let packet = anchor_packet(&anchor, control, RESET, 0, false, &frame);
+                        node.on_datagram(ANCHOR, packet, clock::now());
+                    }
+                    packets.extend(std::mem::take(&mut owed));
+                    for seq in packets.drain(..) {
+                        let packet = build(&anchor, seq, &pieces[seq as usize]);
+                        node.on_datagram(ANCHOR, packet, clock::now());
+                    }
+                }
+                let (data, failed) = drained(&mut node);
+                assert!(
+                    failed
+                        .iter()
+                        .all(|(_, why)| *why == StreamFailure::PeerReset),
+                    "seed {seed}: {failed:?}"
+                );
+                got.extend(
+                    data.iter()
+                        .map(|text| String::from_utf8_lossy(text).parse::<u64>().expect("whole")),
+                );
+            }
+            // Each as sent, once and in order.
+            assert!(
+                got.is_sorted_by(|a, b| a < b),
+                "seed {seed}: once and in order: {got:?}"
+            );
+            for (seq, piece) in pieces.iter().enumerate() {
+                let must_arrive = piece.flags.is_reliable() && seq as u64 >= given_up;
+                assert!(
+                    !must_arrive || got.contains(&piece.message),
+                    "seed {seed}: message {} at {seq} is missing",
+                    piece.message
+                );
+            }
+            assert_eq!(got.last(), Some(&(messages - 1)), "seed {seed}: the last");
+            let incarnation = node.sessions.get(ANCHOR).expect("session").incarnation();
+            let stream = &node.rx_streams[&(incarnation, STREAM)];
+            assert_eq!(
+                (stream.held(), stream.next_expected()),
+                (0, pieces.len() as u64),
+                "seed {seed}: it waits for what is sent next"
+            );
+            arrived += got.len();
+        }
+        assert!(arrived > 10_000, "{arrived}");
     }
 
     /// **A group's plane belongs to its first fragment.** Same
