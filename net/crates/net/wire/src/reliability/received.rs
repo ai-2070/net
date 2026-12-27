@@ -103,6 +103,15 @@ impl Received {
         std::mem::take(&mut self.gap_opened)
     }
 
+    /// The same, for the half of the stream that follows this one.
+    #[cfg_attr(verus_only, verifier::external)]
+    pub(super) fn copy(&self) -> Self {
+        Self {
+            ranges: self.ranges.clone(),
+            ..*self
+        }
+    }
+
     /// Check if there are gaps in received sequences.
     ///
     /// A gap exists whenever at least one future sequence has been

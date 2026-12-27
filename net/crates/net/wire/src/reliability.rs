@@ -72,7 +72,10 @@ use window::{in_runs, speaks_of_sent, Numbered, Window};
 ///   kept. It does not say in which mode the sender goes on: a fire-and-forget
 ///   stream stays one.
 /// - **Closed or evicted**, the stream goes on where it stopped once it is
-///   opened again: after the last packet accepted. If an eviction threw away
+///   opened again: after the last packet accepted. What was missing before that
+///   is asked for, waited for, acknowledged and counted as ever, as its sender
+///   keeps it and knows nothing of the close. It is not delivered: whoever closed
+///   the stream asked for no more of it. If an eviction threw away
 ///   what was accepted and not delivered, the half has failed, which its reader
 ///   is told: it accepts and acknowledges nothing until the peer, which gives
 ///   up in time, resets the stream, or sends something new of the application
@@ -534,6 +537,15 @@ pub trait ReliabilityMode: Send + Sync {
         0
     }
 
+    /// Receiver-side: what has arrived, if something is missing below
+    /// [`Self::rx_end`]. Default `None`.
+    fn rx_arrivals(&self) -> Option<Arrivals> {
+        None
+    }
+
+    /// Receiver-side: go on with `arrivals` of an earlier half. Default no-op.
+    fn resume_rx_with(&mut self, _arrivals: Arrivals) {}
+
     /// Receiver-side: the promotion boundary — expect
     /// `next_expected` next, with nothing recorded as missing below
     /// it.
@@ -591,6 +603,10 @@ pub trait ReliabilityMode: Send + Sync {
     /// Get the name of this reliability mode
     fn name(&self) -> &'static str;
 }
+
+/// What a receive half had and missed, for the one that follows it
+/// ([`ReliabilityMode::rx_arrivals`]).
+pub struct Arrivals(Received);
 
 /// Outcome of [`ReliabilityMode::try_reserve`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,10 +670,15 @@ impl ReliabilityMode for FireAndForget {
     #[inline]
     fn on_receive(&mut self, seq: u64) -> bool {
         self.received = true;
+        // Any order will do. But what is below here has arrived, or is given up
+        // on, or is of a stream that was closed: this one is late.
+        if seq < self.next_contiguous {
+            return false;
+        }
         if seq == self.next_contiguous {
             self.next_contiguous += 1;
         }
-        true // Always accept
+        true
     }
 
     #[inline]
@@ -1913,6 +1934,15 @@ impl ReliabilityMode for ReliableStream {
     fn rx_end(&self) -> u64 {
         let newest = self.received.ranges().back().map(|run| run.1);
         newest.unwrap_or(self.received.next_expected())
+    }
+
+    fn rx_arrivals(&self) -> Option<Arrivals> {
+        let gapped = self.received.has_gaps();
+        gapped.then(|| Arrivals(self.received.copy()))
+    }
+
+    fn resume_rx_with(&mut self, arrivals: Arrivals) {
+        self.received = arrivals.0;
     }
 
     fn resume_rx_at(&mut self, next_expected: u64) {

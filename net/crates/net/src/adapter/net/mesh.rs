@@ -39786,8 +39786,12 @@ impl MeshNode {
             // exemption, same reason, as the leaf's receive half.
             lifetime.epoch = stream.epoch();
             disposition = InboundDisposition::Deliver(lifetime);
-            let ordered =
-                stream.reliable_mode() && Self::charges_inbound_bytes(parsed.header.subprotocol_id);
+            // What was missing when this application closed the stream is
+            // counted and acknowledged, for its sender, and goes nowhere.
+            let left_behind = stream.is_left_behind(seq);
+            let ordered = stream.reliable_mode()
+                && !left_behind
+                && Self::charges_inbound_bytes(parsed.header.subprotocol_id);
             let no_room_after = ordered
                 .then(|| stream.with_reliability(|r| r.rx_ack_seq()))
                 .filter(|next_expected| {
@@ -39803,7 +39807,9 @@ impl MeshNode {
                 // Ordered and still above the contiguous frontier:
                 // recorded and acknowledged, but not the consumer's
                 // until what precedes it has been delivered.
-                if ordered && seq >= ack_seq {
+                if left_behind {
+                    disposition = InboundDisposition::Drop;
+                } else if ordered && seq >= ack_seq {
                     disposition = InboundDisposition::Hold(lifetime);
                 }
             } else {

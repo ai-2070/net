@@ -344,6 +344,32 @@ async fn a_failed_receive_half_goes_on_with_a_sender_that_keeps_nothing() {
     assert!(at_b.is_recv_failed(STREAM));
 }
 
+/// An application closes a stream that it receives, with a packet missing. The
+/// packet is acknowledged when it comes and not delivered, and the stream goes
+/// on with what is new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_closed_stream_missed_does_not_reach_the_next_reader() {
+    const STREAM: u64 = 0xC3B2;
+    let (a, b, seen) = pair(STREAM).await;
+    publish(&a, b.node_id(), STREAM, true, b"zero").await;
+    expect_delivered(&seen, &[b"zero"], "an open stream").await;
+    // As if 2 had overtaken 1.
+    let at_b = b.peers.get(&a.node_id()).unwrap().session.clone();
+    let accepted = at_b
+        .try_stream(STREAM)
+        .unwrap()
+        .with_reliability(|r| r.on_receive(2));
+    assert!(accepted);
+    b.close_stream(a.node_id(), STREAM);
+    for body in [b"one", b"two", b"3rd"] {
+        publish(&a, b.node_id(), STREAM, true, body).await;
+    }
+    expect_delivered(&seen, &[b"zero", b"3rd"], "what is new").await;
+    let at_a = a.peers.get(&b.node_id()).unwrap().session.clone();
+    let state = at_a.try_stream(STREAM).unwrap();
+    assert!(!state.with_reliability(|r| r.has_pending()));
+}
+
 /// PERF_AUDIT_2026_12_17 §1 — a sender waiting out a full window resumes on
 /// the grant, not on the retry timer.
 ///
