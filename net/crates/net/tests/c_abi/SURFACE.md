@@ -652,7 +652,7 @@ both.
 | `net_org_set_client_streaming_handler_dispatcher` | – | – | – |
 | `net_org_set_duplex_handler_dispatcher` | – | – | – |
 | `net_org_set_handler_dispatcher` | org_call, subnet | – | – |
-| `net_org_set_session_membership` | org_call | – | net_org_streaming |
+| `net_org_set_session_membership` | org_call, subnet | – | net_org_streaming |
 | `net_org_set_streaming_handler_dispatcher` | – | – | net_org_streaming |
 
 ## `net_rpc.h`
