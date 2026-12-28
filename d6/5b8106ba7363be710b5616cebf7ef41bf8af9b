@@ -1,0 +1,60 @@
+net/crates/net/sdk/examples/vehicle/car.rs
+  s_fc24630b08c695::t_d3697b7503838d 775-778,1072-1084,1086
+  s_fc24630b08c695::t_fc34fe778a9136 850-854
+  s_fc24630b08c695::t_2c048d2e252e33 4-5,19,29,58-61,66,133-134,198-223,268-269,277-279,281,283,304-321,363,376-379,381-384,386,392-394,396-420,422-453,455-464,466-477,501-503,536,550-551,591,614,635-636,672-678,758-774,784-792,824-829,831-836,957-959,977-979,1020-1021,1033-1071,1091,1093-1095
+  s_fc24630b08c695::t_bea1220297952f 273-275,390,465,541-545
+net/crates/net/sdk/examples/vehicle/fleet.rs
+  s_fc24630b08c695::t_fc34fe778a9136 1-49,51-174,180-181,184-304,306,308-411,414,419-425,427,430-448,450-452,454-455,457,459-468,478-488,490-491,493,497-533,535-537,539-547,549-553,555-557,560-561,563-643
+  s_fc24630b08c695::t_bea1220297952f 50,175-179,182-183,412-413,415-418,426,449,453,456,469-477,489,492,494-496,534,554,558-559
+  s_fc24630b08c695::t_f5d8387b228027 305,307,562
+  s_fc24630b08c695::t_3588066c0dfa84 428-429,458,538,548
+net/crates/net/sdk/examples/vehicle/runs.rs
+  s_fc24630b08c695::t_fc34fe778a9136 239
+net/crates/net/sdk/examples/vehicle/scenarios.rs
+  s_fc24630b08c695::t_fc34fe778a9136 40,44,52,205,207,210,222
+  s_fc24630b08c695::t_3588066c0dfa84 215-218
+net/crates/net/sdk/examples/vehicle/faults.rs
+  s_fc24630b08c695::t_3588066c0dfa84 1-15,18-24,27-28,30-392,399-453,455,457-463,470-475,477,480-482,494-495,567-683
+  s_fc24630b08c695::t_bea1220297952f 456,464-469,476,478-479,483,492-493,496-566
+  s_fc24630b08c695::t_a7d8e002ace7e6 16-17,29,454,484-491
+  s_fc24630b08c695::t_d7ad5e3764c01c 25-26
+  s_fc24630b08c695::t_dddb1cbebf4d5c 393-398
+net/crates/net/sdk/examples/vehicle/g90.policy.json
+  s_fc24630b08c695::t_3588066c0dfa84 6-11
+net/crates/net/sdk/examples/vehicle/main.rs
+  s_fc24630b08c695::t_bea1220297952f 89-94
+  s_fc24630b08c695::t_3588066c0dfa84 24,26-27,44-52,87-88,95-100,106-114
+  s_fc24630b08c695::t_d7ad5e3764c01c 101-105
+net/crates/net/sdk/examples/vehicle/w214.policy.json
+  s_fc24630b08c695::t_3588066c0dfa84 6-11
+net/crates/net/sdk/tests/vehicle.rs
+  s_fc24630b08c695::t_a17c3df64f5bca 268-272
+  s_fc24630b08c695::t_a7d8e002ace7e6 7-9,15-20,39,200-219,221-242,244-249
+  s_fc24630b08c695::t_dddb1cbebf4d5c 41,44-46,80,122,181,220,243,253
+  s_fc24630b08c695::t_606402473d67e8 250
+net/crates/net/sdk/examples/vehicle/loads.rs
+  s_fc24630b08c695::t_448f027e1bbe65 76-77,100-101,185-189
+  s_fc24630b08c695::t_3fa1f422b01c00 166,179-184,190-193,235,302,316
+  s_fc24630b08c695::t_6941c84e703f51 317
+net/crates/net/sdk/examples/vehicle/bridge.rs
+  s_fc24630b08c695::t_fc34fe778a9136 1-57,60-64,70-75,79-80,82-94
+  s_fc24630b08c695::t_bea1220297952f 58-59,65-69,76-78,81
+net/crates/net/sdk/examples/vehicle/arbiter.rs
+  s_fc24630b08c695::t_3588066c0dfa84 24-37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d65b8106ba7363be710b5616cebf7ef41bf8af9b",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
