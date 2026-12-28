@@ -1,0 +1,23 @@
+net/crates/net/sdk/examples/release_mix.rs
+  s_fc24630b08c695::t_a8cec6d0878c0b 81-83,496-497,501-503,522-524
+  s_fc24630b08c695::t_eefbaee618b763 46,159,183-186,191-196,207-208,230-235,249-255
+  s_fc24630b08c695::t_48fb038ab33438 1-45,47-80,84-158,160-182,187-190,197-206,209-229,236-248,256-495,498-500,504-521,525-527
+net/crates/net/sdk/Cargo.toml
+  s_fc24630b08c695::t_eefbaee618b763 510-515
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "82d34c31b3f8550367f30e242fc0e13eeccca186",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
