@@ -301,7 +301,7 @@ impl Car {
         seed: u64,
         skew_ms: &BTreeMap<String, i64>,
     ) -> Result<Self, Error> {
-        let mut car = Self::provision(topology, policy_file, seed, skew_ms).await?;
+        let mut car = Self::provision(topology, policy_file, seed, skew_ms, 0).await?;
         let provisioned = car.started.provisioned;
         let all: Vec<_> = car.parts.keys().cloned().collect();
         car.started = Started {
@@ -311,12 +311,14 @@ impl Car {
         Ok(car)
     }
 
-    /// Give every node its keys and rights, and turn none on.
+    /// Give every node its keys and rights, and turn none on. Net allows clocks
+    /// to be `tolerance_secs` apart.
     pub async fn provision(
         topology: Topology,
         policy_file: &str,
         seed: u64,
         skew_ms: &BTreeMap<String, i64>,
+        tolerance_secs: u64,
     ) -> Result<Self, Error> {
         let (policy, tape) = rules(&topology, policy_file, seed)?;
         let (org, disk, psk) = (OrgKeypair::generate(), tempfile::tempdir()?, rand::random());
@@ -342,7 +344,14 @@ impl Car {
             let (dir, cert, member) = (directory.clone(), membership.clone(), entity.clone());
             let audience = audience.clone();
             tokio::task::spawn_blocking(move || {
-                NodeAuthority::adopt_with_audience(&dir, cert, &member, 0, None, &audience)
+                NodeAuthority::adopt_with_audience(
+                    &dir,
+                    cert,
+                    &member,
+                    tolerance_secs,
+                    None,
+                    &audience,
+                )
             })
             .await??;
             let attachment = SubnetGrant::try_issue(
@@ -1079,7 +1088,8 @@ async fn find_one(
 ) -> Result<(), Error> {
     while !matches!(client.prepare(service).await, Ok(1)) {
         if Instant::now() > until {
-            return Err(format!("{node} did not find {service}").into());
+            let last = client.prepare(service).await;
+            return Err(format!("{node} did not find {service}: {last:?}").into());
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

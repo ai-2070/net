@@ -393,6 +393,14 @@ fn overload(busy_ms: u64, for_ms: u64) {
 
 // ---- the first process ----
 
+/// The library that gives a process another clock, on Linux where it is
+/// installed (Debian: `apt install faketime`).
+pub fn faketime() -> Option<PathBuf> {
+    let there = std::fs::read_dir("/usr/lib").ok()?.flatten();
+    let mut files = there.map(|dir| dir.path().join("faketime/libfaketime.so.1"));
+    files.find(|file| cfg!(target_os = "linux") && file.exists())
+}
+
 type Waiting = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Said>>>>;
 
 struct Process {
@@ -416,6 +424,11 @@ pub struct Settings {
     pub seed: u64,
     pub skew_ms: BTreeMap<String, i64>,
     pub timing_ms: Option<(u64, u64)>,
+    /// How far apart Net lets clocks be.
+    pub tolerance_secs: u64,
+    /// How long ago the car was made: by so much the clocks of its nodes are
+    /// ahead of the one that dated their certificates.
+    pub age_secs: i64,
     pub arguments: Vec<String>,
 }
 
@@ -428,6 +441,9 @@ pub struct Fleet {
     /// Processes that have not said yet which node they are.
     starting: Mutex<BTreeMap<String, Child>>,
     on: Mutex<BTreeMap<String, Process>>,
+    /// By how many milliseconds the clock of a node's whole process is wrong,
+    /// from its next start on.
+    pub clocks: Mutex<BTreeMap<String, i64>>,
     /// Where each node was the last time.
     addresses: Mutex<BTreeMap<String, String>>,
     next: AtomicU64,
@@ -450,13 +466,22 @@ impl Fleet {
     ) -> Result<(Self, Woke), Error> {
         let topology = Topology::read(profile.topology, layout)?;
         let fleet = Self {
-            car: Car::provision(topology, profile.policy, settings.seed, &settings.skew_ms).await?,
+            car: {
+                let Settings {
+                    seed,
+                    skew_ms,
+                    tolerance_secs,
+                    ..
+                } = &settings;
+                Car::provision(topology, profile.policy, *seed, skew_ms, *tolerance_secs).await?
+            },
             profile,
             layout: layout.into(),
             settings,
             listener: TcpListener::bind("127.0.0.1:0").await?,
             starting: Mutex::default(),
             on: Mutex::default(),
+            clocks: Mutex::default(),
             addresses: Mutex::default(),
             next: AtomicU64::new(1),
         };
@@ -468,12 +493,8 @@ impl Fleet {
         Ok((fleet, woke))
     }
 
-    /// Another car of the same kind, with other timers.
-    pub async fn again(&self, timing_ms: (u64, u64)) -> Result<Self, Error> {
-        let settings = Settings {
-            timing_ms: Some(timing_ms),
-            ..self.settings.clone()
-        };
+    /// Another car of the same kind, with other settings.
+    pub async fn again(&self, settings: Settings) -> Result<Self, Error> {
         Ok(Self::start(self.profile, &self.layout, settings).await?.0)
     }
 
@@ -488,8 +509,17 @@ impl Fleet {
         // They come in any order.
         let mut streams = Vec::new();
         for _ in names {
-            let (stream, _) = tokio::time::timeout(ANSWER_WITHIN, self.listener.accept()).await??;
-            streams.push(stream);
+            let begun = Instant::now();
+            loop {
+                let soon = Duration::from_millis(100);
+                if let Ok(stream) = tokio::time::timeout(soon, self.listener.accept()).await {
+                    streams.push(stream?.0);
+                    break;
+                }
+                if begun.elapsed() > ANSWER_WITHIN {
+                    return Err("a process says nothing".into());
+                }
+            }
         }
         let greeted = streams.into_iter().map(|stream| self.greet(stream));
         let greeted = futures::future::try_join_all(greeted).await?;
@@ -530,11 +560,22 @@ impl Fleet {
 
     fn spawn(&self, name: &str) -> Result<(), Error> {
         let control = format!("{} {name}", self.listener.local_addr()?);
-        let process = Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        command
             .args(&self.settings.arguments)
             .env(CONTROL, control)
-            .stdout(std::process::Stdio::null())
-            .spawn()?;
+            .stdout(std::process::Stdio::null());
+        let wrong_by = self.clocks.lock().get(name).copied().unwrap_or(0);
+        let ahead_ms = self.settings.age_secs * 1_000 + wrong_by;
+        if ahead_ms != 0 {
+            let library = faketime().ok_or("no libfaketime")?;
+            command
+                .env("LD_PRELOAD", library)
+                .env("FAKETIME", format!("{:+.3}s", ahead_ms as f64 / 1_000.0))
+                // Time still passes at the right speed.
+                .env("FAKETIME_DONT_FAKE_MONOTONIC", "1");
+        }
+        let process = command.spawn()?;
         self.starting.lock().insert(name.to_owned(), process);
         Ok(())
     }
@@ -558,7 +599,7 @@ impl Fleet {
         lines.next_line().await?.ok_or("no question")?;
         write_line(&mut to, &self.car.now_ns()).await?;
         let up = tokio::time::timeout(ANSWER_WITHIN, lines.next_line()).await??;
-        let up = up.ok_or_else(|| format!("{node} did not start"))?;
+        let up = up.ok_or_else(|| format!("{node} does not start"))?;
         let (_, Said::Up(contact)) = serde_json::from_str::<(u64, Said)>(&up)? else {
             return Err(format!("{node} said {up}").into());
         };
@@ -635,6 +676,11 @@ impl Fleet {
     /// End the process of a node, without a word to anyone. Returns when.
     pub fn kill(&self, node: &str) -> Result<u64, Error> {
         let process = self.on.lock().remove(node);
+        let process = process.or_else(|| {
+            // Or it did not get as far as that.
+            self.starting.lock().remove(node);
+            None
+        });
         let mut process = process.ok_or_else(|| format!("{node} is off"))?;
         let at = self.car.now_ns();
         process.process.kill()?;

@@ -8,13 +8,16 @@ use hdrhistogram::Histogram;
 
 use super::arbiter::{Applied, Tape};
 use super::bridge::Crossed;
-use super::fleet::{Call, Calls, Do, Fleet, Said, Woke};
+use super::fleet::{faketime, Call, Calls, Do, Fleet, Said, Settings, Woke};
 use super::runs::Profile;
 use super::scenarios::Report;
 use super::topology::Error;
 
-pub const ALL: [&str; 8] = [
-    "manager", "brake", "babble", "cockpit", "overload", "timers", "cut", "revoke",
+/// How soon a node that starts again is of use to every other one.
+const BACK_WITHIN: Duration = Duration::from_secs(1);
+
+pub const ALL: [&str; 9] = [
+    "manager", "brake", "babble", "cockpit", "overload", "timers", "cut", "revoke", "clock",
 ];
 
 pub async fn run(name: &str, fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
@@ -29,6 +32,7 @@ pub async fn run(name: &str, fleet: &Fleet, profile: &Profile) -> Result<Report,
         "timers" => timers(fleet).await,
         "cut" => cut(fleet, profile).await,
         "revoke" => revoke(fleet, profile).await,
+        "clock" => clock(fleet, profile).await,
         _ => Err(format!("no fault {name}").into()),
     }
 }
@@ -142,6 +146,8 @@ fn back(report: &mut Report, node: &str, woke: &Woke) {
          after {:.0?}, and has found everything after {:.0?}",
         woke.up, woke.connected, woke.serving, woke.found
     ));
+    let what = format!("{node} finding and being found again");
+    report.within(woke.found, BACK_WITHIN, &what);
 }
 
 /// Who held the brakes, and from when, since `since`.
@@ -441,6 +447,16 @@ async fn cockpit(fleet: &Fleet) -> Result<Report, Error> {
             failed(calls),
             calls.calls.len()
         ));
+        let what = format!("{} getting through again", calls.unit);
+        report.within(Duration::from_nanos(gap(calls)), BACK_WITHIN, &what);
+        let last = calls
+            .calls
+            .iter()
+            .rev()
+            .find_map(|call| call.error.as_ref());
+        if let Some(last) = last.filter(|_| Duration::from_nanos(gap(calls)) > BACK_WITHIN) {
+            report.saw(format!("    at last: {last:.300}"));
+        }
     }
     let rest = watches
         .iter()
@@ -506,7 +522,11 @@ async fn detect(
     const BUSY_MS: u64 = 100;
     // Net takes three timeouts without a word for a failure.
     let verdict_ms = 3 * every_ms;
-    let fleet = fleet.again((every_ms, every_ms)).await?;
+    let settings = Settings {
+        timing_ms: Some((every_ms, every_ms)),
+        ..fleet.settings.clone()
+    };
+    let fleet = fleet.again(settings).await?;
     let others = fleet.names().len() - 1;
     // Enough for several verdicts.
     let for_ms = (6 * verdict_ms).max(2_000);
@@ -679,5 +699,74 @@ async fn revoke(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
         through == 0,
         format!("{through} calls got through without the right"),
     );
+    Ok(report)
+}
+
+/// One computer's clock is wrong, all of it and not only the testbed's
+/// timestamps. With what error does it still work?
+async fn clock(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
+    const SECOND: i64 = 1_000;
+    const YEAR: i64 = 365 * 24 * 60 * 60 * SECOND;
+    // What a call allows for by itself: half the longest life of its proof.
+    const ALWAYS: u64 = 15;
+    let mut report = Report::default();
+    if faketime().is_none() {
+        report.saw("SKIPPED: this needs Linux with libfaketime");
+        return Ok(report);
+    }
+    let (unit, service) = profile.race[2];
+    let node = fleet.node_of(unit).to_owned();
+    let to_it = one_call_each(fleet, Some(&node), &node);
+    let to_it = to_it.first().ok_or("nobody calls it")?;
+    let its = (node.clone(), unit.to_owned(), service.to_owned());
+    for tolerance_secs in [0, 300] {
+        let settings = Settings {
+            tolerance_secs,
+            age_secs: 60 * 60,
+            ..fleet.settings.clone()
+        };
+        let fleet = fleet.again(settings).await?;
+        report.saw(format!("Net lets clocks be {tolerance_secs} s apart"));
+        let mut wrong_by = vec![20, -20];
+        for secs in [1, 10, 45, 250, 400] {
+            wrong_by.extend([secs * SECOND, -secs * SECOND]);
+        }
+        wrong_by.push(-56 * YEAR);
+        for off_by in wrong_by {
+            // It is off already if it did not start the last time.
+            let _ = fleet.kill(&node);
+            fleet.clocks.lock().insert(node.clone(), off_by);
+            let name = [node.clone()];
+            let woke = tokio::time::timeout(Duration::from_secs(4), fleet.wake(&name)).await;
+            let mut fine = matches!(woke, Ok(Ok(_)));
+            let mut line = match woke {
+                Ok(Ok(_)) => "it joins".to_owned(),
+                Ok(Err(why)) => format!("{why:.160}"),
+                Err(_) => "it does not join in 4 s".to_owned(),
+            };
+            for (what, (from, unit, service)) in [("calls from it", &its), ("to it", to_it)] {
+                if fleet.tell(from, watch(unit, service)).await.is_err() {
+                    continue;
+                }
+                pause(300).await;
+                let Said::Calls(calls) = fleet.tell(from, Do::End).await? else {
+                    return Err("no calls".into());
+                };
+                let calls = calls.first().ok_or("the watch is gone")?;
+                let (all, bad) = (calls.calls.len(), failed(calls));
+                let why = calls.calls.iter().find_map(|call| call.error.clone());
+                line += &format!("; {what}: {} of {all}", all - bad);
+                line += &why.map_or(String::new(), |why| format!(" ({why:.160})"));
+                fine &= bad == 0;
+            }
+            let secs = off_by as f64 / 1_000.0;
+            report.saw(format!("  {secs:+} s: {line}"));
+            let allowed = off_by.unsigned_abs() < tolerance_secs.max(ALWAYS) * 1_000;
+            report.expect(
+                fine || !allowed,
+                format!("{secs:+} s is allowed, and breaks it"),
+            );
+        }
+    }
     Ok(report)
 }

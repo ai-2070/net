@@ -215,11 +215,15 @@ async fn fleet_of(profile: &'static Profile, layout: &str) -> Fleet {
 }
 
 /// What goes wrong ends as the car's policy says. How long Net's own timers
-/// need is left out: that says more about how busy this machine is.
+/// need is left out, as that says more about how busy this machine is, and so
+/// is another clock, which not every machine can give a process.
 async fn check_faults(profile: &'static Profile, layout: &str) {
     let _machine = MACHINE.write().await;
     let fleet = fleet_of(profile, layout).await;
-    for name in faults::ALL.into_iter().filter(|name| *name != "timers") {
+    for name in faults::ALL
+        .into_iter()
+        .filter(|name| !["timers", "clock"].contains(name))
+    {
         let report = faults::run(name, &fleet, profile).await;
         let report = report.unwrap_or_else(|error| panic!("{name}: {error}"));
         println!("{name}\n{report}");
