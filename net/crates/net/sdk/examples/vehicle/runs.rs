@@ -11,7 +11,7 @@ use hdrhistogram::Histogram;
 
 use net_sdk::mesh_rpc::CallOptionsTyped;
 
-use super::arbiter::Tape;
+use super::arbiter::{Policy, Rule, Tape};
 use super::car::{noise, Answer, Ask, Car, Outcome, GRANT_TWIN, OPEN_TWIN, TWIN_OF};
 use super::topology::Error;
 
@@ -22,8 +22,21 @@ pub struct Profile {
     pub policy: &'static str,
     /// Each unit, in reverse order of precedence, and what it looks at first.
     pub race: [(&'static str, &'static str); 3],
+    /// What slows the car with the motor, and what says how much it can.
+    pub motor: (&'static str, &'static str),
+    /// Each unit in turn, and what it calls to let the car drive.
+    pub start: &'static [(&'static str, &'static str)],
+    /// The start needs an answer from here.
+    pub start_needs: (&'static str, &'static str),
     /// Who films, and who shows or records it. Assumed.
     pub cameras: &'static [(&'static str, &'static str)],
+}
+
+impl Profile {
+    pub fn rule(&self, service: &str) -> Result<Rule, Error> {
+        let mut rules: Policy = serde_json::from_str(self.policy)?;
+        (rules.remove(service)).ok_or_else(|| format!("no rule for {service}").into())
+    }
 }
 
 pub const PROFILES: [&Profile; 2] = [&G90, &W214];
@@ -37,6 +50,12 @@ pub const G90: Profile = Profile {
         ("assistance", "brake.pedal"),
         ("dynamics", "brake.wheel_speed.fl"),
     ],
+    motor: ("powertrain.recuperate", "energy.power_limits"),
+    start: &[
+        ("body", "telematics.key_state"),
+        ("body", "powertrain.start"),
+    ],
+    start_needs: ("powertrain", "energy.connect"),
     cameras: &CAMERAS,
 };
 
@@ -49,6 +68,15 @@ pub const W214: Profile = Profile {
         ("assistance", "brake.wheel_speed.fl"),
         ("restraints", "brake.yaw_rate"),
     ],
+    motor: (
+        "starter_generator.recuperate",
+        "starter_generator.recuperate",
+    ),
+    start: &[
+        ("telematics", "gateway.authorize_start"),
+        ("gateway", "powertrain.start"),
+    ],
+    start_needs: ("powertrain", "starter_generator.recuperate"),
     cameras: &CAMERAS,
 };
 
@@ -213,6 +241,7 @@ pub async fn one_at_a_time(
         unit: unit.into(),
         setpoint: 0.0,
         inputs: Vec::new(),
+        level: car.level_of(unit),
     };
     let (mut open, mut grant, mut subnet) = (Times::new()?, Times::new()?, Times::new()?);
     // Taking turns, so that whatever else the machine does hits all of them.

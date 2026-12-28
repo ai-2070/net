@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+use net::adapter::net::behavior::org_call::{OrgCallProof, ORG_ADMISSION_HEADER};
 use net::adapter::net::identity::EntityKeypair;
 use net::adapter::net::subnet::{
     admission::unix_now_secs, SubnetCredentialSet, SubnetGrant, SubnetRights,
@@ -22,8 +24,9 @@ use net_sdk::identity::Identity;
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_rpc::{CallOptions, ServeHandle};
 use net_sdk::org::types::{
-    CapabilityAuthorityId, DispatcherScope, NodeAuthority, OrgDispatcherGrant, OrgKeypair,
-    OrgMembershipCert, OrgProofIntent, OwnerAudienceCredential, MAX_ORG_GRANT_TTL_SECS,
+    CapabilityAuthorityId, DispatcherScope, NodeAuthority, OrgDispatcherGrant,
+    OrgGrantRevocationBundle, OrgKeypair, OrgMembershipCert, OrgProofIntent,
+    OwnerAudienceCredential, RevocationMaterial, RevokedGrant, MAX_ORG_GRANT_TTL_SECS,
 };
 use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgSdkError};
 use net_sdk::sensing::{next_incarnation, FileIncarnation};
@@ -37,6 +40,9 @@ use super::topology::{Error, Kind, Service, Topology};
 pub const DEADLINE: Duration = Duration::from_secs(2);
 const DISCOVER_WITHIN: Duration = Duration::from_secs(30);
 const AT_ONCE: usize = 32;
+const PROOF_TTL_SECS: u64 = 30;
+/// How a refusal begins that is for the caller's software level.
+pub const OTHER_LEVEL: &str = "this node speaks level";
 const DAY: u64 = 24 * 60 * 60;
 
 /// To compare with: services with the handler of a protected one, of which the
@@ -68,6 +74,8 @@ pub struct Ask {
     pub unit: String,
     pub setpoint: f64,
     pub inputs: Vec<Input>,
+    /// The software level whose contract the caller speaks.
+    pub level: u32,
 }
 
 /// A value and how old it was when it was sent.
@@ -112,8 +120,13 @@ struct Sample {
 /// What the services of a node share with its bridge.
 struct Bridged {
     clock: Clock,
+    /// Of the node's software. It takes calls from its own level and the one
+    /// before, as an update must allow while it is under way.
+    level: u32,
     samples: HashMap<String, Mutex<Sample>>,
     arbiters: HashMap<String, Mutex<Arbiter>>,
+    /// How often each service's handler ran.
+    handled: HashMap<String, AtomicU64>,
     tape: Arc<Mutex<Tape>>,
 }
 
@@ -171,6 +184,8 @@ pub struct Part {
     /// Says which subnet the node is in.
     attachment: Vec<u8>,
     directory: PathBuf,
+    /// Of the software it starts with next.
+    level: AtomicU32,
     /// Where it was the last time it was on.
     address: Mutex<Option<String>>,
 }
@@ -305,6 +320,7 @@ impl Car {
                 broad: grant(DispatcherScope::Any)?,
                 attachment: SubnetCredentialSet::Direct(attachment).to_bytes(),
                 directory,
+                level: AtomicU32::new(1),
                 address: Mutex::new(None),
             };
             parts.insert(name.clone(), part);
@@ -373,8 +389,17 @@ impl Car {
         })
     }
 
-    /// Turn a node off. It says nothing to the others, as one that crashes
-    /// or loses its supply.
+    /// The node loses its supply: it is off, and the others are not told.
+    pub async fn crash(&self, name: &str) -> Result<(), Error> {
+        let node = self.node(name);
+        for other in self.on.read().values() {
+            node.mesh.node().block_peer(other.mesh.local_addr());
+        }
+        drop(node);
+        self.sleep(name).await
+    }
+
+    /// Turn a node off as planned. It tells the others.
     pub async fn sleep(&self, name: &str) -> Result<(), Error> {
         let node = self.on.write().remove(name);
         let node = node.ok_or_else(|| format!("{name} is off already"))?;
@@ -429,12 +454,19 @@ impl Car {
             .filter_map(|s| Some((s, self.policy.get(&s.name)?)));
         let bridged = Arc::new(Bridged {
             clock: part.clock,
+            level: part.level.load(Ordering::Relaxed),
             samples: hosted.iter().map(|s| (s.name.clone(), sample())).collect(),
+            handled: (hosted.iter())
+                .map(|s| (s.name.clone(), AtomicU64::new(0)))
+                .collect(),
             arbiters: ruled
                 .map(|(s, rule)| (s.name.clone(), Mutex::new(Arbiter::new(rule.clone()))))
                 .collect(),
             tape: self.tape.clone(),
         });
+        for service in bridged.arbiters.keys() {
+            bridged.arbitrate(service, Event::Started);
+        }
         Ok(Node {
             name: name.into(),
             mesh,
@@ -492,13 +524,17 @@ impl Car {
             let (name, bridged) = (service.name.clone(), node.bridged.clone());
             let (units_at, ruled) = (units_at.clone(), self.policy.contains_key(&name));
             let handler = move |caller: OrgCaller, ask: Ask| {
+                bridged.handled[&name].fetch_add(1, Ordering::Relaxed);
                 let node = caller.entity.node_id();
                 // The caller's node is proven. Which of its units asks is
                 // only its word, so at least hold it to its own.
                 let own = units_at
                     .get(&node)
                     .is_some_and(|own| own.contains(&ask.unit));
-                let answer = if own {
+                let (level, spoken) = (bridged.level, ask.level);
+                let answer = if own && (spoken > level || spoken + 1 < level) {
+                    Err(format!("{OTHER_LEVEL} {level}, not {spoken}"))
+                } else if own {
                     if ruled {
                         bridged.ask(&name, ask);
                     }
@@ -622,8 +658,56 @@ impl Car {
         self.node(self.topology.node_of(unit))
     }
 
+    /// The time by the clock that all nodes share here.
+    pub fn now_ns(&self) -> u64 {
+        self.parts.values().next().map_or(0, |p| p.clock.true_ns())
+    }
+
+    /// What `service` answers from now on, unless a sensor or an arbiter says
+    /// otherwise.
+    pub fn set(&self, service: &str, value: f64) {
+        let node = self.node(&self.topology.services[service].host);
+        let at_ns = node.clock.true_ns();
+        *node.bridged.samples[service].lock() = Sample { value, at_ns };
+    }
+
+    /// How often the handler of `service` ran since its node was turned on.
+    pub fn handled(&self, service: &str) -> u64 {
+        let node = self.node(&self.topology.services[service].host);
+        node.bridged.handled[service].load(Ordering::Relaxed)
+    }
+
+    /// Take back what lets `unit` call `service`, at every node that is on.
+    pub async fn revoke(&self, unit: &str, service: &str) -> Result<(), Error> {
+        let grant = RevokedGrant::dispatcher(&self.part_of(unit).grants[service]);
+        let bundle = OrgGrantRevocationBundle::try_issue(&self.org, [grant])?;
+        let material = RevocationMaterial::grants(&bundle);
+        let on: Vec<_> = self.on.read().values().cloned().collect();
+        tokio::task::spawn_blocking(move || {
+            for node in on {
+                (node.mesh.apply_org_revocation_material(&material))
+                    .map_err(|refused| format!("{}: {refused:?}", node.name))?;
+            }
+            Ok::<_, String>(())
+        })
+        .await??;
+        Ok(())
+    }
+
     pub fn part_of(&self, unit: &str) -> &Part {
         &self.parts[self.topology.node_of(unit)]
+    }
+
+    /// The software level that the node of `unit` runs.
+    pub fn level_of(&self, unit: &str) -> u32 {
+        self.node_of(unit).bridged.level
+    }
+
+    /// Restart a node with the software of `level`.
+    pub async fn update(&self, name: &str, level: u32) -> Result<Started, Error> {
+        self.sleep(name).await?;
+        self.parts[name].level.store(level, Ordering::Relaxed);
+        self.wake(&[name.to_owned()]).await
     }
 
     pub fn names(&self) -> impl Iterator<Item = &String> {
@@ -650,18 +734,46 @@ impl Car {
         inputs: Vec<Input>,
     ) -> Result<Fetched, OrgSdkError> {
         let node = self.node_of(unit);
+        let ask = Ask {
+            unit: unit.into(),
+            setpoint,
+            inputs,
+            level: node.bridged.level,
+        };
+        self.ask_within(limit, &node, service, &ask).await
+    }
+
+    /// Call as the software of `level` does.
+    pub async fn call_speaking(
+        &self,
+        level: u32,
+        unit: &str,
+        service: &str,
+    ) -> Result<Fetched, OrgSdkError> {
+        let ask = Ask {
+            unit: unit.into(),
+            setpoint: 0.0,
+            inputs: Vec::new(),
+            level,
+        };
+        let node = self.node_of(unit);
+        self.ask_within(DEADLINE, &node, service, &ask).await
+    }
+
+    async fn ask_within(
+        &self,
+        limit: Duration,
+        node: &Node,
+        service: &str,
+        ask: &Ask,
+    ) -> Result<Fetched, OrgSdkError> {
         let client = node.clients.get(service).ok_or_else(|| {
             net_sdk::org::OrgCredentialError::DispatcherScopeExcludesCapability {
                 capability: service.into(),
             }
         })?;
-        let ask = Ask {
-            unit: unit.into(),
-            setpoint,
-            inputs,
-        };
         let sent = Instant::now();
-        let answer = tokio::time::timeout(limit, client.call::<_, Answer>(service, &ask));
+        let answer = tokio::time::timeout(limit, client.call::<_, Answer>(service, ask));
         let answer = answer.await.unwrap_or_else(|_| {
             let elapsed_ms = limit.as_millis() as u64;
             Err(net_sdk::mesh_rpc::RpcError::Timeout { elapsed_ms }.into())
@@ -678,40 +790,77 @@ impl Car {
     /// Call `service` with `grant`, whatever it is for, past every check on the
     /// caller's side: what an attacker on that node would do.
     pub async fn force(&self, unit: &str, service: &str, grant: &OrgDispatcherGrant) -> Outcome {
-        let node = self.node_of(unit);
-        let part = self.part_of(unit);
-        let provider = &self.parts[&self.topology.services[service].host];
-        let intent = OrgProofIntent {
-            caller: node.mesh.node().entity_keypair_arc(),
-            membership: part.membership.clone(),
-            dispatcher: grant.clone(),
-            capability_grant: None,
-            acting_org: self.org.org_id(),
-            provider_owner_org: self.org.org_id(),
-            provider: provider.identity.entity_id().clone(),
-            capability: capability(service),
-            proof_ttl_secs: 30,
+        let options = CallOptions {
+            org_proof_intent: Some(OrgProofIntent {
+                caller: self.node_of(unit).mesh.node().entity_keypair_arc(),
+                membership: self.part_of(unit).membership.clone(),
+                dispatcher: grant.clone(),
+                capability_grant: None,
+                acting_org: self.org.org_id(),
+                provider_owner_org: self.org.org_id(),
+                provider: self.provider(service).identity.entity_id().clone(),
+                capability: capability(service),
+                proof_ttl_secs: PROOF_TTL_SECS,
+            }),
+            ..CallOptions::default()
         };
+        self.send(unit, service, options).await
+    }
+
+    /// The proof that came with one call, as someone who saw it has it.
+    pub fn capture(&self, unit: &str, service: &str) -> Result<Vec<u8>, Error> {
+        let part = self.part_of(unit);
+        let expires = unix_now_secs() + PROOF_TTL_SECS;
+        let proof = OrgCallProof::sign_for_call(
+            &self.node_of(unit).mesh.node().entity_keypair_arc(),
+            part.membership.clone(),
+            part.grants[service].clone(),
+            None,
+            self.org.org_id(),
+            self.org.org_id(),
+            self.provider(service).identity.entity_id().clone(),
+            1,
+            capability(service),
+            expires * 1_000_000_000,
+            [0; 32],
+        );
+        Ok(proof.encode()?)
+    }
+
+    /// Call with a proof that was made for another call.
+    pub async fn resend(&self, unit: &str, service: &str, proof: &[u8]) -> Outcome {
+        let options = CallOptions {
+            request_headers: vec![(ORG_ADMISSION_HEADER.into(), proof.to_vec())],
+            ..CallOptions::default()
+        };
+        self.send(unit, service, options).await
+    }
+
+    async fn send(&self, unit: &str, service: &str, options: CallOptions) -> Outcome {
         let options = CallOptions {
             deadline: Some(Instant::now() + DEADLINE),
-            org_proof_intent: Some(intent),
-            ..CallOptions::default()
+            ..options
         };
         let ask = Ask {
             unit: unit.into(),
             setpoint: 0.0,
             inputs: Vec::new(),
+            level: self.level_of(unit),
         };
         let body = match serde_json::to_vec(&ask) {
             Ok(body) => Bytes::from(body),
             Err(error) => return Outcome::Failed(error.to_string()),
         };
-        let target = provider.node_id();
+        let (node, target) = (self.node_of(unit), self.provider(service).node_id());
         match node.mesh.node().call(target, service, body, options).await {
             Ok(_) => Outcome::Answered,
             Err(net_sdk::mesh_rpc::RpcError::ServerError { status: 9, .. }) => Outcome::Refused,
             Err(error) => Outcome::Failed(error.to_string()),
         }
+    }
+
+    fn provider(&self, service: &str) -> &Part {
+        &self.parts[&self.topology.services[service].host]
     }
 
     pub fn broad_grant(&self, unit: &str) -> &OrgDispatcherGrant {
@@ -753,6 +902,7 @@ impl Bridged {
                 unit,
                 setpoint,
                 inputs,
+                level: _,
             } = ask;
             let event = Event::Asked {
                 unit,

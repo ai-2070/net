@@ -69,7 +69,12 @@ async fn main() -> Result<(), Error> {
     );
     println!("  evidence: {:?}", topology.evidence());
 
-    let car = Car::start(topology, profile.policy, seed, &BTreeMap::new()).await?;
+    // By up to 50 ms either way.
+    let skew: BTreeMap<_, _> = (topology.nodes.keys().zip(seed..))
+        .filter(|_| std::env::args().any(|arg| arg == "--skew"))
+        .map(|(node, n)| (node.clone(), (car::noise(n) * 100.0) as i64 - 50))
+        .collect();
+    let car = Car::start(topology, profile.policy, seed, &skew).await?;
     let grants: usize = car
         .names()
         .map(|name| car.topology.rights_of(name).count())
@@ -87,6 +92,24 @@ async fn main() -> Result<(), Error> {
         let off = std::time::Duration::from_millis(200);
         println!("reset\n{}", scenarios::reset(&car, &node, off).await?.0);
         return Ok(());
+    }
+    if let Some(name) = option("--scenario") {
+        let mut wrong = 0;
+        for known in scenarios::ALL
+            .iter()
+            .filter(|s| name == "all" || name == **s)
+        {
+            let report = scenarios::run(known, &car, profile).await?;
+            wrong += report.wrong.len();
+            println!("{known}\n{report}");
+        }
+        if let Some(path) = option("--tape") {
+            std::fs::write(path, car.tape().to_json_lines()?)?;
+        }
+        return match wrong {
+            0 => Ok(()),
+            wrong => Err(format!("{wrong} wrong").into()),
+        };
     }
     if !std::env::args().any(|arg| arg == "--driving") {
         calls_and_race(&car, profile, seed, calls).await?;

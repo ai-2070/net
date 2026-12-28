@@ -47,6 +47,8 @@ pub struct Input {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
+    /// The arbiter's node was turned on, and knows of no request.
+    Started,
     Asked {
         unit: String,
         setpoint: f64,
@@ -100,6 +102,11 @@ impl Arbiter {
     /// Take the next event. Times never go back.
     pub fn step(&mut self, at_ns: u64, event: &Event) -> Option<Applied> {
         match event {
+            Event::Started => {
+                self.asks.clear();
+                self.applied = None;
+                None
+            }
             Event::Asked {
                 unit,
                 setpoint,

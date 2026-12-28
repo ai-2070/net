@@ -9,13 +9,20 @@ mod arbiter;
 #[path = "../examples/vehicle/car.rs"]
 mod car;
 #[allow(dead_code)]
+#[path = "../examples/vehicle/loads.rs"]
+mod loads;
+#[allow(dead_code)]
 #[path = "../examples/vehicle/runs.rs"]
 mod runs;
+#[allow(dead_code)]
+#[path = "../examples/vehicle/scenarios.rs"]
+mod scenarios;
 #[allow(dead_code)]
 #[path = "../examples/vehicle/topology.rs"]
 mod topology;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use arbiter::{Arbiter, Event, Policy, Tape};
@@ -140,6 +147,56 @@ async fn a_race_is_decided_the_same_from_its_tape() {
     let wheels = wheels.expect("the dynamics manager looked at them");
     let error = wheels.claimed_ns - wheels.true_ns as i64;
     assert!((19_000_000..=21_000_000).contains(&error), "{wheels:?}");
+}
+
+/// Everything that happens to a car, one after another, with clocks up to
+/// 60 ms apart. What is too slow is not checked: this machine may be busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_g90_gets_through_every_scenario() {
+    check_scenarios(&G90, "specialized").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_w214_gets_through_every_scenario() {
+    check_scenarios(&W214, "partitioned").await;
+}
+
+async fn check_scenarios(profile: &Profile, layout: &str) {
+    let skew = [("assistance", 40), ("brake", -20), ("dynamics", 25)];
+    let skew = BTreeMap::from(skew.map(|(node, ms)| (node.to_string(), ms)));
+    let car = Car::start(topology(profile, layout), profile.policy, 3, &skew).await;
+    let car = Arc::new(car.expect("the car starts"));
+    for name in scenarios::ALL {
+        let report = scenarios::run(name, &car, profile).await;
+        let report = report.unwrap_or_else(|error| panic!("{name}: {error}"));
+        println!("{name}\n{report}");
+        assert!(report.wrong.is_empty(), "{name}\n{report}");
+    }
+    let tape = car.tape();
+    let again = tape.replay(profile.policy).expect("the same rules");
+    assert!(
+        again.lines == tape.lines,
+        "decided differently from the tape"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_sensor_is_read_beside_cameras_and_an_update() {
+    let car = Car::start(
+        topology(&G90, "specialized"),
+        G90.policy,
+        1,
+        &BTreeMap::new(),
+    )
+    .await;
+    let car = Arc::new(car.expect("the car starts"));
+    let update = loads::Beside::named("update").expect("a load");
+    let driven = loads::drive(&car, &G90, update, Duration::from_secs(1)).await;
+    let driven = driven.expect("the car drives");
+    println!("{driven}");
+    assert_eq!(driven.failed, 0);
+    assert!(driven.control.count() > 0 && driven.update_bytes > 0);
+    assert_eq!(driven.pictures_whole, driven.pictures_sent);
 }
 
 #[test]
