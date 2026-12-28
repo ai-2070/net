@@ -19,6 +19,7 @@ use net::adapter::net::cortex::{
 };
 use net::adapter::net::mesh_rpc::{CallOptions, RpcError};
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, SocketBufferConfig};
+use net::adapter::Adapter;
 use parking_lot::Mutex;
 
 const TEST_BUFFER_SIZE: usize = 256 * 1024;
@@ -1206,4 +1207,38 @@ async fn calls_survive_the_loss_of_shared_datagrams() {
         stats.grant_packets_shared.load(Ordering::Relaxed)
     });
     assert!(shared.iter().all(|&n| n > 0), "{shared:?}");
+}
+
+/// A node that shuts down tells its peers. A call that waits for it ends then,
+/// the next one ends at once, and neither waits for its deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_to_a_node_that_shut_down_does_not_wait_for_its_deadline() {
+    let (caller, server) = (build_node().await, build_node().await);
+    handshake_pair(&caller, &server).await;
+    let _serve = server.serve_rpc("slow", Arc::new(SlowHandler)).unwrap();
+    let call = || {
+        let opts = CallOptions {
+            deadline: Some(Instant::now() + Duration::from_secs(8)),
+            ..Default::default()
+        };
+        let (caller, target) = (caller.clone(), server.node_id());
+        async move { caller.call(target, "slow", Bytes::new(), opts).await }
+    };
+    let waiting = tokio::spawn(call());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished());
+
+    let left = Instant::now();
+    server.shutdown().await.expect("shutdown");
+    let ended = waiting.await.expect("the call's task");
+    assert!(ended.is_err(), "answered by a node that is off: {ended:?}");
+    let next = call().await;
+    assert!(next.is_err(), "answered by a node that is off: {next:?}");
+    // The caller's failure detector would need three times its 5 s.
+    let took = left.elapsed();
+    assert!(
+        took < Duration::from_secs(4),
+        "{took:?}: {ended:?}, {next:?}"
+    );
+    println!("{took:?}: {ended:?}, {next:?}");
 }

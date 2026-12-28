@@ -238,6 +238,8 @@ async fn the_survivor_re_attaches_to_a_peer_that_just_restarted() {
     assert_eq!(call(&a, nid_b).await.as_deref(), Ok("B"), "A -> B before");
 
     drop(serve_b);
+    // It crashes. A would end the session of a node that says it leaves.
+    b.inner().block_peer(addr_a);
     b.shutdown().await.expect("shut down B");
     let b = build(&addr_b.to_string(), SEED_B, &t).await;
     b.start().expect("restart B");

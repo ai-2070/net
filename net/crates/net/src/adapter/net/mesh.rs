@@ -130,6 +130,10 @@ const RPC_QUIET_BEFORE_ASKING: Duration = Duration::from_secs(1);
 #[cfg(feature = "cortex")]
 const RPC_ASK_AGAIN: Duration = Duration::from_millis(250);
 
+/// How long `shutdown` tries to tell the peers that the node leaves. A datagram
+/// goes out in microseconds, unless its transport is stuck.
+const TELL_PEERS_WITHIN: Duration = Duration::from_millis(100);
+
 /// How long [`MeshNode::shutdown`] waits for one background task,
 /// first for it to finish and then again for a cancellation to land.
 ///
@@ -38674,8 +38678,23 @@ impl MeshNode {
                         peer = format!("{from_node:#x}"),
                         "the peer ended this session"
                     );
-                    ctx.membership_enforcer
-                        .drop_session(from_node, session.session_id());
+                    let session_id = session.session_id();
+                    // All that a peer found dead leaves behind: routes
+                    // through it, its sensing, and that others hear of it.
+                    let addr = ctx.peers.get(&from_node).map(|peer| peer.addr());
+                    if let Some(addr) = addr {
+                        ctx.failure_detector
+                            .fail_incarnation(from_node, addr, session_id);
+                    }
+                    ctx.membership_enforcer.drop_session(from_node, session_id);
+                    // The calls it will not answer.
+                    #[cfg(feature = "cortex")]
+                    {
+                        let is_live =
+                            |node, session| Self::holds_live_session(&ctx.peers, node, session);
+                        ctx.rpc_client_pending.retire_unary(is_live);
+                        ctx.rpc_client_pending.fail_lost_sessions(is_live);
+                    }
                     return;
                 }
                 if let Some((ProbeKind::Probe, nonce)) = decoded {
@@ -64260,6 +64279,19 @@ impl Adapter for MeshNode {
         if let Some(egress) = self.take_org_egress_for_terminal_close() {
             egress.close_and_join().await;
         }
+
+        // Tell the peers, while the sessions still seal: a call to a node that
+        // left on purpose fails at once, and does not wait for its deadline.
+        // Once, and best effort: whoever misses it finds out as from a crash.
+        let route = |peer: &PeerInfo| (peer.wire_route(self.node_id), peer.session.clone());
+        let peers: Vec<_> = (self.peers.iter())
+            .filter(|peer| !self.partition_filter.contains(&peer.addr()))
+            .map(|peer| route(peer.value()))
+            .collect();
+        let ended = super::handshake_payload::ProbeKind::Ended;
+        let told = (peers.iter())
+            .map(|(route, session)| send_probe_on(&self.sink, route, session, ended, 0));
+        let _ = tokio::time::timeout(TELL_PEERS_WITHIN, futures::future::join_all(told)).await;
 
         // Retire every session's receive lifetime, and mark it not
         // live. NR3: the retirement is also what refuses every frame

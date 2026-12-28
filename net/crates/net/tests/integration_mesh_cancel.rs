@@ -445,6 +445,8 @@ async fn cancel_ends_a_streaming_constructor_waiting_on_a_silent_peer() {
     use net::adapter::Adapter;
     let (a, b, _serving) = build_pair().await;
     let target = b.node_id();
+    // Without a word: a peer that says it leaves ends the calls to it.
+    b.block_peer(a.local_addr());
     b.shutdown().await.expect("silence the peer");
 
     let token = a.reserve_cancel_token();
@@ -917,6 +919,8 @@ async fn a_streaming_constructor_dropped_mid_setup_releases_its_token() {
     use net::adapter::Adapter;
     let (a, b, _serving) = build_pair().await;
     let target = b.node_id();
+    // Without a word: a peer that says it leaves ends the calls to it.
+    b.block_peer(a.local_addr());
     b.shutdown().await.expect("silence the peer");
     for shape in 0..3 {
         let token = a.reserve_cancel_token();
@@ -1021,6 +1025,8 @@ async fn cancel_ends_a_unary_call_waiting_on_its_reply_subscription() {
     use net::adapter::Adapter;
     let (a, b, _serving) = build_pair().await;
     let target = b.node_id();
+    // Without a word: a peer that says it leaves ends the calls to it.
+    b.block_peer(a.local_addr());
     b.shutdown().await.expect("silence the peer");
 
     let token = a.reserve_cancel_token();

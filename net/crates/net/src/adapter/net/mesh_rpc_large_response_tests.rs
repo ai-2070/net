@@ -846,8 +846,12 @@ async fn stopped_sender_returns_slot(end: SenderEnd) {
         .unwrap();
     if deadline {
         assert!(matches!(result, Err(RpcError::Timeout { .. })));
+    } else if matches!(end, SenderEnd::Shutdown) {
+        // The server said that it leaves, or the cancel was first.
+        let ended = matches!(result, Err(RpcError::Transport(_) | RpcError::Cancelled));
+        assert!(ended, "{result:?}");
     } else {
-        assert!(matches!(result, Err(RpcError::Cancelled)));
+        assert!(matches!(result, Err(RpcError::Cancelled)), "{result:?}");
     }
     tokio::time::timeout(Duration::from_millis(300), async {
         while server.rpc_large_response_slots.available_permits() != 8 {

@@ -71,8 +71,9 @@ pub(super) enum ProbeKind {
     /// "Yes." Any authenticated packet on the session answers too; this
     /// one exists so an idle holder has something to send.
     Ack = 1,
-    /// "I ended this session." Sent once, so that the holder need not wait
-    /// for its timeout to find out.
+    /// "I ended this session", because its membership no longer holds or
+    /// because the sender shuts down. Sent once, so that the holder need not
+    /// wait for its timeout to find out.
     Ended = 2,
 }
 
