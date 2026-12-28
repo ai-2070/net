@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! cargo run --release -p net-mesh-sdk --features net,cortex --example vehicle -- \
-//!     [--car g90] [--layout specialized] [--seed 1] [--calls 20000] [--tape run.jsonl]
+//!     [--car g90] [--layout specialized] [--seed 1] [--calls 20000] [--seconds 5]
+//!     [--tape run.jsonl] [--driving [flood]]
 //! cargo run --release -p net-mesh-sdk --features net,cortex --example vehicle -- \
 //!     [--car g90] --replay run.jsonl
 //! ```
@@ -13,18 +14,22 @@
 //! G90, `partitioned` for the W214.
 //!
 //! It starts the car, tries every unit against every service, races several
-//! units for the brakes, and measures calls. What is known about the real car
+//! units for the brakes, and measures calls and then the car as it drives. With
+//! `--driving` it does only the last, beside everything or only what is named:
+//! `nothing`, `cameras`, `update` or `flood`. What is known about the real car
 //! and what is assumed is in `g90.json` and `w214.json`; the plan is
 //! `docs/internal/plans/VEHICLE_TESTBED_PLAN.md`.
 
 mod arbiter;
 mod car;
+mod loads;
 mod runs;
 mod topology;
 
 use std::collections::BTreeMap;
 
 use car::Car;
+use loads::Beside;
 use topology::{Error, Topology};
 
 fn option(name: &str) -> Option<String> {
@@ -49,6 +54,8 @@ async fn main() -> Result<(), Error> {
     let seed = option("--seed").map_or(Ok(1), |seed| seed.parse())?;
     let calls: usize = option("--calls").map_or(Ok(20_000), |calls| calls.parse())?;
 
+    let seconds: u64 = option("--seconds").map_or(Ok(5), |seconds| seconds.parse())?;
+
     let topology = Topology::read(profile.topology, &layout)?;
     println!("{}, {layout}, seed {seed}", topology.car);
     let endpoints = topology.services.values().filter(|s| s.endpoint.is_some());
@@ -71,12 +78,36 @@ async fn main() -> Result<(), Error> {
         took.provisioned, took.connected, took.attached, took.served, took.found
     );
 
-    println!("call matrix\n  {}", runs::matrix(&car).await);
+    let car = std::sync::Arc::new(car);
+    if !std::env::args().any(|arg| arg == "--driving") {
+        calls_and_race(&car, profile, seed, calls).await?;
+    }
+    println!("driving, every sensor read at its own rate");
+    let time = std::time::Duration::from_secs(seconds);
+    let named = option("--driving").filter(|name| !name.starts_with("--"));
+    let beside = match &named {
+        Some(name) => vec![Beside::named(name).ok_or_else(|| format!("no load {name}"))?],
+        None => Beside::ALL.to_vec(),
+    };
+    for beside in beside {
+        let driven = loads::drive(&car, profile, beside, time).await?;
+        println!("  beside {beside:?}\n    {driven}");
+    }
+    Ok(())
+}
+
+async fn calls_and_race(
+    car: &std::sync::Arc<Car>,
+    profile: &runs::Profile,
+    seed: u64,
+    calls: usize,
+) -> Result<(), Error> {
+    println!("call matrix\n  {}", runs::matrix(car).await);
     for (gap, why) in &car.topology.known_gaps {
         println!("  known gap, {gap}: {why}");
     }
 
-    runs::race(&car, profile, seed).await?;
+    runs::race(car, profile, seed).await?;
     let tape = car.tape();
     let text = tape.to_json_lines()?;
     let same = tape.replay(profile.policy)?.to_json_lines()? == text;
@@ -90,12 +121,11 @@ async fn main() -> Result<(), Error> {
     }
 
     println!("calls");
-    let car = std::sync::Arc::new(car);
-    for (what, times) in runs::one_at_a_time(&car, profile, calls).await? {
+    for (what, times) in runs::one_at_a_time(car, profile, calls).await? {
         println!("  one at a time, {what:<16}: {times}");
     }
     for at_once in [10, 100] {
-        let busy = runs::whole_car(&car, at_once, calls).await?;
+        let busy = runs::whole_car(car, at_once, calls).await?;
         println!("  whole car, {at_once:>3} at once: {busy}");
     }
     Ok(())

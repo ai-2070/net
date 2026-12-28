@@ -1657,6 +1657,23 @@ impl Mesh {
             .map_err(SdkError::from)
     }
 
+    /// [`Self::close_stream_handle`] once the peer has acknowledged everything
+    /// sent on a reliable stream, or after `timeout`.
+    ///
+    /// Closing sooner drops what may still have to be sent again, so the end
+    /// of the data can be lost, and refuses the stream's id for the rest of
+    /// the session ([`SdkError::StreamFailed`]).
+    pub async fn close_stream_gracefully(
+        &self,
+        stream: &Stream,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        self.node
+            .close_stream_graceful_handle(stream, timeout)
+            .await
+            .map_err(SdkError::from)
+    }
+
     /// Close whatever stream is open under `(peer_node_id, stream_id)`:
     /// drop its `StreamState` and free the window. Idempotent.
     ///

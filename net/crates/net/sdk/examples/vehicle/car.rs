@@ -653,7 +653,7 @@ fn capability(service: &str) -> CapabilityAuthorityId {
     CapabilityAuthorityId::for_tag(&format!("nrpc:{service}"))
 }
 
-fn every(period_ms: u64) -> tokio::time::Interval {
+pub fn every(period_ms: u64) -> tokio::time::Interval {
     let mut interval = tokio::time::interval(Duration::from_millis(period_ms.max(1)));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval

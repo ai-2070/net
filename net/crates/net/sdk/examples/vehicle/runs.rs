@@ -22,6 +22,8 @@ pub struct Profile {
     pub policy: &'static str,
     /// Each unit, in reverse order of precedence, and what it looks at first.
     pub race: [(&'static str, &'static str); 3],
+    /// Who films, and who shows or records it. Assumed.
+    pub cameras: &'static [(&'static str, &'static str)],
 }
 
 pub const PROFILES: [&Profile; 2] = [&G90, &W214];
@@ -35,6 +37,7 @@ pub const G90: Profile = Profile {
         ("assistance", "brake.pedal"),
         ("dynamics", "brake.wheel_speed.fl"),
     ],
+    cameras: &CAMERAS,
 };
 
 pub const W214: Profile = Profile {
@@ -46,7 +49,18 @@ pub const W214: Profile = Profile {
         ("assistance", "brake.wheel_speed.fl"),
         ("restraints", "brake.yaw_rate"),
     ],
+    cameras: &CAMERAS,
 };
+
+/// Four around the car, one ahead and one on the driver.
+const CAMERAS: [(&str, &str); 6] = [
+    ("parking", "infotainment"),
+    ("parking", "infotainment"),
+    ("parking", "infotainment"),
+    ("parking", "infotainment"),
+    ("assistance", "infotainment"),
+    ("assistance", "instruments"),
+];
 
 const AT_ONCE: usize = 32;
 
@@ -262,21 +276,30 @@ pub async fn whole_car(car: &Arc<Car>, at_once: usize, calls: usize) -> Result<S
     let (mut busy, mut failed) = (Times::new()?, 0);
     for caller in callers.collect::<Vec<_>>() {
         let (own, own_failed) = caller.await??;
-        busy.0.add(own.0)?;
+        busy.merge(&own)?;
         failed += own_failed;
     }
     let rate = calls as f64 / start.elapsed().as_secs_f64();
     Ok(format!("{busy}, {rate:.0} calls/s, {failed} failed"))
 }
 
+#[derive(Debug)]
 pub struct Times(Histogram<u64>);
 
 impl Times {
-    fn new() -> Result<Self, Error> {
+    pub fn new() -> Result<Self, Error> {
         Ok(Self(Histogram::new_with_bounds(1, 60_000_000_000, 3)?))
     }
 
-    fn add(&mut self, since: Instant) {
+    pub fn count(&self) -> u64 {
+        self.0.len()
+    }
+
+    pub fn merge(&mut self, other: &Self) -> Result<(), Error> {
+        Ok(self.0.add(&other.0)?)
+    }
+
+    pub fn add(&mut self, since: Instant) {
         self.0.saturating_record(since.elapsed().as_nanos() as u64);
     }
 }
