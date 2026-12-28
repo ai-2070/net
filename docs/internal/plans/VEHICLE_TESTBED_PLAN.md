@@ -2,7 +2,11 @@
 
 ## Status
 
-**Planned** (2026-12-28, revision 3). No target release. Nothing is built yet.
+**In progress** (2026-12-28, revision 4). No target release. Slice 1 is being built,
+with the G90 first.
+
+Revision 4, same day, after approval: protocol fixes and performance work are now
+part of this plan. See "Protocol and performance".
 
 Revision 2, same day, after a review: adds data age as a metric of every scenario,
 declared arbitration with handover times, time to a safe state, a flooding
@@ -260,7 +264,7 @@ assumed too.
   keys, so packets interleave differently each time. A seed gives the same
   experiment and a tape gives the same result, and the reports say which one they
   used. A bit-identical live run would need a simulated clock, network and
-  random source inside Net, which is a core change.
+  random source inside Net, which is out of scope.
 
 ### Questions to answer
 
@@ -281,6 +285,19 @@ assumed too.
 - Does a flooding endpoint stay behind its bridge?
 - Does a half-updated car keep working, degrade in a defined way, or split?
 
+### Protocol and performance
+
+- **A protocol problem the testbed finds is fixed here**, in the core, with its own
+  test and commit. A wire change is allowed, and is wanted where it makes Net faster
+  or its code simpler. It keeps the rules for wire changes: headers, bindings and
+  shared fixtures move in the same commit.
+- **Performance is improved throughout, not at the end.** Each slice leaves a
+  benchmark behind. A change is kept when that benchmark shows a gain larger than
+  the spread between repeated runs.
+- **Known candidates:** a provider's check of the caller's subnet (slice 2), route-hop
+  envelopes made by senders (slice 5), the contract version of protected services
+  (scenario 7), and a priority for control calls (slice 3).
+
 ### Alternatives considered
 
 - **One node per function, 12 in all.** The first draft. Rejected: it hides the
@@ -291,16 +308,16 @@ assumed too.
 
 ### Decisions to make
 
-1. **Which profile first?** Recommendation: the G90, because its cross-domain
-   coordination is the harder test.
+1. **Which profile first?** Decided: the G90, because its cross-domain coordination
+   is the harder test.
 2. **What hardware and worst-case latency is slice 3 judged against?** Open. Until
    it is set, slice 3 reports numbers without a pass or fail.
 3. **Can we get service information for a real car?** A public search is done and
    leaves the gaps listed above. BMW's and Mercedes' paid workshop portals, or a
    module scan of a real G90 or W214, would close most of them. Neither blocks
    slice 1, because the topology is data.
-4. **When does the central-computer layout come in?** Recommendation: in slice 2. It
-   is where one node hosting many trust levels is tested, and this layout is that
+4. **When does the central-computer layout come in?** Decided: in slice 2. It is
+   where one node hosting many trust levels is tested, and this layout is that
    case at its most extreme. The format in slice 1 has to be able to express it.
 
 ## The slices
@@ -371,14 +388,11 @@ assumed too.
   containers, and slice 4 says it was skipped.
 - **Measuring changes the timing.** The tape is written off the call path, and one
   run without it shows what it costs.
-- **Slice 5 cannot use a credentialed gateway** (see "The gap"). It uses a plain
-  relay, and says so in its output.
+- **Slice 5 cannot use a credentialed gateway yet** (see "The gap"). Until senders can
+  make route-hop envelopes it uses a plain relay, and says so in its output.
 
 ## Not in scope
 
-- Core changes. If slice 2 shows that providers need a built-in check of the
-  caller's subnet, or slice 5 that senders need route-hop envelopes, each gets its
-  own plan.
 - Real CAN, FlexRay, LIN or SOME/IP stacks, and real actuators.
 - Hard real-time control, and evidence for safety certification. "Safe state" and
   "degraded mode" are used here as engineering terms; the times are measurements on
