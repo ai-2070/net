@@ -39160,6 +39160,9 @@ impl MeshNode {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             let now_secs = super::behavior::org::current_timestamp();
             for payload in events {
+                if ctx.capability_parts.lost_on_the_link() {
+                    continue;
+                }
                 // Slice 11: a repair answer (frame version 2) carries one parts
                 // envelope unicast to this node in answer to its sealed `Want`:
                 // never forwarded, not deduplicated by the relay gate.
@@ -52505,6 +52508,7 @@ impl MeshNode {
         // handshake reply; frames that overtake that are dropped. Replay
         // after a short settle, and once more later — the receiver dedups
         // on (origin, version), so the second pass costs it nothing.
+        parts.owe_beacons(peer);
         for (pass, settle) in REPLAY_SETTLE.into_iter().enumerate() {
             tokio::time::sleep(settle).await;
             let first = pass == 0;
@@ -60593,7 +60597,7 @@ impl MeshNode {
             return;
         };
         // Capability parts (slice 5): a new session gets this node's whole
-        // current era (the replay passes follow with a beacon of it), and is
+        // current era (a beacon of it follows, `OwedBeacons`), and is
         // marked as having it, so the next broadcast sends only what changes.
         let session = self
             .peers

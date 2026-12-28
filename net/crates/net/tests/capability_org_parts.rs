@@ -619,6 +619,50 @@ async fn a_member_that_lost_the_whole_org_era_gets_it_from_the_replay() {
     );
 }
 
+/// The last change is lost whole, on a session that has been open for a while:
+/// nothing the peer holds tells it so. Whichever end opened the session, it has
+/// the change within seconds, not at the next keep-alive.
+///
+/// RED against beacons that only follow a session's start.
+#[tokio::test]
+async fn a_lost_change_is_noticed_without_another_one() {
+    let org = Org::new(0xB7, "change");
+    let p = node(0xE3).await;
+    let c = node(0xE4).await;
+    org.adopt(&p, "p");
+    org.adopt(&c, "c");
+    p.start();
+    c.start();
+    let at = p.local_addr();
+    c.connect_via(at, p.public_key(), p.node_id())
+        .await
+        .expect("a session");
+    for (from, to) in [(&p, &c), (&c, &p)] {
+        let _first = serve_owner_set(from, 3);
+        let holds = |n| move || to.org_capability_entry_count(from.node_id()) == n;
+        assert!(wait_until(Duration::from_secs(10), holds(3)).await);
+        // Past the beacons of the session's start, and of this change.
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+
+        // For a moment nothing arrives, as when a socket's buffer is full.
+        to.set_capability_part_loss_for_test(1_000_000);
+        let more = from
+            .serve_rpc_owner_scoped("one-more", Arc::new(TrivialHandler), Arc::new(|_| true))
+            .expect("owner-scoped serve");
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert!(to.capability_part_losses_for_test() > 0);
+        to.set_capability_part_loss_for_test(0);
+        let since = std::time::Instant::now();
+        assert!(
+            wait_until(Duration::from_secs(5), holds(4)).await,
+            "holds {}",
+            to.org_capability_entry_count(from.node_id())
+        );
+        println!("after {:?}", since.elapsed());
+        drop(more);
+    }
+}
+
 /// A small owner set goes out in both forms. An upgraded member keeps ONE
 /// record for P — the parts one — and counts the legacy copies it ignores; a
 /// member that predates parts (it drops parts envelopes) still discovers P

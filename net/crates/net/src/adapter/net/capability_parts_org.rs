@@ -771,6 +771,8 @@ pub(crate) struct OrgParts {
     /// peer node id with the session it was given on. Locked only after
     /// `own`.
     own_marks: parking_lot::Mutex<HashMap<u64, (u64, SentMark)>>,
+    /// Who gets a beacon of the own org era soon.
+    pub(super) beacons: super::OwedBeacons,
     record_clock: AtomicU64,
     /// Test seam: in the next own-era send to any peer that carries more
     /// than this many (non-refresh) parts, the part at this index is not
@@ -810,6 +812,7 @@ impl OrgParts {
             }),
             own: parking_lot::Mutex::new(OrgEmitter::default()),
             own_marks: parking_lot::Mutex::new(HashMap::new()),
+            beacons: super::OwedBeacons::default(),
             record_clock: AtomicU64::new(0),
             #[cfg(any(test, feature = "fixtures"))]
             send_drop: parking_lot::Mutex::new(None),
@@ -968,6 +971,10 @@ impl OrgParts {
         let (parts, mark) = own.emitter.catch_up(given);
         match mark {
             Some(mark) => {
+                if given.map(|given| (given.era, given.revision)) != Some((mark.era, mark.revision))
+                {
+                    self.beacons.owe(peer);
+                }
                 marks.insert(peer, (session, mark));
             }
             None => {
