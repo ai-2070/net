@@ -5102,6 +5102,7 @@ pub struct MeshNodeConfig {
     /// subscribes short-circuit with `AckReason::RateLimited` for
     /// [`Self::auth_throttle_duration`] without running the
     /// cap-filter + ed25519 path. Set to `u16::MAX` to disable.
+    /// A channel that does not exist (yet) is no such failure.
     pub max_auth_failures_per_window: u16,
     /// Rolling window over which failed subscribes are counted for
     /// the throttle check above. Default: 60 s.
@@ -44885,7 +44886,11 @@ impl MeshNode {
                     Self::record_membership_rejection(from_node, nonce, reason, ctx);
                     if !matches!(
                         reason,
-                        Some(AckReason::TooManyChannels) | Some(AckReason::RateLimited)
+                        Some(
+                            AckReason::TooManyChannels
+                                | AckReason::RateLimited
+                                | AckReason::UnknownChannel
+                        )
                     ) {
                         // Count auth-rule rejections toward the
                         // failure budget. Resource limits
@@ -44893,6 +44898,10 @@ impl MeshNode {
                         // circuits (RateLimited) don't — the former
                         // is orthogonal, the latter is the *result*
                         // of past failures and would double-count.
+                        // Nor does a channel that is not there: the
+                        // callers of a node that restarts ask for its
+                        // services until they are, and were locked out
+                        // for the whole throttle when they are.
                         Self::record_auth_failure(from_node, ctx);
                     }
                 }

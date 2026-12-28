@@ -723,23 +723,30 @@ async fn auth_failure_rate_limit_kicks_in() {
 async fn successful_subscribe_clears_failure_counter() {
     // B has empty caps; A's channel requires no caps (open). The
     // test simulates a scenario where B briefly hits unrelated
-    // auth failures (UnknownChannel), then successfully subscribes
-    // to an open channel — the success path must clear the counter
-    // so subsequent probes don't count against the old total.
+    // auth failures (a channel that asks for `gpu`), then successfully
+    // subscribes to an open channel — the success path must clear the
+    // counter so subsequent refusals don't count against the old total.
+    use net::adapter::net::behavior::capability::CapabilityFilter;
+
     let a = build_node_tight_rate_limit().await;
     let b = build_node().await;
     handshake(&a.mesh, &b.mesh).await;
 
-    // Two subscribes to unknown channels — fail counter = 2.
-    for i in 0..2 {
-        let unknown = ChannelName::new(&format!("auth/unknown-{}", i)).unwrap();
+    let gated = ChannelName::new("auth/gated").unwrap();
+    a.registry.insert(
+        ChannelConfig::new(ChannelId::new(gated.clone()))
+            .with_subscribe_caps(CapabilityFilter::new().require_tag("gpu")),
+    );
+
+    // Two refused subscribes — fail counter = 2.
+    for _ in 0..2 {
         let err = b
             .mesh
-            .subscribe_channel(a.mesh.node_id(), unknown)
+            .subscribe_channel(a.mesh.node_id(), gated.clone())
             .await
-            .expect_err("unknown channel should fail");
+            .expect_err("B has no gpu tag");
         let message = format!("{}", err);
-        assert!(message.contains("UnknownChannel"), "got {}", message);
+        assert!(message.contains("Unauthorized"), "got {}", message);
     }
 
     // Successful subscribe to an open channel — clears counter.
@@ -751,20 +758,47 @@ async fn successful_subscribe_clears_failure_counter() {
         .await
         .expect("open subscribe");
 
-    // Two more unknown-channel failures — counter starts from 0
+    // Two more refusals — counter starts from 0
     // again, so we don't trip the threshold at 3.
-    for i in 0..2 {
-        let unknown = ChannelName::new(&format!("auth/miss-{}", i)).unwrap();
+    for _ in 0..2 {
         let err = b
             .mesh
-            .subscribe_channel(a.mesh.node_id(), unknown)
+            .subscribe_channel(a.mesh.node_id(), gated.clone())
             .await
-            .expect_err("unknown channel should fail");
+            .expect_err("B has no gpu tag");
         assert!(
             !format!("{}", err).contains("RateLimited"),
             "counter was not cleared by the successful subscribe"
         );
     }
+}
+
+/// A channel that is not there yet is no refusal: a caller that keeps asking
+/// while a service starts gets in as soon as it is there.
+///
+/// RED against counting `UnknownChannel`: every caller that asked often enough
+/// while a node restarted was locked out of it for 30 s.
+#[tokio::test]
+async fn asking_for_a_channel_too_early_locks_nobody_out() {
+    let a = build_node_tight_rate_limit().await;
+    let b = build_node().await;
+    handshake(&a.mesh, &b.mesh).await;
+    let channel = ChannelName::new("auth/soon").unwrap();
+    for _ in 0..10 {
+        let refused = b
+            .mesh
+            .subscribe_channel(a.mesh.node_id(), channel.clone())
+            .await
+            .expect_err("it is not there yet")
+            .to_string();
+        assert!(refused.contains("UnknownChannel"), "got {refused}");
+    }
+    a.registry
+        .insert(ChannelConfig::new(ChannelId::new(channel.clone())));
+    b.mesh
+        .subscribe_channel(a.mesh.node_id(), channel)
+        .await
+        .expect("it is there now");
 }
 
 // ============================================================================
