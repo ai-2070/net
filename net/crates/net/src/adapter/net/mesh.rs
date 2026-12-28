@@ -1340,6 +1340,8 @@ mod msg2_copies;
 mod redial;
 #[path = "relay_announcements.rs"]
 mod relay_announcements;
+#[path = "subnet_stay.rs"]
+mod subnet_stay;
 #[cfg(feature = "cortex")]
 use super::behavior::service_descriptor::ServiceDescriptor;
 use super::handshake_payload::{Carrier, MembershipProof};
@@ -3973,6 +3975,8 @@ struct DispatchCtx {
     >,
     /// Bound on concurrently served verifier-side admission legs.
     subnet_admission_permits: Arc<tokio::sync::Semaphore>,
+    /// The subnet this node stays attached to ([`subnet_stay`]).
+    subnet_stay: Arc<subnet_stay::SubnetStay>,
     /// Bound on concurrently sent `NotFound` answers to nRPC requests
     /// for services this node does not serve. Past it, the request is
     /// left unanswered (the caller waits out its deadline, as before),
@@ -13484,6 +13488,9 @@ struct NodeSessionRouting {
     /// leader reconciler's session wake (leader plan D-LS13). A `Notify` keeps
     /// one permit, so a burst of transitions coalesces into one reconciliation.
     published_wake: tokio::sync::Notify,
+    /// The same for the loop that keeps this node in its subnet, because a
+    /// `Notify` wakes one waiter.
+    attach_wake: tokio::sync::Notify,
     /// Test-only observation of the sample→revalidate window inside the build.
     build_observer: SessionBuildObserver,
     /// Test-only, one-shot: fires immediately BEFORE a transition takes
@@ -13513,6 +13520,7 @@ impl NodeSessionRouting {
             gate: parking_lot::Mutex::new(SessionIndex::default()),
             publications: AtomicU64::new(0),
             published_wake: tokio::sync::Notify::new(),
+            attach_wake: tokio::sync::Notify::new(),
             build_observer: SessionBuildObserver::default(),
             #[cfg(test)]
             transition_attempt_hook: parking_lot::Mutex::new(None),
@@ -13693,6 +13701,7 @@ impl NodeSessionRouting {
         self.currentness.commit(generation);
         self.publications.fetch_add(1, Ordering::AcqRel);
         self.published_wake.notify_one();
+        self.attach_wake.notify_one();
         Some(generation)
     }
 
@@ -16705,6 +16714,8 @@ pub struct MeshNode {
     >,
     /// Bound on concurrently served verifier-side admission legs.
     subnet_admission_permits: Arc<tokio::sync::Semaphore>,
+    /// The subnet this node stays attached to ([`subnet_stay`]).
+    subnet_stay: Arc<subnet_stay::SubnetStay>,
     /// Shared with every `DispatchCtx`: see its field.
     #[cfg(feature = "cortex")]
     rpc_not_found_permits: Arc<tokio::sync::Semaphore>,
@@ -18737,6 +18748,9 @@ impl MeshNode {
             ) {
                 runtime.spawn(async move {
                     node.push_after_recovery(node_id).await;
+                    // Either end's verdict dropped the other's attachment.
+                    node.tell_if_unattached(node_id).await;
+                    node.subnet_stay.ask_again(node_id);
                 });
             }
             // SI-6 review P1: a recovery edge is scheduler-relevant
@@ -19211,6 +19225,7 @@ impl MeshNode {
             pending_identity_proofs: Arc::new(DashMap::new()),
             pending_subnet_admissions: Arc::new(DashMap::new()),
             subnet_admission_permits: Arc::new(tokio::sync::Semaphore::new(64)),
+            subnet_stay: Arc::default(),
             #[cfg(feature = "cortex")]
             rpc_not_found_permits: Arc::new(tokio::sync::Semaphore::new(64)),
             peer_identity_sessions,
@@ -32437,6 +32452,7 @@ impl MeshNode {
         // recorded in a peer store are dialed on the supervisor's first pass.
         if transition == StartTransition::Started {
             self.spawn_redial_supervisor();
+            self.spawn_subnet_stay_loop();
         }
         match transition {
             StartTransition::Started | StartTransition::AlreadyStarted => Ok(()),
@@ -34376,6 +34392,7 @@ impl MeshNode {
             pending_identity_proofs: self.pending_identity_proofs.clone(),
             pending_subnet_admissions: self.pending_subnet_admissions.clone(),
             subnet_admission_permits: self.subnet_admission_permits.clone(),
+            subnet_stay: self.subnet_stay.clone(),
             #[cfg(feature = "cortex")]
             rpc_not_found_permits: self.rpc_not_found_permits.clone(),
             self_weak: self.self_weak.clone(),
@@ -44912,6 +44929,10 @@ impl MeshNode {
             return;
         };
         match msg {
+            SubnetAdmissionMsg::Verdict {
+                nonce: subnet_stay::UNASKED,
+                refusal: Some(_),
+            } => ctx.subnet_stay.ask_again(from_node),
             SubnetAdmissionMsg::Challenge { .. }
             | SubnetAdmissionMsg::Verdict { .. }
             | SubnetAdmissionMsg::Withdrawn { .. } => {
@@ -60434,6 +60455,7 @@ impl MeshNode {
             tokio::time::sleep(REPLAY_SETTLE[0]).await;
             if let Some(node) = weak.upgrade() {
                 if node.first_inbound_push.take(peer_node_id, session_id) {
+                    node.subnet_stay.peer_is_ready();
                     node.push_local_announcement(peer_node_id).await;
                 }
             }
@@ -60458,6 +60480,7 @@ impl MeshNode {
         if !ctx.first_inbound_push.take(peer, session_id) {
             return;
         }
+        ctx.subnet_stay.peer_is_ready();
         if let Some(node) = ctx.self_weak.get().and_then(std::sync::Weak::upgrade) {
             tokio::spawn(async move {
                 node.push_local_announcement(peer).await;

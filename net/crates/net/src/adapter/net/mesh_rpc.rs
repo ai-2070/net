@@ -9621,6 +9621,10 @@ impl MeshNode {
         let relay = match opts.org_proof_intent.as_ref() {
             Some(intent) => {
                 check_provider_binding(self, target_node_id, intent)?;
+                let left = opts.deadline.map_or(std::time::Duration::MAX, |at| {
+                    at.saturating_duration_since(Instant::now())
+                });
+                self.settle_in_subnet(target_node_id, left).await;
                 attach_signed_admission(
                     self,
                     target_node_id,

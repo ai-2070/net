@@ -116,18 +116,7 @@ impl Org {
         provider: &Mesh,
         path: &[u8],
     ) -> Result<(), SubnetAdmissionError> {
-        let grant = SubnetGrant::try_issue(
-            root,
-            root.entity_id().clone(),
-            TopologySubnetId::new(path),
-            0,
-            member.mesh.node().entity_id().clone(),
-            SubnetRights::ATTACH,
-            1,
-            unix_now_secs() - 60,
-            HOUR,
-        );
-        let credentials = SubnetCredentialSet::Direct(grant.expect("a grant")).to_bytes();
+        let credentials = credentials(root, member, path);
         let (at, subnet) = (provider.node_id(), under(root, path));
         (member
             .mesh
@@ -318,4 +307,112 @@ async fn a_service_nobody_could_call_is_not_served() {
     }
     // Neither left the name taken.
     let _served = serve(&provider, vec![org.at(CHASSIS)]);
+}
+
+/// The member's word where it is, as the root signed it.
+fn credentials(root: &EntityKeypair, member: &Member, path: &[u8]) -> Vec<u8> {
+    let grant = SubnetGrant::try_issue(
+        root,
+        root.entity_id().clone(),
+        TopologySubnetId::new(path),
+        0,
+        member.mesh.node().entity_id().clone(),
+        SubnetRights::ATTACH,
+        1,
+        unix_now_secs() - 60,
+        HOUR,
+    );
+    SubnetCredentialSet::Direct(grant.expect("a grant")).to_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_stays_in_its_subnet_is_answered_after_every_reconnect() {
+    let org = Org::new();
+    let member = org.member(2).await;
+    let inside = credentials(&org.subnets, &member, DYNAMICS);
+    // Before there is anybody to attach to.
+    let stays = member.mesh.stay_in_subnet(&inside, org.at(DYNAMICS));
+    stays.expect("well formed");
+
+    for _ in 0..3 {
+        let provider = org.member(1).await.mesh;
+        let (_served, ran) = serve(&provider, vec![org.at(DYNAMICS)]);
+        join(&member, &provider).await;
+        assert_eq!(call(&member).await.expect("inside, without asking"), 2);
+        assert_eq!(ran.load(Ordering::Relaxed), 1);
+        provider.shutdown().await.expect("stopped");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verifier_that_forgot_the_attachment_gets_it_again() {
+    let org = Org::new();
+    // Only the provider gives a silent peer up this soon.
+    let quick = |b: MeshBuilder| b.heartbeat_ms(50).session_timeout_ms(500);
+    let provider = org.member_with(1, quick).await.mesh;
+    let (_served, _) = serve(&provider, vec![org.at(DYNAMICS)]);
+    let member = org.member_with(2, |b| b.heartbeat_ms(50)).await;
+    join(&member, &provider).await;
+    let inside = credentials(&org.subnets, &member, DYNAMICS);
+    let stays = member.mesh.stay_in_subnet(&inside, org.at(DYNAMICS));
+    stays.expect("well formed");
+    let at = provider.node_id();
+    member.mesh.wait_in_subnet(at, WAIT).await.expect("inside");
+    let session = member.mesh.node().peer_session_id(at);
+
+    // The provider takes the member for failed, and it was not.
+    let (theirs, ours) = (provider.local_addr(), member.mesh.local_addr());
+    provider.node().block_peer(ours);
+    let until = Instant::now() + WAIT;
+    let id = member.mesh.node_id();
+    while provider.node().subnet_context_for(id).is_some() {
+        assert!(Instant::now() < until, "no failure verdict from {theirs}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    provider.node().unblock_peer(&ours);
+    while provider.node().subnet_context_for(id).is_none() {
+        assert!(Instant::now() < until, "still out");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        member.mesh.node().peer_session_id(at),
+        session,
+        "one session"
+    );
+    assert_eq!(call(&member).await.expect("inside again"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staying_in_a_subnet_gives_nobody_what_they_may_not_have() {
+    let org = Org::new();
+    let provider = org.member(1).await.mesh;
+    let (_served, ran) = serve(&provider, vec![org.at(DYNAMICS)]);
+    let member = org.member(2).await;
+    join(&member, &provider).await;
+    let (at, stay) = (provider.node_id(), &member.mesh);
+
+    // Issued for another subnet, and by a root the provider does not know.
+    let elsewhere = credentials(&org.subnets, &member, APPS);
+    let stranger = EntityKeypair::generate();
+    let unknown = credentials(&stranger, &member, DYNAMICS);
+    let claims = [
+        (elsewhere, org.at(DYNAMICS)),
+        (unknown, under(&stranger, DYNAMICS)),
+    ];
+    for (set, subnet) in claims {
+        stay.stay_in_subnet(&set, subnet).expect("well formed");
+        let answer = stay.wait_in_subnet(at, WAIT).await;
+        let refused = matches!(answer, Err(SubnetAdmissionError::Refused(_)));
+        assert!(refused, "{answer:?}");
+        assert!(is_refused(&member).await);
+    }
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
+
+    let inside = credentials(&org.subnets, &member, DYNAMICS);
+    let stays = stay.stay_in_subnet(&inside, org.at(DYNAMICS));
+    stays.expect("well formed");
+    assert_eq!(call(&member).await.expect("inside"), 2);
+    assert!(stay.leave_subnet().await);
+    assert!(is_refused(&member).await, "it left");
+    assert!(!stay.leave_subnet().await, "once");
 }

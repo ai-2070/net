@@ -26,7 +26,7 @@ The space is 16 bits — 65,536 IDs. The substrate has carved out the first `0x2
 | `0x0900`           | Replica group coordination (reserved, not active)          |
 | `0x0A00`           | Channel membership                                         |
 | `0x0A01`           | Identity proof (`SUBPROTOCOL_IDENTITY_PROOF`)              |
-| `0x0A02`           | Subnet admission (`SUBPROTOCOL_SUBNET_ADMISSION`): ChallengeRequest / Challenge / Present / Verdict |
+| `0x0A02`           | Subnet admission (`SUBPROTOCOL_SUBNET_ADMISSION`): ChallengeRequest / Challenge / Present / Verdict / Withdraw / Withdrawn. A Verdict with nonce 0 answers nothing: the verifier says that it holds no attachment of the peer, after a failure verdict that the session outlived |
 | `0x0A03`           | Session messages (`SUBPROTOCOL_SESSION_PROBE`): Probe / Ack ask whether the peer still holds the session; Ended says that the sender dropped it or shuts down |
 | `0x0B00`           | Stream-window flow control (24-byte payload, carries `ack_seq` for ack-driven retransmit pruning; to a peer that announces `net.reliable.shared_datagram@1` it may share a datagram with the packet behind it) |
 | `0x0B01`           | Stream NACK — reliable-stream retransmit signaling         |

@@ -432,6 +432,7 @@ impl Car {
             .install_node_authority(Arc::new(authority.await??))?;
         mesh.node().set_owner_cert_emission(true)?;
         mesh.start()?;
+        mesh.stay_in_subnet(&part.attachment, self.subnet(name))?;
         let client = |grant: &OrgDispatcherGrant| {
             let (cert, grant) = (part.membership.clone(), grant.clone());
             let held = OrgCredentials::new(cert, grant, Vec::new(), Vec::new())?;
@@ -486,17 +487,14 @@ impl Car {
         }
     }
 
-    /// Both of each pair tell the other which subnet they are in, and prove it.
+    /// Wait until both of each pair have proven to the other which subnet they
+    /// are in. They do that by themselves, and again after a reconnect.
     async fn attach(&self, pairs: &[(&Node, &Node)]) -> Result<(), Error> {
         let both = pairs.iter().flat_map(|(a, b)| [(*a, *b), (*b, *a)]);
         futures::stream::iter(both)
             .map(|(from, to)| async move {
-                let (at, subnet) = (to.mesh.node_id(), self.subnet(&from.name));
-                let attachment = &self.parts[&from.name].attachment;
-                (from.mesh)
-                    .attach_to_subnet_at(at, attachment, subnet, DEADLINE)
-                    .await?;
-                Ok::<_, Error>(())
+                let at = to.mesh.node_id();
+                Ok::<_, Error>(from.mesh.wait_in_subnet(at, DEADLINE).await?)
             })
             .buffer_unordered(AT_ONCE)
             .try_collect()
