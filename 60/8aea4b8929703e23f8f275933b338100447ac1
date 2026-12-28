@@ -1,0 +1,22 @@
+net/crates/net/tests/channel_auth_hardening.rs
+  s_fc24630b08c695::t_0350eaf7e426b8 726-730,735-742,745,747,749,761,763,766,768,776-801
+  s_fc24630b08c695::t_2b36bb125ce225 802-803
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_5985831ed8f1de 5105,44889-44893,44901-44904
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "608aea4b8929703e23f8f275933b338100447ac1",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
