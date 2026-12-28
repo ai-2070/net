@@ -3,7 +3,12 @@
     "precedence": ["dynamics", "assistance", "parking"],
     "valid_ms": 100,
     "cycle_ms": 5,
-    "otherwise": {"mode": "driver_only", "setpoint": 0.0}
+    "otherwise": {"mode": "driver_only", "setpoint": 0.0},
+    "if_lost": {
+      "noticed_by": "dynamics",
+      "after_ms": 100,
+      "mode": "mechanical_braking_only"
+    }
   },
   "powertrain.torque": {
     "precedence": ["brake", "dynamics", "assistance", "parking"],

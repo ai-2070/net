@@ -73,6 +73,8 @@ pub struct Driven {
     pub pictures_sent: u64,
     /// With every part.
     pub pictures_whole: u64,
+    /// Those of which Net did not take every part.
+    pub pictures_refused: u64,
     pub update_bytes: u64,
 }
 
@@ -95,8 +97,8 @@ impl fmt::Display for Driven {
         if self.pictures_sent > 0 {
             write!(
                 f,
-                "\n    pictures: {} of {} whole",
-                self.pictures_whole, self.pictures_sent
+                "\n    pictures: {} of {} whole, {} refused",
+                self.pictures_whole, self.pictures_sent, self.pictures_refused
             )?;
         }
         if self.update_bytes > 0 {
@@ -161,6 +163,7 @@ pub async fn drive(
         took,
         pictures_sent: 0,
         pictures_whole: 0,
+        pictures_refused: 0,
         update_bytes: load.update_bytes.load(Ordering::Relaxed),
     };
     for reader in readers {
@@ -173,10 +176,21 @@ pub async fn drive(
         *all_late += late;
         driven.failed += failed;
     }
-    // The last pictures are still on their way.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    driven.pictures_sent = load.pictures_sent.load(Ordering::Relaxed);
-    driven.pictures_whole = load.pictures_whole.load(Ordering::Relaxed);
+    // The last pictures are still on their way: until none came for a while.
+    let count = |of: &AtomicU64| of.load(Ordering::Relaxed);
+    let mut quiet = 0;
+    while quiet < 10 && count(&load.pictures_whole) < count(&load.pictures_sent) {
+        let before = count(&load.pictures_whole);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        quiet = if count(&load.pictures_whole) == before {
+            quiet + 1
+        } else {
+            0
+        };
+    }
+    driven.pictures_sent = count(&load.pictures_sent);
+    driven.pictures_whole = count(&load.pictures_whole);
+    driven.pictures_refused = count(&load.pictures_refused);
     load.end().await?;
     Ok(driven)
 }
@@ -218,6 +232,7 @@ fn ping(stop: &AtomicBool) -> Result<Times, Error> {
 struct Load {
     pictures_sent: Arc<AtomicU64>,
     pictures_whole: Arc<AtomicU64>,
+    pictures_refused: Arc<AtomicU64>,
     update_bytes: Arc<AtomicU64>,
     senders: Vec<tokio::task::JoinHandle<Result<(), Error>>>,
     /// Receivers, which end when dropped.
@@ -284,6 +299,7 @@ impl Load {
         let config = StreamConfig::new().with_reliability(Reliability::FireAndForget);
         let (car, from, to) = (car.clone(), from.to_owned(), to.node_id());
         let (stop, sent) = (stop.clone(), self.pictures_sent.clone());
+        let refused = self.pictures_refused.clone();
         self.senders.push(tokio::spawn(async move {
             let from = car.node_of(&from);
             let mesh = &from.mesh;
@@ -297,7 +313,8 @@ impl Load {
                 part[..8].copy_from_slice(&picture.to_le_bytes());
                 let part = Bytes::from(part);
                 // A camera does not wait: what does not fit is lost.
-                let _ = mesh.send_on_stream(&open, &vec![part; parts]).await;
+                let took = mesh.send_on_stream(&open, &vec![part; parts]).await;
+                refused.fetch_add(u64::from(took.is_err()), Ordering::Relaxed);
                 sent.fetch_add(1, Ordering::Relaxed);
             }
             mesh.close_stream_handle(&open)?;

@@ -21,7 +21,10 @@
 //! `docs/internal/plans/VEHICLE_TESTBED_PLAN.md`.
 
 mod arbiter;
+mod bridge;
 mod car;
+mod faults;
+mod fleet;
 mod loads;
 mod runs;
 mod scenarios;
@@ -38,8 +41,15 @@ fn option(name: &str) -> Option<String> {
     args.nth(1)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Error> {
+fn main() -> Result<(), Error> {
+    if fleet::be_a_node(&runs::PROFILES)? {
+        return Ok(());
+    }
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(run())
+}
+
+async fn run() -> Result<(), Error> {
     let car = option("--car").unwrap_or_else(|| runs::G90.name.into());
     let mut profiles = runs::PROFILES.into_iter();
     let profile = (profiles.find(|p| p.name == car)).ok_or_else(|| format!("no car {car}"))?;
@@ -74,6 +84,34 @@ async fn main() -> Result<(), Error> {
         .filter(|_| std::env::args().any(|arg| arg == "--skew"))
         .map(|(node, n)| (node.clone(), (car::noise(n) * 100.0) as i64 - 50))
         .collect();
+    if let Some(name) = option("--fault") {
+        drop(topology);
+        let settings = fleet::Settings {
+            seed,
+            skew_ms: skew,
+            ..fleet::Settings::default()
+        };
+        let (fleet, woke) = fleet::Fleet::start(profile, &layout, settings).await?;
+        println!(
+            "start, a process for each node\n  up in {:.0?}, connected and in their subnets in \
+             {:.0?}, serving in {:.0?}, every service found in {:.0?}",
+            woke.up, woke.connected, woke.serving, woke.found
+        );
+        let mut wrong = 0;
+        let chosen = match &*name {
+            "all" => faults::ALL.to_vec(),
+            one => vec![one],
+        };
+        for known in chosen {
+            let report = faults::run(known, &fleet, profile).await?;
+            wrong += report.wrong.len();
+            println!("{known}\n{report}");
+        }
+        return match wrong {
+            0 => Ok(()),
+            wrong => Err(format!("{wrong} wrong").into()),
+        };
+    }
     let car = Car::start(topology, profile.policy, seed, &skew).await?;
     let grants: usize = car
         .names()

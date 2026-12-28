@@ -1,7 +1,8 @@
 //! A car on the network: its nodes, the services on them, the endpoints they
 //! bridge, and a grant for each service a node may call.
 //!
-//! Everything runs in one process over loopback UDP.
+//! Over loopback UDP, in one process, or with a process for each node: then each
+//! runs a [`Car`] of which it turns only its own node on (see `fleet.rs`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use net::adapter::net::behavior::org_call::{OrgCallProof, ORG_ADMISSION_HEADER};
-use net::adapter::net::identity::EntityKeypair;
+use net::adapter::net::identity::{EntityId, EntityKeypair};
 use net::adapter::net::subnet::{
     admission::unix_now_secs, SubnetCredentialSet, SubnetGrant, SubnetRights,
 };
@@ -25,7 +26,7 @@ use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_rpc::{CallOptions, ServeHandle};
 use net_sdk::org::types::{
     CapabilityAuthorityId, DispatcherScope, NodeAuthority, OrgDispatcherGrant,
-    OrgGrantRevocationBundle, OrgKeypair, OrgMembershipCert, OrgProofIntent,
+    OrgGrantRevocationBundle, OrgId, OrgKeypair, OrgMembershipCert, OrgProofIntent,
     OwnerAudienceCredential, RevocationMaterial, RevokedGrant, MAX_ORG_GRANT_TTL_SECS,
 };
 use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgSdkError};
@@ -54,13 +55,15 @@ pub const TWIN_OF: &str = "brake.state";
 /// What a node takes for the time. All nodes really share one clock.
 #[derive(Clone, Copy)]
 pub struct Clock {
-    start: Instant,
-    skew_ns: i64,
+    pub start: Instant,
+    /// The time at `start`: nothing, but for a process that started later.
+    pub start_ns: u64,
+    pub skew_ns: i64,
 }
 
 impl Clock {
     pub fn true_ns(&self) -> u64 {
-        self.start.elapsed().as_nanos() as u64
+        self.start_ns + self.start.elapsed().as_nanos() as u64
     }
 
     pub fn claimed_ns(&self) -> i64 {
@@ -127,6 +130,8 @@ struct Bridged {
     arbiters: HashMap<String, Mutex<Arbiter>>,
     /// How often each service's handler ran.
     handled: HashMap<String, AtomicU64>,
+    /// How long each handler takes.
+    takes_ms: AtomicU64,
     tape: Arc<Mutex<Tape>>,
 }
 
@@ -190,6 +195,32 @@ pub struct Part {
     address: Mutex<Option<String>>,
 }
 
+/// [`Part`], with all that its node has to know of the car.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    identity: [u8; 32],
+    skew_ns: i64,
+    membership: Vec<u8>,
+    grants: BTreeMap<String, Vec<u8>>,
+    broad: Vec<u8>,
+    attachment: Vec<u8>,
+    seed: u64,
+    psk: [u8; 32],
+    org: [u8; 32],
+    subnets: [u8; 32],
+    members: BTreeMap<String, [u8; 32]>,
+}
+
+const SAVED: &str = "part.json";
+
+/// What another node needs to call a node up.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Contact {
+    pub address: String,
+    pub key: [u8; 32],
+    pub id: u64,
+}
+
 /// A node that is on.
 pub struct Node {
     pub name: String,
@@ -234,15 +265,22 @@ pub struct Car {
     pub topology: Topology,
     pub started: Started,
     parts: BTreeMap<String, Part>,
+    /// Who each node is, also those that another process runs.
+    members: BTreeMap<String, EntityId>,
     on: RwLock<BTreeMap<String, Arc<Node>>>,
     policy: Policy,
     seed: u64,
+    /// Net's heartbeat, and the silence of which three are a failure. Net's own
+    /// are 5 s and 30 s.
+    pub timing_ms: Option<(u64, u64)>,
     psk: [u8; 32],
-    org: OrgKeypair,
+    org: OrgId,
+    /// Not on a node: only who made the car can take rights back.
+    org_key: Option<OrgKeypair>,
     /// Signs who is in which subnet of this car.
-    subnets: EntityKeypair,
+    subnets: EntityId,
     tape: Arc<Mutex<Tape>>,
-    _disk: tempfile::TempDir,
+    _disk: Option<tempfile::TempDir>,
 }
 
 /// How a call ended, as far as the rights in the car are concerned.
@@ -263,15 +301,24 @@ impl Car {
         seed: u64,
         skew_ms: &BTreeMap<String, i64>,
     ) -> Result<Self, Error> {
-        let policy: Policy = serde_json::from_str(policy_file)?;
-        if let Some(unknown) = policy.keys().find(|s| !topology.services.contains_key(*s)) {
-            return Err(format!("the policy has a rule for {unknown}, which is not there").into());
-        }
-        let tape = Arc::new(Mutex::new(Tape {
-            seed,
-            policy: fingerprint(policy_file),
-            lines: Vec::new(),
-        }));
+        let mut car = Self::provision(topology, policy_file, seed, skew_ms).await?;
+        let provisioned = car.started.provisioned;
+        let all: Vec<_> = car.parts.keys().cloned().collect();
+        car.started = Started {
+            provisioned,
+            ..car.wake(&all).await?
+        };
+        Ok(car)
+    }
+
+    /// Give every node its keys and rights, and turn none on.
+    pub async fn provision(
+        topology: Topology,
+        policy_file: &str,
+        seed: u64,
+        skew_ms: &BTreeMap<String, i64>,
+    ) -> Result<Self, Error> {
+        let (policy, tape) = rules(&topology, policy_file, seed)?;
         let (org, disk, psk) = (OrgKeypair::generate(), tempfile::tempdir()?, rand::random());
         let audience = Arc::new(OwnerAudienceCredential::generate(org.org_id()));
         let subnets = EntityKeypair::generate();
@@ -313,6 +360,7 @@ impl Car {
                 identity,
                 clock: Clock {
                     start,
+                    start_ns: 0,
                     skew_ns: skew_ms.get(name).copied().unwrap_or(0) * 1_000_000,
                 },
                 membership,
@@ -325,26 +373,108 @@ impl Car {
             };
             parts.insert(name.clone(), part);
         }
-        let mut car = Self {
+        let members = (parts.iter())
+            .map(|(name, part)| (name.clone(), part.identity.entity_id().clone()))
+            .collect();
+        Ok(Self {
             topology,
-            started: Started::default(),
+            started: Started {
+                provisioned: start.elapsed(),
+                ..Started::default()
+            },
             parts,
+            members,
             on: RwLock::default(),
             policy,
             seed,
+            timing_ms: None,
             psk,
-            org,
-            subnets,
+            org: org.org_id(),
+            org_key: Some(org),
+            subnets: subnets.entity_id().clone(),
             tape,
-            _disk: disk,
+            _disk: Some(disk),
+        })
+    }
+
+    /// Write down what the process of node `name` needs, and return where. It
+    /// has the node's secrets, and is gone with the car.
+    pub fn save(&self, name: &str) -> Result<PathBuf, Error> {
+        let part = &self.parts[name];
+        let bytes = |grant: &OrgDispatcherGrant| grant.to_bytes();
+        let saved = Saved {
+            identity: part.identity.to_bytes(),
+            skew_ns: part.clock.skew_ns,
+            membership: part.membership.to_bytes(),
+            grants: (part.grants.iter())
+                .map(|(service, grant)| (service.clone(), bytes(grant)))
+                .collect(),
+            broad: bytes(&part.broad),
+            attachment: part.attachment.clone(),
+            seed: self.seed,
+            psk: self.psk,
+            org: *self.org.as_bytes(),
+            subnets: *self.subnets.as_bytes(),
+            members: (self.members.iter())
+                .map(|(name, member)| (name.clone(), *member.as_bytes()))
+                .collect(),
         };
-        let provisioned = start.elapsed();
-        let all: Vec<_> = car.parts.keys().cloned().collect();
-        car.started = Started {
-            provisioned,
-            ..car.wake(&all).await?
+        std::fs::write(part.directory.join(SAVED), serde_json::to_vec(&saved)?)?;
+        Ok(part.directory.clone())
+    }
+
+    /// The car as the process of node `name` has it, from [`Self::save`]. The
+    /// time is `now_ns` now.
+    pub fn open(
+        directory: PathBuf,
+        name: &str,
+        topology: Topology,
+        policy_file: &str,
+        now_ns: u64,
+    ) -> Result<Self, Error> {
+        let saved: Saved = serde_json::from_slice(&std::fs::read(directory.join(SAVED))?)?;
+        let (policy, tape) = rules(&topology, policy_file, saved.seed)?;
+        let grant = |bytes: &Vec<u8>| OrgDispatcherGrant::from_bytes(bytes);
+        let part = Part {
+            identity: Identity::from_seed(saved.identity),
+            clock: Clock {
+                start: Instant::now(),
+                start_ns: now_ns,
+                skew_ns: saved.skew_ns,
+            },
+            membership: OrgMembershipCert::from_bytes(&saved.membership)?,
+            grants: (saved.grants.iter())
+                .map(|(service, bytes)| Ok((service.clone(), grant(bytes)?)))
+                .collect::<Result<_, Error>>()?,
+            broad: grant(&saved.broad)?,
+            attachment: saved.attachment,
+            directory,
+            level: AtomicU32::new(1),
+            address: Mutex::new(None),
         };
-        Ok(car)
+        Ok(Self {
+            topology,
+            started: Started::default(),
+            parts: [(name.to_owned(), part)].into(),
+            members: (saved.members.into_iter())
+                .map(|(name, member)| (name, EntityId::from_bytes(member)))
+                .collect(),
+            on: RwLock::default(),
+            policy,
+            seed: saved.seed,
+            timing_ms: None,
+            psk: saved.psk,
+            org: OrgId::from_bytes(saved.org),
+            org_key: None,
+            subnets: EntityId::from_bytes(saved.subnets),
+            tape,
+            _disk: None,
+        })
+    }
+
+    /// Start this node at `address`, not where it was the last time.
+    pub fn place(&self, name: &str, address: String) {
+        *self.parts[name].address.lock() = Some(address);
     }
 
     /// Turn these nodes on, and wait until they and the ones that are on
@@ -368,15 +498,9 @@ impl Car {
         let connected = start.elapsed();
         self.attach(&pairs).await?;
         let attached = start.elapsed();
-        let mut ready = Vec::new();
-        for mut node in woken {
-            self.serve(&mut node)?;
-            self.run_buses(&mut node);
-            ready.push(Arc::new(node));
-        }
-        for node in &ready {
-            self.on.write().insert(node.name.clone(), node.clone());
-        }
+        let ready = (woken.into_iter())
+            .map(|node| self.put_on(node))
+            .collect::<Result<Vec<_>, _>>()?;
         let served = start.elapsed();
         self.announce(&ready).await?;
         Ok(Started {
@@ -409,18 +533,22 @@ impl Car {
         Ok(node.mesh.node().shutdown().await?)
     }
 
-    async fn boot(&self, name: &str) -> Result<Node, Error> {
+    pub async fn boot(&self, name: &str) -> Result<Node, Error> {
         let part = &self.parts[name];
         let at = part.address.lock().clone();
         let at = at.unwrap_or_else(|| "127.0.0.1:0".into());
         let mut boots = FileIncarnation::new(part.directory.join("boots"));
-        let mesh = MeshBuilder::new(&at, &self.psk)?
+        let mut mesh = MeshBuilder::new(&at, &self.psk)?;
+        if let Some((heartbeat, timeout)) = self.timing_ms {
+            mesh = mesh.heartbeat_ms(heartbeat).session_timeout_ms(timeout);
+        }
+        let mesh = mesh
             .sensing_incarnation(next_incarnation(&mut boots)?)
             .identity(part.identity.clone())
             .subnet(SubnetId::new(self.topology.subnet_of(name)))
             .subnet_authority(SubnetAuthorityConfig {
-                authority: self.subnets.entity_id().clone(),
-                roots: vec![self.subnets.entity_id().clone()],
+                authority: self.subnets.clone(),
+                roots: vec![self.subnets.clone()],
                 maximum_grant_lifetime_secs: DAY,
             })
             .build()
@@ -460,6 +588,7 @@ impl Car {
             handled: (hosted.iter())
                 .map(|s| (s.name.clone(), AtomicU64::new(0)))
                 .collect(),
+            takes_ms: AtomicU64::new(0),
             arbiters: ruled
                 .map(|(s, rule)| (s.name.clone(), Mutex::new(Arbiter::new(rule.clone()))))
                 .collect(),
@@ -482,7 +611,7 @@ impl Car {
 
     fn subnet(&self, node: &str) -> SubnetRef {
         SubnetRef {
-            authority: self.subnets.entity_id().clone(),
+            authority: self.subnets.clone(),
             path: TopologySubnetId::new(self.topology.subnet_of(node)),
         }
     }
@@ -503,8 +632,8 @@ impl Car {
 
     fn serve(&self, node: &mut Node) -> Result<(), Error> {
         let units_at: Arc<HashMap<u64, Vec<String>>> = Arc::new(
-            (self.parts.iter())
-                .map(|(name, part)| (part.node_id(), self.topology.nodes[name].units.clone()))
+            (self.members.iter())
+                .map(|(name, member)| (member.node_id(), self.topology.nodes[name].units.clone()))
                 .collect(),
         );
         let callers_from: HashMap<_, _> = hosted(&self.topology, &node.name)
@@ -540,7 +669,13 @@ impl Car {
                 } else {
                     Err(format!("{} is not on that node", ask.unit))
                 };
-                async move { answer }
+                let takes = bridged.takes_ms.load(Ordering::Relaxed);
+                async move {
+                    if takes > 0 {
+                        tokio::time::sleep(Duration::from_millis(takes)).await;
+                    }
+                    answer
+                }
             };
             if service.name == TWIN_OF {
                 let same = handler.clone();
@@ -619,31 +754,40 @@ impl Car {
         for node in woken {
             node.mesh.announce_capabilities(Default::default()).await?;
         }
-        let until = Instant::now() + DISCOVER_WITHIN;
         let on: Vec<_> = self.on.read().values().cloned().collect();
-        let new = |name: &str| woken.iter().any(|node| node.name == name);
-        let is_on = |name: &str| on.iter().any(|node| node.name == name);
-        let wanted = on.iter().flat_map(|node| {
-            (node.clients.iter())
-                .map(move |(service, client)| (node, service, client))
-                .filter(|(node, service, _)| {
-                    let host = &self.topology.services[*service].host;
-                    is_on(host) && (new(host) || new(&node.name))
-                })
-        });
-        futures::stream::iter(wanted)
-            .map(|(node, service, client)| async move {
-                while !matches!(client.prepare(service).await, Ok(1)) {
-                    if Instant::now() > until {
-                        return Err(format!("{} did not find {service}", node.name).into());
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                Ok::<_, Error>(())
-            })
+        let (is_new, all): (Vec<_>, Vec<_>) = (
+            woken.iter().map(|node| node.name.clone()).collect(),
+            on.iter().map(|node| node.name.clone()).collect(),
+        );
+        futures::future::try_join_all(on.iter().map(|node| {
+            let new = is_new.contains(&node.name);
+            self.find(node, if new { &all } else { &is_new })
+        }))
+        .await?;
+        Ok(())
+    }
+
+    /// Wait until `node` found every service it may call on the nodes `at`.
+    pub async fn find(&self, node: &Node, at: &[String]) -> Result<(), Error> {
+        let until = Instant::now() + DISCOVER_WITHIN;
+        let there = |service: &str| at.contains(&self.topology.services[service].host);
+        let wanted = node.clients.iter().filter(|(service, _)| there(service));
+        let all: Vec<_> = wanted
+            .map(|(service, client)| find_one(&node.name, service, client, until))
+            .collect();
+        futures::stream::iter(all)
             .buffer_unordered(AT_ONCE)
             .try_collect()
             .await
+    }
+
+    /// Serve what is on `node`, and count it among the nodes that are on.
+    pub fn put_on(&self, mut node: Node) -> Result<Arc<Node>, Error> {
+        self.serve(&mut node)?;
+        self.run_buses(&mut node);
+        let node = Arc::new(node);
+        self.on.write().insert(node.name.clone(), node.clone());
+        Ok(node)
     }
 
     /// Panics if it is off: whoever turned it off knows.
@@ -677,8 +821,19 @@ impl Car {
 
     /// Take back what lets `unit` call `service`, at every node that is on.
     pub async fn revoke(&self, unit: &str, service: &str) -> Result<(), Error> {
+        self.apply(&self.revocation(unit, service)?).await
+    }
+
+    /// What tells a node that `unit` may no longer call `service`.
+    pub fn revocation(&self, unit: &str, service: &str) -> Result<Vec<u8>, Error> {
+        let key = (self.org_key.as_ref()).ok_or("a node cannot take rights back")?;
         let grant = RevokedGrant::dispatcher(&self.part_of(unit).grants[service]);
-        let bundle = OrgGrantRevocationBundle::try_issue(&self.org, [grant])?;
+        Ok(OrgGrantRevocationBundle::try_issue(key, [grant])?.to_bytes())
+    }
+
+    /// Take in a [`Self::revocation`] at every node that is on.
+    pub async fn apply(&self, revocation: &[u8]) -> Result<(), Error> {
+        let bundle = OrgGrantRevocationBundle::from_bytes(revocation)?;
         let material = RevocationMaterial::grants(&bundle);
         let on: Vec<_> = self.on.read().values().cloned().collect();
         tokio::task::spawn_blocking(move || {
@@ -690,6 +845,11 @@ impl Car {
         })
         .await??;
         Ok(())
+    }
+
+    /// The network's name for a node.
+    pub fn id_of(&self, node: &str) -> u64 {
+        self.members[node].node_id()
     }
 
     pub fn part_of(&self, unit: &str) -> &Part {
@@ -794,9 +954,9 @@ impl Car {
                 membership: self.part_of(unit).membership.clone(),
                 dispatcher: grant.clone(),
                 capability_grant: None,
-                acting_org: self.org.org_id(),
-                provider_owner_org: self.org.org_id(),
-                provider: self.provider(service).identity.entity_id().clone(),
+                acting_org: self.org,
+                provider_owner_org: self.org,
+                provider: self.provider(service).clone(),
                 capability: capability(service),
                 proof_ttl_secs: PROOF_TTL_SECS,
             }),
@@ -814,9 +974,9 @@ impl Car {
             part.membership.clone(),
             part.grants[service].clone(),
             None,
-            self.org.org_id(),
-            self.org.org_id(),
-            self.provider(service).identity.entity_id().clone(),
+            self.org,
+            self.org,
+            self.provider(service).clone(),
             1,
             capability(service),
             expires * 1_000_000_000,
@@ -857,8 +1017,8 @@ impl Car {
         }
     }
 
-    fn provider(&self, service: &str) -> &Part {
-        &self.parts[&self.topology.services[service].host]
+    fn provider(&self, service: &str) -> &EntityId {
+        &self.members[&self.topology.services[service].host]
     }
 
     pub fn broad_grant(&self, unit: &str) -> &OrgDispatcherGrant {
@@ -870,22 +1030,69 @@ impl Car {
     }
 }
 
-impl Part {
-    pub fn node_id(&self) -> u64 {
-        self.identity.entity_id().node_id()
+impl Node {
+    pub fn contact(&self) -> Contact {
+        Contact {
+            address: self.mesh.local_addr().to_string(),
+            key: *self.mesh.public_key(),
+            id: self.mesh.node_id(),
+        }
     }
+
+    pub async fn dial(&self, to: &Contact) -> Result<(), Error> {
+        Ok((self.mesh.connect_via(&to.address, &to.key, to.id)).await?)
+    }
+
+    pub async fn prove_identity_to(&self, id: u64) -> Result<(), Error> {
+        Ok(self.mesh.node().prove_identity_to(id).await?)
+    }
+
+    /// From now on, every handler takes this long.
+    pub fn slow_down(&self, ms: u64) {
+        self.bridged.takes_ms.store(ms, Ordering::Relaxed);
+    }
+}
+
+/// The arbiters' rules, and an empty tape for them.
+fn rules(
+    topology: &Topology,
+    policy_file: &str,
+    seed: u64,
+) -> Result<(Policy, Arc<Mutex<Tape>>), Error> {
+    let policy: Policy = serde_json::from_str(policy_file)?;
+    if let Some(unknown) = policy.keys().find(|s| !topology.services.contains_key(*s)) {
+        return Err(format!("the policy has a rule for {unknown}, which is not there").into());
+    }
+    let tape = Tape {
+        seed,
+        policy: fingerprint(policy_file),
+        lines: Vec::new(),
+    };
+    Ok((policy, Arc::new(Mutex::new(tape))))
+}
+
+async fn find_one(
+    node: &str,
+    service: &str,
+    client: &OrgClient,
+    until: Instant,
+) -> Result<(), Error> {
+    while !matches!(client.prepare(service).await, Ok(1)) {
+        if Instant::now() > until {
+            return Err(format!("{node} did not find {service}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
 }
 
 /// A session for each of these pairs.
 async fn connect(pairs: &[(&Node, &Node)]) -> Result<(), Error> {
-    futures::stream::iter(pairs.iter().map(|(a, b)| (&a.mesh, &b.mesh)))
+    futures::stream::iter(pairs)
         .map(|(from, to)| async move {
-            let address = to.local_addr().to_string();
-            from.connect_via(&address, to.public_key(), to.node_id())
-                .await?;
-            from.node().prove_identity_to(to.node_id()).await?;
-            to.node().prove_identity_to(from.node_id()).await?;
-            Ok::<_, Error>(())
+            from.dial(&to.contact()).await?;
+            from.prove_identity_to(to.mesh.node_id()).await?;
+            to.prove_identity_to(from.mesh.node_id()).await
         })
         .buffer_unordered(AT_ONCE)
         .try_collect()

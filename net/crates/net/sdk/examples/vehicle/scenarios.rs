@@ -37,11 +37,11 @@ pub struct Report {
 }
 
 impl Report {
-    fn saw(&mut self, line: impl Into<String>) {
+    pub fn saw(&mut self, line: impl Into<String>) {
         self.seen.push(line.into());
     }
 
-    fn expect(&mut self, holds: bool, line: impl Into<String>) {
+    pub fn expect(&mut self, holds: bool, line: impl Into<String>) {
         if !holds {
             self.wrong.push(line.into());
         }
@@ -49,7 +49,7 @@ impl Report {
 }
 
 impl Report {
-    fn within(&mut self, took: Duration, limit: Duration, what: &str) {
+    pub fn within(&mut self, took: Duration, limit: Duration, what: &str) {
         if took > limit {
             (self.late).push(format!("{what}: {took:.0?}, should be within {limit:.0?}"));
         }
@@ -202,21 +202,24 @@ fn ms(ns: u64) -> f64 {
 
 /// `unit` looks at something and asks for the brakes because of it, every 20 ms
 /// until it is aborted.
-fn brake_for(
+pub fn brake_for(
     car: &Arc<Car>,
-    (unit, look): (&'static str, &'static str),
+    (unit, look): (&str, &str),
     setpoint: f64,
 ) -> tokio::task::JoinHandle<()> {
-    let car = car.clone();
+    let (car, unit, look) = (car.clone(), unit.to_owned(), look.to_owned());
     tokio::spawn(async move {
         let mut due = every(20);
         loop {
             due.tick().await;
-            let Ok(seen) = car.call_within(PATIENCE, unit, look, 0.0, Vec::new()).await else {
+            let Ok(seen) = car
+                .call_within(PATIENCE, &unit, &look, 0.0, Vec::new())
+                .await
+            else {
                 continue;
             };
             let inputs = vec![seen.input()];
-            let ask = car.call_within(PATIENCE, unit, "brake.decelerate", setpoint, inputs);
+            let ask = car.call_within(PATIENCE, &unit, "brake.decelerate", setpoint, inputs);
             let _ = ask.await;
         }
     })

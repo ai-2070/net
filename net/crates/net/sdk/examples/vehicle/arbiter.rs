@@ -21,6 +21,20 @@ pub struct Rule {
     /// How often the actuator takes a setpoint.
     pub cycle_ms: u64,
     pub otherwise: Otherwise,
+    /// What the others do when the actuator's own controller is gone.
+    #[serde(default)]
+    pub if_lost: Option<IfLost>,
+}
+
+/// Nobody can ask for the actuator any more.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IfLost {
+    /// The unit that says so.
+    pub noticed_by: String,
+    /// After this long without an answer.
+    pub after_ms: u64,
+    pub mode: String,
 }
 
 /// What happens when nobody asks.
