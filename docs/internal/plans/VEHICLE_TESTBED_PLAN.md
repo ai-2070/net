@@ -2,8 +2,11 @@
 
 ## Status
 
-**In progress** (2026-12-28, revision 4). No target release. Slice 1 is built and waits
-for review; see "What slice 1 found".
+**In progress** (2026-12-28, revision 5). No target release. Slice 1 is reviewed.
+Slice 2 is built and waits for review; see "What slice 2 found".
+
+Revision 5, same day: slice 2's results. A service can name the subnets it takes
+calls from, both layouts run, and announcements take the direct path.
 
 Revision 4, same day, after approval: protocol fixes and performance work are now
 part of this plan. See "Protocol and performance".
@@ -28,7 +31,9 @@ The two profiles are the Mercedes-Benz W214 (E-Class) and the BMW G90 (M5).
 
 ## The gap
 
-Read at `c5abfec4c`. Paths are under `net/crates/net/`. Nothing here was run.
+Read at `c5abfec4c`, before any slice. Paths are under `net/crates/net/`. Nothing
+here was run. Slice 2 closed the first point for unary services inside an
+organization.
 
 - **Subnets do not limit who can make an nRPC call.** Nothing in
   `src/adapter/net/mesh_rpc.rs` reads a caller's subnet admission. Its hot-path
@@ -268,13 +273,12 @@ assumed too.
 
 ### Questions to answer
 
-- **Can subnets separate services that share one computer?** Probably not: a node
-  has one active attachment at a verifier. Slice 2 compares one shared node with
-  one node per partition.
+- **Can subnets separate services that share one computer?** Answered in slice 2: no.
+  A node per partition does.
 - **Does it matter which layout the car has?** With four computers, most calls stay
   inside one node and a single failure takes out a whole domain. With specialized
-  units it is the other way round. The two layouts are compared on the same
-  scenarios.
+  units it is the other way round. Slice 2 compares who can call whom; the
+  scenarios compare the rest.
 - Do capability grants stay manageable at 150 services, and does a missing option
   fail cleanly?
 - Does control traffic hold its latency under camera, app and update load?
@@ -294,9 +298,9 @@ assumed too.
 - **Performance is improved throughout, not at the end.** Each slice leaves a
   benchmark behind. A change is kept when that benchmark shows a gain larger than
   the spread between repeated runs.
-- **Known candidates:** a provider's check of the caller's subnet (slice 2), route-hop
-  envelopes made by senders (slice 5), the contract version of protected services
-  (scenario 7), and a priority for control calls (slice 3).
+- **Known candidates:** route-hop envelopes made by senders (slice 5), the contract
+  version of protected services (scenario 7), a priority for control calls (slice 3),
+  and attaching to a subnet again after a reconnect (slice 4).
 
 ### What slice 1 found
 
@@ -345,6 +349,55 @@ until each caller got its own task.
 What is left of a protected call's extra cost is mostly one signature by the caller
 and its check by the provider. Removing those would change what a call proves, which
 that plan rules out, so it needs a decision and not a patch.
+
+### What slice 2 found
+
+A service can now name the subnets it takes calls from (`serve_org_from`,
+`e9485dd60`). The provider goes by the subnet that the caller has proven to it, not
+by what the caller says. There is no wire change. It covers unary calls.
+
+Every service in both cars uses it, in five layouts:
+
+| | Nodes | As declared | Refused | Let through by a shared computer |
+|---|---|---|---|---|
+| G90, specialized units | 10 | 316 | 1,621 | 115 |
+| G90, central computers | 10 | 363 | 1,355 | 255 |
+| G90, central, one node per partition | 16 | 386 | 1,752 | 0 |
+| W214, specialized units | 12 | 352 | 2,114 | 134 |
+| W214, cockpit partitioned | 14 | 352 | 2,274 | 0 |
+
+No answer differed from the topology. The layouts differ in how many calls cross
+between nodes, and so in how many are counted.
+
+- **Closed: the broad grant.** A grant for everything opens nothing from outside a
+  service's subnets. In slice 1 it opened all of them.
+- **A subnet cannot divide one computer.** Its units share an identity and an
+  attachment. Central computers make that worse: 255 such calls and not 115. One
+  node per partition closes it, in the W214's cockpit with two more nodes.
+- **A shared computer needs a subnet of its own.** Attached where its units' subnets
+  meet, it cannot be told apart from what lies in between, and at the root it would
+  let everybody in. The topology check refuses that.
+- **The check costs nothing measurable**: medians are the same with and without it.
+  Attaching all nodes takes 3 to 10 ms.
+- **After a reconnect a node is refused until it attaches again**, and nothing does
+  that for it. This is a candidate for slice 4.
+- **Fixed: relayed announcements slowed discovery down.** Every node relayed every
+  announcement to all its peers, so their number grew with the cube of the node
+  count. Now each node tells its peers whom it reaches directly (`0x0C07`), and a
+  relay leaves out those with a direct link to the origin (`427dd21d2`). Relaying
+  stays on everywhere, and two relays always send. This resolves most of issue 121
+  in the failure-mode audit.
+
+| M1 Max, loopback | Services found | Packets, start and one round of calls |
+|---|---|---|
+| 16 nodes, before | about 220 ms | about 100,000 |
+| 16 nodes, after | 14 to 20 ms | about 47,000 |
+| 16 nodes, no relaying (experiment) | 15 to 19 ms | about 35,000 |
+| 10 nodes, before | about 15 ms | about 40,000 |
+| 10 nodes, after | 12 to 22 ms | about 29,000 |
+
+**Not covered:** nodes with more than 128 direct links get every copy. An older
+version should ignore `0x0C07`, which has not been run; scenario 7 will.
 
 ### Alternatives considered
 

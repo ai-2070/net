@@ -321,6 +321,10 @@ event-bus guide uses it as its main example (†). `MeshNode` does not use it.
   direct copy must still be processed: it is what pins the peer's identity.
 - **Disproof:** a decode under 1 µs, or no deployment above a few hundred direct
   peers.
+- **Since `427dd21d2` (2026-12-28):** a relay leaves out peers with a direct link to
+  the origin, apart from two relays, which makes the sends linear in the peers and
+  not quadratic. It already hurt at 16 nodes: a start took 220 ms and not 17. Open:
+  nodes with more than 128 direct peers, and batching per peer.
 
 ### 122. Failure floods
 
@@ -988,7 +992,7 @@ the table above had something left over from the first round.
 | 116, 117 | fix(nrpc): end streaming calls whose other side is gone | A provider keeps a vanished caller's public stream for three session timeouts, 90 s by default |
 | 119 | perf(replication): check a replica candidacy without copying the capability set |  |
 | 120 | fix(mesh): stop a sender by its window when the application queue fills | A sender with no credit window can still meet the refusal at the hard limit |
-| 121 | perf(mesh): drop a repeated announcement before decoding it, and forward it once | Not batched per peer |
+| 121 | perf(mesh): drop a repeated announcement before decoding it, and forward it once | Not batched per peer. Since then, peers with a direct link to the origin are left out (`427dd21d2`), up to 128 links |
 | 122 | perf(mesh): tell each live peer once about peers that fail together | A node passing on withdrawals it received still sends one per destination |
 | 123 | fix(wire): keep a margin on the retransmit timeout of a steady path |  |
 | 124 | fix(wire): do not cut the window for a packet that was only overtaken | The resend still goes at once, so an overtaken packet costs one duplicate |

@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use net::adapter::net::behavior::capability::CapabilitySet;
 use net::adapter::net::identity::EntityKeypair;
 use net::adapter::net::subnet::{
     admission::unix_now_secs, SubnetCredentialSet, SubnetGrant, SubnetRights, SubnetSubjectFloor,
 };
+use net::adapter::net::{SubnetId, SubnetPolicy, SubnetRule};
 use net_sdk::identity::Identity;
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_rpc::{ServeError, ServeHandle};
@@ -56,6 +58,14 @@ impl Org {
     }
 
     async fn member(&self, seed: u8) -> Member {
+        self.member_with(seed, |builder| builder).await
+    }
+
+    async fn member_with(
+        &self,
+        seed: u8,
+        configure: impl FnOnce(MeshBuilder) -> MeshBuilder,
+    ) -> Member {
         let identity = Identity::from_seed([seed; 32]);
         let entity = identity.entity_id().clone();
         let cert = OrgMembershipCert::try_issue(&self.keys, entity.clone(), 1, HOUR);
@@ -79,7 +89,11 @@ impl Org {
                 maximum_grant_lifetime_secs: HOUR,
             });
         }
-        let mesh = builder.identity(identity).build().await.expect("a node");
+        let mesh = configure(builder)
+            .identity(identity)
+            .build()
+            .await
+            .expect("a node");
         let authority = Arc::new(authority.expect("adopted"));
         mesh.node()
             .install_node_authority(authority)
@@ -209,6 +223,38 @@ async fn only_a_caller_attached_inside_is_answered() {
         "the car is not inside its chassis"
     );
     assert_eq!(ran.load(Ordering::Relaxed), 1, "a refused call never ran");
+}
+
+/// A node may say of itself that it is in the chassis, and the provider's
+/// topology believes it. That is for routing. Who may call goes by credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_that_only_says_it_is_inside_is_refused() {
+    let org = Org::new();
+    let provider = (org.member_with(1, |builder| {
+        let rule = SubnetRule::new("zone:", 0).map("chassis", CHASSIS[0]);
+        builder.subnet_policy(SubnetPolicy::new().add_rule(rule))
+    }))
+    .await
+    .mesh;
+    let (_served, ran) = serve(&provider, vec![org.at(CHASSIS)]);
+    let open = |_: OrgCaller, n: u32| async move { Ok(n + 1) };
+    let _open = (provider.serve_org("brake.status", OrgAccess::SameOrg, open)).expect("served");
+
+    let chassis = SubnetId::new(CHASSIS);
+    let liar = (org.member_with(2, |builder| builder.subnet(chassis))).await;
+    join(&liar, &provider).await;
+    let says = CapabilitySet::new().add_tag("zone:chassis");
+    (liar.mesh.announce_capabilities(says).await).expect("announced");
+    let (id, until) = (liar.mesh.node_id(), Instant::now() + WAIT);
+    while provider.node().peer_subnet(id) != Some(chassis) {
+        assert!(Instant::now() < until, "the provider was told");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(is_refused(&liar).await, "its word is not enough");
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
+    let answer = liar.client.call::<u32, u32>("brake.status", &1).await;
+    assert_eq!(answer.expect("a service without the condition"), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
