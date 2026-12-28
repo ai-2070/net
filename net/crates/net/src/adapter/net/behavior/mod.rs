@@ -92,6 +92,7 @@ pub mod org_sensing_demand;
 pub mod org_stream_lifecycle;
 #[cfg(test)]
 pub mod org_stream_registry;
+pub mod org_verified;
 pub mod placement;
 pub mod placement_registry;
 pub mod predicate;

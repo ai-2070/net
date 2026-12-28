@@ -16490,6 +16490,9 @@ pub struct MeshNode {
     /// budget, not one-per-service.
     #[cfg(feature = "cortex")]
     rpc_admission_replay: Arc<super::behavior::org_admission_replay::AdmissionReplayGuard>,
+    /// The org credentials whose signatures have verified on this node.
+    #[cfg(feature = "cortex")]
+    verified_credentials: super::behavior::org_verified::VerifiedCredentials,
     /// §6 — per-peer throttle on the signature work a FAILING caller can compel.
     #[cfg(feature = "cortex")]
     rpc_admission_rate_limit: Arc<super::behavior::org_admission_replay::AdmissionFailureLimiter>,
@@ -19057,6 +19060,8 @@ impl MeshNode {
                     admission_replay_config,
                 ),
             ),
+            #[cfg(feature = "cortex")]
+            verified_credentials: Default::default(),
             org_install: Arc::new(parking_lot::Mutex::new(())),
             org_install_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             owner_cert_emission_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -27967,6 +27972,14 @@ impl MeshNode {
         &self,
     ) -> Arc<super::behavior::org_admission_replay::AdmissionReplayGuard> {
         self.rpc_admission_replay.clone()
+    }
+
+    /// The org credentials whose signatures have verified on this node.
+    #[cfg(feature = "cortex")]
+    pub(crate) fn verified_credentials(
+        &self,
+    ) -> &super::behavior::org_verified::VerifiedCredentials {
+        &self.verified_credentials
     }
 
     /// §6 — the per-peer failed-admission throttle.

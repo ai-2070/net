@@ -652,6 +652,12 @@ impl OrgDispatcherGrant {
         buf
     }
 
+    /// Feed `hasher` everything [`Self::verify`] reads.
+    pub(crate) fn hash_signed(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&self.signing_input());
+        hasher.update(&self.signature);
+    }
+
     /// Verify structural validity and the signature: window shape,
     /// TTL ceiling (issue AND verify), then `verify_strict`
     /// against `org_id`. No wall-clock or floor checks — those are
@@ -1029,6 +1035,12 @@ impl OrgCapabilityGrant {
             .copy_from_slice(ORG_CAPABILITY_GRANT_SIG_DOMAIN);
         buf[ORG_CAPABILITY_GRANT_SIG_DOMAIN.len()..].copy_from_slice(&self.signed_payload());
         buf
+    }
+
+    /// Feed `hasher` everything [`Self::verify`] reads.
+    pub(crate) fn hash_signed(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&self.signing_input());
+        hasher.update(&self.signature);
     }
 
     /// Verify structural validity and the signature, in order:

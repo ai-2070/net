@@ -256,7 +256,12 @@ pub fn verify_provider_authority(
     // verification.
     authority
         .config
-        .self_verify_at(&provider, &floors, clock.wall_secs())
+        .self_verify_known_at(
+            &provider,
+            &floors,
+            clock.wall_secs(),
+            mesh.verified_credentials(),
+        )
         .map_err(|_| AdmissionDenied::ProviderAuthorityUnavailable)?;
     // A poison could have raced in after the check above; deny rather
     // than admit against a durability-uncertain store.
