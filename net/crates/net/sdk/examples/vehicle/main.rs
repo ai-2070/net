@@ -24,6 +24,7 @@ mod arbiter;
 mod car;
 mod loads;
 mod runs;
+mod scenarios;
 mod topology;
 
 use std::collections::BTreeMap;
@@ -69,16 +70,24 @@ async fn main() -> Result<(), Error> {
     println!("  evidence: {:?}", topology.evidence());
 
     let car = Car::start(topology, profile.policy, seed, &BTreeMap::new()).await?;
-    let grants: usize = car.nodes.values().map(|node| node.grants.len()).sum();
+    let grants: usize = car
+        .names()
+        .map(|name| car.topology.rights_of(name).count())
+        .sum();
     println!("  {grants} grants");
     let took = &car.started;
     println!(
-        "start\n  provisioned in {:.0?}, connected in {:.0?}, in their subnets in {:.0?}, \
+        "start\n  provisioned in {:.0?}, booted in {:.0?}, connected in {:.0?}, in their subnets in {:.0?}, \
          serving in {:.0?}, every service found in {:.0?}",
-        took.provisioned, took.connected, took.attached, took.served, took.found
+        took.provisioned, took.booted, took.connected, took.attached, took.served, took.found
     );
 
     let car = std::sync::Arc::new(car);
+    if let Some(node) = option("--reset") {
+        let off = std::time::Duration::from_millis(200);
+        println!("reset\n{}", scenarios::reset(&car, &node, off).await?.0);
+        return Ok(());
+    }
     if !std::env::args().any(|arg| arg == "--driving") {
         calls_and_race(&car, profile, seed, calls).await?;
     }

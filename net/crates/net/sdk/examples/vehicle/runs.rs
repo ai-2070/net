@@ -115,7 +115,7 @@ pub async fn matrix(car: &Car) -> Matrix {
             }
             let name = &service.name;
             let declared = car.topology.may_call(unit, service);
-            let grants = &car.node_of(unit).grants;
+            let grants = &car.part_of(unit).grants;
             // Without the right grant, present one for something else.
             let Some(grant) = grants.get(name).or_else(|| grants.values().next()) else {
                 found
@@ -208,7 +208,7 @@ pub async fn one_at_a_time(
 ) -> Result<[(&'static str, Times); 3], Error> {
     let (unit, _) = profile.race[2];
     let caller = car.node_of(unit);
-    let provider = car.node_of("brake").mesh.node_id();
+    let provider = car.part_of("brake").node_id();
     let ask = || Ask {
         unit: unit.into(),
         setpoint: 0.0,

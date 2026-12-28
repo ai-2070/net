@@ -4,18 +4,20 @@
 //! Everything runs in one process over loopback UDP.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use net::adapter::net::identity::EntityKeypair;
 use net::adapter::net::subnet::{
     admission::unix_now_secs, SubnetCredentialSet, SubnetGrant, SubnetRights,
 };
+use net::adapter::Adapter;
 use net_sdk::identity::Identity;
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_rpc::{CallOptions, ServeHandle};
@@ -24,6 +26,7 @@ use net_sdk::org::types::{
     OrgMembershipCert, OrgProofIntent, OwnerAudienceCredential, MAX_ORG_GRANT_TTL_SECS,
 };
 use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgSdkError};
+use net_sdk::sensing::{next_incarnation, FileIncarnation};
 use net_sdk::subnet::{SubnetAuthorityConfig, SubnetRef, TopologySubnetId};
 use net_sdk::subnets::SubnetId;
 
@@ -154,22 +157,33 @@ impl Bridged {
     }
 }
 
+/// What a node keeps while it is off: its keys, its rights, its address and the
+/// directory with its organization's state.
+pub struct Part {
+    identity: Identity,
+    clock: Clock,
+    membership: OrgMembershipCert,
+    /// One for each service it may call.
+    pub grants: BTreeMap<String, OrgDispatcherGrant>,
+    /// For every service there is. The car issues it to find out what a
+    /// careless operator would open.
+    broad: OrgDispatcherGrant,
+    /// Says which subnet the node is in.
+    attachment: Vec<u8>,
+    directory: PathBuf,
+    /// Where it was the last time it was on.
+    address: Mutex<Option<String>>,
+}
+
+/// A node that is on.
 pub struct Node {
     pub name: String,
     pub mesh: Mesh,
     pub clock: Clock,
-    membership: OrgMembershipCert,
-    /// One for each service it may call.
-    pub grants: BTreeMap<String, OrgDispatcherGrant>,
     clients: HashMap<String, OrgClient>,
-    /// For every service there is. The car issues it to find out what a
-    /// careless operator would open.
-    broad: OrgDispatcherGrant,
     pub broad_client: OrgClient,
-    /// Says which subnet the node is in.
-    attachment: Vec<u8>,
     bridged: Arc<Bridged>,
-    _served: Vec<ServeHandle>,
+    served: Vec<ServeHandle>,
     buses: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -184,8 +198,9 @@ impl Drop for Node {
 /// How long each part of starting the car took.
 #[derive(Debug, Default)]
 pub struct Started {
-    /// Keys, certificates and grants.
+    /// Every node's keys, certificates and grants, once per car.
     pub provisioned: Duration,
+    pub booted: Duration,
     pub connected: Duration,
     /// Every node to its subnet, at every other node.
     pub attached: Duration,
@@ -194,10 +209,20 @@ pub struct Started {
     pub found: Duration,
 }
 
+impl Started {
+    pub fn total(&self) -> Duration {
+        self.booted + self.connected + self.attached + self.served + self.found
+    }
+}
+
 pub struct Car {
     pub topology: Topology,
-    pub nodes: BTreeMap<String, Node>,
     pub started: Started,
+    parts: BTreeMap<String, Part>,
+    on: RwLock<BTreeMap<String, Arc<Node>>>,
+    policy: Policy,
+    seed: u64,
+    psk: [u8; 32],
     org: OrgKeypair,
     /// Signs who is in which subnet of this car.
     subnets: EntityKeypair,
@@ -236,7 +261,7 @@ impl Car {
         let audience = Arc::new(OwnerAudienceCredential::generate(org.org_id()));
         let subnets = EntityKeypair::generate();
         let start = Instant::now();
-        let mut nodes = BTreeMap::new();
+        let mut parts = BTreeMap::new();
         for name in topology.nodes.keys() {
             let identity = Identity::generate();
             let entity = identity.entity_id().clone();
@@ -251,11 +276,13 @@ impl Car {
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>, Error>>()?;
-            let (dir, cert) = (disk.path().join(name), membership.clone());
-            let (audience, member) = (audience.clone(), entity.clone());
-            let authority = tokio::task::spawn_blocking(move || {
+            let directory = disk.path().join(name);
+            let (dir, cert, member) = (directory.clone(), membership.clone(), entity.clone());
+            let audience = audience.clone();
+            tokio::task::spawn_blocking(move || {
                 NodeAuthority::adopt_with_audience(&dir, cert, &member, 0, None, &audience)
-            });
+            })
+            .await??;
             let attachment = SubnetGrant::try_issue(
                 &subnets,
                 subnets.entity_id().clone(),
@@ -267,113 +294,157 @@ impl Car {
                 unix_now_secs() - 60,
                 DAY,
             )?;
-            let mesh = MeshBuilder::new("127.0.0.1:0", &psk)?
-                .identity(identity)
-                .subnet(SubnetId::new(topology.subnet_of(name)))
-                .subnet_authority(SubnetAuthorityConfig {
-                    authority: subnets.entity_id().clone(),
-                    roots: vec![subnets.entity_id().clone()],
-                    maximum_grant_lifetime_secs: DAY,
-                })
-                .build()
-                .await?;
-            mesh.node()
-                .install_node_authority(Arc::new(authority.await??))?;
-            mesh.node().set_owner_cert_emission(true)?;
-            mesh.start()?;
-            let client = |grant: &OrgDispatcherGrant| {
-                let (cert, grant) = (membership.clone(), grant.clone());
-                let held = OrgCredentials::new(cert, grant, Vec::new(), Vec::new())?;
-                Ok::<_, Error>(mesh.org(held)?)
-            };
-            let broad = grant(DispatcherScope::Any)?;
-            let broad_client = client(&broad)?;
-            let clients = (grants.iter())
-                .map(|(service, grant)| Ok((service.clone(), client(grant)?)))
-                .collect::<Result<_, Error>>()?;
-            let clock = Clock {
-                start,
-                skew_ns: skew_ms.get(name).copied().unwrap_or(0) * 1_000_000,
-            };
-            let hosted: Vec<_> = hosted(&topology, name).collect();
-            let now = clock.true_ns();
-            let sample = || {
-                Mutex::new(Sample {
-                    value: 0.0,
-                    at_ns: now,
-                })
-            };
-            let ruled = hosted
-                .iter()
-                .filter_map(|s| Some((s, policy.get(&s.name)?)));
-            let bridged = Arc::new(Bridged {
-                clock,
-                samples: hosted.iter().map(|s| (s.name.clone(), sample())).collect(),
-                arbiters: ruled
-                    .map(|(s, rule)| (s.name.clone(), Mutex::new(Arbiter::new(rule.clone()))))
-                    .collect(),
-                tape: tape.clone(),
-            });
-            let node = Node {
-                name: name.clone(),
-                mesh,
-                clock,
+            let part = Part {
+                identity,
+                clock: Clock {
+                    start,
+                    skew_ns: skew_ms.get(name).copied().unwrap_or(0) * 1_000_000,
+                },
                 membership,
                 grants,
-                clients,
-                broad,
-                broad_client,
+                broad: grant(DispatcherScope::Any)?,
                 attachment: SubnetCredentialSet::Direct(attachment).to_bytes(),
-                bridged,
-                _served: Vec::new(),
-                buses: Vec::new(),
+                directory,
+                address: Mutex::new(None),
             };
-            nodes.insert(name.clone(), node);
+            parts.insert(name.clone(), part);
         }
-        let provisioned = start.elapsed();
         let mut car = Self {
             topology,
-            nodes,
             started: Started::default(),
+            parts,
+            on: RwLock::default(),
+            policy,
+            seed,
+            psk,
             org,
             subnets,
             tape,
             _disk: disk,
         };
-        car.connect().await?;
-        let connected = start.elapsed();
-        car.attach().await?;
-        let attached = start.elapsed();
-        car.serve(&policy)?;
-        car.run_buses(&policy, seed);
-        let served = start.elapsed();
-        car.announce().await?;
+        let provisioned = start.elapsed();
+        let all: Vec<_> = car.parts.keys().cloned().collect();
         car.started = Started {
             provisioned,
-            connected: connected - provisioned,
-            attached: attached - connected,
-            served: served - attached,
-            found: start.elapsed() - served,
+            ..car.wake(&all).await?
         };
         Ok(car)
     }
 
-    /// A session between every two nodes.
-    async fn connect(&self) -> Result<(), Error> {
-        let nodes: Vec<_> = self.nodes.values().map(|node| &node.mesh).collect();
-        let pairs = (0..nodes.len()).flat_map(|a| (0..a).map(move |b| (a, b)));
-        futures::stream::iter(pairs.map(|(a, b)| (nodes[a], nodes[b])))
-            .map(|(from, to)| async move {
-                let address = to.local_addr().to_string();
-                from.connect_via(&address, to.public_key(), to.node_id())
-                    .await?;
-                from.node().prove_identity_to(to.node_id()).await?;
-                to.node().prove_identity_to(from.node_id()).await?;
-                Ok::<_, Error>(())
+    /// Turn these nodes on, and wait until they and the ones that are on
+    /// already can call each other.
+    pub async fn wake(&self, names: &[String]) -> Result<Started, Error> {
+        let start = Instant::now();
+        let mut woken = Vec::new();
+        for name in names {
+            woken.push(self.boot(name).await?);
+        }
+        let booted = start.elapsed();
+        let on: Vec<_> = self.on.read().values().cloned().collect();
+        // Each new one with those that were on, and with the new ones before it.
+        let pairs: Vec<_> = (woken.iter().enumerate())
+            .flat_map(|(n, new)| {
+                let before = on.iter().map(|node| &**node).chain(&woken[..n]);
+                before.map(move |other| (new, other))
             })
-            .buffer_unordered(AT_ONCE)
-            .try_collect()
-            .await
+            .collect();
+        connect(&pairs).await?;
+        let connected = start.elapsed();
+        self.attach(&pairs).await?;
+        let attached = start.elapsed();
+        let mut ready = Vec::new();
+        for mut node in woken {
+            self.serve(&mut node)?;
+            self.run_buses(&mut node);
+            ready.push(Arc::new(node));
+        }
+        for node in &ready {
+            self.on.write().insert(node.name.clone(), node.clone());
+        }
+        let served = start.elapsed();
+        self.announce(&ready).await?;
+        Ok(Started {
+            provisioned: Duration::ZERO,
+            booted,
+            connected: connected - booted,
+            attached: attached - connected,
+            served: served - attached,
+            found: start.elapsed() - served,
+        })
+    }
+
+    /// Turn a node off. It says nothing to the others, as one that crashes
+    /// or loses its supply.
+    pub async fn sleep(&self, name: &str) -> Result<(), Error> {
+        let node = self.on.write().remove(name);
+        let node = node.ok_or_else(|| format!("{name} is off already"))?;
+        for bus in &node.buses {
+            bus.abort();
+        }
+        Ok(node.mesh.node().shutdown().await?)
+    }
+
+    async fn boot(&self, name: &str) -> Result<Node, Error> {
+        let part = &self.parts[name];
+        let at = part.address.lock().clone();
+        let at = at.unwrap_or_else(|| "127.0.0.1:0".into());
+        let mut boots = FileIncarnation::new(part.directory.join("boots"));
+        let mesh = MeshBuilder::new(&at, &self.psk)?
+            .sensing_incarnation(next_incarnation(&mut boots)?)
+            .identity(part.identity.clone())
+            .subnet(SubnetId::new(self.topology.subnet_of(name)))
+            .subnet_authority(SubnetAuthorityConfig {
+                authority: self.subnets.entity_id().clone(),
+                roots: vec![self.subnets.entity_id().clone()],
+                maximum_grant_lifetime_secs: DAY,
+            })
+            .build()
+            .await?;
+        *part.address.lock() = Some(mesh.local_addr().to_string());
+        let (dir, member) = (part.directory.clone(), part.identity.entity_id().clone());
+        let authority = tokio::task::spawn_blocking(move || NodeAuthority::open(&dir, &member));
+        mesh.node()
+            .install_node_authority(Arc::new(authority.await??))?;
+        mesh.node().set_owner_cert_emission(true)?;
+        mesh.start()?;
+        let client = |grant: &OrgDispatcherGrant| {
+            let (cert, grant) = (part.membership.clone(), grant.clone());
+            let held = OrgCredentials::new(cert, grant, Vec::new(), Vec::new())?;
+            Ok::<_, Error>(mesh.org(held)?)
+        };
+        let broad_client = client(&part.broad)?;
+        let clients = (part.grants.iter())
+            .map(|(service, grant)| Ok((service.clone(), client(grant)?)))
+            .collect::<Result<_, Error>>()?;
+        let hosted: Vec<_> = hosted(&self.topology, name).collect();
+        let now = part.clock.true_ns();
+        let sample = || {
+            Mutex::new(Sample {
+                value: 0.0,
+                at_ns: now,
+            })
+        };
+        let ruled = hosted
+            .iter()
+            .filter_map(|s| Some((s, self.policy.get(&s.name)?)));
+        let bridged = Arc::new(Bridged {
+            clock: part.clock,
+            samples: hosted.iter().map(|s| (s.name.clone(), sample())).collect(),
+            arbiters: ruled
+                .map(|(s, rule)| (s.name.clone(), Mutex::new(Arbiter::new(rule.clone()))))
+                .collect(),
+            tape: self.tape.clone(),
+        });
+        Ok(Node {
+            name: name.into(),
+            mesh,
+            clock: part.clock,
+            clients,
+            broad_client,
+            bridged,
+            served: Vec::new(),
+            buses: Vec::new(),
+        })
     }
 
     fn subnet(&self, node: &str) -> SubnetRef {
@@ -383,17 +454,16 @@ impl Car {
         }
     }
 
-    /// Every node tells every other which subnet it is in, and proves it.
-    async fn attach(&self) -> Result<(), Error> {
-        let nodes = || self.nodes.values();
-        let pairs = nodes().flat_map(|from| nodes().map(move |to| (from, to)));
-        futures::stream::iter(pairs.filter(|(from, to)| from.name != to.name))
+    /// Both of each pair tell the other which subnet they are in, and prove it.
+    async fn attach(&self, pairs: &[(&Node, &Node)]) -> Result<(), Error> {
+        let both = pairs.iter().flat_map(|(a, b)| [(*a, *b), (*b, *a)]);
+        futures::stream::iter(both)
             .map(|(from, to)| async move {
                 let (at, subnet) = (to.mesh.node_id(), self.subnet(&from.name));
-                (from
-                    .mesh
-                    .attach_to_subnet_at(at, &from.attachment, subnet, DEADLINE))
-                .await?;
+                let attachment = &self.parts[&from.name].attachment;
+                (from.mesh)
+                    .attach_to_subnet_at(at, attachment, subnet, DEADLINE)
+                    .await?;
                 Ok::<_, Error>(())
             })
             .buffer_unordered(AT_ONCE)
@@ -401,16 +471,13 @@ impl Car {
             .await
     }
 
-    fn serve(&mut self, policy: &Policy) -> Result<(), Error> {
-        let names: HashMap<_, _> = (self.nodes.values())
-            .map(|node| (node.mesh.node_id(), node.name.clone()))
-            .collect();
+    fn serve(&self, node: &mut Node) -> Result<(), Error> {
         let units_at: Arc<HashMap<u64, Vec<String>>> = Arc::new(
-            (names.iter())
-                .map(|(id, name)| (*id, self.topology.nodes[name].units.clone()))
+            (self.parts.iter())
+                .map(|(name, part)| (part.node_id(), self.topology.nodes[name].units.clone()))
                 .collect(),
         );
-        let callers_from: HashMap<_, _> = (self.topology.services.values())
+        let callers_from: HashMap<_, _> = hosted(&self.topology, &node.name)
             .map(|service| {
                 let mut callers = self.topology.calling_nodes(service);
                 if callers.is_empty() {
@@ -421,110 +488,114 @@ impl Car {
                 (service.name.clone(), subnets)
             })
             .collect();
-        for node in self.nodes.values_mut() {
-            for service in hosted(&self.topology, &node.name) {
-                let (name, bridged) = (service.name.clone(), node.bridged.clone());
-                let (units_at, ruled) = (units_at.clone(), policy.contains_key(&name));
-                let handler = move |caller: OrgCaller, ask: Ask| {
-                    let node = caller.entity.node_id();
-                    // The caller's node is proven. Which of its units asks is
-                    // only its word, so at least hold it to its own.
-                    let own = units_at
-                        .get(&node)
-                        .is_some_and(|own| own.contains(&ask.unit));
-                    let answer = if own {
-                        if ruled {
-                            bridged.ask(&name, ask);
-                        }
-                        Ok(bridged.answer(&name))
-                    } else {
-                        Err(format!("{} is not on that node", ask.unit))
-                    };
+        for service in hosted(&self.topology, &node.name) {
+            let (name, bridged) = (service.name.clone(), node.bridged.clone());
+            let (units_at, ruled) = (units_at.clone(), self.policy.contains_key(&name));
+            let handler = move |caller: OrgCaller, ask: Ask| {
+                let node = caller.entity.node_id();
+                // The caller's node is proven. Which of its units asks is
+                // only its word, so at least hold it to its own.
+                let own = units_at
+                    .get(&node)
+                    .is_some_and(|own| own.contains(&ask.unit));
+                let answer = if own {
+                    if ruled {
+                        bridged.ask(&name, ask);
+                    }
+                    Ok(bridged.answer(&name))
+                } else {
+                    Err(format!("{} is not on that node", ask.unit))
+                };
+                async move { answer }
+            };
+            if service.name == TWIN_OF {
+                let same = handler.clone();
+                let twin = (node.mesh).serve_org(GRANT_TWIN, OrgAccess::SameOrg, same)?;
+                node.served.push(twin);
+            }
+            node.served.push(node.mesh.serve_org_from(
+                &service.name,
+                OrgAccess::SameOrg,
+                callers_from[&service.name].clone(),
+                handler,
+            )?);
+            if service.name == TWIN_OF {
+                let bridged = node.bridged.clone();
+                let open = move |_: Ask| {
+                    let answer = Ok(bridged.answer(TWIN_OF));
                     async move { answer }
                 };
-                if service.name == TWIN_OF {
-                    let same = handler.clone();
-                    let twin = (node.mesh).serve_org(GRANT_TWIN, OrgAccess::SameOrg, same)?;
-                    node._served.push(twin);
-                }
-                node._served.push(node.mesh.serve_org_from(
-                    &service.name,
-                    OrgAccess::SameOrg,
-                    callers_from[&service.name].clone(),
-                    handler,
-                )?);
-                if service.name == TWIN_OF {
-                    let bridged = node.bridged.clone();
-                    let open = move |_: Ask| {
-                        let answer = Ok(bridged.answer(TWIN_OF));
-                        async move { answer }
-                    };
-                    let codec = net_sdk::mesh_rpc::Codec::Json;
-                    node._served
-                        .push(node.mesh.serve_rpc_typed(OPEN_TWIN, codec, open)?);
-                }
+                let codec = net_sdk::mesh_rpc::Codec::Json;
+                node.served
+                    .push(node.mesh.serve_rpc_typed(OPEN_TWIN, codec, open)?);
             }
         }
         Ok(())
     }
 
     /// Feed the sensors, and let the actuators take their setpoints.
-    fn run_buses(&mut self, policy: &Policy, seed: u64) {
-        for node in self.nodes.values_mut() {
-            let mut periods: BTreeMap<u64, Vec<(String, u64)>> = BTreeMap::new();
-            for service in hosted(&self.topology, &node.name) {
-                let sensor = service.endpoint.as_ref().filter(|e| e.kind == Kind::Sensor);
-                if let Some(sensor) = sensor {
-                    let own = fingerprint(&format!("{seed} {}", service.name));
-                    let own = u64::from_str_radix(&own, 16).unwrap_or(seed);
-                    let row = (service.name.clone(), own);
-                    periods.entry(sensor.period_ms).or_default().push(row);
-                }
+    fn run_buses(&self, node: &mut Node) {
+        let (policy, seed) = (&self.policy, self.seed);
+        let mut periods: BTreeMap<u64, Vec<(String, u64)>> = BTreeMap::new();
+        for service in hosted(&self.topology, &node.name) {
+            let sensor = service.endpoint.as_ref().filter(|e| e.kind == Kind::Sensor);
+            if let Some(sensor) = sensor {
+                let own = fingerprint(&format!("{seed} {}", service.name));
+                let own = u64::from_str_radix(&own, 16).unwrap_or(seed);
+                let row = (service.name.clone(), own);
+                periods.entry(sensor.period_ms).or_default().push(row);
             }
-            for (period, sensors) in periods {
-                let bridged = node.bridged.clone();
-                node.buses.push(tokio::spawn(async move {
-                    let mut cycle = every(period);
-                    let mut n = 0_u64;
-                    loop {
-                        cycle.tick().await;
-                        n += 1;
-                        for (service, own) in &sensors {
-                            *bridged.samples[service].lock() = Sample {
-                                value: noise(own.wrapping_add(n)),
-                                at_ns: bridged.clock.true_ns(),
-                            };
-                        }
+        }
+        for (period, sensors) in periods {
+            let bridged = node.bridged.clone();
+            node.buses.push(tokio::spawn(async move {
+                let mut cycle = every(period);
+                let mut n = 0_u64;
+                loop {
+                    cycle.tick().await;
+                    n += 1;
+                    for (service, own) in &sensors {
+                        *bridged.samples[service].lock() = Sample {
+                            value: noise(own.wrapping_add(n)),
+                            at_ns: bridged.clock.true_ns(),
+                        };
                     }
-                }));
-            }
-            for (service, rule) in policy {
-                if !node.bridged.arbiters.contains_key(service) {
-                    continue;
                 }
-                let (bridged, service) = (node.bridged.clone(), service.clone());
-                let mut cycle = every(rule.cycle_ms);
-                node.buses.push(tokio::spawn(async move {
-                    loop {
-                        cycle.tick().await;
-                        bridged.arbitrate(&service, Event::Cycle);
-                    }
-                }));
+            }));
+        }
+        for (service, rule) in policy {
+            if !node.bridged.arbiters.contains_key(service) {
+                continue;
             }
+            let (bridged, service) = (node.bridged.clone(), service.clone());
+            let mut cycle = every(rule.cycle_ms);
+            node.buses.push(tokio::spawn(async move {
+                loop {
+                    cycle.tick().await;
+                    bridged.arbitrate(&service, Event::Cycle);
+                }
+            }));
         }
     }
 
-    /// Announce every service, and wait until each node found all it may call
-    /// and their providers know where to send replies.
-    async fn announce(&self) -> Result<(), Error> {
-        for node in self.nodes.values() {
+    /// Announce the services of the nodes that woke, and wait until every node
+    /// found all it may call there, and they all they may call, and their
+    /// providers know where to send replies.
+    async fn announce(&self, woken: &[Arc<Node>]) -> Result<(), Error> {
+        for node in woken {
             node.mesh.announce_capabilities(Default::default()).await?;
         }
         let until = Instant::now() + DISCOVER_WITHIN;
-        let wanted = (self.nodes.values()).flat_map(|node| {
-            node.clients
-                .iter()
-                .map(move |(name, client)| (node, name, client))
+        let on: Vec<_> = self.on.read().values().cloned().collect();
+        let new = |name: &str| woken.iter().any(|node| node.name == name);
+        let is_on = |name: &str| on.iter().any(|node| node.name == name);
+        let wanted = on.iter().flat_map(|node| {
+            (node.clients.iter())
+                .map(move |(service, client)| (node, service, client))
+                .filter(|(node, service, _)| {
+                    let host = &self.topology.services[*service].host;
+                    is_on(host) && (new(host) || new(&node.name))
+                })
         });
         futures::stream::iter(wanted)
             .map(|(node, service, client)| async move {
@@ -541,13 +612,38 @@ impl Car {
             .await
     }
 
-    pub fn node_of(&self, unit: &str) -> &Node {
-        &self.nodes[self.topology.node_of(unit)]
+    /// Panics if it is off: whoever turned it off knows.
+    pub fn node(&self, name: &str) -> Arc<Node> {
+        let node = self.on.read().get(name).cloned();
+        node.unwrap_or_else(|| panic!("{name} is off"))
+    }
+
+    pub fn node_of(&self, unit: &str) -> Arc<Node> {
+        self.node(self.topology.node_of(unit))
+    }
+
+    pub fn part_of(&self, unit: &str) -> &Part {
+        &self.parts[self.topology.node_of(unit)]
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.parts.keys()
     }
 
     /// Call as `unit`, with the grant its node holds for `service`.
     pub async fn call(
         &self,
+        unit: &str,
+        service: &str,
+        setpoint: f64,
+        inputs: Vec<Input>,
+    ) -> Result<Fetched, OrgSdkError> {
+        (self.call_within(DEADLINE, unit, service, setpoint, inputs)).await
+    }
+
+    pub async fn call_within(
+        &self,
+        limit: Duration,
         unit: &str,
         service: &str,
         setpoint: f64,
@@ -565,9 +661,9 @@ impl Car {
             inputs,
         };
         let sent = Instant::now();
-        let answer = tokio::time::timeout(DEADLINE, client.call::<_, Answer>(service, &ask));
+        let answer = tokio::time::timeout(limit, client.call::<_, Answer>(service, &ask));
         let answer = answer.await.unwrap_or_else(|_| {
-            let elapsed_ms = DEADLINE.as_millis() as u64;
+            let elapsed_ms = limit.as_millis() as u64;
             Err(net_sdk::mesh_rpc::RpcError::Timeout { elapsed_ms }.into())
         })?;
         Ok(Fetched {
@@ -583,15 +679,16 @@ impl Car {
     /// caller's side: what an attacker on that node would do.
     pub async fn force(&self, unit: &str, service: &str, grant: &OrgDispatcherGrant) -> Outcome {
         let node = self.node_of(unit);
-        let provider = &self.nodes[&self.topology.services[service].host];
+        let part = self.part_of(unit);
+        let provider = &self.parts[&self.topology.services[service].host];
         let intent = OrgProofIntent {
             caller: node.mesh.node().entity_keypair_arc(),
-            membership: node.membership.clone(),
+            membership: part.membership.clone(),
             dispatcher: grant.clone(),
             capability_grant: None,
             acting_org: self.org.org_id(),
             provider_owner_org: self.org.org_id(),
-            provider: provider.mesh.node().entity_id().clone(),
+            provider: provider.identity.entity_id().clone(),
             capability: capability(service),
             proof_ttl_secs: 30,
         };
@@ -609,7 +706,7 @@ impl Car {
             Ok(body) => Bytes::from(body),
             Err(error) => return Outcome::Failed(error.to_string()),
         };
-        let target = provider.mesh.node_id();
+        let target = provider.node_id();
         match node.mesh.node().call(target, service, body, options).await {
             Ok(_) => Outcome::Answered,
             Err(net_sdk::mesh_rpc::RpcError::ServerError { status: 9, .. }) => Outcome::Refused,
@@ -618,12 +715,34 @@ impl Car {
     }
 
     pub fn broad_grant(&self, unit: &str) -> &OrgDispatcherGrant {
-        &self.node_of(unit).broad
+        &self.part_of(unit).broad
     }
 
     pub fn tape(&self) -> Tape {
         self.tape.lock().clone()
     }
+}
+
+impl Part {
+    pub fn node_id(&self) -> u64 {
+        self.identity.entity_id().node_id()
+    }
+}
+
+/// A session for each of these pairs.
+async fn connect(pairs: &[(&Node, &Node)]) -> Result<(), Error> {
+    futures::stream::iter(pairs.iter().map(|(a, b)| (&a.mesh, &b.mesh)))
+        .map(|(from, to)| async move {
+            let address = to.local_addr().to_string();
+            from.connect_via(&address, to.public_key(), to.node_id())
+                .await?;
+            from.node().prove_identity_to(to.node_id()).await?;
+            to.node().prove_identity_to(from.node_id()).await?;
+            Ok::<_, Error>(())
+        })
+        .buffer_unordered(AT_ONCE)
+        .try_collect()
+        .await
 }
 
 impl Bridged {

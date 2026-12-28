@@ -243,9 +243,9 @@ impl Load {
         if matches!(beside, Beside::CamerasAndUpdate | Beside::CamerasAndFlood) {
             let from = car.topology.node_of("telematics").to_owned();
             let chunks = LINK_BYTES_PER_SECOND / (UPDATE_CHUNK * MAX_EVENT_SIZE);
-            let pace = Duration::from_secs(car.nodes.len() as u64 - 1) / chunks as u32;
+            let pace = Duration::from_secs(car.names().count() as u64 - 1) / chunks as u32;
             let pace = (beside == Beside::CamerasAndUpdate).then_some(pace);
-            for (n, to) in car.nodes.keys().filter(|to| **to != from).enumerate() {
+            for (n, to) in car.names().filter(|to| **to != from).enumerate() {
                 load.update(car, &from, to, UPDATE + n as u64, pace, stop)?;
             }
         }
@@ -264,7 +264,8 @@ impl Load {
         let whole = self.pictures_whole.clone();
         // The picture that is arriving, and how many parts of it have.
         let arriving = parking_lot::Mutex::new((0_u64, 0));
-        let to = &car.node_of(to).mesh;
+        let to = car.node_of(to);
+        let to = &to.mesh;
         let receiver = to.on_stream_data(stream, move |event| {
             let Some(Ok(picture)) = event.payload.get(..8).map(<[u8; 8]>::try_from) else {
                 return;
@@ -284,7 +285,8 @@ impl Load {
         let (car, from, to) = (car.clone(), from.to_owned(), to.node_id());
         let (stop, sent) = (stop.clone(), self.pictures_sent.clone());
         self.senders.push(tokio::spawn(async move {
-            let mesh = &car.node_of(&from).mesh;
+            let from = car.node_of(&from);
+            let mesh = &from.mesh;
             let open = mesh.open_stream(to, stream, config)?;
             let mut due = every(PICTURE_MS);
             let mut picture = 0_u64;
@@ -314,7 +316,8 @@ impl Load {
         stop: &Arc<AtomicBool>,
     ) -> Result<(), Error> {
         let bytes = self.update_bytes.clone();
-        let to = &car.nodes[to].mesh;
+        let to = car.node(to);
+        let to = &to.mesh;
         let receiver = to.on_stream_data(stream, move |event| {
             bytes.fetch_add(event.payload.len() as u64, Ordering::Relaxed);
         });
@@ -324,7 +327,8 @@ impl Load {
             .with_scheduled(true);
         let (car, from, to, stop) = (car.clone(), from.to_owned(), to.node_id(), stop.clone());
         self.senders.push(tokio::spawn(async move {
-            let mesh = &car.nodes[&from].mesh;
+            let from = car.node(&from);
+            let mesh = &from.mesh;
             let open = mesh.open_stream(to, stream, config)?;
             let chunk = vec![Bytes::from(vec![0; MAX_EVENT_SIZE]); UPDATE_CHUNK];
             let mut due = pace.map(tokio::time::interval);
