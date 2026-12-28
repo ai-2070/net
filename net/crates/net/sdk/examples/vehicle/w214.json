@@ -24,23 +24,38 @@
   ],
   "layouts": {
     "specialized": {
-      "cockpit": ["instruments", "infotainment", "apps"],
-      "assistance": ["assistance"],
-      "parking": ["parking"],
-      "chassis": ["chassis"],
-      "brake": ["brake"],
-      "powertrain": ["powertrain"],
-      "starter_generator": ["starter_generator"],
-      "body": ["body"],
-      "gateway": ["gateway"],
-      "restraints": ["restraints"],
-      "telematics": ["telematics"],
-      "tester": ["tester"]
+      "cockpit": {"units": ["instruments", "infotainment", "apps"], "subnet": [1, 9]},
+      "assistance": {"units": ["assistance"]},
+      "parking": {"units": ["parking"]},
+      "chassis": {"units": ["chassis"]},
+      "brake": {"units": ["brake"]},
+      "powertrain": {"units": ["powertrain"]},
+      "starter_generator": {"units": ["starter_generator"]},
+      "body": {"units": ["body"]},
+      "gateway": {"units": ["gateway"]},
+      "restraints": {"units": ["restraints"]},
+      "telematics": {"units": ["telematics"]},
+      "tester": {"units": ["tester"]}
+    },
+    "partitioned": {
+      "instruments": {"units": ["instruments"]},
+      "infotainment": {"units": ["infotainment"]},
+      "apps": {"units": ["apps"]},
+      "assistance": {"units": ["assistance"]},
+      "parking": {"units": ["parking"]},
+      "chassis": {"units": ["chassis"]},
+      "brake": {"units": ["brake"]},
+      "powertrain": {"units": ["powertrain"]},
+      "starter_generator": {"units": ["starter_generator"]},
+      "body": {"units": ["body"]},
+      "gateway": {"units": ["gateway"]},
+      "restraints": {"units": ["restraints"]},
+      "telematics": {"units": ["telematics"]},
+      "tester": {"units": ["tester"]}
     }
   },
   "known_gaps": {
-    "shared_computer": "Units on one node share its identity, so each can use the rights of the others.",
-    "broad_grant": "A grant for every capability is served from any subnet: providers do not look at the caller's."
+    "shared_computer": "Units on one node share its identity, so each can use the rights of the others."
   },
   "endpoints": [
     {"name": "wheel_speed", "at": ["fl", "fr", "rl", "rr"], "unit": "brake", "kind": "sensor", "bus": "flexray", "period_ms": 5, "signal": "Vehicle.Chassis.Axle.Wheel.Speed", "callers": ["chassis", "powertrain", "assistance"], "evidence": "assumed"},

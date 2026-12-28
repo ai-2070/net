@@ -12,7 +12,7 @@ use hdrhistogram::Histogram;
 use net_sdk::mesh_rpc::CallOptionsTyped;
 
 use super::arbiter::Tape;
-use super::car::{noise, Answer, Ask, Car, Outcome, OPEN_TWIN, OPEN_TWIN_OF};
+use super::car::{noise, Answer, Ask, Car, Outcome, GRANT_TWIN, OPEN_TWIN, TWIN_OF};
 use super::topology::Error;
 
 /// A car, and who races for its brakes.
@@ -55,13 +55,12 @@ const AT_ONCE: usize = 32;
 pub struct Matrix {
     /// Declared in the topology, and answered.
     pub allowed: usize,
-    /// Not declared, and refused by the provider.
+    /// Not declared, and refused by the provider: without the right grant, and
+    /// again with a grant for everything.
     pub refused: usize,
     /// Not declared, and answered because another unit on the same node may.
     pub shared_computer: usize,
-    /// Not declared, and answered with a grant for everything.
-    pub broad_grant: usize,
-    /// Between units on one node. Net is not asked.
+    /// Inside one node. Net is not asked.
     pub inside: usize,
     /// Anything else.
     pub wrong: Vec<String>,
@@ -71,12 +70,11 @@ impl fmt::Display for Matrix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} allowed, {} refused, {} let through by a shared computer, {} by a broad \
-             grant, {} inside one computer, {} wrong",
+            "{} allowed, {} refused, {} let through by a shared computer, {} inside one \
+             node, {} wrong",
             self.allowed,
             self.refused,
             self.shared_computer,
-            self.broad_grant,
             self.inside,
             self.wrong.len()
         )?;
@@ -97,16 +95,12 @@ pub async fn matrix(car: &Car) -> Matrix {
     let tried = futures::stream::iter(pairs)
         .map(|(unit, service)| async move {
             let mut found = Matrix::default();
-            if *unit == service.unit {
-                return found;
-            }
             if !car.topology.crosses(unit, service) {
                 found.inside = 1;
                 return found;
             }
             let name = &service.name;
-            let gap = |gap: &str| car.topology.known_gaps.contains_key(gap);
-            let declared = service.callers.contains(unit);
+            let declared = car.topology.may_call(unit, service);
             let grants = &car.node_of(unit).grants;
             // Without the right grant, present one for something else.
             let Some(grant) = grants.get(name).or_else(|| grants.values().next()) else {
@@ -116,21 +110,21 @@ pub async fn matrix(car: &Car) -> Matrix {
                 return found;
             };
             let held = grants.contains_key(name);
-            match car.force(unit, name, grant).await {
-                Outcome::Answered if declared => found.allowed = 1,
-                Outcome::Refused if !declared && !held => found.refused = 1,
-                Outcome::Answered if held && gap("shared_computer") => found.shared_computer = 1,
-                other => found.wrong.push(format!("{unit} to {name}: {other:?}")),
-            }
-            if !declared {
-                match car.force(unit, name, car.broad_grant(unit)).await {
-                    Outcome::Answered if gap("broad_grant") => found.broad_grant = 1,
-                    Outcome::Refused if !gap("broad_grant") => {}
-                    other => {
-                        let wrong = format!("{unit} to {name}, broad grant: {other:?}");
-                        found.wrong.push(wrong);
-                    }
+            let with_own = car.force(unit, name, grant).await;
+            let with_any = match declared {
+                true => with_own.clone(),
+                false => car.force(unit, name, car.broad_grant(unit)).await,
+            };
+            let shared = car.topology.known_gaps.contains_key("shared_computer");
+            match (&with_own, &with_any) {
+                (Outcome::Answered, Outcome::Answered) if declared => found.allowed = 1,
+                (Outcome::Refused, Outcome::Refused) if !held => found.refused = 1,
+                (Outcome::Answered, Outcome::Answered) if held && shared => {
+                    found.shared_computer = 1;
                 }
+                _ => found.wrong.push(format!(
+                    "{unit} to {name}: {with_own:?}, with a grant for everything {with_any:?}"
+                )),
             }
             found
         })
@@ -140,7 +134,6 @@ pub async fn matrix(car: &Car) -> Matrix {
             all.allowed += one.allowed;
             all.refused += one.refused;
             all.shared_computer += one.shared_computer;
-            all.broad_grant += one.broad_grant;
             all.inside += one.inside;
             all.wrong.extend(one.wrong);
             all
@@ -192,33 +185,44 @@ pub fn handovers(tape: &Tape) -> String {
 }
 
 /// Calls from the first in line for the brakes, one after another: to a public
-/// service, and to a protected one that does the same.
+/// service, to one that asks for a grant, and to one that asks for a grant and
+/// a subnet. All three do the same.
 pub async fn one_at_a_time(
     car: &Car,
     profile: &Profile,
     calls: usize,
-) -> Result<(Times, Times), Error> {
+) -> Result<[(&'static str, Times); 3], Error> {
     let (unit, _) = profile.race[2];
-    let caller = &car.node_of(unit).mesh;
+    let caller = car.node_of(unit);
     let provider = car.node_of("brake").mesh.node_id();
-    let mut open = Times::new()?;
-    let mut protected = Times::new()?;
-    // Taking turns, so that whatever else the machine does hits both.
+    let ask = || Ask {
+        unit: unit.into(),
+        setpoint: 0.0,
+        inputs: Vec::new(),
+    };
+    let (mut open, mut grant, mut subnet) = (Times::new()?, Times::new()?, Times::new()?);
+    // Taking turns, so that whatever else the machine does hits all of them.
     for _ in 0..calls {
-        let ask = Ask {
-            unit: unit.into(),
-            setpoint: 0.0,
-            inputs: Vec::new(),
-        };
         let sent = Instant::now();
         let options = CallOptionsTyped::default();
-        (caller.call_typed::<_, Answer>(provider, OPEN_TWIN, &ask, options)).await?;
+        (caller.mesh)
+            .call_typed::<_, Answer>(provider, OPEN_TWIN, &ask(), options)
+            .await?;
         open.add(sent);
         let sent = Instant::now();
-        car.call(unit, OPEN_TWIN_OF, 0.0, Vec::new()).await?;
-        protected.add(sent);
+        (caller.broad_client)
+            .call::<_, Answer>(GRANT_TWIN, &ask())
+            .await?;
+        grant.add(sent);
+        let sent = Instant::now();
+        car.call(unit, TWIN_OF, 0.0, Vec::new()).await?;
+        subnet.add(sent);
     }
-    Ok((open, protected))
+    Ok([
+        ("public", open),
+        ("grant", grant),
+        ("grant and subnet", subnet),
+    ])
 }
 
 /// Every declared caller of every service in turn, `at_once` calls at a time,
@@ -227,7 +231,10 @@ pub async fn one_at_a_time(
 pub async fn whole_car(car: &Arc<Car>, at_once: usize, calls: usize) -> Result<String, Error> {
     let rights: Arc<Vec<_>> = Arc::new(
         (car.topology.services.values())
-            .flat_map(|service| service.callers.iter().map(move |unit| (unit, service)))
+            .flat_map(|service| {
+                let callers = service.callers.iter().chain([&service.unit]);
+                callers.map(move |unit| (unit, service))
+            })
             .filter(|(unit, service)| car.topology.crosses(unit, service))
             .map(|(unit, service)| (unit.clone(), service.name.clone()))
             .collect(),

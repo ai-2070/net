@@ -21,21 +21,108 @@
   ],
   "layouts": {
     "specialized": {
-      "head_unit": ["instruments", "infotainment", "apps"],
-      "assistance": ["assistance"],
-      "parking": ["parking"],
-      "dynamics": ["dynamics"],
-      "brake": ["brake"],
-      "powertrain": ["powertrain"],
-      "energy": ["energy"],
-      "body": ["body"],
-      "telematics": ["telematics"],
-      "tester": ["tester"]
+      "head_unit": {"units": ["instruments", "infotainment", "apps"], "subnet": [1, 9]},
+      "assistance": {"units": ["assistance"]},
+      "parking": {"units": ["parking"]},
+      "dynamics": {"units": ["dynamics"]},
+      "brake": {"units": ["brake"]},
+      "powertrain": {"units": ["powertrain"]},
+      "energy": {"units": ["energy"]},
+      "body": {"units": ["body"]},
+      "telematics": {"units": ["telematics"]},
+      "tester": {"units": ["tester"]}
+    },
+    "central": {
+      "cockpit": {"units": ["instruments", "infotainment", "apps"], "subnet": [1, 9]},
+      "driving": {"units": ["assistance", "parking"], "subnet": [2, 9]},
+      "motion": {"units": ["dynamics", "powertrain", "energy"], "subnet": [3, 9]},
+      "basic": {"units": ["body", "telematics"], "subnet": [4, 9]},
+      "brake": {"units": ["brake"]},
+      "tester": {"units": ["tester"]},
+      "zone_front_left": {"subnet": [7, 1], "bridges": [
+         "body.door_contact.fl", "body.door_lock.fl", "body.window.fl",
+         "assistance.corner_radar.fl", "body.seat_heating.driver", "body.seat_occupied.driver",
+         "body.belt.driver", "body.seat_position.driver", "body.mirror.left",
+         "body.headlight.left", "body.indicator.left", "body.wiper", "body.rain",
+         "body.blower.front", "body.cabin_temperature.left", "body.roof_light.front",
+         "telematics.key_anchor.front", "telematics.key_anchor.left", "parking.ultrasonic.f1",
+         "parking.ultrasonic.f2", "parking.ultrasonic.f3"
+      ]},
+      "zone_front_right": {"subnet": [7, 2], "bridges": [
+         "body.door_contact.fr", "body.door_lock.fr", "body.window.fr",
+         "assistance.corner_radar.fr", "body.seat_heating.passenger",
+         "body.seat_occupied.passenger", "body.belt.passenger", "body.seat_position.passenger",
+         "body.mirror.right", "body.headlight.right", "body.indicator.right",
+         "body.cabin_temperature.right", "telematics.key_anchor.right", "energy.coolant_pump",
+         "parking.ultrasonic.f4", "parking.ultrasonic.f5", "parking.ultrasonic.f6"
+      ]},
+      "zone_rear_left": {"subnet": [7, 3], "bridges": [
+         "body.door_contact.rl", "body.door_lock.rl", "body.window.rl",
+         "assistance.corner_radar.rl", "body.seat_heating.rear_left",
+         "body.seat_occupied.rear_left", "body.belt.rear_left",
+         "body.seat_occupied.rear_middle", "body.belt.rear_middle", "body.blower.rear",
+         "energy.charge_cable", "energy.cable_lock", "parking.ultrasonic.r1",
+         "parking.ultrasonic.r2", "parking.ultrasonic.r3"
+      ]},
+      "zone_rear_right": {"subnet": [7, 4], "bridges": [
+         "body.door_contact.rr", "body.door_lock.rr", "body.window.rr",
+         "assistance.corner_radar.rr", "body.seat_heating.rear_right",
+         "body.seat_occupied.rear_right", "body.belt.rear_right", "body.trunk",
+         "body.roof_light.rear", "body.low_voltage", "telematics.key_anchor.rear",
+         "powertrain.fuel_pump", "powertrain.exhaust_flap", "parking.ultrasonic.r4",
+         "parking.ultrasonic.r5", "parking.ultrasonic.r6"
+      ]}
+    },
+    "central_partitioned": {
+      "instruments": {"units": ["instruments"]},
+      "infotainment": {"units": ["infotainment"]},
+      "apps": {"units": ["apps"]},
+      "assistance": {"units": ["assistance"]},
+      "parking": {"units": ["parking"]},
+      "dynamics": {"units": ["dynamics"]},
+      "powertrain": {"units": ["powertrain"]},
+      "energy": {"units": ["energy"]},
+      "body": {"units": ["body"]},
+      "telematics": {"units": ["telematics"]},
+      "brake": {"units": ["brake"]},
+      "tester": {"units": ["tester"]},
+      "zone_front_left": {"subnet": [7, 1], "bridges": [
+         "body.door_contact.fl", "body.door_lock.fl", "body.window.fl",
+         "assistance.corner_radar.fl", "body.seat_heating.driver", "body.seat_occupied.driver",
+         "body.belt.driver", "body.seat_position.driver", "body.mirror.left",
+         "body.headlight.left", "body.indicator.left", "body.wiper", "body.rain",
+         "body.blower.front", "body.cabin_temperature.left", "body.roof_light.front",
+         "telematics.key_anchor.front", "telematics.key_anchor.left", "parking.ultrasonic.f1",
+         "parking.ultrasonic.f2", "parking.ultrasonic.f3"
+      ]},
+      "zone_front_right": {"subnet": [7, 2], "bridges": [
+         "body.door_contact.fr", "body.door_lock.fr", "body.window.fr",
+         "assistance.corner_radar.fr", "body.seat_heating.passenger",
+         "body.seat_occupied.passenger", "body.belt.passenger", "body.seat_position.passenger",
+         "body.mirror.right", "body.headlight.right", "body.indicator.right",
+         "body.cabin_temperature.right", "telematics.key_anchor.right", "energy.coolant_pump",
+         "parking.ultrasonic.f4", "parking.ultrasonic.f5", "parking.ultrasonic.f6"
+      ]},
+      "zone_rear_left": {"subnet": [7, 3], "bridges": [
+         "body.door_contact.rl", "body.door_lock.rl", "body.window.rl",
+         "assistance.corner_radar.rl", "body.seat_heating.rear_left",
+         "body.seat_occupied.rear_left", "body.belt.rear_left",
+         "body.seat_occupied.rear_middle", "body.belt.rear_middle", "body.blower.rear",
+         "energy.charge_cable", "energy.cable_lock", "parking.ultrasonic.r1",
+         "parking.ultrasonic.r2", "parking.ultrasonic.r3"
+      ]},
+      "zone_rear_right": {"subnet": [7, 4], "bridges": [
+         "body.door_contact.rr", "body.door_lock.rr", "body.window.rr",
+         "assistance.corner_radar.rr", "body.seat_heating.rear_right",
+         "body.seat_occupied.rear_right", "body.belt.rear_right", "body.trunk",
+         "body.roof_light.rear", "body.low_voltage", "telematics.key_anchor.rear",
+         "powertrain.fuel_pump", "powertrain.exhaust_flap", "parking.ultrasonic.r4",
+         "parking.ultrasonic.r5", "parking.ultrasonic.r6"
+      ]}
     }
   },
   "known_gaps": {
-    "shared_computer": "Units on one node share its identity, so each can use the rights of the others.",
-    "broad_grant": "A grant for every capability is served from any subnet: providers do not look at the caller's."
+    "shared_computer": "Units on one node share its identity, so each can use the rights of the others."
   },
   "endpoints": [
     {"name": "wheel_speed", "at": ["fl", "fr", "rl", "rr"], "unit": "brake", "kind": "sensor", "bus": "flexray", "period_ms": 5, "signal": "Vehicle.Chassis.Axle.Wheel.Speed", "callers": ["dynamics", "powertrain"], "evidence": "assumed"},

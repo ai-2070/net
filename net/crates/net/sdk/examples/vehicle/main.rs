@@ -9,6 +9,9 @@
 //!     [--car g90] --replay run.jsonl
 //! ```
 //!
+//! Layouts: `specialized` for both, `central` and `central_partitioned` for the
+//! G90, `partitioned` for the W214.
+//!
 //! It starts the car, tries every unit against every service, races several
 //! units for the brakes, and measures calls. What is known about the real car
 //! and what is assumed is in `g90.json` and `w214.json`; the plan is
@@ -63,9 +66,9 @@ async fn main() -> Result<(), Error> {
     println!("  {grants} grants");
     let took = &car.started;
     println!(
-        "start\n  provisioned in {:.0?}, connected in {:.0?}, serving in {:.0?}, \
-         every service found in {:.0?}",
-        took.provisioned, took.connected, took.served, took.found
+        "start\n  provisioned in {:.0?}, connected in {:.0?}, in their subnets in {:.0?}, \
+         serving in {:.0?}, every service found in {:.0?}",
+        took.provisioned, took.connected, took.attached, took.served, took.found
     );
 
     println!("call matrix\n  {}", runs::matrix(&car).await);
@@ -88,11 +91,12 @@ async fn main() -> Result<(), Error> {
 
     println!("calls");
     let car = std::sync::Arc::new(car);
-    let (open, protected) = runs::one_at_a_time(&car, profile, calls).await?;
-    println!("  public, one at a time:    {open}\n  protected, one at a time: {protected}");
+    for (what, times) in runs::one_at_a_time(&car, profile, calls).await? {
+        println!("  one at a time, {what:<16}: {times}");
+    }
     for at_once in [10, 100] {
         let busy = runs::whole_car(&car, at_once, calls).await?;
-        println!("  whole car, {at_once:>3} at once:   {busy}");
+        println!("  whole car, {at_once:>3} at once: {busy}");
     }
     Ok(())
 }

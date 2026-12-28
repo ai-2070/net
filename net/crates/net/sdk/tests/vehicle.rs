@@ -23,34 +23,60 @@ use car::Car;
 use runs::{Profile, G90, W214};
 use topology::{Evidence, Topology};
 
-fn topology(profile: &Profile) -> Topology {
-    Topology::read(profile.topology, "specialized").expect("a topology")
+fn topology(profile: &Profile, layout: &str) -> Topology {
+    Topology::read(profile.topology, layout).expect("a topology")
 }
 
-/// Every unit against every service: the answer is the topology's, and the
-/// known gaps are exactly the ones it lists.
+/// Every unit against every service: the answer is the topology's, also for a
+/// unit with a grant for everything. The one gap is units that share a node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_g90_answers_a_call_only_where_its_topology_says() {
-    check_every_call(&G90).await;
+    check_every_call(&G90, "specialized").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_w214_answers_a_call_only_where_its_topology_says() {
-    check_every_call(&W214).await;
+    check_every_call(&W214, "specialized").await;
 }
 
-async fn check_every_call(profile: &Profile) {
-    let topology = topology(profile);
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn so_does_a_g90_with_central_computers() {
+    check_every_call(&G90, "central").await;
+}
+
+/// With a node for each unit, no unit can use the rights of another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_gets_through_central_computers_that_are_partitioned() {
+    check_every_call(&G90, "central_partitioned").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_gets_through_a_w214_whose_cockpit_is_partitioned() {
+    check_every_call(&W214, "partitioned").await;
+}
+
+async fn check_every_call(profile: &Profile, layout: &str) {
+    let topology = topology(profile, layout);
     let sources = topology.evidence();
     println!("evidence: {sources:?}");
     assert!(sources[&Evidence::Maker] > 0 && sources[&Evidence::Assumed] > 0);
-    let declared: usize = (topology.services.values())
-        .map(|service| {
-            let crosses = |unit: &&String| topology.crosses(unit, service);
-            service.callers.iter().filter(crosses).count()
-        })
-        .sum();
-    let (units, services) = (topology.units.len(), topology.services.len());
+    let (mut declared, mut shared) = (0, 0);
+    for service in topology.services.values() {
+        for unit in topology
+            .units
+            .keys()
+            .filter(|u| topology.crosses(u, service))
+        {
+            let callers = topology.calling_nodes(service);
+            match topology.may_call(unit, service) {
+                true => declared += 1,
+                false => shared += usize::from(callers.contains(topology.node_of(unit))),
+            }
+        }
+    }
+    let pairs = topology.units.len() * topology.services.len();
+    let partitioned = topology.nodes.values().all(|place| place.units.len() <= 1);
+    assert_eq!(shared == 0, partitioned, "what sharing a computer opens");
 
     let skew = BTreeMap::new();
     let car = Car::start(topology, profile.policy, 1, &skew).await;
@@ -62,15 +88,10 @@ async fn check_every_call(profile: &Profile) {
     let matrix = runs::matrix(&car).await;
     println!("{matrix}");
     assert!(matrix.wrong.is_empty(), "{matrix}");
-    assert_eq!(matrix.allowed, declared);
-    let undeclared = matrix.refused + matrix.shared_computer;
-    assert_eq!(
-        matrix.broad_grant, undeclared,
-        "a broad grant opens all of it"
-    );
-    // Every pair was tried, but for a unit's own services.
-    let tried = matrix.allowed + undeclared + matrix.inside;
-    assert_eq!(tried, units * services - services);
+    assert_eq!((matrix.allowed, matrix.shared_computer), (declared, shared));
+    // Every pair was tried.
+    let tried = matrix.allowed + matrix.refused + matrix.shared_computer + matrix.inside;
+    assert_eq!(tried, pairs);
 }
 
 /// Three units race for the brakes, with clocks up to 40 ms apart.
@@ -78,7 +99,7 @@ async fn check_every_call(profile: &Profile) {
 async fn a_race_is_decided_the_same_from_its_tape() {
     let skew = [("assistance", 40), ("brake", -20)].map(|(node, ms)| (node.to_string(), ms));
     let skew = BTreeMap::from(skew);
-    let car = Car::start(topology(&G90), G90.policy, 7, &skew).await;
+    let car = Car::start(topology(&G90, "specialized"), G90.policy, 7, &skew).await;
     let car = car.expect("the car starts");
     runs::race(&car, &G90, 7).await.expect("everyone may ask");
     let tape = car.tape();

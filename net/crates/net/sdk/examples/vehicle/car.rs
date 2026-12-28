@@ -12,6 +12,10 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use net::adapter::net::identity::EntityKeypair;
+use net::adapter::net::subnet::{
+    admission::unix_now_secs, SubnetCredentialSet, SubnetGrant, SubnetRights,
+};
 use net_sdk::identity::Identity;
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::mesh_rpc::{CallOptions, ServeHandle};
@@ -20,6 +24,7 @@ use net_sdk::org::types::{
     OrgMembershipCert, OrgProofIntent, OwnerAudienceCredential, MAX_ORG_GRANT_TTL_SECS,
 };
 use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgSdkError};
+use net_sdk::subnet::{SubnetAuthorityConfig, SubnetRef, TopologySubnetId};
 use net_sdk::subnets::SubnetId;
 
 use super::arbiter::{fingerprint, Arbiter, Event, Input, Line, Policy, Tape};
@@ -29,10 +34,13 @@ use super::topology::{Error, Kind, Service, Topology};
 pub const DEADLINE: Duration = Duration::from_secs(2);
 const DISCOVER_WITHIN: Duration = Duration::from_secs(30);
 const AT_ONCE: usize = 32;
+const DAY: u64 = 24 * 60 * 60;
 
-/// A public service with the same handler as a protected one, to compare with.
+/// To compare with: services with the handler of a protected one, of which the
+/// first is public and the second asks for a grant but not for a subnet.
 pub const OPEN_TWIN: &str = "brake.open_twin";
-pub const OPEN_TWIN_OF: &str = "brake.state";
+pub const GRANT_TWIN: &str = "brake.grant_twin";
+pub const TWIN_OF: &str = "brake.state";
 
 /// What a node takes for the time. All nodes really share one clock.
 #[derive(Clone, Copy)]
@@ -157,6 +165,9 @@ pub struct Node {
     /// For every service there is. The car issues it to find out what a
     /// careless operator would open.
     broad: OrgDispatcherGrant,
+    pub broad_client: OrgClient,
+    /// Says which subnet the node is in.
+    attachment: Vec<u8>,
     bridged: Arc<Bridged>,
     _served: Vec<ServeHandle>,
     buses: Vec<tokio::task::JoinHandle<()>>,
@@ -176,6 +187,8 @@ pub struct Started {
     /// Keys, certificates and grants.
     pub provisioned: Duration,
     pub connected: Duration,
+    /// Every node to its subnet, at every other node.
+    pub attached: Duration,
     pub served: Duration,
     /// Every node found every service it may call, after they were announced.
     pub found: Duration,
@@ -186,6 +199,8 @@ pub struct Car {
     pub nodes: BTreeMap<String, Node>,
     pub started: Started,
     org: OrgKeypair,
+    /// Signs who is in which subnet of this car.
+    subnets: EntityKeypair,
     tape: Arc<Mutex<Tape>>,
     _disk: tempfile::TempDir,
 }
@@ -219,6 +234,7 @@ impl Car {
         }));
         let (org, disk, psk) = (OrgKeypair::generate(), tempfile::tempdir()?, rand::random());
         let audience = Arc::new(OwnerAudienceCredential::generate(org.org_id()));
+        let subnets = EntityKeypair::generate();
         let start = Instant::now();
         let mut nodes = BTreeMap::new();
         for name in topology.nodes.keys() {
@@ -240,21 +256,40 @@ impl Car {
             let authority = tokio::task::spawn_blocking(move || {
                 NodeAuthority::adopt_with_audience(&dir, cert, &member, 0, None, &audience)
             });
+            let attachment = SubnetGrant::try_issue(
+                &subnets,
+                subnets.entity_id().clone(),
+                TopologySubnetId::new(topology.subnet_of(name)),
+                0,
+                entity.clone(),
+                SubnetRights::ATTACH,
+                1,
+                unix_now_secs() - 60,
+                DAY,
+            )?;
             let mesh = MeshBuilder::new("127.0.0.1:0", &psk)?
                 .identity(identity)
-                .subnet(SubnetId::new(&topology.subnet_of(name)))
+                .subnet(SubnetId::new(topology.subnet_of(name)))
+                .subnet_authority(SubnetAuthorityConfig {
+                    authority: subnets.entity_id().clone(),
+                    roots: vec![subnets.entity_id().clone()],
+                    maximum_grant_lifetime_secs: DAY,
+                })
                 .build()
                 .await?;
             mesh.node()
                 .install_node_authority(Arc::new(authority.await??))?;
             mesh.node().set_owner_cert_emission(true)?;
             mesh.start()?;
+            let client = |grant: &OrgDispatcherGrant| {
+                let (cert, grant) = (membership.clone(), grant.clone());
+                let held = OrgCredentials::new(cert, grant, Vec::new(), Vec::new())?;
+                Ok::<_, Error>(mesh.org(held)?)
+            };
+            let broad = grant(DispatcherScope::Any)?;
+            let broad_client = client(&broad)?;
             let clients = (grants.iter())
-                .map(|(service, grant)| {
-                    let (cert, grant) = (membership.clone(), grant.clone());
-                    let held = OrgCredentials::new(cert, grant, Vec::new(), Vec::new())?;
-                    Ok((service.clone(), mesh.org(held)?))
-                })
+                .map(|(service, grant)| Ok((service.clone(), client(grant)?)))
                 .collect::<Result<_, Error>>()?;
             let clock = Clock {
                 start,
@@ -286,7 +321,9 @@ impl Car {
                 membership,
                 grants,
                 clients,
-                broad: grant(DispatcherScope::Any)?,
+                broad,
+                broad_client,
+                attachment: SubnetCredentialSet::Direct(attachment).to_bytes(),
                 bridged,
                 _served: Vec::new(),
                 buses: Vec::new(),
@@ -299,11 +336,14 @@ impl Car {
             nodes,
             started: Started::default(),
             org,
+            subnets,
             tape,
             _disk: disk,
         };
         car.connect().await?;
         let connected = start.elapsed();
+        car.attach().await?;
+        let attached = start.elapsed();
         car.serve(&policy)?;
         car.run_buses(&policy, seed);
         let served = start.elapsed();
@@ -311,7 +351,8 @@ impl Car {
         car.started = Started {
             provisioned,
             connected: connected - provisioned,
-            served: served - connected,
+            attached: attached - connected,
+            served: served - attached,
             found: start.elapsed() - served,
         };
         Ok(car)
@@ -335,15 +376,51 @@ impl Car {
             .await
     }
 
+    fn subnet(&self, node: &str) -> SubnetRef {
+        SubnetRef {
+            authority: self.subnets.entity_id().clone(),
+            path: TopologySubnetId::new(self.topology.subnet_of(node)),
+        }
+    }
+
+    /// Every node tells every other which subnet it is in, and proves it.
+    async fn attach(&self) -> Result<(), Error> {
+        let nodes = || self.nodes.values();
+        let pairs = nodes().flat_map(|from| nodes().map(move |to| (from, to)));
+        futures::stream::iter(pairs.filter(|(from, to)| from.name != to.name))
+            .map(|(from, to)| async move {
+                let (at, subnet) = (to.mesh.node_id(), self.subnet(&from.name));
+                (from
+                    .mesh
+                    .attach_to_subnet_at(at, &from.attachment, subnet, DEADLINE))
+                .await?;
+                Ok::<_, Error>(())
+            })
+            .buffer_unordered(AT_ONCE)
+            .try_collect()
+            .await
+    }
+
     fn serve(&mut self, policy: &Policy) -> Result<(), Error> {
         let names: HashMap<_, _> = (self.nodes.values())
             .map(|node| (node.mesh.node_id(), node.name.clone()))
             .collect();
         let units_at: Arc<HashMap<u64, Vec<String>>> = Arc::new(
             (names.iter())
-                .map(|(id, name)| (*id, self.topology.nodes[name].clone()))
+                .map(|(id, name)| (*id, self.topology.nodes[name].units.clone()))
                 .collect(),
         );
+        let callers_from: HashMap<_, _> = (self.topology.services.values())
+            .map(|service| {
+                let mut callers = self.topology.calling_nodes(service);
+                if callers.is_empty() {
+                    // Its own: no other node is there.
+                    callers.insert(&service.host);
+                }
+                let subnets: Vec<_> = callers.into_iter().map(|node| self.subnet(node)).collect();
+                (service.name.clone(), subnets)
+            })
+            .collect();
         for node in self.nodes.values_mut() {
             for service in hosted(&self.topology, &node.name) {
                 let (name, bridged) = (service.name.clone(), node.bridged.clone());
@@ -365,15 +442,21 @@ impl Car {
                     };
                     async move { answer }
                 };
-                node._served.push(node.mesh.serve_org(
+                if service.name == TWIN_OF {
+                    let same = handler.clone();
+                    let twin = (node.mesh).serve_org(GRANT_TWIN, OrgAccess::SameOrg, same)?;
+                    node._served.push(twin);
+                }
+                node._served.push(node.mesh.serve_org_from(
                     &service.name,
                     OrgAccess::SameOrg,
+                    callers_from[&service.name].clone(),
                     handler,
                 )?);
-                if service.name == OPEN_TWIN_OF {
+                if service.name == TWIN_OF {
                     let bridged = node.bridged.clone();
                     let open = move |_: Ask| {
-                        let answer = Ok(bridged.answer(OPEN_TWIN_OF));
+                        let answer = Ok(bridged.answer(TWIN_OF));
                         async move { answer }
                     };
                     let codec = net_sdk::mesh_rpc::Codec::Json;
@@ -500,7 +583,7 @@ impl Car {
     /// caller's side: what an attacker on that node would do.
     pub async fn force(&self, unit: &str, service: &str, grant: &OrgDispatcherGrant) -> Outcome {
         let node = self.node_of(unit);
-        let provider = self.node_of(&self.topology.services[service].unit);
+        let provider = &self.nodes[&self.topology.services[service].host];
         let intent = OrgProofIntent {
             caller: node.mesh.node().entity_keypair_arc(),
             membership: node.membership.clone(),
@@ -563,8 +646,7 @@ impl Bridged {
 }
 
 fn hosted<'a>(topology: &'a Topology, node: &'a str) -> impl Iterator<Item = &'a Service> + 'a {
-    let units = &topology.nodes[node];
-    (topology.services.values()).filter(move |service| units.contains(&service.unit))
+    (topology.services.values()).filter(move |service| service.host == node)
 }
 
 fn capability(service: &str) -> CapabilityAuthorityId {
