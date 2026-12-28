@@ -8274,7 +8274,7 @@ mod local_service_registry_tests {
 /// `Self` exists in `MeshNode::new`; both it and
 /// [`MeshNode::emit_event_pingwave`] share this one implementation.
 ///
-/// Gated by `min_gap` against the shared `gate`: the first event in a
+/// Gated by the `min_gap` of the shared `gate`: the first event in a
 /// window emits immediately (leading edge); events inside the window
 /// are coalesced into ONE trailing-edge emission scheduled for the
 /// window's end, so an absorbed topology change still converges at
@@ -8294,16 +8294,12 @@ mod local_service_registry_tests {
 fn spawn_event_pingwave(
     short_tasks: &ShortTasks,
     gate: &Arc<parking_lot::Mutex<EventPingwaveGate>>,
-    min_gap: Duration,
     proximity_graph: &Arc<ProximityGraph>,
     sink: &PeerSink,
     peers: &Arc<DashMap<u64, PeerInfo>>,
     partition_filter: &PartitionFilter,
     resend: bool,
 ) {
-    if min_gap == Duration::MAX {
-        return;
-    }
     enum Action {
         EmitNow,
         Defer(Duration),
@@ -8312,6 +8308,10 @@ fn spawn_event_pingwave(
     let now = std::time::Instant::now();
     let action = {
         let mut g = gate.lock();
+        let min_gap = g.min_gap;
+        if min_gap == Duration::MAX {
+            return;
+        }
         match g.last_emit {
             Some(t) if now.saturating_duration_since(t) < min_gap => {
                 if g.deferred_scheduled {
@@ -8410,8 +8410,9 @@ async fn flood_event_pingwave_rounds(
 }
 
 /// Leading-edge + trailing-edge gate for event pingwaves (RT-4).
-#[derive(Default)]
 struct EventPingwaveGate {
+    /// The shortest time between two emissions. `Duration::MAX` disables them.
+    min_gap: Duration,
     /// When the most recent pingwave actually emitted (leading edge
     /// of the current `event_pingwave_min_gap` window).
     last_emit: Option<std::time::Instant>,
@@ -18159,8 +18160,11 @@ impl MeshNode {
         // can't call `emit_event_pingwave`).
         let partition_filter: PartitionFilter = Arc::new(dashmap::DashSet::new());
         let event_pingwave_gate: Arc<parking_lot::Mutex<EventPingwaveGate>> =
-            Arc::new(parking_lot::Mutex::new(EventPingwaveGate::default()));
-        let event_pingwave_min_gap = config.event_pingwave_min_gap;
+            Arc::new(parking_lot::Mutex::new(EventPingwaveGate {
+                min_gap: config.event_pingwave_min_gap,
+                last_emit: None,
+                deferred_scheduled: false,
+            }));
         let event_pingwave_gate_recovery = event_pingwave_gate.clone();
         let short_tasks = Arc::new(ShortTasks::default());
         let short_tasks_recovery = short_tasks.clone();
@@ -18711,7 +18715,6 @@ impl MeshNode {
             spawn_event_pingwave(
                 &short_tasks_recovery,
                 &event_pingwave_gate_recovery,
-                event_pingwave_min_gap,
                 &proximity_graph_recovery,
                 &sink_recovery,
                 &peers_recovery,
@@ -43228,7 +43231,6 @@ impl MeshNode {
         spawn_event_pingwave(
             &self.short_tasks,
             &self.event_pingwave_gate,
-            self.config.event_pingwave_min_gap,
             &self.proximity_graph,
             &self.sink,
             &self.peers,
