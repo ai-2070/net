@@ -1,0 +1,25 @@
+docs/internal/performance/vehicle/w214.seed1.tape.jsonl
+  s_fc24630b08c695::t_1b6bf5dc3b4f62 1-315
+docs/internal/performance/VEHICLE_TESTBED_SCENARIOS.md
+  s_fc24630b08c695::t_1b6bf5dc3b4f62 1-107
+docs/internal/performance/vehicle/g90.seed1.tape.jsonl
+  s_fc24630b08c695::t_1b6bf5dc3b4f62 1-322
+docs/internal/plans/VEHICLE_TESTBED_PLAN.md
+  s_fc24630b08c695::t_1b6bf5dc3b4f62 5-8,304,403-444,457-459
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "22320145efa5ad554db499743ff7dc61b8f3653e",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
