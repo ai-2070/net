@@ -2,8 +2,8 @@
 
 ## Status
 
-**In progress** (2026-12-28, revision 4). No target release. Slice 1 is being built,
-with the G90 first.
+**In progress** (2026-12-28, revision 4). No target release. Slice 1 is built and waits
+for review; see "What slice 1 found".
 
 Revision 4, same day, after approval: protocol fixes and performance work are now
 part of this plan. See "Protocol and performance".
@@ -297,6 +297,54 @@ assumed too.
 - **Known candidates:** a provider's check of the caller's subnet (slice 2), route-hop
   envelopes made by senders (slice 5), the contract version of protected services
   (scenario 7), and a priority for control calls (slice 3).
+
+### What slice 1 found
+
+Both cars run from `sdk/examples/vehicle/`, and `sdk/tests/vehicle.rs` checks them.
+
+| | G90 | W214 |
+|---|---|---|
+| Computers, units | 10, 12 | 12, 14 |
+| Endpoints, services | 143, 188 | 150, 202 |
+| Evidence: maker, related, assumed | 32, 46, 77 | 71, 9, 84 |
+| Calls answered as declared | 316 | 352 |
+| Undeclared calls refused | 1,621 | 2,114 |
+| Undeclared, let through by a shared computer | 115 | 134 |
+| Undeclared, let through by a broad grant | 1,736 | 2,248 |
+| Answers that differ from the topology | 0 | 0 |
+
+- **The two known gaps are real and large.** Exact grants hold: every undeclared
+  call without the right grant is refused. But a unit can use the rights of any
+  other on its computer, and one grant for everything opens every service. In the
+  W214 the shared computer is the cockpit, with third-party apps on it. Slice 2 is
+  about these two.
+- **Fixed: services were not found for 10 s after a start.** A node with more than a
+  few services announced the first ones and then waited out the announcement window
+  (`186159b52`). Now all are found within about 15 to 40 ms.
+- **Changed: a provider verifies a caller's credentials once** (`db267400e`). It is
+  step CC1 of [`ORG_CALL_CREDENTIAL_CACHE_PLAN.md`](ORG_CALL_CREDENTIAL_CACHE_PLAN.md),
+  which requires an independent review before it merges.
+- **Tried and dropped, no measurable gain:** skipping idle streams in the retransmit
+  timer, and a shortcut in the revocation store's poison check. The first may still
+  matter for a parked car's idle load (slice 4).
+
+G90 on an M1 Max over loopback, built with optimization but without LTO, three runs.
+These compare runs and say nothing about a car's hardware:
+
+| | Before | After |
+|---|---|---|
+| Every service found after a start | 10.0 s | 14 ms |
+| Public call, median | 45 us | 45 us |
+| Protected call, median | about 320 us | 115 us |
+| Protected call, p99.9 | about 1,100 us | about 460 us |
+| Whole car, 100 calls at once | not comparable | 48,000 calls/s |
+
+The load figure from before is not comparable: the measurement itself was the limit
+until each caller got its own task.
+
+What is left of a protected call's extra cost is mostly one signature by the caller
+and its check by the provider. Removing those would change what a call proves, which
+that plan rules out, so it needs a decision and not a patch.
 
 ### Alternatives considered
 
