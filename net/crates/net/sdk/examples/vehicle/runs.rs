@@ -2,6 +2,8 @@
 //! measurements.
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -13,8 +15,38 @@ use super::arbiter::Tape;
 use super::car::{noise, Answer, Ask, Car, Outcome, OPEN_TWIN, OPEN_TWIN_OF};
 use super::topology::Error;
 
-pub const G90: &str = include_str!("g90.json");
-pub const G90_POLICY: &str = include_str!("g90.policy.json");
+/// A car, and who races for its brakes.
+pub struct Profile {
+    pub name: &'static str,
+    pub topology: &'static str,
+    pub policy: &'static str,
+    /// Each unit, in reverse order of precedence, and what it looks at first.
+    pub race: [(&'static str, &'static str); 3],
+}
+
+pub const PROFILES: [&Profile; 2] = [&G90, &W214];
+
+pub const G90: Profile = Profile {
+    name: "g90",
+    topology: include_str!("g90.json"),
+    policy: include_str!("g90.policy.json"),
+    race: [
+        ("parking", "brake.state"),
+        ("assistance", "brake.pedal"),
+        ("dynamics", "brake.wheel_speed.fl"),
+    ],
+};
+
+pub const W214: Profile = Profile {
+    name: "w214",
+    topology: include_str!("w214.json"),
+    policy: include_str!("w214.policy.json"),
+    race: [
+        ("parking", "brake.state"),
+        ("assistance", "brake.wheel_speed.fl"),
+        ("restraints", "brake.yaw_rate"),
+    ],
+};
 
 const AT_ONCE: usize = 32;
 
@@ -116,18 +148,15 @@ pub async fn matrix(car: &Car) -> Matrix {
         .await
 }
 
-/// Parking, driver assistance and the dynamics manager ask for the brakes, each
-/// at its own rate and for its own time. All look at the wheels first.
-pub async fn race(car: &Car, seed: u64) -> Result<(), Error> {
+/// Three units ask for the brakes, each at its own rate and for its own time,
+/// on what they looked at just before.
+pub async fn race(car: &Car, profile: &Profile, seed: u64) -> Result<(), Error> {
     const ROUND_MS: u64 = 20;
-    let units = ["parking", "assistance", "dynamics"];
-    let asking = units.iter().enumerate().map(|(n, unit)| async move {
+    let asking = profile.race.iter().enumerate();
+    let asking = asking.map(|(n, (unit, look))| async move {
         let own = seed.wrapping_add(1_000 * n as u64);
         let first = Duration::from_millis(50 * n as u64 + (noise(own) * 50.0) as u64);
         let rounds = 10 + (noise(own + 1) * 10.0) as u64;
-        // Only the dynamics manager may read the wheels; the others read the
-        // pedal, or the state of the brakes.
-        let look = ["brake.state", "brake.pedal", "brake.wheel_speed.fl"][n];
         tokio::time::sleep(first).await;
         for round in 0..rounds {
             let seen = car.call(unit, look, 0.0, Vec::new()).await?;
@@ -162,17 +191,22 @@ pub fn handovers(tape: &Tape) -> String {
     changes.join(", ")
 }
 
-/// Calls from one unit at a time, then from the whole car at once.
-pub async fn latency(car: &Car, calls: usize) -> Result<Vec<String>, Error> {
-    let mut lines = Vec::new();
-    let caller = &car.node_of("dynamics").mesh;
+/// Calls from the first in line for the brakes, one after another: to a public
+/// service, and to a protected one that does the same.
+pub async fn one_at_a_time(
+    car: &Car,
+    profile: &Profile,
+    calls: usize,
+) -> Result<(Times, Times), Error> {
+    let (unit, _) = profile.race[2];
+    let caller = &car.node_of(unit).mesh;
     let provider = car.node_of("brake").mesh.node_id();
     let mut open = Times::new()?;
     let mut protected = Times::new()?;
     // Taking turns, so that whatever else the machine does hits both.
     for _ in 0..calls {
         let ask = Ask {
-            unit: "dynamics".into(),
+            unit: unit.into(),
             setpoint: 0.0,
             inputs: Vec::new(),
         };
@@ -181,43 +215,54 @@ pub async fn latency(car: &Car, calls: usize) -> Result<Vec<String>, Error> {
         (caller.call_typed::<_, Answer>(provider, OPEN_TWIN, &ask, options)).await?;
         open.add(sent);
         let sent = Instant::now();
-        car.call("dynamics", OPEN_TWIN_OF, 0.0, Vec::new()).await?;
+        car.call(unit, OPEN_TWIN_OF, 0.0, Vec::new()).await?;
         protected.add(sent);
     }
-    lines.push(format!("public, one at a time:    {open}"));
-    lines.push(format!("protected, one at a time: {protected}"));
-
-    let rights: Vec<_> = (car.topology.services.values())
-        .flat_map(|service| service.callers.iter().map(move |unit| (unit, service)))
-        .filter(|(unit, service)| car.topology.crosses(unit, service))
-        .collect();
-    for at_once in [10, 100] {
-        let mut busy = Times::new()?;
-        let start = Instant::now();
-        let mut answers = futures::stream::iter(rights.iter().cycle().take(calls))
-            .map(|(unit, service)| async move {
-                let sent = Instant::now();
-                car.call(unit, &service.name, 0.0, Vec::new())
-                    .await
-                    .map(|_| sent)
-            })
-            .buffer_unordered(at_once);
-        let mut failed = 0;
-        while let Some(answer) = answers.next().await {
-            match answer {
-                Ok(sent) => busy.add(sent),
-                Err(_) => failed += 1,
-            }
-        }
-        let rate = calls as f64 / start.elapsed().as_secs_f64();
-        lines.push(format!(
-            "whole car, {at_once:>3} at once:   {busy}, {rate:.0} calls/s, {failed} failed"
-        ));
-    }
-    Ok(lines)
+    Ok((open, protected))
 }
 
-struct Times(Histogram<u64>);
+/// Every declared caller of every service in turn, `at_once` calls at a time,
+/// each of those in a task of its own: the car's computers do not wait for each
+/// other to send.
+pub async fn whole_car(car: &Arc<Car>, at_once: usize, calls: usize) -> Result<String, Error> {
+    let rights: Arc<Vec<_>> = Arc::new(
+        (car.topology.services.values())
+            .flat_map(|service| service.callers.iter().map(move |unit| (unit, service)))
+            .filter(|(unit, service)| car.topology.crosses(unit, service))
+            .map(|(unit, service)| (unit.clone(), service.name.clone()))
+            .collect(),
+    );
+    let next = Arc::new(AtomicUsize::new(0));
+    let start = Instant::now();
+    let callers = (0..at_once).map(|_| {
+        let (car, rights, next) = (car.clone(), rights.clone(), next.clone());
+        tokio::spawn(async move {
+            let (mut busy, mut failed) = (Times::new()?, 0);
+            loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= calls {
+                    return Ok::<_, Error>((busy, failed));
+                }
+                let (unit, service) = &rights[n % rights.len()];
+                let sent = Instant::now();
+                match car.call(unit, service, 0.0, Vec::new()).await {
+                    Ok(_) => busy.add(sent),
+                    Err(_) => failed += 1,
+                }
+            }
+        })
+    });
+    let (mut busy, mut failed) = (Times::new()?, 0);
+    for caller in callers.collect::<Vec<_>>() {
+        let (own, own_failed) = caller.await??;
+        busy.0.add(own.0)?;
+        failed += own_failed;
+    }
+    let rate = calls as f64 / start.elapsed().as_secs_f64();
+    Ok(format!("{busy}, {rate:.0} calls/s, {failed} failed"))
+}
+
+pub struct Times(Histogram<u64>);
 
 impl Times {
     fn new() -> Result<Self, Error> {

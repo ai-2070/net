@@ -20,17 +20,27 @@ use std::time::Duration;
 
 use arbiter::{Arbiter, Event, Policy, Tape};
 use car::Car;
+use runs::{Profile, G90, W214};
 use topology::{Evidence, Topology};
 
-fn g90() -> Topology {
-    Topology::read(runs::G90, "specialized").expect("the G90's topology")
+fn topology(profile: &Profile) -> Topology {
+    Topology::read(profile.topology, "specialized").expect("a topology")
 }
 
 /// Every unit against every service: the answer is the topology's, and the
 /// known gaps are exactly the ones it lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_call_is_answered_only_where_the_topology_says() {
-    let topology = g90();
+async fn the_g90_answers_a_call_only_where_its_topology_says() {
+    check_every_call(&G90).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_w214_answers_a_call_only_where_its_topology_says() {
+    check_every_call(&W214).await;
+}
+
+async fn check_every_call(profile: &Profile) {
+    let topology = topology(profile);
     let sources = topology.evidence();
     println!("evidence: {sources:?}");
     assert!(sources[&Evidence::Maker] > 0 && sources[&Evidence::Assumed] > 0);
@@ -43,7 +53,7 @@ async fn a_call_is_answered_only_where_the_topology_says() {
     let (units, services) = (topology.units.len(), topology.services.len());
 
     let skew = BTreeMap::new();
-    let car = Car::start(topology, runs::G90_POLICY, 1, &skew).await;
+    let car = Car::start(topology, profile.policy, 1, &skew).await;
     let car = car.expect("the car starts");
     // The announcements of a node with 50 services took 10 s to go out.
     let found = car.started.found;
@@ -68,19 +78,19 @@ async fn a_call_is_answered_only_where_the_topology_says() {
 async fn a_race_is_decided_the_same_from_its_tape() {
     let skew = [("assistance", 40), ("brake", -20)].map(|(node, ms)| (node.to_string(), ms));
     let skew = BTreeMap::from(skew);
-    let car = Car::start(g90(), runs::G90_POLICY, 7, &skew).await;
+    let car = Car::start(topology(&G90), G90.policy, 7, &skew).await;
     let car = car.expect("the car starts");
-    runs::race(&car, 7).await.expect("everyone may ask");
+    runs::race(&car, &G90, 7).await.expect("everyone may ask");
     let tape = car.tape();
     println!("{}", runs::handovers(&tape));
 
     let text = tape.to_json_lines().expect("a tape is JSON");
     let read = Tape::from_json_lines(&text).expect("and is read back");
     for _ in 0..2 {
-        let again = read.replay(runs::G90_POLICY).expect("the same rules");
+        let again = read.replay(G90.policy).expect("the same rules");
         assert_eq!(again.to_json_lines().expect("JSON"), text);
     }
-    let other = runs::G90_POLICY.replace("\"valid_ms\": 100", "\"valid_ms\": 101");
+    let other = G90.policy.replace("\"valid_ms\": 100", "\"valid_ms\": 101");
     assert!(read.replay(&other).is_err(), "decided by other rules");
 
     let applied: Vec<_> = tape
@@ -113,7 +123,7 @@ async fn a_race_is_decided_the_same_from_its_tape() {
 
 #[test]
 fn the_first_in_precedence_holds_until_its_request_is_too_old() {
-    let rules: Policy = serde_json::from_str(runs::G90_POLICY).expect("the policy");
+    let rules: Policy = serde_json::from_str(G90.policy).expect("the policy");
     let mut brakes = Arbiter::new(rules["brake.decelerate"].clone());
     let ms = |ms: u64| ms * 1_000_000;
     let ask = |unit: &str, setpoint| Event::Asked {

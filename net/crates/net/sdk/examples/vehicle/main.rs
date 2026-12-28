@@ -1,16 +1,17 @@
-//! A BMW M5 (G90) on Net: ten computers, 143 sensors and actuators behind
-//! them, and 188 services in one organization.
+//! A car on Net, in one organization: a BMW M5 (G90) or a Mercedes-Benz
+//! E-Class (W214). Ten or twelve computers, about 150 sensors and actuators
+//! behind them, and about 200 services.
 //!
 //! ```text
 //! cargo run --release -p net-mesh-sdk --features net,cortex --example vehicle -- \
-//!     [--layout specialized] [--seed 1] [--calls 20000] [--tape run.jsonl]
+//!     [--car g90] [--layout specialized] [--seed 1] [--calls 20000] [--tape run.jsonl]
 //! cargo run --release -p net-mesh-sdk --features net,cortex --example vehicle -- \
-//!     --replay run.jsonl
+//!     [--car g90] --replay run.jsonl
 //! ```
 //!
 //! It starts the car, tries every unit against every service, races several
 //! units for the brakes, and measures calls. What is known about the real car
-//! and what is assumed is in `g90.json`; the plan is
+//! and what is assumed is in `g90.json` and `w214.json`; the plan is
 //! `docs/internal/plans/VEHICLE_TESTBED_PLAN.md`.
 
 mod arbiter;
@@ -30,9 +31,12 @@ fn option(name: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
+    let car = option("--car").unwrap_or_else(|| runs::G90.name.into());
+    let mut profiles = runs::PROFILES.into_iter();
+    let profile = (profiles.find(|p| p.name == car)).ok_or_else(|| format!("no car {car}"))?;
     if let Some(path) = option("--replay") {
         let tape = arbiter::Tape::from_json_lines(&std::fs::read_to_string(path)?)?;
-        let again = tape.replay(runs::G90_POLICY)?;
+        let again = tape.replay(profile.policy)?;
         let same = again.to_json_lines()? == tape.to_json_lines()?;
         println!("seed {}, decided the same: {same}", tape.seed);
         println!("  {}", runs::handovers(&again));
@@ -42,7 +46,7 @@ async fn main() -> Result<(), Error> {
     let seed = option("--seed").map_or(Ok(1), |seed| seed.parse())?;
     let calls: usize = option("--calls").map_or(Ok(20_000), |calls| calls.parse())?;
 
-    let topology = Topology::read(runs::G90, &layout)?;
+    let topology = Topology::read(profile.topology, &layout)?;
     println!("{}, {layout}, seed {seed}", topology.car);
     let endpoints = topology.services.values().filter(|s| s.endpoint.is_some());
     println!(
@@ -54,7 +58,7 @@ async fn main() -> Result<(), Error> {
     );
     println!("  evidence: {:?}", topology.evidence());
 
-    let car = Car::start(topology, runs::G90_POLICY, seed, &BTreeMap::new()).await?;
+    let car = Car::start(topology, profile.policy, seed, &BTreeMap::new()).await?;
     let grants: usize = car.nodes.values().map(|node| node.grants.len()).sum();
     println!("  {grants} grants");
     let took = &car.started;
@@ -69,10 +73,10 @@ async fn main() -> Result<(), Error> {
         println!("  known gap, {gap}: {why}");
     }
 
-    runs::race(&car, seed).await?;
+    runs::race(&car, profile, seed).await?;
     let tape = car.tape();
     let text = tape.to_json_lines()?;
-    let same = tape.replay(runs::G90_POLICY)?.to_json_lines()? == text;
+    let same = tape.replay(profile.policy)?.to_json_lines()? == text;
     println!("race for the brakes\n  {}", runs::handovers(&tape));
     println!(
         "  {} lines on the tape, replayed the same: {same}",
@@ -83,8 +87,12 @@ async fn main() -> Result<(), Error> {
     }
 
     println!("calls");
-    for line in runs::latency(&car, calls).await? {
-        println!("  {line}");
+    let car = std::sync::Arc::new(car);
+    let (open, protected) = runs::one_at_a_time(&car, profile, calls).await?;
+    println!("  public, one at a time:    {open}\n  protected, one at a time: {protected}");
+    for at_once in [10, 100] {
+        let busy = runs::whole_car(&car, at_once, calls).await?;
+        println!("  whole car, {at_once:>3} at once:   {busy}");
     }
     Ok(())
 }
