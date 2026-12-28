@@ -14,7 +14,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use net::adapter::net::rtc::{connect_rtc_loopback, RtcConfig, RtcPeerId, RtcSubmitError};
+use net::adapter::net::rtc::{
+    connect_rtc_loopback, RtcConfig, RtcDriverHandle, RtcPeerId, RtcSubmitError,
+};
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, PeerAddr, SocketBufferConfig};
 use net::adapter::Adapter;
 use net::event::{batch_process_nonce, Batch, InternalEvent};
@@ -99,7 +101,7 @@ async fn reserved_slots_refuse_at_admission_with_nothing_enqueued() {
 
     // Pause the pump so the queue can actually fill: with the driver
     // running, a loopback channel drains faster than this loop fills.
-    driver.hooks().set_pump_paused(true);
+    pause_pump(driver, id_a).await;
 
     // The node's own traffic (heartbeats, announcements) shares this
     // queue, so the counters are read as deltas and the loop's own
@@ -146,6 +148,22 @@ async fn reserved_slots_refuse_at_admission_with_nothing_enqueued() {
     assert_eq!(as_io.kind(), std::io::ErrorKind::WouldBlock);
 }
 
+/// Pause the pump with nothing of the node's own left in the channel. The driver
+/// looks at the pause once per pass, so a pass that is under way still drains the
+/// queue and publishes what it wrote: wait for it, and start over if it did.
+async fn pause_pump(driver: &RtcDriverHandle, id: RtcPeerId) {
+    for _ in 0..100 {
+        driver.hooks().set_pump_paused(true);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if driver.transport().published_buffered(id) == Some(0) {
+            return;
+        }
+        driver.hooks().set_pump_paused(false);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the channel never drained");
+}
+
 /// EXIT: the reserved-BYTES bound holds while the advisory reading is
 /// stale — the driver is paused mid-drain, so the published reading
 /// cannot be what is doing the work.
@@ -159,7 +177,7 @@ async fn the_reserved_byte_bound_holds_while_the_advisory_is_stale() {
     let (a, _b, id_a, _) = pair_with(small, rtc_config()).await;
     let driver = a.rtc_driver().expect("driver");
     let transport = driver.transport();
-    driver.hooks().set_pump_paused(true);
+    pause_pump(driver, id_a).await;
 
     let stale = transport
         .published_buffered(id_a)
@@ -410,7 +428,7 @@ async fn each_outbound_class_takes_its_stated_disposition() {
     };
     let (a, b, id_a, _) = pair_with(tiny, rtc_config()).await;
     let driver = a.rtc_driver().expect("driver");
-    driver.hooks().set_pump_paused(true);
+    pause_pump(driver, id_a).await;
 
     // Saturate the reserved bound.
     let _ = driver.transport().submit(&[0u8; 128], id_a);
