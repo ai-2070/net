@@ -181,6 +181,7 @@ mod stream {
 }
 #[cfg(feature = "cortex")]
 mod service_descriptions;
+mod short_tasks;
 #[cfg(feature = "cortex")]
 mod single_flight;
 mod stream_grants;

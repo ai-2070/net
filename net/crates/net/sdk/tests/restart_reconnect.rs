@@ -346,3 +346,27 @@ async fn an_explicit_noise_key_overrides_the_derived_one() {
         *anon().await.inner().public_key()
     );
 }
+
+/// A new session starts tasks that go on for seconds: the replay of what the
+/// node holds, repeated pingwaves. They held the socket past `shutdown`, so a
+/// node that restarted at once found its own port taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_port_is_free_when_shutdown_returns() {
+    let t = Timing {
+        heartbeat_ms: 5_000,
+        session_timeout_ms: 30_000,
+        poll_ms: 100,
+    };
+    let a = build("127.0.0.1:0", SEED_A, &t).await;
+    let b = build("127.0.0.1:0", SEED_B, &t).await;
+    a.start().expect("start a");
+    b.start().expect("start b");
+    let at = b.inner().local_addr();
+    // The node that is dialed is the one that replays.
+    a.connect_via(&at.to_string(), b.public_key(), b.inner().node_id())
+        .await
+        .expect("connect");
+    b.shutdown().await.expect("shutdown");
+    let again = build(&at.to_string(), SEED_B, &t).await;
+    assert_eq!(again.inner().local_addr(), at);
+}

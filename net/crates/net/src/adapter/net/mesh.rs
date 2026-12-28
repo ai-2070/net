@@ -58,6 +58,7 @@ use super::identity::{
     SUBPROTOCOL_IDENTITY_PROOF,
 };
 use super::pool::PacketBuilder;
+use super::short_tasks::ShortTasks;
 use super::stream_grants::{AckWait, GrantsByStream, PendingGrants, PendingStreamGrant};
 
 use super::behavior::broadcast::{
@@ -3540,6 +3541,7 @@ impl Drop for ClearOnDrop {
 #[derive(Clone)]
 struct DispatchCtx {
     local_node_id: u64,
+    short_tasks: Arc<ShortTasks>,
     /// [`MeshNodeConfig::enable_shared_datagrams`].
     shared_datagrams: bool,
     /// Accepted pingwaves for the forwarder task (perf audit 61).
@@ -8286,6 +8288,7 @@ mod local_service_registry_tests {
 /// would be pure duplicate traffic. The sends run on a spawned task
 /// so callers — including sync callbacks — never block on socket I/O.
 fn spawn_event_pingwave(
+    short_tasks: &ShortTasks,
     gate: &Arc<parking_lot::Mutex<EventPingwaveGate>>,
     min_gap: Duration,
     proximity_graph: &Arc<ProximityGraph>,
@@ -8325,7 +8328,7 @@ fn spawn_event_pingwave(
         Action::EmitNow => {
             // Leading edge: `resend` callers send two rounds.
             let rounds = if resend { 2 } else { 1 };
-            tokio::spawn(flood_event_pingwave_rounds(
+            short_tasks.spawn(flood_event_pingwave_rounds(
                 rounds,
                 proximity_graph.clone(),
                 sink.clone(),
@@ -8343,7 +8346,7 @@ fn spawn_event_pingwave(
             let sink = sink.clone();
             let peers = peers.clone();
             let filter = partition_filter.clone();
-            tokio::spawn(async move {
+            short_tasks.spawn(async move {
                 tokio::time::sleep(delay).await;
                 {
                     let mut g = gate.lock();
@@ -17567,6 +17570,8 @@ pub struct MeshNode {
     /// 2026-11-14 FABI-02). A sync lock, never held across an await; taken
     /// before `tasks` (and the routing slot), never after.
     lifecycle_mu: parking_lot::Mutex<()>,
+    /// Tasks nobody waits for, which end with the node.
+    short_tasks: Arc<ShortTasks>,
     /// Shutdown flag
     shutdown: Arc<AtomicBool>,
     /// Shutdown notifier
@@ -18153,6 +18158,9 @@ impl MeshNode {
             Arc::new(parking_lot::Mutex::new(EventPingwaveGate::default()));
         let event_pingwave_min_gap = config.event_pingwave_min_gap;
         let event_pingwave_gate_recovery = event_pingwave_gate.clone();
+        let short_tasks = Arc::new(ShortTasks::default());
+        let short_tasks_recovery = short_tasks.clone();
+        let short_tasks_failure = short_tasks.clone();
         let proximity_graph_recovery = proximity_graph.clone();
         let sink_recovery = sink.clone();
         let peers_recovery = peers.clone();
@@ -18672,7 +18680,7 @@ impl MeshNode {
                 return;
             }
             // On a task of its own: this callback must not wait for sockets.
-            tokio::spawn(run_route_withdrawal_flood(
+            short_tasks_failure.spawn(run_route_withdrawal_flood(
                 route_withdraw_seq_failure.clone(),
                 route_withdraw_damper_failure.clone(),
                 sink_withdraw.clone(),
@@ -18697,6 +18705,7 @@ impl MeshNode {
             // pingwaves resume on its heartbeats; this one refreshes
             // routes THROUGH us for third parties.
             spawn_event_pingwave(
+                &short_tasks_recovery,
                 &event_pingwave_gate_recovery,
                 event_pingwave_min_gap,
                 &proximity_graph_recovery,
@@ -19347,6 +19356,7 @@ impl MeshNode {
             auth_failures: Arc::new(DashMap::new()),
             tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             lifecycle_mu: parking_lot::Mutex::new(()),
+            short_tasks,
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             pending_stream_grants: Arc::default(),
@@ -34213,6 +34223,7 @@ impl MeshNode {
     /// org sensing dispatch operations can obtain one from `&self`.
     fn dispatch_ctx(&self) -> DispatchCtx {
         DispatchCtx {
+            short_tasks: self.short_tasks.clone(),
             local_node_id: self.node_id,
             pingwave_forwards: self.pingwave_forwards.clone(),
             shutdown: self.shutdown.clone(),
@@ -38088,7 +38099,7 @@ impl MeshNode {
         } else {
             None
         };
-        tokio::spawn(async move {
+        ctx.short_tasks.spawn(async move {
             match sink.send(&payload, next_hop).await {
                 Ok(_) => {
                     // `commit` disarms the guard and drops it, so the
@@ -38232,8 +38243,9 @@ impl MeshNode {
                 slot.insert(fresh);
             }
         }
+        let tasks = ctx.short_tasks.clone();
         let ctx = ctx.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let window = ctx.probe_window;
             for _ in 0..PROBES_PER_ROUND {
                 Self::send_session_probe(
@@ -43195,6 +43207,7 @@ impl MeshNode {
     /// duplicate mesh-wide flood.
     fn emit_event_pingwave(&self, resend: bool) {
         spawn_event_pingwave(
+            &self.short_tasks,
             &self.event_pingwave_gate,
             self.config.event_pingwave_min_gap,
             &self.proximity_graph,
@@ -48180,8 +48193,9 @@ impl MeshNode {
                     moved |= Self::reconcile_sensing_leader_fold_one(ctx, &capability_id, now);
                 }
                 SensingFoldGateDecision::Defer { remaining, token } => {
+                    let tasks = ctx.short_tasks.clone();
                     let ctx = ctx.clone();
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         tokio::time::sleep(remaining).await;
                         // Exactly one boundary run per window: reclaim
                         // with the token THIS window minted, so a
@@ -60373,7 +60387,7 @@ impl MeshNode {
             self.peers.clone(),
             self.sink.clone(),
         );
-        tokio::spawn(Self::replay_relay_announcements(
+        (self.short_tasks).spawn(Self::replay_relay_announcements(
             peer_node_id,
             relay,
             parts,
@@ -64304,6 +64318,13 @@ impl Adapter for MeshNode {
         // tidy-up detail — it holds whatever it was holding while the
         // node it belongs to is being torn down — so it is named at
         // `warn`, not swallowed.
+        let short = tokio::time::timeout(SHUTDOWN_TASK_JOIN, self.short_tasks.end());
+        if short.await.is_err() {
+            tracing::warn!(
+                node = format!("{:#x}", self.node_id()),
+                "shutdown: a short task could not be cancelled; proceeding without it"
+            );
+        }
         let tasks = { std::mem::take(&mut *self.tasks.lock()) };
         for mut handle in tasks {
             if tokio::time::timeout(SHUTDOWN_TASK_JOIN, &mut handle)
