@@ -249,7 +249,7 @@ async fn brake(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
     let killed = fleet.kill(&node)?;
     tokio::time::sleep(OFF).await;
     let starting = fleet.car.now_ns();
-    let woke = fleet.wake(&[node.clone()]).await?;
+    let woke = fleet.wake(std::slice::from_ref(&node)).await?;
     pause(300).await;
     let watches = end(fleet, &mut report).await?;
     let to_it = |calls: &&Calls| fleet.car.topology.services[&calls.service].host == node;
@@ -416,7 +416,7 @@ async fn cockpit(fleet: &Fleet) -> Result<Report, Error> {
     start(fleet, &past).await?;
     pause(300).await;
     let killed = fleet.kill(&node)?;
-    let woke = fleet.wake(&[node.clone()]).await?;
+    let woke = fleet.wake(std::slice::from_ref(&node)).await?;
     // What the instruments show comes from these.
     let topology = &fleet.car.topology;
     let shown: Vec<_> = (topology.services.values())

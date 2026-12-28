@@ -241,11 +241,11 @@ impl Running {
             }
             Do::ProveTo(others) => match &*self.booted.lock().await {
                 Some(node) => prove(node, &others).await?,
-                None => prove(&*car.node(name), &others).await?,
+                None => prove(&car.node(name), &others).await?,
             },
             Do::BeInSubnetAt(others) => match &*self.booted.lock().await {
                 Some(node) => settle(node, &others).await?,
-                None => settle(&*car.node(name), &others).await?,
+                None => settle(&car.node(name), &others).await?,
             },
             Do::Serve => {
                 let node = self.booted.lock().await.take();
