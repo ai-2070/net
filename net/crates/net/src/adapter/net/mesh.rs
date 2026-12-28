@@ -4835,8 +4835,9 @@ pub struct MeshNodeConfig {
     /// that re-announce in tight loops.
     ///
     /// [`Self::announce_burst`] in-window announces go out at once before
-    /// coalescing starts, so the window limits sustained churn rather than
-    /// a burst of registrations.
+    /// coalescing starts, and those after them wait for a flush that comes
+    /// after 10 ms, then 20 ms, and so on up to the window. So the window
+    /// limits sustained churn rather than a burst of registrations.
     pub min_announce_interval: Duration,
     /// How many announces inside [`Self::min_announce_interval`] go out at
     /// once instead of coalescing. A token bucket of this capacity,
@@ -4844,8 +4845,9 @@ pub struct MeshNodeConfig {
     /// broadcast per window while a node that registers several
     /// capabilities in a row (a restart re-registering its handlers, say)
     /// advertises each within the announce debounce instead of waiting out
-    /// the window (RECONNECTION_LATENCY_PLAN slice 1). `0` restores pure
-    /// coalescing. Default 4.
+    /// the window (RECONNECTION_LATENCY_PLAN slice 1). A longer burst is
+    /// announced within about twice the time it took. `0` restores pure
+    /// coalescing: everything in the window waits for its end. Default 4.
     pub announce_burst: u32,
 
     /// Whether the caller EXPLICITLY supplied this node's identity, as opposed
@@ -7330,7 +7332,13 @@ struct AnnounceGate {
     /// When `burst_tokens` was last brought up to date. `None` = never
     /// spent: the bucket starts full.
     burst_at: Option<std::time::Instant>,
+    /// How long the latest deferred flush was made to wait, and when it was
+    /// scheduled ([`Self::next_deferral`]).
+    deferral: Option<(Duration, std::time::Instant)>,
 }
+
+/// The first wait of an announce past the burst ([`AnnounceGate::next_deferral`]).
+const ANNOUNCE_SETTLE: Duration = Duration::from_millis(10);
 
 /// Default [`MeshNodeConfig::announce_burst`].
 const DEFAULT_ANNOUNCE_BURST: u32 = 4;
@@ -7358,6 +7366,34 @@ impl AnnounceGate {
             self.burst_tokens = tokens;
             false
         }
+    }
+
+    /// How long an in-window announce without a token waits to go out with
+    /// whatever follows it: [`ANNOUNCE_SETTLE`], and twice as long each time,
+    /// up to what is `left` of the window. The waits of a burst add up to about
+    /// the burst itself, so its last announce is out about as long after it as
+    /// it lasted, however many there were. Before, a node that registered more
+    /// services than the bucket holds went quiet for the rest of the window
+    /// with only the first of them announced. Churn that goes on soon waits
+    /// whole windows, and starts over after two quiet ones.
+    fn next_deferral(
+        &mut self,
+        now: std::time::Instant,
+        window: Duration,
+        left: Duration,
+        burst: u32,
+    ) -> Duration {
+        if burst == 0 {
+            return left;
+        }
+        let wait = match self.deferral {
+            Some((wait, at)) if now.saturating_duration_since(at) < window * 2 => {
+                wait.saturating_mul(2).min(window)
+            }
+            _ => ANNOUNCE_SETTLE,
+        };
+        self.deferral = Some((wait, now));
+        wait.min(left)
     }
 }
 
@@ -19186,6 +19222,7 @@ impl MeshNode {
                 last_broadcast_exposure_generation: 0,
                 burst_tokens: 0.0,
                 burst_at: None,
+                deferral: None,
             })),
             local_emission: Arc::new(ArcSwapOption::empty()),
             user_caps: Arc::new(parking_lot::RwLock::new(None)),
@@ -56729,7 +56766,10 @@ impl MeshNode {
                         // a task orphaned by a rate-limit-floor reset
                         // can't fire against this claim (Finding 12).
                         gate.deferral_generation = gate.deferral_generation.wrapping_add(1);
-                        let (delay, generation) = (min_interval - e, gate.deferral_generation);
+                        let generation = gate.deferral_generation;
+                        let burst = self.config.announce_burst;
+                        let left = min_interval - e;
+                        let delay = gate.next_deferral(now, min_interval, left, burst);
                         // Never spawn under the gate lock (unchanged ordering).
                         drop(gate);
                         self.spawn_deferred_announce(delay, generation);
@@ -83256,7 +83296,59 @@ mod announce_burst_tests {
             last_broadcast_exposure_generation: 0,
             burst_tokens: 0.0,
             burst_at: None,
+            deferral: None,
         }
+    }
+
+    /// However many announces a burst has, the last goes out about as long
+    /// after it as the burst lasted, and not at the end of the window.
+    #[test]
+    fn a_burst_waits_about_as_long_as_it_lasted() {
+        let window = Duration::from_secs(10);
+        for lasts in [5, 50, 500, 2_000].map(Duration::from_millis) {
+            let mut gate = gate();
+            let start = Instant::now();
+            let (mut now, mut flushes) = (start, 0);
+            // An announce follows every flush at once, until the burst is over.
+            while now < start + lasts {
+                now += gate.next_deferral(now, window, window, 4);
+                flushes += 1;
+            }
+            let late = now - (start + lasts);
+            assert!(
+                late <= lasts + Duration::from_millis(10),
+                "{late:?} after a burst of {lasts:?}"
+            );
+            assert!(flushes <= 9, "{flushes} flushes for {lasts:?}");
+        }
+    }
+
+    /// Churn that does not stop ends up at one broadcast per window, and two
+    /// quiet windows make the next burst quick again.
+    #[test]
+    fn churn_waits_whole_windows_until_it_stops() {
+        let mut gate = gate();
+        let window = Duration::from_secs(10);
+        let mut now = Instant::now();
+        for _ in 0..12 {
+            now += gate.next_deferral(now, window, window, 4);
+        }
+        assert_eq!(gate.next_deferral(now, window, window, 4), window);
+        now += window * 2;
+        let wait = gate.next_deferral(now, window, window, 4);
+        assert_eq!(wait, super::ANNOUNCE_SETTLE);
+    }
+
+    /// Never past the end of the window, and `announce_burst = 0` waits for it.
+    #[test]
+    fn a_deferral_ends_with_the_window() {
+        let mut gate = gate();
+        let window = Duration::from_secs(10);
+        let left = Duration::from_millis(3);
+        let now = Instant::now();
+        assert_eq!(gate.next_deferral(now, window, left, 4), left);
+        let left = Duration::from_secs(7);
+        assert_eq!(gate.next_deferral(now, window, left, 0), left);
     }
 
     /// A full bucket sends exactly `burst` in-window announces at once, then
