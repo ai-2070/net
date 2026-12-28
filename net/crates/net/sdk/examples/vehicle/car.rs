@@ -402,8 +402,10 @@ impl Car {
                 let bridged = node.bridged.clone();
                 node.buses.push(tokio::spawn(async move {
                     let mut cycle = every(period);
-                    for n in 0.. {
+                    let mut n = 0_u64;
+                    loop {
                         cycle.tick().await;
+                        n += 1;
                         for (service, own) in &sensors {
                             *bridged.samples[service].lock() = Sample {
                                 value: noise(own.wrapping_add(n)),
