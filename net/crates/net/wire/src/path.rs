@@ -263,7 +263,11 @@ impl State {
         let now = SystemClock::now();
         self.round_trip = round_trip;
         let least = self.least_with(round_trip, now);
-        let queue = (least / 8).clamp(Duration::from_millis(4), Duration::from_millis(16));
+        // On a short path 4 ms are many round trips. A socket on Linux holds
+        // some 40 full packets, and overflows long before.
+        let queue = (least / 8)
+            .max((least * 2).min(Duration::from_millis(4)))
+            .min(Duration::from_millis(16));
         if self.round_began.is_none_or(|began| sent_at >= began) {
             if self.round_samples > 0 {
                 self.queued = self.round_least > least + queue;
@@ -646,6 +650,29 @@ mod tests {
             round(&mut state);
         }
         assert!(!round(&mut state));
+    }
+
+    /// What is a queue depends on how long the path is.
+    #[test]
+    fn a_short_path_shows_a_short_queue() {
+        let us = Duration::from_micros;
+        let long_ago = SystemClock::now() - us(60_000_000);
+        for (path_takes, with_queue, queued) in [
+            (200, 500, false),
+            (200, 700, true),
+            (3_000, 6_500, false),
+            (3_000, 7_500, true),
+        ] {
+            let (path, _) = shares::<0>();
+            let mut state = path.state.lock();
+            state.watch_round_trip(us(path_takes), long_ago);
+            state.round_began = None;
+            state.round_samples = 0;
+            for _ in 0..ROUND_SAMPLES {
+                state.watch_round_trip(us(with_queue), long_ago);
+            }
+            assert_eq!(state.queued, queued, "{path_takes} µs, then {with_queue}");
+        }
     }
 
     #[test]
