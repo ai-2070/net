@@ -1,0 +1,35 @@
+net/crates/net/.config/nextest.toml
+  s_778d92749f7a73::t_7c747a13ca6d62 118
+web/src/content/docs/concepts/organizations.md
+  s_778d92749f7a73::t_3fea8fef8489c5 86-95
+net/crates/net/tests/public_hub.rs
+  s_778d92749f7a73::t_7c747a13ca6d62 1-478
+docs/internal/plans/PUBLIC_MESH_JOIN_PLAN.md
+  s_778d92749f7a73::t_41afa7c5ed74b6 12,32-34,37,100-104,107-132,135-137,152-153,182-183,239,257,263,327-331,333-337,343-346,383-387,391-394,406-407
+  s_778d92749f7a73::t_3fea8fef8489c5 6,13,35-36,133-134,186-222,235-236,258-262,264-267,332,338-341,347-364,388-390,396-400,408-409
+  s_778d92749f7a73::t_7c747a13ca6d62 7-9,105,342
+  s_778d92749f7a73::t_cd2ddf3fd23513 14-16,308-309
+  s_778d92749f7a73::t_2980db1c599d99 106
+net/crates/net/docs/ORGANIZATIONS.md
+  s_778d92749f7a73::t_3fea8fef8489c5 96-110
+.github/workflows/ci.yml
+  s_778d92749f7a73::t_7c747a13ca6d62 1486
+net/crates/net/cli/tests/fixtures/enrollment/README.md
+  s_778d92749f7a73::t_35b09a1089165f 153-155
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a47d8be7bf5c10699ef66817b7631888358bc92b",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
