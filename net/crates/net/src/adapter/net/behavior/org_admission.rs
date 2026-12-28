@@ -1937,6 +1937,58 @@ mod tests {
         assert_eq!(refused, AdmissionDenied::MembershipInvalid);
     }
 
+    /// A provider that requires fresh revocation material asks for it of known
+    /// credentials too.
+    #[test]
+    fn known_credentials_still_need_fresh_revocations() {
+        let floors = empty_floors();
+        let verified = VerifiedCredentials::default();
+        let proof = cross_org_proof();
+        let ctx = cross_org_ctx(&floors).with_verified(&verified);
+        admit(&ctx, &proof, &AdmissionReplayGuard::with_defaults()).expect("admitted");
+        let stale = |_: &OrgId, _: u64| false;
+        let ctx = cross_org_ctx(&floors)
+            .with_verified(&verified)
+            .with_revocation_freshness(&stale);
+        let refused = admit(&ctx, &proof, &AdmissionReplayGuard::with_defaults());
+        assert_eq!(refused, Err(AdmissionDenied::RevocationsStale));
+    }
+
+    /// Whether the credentials are verified or known, each proof gets the same
+    /// answer as from a provider that remembers nothing.
+    #[test]
+    fn a_known_and_a_verified_credential_get_the_same_answer() {
+        let floors = empty_floors();
+        let verified = VerifiedCredentials::default();
+        type Alter = fn(&mut OrgCallProof);
+        let same_org: [Alter; 2] = [|_| {}, |p| p.call_binding_sig[0] ^= 1];
+        let cross_org: [Alter; 5] = [
+            |_| {},
+            |p| p.call_binding_sig[0] ^= 1,
+            |p| p.proof_expires_at_unix_ns += 1,
+            |p| p.capability_grant = None,
+            |p| p.caller_membership.signature[0] ^= 1,
+        ];
+        type Context = fn(&OrgRevocationState) -> AdmissionContext<'_>;
+        let cases = (same_org.into_iter())
+            .map(|alter| (owner_delegated_proof(), owner_ctx as Context, alter))
+            .chain(
+                (cross_org.into_iter())
+                    .map(|alter| (cross_org_proof(), cross_org_ctx as Context, alter)),
+            );
+        for (case, (good, ctx, alter)) in cases.enumerate() {
+            let mut proof = good;
+            alter(&mut proof);
+            let answer =
+                |ctx: AdmissionContext| admit(&ctx, &proof, &AdmissionReplayGuard::with_defaults());
+            let without = answer(ctx(&floors));
+            for round in ["first", "again"] {
+                let with = answer(ctx(&floors).with_verified(&verified));
+                assert_eq!(with, without, "case {case}, {round}");
+            }
+        }
+    }
+
     /// A credential that differs in anything from a known one is verified, and
     /// a set of which one does not verify is not remembered.
     #[test]
