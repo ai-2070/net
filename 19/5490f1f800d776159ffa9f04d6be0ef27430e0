@@ -1,0 +1,21 @@
+docs/internal/plans/VEHICLE_TESTBED_PLAN.md
+  s_fc24630b08c695::t_62ecdbd1ce45c7 5-9,41-51,106-122,126-157,168-172,193,200,207-210,215-225,227-230,244-248,258-261
+  s_fc24630b08c695::t_a5dfd4fe882699 123-125,194-196
+  s_fc24630b08c695::t_207312a4850c97 211-214
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "195490f1f800d776159ffa9f04d6be0ef27430e0",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
