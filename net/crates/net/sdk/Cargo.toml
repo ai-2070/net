@@ -507,6 +507,12 @@ required-features = ["net", "cortex"]
 name = "vehicle"
 required-features = ["net", "cortex"]
 
+# Four nodes of an organization, upgraded one at a time from an older release:
+# who can call whom at each step.
+[[example]]
+name = "release_mix"
+required-features = ["net", "cortex"]
+
 # OSDK-L X2 — generate a live cross-org call scenario (adopted authorities,
 # credential bytes, 0600 audience-secret files, and a manifest.json) that a
 # harness in any language loads. Needs `net` for the issuance + adoption
