@@ -2,8 +2,11 @@
 
 ## Status
 
-**In progress** (2026-12-28, revision 6). No target release. Slices 1 and 2 are
-reviewed. Slice 3 is built and waits for review; see "What slice 3 found".
+**In progress** (2026-12-28, revision 7). No target release. Slices 1 to 3 are
+reviewed. Slice 4 is built and waits for review; see "What slice 4 found".
+
+Revision 7, same day: slice 4's results. A process for each node, nine faults, real
+0.50 and 0.51 nodes, and the first runs on Linux.
 
 Revision 6, same day: slice 3's results. All seven scenarios run on both cars.
 
@@ -301,7 +304,9 @@ assumed too.
   benchmark behind. A change is kept when that benchmark shows a gain larger than
   the spread between repeated runs.
 - **Known candidates:** route-hop envelopes made by senders (slice 5), the contract
-  version of protected services (see "What slice 3 found"), and attaching to a subnet again after a reconnect (slice 4).
+  version of protected services
+  ([`ORG_SERVICE_VERSION_ANNOUNCEMENT_PLAN.md`](ORG_SERVICE_VERSION_ANNOUNCEMENT_PLAN.md)),
+  and dropping the old announcement format (see "What slice 4 found").
 
 ### What slice 1 found
 
@@ -380,8 +385,8 @@ between nodes, and so in how many are counted.
   let everybody in. The topology check refuses that.
 - **The check costs nothing measurable**: medians are the same with and without it.
   Attaching all nodes takes 3 to 10 ms.
-- **After a reconnect a node is refused until it attaches again**, and nothing does
-  that for it. This is a candidate for slice 4.
+- **After a reconnect a node was refused until it attached again**, and nothing did
+  that for it. Fixed in slice 4.
 - **Fixed: relayed announcements slowed discovery down.** Every node relayed every
   announcement to all its peers, so their number grew with the cube of the node
   count. Now each node tells its peers whom it reaches directly (`0x0C07`), and a
@@ -428,19 +433,67 @@ The numbers, commands and tapes are in
   about 22 % faster.
 - **A priority for control calls is not justified yet.** A flood of 0.9 to 1.0 GB/s
   adds 0.15 to 0.3 ms to the median of a control read. The tails measured on macOS are
-  the machine's, so this has to be looked at again on Linux in slice 5.
+  the machine's. Slice 4 looked again on Linux: the flood did cost control reads up to
+  66 ms there, and the cure was a sender that notices its queue, not a priority.
 - **A node that dies without a word still costs each caller its patience**, on every
   call. In regenerative braking a split took 24 or 44 ms and not 10.
 - **Open: the version of a protected service is not announced.** Between two software
   levels, 61 of 220 calls in the G90 and 118 of 263 in the W214 needed a second try,
   because only a refusal tells a caller the provider's level. If the levels have none in
-  common, more than half of the calls have no answer. Announcing it needs a new
-  version of the private announcement: members on 0.51 drop a private entry that says
-  more than its name. It needs a plan of its own.
+  common, more than half of the calls have no answer. The plan for it is
+  [`ORG_SERVICE_VERSION_ANNOUNCEMENT_PLAN.md`](ORG_SERVICE_VERSION_ANNOUNCEMENT_PLAN.md).
 
-**Not covered:** the half-updated car with real 0.50 processes (slice 4), and the
-aborted update because of an endpoint that never sleeps, of which only the result, a
-car between two levels, was run.
+**Not covered:** the aborted update because of an endpoint that never sleeps, of which
+only the result, a car between two levels, was run.
+
+### What slice 4 found
+
+Each node is a process of its own, and nine faults end as declared on both cars, on
+macOS and on Linux. The numbers are in
+[`VEHICLE_TESTBED_SCENARIOS.md`](../performance/VEHICLE_TESTBED_SCENARIOS.md).
+
+- **The car reaches its safe state without Net's help.** The unit that holds the
+  brakes is killed, and the next one holds them after 83 to 108 ms. If that one dies
+  too, only the driver brakes, after 87 to 99 ms. Net itself suspects nobody by then.
+- **A flooding sensor stays behind its bridge.** Of about 37,000 values in 2 s, 401
+  go on Net, and no other path loses a call. Without the bridge's limit all of them do,
+  and the check fails as it should.
+- **Net can notice a death in 0.3 s without false alarms.** With a heartbeat and
+  timeout of 100 ms, a node that is busy for 100 ms at a time stays alive to all. At
+  50 ms it is declared dead while it still answers. The default takes about 90 s.
+- **Upgrades from 0.51 work call by call**, with the released programs. Between 0.50
+  and later ones nothing passes unless non-members are accepted, and then calls over
+  about 8 KB do not. Some of those fail as a bare timeout and do not say why.
+
+**Fixed in Net.** Most of these showed only on Linux, whose socket buffers are 20 times
+smaller than those of macOS, so a start loses packets there:
+
+- **A lost announcement stayed lost**, for up to 150 s (`a3dcab675`). About one start
+  in ten left a node without some service. Now 90 starts of 90 find everything.
+- **Asking for a service too early locked the caller out for 30 s** (`608aea4b8`). It
+  hit callers of a node that restarts: 2 of about 120 restarts of the W214's
+  cockpit. Now none of 100.
+- **A clock 20 ms ahead had every protected call refused** (`1e5094def`), with the default
+  settings. Clocks may now be up to 15 s apart. A tolerance set at adoption still adds
+  to that, up to 5 minutes.
+- **A node attaches to its subnet again by itself** (`1af01a3ee`, `02c86105a`).
+- **A flood filled the queue ahead of small calls** (`beb7f3d8b`, `0174aa06f`). On Linux
+  the p99 of a control read beside it went from 48 to 66 ms down to 12 ms.
+
+**A dead clock battery still stops a node.** At 56 years behind, its own certificate is
+not valid yet and it does not start. That is the right answer for Net. A car needs a
+time source before it turns the node on.
+
+**Open: a start sends about 9,000 packets, and about half carry announcements**, in the
+old whole-set format as well as in parts. On Linux 3 to 16 % of a start's packets are
+lost, and are repaired. Removing the old format is planned already, as slice 10 of
+[`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`](CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md),
+for the next breaking release. The testbed is a reason not to put it off.
+
+**Open: a lost handshake packet delays a restart by about 180 ms.** It is the next thing
+to look at for a faster start on Linux.
+
+**Not covered:** the idle load of a parked car.
 
 ### Alternatives considered
 

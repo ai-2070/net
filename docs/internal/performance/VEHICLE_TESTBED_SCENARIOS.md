@@ -1,7 +1,9 @@
 # Vehicle testbed: scenarios and calls under load
 
-Measured for slice 3 of [`VEHICLE_TESTBED_PLAN.md`](../plans/VEHICLE_TESTBED_PLAN.md)
-on 2026-12-28, at `03c18b576`.
+Measured for slices 3 and 4 of
+[`VEHICLE_TESTBED_PLAN.md`](../plans/VEHICLE_TESTBED_PLAN.md) on 2026-12-28. The
+scenarios and loads on macOS are from `03c18b576`, the faults from `d65b8106b`, and
+everything on Linux from `15e8b01be`.
 
 **Machine:** MacBook Pro 16", M1 Max, macOS 13.5. All nodes run in one process and
 talk over loopback UDP. The build is `release` without LTO and with 16 codegen
@@ -103,5 +105,105 @@ No call failed, and all 918 pictures arrived whole in every run. Between 0.1 % a
 
 **Do not read the tails as Net's.** macOS wakes threads late when the machine has
 little to do: the bare ping has the same tail, and the tail is shortest under the
-heaviest load. Honest tails need Linux (slice 5). The medians say that the heaviest
-load costs a control read 0.15 to 0.3 ms.
+heaviest load. The medians say that the heaviest load costs a control read 0.15 to
+0.3 ms. For the tails see "On Linux".
+
+## Faults
+
+Each node is a process of its own (`--fault all`, or one by name). Every outcome was as
+declared.
+
+| | G90, macOS | W214, macOS | Linux, both |
+|---|---|---|---|
+| **Start:** every service found | 185 to 205 ms | 185 to 205 ms | 69 to 760 ms |
+| **Holder of the brakes killed:** the next one holds them | 83 to 104 ms | 83 to 104 ms | 106, 108 ms |
+| That one killed too: only the driver brakes | 97 to 99 ms | 97 to 99 ms | 98, 87 ms |
+| **Brake unit killed:** its callers know | 108 to 115 ms | 108 to 115 ms | 107 to 112 ms |
+| Answers again after its restart | 42 to 64 ms | 42 to 64 ms | 36 to 59 ms |
+| **Flooding sensor:** values sent in 2 s, let through | 37,000 to 38,000, 401 | the same | 35,160 and 37,280, 402 |
+| **Cockpit killed and restarted:** callers without an answer | about 60 ms | about 60 ms | 41 to 221 ms |
+| **Link cut for 1 s:** back after it is mended | 5 to 10 ms | 5 to 10 ms | 3, 8 ms |
+| **Right taken back during a call:** gone everywhere | 100 to 108 ms | 100 to 108 ms | 10, 7 ms |
+
+- **Nothing else fails.** In each fault, no call that does not need the broken node
+  failed: between 576 and 33,888 of them in a run.
+- **The flood check can fail.** With the bridge's limit removed, 38,621 values go on Net
+  and the run is wrong.
+- **A unit that is busy** for 5, 20 or 100 ms at a time answers in 3, 11 and 42 to 44 ms
+  at the median. At 100 ms about 45 % of the calls to it get no answer in their 50 ms.
+
+### How fast Net can notice a death
+
+Heartbeat and timeout set to the same time. The node is idle, then busy for 100 ms at a
+time, then killed:
+
+| | Busy node declared dead | Death known to all after |
+|---|---|---|
+| 500 ms | never | 1.3 to 1.4 s |
+| 200 ms | never | 0.5 to 0.8 s |
+| 100 ms | never | 0.27 to 0.35 s |
+| 50 ms | in all but one run | 0.1 to 0.2 s |
+| 20 ms | always | 55 to 79 ms |
+
+### A wrong clock
+
+One node's whole process has another clock (Linux with `libfaketime`). Both cars, calls
+from that node and to it:
+
+| Its clock is off by | Tolerance 0 (default), before | Tolerance 0, now | Tolerance 300 s |
+|---|---|---|---|
+| 20 ms, 1 s or 10 s | all refused in one direction | all answered | all answered |
+| 45 s or 250 s | all refused | all refused | all answered |
+| 400 s | all refused | all refused | all refused |
+| 56 years behind | does not start | does not start | does not start |
+
+### Upgrades with the released programs
+
+Four nodes of one organization, upgraded one at a time, with real 0.50.0, 0.51.0 and
+current programs (`--example release_mix`). Small calls, large replies and large
+requests, both ways, at every step:
+
+| | Result |
+|---|---|
+| 0.51 to current | every call is answered |
+| 0.50 to 0.51 or current, default | nothing passes between the releases |
+| The same with `--accept-non-members` | small calls pass, over about 8 KB do not |
+
+When a large call fails there, a request to a 0.50 node and a reply to one end as a bare
+timeout. Only a current caller that wants a large reply from a 0.50 node is told why.
+
+## On Linux
+
+The same M1 Max, in Docker Desktop's virtual machine with all 10 processors. Its sockets
+hold 208 KiB, where macOS gives 4 MiB. That is the main difference, and it is what most
+Linux systems start with. Three runs per car, all as declared:
+
+| | G90 | W214 |
+|---|---|---|
+| Next unit holds the brakes | 81 to 83 ms | 80 to 84 ms |
+| Nobody asks: declared mode | 79 to 103 ms | 82 to 98 ms |
+| Cockpit back after it starts | 36 to 48 ms | 50 to 230 ms |
+| All nodes restarted one by one | 0.27 to 0.30 s | 0.8 to about 2 s |
+| Right taken back at every node | 9 to 10 ms | 10 to 11 ms |
+| Public call, median and p99.9 | 76, 187 to 207 us | 78, 200 to 216 us |
+| Protected by a grant and a subnet | 155, 295 to 337 us | 162, 333 to 449 us |
+| Whole car, 100 at once | 48,100 to 53,900 calls/s | 59,600 to 60,500 calls/s |
+
+| Control reads, median / p99 / p99.9 | G90 | W214 |
+|---|---|---|
+| Nothing beside them | 0.7 / 3.5 to 4.1 / 5.5 to 6.4 ms | 0.5 / 3.3 to 3.8 / 5.6 to 7.1 ms |
+| Six cameras | 0.7 / 3.0 to 3.7 / 5.1 to 7.8 ms | 0.5 / 3.5 / 5.7 to 6.1 ms |
+| And an update, 117 MB/s | 0.7 / 4.2 to 4.4 / 5.9 to 23 ms | 0.5 / 2.2 to 3.7 / 4.7 to 5.8 ms |
+| And a flood, 2.1 to 2.3 GB/s | 0.6 / 12 / 33 to 43 ms | 0.6 / 12 / 21 to 53 ms |
+
+- **The flood's tail is Net's own.** The bare ping beside it has a p99 of 0.6 to 1.0 ms.
+  Before a sender noticed its queue on a short path (`beb7f3d8b`) and the last packet of
+  a burst stopped waiting for a timeout (`0174aa06f`), this p99 was 48 to 66 ms.
+- **In the other rows most of the tail is the machine's.** The ping alone has a p99 of 1.1
+  to 3.4 ms there.
+- **A flood starves the cameras.** They send without asking for a repair, and beside the
+  flood they got off 113 to 254 of 918 pictures, of which 100 to 180 arrived whole.
+  Beside the update it was 748 to 918, and all but 4 to 8 arrived.
+- **A start loses 3 to 16 % of its packets**, and Net repairs that. If the lost packet is
+  part of a handshake, a node connects about 180 ms later. That is why a few restarts of
+  the W214 take 200 ms and not 30.
