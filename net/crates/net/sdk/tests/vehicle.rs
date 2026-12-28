@@ -1,0 +1,150 @@
+//! The `vehicle` example's car: who can call what, who gets the brakes, and
+//! whether a run can be decided again from its tape.
+#![cfg(all(feature = "net", feature = "cortex"))]
+
+#[path = "../examples/vehicle/arbiter.rs"]
+mod arbiter;
+// The example measures and prints more than is asserted here.
+#[allow(dead_code)]
+#[path = "../examples/vehicle/car.rs"]
+mod car;
+#[allow(dead_code)]
+#[path = "../examples/vehicle/runs.rs"]
+mod runs;
+#[allow(dead_code)]
+#[path = "../examples/vehicle/topology.rs"]
+mod topology;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use arbiter::{Arbiter, Event, Policy, Tape};
+use car::Car;
+use topology::{Evidence, Topology};
+
+fn g90() -> Topology {
+    Topology::read(runs::G90, "specialized").expect("the G90's topology")
+}
+
+/// Every unit against every service: the answer is the topology's, and the
+/// known gaps are exactly the ones it lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_is_answered_only_where_the_topology_says() {
+    let topology = g90();
+    let sources = topology.evidence();
+    println!("evidence: {sources:?}");
+    assert!(sources[&Evidence::Maker] > 0 && sources[&Evidence::Assumed] > 0);
+    let declared: usize = (topology.services.values())
+        .map(|service| {
+            let crosses = |unit: &&String| topology.crosses(unit, service);
+            service.callers.iter().filter(crosses).count()
+        })
+        .sum();
+    let (units, services) = (topology.units.len(), topology.services.len());
+
+    let skew = BTreeMap::new();
+    let car = Car::start(topology, runs::G90_POLICY, 1, &skew).await;
+    let car = car.expect("the car starts");
+    // The announcements of a node with 50 services took 10 s to go out.
+    let found = car.started.found;
+    assert!(found < Duration::from_secs(5), "found after {found:?}");
+
+    let matrix = runs::matrix(&car).await;
+    println!("{matrix}");
+    assert!(matrix.wrong.is_empty(), "{matrix}");
+    assert_eq!(matrix.allowed, declared);
+    let undeclared = matrix.refused + matrix.shared_computer;
+    assert_eq!(
+        matrix.broad_grant, undeclared,
+        "a broad grant opens all of it"
+    );
+    // Every pair was tried, but for a unit's own services.
+    let tried = matrix.allowed + undeclared + matrix.inside;
+    assert_eq!(tried, units * services - services);
+}
+
+/// Three units race for the brakes, with clocks up to 40 ms apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_race_is_decided_the_same_from_its_tape() {
+    let skew = [("assistance", 40), ("brake", -20)].map(|(node, ms)| (node.to_string(), ms));
+    let skew = BTreeMap::from(skew);
+    let car = Car::start(g90(), runs::G90_POLICY, 7, &skew).await;
+    let car = car.expect("the car starts");
+    runs::race(&car, 7).await.expect("everyone may ask");
+    let tape = car.tape();
+    println!("{}", runs::handovers(&tape));
+
+    let text = tape.to_json_lines().expect("a tape is JSON");
+    let read = Tape::from_json_lines(&text).expect("and is read back");
+    for _ in 0..2 {
+        let again = read.replay(runs::G90_POLICY).expect("the same rules");
+        assert_eq!(again.to_json_lines().expect("JSON"), text);
+    }
+    let other = runs::G90_POLICY.replace("\"valid_ms\": 100", "\"valid_ms\": 101");
+    assert!(read.replay(&other).is_err(), "decided by other rules");
+
+    let applied: Vec<_> = tape
+        .lines
+        .iter()
+        .filter_map(|l| l.applied.as_ref())
+        .collect();
+    for unit in ["parking", "assistance", "dynamics"] {
+        let held = applied.iter().any(|a| a.holder.as_deref() == Ok(unit));
+        assert!(held, "{unit} never had the brakes");
+    }
+    let last = applied.last().expect("somebody had the brakes");
+    assert_eq!(last.holder, Err("driver_only".into()), "they were released");
+
+    // What the requests were based on. The dynamics manager reads the wheels
+    // from a node whose clock is 20 ms behind its own.
+    let inputs: Vec<_> = applied.iter().flat_map(|a| &a.inputs).collect();
+    assert!(!inputs.is_empty());
+    for input in &inputs {
+        assert!(
+            input.bounded_ns >= input.true_ns,
+            "older than its bound: {input:?}"
+        );
+    }
+    let wheels = inputs.iter().find(|i| i.service == "brake.wheel_speed.fl");
+    let wheels = wheels.expect("the dynamics manager looked at them");
+    let error = wheels.claimed_ns - wheels.true_ns as i64;
+    assert!((19_000_000..=21_000_000).contains(&error), "{wheels:?}");
+}
+
+#[test]
+fn the_first_in_precedence_holds_until_its_request_is_too_old() {
+    let rules: Policy = serde_json::from_str(runs::G90_POLICY).expect("the policy");
+    let mut brakes = Arbiter::new(rules["brake.decelerate"].clone());
+    let ms = |ms: u64| ms * 1_000_000;
+    let ask = |unit: &str, setpoint| Event::Asked {
+        unit: unit.into(),
+        setpoint,
+        inputs: Vec::new(),
+    };
+    let idle = brakes.step(0, &Event::Cycle).expect("the first setpoint");
+    assert_eq!(idle.holder, Err("driver_only".into()));
+    assert_eq!(brakes.step(ms(5), &Event::Cycle), None, "nothing changed");
+
+    assert_eq!(brakes.step(ms(10), &ask("assistance", 0.3)), None);
+    let taken = brakes.step(ms(12), &Event::Cycle).expect("a new holder");
+    assert_eq!(taken.holder.as_deref(), Ok("assistance"));
+    assert_eq!(taken.handover_ns, Some(ms(2)));
+
+    // The dynamics manager comes first, and a lower request changes nothing.
+    brakes.step(ms(50), &ask("dynamics", 0.8));
+    brakes.step(ms(51), &ask("assistance", 0.4));
+    let taken = brakes.step(ms(55), &Event::Cycle).expect("preempted");
+    assert_eq!(taken.holder.as_deref(), Ok("dynamics"));
+    assert_eq!((taken.setpoint, taken.handover_ns), (0.8, Some(ms(5))));
+    assert_eq!(taken.asking, ["dynamics", "assistance"]);
+
+    // It stops asking. Its request counts for 100 ms, then the other's does,
+    // which was made 1 ms later.
+    assert_eq!(brakes.step(ms(149), &Event::Cycle), None);
+    let back = brakes.step(ms(150), &Event::Cycle).expect("too old");
+    assert_eq!(back.holder.as_deref(), Ok("assistance"));
+    assert_eq!(back.handover_ns, Some(0), "entitled from that moment");
+    let free = brakes.step(ms(160), &Event::Cycle).expect("nobody asks");
+    assert_eq!(free.holder, Err("driver_only".into()));
+    assert_eq!(free.handover_ns, Some(ms(9)));
+}

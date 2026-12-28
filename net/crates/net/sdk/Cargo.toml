@@ -501,6 +501,12 @@ required-features = ["net", "cortex"]
 name = "agent_swarm"
 required-features = ["net", "cortex"]
 
+# A BMW M5 (G90): its computers, services and bridged sensors in one
+# organization, with a call matrix, arbitration and latency.
+[[example]]
+name = "vehicle"
+required-features = ["net", "cortex"]
+
 # OSDK-L X2 — generate a live cross-org call scenario (adopted authorities,
 # credential bytes, 0600 audience-secret files, and a manifest.json) that a
 # harness in any language loads. Needs `net` for the issuance + adoption
