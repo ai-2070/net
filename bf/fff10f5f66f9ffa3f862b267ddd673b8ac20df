@@ -1,0 +1,25 @@
+net/crates/net/sdk/tests/org_from_subnets.rs
+  s_fc24630b08c695::t_14be11dfb3d418 10,15,61-68,92-96,228-257
+  s_fc24630b08c695::t_729990d0aeedda 258-259
+docs/internal/plans/VEHICLE_TESTBED_PLAN.md
+  s_fc24630b08c695::t_14be11dfb3d418 5-9,34-36,276-277,280-281,301-303,353-400
+  s_fc24630b08c695::t_d0c8e7ffbaf67f 401
+docs/internal/misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md
+  s_fc24630b08c695::t_14be11dfb3d418 324-327,995
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bffff10f5f66f9ffa3f862b267ddd673b8ac20df",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
