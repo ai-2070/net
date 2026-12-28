@@ -2824,8 +2824,8 @@ enum RoutedRotationOutcome {
 /// reliable data on any stream, these included, still counts as busy.
 const CONTROL_SUBPROTOCOL_STREAM_IDS: &[u16] = &[
     0x0400, 0x0401, 0x0500, 0x0600, 0x0700, 0x0701, 0x0702, 0x0800, 0x0801, 0x0900, 0x0A00, 0x0A01,
-    0x0A02, 0x0B00, 0x0C00, 0x0C01, 0x0C02, 0x0C03, 0x0C04, 0x0C05, 0x0C06, 0x0D00, 0x0D01, 0x0D02,
-    0x0E00, 0x0F00, 0x1000, 0x1100, 0x1200,
+    0x0A02, 0x0B00, 0x0C00, 0x0C01, 0x0C02, 0x0C03, 0x0C04, 0x0C05, 0x0C06, 0x0C07, 0x0D00, 0x0D01,
+    0x0D02, 0x0E00, 0x0F00, 0x1000, 0x1100, 0x1200,
     // NHS-02 incumbency probe (`handshake_payload::SUBPROTOCOL_SESSION_PROBE`).
     0x0A03,
 ];
@@ -69103,6 +69103,13 @@ mod heartbeat_aead_tests {
             crate::adapter::net::subprotocol::SUBPROTOCOL_NEGOTIATION,
             super::super::handshake_payload::SUBPROTOCOL_SESSION_PROBE,
         ] {
+            assert!(is_control_stream_id(u64::from(id)), "{id:#06x} missing");
+        }
+        // And every other one this node handles. Those that carry a stream's own
+        // credit and acknowledgements have no stream of their own.
+        for id in (0..=u16::MAX).filter(|id| {
+            MeshNode::accounts_inbound_subprotocol(*id) && MeshNode::charges_inbound_bytes(*id)
+        }) {
             assert!(is_control_stream_id(u64::from(id)), "{id:#06x} missing");
         }
         assert!(!is_control_stream_id(0xABCD));
