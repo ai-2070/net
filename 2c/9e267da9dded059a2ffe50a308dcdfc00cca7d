@@ -1,0 +1,32 @@
+net/crates/net/src/adapter/net/capability_parts_org.rs
+  s_fc24630b08c695::t_aaeee51ba31906 1946
+net/crates/net/tests/capability_multihop.rs
+  s_fc24630b08c695::t_f2b9dcd3184bcb 898-966
+net/crates/net/src/adapter/net/direct_hearers.rs
+  s_fc24630b08c695::t_ea2d3e109924e0 1-224
+net/crates/net/src/adapter/net/capability_parts.rs
+  s_fc24630b08c695::t_ea2d3e109924e0 2487-2490
+  s_fc24630b08c695::t_aaeee51ba31906 2681,2722,2751,2847
+net/crates/net/src/adapter/net/behavior/org_scoped_relay.rs
+  s_fc24630b08c695::t_ea2d3e109924e0 821-828
+net/crates/net/src/adapter/net/mod.rs
+  s_fc24630b08c695::t_ea2d3e109924e0 59
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_56b0b3299d1b5f 3664-3665,14217,14254,14261-14276,16149-16150,18972,34226,36371-36376,38988-38993,39008-39009,41331,41497,45733,51428-51431,52034-52036,52062,52068-52070,52155,52174,52193,52199-52207,52310
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2c9e267da9dded059a2ffe50a308dcdfc00cca7d",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
