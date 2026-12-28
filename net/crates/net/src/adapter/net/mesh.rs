@@ -45157,7 +45157,36 @@ impl MeshNode {
     /// session-, verifier- and challenge-bound presentation with this
     /// node's entity key, and return the verifier's verdict. The leaf's
     /// subject must be this node's entity.
+    ///
+    /// A challenge answers one presentation, and each message is repeated while
+    /// its answer is outstanding. If the first verdict is lost or overtaken, the
+    /// repeat is refused with `WrongChallenge`, although this node may have been
+    /// admitted. That says nothing about `set`, so the exchange starts over,
+    /// within `timeout`.
     pub async fn present_subnet_credentials(
+        &self,
+        verifier_node: u64,
+        set: &super::subnet::SubnetCredentialSet,
+        target: super::subnet::SubnetRef,
+        rights: super::subnet::SubnetRights,
+        timeout: Duration,
+    ) -> Result<(), super::subnet::admission_wire::SubnetAdmissionError> {
+        use super::subnet::admission_wire::SubnetAdmissionError::Refused;
+        let until = Instant::now() + timeout;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let answer = self
+                .present_subnet_credentials_once(verifier_node, set, target.clone(), rights, left)
+                .await;
+            let start_over = answer == Err(Refused(SubnetAuthError::WrongChallenge));
+            if !start_over || Instant::now() >= until {
+                return answer;
+            }
+        }
+    }
+
+    /// One exchange of [`Self::present_subnet_credentials`].
+    async fn present_subnet_credentials_once(
         &self,
         verifier_node: u64,
         set: &super::subnet::SubnetCredentialSet,
