@@ -1,0 +1,14 @@
+net/crates/net/src/adapter/net/mesh.rs
+  h_64425bc75e3f3d 2827-2828,69108-69114
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "112cc6e92b3c8f00115fc873671190c205e86484",
+  "prompts": {},
+  "humans": {
+    "h_64425bc75e3f3d": {
+      "author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
