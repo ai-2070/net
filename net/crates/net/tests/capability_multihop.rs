@@ -895,3 +895,72 @@ async fn a_peer_behind_a_mesh_relay_gets_no_replay_on_its_session() {
         session.stream_ids()
     );
 }
+
+// =========================================================================
+// Peers that hear an origin themselves are spared the relayed copies
+// =========================================================================
+
+/// In a full mesh a relay learns from the first announcements who hears the
+/// origin itself, and stops sending those peers copies. The two that go on
+/// relaying carry the announcement to a peer whose link to the origin breaks
+/// at a moment when everybody still counts it as a hearer.
+#[tokio::test]
+async fn a_full_mesh_spares_copies_and_still_reaches_a_peer_cut_off_from_the_origin() {
+    const NODES: usize = 7;
+    let mut nodes = Vec::new();
+    for _ in 0..NODES {
+        let cfg = test_config().with_min_announce_interval(Duration::from_millis(10));
+        nodes.push(build_node_with(cfg).await);
+    }
+    for (i, a) in nodes.iter().enumerate() {
+        for b in &nodes[i + 1..] {
+            handshake_no_start(a, b).await;
+        }
+    }
+    start_all(&nodes.iter().collect::<Vec<_>>());
+    let (origin, others) = nodes.split_first().expect("nodes");
+    let origin_id = origin.node_id();
+    let spared = || -> u64 { others.iter().map(|n| n.announcement_copies_spared()).sum() };
+
+    for round in 0..5 {
+        let tag = format!("round-{round}");
+        origin
+            .announce_capabilities(CapabilitySet::new().add_tag(&tag))
+            .await
+            .expect("announce");
+        let filter = CapabilityFilter::new().require_tag(&tag);
+        for node in others {
+            assert!(
+                wait_until(node, |n| n
+                    .find_nodes_by_filter(&filter)
+                    .contains(&origin_id))
+                .await,
+                "everyone hears round {round}"
+            );
+        }
+    }
+    let before = spared();
+    assert!(before > 0, "relays leave out peers that hear the origin");
+
+    // Each of them in turn, so that the ones that relay are among them.
+    for (i, cut_off) in others.iter().enumerate() {
+        origin.block_peer(cut_off.local_addr());
+        cut_off.block_peer(origin.local_addr());
+        let tag = format!("cut-off-{i}");
+        origin
+            .announce_capabilities(CapabilitySet::new().add_tag(&tag))
+            .await
+            .expect("announce");
+        let filter = CapabilityFilter::new().require_tag(&tag);
+        assert!(
+            wait_until(cut_off, |n| n
+                .find_nodes_by_filter(&filter)
+                .contains(&origin_id))
+            .await,
+            "peer {i} hears the origin through a relay"
+        );
+        origin.unblock_peer(&cut_off.local_addr());
+        cut_off.unblock_peer(&origin.local_addr());
+    }
+    assert!(spared() > before, "and went on leaving out the others");
+}

@@ -56,6 +56,7 @@ mod crypto {
     //! Re-export shim: see `net_wire::crypto`.
     pub use net_wire::crypto::*;
 }
+mod direct_hearers;
 mod failure;
 mod handshake_payload;
 pub mod identity;

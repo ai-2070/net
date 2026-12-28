@@ -2484,6 +2484,10 @@ impl MeshNode {
             return;
         }
         let direct = header.hop_count == 0;
+        if header.hop_count == 1 {
+            let now = std::time::Instant::now();
+            ctx.direct_hearers.note(origin, from_node, now);
+        }
         // A direct part speaks only for its session peer (the
         // whole-set path's direct-sender binding).
         if direct && origin != from_node {
@@ -2674,6 +2678,7 @@ impl MeshNode {
         events: Vec<Bytes>,
     ) {
         let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
+            node_id: p.node_id,
             addr: p.addr(),
             session: p.session.clone(),
         }) else {
@@ -2714,6 +2719,7 @@ impl MeshNode {
         // their answers are passed on to `peer` as they arrive.
         for (source, want) in pulls {
             let Some(recipient) = peers.get(&source).map(|p| PeerRecipient {
+                node_id: p.node_id,
                 addr: p.addr(),
                 session: p.session.clone(),
             }) else {
@@ -2742,6 +2748,7 @@ impl MeshNode {
             return;
         }
         let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient {
+            node_id: p.node_id,
             addr: p.addr(),
             session: p.session.clone(),
         }) else {
@@ -2837,6 +2844,7 @@ impl MeshNode {
                 continue;
             };
             let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
+                node_id: p.node_id,
                 addr: p.addr(),
                 session: p.session.clone(),
             }) else {

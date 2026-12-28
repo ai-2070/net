@@ -1943,6 +1943,7 @@ impl MeshNode {
                 continue;
             };
             let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
+                node_id: p.node_id,
                 addr: p.addr(),
                 session: p.session.clone(),
             }) else {

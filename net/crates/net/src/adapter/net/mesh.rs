@@ -3661,6 +3661,8 @@ struct DispatchCtx {
     /// OA3-5 §3.2: the bounded relay dedup gate for opaque scoped-announcement
     /// propagation. See the matching field doc on `MeshNode`.
     scoped_relay_gate: Arc<super::behavior::org_scoped_relay::ScopedAnnRelayGate>,
+    /// Who hears an origin without this node passing its announcements on.
+    direct_hearers: Arc<super::direct_hearers::DirectHearers>,
     /// OA3-4b2: the consumer grant-audience registry — the inbound nonzero-grant
     /// ingest selector looks a record up here by `grant_id`. See the matching
     /// field doc on `MeshNode`.
@@ -14212,6 +14214,7 @@ enum RtcUpstream {
 }
 
 struct PeerRecipient {
+    node_id: u64,
     addr: PeerAddr,
     session: Arc<NetSession>,
 }
@@ -14248,10 +14251,27 @@ fn snapshot_peers(
         .filter(|entry| exclude != Some(entry.value().node_id))
         .filter(|entry| detector.is_none_or(|d| !has_failed(d, entry.value().node_id)))
         .map(|entry| PeerRecipient {
+            node_id: entry.value().node_id,
             addr: entry.value().addr(),
             session: entry.value().session.clone(),
         })
         .collect()
+}
+
+/// Take those out of `recipients` that get the announcements of `origin` from
+/// `origin` itself, and count the copies that saves.
+fn leave_out_direct_hearers(
+    recipients: &mut Vec<PeerRecipient>,
+    hearers: &super::direct_hearers::DirectHearers,
+    origin: u64,
+    me: u64,
+    detector: &FailureDetector,
+) {
+    let now = std::time::Instant::now();
+    let left_out = hearers.left_out(origin, me, now, |peer| !has_failed(detector, peer));
+    let before = recipients.len();
+    recipients.retain(|peer| !left_out.contains(peer.node_id));
+    hearers.note_spared(before - recipients.len());
 }
 
 /// Send one [`ProbeKind`](super::handshake_payload::ProbeKind) message on
@@ -16126,6 +16146,8 @@ pub struct MeshNode {
     /// propagation. Shared across the inbound dispatch so a flooded envelope is
     /// forwarded at most once per node; never decrypts or stores anything.
     scoped_relay_gate: Arc<super::behavior::org_scoped_relay::ScopedAnnRelayGate>,
+    /// Who hears an origin without this node passing its announcements on.
+    direct_hearers: Arc<super::direct_hearers::DirectHearers>,
     /// OA3-4b2: the PROVIDER grant-audience registry — grants this node's own org
     /// issued that apply to THIS provider, each paired with its out-of-band
     /// secret. Lock-free `ArcSwap` so routine grant churn never rotates the
@@ -18947,6 +18969,7 @@ impl MeshNode {
             scoped_relay_gate: Arc::new(
                 super::behavior::org_scoped_relay::ScopedAnnRelayGate::new(),
             ),
+            direct_hearers: Arc::default(),
             provider_grant_audiences: Arc::new(arc_swap::ArcSwap::from_pointee(
                 super::behavior::org_grant_registry::ProviderGrantSnapshot::empty(),
             )),
@@ -34200,6 +34223,7 @@ impl MeshNode {
             session_routing: self.session_routing.clone(),
             routing_registry: self.routing_registry.clone(),
             scoped_relay_gate: self.scoped_relay_gate.clone(),
+            direct_hearers: self.direct_hearers.clone(),
             consumer_grant_audiences: self.consumer_grant_audiences.clone(),
             #[cfg(feature = "redex")]
             replication_inbound_router: self.replication_inbound_router.clone(),
@@ -36342,6 +36366,12 @@ impl MeshNode {
                 Self::flush_pingwave_forwards(&ctx, &mut takes_batches);
             }
         })
+    }
+
+    /// Copies of announcements this node did not pass on, because the peer gets
+    /// them from their origin.
+    pub fn announcement_copies_spared(&self) -> u64 {
+        self.direct_hearers.spared()
     }
 
     /// Accepted pingwaves not forwarded because the forwarder's queue was
@@ -38955,6 +38985,12 @@ impl MeshNode {
                     Self::handle_org_part_answer(envelope, from_node, ctx);
                     continue;
                 }
+                if let Some(provider) =
+                    super::behavior::org_scoped_relay::heard_from_provider(&payload)
+                {
+                    let now = std::time::Instant::now();
+                    ctx.direct_hearers.note(provider.node_id(), from_node, now);
+                }
                 // Decode the relay frame, outer-verify, bind the direct origin,
                 // check expiry, and dedup — a pure decision, no I/O (OA3-5 §3.2).
                 let Some(admit) = super::behavior::org_scoped_relay::decide_scoped_relay(
@@ -38969,7 +39005,8 @@ impl MeshNode {
                 // hop cap — an authority-less relay forwards even though it can
                 // never open or store the envelope.
                 if let Some(frame) = admit.forward {
-                    Self::forward_scoped_announcement(frame, from_node, ctx);
+                    let origin = admit.envelope.provider().node_id();
+                    Self::forward_scoped_announcement(frame, origin, from_node, ctx);
                 }
                 // Independently attempt the LOCAL audience open/store. A node with
                 // no matching audience (a pure relay, or a wrong-audience
@@ -41291,6 +41328,7 @@ impl MeshNode {
         let shutdown_notify = self.shutdown_notify.clone();
         let partition_filter = self.partition_filter.clone();
         let proximity_graph = self.proximity_graph.clone();
+        let direct_hearers = self.direct_hearers.clone();
         let router = self.router.clone();
         // Sweep routes that haven't been refreshed for 3× the session
         // timeout. Direct routes are refreshed by this loop's own
@@ -41456,6 +41494,7 @@ impl MeshNode {
                         // routing-table entry that depended on it
                         // disappear on the same tick.
                         proximity_graph.sweep_stale_edges(max_route_age);
+                        direct_hearers.sweep(std::time::Instant::now());
 
                         // SI-2a: expire sensing interest soft state
                         // (plan §4.3 — rows drop after 2 missed
@@ -45691,6 +45730,7 @@ impl MeshNode {
         if !ctx.route_withdraw_gate.admit(from_node, dest, w.seq) {
             return;
         }
+        ctx.direct_hearers.forget(dest, from_node);
         // The sender no longer forwards toward `dest`, so alternates
         // must not be synthesized through it either. Unconditional:
         // the edge can exist even when our routing table points
@@ -51385,6 +51425,10 @@ impl MeshNode {
             (origin, version, direct_session)
         };
         let repeat = AnnouncementId::peek(payload).is_some_and(|id| {
+            if id.hop_count == 1 {
+                let now = std::time::Instant::now();
+                ctx.direct_hearers.note(id.node_id, from_node, now);
+            }
             let key = dedup_key(id.node_id, id.version, id.hop_count);
             ctx.seen_announcements.contains_key(&key)
         });
@@ -51987,8 +52031,9 @@ impl MeshNode {
     /// [`SUBPROTOCOL_SCOPED_CAPABILITY_ANN`] and with NO split-horizon: the
     /// bounded relay dedup gate (not route-based suppression) terminates loops,
     /// and a relay generally has no route to the provider anyway. The frame bytes
-    /// ship verbatim — a relay never opens, stores, or re-signs them.
-    fn forward_scoped_announcement(frame: Vec<u8>, from_node: u64, ctx: &DispatchCtx) {
+    /// ship verbatim — a relay never opens, stores, or re-signs them. Peers that
+    /// hear `origin` themselves are left out ([`super::direct_hearers`]).
+    fn forward_scoped_announcement(frame: Vec<u8>, origin: u64, from_node: u64, ctx: &DispatchCtx) {
         // §12 F5, scoped half. Same rule; `0x0C04` itself is out of
         // v1 browser scope, but the forwarding gate is not selective
         // about which announcement kind it refuses to carry.
@@ -52014,12 +52059,15 @@ impl MeshNode {
         let failure_detector = ctx.failure_detector.clone();
         let sink = ctx.sink.clone();
         let partition_filter = ctx.partition_filter.clone();
+        let (hearers, me) = (ctx.direct_hearers.clone(), ctx.local_node_id);
 
         tokio::spawn(async move {
             // Snapshot FIRST (HOLD-2 item 2): this path used the borrowed
             // session AFTER awaiting, so the shard stayed wedged for the whole
             // fan-out rather than for one send.
-            for peer in snapshot_peers(&peers, Some(from_node), Some(&failure_detector)) {
+            let mut recipients = snapshot_peers(&peers, Some(from_node), Some(&failure_detector));
+            leave_out_direct_hearers(&mut recipients, &hearers, origin, me, &failure_detector);
+            for peer in recipients {
                 if partition_filter.contains(&peer.addr) {
                     continue;
                 }
@@ -52104,6 +52152,7 @@ impl MeshNode {
         let sink = ctx.sink.clone();
         let partition_filter = ctx.partition_filter.clone();
         let router = ctx.router.clone();
+        let (hearers, me) = (ctx.direct_hearers.clone(), ctx.local_node_id);
         // P0 slice 2: an announcement from a session enrolled for one
         // tenant (game) is not flooded to sessions enrolled for another —
         // discovery is how one game's players would otherwise find, and
@@ -52122,7 +52171,7 @@ impl MeshNode {
 
             // Snapshot FIRST (HOLD-2 item 2), same as the scoped path above.
             #[cfg(feature = "webrtc")]
-            let recipients: Vec<PeerRecipient> = peers
+            let mut recipients: Vec<PeerRecipient> = peers
                 .iter()
                 .filter(|entry| entry.value().node_id != sender_node_id)
                 .filter(|entry| !has_failed(&failure_detector, entry.value().node_id))
@@ -52141,12 +52190,21 @@ impl MeshNode {
                     meets
                 })
                 .map(|entry| PeerRecipient {
+                    node_id: entry.value().node_id,
                     addr: entry.value().addr(),
                     session: entry.value().session.clone(),
                 })
                 .collect();
             #[cfg(not(feature = "webrtc"))]
-            let recipients = snapshot_peers(&peers, Some(sender_node_id), Some(&failure_detector));
+            let mut recipients =
+                snapshot_peers(&peers, Some(sender_node_id), Some(&failure_detector));
+            leave_out_direct_hearers(
+                &mut recipients,
+                &hearers,
+                origin_node_id,
+                me,
+                &failure_detector,
+            );
             for peer in recipients {
                 if Some(peer.addr) == next_hop_addr {
                     continue; // split horizon: that's our path to the origin
@@ -52249,6 +52307,7 @@ impl MeshNode {
             return;
         }
         let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient {
+            node_id: p.node_id,
             addr: p.addr(),
             session: p.session.clone(),
         }) else {

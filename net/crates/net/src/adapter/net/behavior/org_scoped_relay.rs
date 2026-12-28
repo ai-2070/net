@@ -818,6 +818,14 @@ pub struct ScopedRelayAdmit {
     pub ingest_locally: bool,
 }
 
+/// The provider of a frame whose sender had it from that provider itself. This
+/// is the sender's word, and nothing of the envelope is verified.
+pub(crate) fn heard_from_provider(frame_bytes: &[u8]) -> Option<EntityId> {
+    let frame = ScopedCapabilityRelayFrame::decode(frame_bytes)?;
+    let claimed = ScopedCapabilityAnnouncement::claimed_identity(frame.envelope)?;
+    (frame.hop_count == 1).then_some(claimed.provider)
+}
+
 /// OA3-5 §3.2 relay decision — PURE, no I/O, so it is deterministically
 /// unit-testable without sockets or a live authority. Given a raw inbound frame
 /// and its authenticated ingress `from_node`, it:
