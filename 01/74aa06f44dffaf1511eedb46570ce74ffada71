@@ -1,0 +1,34 @@
+net/crates/net/wire/src/path.rs
+  s_fc24630b08c695::t_80a110261af4dc 381
+  s_fc24630b08c695::t_c2c9d05827bded 94-95,133,196-205
+  s_fc24630b08c695::t_5c9f0cf91d164b 206,693-707
+net/crates/net/wire/src/session.rs
+  s_fc24630b08c695::t_c2c9d05827bded 1418-1434
+net/crates/net/tests/integration_nrpc_mesh.rs
+  s_fc24630b08c695::t_9d068e4e6bd352 1212-1246
+net/crates/net/docs/TRANSPORT.md
+  s_fc24630b08c695::t_9d068e4e6bd352 274-275
+net/crates/net/wire/src/reliability.rs
+  s_fc24630b08c695::t_11fe2e25f66d68 2241
+  s_fc24630b08c695::t_80a110261af4dc 2213-2240,2242
+  s_fc24630b08c695::t_c2c9d05827bded 272-284,1225-1240,1776-1786,2243
+  s_fc24630b08c695::t_60175292d698d1 1787,2244
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_a5b32cb91cba1e 118-126,379-382,633-654,41202-41204,41207,41214-41237,41244,41267,45203-45208,45216-45238
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0174aa06f44dffaf1511eedb46570ce74ffada71",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
