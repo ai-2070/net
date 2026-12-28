@@ -1415,6 +1415,23 @@ impl NetSession {
         out
     }
 
+    /// Every stream's newest packet whose acknowledgement is late, to be sent
+    /// once more: see [`ReliabilityMode::take_tail_probe`].
+    pub fn collect_tail_probes(&self) -> Vec<Arc<RetransmitDescriptor>> {
+        if self.path.in_flight() == 0 {
+            return Vec::new();
+        }
+        let streams = self.streams.iter();
+        streams
+            .filter_map(|entry| entry.value().with_reliability(|r| r.take_tail_probe()))
+            .collect()
+    }
+
+    /// How many reliable packets this session has sent. Only ever grows.
+    pub fn reliable_sends(&self) -> u64 {
+        self.path.sends()
+    }
+
     /// Collect the per-stream gap report for every stream that
     /// currently has a gap (H-4 + STREAM_ACK_BATCHING R-4), in ONE
     /// walk taking each stream's reliability lock exactly once.

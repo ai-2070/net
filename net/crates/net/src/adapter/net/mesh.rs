@@ -115,6 +115,15 @@ const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 /// receiver NACK.
 const RETRANSMIT_TICK: Duration = Duration::from_millis(25);
 
+/// The same while reliable packets are being sent, for the last packet of a
+/// burst only ([`NetSession::collect_tail_probes`]). An idle node wakes up no
+/// more often for it.
+const TAIL_PROBE_TICK: Duration = Duration::from_millis(5);
+
+/// A look at every stream may take this part of the time between two at most,
+/// however many streams there are.
+const TAIL_PROBE_SHARE: u32 = 20;
+
 /// How often calls are checked against their sessions
 /// ([`MeshNode::spawn_rpc_pending_loop`]), so the longest a call without a
 /// deadline outlives the session it was sent on.
@@ -367,6 +376,10 @@ pub struct ControlPlaneStats {
     /// Data packets re-sent by the reliability layer: NACK-driven
     /// fast retransmits + RTO-driven timeout retransmits.
     pub retransmit_packets_sent: AtomicU64,
+    /// Data packets sent once more because their acknowledgement was late,
+    /// before any timeout: the last ones of a burst, lost or not
+    /// ([`NetSession::collect_tail_probes`]).
+    pub tail_probe_packets_sent: AtomicU64,
     /// `StreamAckRanges` control packets emitted (R-4; capability-
     /// gated per peer).
     pub ack_range_packets_sent: AtomicU64,
@@ -615,6 +628,28 @@ fn retransmit_descriptor(
         fragment,
         header,
     })
+}
+
+/// What is to be sent again on one session.
+type DueResends = (
+    WireRoute,
+    Arc<NetSession>,
+    Vec<Arc<super::RetransmitDescriptor>>,
+);
+
+/// Send every packet of `work` again, and count them in `sent`.
+async fn resend(sink: &PeerSink, work: Vec<DueResends>, sent: &AtomicU64) {
+    for (addr, session, due) in work {
+        let pool = session.thread_local_pool();
+        let mut builder = pool.get();
+        for d in due {
+            let packet = rebuild_packet(&mut builder, &d);
+            let result = sink.send_owed(&addr.frame(&packet), addr.addr).await;
+            if result.is_ok() {
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// Build a packet again from its descriptor, under a fresh counter.
@@ -41164,26 +41199,49 @@ impl MeshNode {
         let grants_notify = self.pending_stream_grants_notify.clone();
 
         tokio::spawn(async move {
+            let mut last_full = Instant::now();
+            let mut tick = RETRANSMIT_TICK;
+            let mut sends = 0;
             while !shutdown.load(Ordering::Acquire) {
                 tokio::select! {
-                    _ = tokio::time::sleep(RETRANSMIT_TICK) => {}
+                    _ = tokio::time::sleep(tick) => {}
                     _ = shutdown_notify.notified() => {
                         if shutdown.load(Ordering::Acquire) {
                             break;
                         }
                     }
                 }
+
+                let began = Instant::now();
+                let mut probes: Vec<DueResends> = Vec::new();
+                let mut sends_now = 0_u64;
+                for peer in peers.iter() {
+                    let session = &peer.value().session;
+                    sends_now = sends_now.wrapping_add(session.reliable_sends());
+                    let due = session.collect_tail_probes();
+                    if !due.is_empty() {
+                        probes.push((peer.value().wire_route(local_id), session.clone(), due));
+                    }
+                }
+                tick = if sends_now == sends {
+                    RETRANSMIT_TICK
+                } else {
+                    TAIL_PROBE_TICK.max(began.elapsed() * TAIL_PROBE_SHARE)
+                };
+                sends = sends_now;
+                resend(&sink, probes, &control_stats.tail_probe_packets_sent).await;
+                if last_full.elapsed() < RETRANSMIT_TICK {
+                    continue;
+                }
+                last_full = Instant::now();
+
                 Self::release_held_credit(&inbound, &peers, &addr_to_node, &grants, &grants_notify);
 
                 // Snapshot the due retransmits per peer WITHOUT holding
                 // the `peers` DashMap guard across the socket awaits
                 // below (that could deadlock against a concurrent peer
                 // insert/remove on the same shard).
-                let mut work: Vec<(
-                    WireRoute,
-                    Arc<NetSession>,
-                    Vec<Arc<super::RetransmitDescriptor>>,
-                )> = Vec::new();
+                let mut work: Vec<DueResends> = Vec::new();
                 for peer in peers.iter() {
                     // Asked each time: the peer may have moved to another
                     // channel, or to a route through a relay.
@@ -41206,22 +41264,7 @@ impl MeshNode {
                         ));
                     }
                 }
-                for (addr, session, due) in work {
-                    let pool = session.thread_local_pool();
-                    let mut builder = pool.get();
-                    for d in due {
-                        let packet = rebuild_packet(&mut builder, &d);
-                        if sink
-                            .send_owed(&addr.frame(&packet), addr.addr)
-                            .await
-                            .is_ok()
-                        {
-                            control_stats
-                                .retransmit_packets_sent
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
+                resend(&sink, work, &control_stats.retransmit_packets_sent).await;
 
                 // H-3: any stream whose reliable layer gave up
                 // retransmitting → tell the peer to fail its pending read

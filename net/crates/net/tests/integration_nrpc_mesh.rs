@@ -1209,6 +1209,41 @@ async fn calls_survive_the_loss_of_shared_datagrams() {
     assert!(shared.iter().all(|&n| n > 0), "{shared:?}");
 }
 
+/// A call that is lost has nothing behind it by which the server could notice.
+/// The caller sends it again soon, and does not wait for the timeout.
+#[cfg(feature = "fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_call_is_repaired_before_the_timeout() {
+    let (caller, server) = (build_node().await, build_node().await);
+    handshake_pair(&caller, &server).await;
+    let _serve = server.serve_rpc("echo", Arc::new(EchoHandler)).unwrap();
+    let call = || async {
+        let begun = Instant::now();
+        let body = Bytes::from_static(b"brake");
+        let reply = caller.call(server.node_id(), "echo", body, CallOptions::default());
+        reply.await.expect("call");
+        begun.elapsed()
+    };
+    for _ in 0..20 {
+        call().await;
+    }
+    caller.set_publish_drop_every_n_for_test(4);
+    let mut took = Vec::new();
+    for _ in 0..80 {
+        took.push(call().await);
+    }
+    let stats = caller.control_plane_stats();
+    let probes = stats.tail_probe_packets_sent.load(Ordering::Relaxed);
+    let resent = stats.retransmit_packets_sent.load(Ordering::Relaxed);
+    assert!(probes >= 15, "{probes} probes, {resent} timeouts");
+    assert!(resent < probes / 2, "{probes} probes, {resent} timeouts");
+    took.sort_unstable();
+    println!(
+        "p50 {:?}, p90 {:?}, longest {:?}",
+        took[40], took[72], took[79]
+    );
+}
+
 /// A node that shuts down tells its peers. A call that waits for it ends then,
 /// the next one ends at once, and neither waits for its deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

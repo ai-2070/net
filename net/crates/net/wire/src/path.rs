@@ -91,6 +91,8 @@ struct State {
     in_flight: u64,
     /// The part of `in_flight` that was lost and is not sent again yet.
     lost: u64,
+    /// See [`Path::sends`].
+    sends: u64,
     /// Streams with anything in flight.
     streams: u64,
     /// The last time the window was cut. A packet sent before then was lost
@@ -128,6 +130,7 @@ impl Default for Path {
                 threshold: u64::MAX,
                 in_flight: 0,
                 lost: 0,
+                sends: 0,
                 streams: 0,
                 cut_at: None,
                 cut_from: 0,
@@ -188,6 +191,17 @@ impl Path {
         state.least_round_trip = Some(round_trip);
         state.least_before = None;
         state.least_since = Some(SystemClock::now());
+    }
+
+    /// The newest round trip, if there was one.
+    pub(crate) fn round_trip(&self) -> Option<Duration> {
+        let round_trip = self.state.lock().round_trip;
+        (!round_trip.is_zero()).then_some(round_trip)
+    }
+
+    /// How many times something was put in flight.
+    pub(crate) fn sends(&self) -> u64 {
+        self.state.lock().sends
     }
 
     pub(crate) fn rto(&self) -> Option<Duration> {
@@ -364,6 +378,7 @@ impl PathShare {
 
     fn change(&mut self, state: &mut State, taken: u64, put: u64) {
         let before = self.in_flight;
+        state.sends += u64::from(put > 0);
         self.in_flight = (before + put).saturating_sub(taken);
         state.in_flight = (state.in_flight + self.in_flight).saturating_sub(before);
         match (before > 0, self.in_flight > 0) {

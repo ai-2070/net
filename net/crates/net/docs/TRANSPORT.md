@@ -271,6 +271,8 @@ Two modes implementing the `ReliabilityMode` trait:
 
 `ReliableStream` uses selective NACKs: the receiver identifies missing sequence numbers and sends a `NackPayload` listing gaps. The sender retransmits only the missing packets. Timeout-driven retransmission handles lost NACKs.
 
+The last packet of a burst has nothing behind it by which the receiver could notice its loss. If its acknowledgement is about a round trip and 4 ms late, the sender sends it once more, without taking it for lost (`tail_probe_packets_sent` in `ControlPlaneStats`). So a lost nRPC request or response on a local network costs about 10 ms. The timeout, which is at least 25 ms longer than the round trip and is checked every 25 ms, is for what the probe does not repair.
+
 **When a sender gives up.** After its last resend times out, a sender stops, normally because the link is down. It then repeats a `StreamReset` naming the next sequence it will use until the receiver acknowledges it, so the receiver learns of the loss within about half a second of the link returning. An application stream stays failed for that session. The streams that carry nRPC requests and replies resume at the named sequence, because every call of a service shares one. The calls that were open on such a stream end with `RpcError::Transport`: part of them was lost, and they may have run. A caller also ends its calls to a peer that has been silent for three heartbeats.
 
 ## Adaptive Batching
