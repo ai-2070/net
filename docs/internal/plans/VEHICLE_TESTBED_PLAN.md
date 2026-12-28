@@ -2,8 +2,10 @@
 
 ## Status
 
-**In progress** (2026-12-28, revision 5). No target release. Slice 1 is reviewed.
-Slice 2 is built and waits for review; see "What slice 2 found".
+**In progress** (2026-12-28, revision 6). No target release. Slices 1 and 2 are
+reviewed. Slice 3 is built and waits for review; see "What slice 3 found".
+
+Revision 6, same day: slice 3's results. All seven scenarios run on both cars.
 
 Revision 5, same day: slice 2's results. A service can name the subnets it takes
 calls from, both layouts run, and announcements take the direct path.
@@ -299,8 +301,7 @@ assumed too.
   benchmark behind. A change is kept when that benchmark shows a gain larger than
   the spread between repeated runs.
 - **Known candidates:** route-hop envelopes made by senders (slice 5), the contract
-  version of protected services (scenario 7), a priority for control calls (slice 3),
-  and attaching to a subnet again after a reconnect (slice 4).
+  version of protected services (see "What slice 3 found"), and attaching to a subnet again after a reconnect (slice 4).
 
 ### What slice 1 found
 
@@ -399,6 +400,48 @@ between nodes, and so in how many are counted.
 **Not covered:** nodes with more than 128 direct links get every copy. An older
 version should ignore `0x0C07`, which has not been run; scenario 7 will.
 
+### What slice 3 found
+
+All seven scenarios end as declared on both cars, with clocks up to 50 ms wrong.
+The numbers, commands and tapes are in
+[`VEHICLE_TESTBED_SCENARIOS.md`](../performance/VEHICLE_TESTBED_SCENARIOS.md).
+
+- **The brakes always have a holder.** A higher unit takes them over in 1 to 5 ms.
+  If it dies, the next one holds them after 81 to 88 ms, and if nobody asks they are
+  in the declared mode after about 100 ms. That is the 100 ms the policy gives a
+  request, so a shorter time is a change of policy and not of Net.
+- **Clocks cannot be trusted, and need not be.** By the nodes' own clocks the age of
+  data was wrong by up to 95 ms. The bound that needs no common clock always held and
+  was at most about 1 ms above the oldest data.
+- **Fixed: a node that restarted at once found its own port taken**, for up to 2.25 s
+  (`74a924b1f`). Tasks of a new session held the socket past the shutdown.
+- **Fixed: a node that shuts down did not say so** (`03c18b576`). Calls to a sleeping
+  unit ran into their deadline. They now fail in under 0.1 ms, and one that was
+  waiting ends after 4 ms. The message for it was there since 0.51, for expelled
+  members only.
+- **A node needs a boot counter to come back fast.** With one
+  (`sensing_incarnation` or `peer_store`) its peers take it back at once, and a reset
+  cockpit is back 51 to 83 ms after it starts. The testbed had none at first, and
+  reconnecting took about 2 s.
+- **Changed: an acknowledgement shares the datagram of the next packet**
+  (`71e391bc4`). A call takes 2.1 datagrams and not 3.6, and 10 calls at once run
+  about 22 % faster.
+- **A priority for control calls is not justified yet.** A flood of 0.9 to 1.0 GB/s
+  adds 0.15 to 0.3 ms to the median of a control read. The tails measured on macOS are
+  the machine's, so this has to be looked at again on Linux in slice 5.
+- **A node that dies without a word still costs each caller its patience**, on every
+  call. In regenerative braking a split took 24 or 44 ms and not 10.
+- **Open: the version of a protected service is not announced.** Between two software
+  levels, 61 of 220 calls in the G90 and 118 of 263 in the W214 needed a second try,
+  because only a refusal tells a caller the provider's level. If the levels have none in
+  common, more than half of the calls have no answer. Announcing it needs a new
+  version of the private announcement: members on 0.51 drop a private entry that says
+  more than its name. It needs a plan of its own.
+
+**Not covered:** the half-updated car with real 0.50 processes (slice 4), and the
+aborted update because of an endpoint that never sleeps, of which only the result, a
+car between two levels, was run.
+
 ### Alternatives considered
 
 - **One node per function, 12 in all.** The first draft. Rejected: it hides the
@@ -411,8 +454,9 @@ version should ignore `0x0C07`, which has not been run; scenario 7 will.
 
 1. **Which profile first?** Decided: the G90, because its cross-domain coordination
    is the harder test.
-2. **What hardware and worst-case latency is slice 3 judged against?** Open. Until
-   it is set, slice 3 reports numbers without a pass or fail.
+2. **What hardware and worst-case latency is slice 3 judged against?** The hardware
+   is decided: a 16" MacBook Pro with an M1 Max. No worst case is set, so the limits
+   in the scenarios are the testbed's own: the policy's times plus 20 ms for the host.
 3. **Can we get service information for a real car?** A public search is done and
    leaves the gaps listed above. BMW's and Mercedes' paid workshop portals, or a
    module scan of a real G90 or W214, would close most of them. Neither blocks
