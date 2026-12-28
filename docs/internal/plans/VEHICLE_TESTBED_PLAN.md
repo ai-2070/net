@@ -2,7 +2,11 @@
 
 ## Status
 
-**Planned** (2026-12-28). No target release. Nothing is built yet.
+**Planned** (2026-12-28, revision 2). No target release. Nothing is built yet.
+
+Revision 2, same day, after a review: adds data age as a metric of every scenario,
+declared arbitration with handover times, time to a safe state, a flooding
+endpoint, a half-updated car, seeded replay, and a retry after revocation.
 
 **Goal:** one organization, one vehicle, built like a modern car: a few powerful
 computers that host many services, smaller controllers behind them, and functions
@@ -34,6 +38,17 @@ Read at `c5abfec4c`. Paths are under `net/crates/net/`. Nothing here was run.
   export. It has no in-vehicle call matrix, load or timing.
 - **`CallOptions` has no priority field** (`mesh_rpc.rs:118`), so how control calls
   fare beside bulk traffic has to be measured.
+- **A half-updated car already splits by default.** A 0.51 node that belongs to an
+  organization refuses 0.50 nodes, members too, and calls over about 8 KB do not
+  cross between the two versions
+  (`docs/releases/RELEASE_v0.51_DOOM_DANCE.md`, "Breaking changes").
+- **Protected services do not announce their contract version.** A description is
+  sent only for a service that is served publicly
+  (`sdk/src/service_descriptor.rs`), so a caller cannot discover a schema mismatch
+  on an organization's own services.
+- **Net's wall clock cannot be injected.** Admission reads `SystemTime` directly
+  (`src/adapter/net/behavior/admission_clock.rs`), so skewing it takes a separate
+  process.
 
 ## The design
 
@@ -88,7 +103,58 @@ files mark them as such.
 5. **Parked.** Remote climate over 5G, charging, then an update that restarts nodes
    one at a time.
 6. **Workshop.** A diagnostic session gets temporary rights, which are revoked
-   while it is open.
+   while it is open. It then tries again: the captured proof resent, a new call on
+   the old grant, and both once more after reconnecting and after the provider has
+   restarted. All must be refused.
+7. **Half-updated car.** Scenario 5 stopped in the middle: some nodes run the new
+   version and some the old, for as long as the run is told to (an hour in a soak,
+   seconds in the test). It runs in two forms:
+   - **Service versions:** the same Net build with two contract versions of a
+     service.
+   - **Net versions:** real 0.50 and 0.51 processes, with the default settings and
+     then with `SessionMembership::Anyone`, the documented upgrade path.
+
+### What every scenario reports
+
+- **Data age, for every decision.** Each decision lists its inputs with three
+  numbers:
+  - **Claimed age**, from the sender's timestamp and the receiver's clock. This is
+    what a real car would believe, and it is wrong when clocks disagree.
+  - **Bounded age**, which needs no shared clock: the age when sent, plus the round
+    trip of the call that fetched it, plus the time held since. Data that is pushed
+    has no round trip of its own, so its age is an estimate and is labelled as one.
+  - **True age**, from the host's monotonic clock, which all nodes share here and
+    real ECUs would not. It is the reference for the other two.
+  - The headline is how far the claimed age is from the true one, and whether the
+    bound held. Runs repeat with clocks in step and skewed.
+- **The winner and the rule.** Every arbitration names the requests it saw, the
+  rule that decided, and the policy file's hash.
+
+### Arbitration
+
+- **The policy is a file**, one per car, beside the topology: for each actuator, who
+  may request it, their precedence, how long a request stays valid, and what
+  happens when none is.
+- **The arbiter runs in the controller that owns the actuator**, so it outlives the
+  dynamics manager. It is a pure function of its recorded inputs and the policy.
+- **Handover is measured on its own.** Driver assistance holds the brakes and the
+  dynamics manager preempts it in the middle of the actuation. The handover time
+  runs from the arrival of the preempting request to the first setpoint applied for
+  the new holder. Any gap with no holder, or stale setpoint from the old one, is
+  reported beside it.
+
+### Replay
+
+- **Every run has a seed and writes a tape.** The seed fixes the inputs, load,
+  faults, skew and their schedule. The tape records what each arbiter and bridge
+  received, in order.
+- **Replaying a tape is bit-identical:** the same decisions, winners and ages from
+  the recorded inputs. A race seen once can be examined as often as needed.
+- **Running a seed again is not.** Net runs on real sockets and threads with random
+  keys, so packets interleave differently each time. A seed gives the same
+  experiment and a tape gives the same result, and the reports say which one they
+  used. A bit-identical live run would need a simulated clock, network and
+  random source inside Net, which is a core change.
 
 ### Questions to answer
 
@@ -99,6 +165,11 @@ files mark them as such.
   fail cleanly?
 - Does control traffic hold its latency under camera, app and update load?
 - How long from wake to the first good call when everything joins at once?
+- How far from the truth does data age get when clocks disagree?
+- After the dynamics manager dies in a corner, how long until the car is in a
+  defined degraded mode, and who noticed?
+- Does a flooding endpoint stay behind its bridge?
+- Does a half-updated car keep working, degrade in a defined way, or split?
 
 ### Alternatives considered
 
@@ -119,26 +190,44 @@ files mark them as such.
 
 ## The slices
 
-1. **Topology and call matrix.** The topology format, both profiles and the bridged
-   endpoints, in `sdk/examples/vehicle/` with `sdk/tests/vehicle.rs`, following
-   `agent_swarm`. All nodes run in one process over loopback UDP.
+1. **Topology and call matrix.** The topology and policy formats, both profiles, the
+   bridged endpoints, and the seed and tape, in `sdk/examples/vehicle/` with
+   `sdk/tests/vehicle.rs`, following `agent_swarm`. All nodes run in one process over
+   loopback UDP.
    - **Proof:** a test tries every caller and service pair and fails on any result
      that differs from the topology file. Known gaps are listed there as today's
      behaviour, so closing one also fails the test until the list is updated.
+     Replaying a tape twice gives identical bytes.
    - **Stop here for review.**
 2. **The caller's subnet.** A provider policy that also checks
    `subnet_context_for`, and one shared node against one node per partition.
    - **Proof:** the same matrix with the policy on. A node that lies about its tags,
      a member with no subnet admission and a grant that is too broad are each
      refused, and each is admitted with the policy off.
-3. **The six scenarios.** p50, p99, p99.9 and maximum for each call path, idle and
-   under load, with public and protected calls reported separately.
-   - **Proof:** each scenario asserts its outcome, and the numbers are recorded in
-     `docs/internal/performance/` with the command that produced them.
-4. **Faults.** One process per node: kill, restart, cut a link, skew a clock, and
-   revoke during a call.
+3. **Scenarios 1 to 6, and 7 with service versions.** p50, p99, p99.9 and maximum
+   for each call path, idle and under load, with public and protected calls
+   reported separately. Data age is reported with the testbed's own timestamps
+   skewed per node.
+   - **Proof:** each scenario asserts its outcome and its winner. For fetched data
+     the bounded age is never below the true age. In scenario 6 every retry is
+     refused and the handler does not run. The numbers are recorded in
+     `docs/internal/performance/` with the command, seed and tape that produced them.
+4. **Faults.** One process per node: kill, restart, cut a link, skew Net's own
+   clock, and revoke during a call. Three faults have their own report:
+   - **Time to a safe state.** Kill the dynamics manager in the corner exit. Report
+     who noticed, by which signal, the fallback taken, and the time from the kill to
+     the degraded mode that the policy file defines. Net marks a silent peer failed
+     only after about 90 s by default, so the actuator's controller has to notice
+     by the age of its last valid request.
+   - **A flooding endpoint.** One simulated CAN sensor sends as fast as it can.
+     Report what the bridge dropped, what reached Net, and every other path's
+     latency against the same seed without the flood.
+   - **A half-updated car** with real 0.50 and 0.51 processes (scenario 7).
    - **Proof:** each fault reports the time to detect it and the time to the first
-     good call, and no call outlives its deadline.
+     good call, and no call outlives its deadline. A killed manager always ends in
+     the declared degraded mode. The flood's traffic on Net stays within the rate
+     declared for that endpoint, and a run with the bridge's limit removed fails
+     that check. The mixed car matches the outcomes declared for it, call by call.
 5. **A realistic network.** Docker, with one network per domain joined at the
    gateway, CPU limits, delay and loss.
    - **Proof:** nodes in different domains have no direct path, and the matrix and
@@ -152,6 +241,11 @@ files mark them as such.
   report names the machine.
 - **150 services make the test slow or flaky.** The test uses a small cut of the
   profile; the example runs the full one.
+- **Skewing Net's clock may not work everywhere.** It needs `libfaketime` or
+  similar around a process. Where that fails, the skew runs only in slice 5's Linux
+  containers, and slice 4 says it was skipped.
+- **Measuring changes the timing.** The tape is written off the call path, and one
+  run without it shows what it costs.
 - **Slice 5 cannot use a credentialed gateway** (see "The gap"). It uses a plain
   relay, and says so in its output.
 
@@ -161,7 +255,10 @@ files mark them as such.
   caller's subnet, or slice 5 that senders need route-hop envelopes, each gets its
   own plan.
 - Real CAN, FlexRay, LIN or SOME/IP stacks, and real actuators.
-- Hard real-time control, and evidence for safety certification.
+- Hard real-time control, and evidence for safety certification. "Safe state" and
+  "degraded mode" are used here as engineering terms; the times are measurements on
+  a test machine, not a safety claim.
+- A bit-identical live run of Net itself (see "Replay").
 - Traffic between vehicles, which `tests/subnet_auth_e2e.rs` already models.
 
 ## Sources
