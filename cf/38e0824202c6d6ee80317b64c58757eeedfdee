@@ -1,0 +1,33 @@
+net/crates/net/sdk/tests/vehicle.rs
+  s_fc24630b08c695::t_545d4afe9b2009 23,26-27,33-43,56,81,83,90,93,126
+net/crates/net/sdk/examples/vehicle/w214.json
+  s_fc24630b08c695::t_545d4afe9b2009 79-81,92-94
+  s_fc24630b08c695::t_a25ab43051a4dd 1-78,82-91,95-179
+net/crates/net/sdk/examples/vehicle/runs.rs
+  s_fc24630b08c695::t_545d4afe9b2009 18-49,151-153,155-156,201-202,209,218
+  s_fc24630b08c695::t_129580bebd6b86 5-6,224-235,237-246,248-251,254-259
+  s_fc24630b08c695::t_c92731d0326535 194-200,221-222,236,253,261-262,265
+  s_fc24630b08c695::t_3136abc44289ab 223
+net/crates/net/sdk/examples/vehicle/w214.policy.json
+  s_fc24630b08c695::t_a25ab43051a4dd 1-26
+net/crates/net/sdk/examples/vehicle/main.rs
+  s_fc24630b08c695::t_129580bebd6b86 90
+  s_fc24630b08c695::t_545d4afe9b2009 1-3,7,9,14,34-36,39,49,61,76,79
+  s_fc24630b08c695::t_c92731d0326535 91-95
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cf38e0824202c6d6ee80317b64c58757eeedfdee",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
