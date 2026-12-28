@@ -897,27 +897,56 @@ async fn a_peer_behind_a_mesh_relay_gets_no_replay_on_its_session() {
 }
 
 // =========================================================================
-// Peers that hear an origin themselves are spared the relayed copies
+// Peers with a direct link to an origin are spared the relayed copies
 // =========================================================================
 
-/// In a full mesh a relay learns from the first announcements who hears the
-/// origin itself, and stops sending those peers copies. The two that go on
-/// relaying carry the announcement to a peer whose link to the origin breaks
-/// at a moment when everybody still counts it as a hearer.
+/// Peers tell each other whom they have a direct link to, and a relay leaves
+/// out those with one to the origin. Two relay to everybody all the same. They
+/// carry the announcement to a peer whose link to the origin has broken while
+/// everybody still counts on it.
 #[tokio::test]
 async fn a_full_mesh_spares_copies_and_still_reaches_a_peer_cut_off_from_the_origin() {
-    const NODES: usize = 7;
-    let mut nodes = Vec::new();
-    for _ in 0..NODES {
-        let cfg = test_config().with_min_announce_interval(Duration::from_millis(10));
-        nodes.push(build_node_with(cfg).await);
-    }
+    let nodes = build_nodes(7).await;
     for (i, a) in nodes.iter().enumerate() {
         for b in &nodes[i + 1..] {
             handshake_no_start(a, b).await;
         }
     }
     start_all(&nodes.iter().collect::<Vec<_>>());
+    spares_copies_and_reaches_who_is_cut_off(&nodes).await;
+}
+
+/// The same for nodes that connect once they run. Their sessions count as
+/// routed ones, with nobody between.
+#[tokio::test]
+async fn a_full_mesh_of_nodes_connected_after_their_start_spares_copies_too() {
+    let nodes = build_nodes(7).await;
+    start_all(&nodes.iter().collect::<Vec<_>>());
+    for (i, a) in nodes.iter().enumerate() {
+        for b in &nodes[i + 1..] {
+            a.connect_via(b.local_addr(), b.public_key(), b.node_id())
+                .await
+                .expect("connect");
+        }
+    }
+    spares_copies_and_reaches_who_is_cut_off(&nodes).await;
+}
+
+async fn build_nodes(count: usize) -> Vec<Arc<MeshNode>> {
+    let mut nodes = Vec::new();
+    for _ in 0..count {
+        // Longer than the test: links are told when a session opens, not when
+        // the next heartbeat is due.
+        let cfg = test_config()
+            .with_min_announce_interval(Duration::from_millis(10))
+            .with_heartbeat_interval(Duration::from_secs(60))
+            .with_session_timeout(Duration::from_secs(300));
+        nodes.push(build_node_with(cfg).await);
+    }
+    nodes
+}
+
+async fn spares_copies_and_reaches_who_is_cut_off(nodes: &[Arc<MeshNode>]) {
     let (origin, others) = nodes.split_first().expect("nodes");
     let origin_id = origin.node_id();
     let spared = || -> u64 { others.iter().map(|n| n.announcement_copies_spared()).sum() };

@@ -34,6 +34,7 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0C04` | Scoped (org-private) capability announcement (`SUBPROTOCOL_SCOPED_CAPABILITY_ANN`): an encrypted, provider-signed envelope for one audience, flooded opaque — a descriptor envelope (version 1), or since slice 11 one sealed capability part of the owner stream (version 2); see the note below |
 | `0x0C05` | Capability announcement part (`SUBPROTOCOL_CAPABILITY_PART`): one signed datagram of whole entry records, one slice of a multi-part entry, or a refresh — sent and handled by default since v0.48 (see the note below; codec in `net_wire::cap_part`) |
 | `0x0C06` | Capability part repair (`SUBPROTOCOL_CAPABILITY_REPAIR`): `Want` / `NotHeld` — sent and handled since v0.48 (see the note below) |
+| `0x0C07` | Direct links (`SUBPROTOCOL_DIRECT_LINKS`): the nodes the sender has a direct session with, told to its peers only. Version byte, 8-byte sequence, then up to 128 node ids of 8 bytes, little-endian. Relays use it to leave out peers that hear an origin themselves (see "Announcements take the direct path" in `TRANSPORT.md`) |
 | `0x0D00` | NAT-traversal reflex |
 | `0x0D01` | NAT-traversal rendezvous |
 | `0x0D02` | RTC signalling (`RtcSignalMsg`: Offer / Answer / Candidate / Reject) — `webrtc` feature |

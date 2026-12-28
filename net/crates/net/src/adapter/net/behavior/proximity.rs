@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::capability::{CapabilityFilter, CapabilitySet};
+use super::direct_links::DirectLinks;
 use super::loadbalance::{Endpoint, HealthStatus, LoadBalancer, LoadMetrics};
 use super::metadata::NodeId;
 
@@ -544,6 +545,8 @@ pub struct ProximityGraph {
     nodes: DashMap<NodeId, ProximityNode>,
     /// Edges (from, to) -> edge info
     edges: DashMap<(NodeId, NodeId), ProximityEdge>,
+    /// What peers say of their own direct links.
+    direct_links: DirectLinks,
     /// Seen pingwaves for deduplication
     seen_pingwaves: DashMap<(NodeId, u64), Instant>,
     /// O(1) entry counts for `nodes` / `edges` / `seen_pingwaves`. Avoids the
@@ -600,6 +603,7 @@ impl ProximityGraph {
             config,
             nodes: DashMap::new(),
             edges: DashMap::new(),
+            direct_links: DirectLinks::default(),
             seen_pingwaves: DashMap::new(),
             num_nodes: AtomicUsize::new(0),
             num_edges: AtomicUsize::new(0),
@@ -649,6 +653,11 @@ impl ProximityGraph {
     /// Get local node ID
     pub fn my_id(&self) -> NodeId {
         self.my_id
+    }
+
+    /// Which nodes this node's peers say they reach directly.
+    pub(crate) fn direct_links(&self) -> &DirectLinks {
+        &self.direct_links
     }
 
     /// Set local capabilities

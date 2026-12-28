@@ -38,6 +38,7 @@ The space is 16 bits — 65,536 IDs. The substrate has carved out the first `0x2
 | `0x0C04`           | Scoped capability announcement — the **encrypted** owner-scoped / granted-audience form of `0x0C00` (0.34) |
 | `0x0C05`           | Capability announcement part — one signed datagram of whole capability entries (reserved; not yet sent) |
 | `0x0C06`           | Capability part repair — `Want` / `NotHeld` re-requests for missing parts (reserved; not yet sent) |
+| `0x0C07`           | Direct links — the nodes a sender has a direct session with, told to its own peers so that relays skip those that already hear an origin; an older peer ignores it and is sent every copy |
 | `0x0D00`           | NAT-traversal reflex                                       |
 | `0x0D01`           | NAT-traversal rendezvous                                   |
 | `0x0E00`           | RedEX distributed replication                              |

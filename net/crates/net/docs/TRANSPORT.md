@@ -342,6 +342,13 @@ pub struct Pingwave {
 - **A keep-alive is one 121-byte refresh part**, and a change one diff of a part or two, instead of the whole set every 150 s. Measured costs are in `docs/internal/performance/CAPABILITY_ENTRY_PARTS_SOAK.md`.
 - `MeshNodeConfig::capability_parts` (on by default) turns emission back to the one-packet `0x0C00` form; receiving parts does not depend on it.
 
+**Announcements take the direct path where there is one.** Every node relays what is new to it, always: that is what carries an announcement to a node that cannot hear its origin. Where a peer has a direct link to the origin, though, a relayed copy is a repeat, and in a full mesh all of them are. So each node tells its peers which nodes it has a direct session with (`0x0C07`), the proximity graph keeps that, and a relay leaves out a peer that has a link to the origin.
+
+- **Two relays send to everybody all the same**, in case the origin's own packet is lost or its link has just broken. They are chosen from the ids among the nodes that hear the origin and have a link to that peer, so nodes that know the same links agree without asking.
+- **The word comes from the node itself, in its session.** Pingwaves are not authenticated, and they do not show these links either: a relayed copy arrives after the origin's own and is dropped as a repeat.
+- **It decides about copies, never about routes**, so it adds no second truth about routing, and it is not a link-state database: it is told to direct peers and never passed on. If it is out of date, the two relays cover for it.
+- **Without it a peer gets every copy**, as before. That goes for older versions, browsers, and nodes with more than 128 direct links.
+
 **Benchmark:** Graph construction for 5,000 nodes in 125 us.
 
 ## NAT Traversal

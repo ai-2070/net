@@ -3661,8 +3661,6 @@ struct DispatchCtx {
     /// OA3-5 §3.2: the bounded relay dedup gate for opaque scoped-announcement
     /// propagation. See the matching field doc on `MeshNode`.
     scoped_relay_gate: Arc<super::behavior::org_scoped_relay::ScopedAnnRelayGate>,
-    /// Who hears an origin without this node passing its announcements on.
-    direct_hearers: Arc<super::direct_hearers::DirectHearers>,
     /// OA3-4b2: the consumer grant-audience registry — the inbound nonzero-grant
     /// ingest selector looks a record up here by `grant_id`. See the matching
     /// field doc on `MeshNode`.
@@ -14258,20 +14256,21 @@ fn snapshot_peers(
         .collect()
 }
 
-/// Take those out of `recipients` that get the announcements of `origin` from
-/// `origin` itself, and count the copies that saves.
-fn leave_out_direct_hearers(
+/// Take those out of `recipients` that have a direct link to `origin` and so
+/// get its announcements without this node, and count the copies that saves
+/// ([`super::behavior::direct_links`]).
+fn spare_direct_links(
     recipients: &mut Vec<PeerRecipient>,
-    hearers: &super::direct_hearers::DirectHearers,
+    graph: &ProximityGraph,
     origin: u64,
     me: u64,
     detector: &FailureDetector,
 ) {
-    let now = std::time::Instant::now();
-    let left_out = hearers.left_out(origin, me, now, |peer| !has_failed(detector, peer));
+    let links = graph.direct_links();
+    let relays = links.relays(origin, me, |peer| !has_failed(detector, peer));
     let before = recipients.len();
-    recipients.retain(|peer| !left_out.contains(peer.node_id));
-    hearers.note_spared(before - recipients.len());
+    recipients.retain(|peer| !relays.spare(peer.node_id));
+    links.note_spared(before - recipients.len());
 }
 
 /// Send one [`ProbeKind`](super::handshake_payload::ProbeKind) message on
@@ -16146,8 +16145,6 @@ pub struct MeshNode {
     /// propagation. Shared across the inbound dispatch so a flooded envelope is
     /// forwarded at most once per node; never decrypts or stores anything.
     scoped_relay_gate: Arc<super::behavior::org_scoped_relay::ScopedAnnRelayGate>,
-    /// Who hears an origin without this node passing its announcements on.
-    direct_hearers: Arc<super::direct_hearers::DirectHearers>,
     /// OA3-4b2: the PROVIDER grant-audience registry — grants this node's own org
     /// issued that apply to THIS provider, each paired with its out-of-band
     /// secret. Lock-free `ArcSwap` so routine grant churn never rotates the
@@ -18608,6 +18605,7 @@ impl MeshNode {
                 node_id_to_graph_id(local_node_id_failure),
                 node_id_to_graph_id(node_id),
             );
+            proximity_graph_failure.direct_links().changed.notify_one();
             // Drop the dead peer's direct-path upgrade throttle entry,
             // in lockstep with the maps above (see the `upgrade_cache`
             // creation comment).
@@ -18656,6 +18654,7 @@ impl MeshNode {
                 recovery_event.epoch,
                 recovery_event.verdict_seq,
             );
+            proximity_graph_recovery.direct_links().changed.notify_one();
             // RT-4: a healed partition is a topology change — tell
             // the mesh at flood speed instead of waiting for the
             // next heartbeat tick. The recovered peer's OWN
@@ -18969,7 +18968,6 @@ impl MeshNode {
             scoped_relay_gate: Arc::new(
                 super::behavior::org_scoped_relay::ScopedAnnRelayGate::new(),
             ),
-            direct_hearers: Arc::default(),
             provider_grant_audiences: Arc::new(arc_swap::ArcSwap::from_pointee(
                 super::behavior::org_grant_registry::ProviderGrantSnapshot::empty(),
             )),
@@ -31783,6 +31781,9 @@ impl MeshNode {
                 )
             });
             let published = outcome.owned;
+            if published {
+                self.proximity_graph.direct_links().changed.notify_one();
+            }
             (outcome, published)
         })
     }
@@ -32491,6 +32492,7 @@ impl MeshNode {
         let sensing_emitter_handle = self.spawn_sensing_emitter_loop();
         let token_sweep_handle = self.spawn_token_sweep_loop();
         let pingwave_forward_handle = self.spawn_pingwave_forward_loop();
+        let direct_links_handle = self.spawn_direct_links_loop();
         // Port-mapping task is opt-in — only spawned when the
         // operator set `try_port_mapping(true)`. Real client is
         // the `SequentialMapper` (NAT-PMP first, UPnP fallback
@@ -32602,6 +32604,7 @@ impl MeshNode {
             }
             tasks.push(token_sweep_handle);
             tasks.push(pingwave_forward_handle);
+            tasks.push(direct_links_handle);
             #[cfg(feature = "port-mapping")]
             if let Some(h) = port_mapping_handle {
                 tasks.push(h);
@@ -34223,7 +34226,6 @@ impl MeshNode {
             session_routing: self.session_routing.clone(),
             routing_registry: self.routing_registry.clone(),
             scoped_relay_gate: self.scoped_relay_gate.clone(),
-            direct_hearers: self.direct_hearers.clone(),
             consumer_grant_audiences: self.consumer_grant_audiences.clone(),
             #[cfg(feature = "redex")]
             replication_inbound_router: self.replication_inbound_router.clone(),
@@ -36368,10 +36370,82 @@ impl MeshNode {
         })
     }
 
-    /// Copies of announcements this node did not pass on, because the peer gets
-    /// them from their origin.
+    /// Tell this node's peers whom it has a direct link to, whenever that
+    /// changes ([`super::behavior::direct_links`]).
+    fn spawn_direct_links_loop(&self) -> JoinHandle<()> {
+        use super::behavior::direct_links::{Teller, GATHER, RESEND, SUBPROTOCOL_DIRECT_LINKS};
+        let ctx = self.dispatch_ctx();
+        let interval = self.config.heartbeat_interval;
+        let shutdown = self.shutdown.clone();
+        let shutdown_notify = self.shutdown_notify.clone();
+        tokio::spawn(async move {
+            // Registered before the flag is read, as in the pingwave forwarder.
+            let shutting_down = shutdown_notify.notified();
+            tokio::pin!(shutting_down);
+            shutting_down.as_mut().enable();
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let links = ctx.proximity_graph.direct_links();
+            let mut teller = Teller::default();
+            loop {
+                // A session that is installed, fails or recovers wakes it. The
+                // rest, such as a blocked address, is seen on the next heartbeat.
+                let pause = if teller.owes() { RESEND } else { interval };
+                tokio::select! {
+                    _ = links.changed.notified() => {}
+                    _ = tokio::time::sleep(pause) => {}
+                    _ = &mut shutting_down => return,
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(GATHER) => {}
+                    _ = &mut shutting_down => return,
+                }
+                links.retain(|peer| ctx.peers.contains_key(&peer));
+                let mut peers = Vec::new();
+                let mut recipients = HashMap::new();
+                for entry in ctx.peers.iter().filter(|p| Self::is_direct_link(p, &ctx)) {
+                    peers.push((entry.node_id, entry.session.session_id()));
+                    let recipient = PeerRecipient {
+                        node_id: entry.node_id,
+                        addr: entry.addr(),
+                        session: entry.session.clone(),
+                    };
+                    recipients.insert(entry.node_id, recipient);
+                }
+                let (message, to) = teller.round(links, &peers, std::time::Instant::now());
+                let message = Bytes::from(message);
+                for peer in to.iter().filter_map(|peer| recipients.get(peer)) {
+                    let message = message.clone();
+                    send_subprotocol_event(&ctx.sink, peer, SUBPROTOCOL_DIRECT_LINKS, message)
+                        .await;
+                }
+            }
+        })
+    }
+
+    /// Whether this node and `peer` hear each other with no mesh node between
+    /// them: a native peer, on a session that is up and crosses no relay. One
+    /// opened with [`Self::connect_via`] at the peer's own address is such a
+    /// session too. That goes by an unauthenticated hop count, which is enough
+    /// here: whatever carries the session, its two ends send each other their
+    /// own announcements on it. A browser's session is not one. It may not be
+    /// told of others, nor others of it.
+    fn is_direct_link(peer: &PeerInfo, ctx: &DispatchCtx) -> bool {
+        #[cfg(feature = "webrtc")]
+        if peer.admission.is_provisional() || peer.admission.tenant().is_some() {
+            return false;
+        }
+        matches!(peer.addr(), PeerAddr::Udp(_))
+            && !peer.transport.needs_routing_header()
+            && !ctx.partition_filter.contains(&peer.addr())
+            && !has_failed(&ctx.failure_detector, peer.node_id)
+    }
+
+    /// Copies of announcements this node did not pass on, because the peer has a
+    /// direct link to their origin.
     pub fn announcement_copies_spared(&self) -> u64 {
-        self.direct_hearers.spared()
+        self.proximity_graph.direct_links().spared()
     }
 
     /// Accepted pingwaves not forwarded because the forwarder's queue was
@@ -37964,6 +38038,7 @@ impl MeshNode {
             ctx.first_inbound_push
                 .register(peer_node_id, registered_session_id);
         }
+        let graph = ctx.proximity_graph.clone();
         let this = if blind || owed_push {
             ctx.self_weak.get().cloned()
         } else {
@@ -37977,6 +38052,7 @@ impl MeshNode {
                     // place, and the guard's own references are
                     // released.
                     guard.commit();
+                    graph.direct_links().changed.notify_one();
                     // This node's own announcement too, as `accept` pushes
                     // it on a direct session (R2 phase 5: a blind-relayed
                     // peer learns this node's direct hint without waiting
@@ -38985,12 +39061,6 @@ impl MeshNode {
                     Self::handle_org_part_answer(envelope, from_node, ctx);
                     continue;
                 }
-                if let Some(provider) =
-                    super::behavior::org_scoped_relay::heard_from_provider(&payload)
-                {
-                    let now = std::time::Instant::now();
-                    ctx.direct_hearers.note(provider.node_id(), from_node, now);
-                }
                 // Decode the relay frame, outer-verify, bind the direct origin,
                 // check expiry, and dedup — a pure decision, no I/O (OA3-5 §3.2).
                 let Some(admit) = super::behavior::org_scoped_relay::decide_scoped_relay(
@@ -39074,6 +39144,30 @@ impl MeshNode {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
                 Self::handle_route_withdrawal(&payload, from_node, ctx);
+            }
+            return;
+        }
+
+        // Whom the sender has a direct link to. It speaks for nobody else: the
+        // sender is the session peer, never a wire field.
+        if parsed.header.subprotocol_id == super::behavior::direct_links::SUBPROTOCOL_DIRECT_LINKS {
+            // On the session it is said on, and only while that is the peer's:
+            // the last word on an old one would outrank all on the new one.
+            let session = session.session_id();
+            let current = ctx.peers.get(&from_node).is_some_and(|peer| {
+                peer.session.session_id() == session && Self::is_direct_link(&peer, ctx)
+            });
+            if !current {
+                return;
+            }
+            for payload in EventFrame::read_events(decrypted, parsed.header.event_count) {
+                let links = ctx.proximity_graph.direct_links();
+                if !links.hear(from_node, session, &payload) {
+                    tracing::trace!(
+                        from_node = format!("{from_node:#x}"),
+                        "direct links: malformed"
+                    );
+                }
             }
             return;
         }
@@ -40577,6 +40671,7 @@ impl MeshNode {
             super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_PART,
             super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_REPAIR,
             super::behavior::broadcast::SUBPROTOCOL_ROUTE_WITHDRAW,
+            super::behavior::direct_links::SUBPROTOCOL_DIRECT_LINKS,
             super::behavior::broadcast::SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
         ];
         ACCOUNTED.contains(&subprotocol_id)
@@ -41328,7 +41423,6 @@ impl MeshNode {
         let shutdown_notify = self.shutdown_notify.clone();
         let partition_filter = self.partition_filter.clone();
         let proximity_graph = self.proximity_graph.clone();
-        let direct_hearers = self.direct_hearers.clone();
         let router = self.router.clone();
         // Sweep routes that haven't been refreshed for 3× the session
         // timeout. Direct routes are refreshed by this loop's own
@@ -41494,7 +41588,6 @@ impl MeshNode {
                         // routing-table entry that depended on it
                         // disappear on the same tick.
                         proximity_graph.sweep_stale_edges(max_route_age);
-                        direct_hearers.sweep(std::time::Instant::now());
 
                         // SI-2a: expire sensing interest soft state
                         // (plan §4.3 — rows drop after 2 missed
@@ -45730,7 +45823,6 @@ impl MeshNode {
         if !ctx.route_withdraw_gate.admit(from_node, dest, w.seq) {
             return;
         }
-        ctx.direct_hearers.forget(dest, from_node);
         // The sender no longer forwards toward `dest`, so alternates
         // must not be synthesized through it either. Unconditional:
         // the edge can exist even when our routing table points
@@ -51425,10 +51517,6 @@ impl MeshNode {
             (origin, version, direct_session)
         };
         let repeat = AnnouncementId::peek(payload).is_some_and(|id| {
-            if id.hop_count == 1 {
-                let now = std::time::Instant::now();
-                ctx.direct_hearers.note(id.node_id, from_node, now);
-            }
             let key = dedup_key(id.node_id, id.version, id.hop_count);
             ctx.seen_announcements.contains_key(&key)
         });
@@ -52032,7 +52120,7 @@ impl MeshNode {
     /// bounded relay dedup gate (not route-based suppression) terminates loops,
     /// and a relay generally has no route to the provider anyway. The frame bytes
     /// ship verbatim — a relay never opens, stores, or re-signs them. Peers that
-    /// hear `origin` themselves are left out ([`super::direct_hearers`]).
+    /// hear `origin` themselves are left out ([`super::behavior::direct_links`]).
     fn forward_scoped_announcement(frame: Vec<u8>, origin: u64, from_node: u64, ctx: &DispatchCtx) {
         // §12 F5, scoped half. Same rule; `0x0C04` itself is out of
         // v1 browser scope, but the forwarding gate is not selective
@@ -52059,14 +52147,14 @@ impl MeshNode {
         let failure_detector = ctx.failure_detector.clone();
         let sink = ctx.sink.clone();
         let partition_filter = ctx.partition_filter.clone();
-        let (hearers, me) = (ctx.direct_hearers.clone(), ctx.local_node_id);
+        let (graph, me) = (ctx.proximity_graph.clone(), ctx.local_node_id);
 
         tokio::spawn(async move {
             // Snapshot FIRST (HOLD-2 item 2): this path used the borrowed
             // session AFTER awaiting, so the shard stayed wedged for the whole
             // fan-out rather than for one send.
             let mut recipients = snapshot_peers(&peers, Some(from_node), Some(&failure_detector));
-            leave_out_direct_hearers(&mut recipients, &hearers, origin, me, &failure_detector);
+            spare_direct_links(&mut recipients, &graph, origin, me, &failure_detector);
             for peer in recipients {
                 if partition_filter.contains(&peer.addr) {
                     continue;
@@ -52152,7 +52240,7 @@ impl MeshNode {
         let sink = ctx.sink.clone();
         let partition_filter = ctx.partition_filter.clone();
         let router = ctx.router.clone();
-        let (hearers, me) = (ctx.direct_hearers.clone(), ctx.local_node_id);
+        let (graph, me) = (ctx.proximity_graph.clone(), ctx.local_node_id);
         // P0 slice 2: an announcement from a session enrolled for one
         // tenant (game) is not flooded to sessions enrolled for another —
         // discovery is how one game's players would otherwise find, and
@@ -52198,9 +52286,9 @@ impl MeshNode {
             #[cfg(not(feature = "webrtc"))]
             let mut recipients =
                 snapshot_peers(&peers, Some(sender_node_id), Some(&failure_detector));
-            leave_out_direct_hearers(
+            spare_direct_links(
                 &mut recipients,
-                &hearers,
+                &graph,
                 origin_node_id,
                 me,
                 &failure_detector,
