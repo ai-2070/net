@@ -282,7 +282,9 @@ pub struct OrgProofIntent {
     pub provider: crate::adapter::net::identity::EntityId,
     /// The invoked capability (`nrpc:<service>`).
     pub capability: CapabilityAuthorityId,
-    /// Proof lifetime in seconds from `call` time.
+    /// Proof lifetime in seconds from `call` time, by this node's clock. The
+    /// provider refuses one that is more than `MAX_ORG_PROOF_TTL_SECS` by its
+    /// own, so asking for all of that leaves no room for a clock that is ahead.
     pub proof_ttl_secs: u64,
 }
 
