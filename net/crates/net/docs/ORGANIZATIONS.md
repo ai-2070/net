@@ -93,6 +93,21 @@ What it does not cover:
 
 `session_membership.rs` has the check, `handshake_payload.rs` the encoding.
 
+## What outsiders can see
+
+**Which organization a node belongs to is public to its mesh.** The node's
+announcement carries its membership certificate, and anyone who has the mesh key
+can read it, a node it refuses included. What a protected service is called, and
+that it exists, stays inside its encrypted audience.
+
+The two cannot be separated today: `set_owner_cert_emission` turns on both the
+certificate and the encrypted announcements, so a node that hides its
+organization also loses private discovery.
+
+To hide the organization as well, run those nodes on a mesh of their own, with
+its own key. A machine can be on both: start a second `net-mesh up` with its own
+`--state-dir` and identity. Do not reuse the identity, which would link the two.
+
 ## Admission
 
 Admission is **provider-local, per-service, bound at registration, and always

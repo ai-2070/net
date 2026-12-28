@@ -3,12 +3,17 @@
 ## Status
 
 **Planned** (2026-12-18). No target release assigned. Branch
-`LZL0/easy-mesh-join`. Nothing is built. Six decisions in "The design" are the
-owner's and block the slices named beside them.
+`LZL0/easy-mesh-join`. Nothing is built. Of the ten decisions in "The design",
+the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
+accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
+blocks deployment.
 
 Everything in "The gap" comes from reading the code and docs on 2026-12-18.
-Nothing was run. Code paths are relative to `net/crates/net/`; paths starting
-`web/`, `docs/` or `.github/` are from the repository root.
+"The spike" was run on 2026-12-28, at the core `MeshNode` level over loopback.
+On the same day two private meshes were run side by side on one machine
+("A private mesh in parallel"). Nothing else was run. Code paths are relative to
+`net/crates/net/`; paths starting `web/`, `docs/` or `.github/` are from the
+repository root.
 
 ## The goal
 
@@ -23,6 +28,12 @@ No token, no PSK, no peer address, no public key, no prompt. The same holds for
 an agent host (`mcp serve --mesh public`) and for one SDK call in each language.
 "Joined" means attached to a hub, visible in discovery, and able to make one
 successful call. Slice 0 measures how far today's path is from that.
+
+Joining is the first half. The mesh should then be a place, not an access
+network: anyone can put something up (slice 9), private organizations live on
+the same network as everyone else (slice 10), and no single operator owns the
+hubs (slice 11). Whoever wants none of that to be visible runs a private mesh
+beside it (slice 12).
 
 ## The gap
 
@@ -86,6 +97,44 @@ operator.**
   (`.github/workflows/release-npm-cli.yml`, `release-pypi-cli.yml`). The start
   and install pages do not mention either.
 
+## The spike: an organization on a public hub
+
+The question: can an organization's node, with its default `Members` policy,
+sit on a hub that accepts strangers? The hub belongs to an organization of its
+own and accepts anyone; the node lists that organization as a partner. The
+tests are `tests/public_hub.rs`, seven of them, green in three
+consecutive runs.
+
+**It works, with no protocol change.**
+
+- A colleague on the same hub, or on a second hub linked to the first, finds an
+  owner-scoped service and calls it over a relayed session.
+- A stranger and a member of a rival organization are refused a session,
+  through the hub and directly. They never see the service's name.
+- The hub itself has a session and can still call nothing. Neither can another
+  member of the hub's organization.
+- Without the partner entry the node refuses the hub. With
+  `--accept-non-members` instead, the stranger gets a session and is stopped
+  only by call admission.
+
+**What it also showed.**
+
+- **An organization's nodes are visible as its own.** Every stranger can read
+  the owner organization from the public announcement. Sealed discovery cannot
+  be had without it: one switch controls both
+  (`sdk/src/org/provision.rs`, `install_authority`).
+- **A node that has not announced cannot reach past its own hub.** The far hub
+  has no route back, so the handshake answer is lost and the caller sees
+  `handshake timeout`. This hits a newcomer who only consumes, and it hides the
+  reason when a stranger is refused.
+- **A partner entry trusts the hub operator's root key.** Whoever that key
+  certifies gets a session with the node.
+- **A hub run by someone else is refused** until its organization is listed too,
+  or the project certifies it. Both ways work, together or alone: a node that
+  lists only the operator refuses the project's hubs.
+
+Not covered: the CLI path, real NATs, the blind relay, and load.
+
 ## The design
 
 ### An open mesh is joined with a public descriptor, not an invite
@@ -100,6 +149,8 @@ A descriptor carries:
 - the PSK, which in an open mesh identifies the network and authenticates
   nobody;
 - one or more hub contacts (address, Noise key, node id) and a relay locator;
+- the organization id that certifies the hubs, so that an organization's node
+  can list it as a partner;
 - a serial, a not-after time, and a signature by the mesh root key.
 
 The root key stays offline, as every V3 root does. A joiner verifies the
@@ -128,8 +179,46 @@ Alternatives considered:
 ### What membership grants
 
 Connectivity, and discovery of what other members announce. Nothing else.
-Providers stay owner-only, as `wrap` is today. Slice 1 proves this against
+Providers stay owner-only by default, as `wrap` is today; slice 9 adds an
+explicit way to open one. Slice 1 proves this against
 every surface a PSK-holding session can reach, and that slice gates deployment.
+
+### Two ways to trust a hub
+
+An organization's node accepts a hub by the hub's organization. Both ways stay
+open, and neither needs the other:
+
+- **Certified by the project.** The descriptor names the project's hub
+  organization, and joining lists it. One entry covers every hub the project
+  certifies.
+- **Listed directly.** The operator runs the hub under its own organization, and
+  the node's operator adds that with `--partner-org`, which repeats. The
+  project has no say in it.
+
+The project's entry is a default that can be dropped, so an organization can use
+only the hubs it chose. A node with no organization can use any hub.
+
+### A private mesh in parallel
+
+On the public mesh an organization's nodes are visibly its own. An organization
+that cannot accept that runs a **private mesh** beside it: its own PSK, its own
+identities, its own hubs. It is **off by default**. Joining the public mesh never
+creates or joins one, and nothing crosses between the two.
+
+Most of it exists. Two `up` processes with separate `--state-dir` run side by
+side on one machine, each with its own identity and generated PSK, and a second
+`up` on the same directory is refused. Three things are missing:
+
+- **No project infrastructure unless it is named.** `up --enroll` registers with
+  `DEFAULT_RELAY` unless told `--no-relay` (`cli/src/commands/lifecycle.rs:3447`).
+  That is harmless while it is `None`. Once slice 5 sets it, the project's relay
+  would see the addresses of every such mesh that did not opt out.
+- **No shared identity.** `--identity` defaults to the profile's, so two state
+  directories under one profile can end up with the same one, which links them.
+- **A short way to ask for it**, and a status that shows both meshes.
+
+It hides the organization from the public mesh. It does not hide the machine:
+both meshes use its address.
 
 ### Command surface (proposed; final names at slice 4)
 
@@ -143,9 +232,11 @@ every surface a PSK-holding session can reach, and that slice gates deployment.
   or a consumer, each under its own state directory and identity, so they run
   beside `up`.
 - `up --join <token>`: the same fold for private tokens.
+- `up --mesh <name> --private`: start a private mesh of your own beside the
+  others, with no relay unless `--relay` names one.
 
 The word is `--mesh`, not `--public`. `MCP_BRIDGE_PLAN.md:105` reserves
-`--public` for exposing a tool to strangers, which is a different act.
+`--public` for exposing a tool to strangers, which is a different act: slice 9.
 
 ### Decisions for the owner
 
@@ -163,8 +254,17 @@ The word is `--mesh`, not `--public`. `MCP_BRIDGE_PLAN.md:105` reserves
 5. **Hosting.** Hub and relay hostnames, regions, who holds the root key, and a
    cost ceiling for relay bandwidth. No recommendation; blocks slice 5.
 6. **Something to call.** A project-run demo capability on the hubs, so the
-   first command ends in a successful call. Recommended: yes. Exposing members'
-   own tools to strangers stays out of scope. Blocks slice 5.
+   first command ends in a successful call. Recommended: yes. Blocks slice 5.
+7. **May a member open a tool to strangers?** *Decided: yes*, as an explicit
+   `--public`. This plan first ruled it out; a mesh with nothing to call gives
+   nobody a reason to return. Slice 9.
+8. **Who certifies a community hub?** *Decided: both paths stay*, the project's
+   certificate and a direct entry for the operator. Slice 11.
+9. **Is it acceptable that an organization's nodes are publicly its own?**
+   *Decided: yes, documented plainly.* The owner certificate stays tied to
+   sealed discovery. Full label privacy is what a private mesh is for. Slice 10.
+10. **Private meshes in parallel.** *Decided: supported as an option, off by
+    default.* Slice 12.
 
 ## The slices
 
@@ -205,7 +305,8 @@ second run of the same command joins nothing new. A provider and a consumer run
 beside `up` on one machine.
 
 **Slice 5: the public mesh exists.** Deploy hubs and a relay, set
-`DEFAULT_RELAY`, compile in the public descriptor, add the demo capability.
+`DEFAULT_RELAY` without applying it to a `--private` mesh, compile in the public
+descriptor, add the demo capability.
 Measure the hubs under a flood of strangers and bound what they hold.
 *Proof:* a `natsim-enroll` row where a device behind NAT joins the open mesh
 through the relay, a recorded load measurement with its command, and a runbook
@@ -223,6 +324,44 @@ reference, and the release note.
 against the deployed mesh.
 
 **Slice 8: per-identity admission at hubs.** Design only, as a `_DESIGN.md`.
+Slices 9 and 11 make it more urgent.
+
+**Slice 9: put something up.** `wrap --mesh <name> --public`: any member may
+call the tool. Refused for a server that holds credentials or whose credential
+status is unknown. Per-caller and total call limits are on by default. Needs
+slices 1 and 4. Paid access comes later, on `net-payments`.
+*Proof:* a CLI test where a stranger calls a public tool, is refused the
+owner-only tool beside it, and is throttled at the limit; the credentialed
+server is refused at start.
+
+**Slice 10: organizations on the public mesh.** Joining an open mesh from an
+adopted node lists the descriptor's hub organization as a partner, keeps the
+`--partner-org` entries it was given, and never turns on `--accept-non-members`.
+It says once, at join, that the node's organization will be public, and names the
+private mesh as the alternative. Needs slice 4.
+*Proof:* `tests/public_hub.rs` stays green, and a CLI test with
+one hub, two members and a stranger.
+
+**Slice 11: anyone can run a hub.** The descriptor becomes first contact only.
+Hubs announce themselves; a joiner finds them, prefers the nearest and keeps
+more than one. An organization's node picks only among hubs whose organization
+it accepts. Joining announces the node, so that it can be answered from behind
+another hub. Needs slice 5.
+*Proof:* hubs under two operators in `natsim-enroll`, one certified by the
+project and one listed directly: a consumer that serves nothing calls across
+them, and keeps working when the first hub stops. Revoking the certified hub
+reaches another organization's node and ends its session; the spike did not
+cover that.
+
+**Slice 12: a private mesh in parallel.** `up --mesh <name> --private`. Opt-in,
+never started by a public join. No relay unless named. An identity already used
+in another mesh on the machine is refused. `node status` lists every mesh.
+Needs slice 4 only, and lands before slice 5 sets `DEFAULT_RELAY`.
+*Proof:* a CLI test with one machine on both meshes: the two identities differ,
+a stranger on the public one learns neither the organization nor the private
+node, a call from one mesh to the other fails, a plain `up --mesh public` creates
+no private state, and with a default relay set the private node never contacts
+it.
 
 ## Risks
 
@@ -241,16 +380,33 @@ against the deployed mesh.
 - **Bindings wrap the core node, not `net_sdk::Mesh`** (AGENTS.md). Slice 6 may
   need more than a forwarder. Fallback: ship Rust and the CLI first.
 - **Nothing to call.** A mesh of owner-only providers looks empty to a
-  newcomer. Decision 6 covers the first call only.
+  newcomer. Decision 6 covers the first call only; slice 9 is the answer.
+- **A public tool is abused.** Its owner's machine does the work for strangers,
+  and a new identity costs nothing, so per-caller limits alone do not hold.
+  Fallback: the total limit, and slice 8.
+- **A community hub is hostile.** It sees who talks to whom and can drop
+  traffic. It cannot read it, and the spike shows it cannot call. Dropping its
+  partner entry applies to new sessions only; an open one lasts until its
+  certificate ends or the node restarts.
+- **The kill switch cuts everyone off.** A new PSK drops every member and every
+  organization at once, on one key holder's decision. Prefer revoking a single
+  hub's certificate where that is enough; only nodes that list the hub
+  organization check it.
 - **Privacy.** Hubs and peers see a member's address, and announcements are
-  public. Decision 4 limits linkage; the docs must say the rest plainly.
+  public, with the organization's id in them. Decision 4 limits linkage; the
+  docs must say the rest plainly.
+- **A private mesh leaks into the public one**, through a shared identity or the
+  default relay. Slice 12 closes both. Until then the docs must name
+  `--no-relay` and a separate state directory.
 - **State directories are permission-gated differently on Windows.** New state
   paths need the `windows-security-tests` job to cover them.
 
 ## Not in scope
 
-- Exposing a member's tools to strangers (`--public` in `MCP_BRIDGE_PLAN.md`),
-  and paid access.
+- Paid access to public tools.
+- Running a stranger's daemon, or accepting its migration, on a member's node.
+- A bridge between a private mesh and the public one.
+- Hiding an organization's id on the public mesh.
 - Implementing per-identity admission. Slice 8 is its design.
 - A PSK-free wire mode.
 - Short codes, QR or landing pages for private invites.

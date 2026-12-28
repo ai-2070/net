@@ -150,8 +150,9 @@ net-mesh mcp pin approve <B_NODE_ID>/journey_echo
   contact from the join. A running `up` owns the join, so stop it first.
 - The provider stays owner-only and admits C only through `--allow`.
 - C's consent pin is separate and cannot override the provider.
-- Two devices attached only through the operator cannot yet invoke each
-  other. The consumer names the provider as its peer.
+- Two devices attached only through the operator can discover and call each
+  other through it (`tests/capability_multihop.rs`). Here the consumer names
+  the provider as its peer, so that it connects to it directly.
 
 ## 7. Leave, restart and cleanup
 

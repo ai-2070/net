@@ -83,6 +83,16 @@ Visibility and invocation remain separate even here. `DISCOVER` permits learning
 that the capability exists. `INVOKE`, dispatcher authority, request binding, and
 provider admission determine whether one call may run.
 
+## Which organization a node belongs to is not private
+
+Private discovery hides the service, not the owner. A node's announcement carries
+its membership certificate, so anyone who has the mesh key can read which
+organization the node belongs to, even a peer the node refuses to connect to.
+
+If that is too much to reveal, run those nodes on a separate mesh with its own
+key. One machine can take part in both, as two `net-mesh up` processes with
+separate `--state-dir` directories and separate identities.
+
 ## Exported services are publicly discoverable, not publicly invocable
 
 A service exported from a protected [subnet](/docs/concepts/subnets) uses a
