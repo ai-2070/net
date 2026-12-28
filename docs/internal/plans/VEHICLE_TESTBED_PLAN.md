@@ -2,11 +2,18 @@
 
 ## Status
 
-**Planned** (2026-12-28, revision 2). No target release. Nothing is built yet.
+**Planned** (2026-12-28, revision 3). No target release. Nothing is built yet.
 
 Revision 2, same day, after a review: adds data age as a metric of every scenario,
 declared arbitration with handover times, time to a safe state, a flooding
 endpoint, a half-updated car, seeded replay, and a retry after revocation.
+
+Revision 3, same day, after a search for real ECU lists: corrects the node layout,
+bases the endpoints on named BMW units, replaces an invented degraded mode with the
+documented one, and adds failures that these cars and their relatives have had. The
+search also covered the BMW G09 and G65 and the Mercedes W223 facelift, X254 and
+X540. That adds a second layout, central computers with zone controllers. See "What
+the public record shows".
 
 **Goal:** one organization, one vehicle, built like a modern car: a few powerful
 computers that host many services, smaller controllers behind them, and functions
@@ -54,23 +61,117 @@ Read at `c5abfec4c`. Paths are under `net/crates/net/`. Nothing here was run.
 
 ### What a modern car changes
 
-- **One computer hosts many services.** Mercedes says the W214 moves the computing
-  of previously separate domains onto a single processor. One node must therefore
-  host services with different trust levels.
+- **One computer hosts many services.** Mercedes says the W214's screens and
+  infotainment, previously separate domains, share one processor. That is the
+  cockpit only, not the whole car, but it puts the driver's instruments and
+  third-party apps on one node. One node must therefore host services with
+  different trust levels.
 - **Functions cut across domains.** BMW says the M5's all-wheel drive, rear
   differential and steering are networked with one central transverse dynamics
   manager. Several requesters compete for the same actuators.
 - **The car is not always on, and no two are the same.** It has options, sleep and
   wake, charging, updates and workshop modes.
 
+### What the public record shows
+
+No wiring diagram, bus matrix or service catalog for either car was found in public.
+What was found, strongest first:
+
+- **Filings with NHTSA, by the makers.** They name units and describe failures:
+  - **G60 brakes.** One Integrated Brake unit carries power assist. When it fails,
+    ABS and stability control may go too. Mechanical braking stays, the parking
+    brake is applied automatically, and emergency brake force distribution remains
+    (24V-739). NHTSA's lookup lists the related 24V-104 for the 2025 M5; BMW's own
+    bulletin tables do not list the G90.
+  - **W214 cockpit.** The infotainment unit can reset "as part of an intended
+    fallback behavior", and the instrument cluster briefly goes without driving
+    information (26V-281). About 62% of the affected cars had the over-the-air fix
+    eight months after its rollout began.
+  - **W214 cockpit and brakes.** Faulty MBUX software could permanently disable
+    assistance functions, so that braking for cross traffic did not trigger
+    (24V-688).
+  - **G60 sleep and update.** A roof unit (FZD) that fails to sleep drains the
+    battery, can abort a remote update, and can be left degraded (SIB 61 15 26).
+  - **G60 fuel pump unit.** It can fall asleep at the wrong time and stop
+    communicating, so the engine cranks but does not start (SIB 16 01 24).
+  - **C-Class and GLC (206, 254), not the W214.** The central gateway is reported as
+    part of the electronic ignition lock, and one door unit can keep the interior
+    CAN bus awake. A 2024 campaign covers the same ignition lock unit, N73/3, on the
+    206, 223 and 254, so three relatives of the W214 share it.
+  - **XM (G09), the G90's nearest relative.** It is in the same brake recalls as the
+    G60 (24V-104, 24V-739). A fault in its charging unit's software can stop the car
+    restarting after it has been parked, or cost it drive (MC-10235193).
+  - **AMG GLC and S-Class (254, 223).** The starter-alternator's control unit can
+    overload its processor. Its own monitoring then sees a fault that is not there
+    and switches the unit off, and the car can lose drive (25V-129).
+- **Press releases, by the makers.** They describe two different layouts:
+  - **Specialized control units.** BMW says the combustion and plug-in 2027 X5 (G65)
+    has a Lateral Dynamics Management that coordinates agility and all-wheel drive,
+    while stabilization and engine management "remain part of BMW's proven network
+    of specialized control units". That matches our G90.
+  - **Central computers.** The electric iX5, the same G65 generation, adds the
+    "Heart of Joy", one computer for drive, brakes, part of the steering, charging
+    and recuperation. In the Neue Klasse, BMW has four such computers, joined by
+    fast links to zone controllers at the front, centre, rear and roof.
+  - **Mercedes MB.OS**, in the W223 facelift and the electric GLC (X540). Mercedes
+    describes the W223's as a "network of powerful computers connected by high-speed
+    ethernet". It gives no count and no zone layout for either car.
+  - **Both makers name nearly the same four domains:** infotainment, automated
+    driving, body and comfort, and driving (Mercedes adds charging to the last).
+  - **The brake stays its own unit in both layouts.** The X540 has a "One-Box" module
+    joining booster, master cylinder and ESP, and works out for each stop how much
+    the motors can recover, up to 300 kW. A 2026 recall names a separate integrated
+    brake unit on the Neue Klasse iX3 (26V-808).
+  - **Scale:** Mercedes said in 2022 that the S-Class had more than 80 control units.
+- **An index of BMW's G70 function descriptions**, republished by a third party. It
+  is titles only, and cut short. It names about 30 units, among them the Basic
+  Central Platform (BCP), head unit (HU-H), telematics box (TCB), two automated
+  driving cameras (ADCAML, ADCAMM), a driving platform (MPAD), an ultrasonic and
+  camera parking unit (UCAP), a radar control unit (RSNECU), the vertical dynamics
+  platform (VDP), rear steering (HSR), the integrated brake, the combined charging
+  unit (CCU), the roof centre (FZD), and door and seat modules. It also has
+  documents on FlexRay, Ethernet, CAN and LIN, so all four are in the car. The G60
+  and G70 share one family of software levels (`G070`). The G90 appears to be in it
+  too: SIB 12 04 25 covers all three and lists no separate family for the G90. That
+  makes the G70 a fair stand-in, not proof.
+- **A 2020 analysis of an unnamed BMW**, by a trade writer. FlexRay joins the engine,
+  body, brakes, steering, roll bars, rear differential, rear steering and driver
+  assistance. Ethernet joins the head unit, telematics and cameras.
+- **COVESA's Vehicle Signal Specification**, an open catalog: 646 signals in the
+  source files at `8967129`, before repeats per seat, door and wheel. It is generic,
+  and gives no message rates. Its licence is MPL-2.0.
+- **A published engine-control benchmark.** Its tasks run at periods of 1, 2, 5, 10,
+  20, 50, 100, 200 and 1000 ms. These are software tasks, not bus messages.
+
+**Still assumed:** which unit hosts which service, who sits on which bus, every
+message rate, the number of services, and nearly all of the W214 beyond its cockpit.
+No source for STAR3, the architecture before MB.OS, named the W214. For the central
+layout, how services divide between the computers and the zone controllers is
+assumed too.
+
 ### Structure of both profiles
 
-- **Net nodes:** cockpit computer, driver assistance, vehicle dynamics,
-  powertrain and energy, body and access, telematics, central gateway,
-  diagnostics.
+- **Net nodes, G90:** head unit, driver assistance, parking, vehicle dynamics,
+  integrated brake, powertrain, charging and high-voltage energy, central body
+  platform (BCP), telematics, and a diagnostic tester that is only there in the
+  workshop.
+- **Net nodes, W214:** the same roles, except that the cockpit is one computer for
+  instruments and infotainment, and the gateway is part of the ignition lock, as on
+  the related C-Class. It has a 48 V starter-generator in place of the high-voltage
+  nodes.
+- **The brake is its own node.** The earlier draft put it under vehicle dynamics. It
+  is a separate unit with its own fallback, so it can outlive the dynamics manager.
 - **Endpoints behind them:** simulated sensors and actuators on CAN, FlexRay and
   LIN-style links with fixed cycle times. They are not Net nodes; their
-  controller bridges them.
+  controller bridges them. Doors, seats, roof and radars take their names from the
+  G70 index. Signals take their names from COVESA's catalog, by reference, without
+  copying its files. Cycle times come from the benchmark's set of periods.
+- **A second layout for the G90's functions: central computers.** Four computers, one
+  for each domain above, plus four zone controllers and the brake unit. The services,
+  policy and scenarios are the same and only the placement changes. This is a
+  what-if, not a claim about the G90: it is modelled on the iX5 and X540.
+- **Every topology entry says where it came from:** maker, third party, related
+  model, or assumed. The test prints how many there are of each.
 - **Scale:** about 10 nodes, 100 or more endpoints and 150 or more services,
   generated from one topology file per car.
 - **Fast control loops stay inside a controller.** Net carries requests,
@@ -83,11 +184,8 @@ Read at `c5abfec4c`. Paths are under `net/crates/net/`. Nothing here was run.
   steering, 5G, over-the-air updates and a phone key.
 - **G90:** a V8 with an e-motor in the gearbox, a high-voltage battery and charging
   unit, M xDrive, Active M Differential, rear steering and single-module
-  integrated brakes, all under one dynamics manager.
-
-**Public sources give features, not wiring.** No bus diagram was found for either
-car. Node placement, cycle times and counts are assumptions, and the topology
-files mark them as such.
+  integrated brakes. The dynamics manager coordinates the driven and steered
+  systems, and sends requests to the brake unit.
 
 ### Scenarios
 
@@ -95,20 +193,28 @@ files mark them as such.
    differential, steering and brakes while driver assistance also requests
    braking. Who wins, and how old is the data?
 2. **Regenerative braking.** A brake request is split between the e-motor and the
-   friction brakes, then the battery refuses charge in the middle of the stop.
+   friction brakes, then the battery refuses charge in the middle of the stop. The
+   brake unit makes the split, as in the X540.
 3. **Cockpit routine (W214).** A user routine sets seat, light and climate. A
-   third-party app on the same computer tries the same, then tries the brakes.
+   third-party app on the same computer tries the same, then tries the brakes. The
+   computer then resets while driving, as in 26V-281: how long are the instruments
+   without data, and does any braking function depend on the cockpit (24V-688)?
 4. **Phone key to drive.** The car is asleep, the key arrives, the body wakes, the
-   nodes join in waves, and driving is authorized.
+   nodes join in waves, and driving is authorized. In one variant a unit the start
+   depends on is still asleep, as in SIB 16 01 24, and the start has to fail with a
+   named cause.
 5. **Parked.** Remote climate over 5G, charging, then an update that restarts nodes
-   one at a time.
+   one at a time. In one variant a roof endpoint never sleeps and the update is
+   aborted, as in SIB 61 15 26.
 6. **Workshop.** A diagnostic session gets temporary rights, which are revoked
    while it is open. It then tries again: the captured proof resent, a new call on
    the old grant, and both once more after reconnecting and after the provider has
    restarted. All must be refused.
 7. **Half-updated car.** Scenario 5 stopped in the middle: some nodes run the new
    version and some the old, for as long as the run is told to (an hour in a soak,
-   seconds in the test). It runs in two forms:
+   seconds in the test). BMW versions the whole car as one integration level, so this
+   is a car between two levels, which an aborted update can leave behind. It runs in
+   two forms:
    - **Service versions:** the same Net build with two contract versions of a
      service.
    - **Net versions:** real 0.50 and 0.51 processes, with the default settings and
@@ -161,6 +267,10 @@ files mark them as such.
 - **Can subnets separate services that share one computer?** Probably not: a node
   has one active attachment at a verifier. Slice 2 compares one shared node with
   one node per partition.
+- **Does it matter which layout the car has?** With four computers, most calls stay
+  inside one node and a single failure takes out a whole domain. With specialized
+  units it is the other way round. The two layouts are compared on the same
+  scenarios.
 - Do capability grants stay manageable at 150 services, and does a missing option
   fail cleanly?
 - Does control traffic hold its latency under camera, app and update load?
@@ -185,8 +295,13 @@ files mark them as such.
    coordination is the harder test.
 2. **What hardware and worst-case latency is slice 3 judged against?** Open. Until
    it is set, slice 3 reports numbers without a pass or fail.
-3. **Real ECU lists, wiring diagrams or service catalogs?** If any are available,
-   they replace the assumptions in the topology files.
+3. **Can we get service information for a real car?** A public search is done and
+   leaves the gaps listed above. BMW's and Mercedes' paid workshop portals, or a
+   module scan of a real G90 or W214, would close most of them. Neither blocks
+   slice 1, because the topology is data.
+4. **When does the central-computer layout come in?** Recommendation: in slice 2. It
+   is where one node hosting many trust levels is tested, and this layout is that
+   case at its most extreme. The format in slice 1 has to be able to express it.
 
 ## The slices
 
@@ -200,10 +315,12 @@ files mark them as such.
      Replaying a tape twice gives identical bytes.
    - **Stop here for review.**
 2. **The caller's subnet.** A provider policy that also checks
-   `subnet_context_for`, and one shared node against one node per partition.
+   `subnet_context_for`, and one shared node against one node per partition. The
+   central-computer layout is added here.
    - **Proof:** the same matrix with the policy on. A node that lies about its tags,
      a member with no subnet admission and a grant that is too broad are each
-     refused, and each is admitted with the policy off.
+     refused, and each is admitted with the policy off. Both layouts give the same
+     answer for every caller and service pair, or the difference is listed.
 3. **Scenarios 1 to 6, and 7 with service versions.** p50, p99, p99.9 and maximum
    for each call path, idle and under load, with public and protected calls
    reported separately. Data age is reported with the testbed's own timestamps
@@ -213,15 +330,22 @@ files mark them as such.
      refused and the handler does not run. The numbers are recorded in
      `docs/internal/performance/` with the command, seed and tape that produced them.
 4. **Faults.** One process per node: kill, restart, cut a link, skew Net's own
-   clock, and revoke during a call. Three faults have their own report:
+   clock, and revoke during a call. Five faults have their own report:
    - **Time to a safe state.** Kill the dynamics manager in the corner exit. Report
      who noticed, by which signal, the fallback taken, and the time from the kill to
      the degraded mode that the policy file defines. Net marks a silent peer failed
      only after about 90 s by default, so the actuator's controller has to notice
-     by the age of its last valid request.
+     by the age of its last valid request. Then kill the brake node instead. Its
+     degraded mode is the documented one: mechanical braking only, parking brake
+     applied, no ABS or stability control.
    - **A flooding endpoint.** One simulated CAN sensor sends as fast as it can.
      Report what the bridge dropped, what reached Net, and every other path's
      latency against the same seed without the flood.
+   - **A cockpit reset.** Restart the cockpit process while driving. Report how long
+     the instruments had no data, and which calls elsewhere failed because of it.
+   - **A false alarm under load.** Overload one node's processor, as in 25V-129, and
+     report whether anything declares it failed while it is still answering, and
+     what is switched off as a result.
    - **A half-updated car** with real 0.50 and 0.51 processes (scenario 7).
    - **Proof:** each fault reports the time to detect it and the time to the first
      good call, and no call outlives its deadline. A killed manager always ends in
@@ -236,7 +360,8 @@ files mark them as such.
 ## Risks
 
 - **The assumed topology is wrong.** It lives in data files, so a correction changes
-  no code.
+  no code. Much of the G90 is inferred from the G60 and G70, and the W214 is thinner
+  still.
 - **Laptop numbers are mistaken for vehicle numbers.** They only compare runs. Every
   report names the machine.
 - **150 services make the test slow or flaky.** The test uses a small cut of the
@@ -265,3 +390,27 @@ files mark them as such.
 
 - [Mercedes-Benz E-Class (W214) press kit](https://media.mercedes-benz.ch/download/cdb90c9e-ecf5-4101-bb8a-fb0aec411d30/230425-pi-en-mercedes-benze-klasse.pdf)
 - [BMW M5 (G90) press release](https://www.press.bmwgroup.com/usa/article/detail/T0443395EN_US/the-all-new-2025-bmw-m5?language=en_US)
+- NHTSA filings, BMW: [24V-739](https://static.nhtsa.gov/odi/rcl/2024/RCRIT-24V739-5275.pdf),
+  [24V-104](https://static.nhtsa.gov/odi/rcl/2024/RCRIT-24V104-5064.pdf),
+  [SIB 12 04 25](https://static.nhtsa.gov/odi/tsbs/2025/MC-11017273-0001.pdf),
+  [SIB 61 15 26](https://static.nhtsa.gov/odi/tsbs/2026/MC-11036455-0001.pdf),
+  [SIB 16 01 24](https://static.nhtsa.gov/odi/tsbs/2025/MC-11025670-0001.pdf),
+  [G09 charging unit](https://static.nhtsa.gov/odi/tsbs/2023/MC-10235193-9999.pdf),
+  [iX3 brake unit, 26V-808](https://static.nhtsa.gov/odi/rcl/2026/RCLRPT-26V808-0784.pdf)
+- NHTSA filings, Mercedes-Benz:
+  [26V-281](https://static.nhtsa.gov/odi/rcl/2026/RCLRPT-26V281-1694.pdf),
+  [24V-688](https://static.nhtsa.gov/odi/rcl/2024/RCMN-24V688-8818.pdf),
+  [bus kept awake, 206 and 254](https://static.nhtsa.gov/odi/tsbs/2023/MC-10241510-0001.pdf),
+  [ignition lock, 206, 223 and 254](https://static.nhtsa.gov/odi/tsbs/2024/MC-10252710-0001.pdf),
+  [starter-alternator, 25V-129](https://static.nhtsa.gov/odi/rcl/2025/RCMN-25V129-7138.pdf)
+- BMW press: [X5 and iX5 (G65)](https://newsroom.bmwgroup.com/americas/the-new-bmw-x5-and-ix5),
+  [four superbrains](https://www.press.bmwgroup.com/global/article/detail/T0448372EN)
+- Mercedes-Benz press: [S-Class facelift (W223)](https://media.mbusa.com/download-media/7434),
+  [electric GLC (X540)](https://media.mbusa.com/download-media/8653),
+  [MB.OS domains](https://group.mercedes-benz.com/technology/digitalisation/operating-system/mb-os.html)
+- [Index of G70 function descriptions](https://www.sohu.com/a/773529510_121124478)
+  (Chinese, third party)
+- [Analysis of BMW's architecture, 2020](https://www.sohu.com/a/402394635_391994)
+  (Chinese, trade writer)
+- [COVESA Vehicle Signal Specification](https://github.com/COVESA/vehicle_signal_specification)
+- [Communication Centric Design in Complex Automotive Embedded Systems, ECRTS 2017](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECRTS.2017.10)
