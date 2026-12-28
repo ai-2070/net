@@ -2823,7 +2823,7 @@ impl MeshNode {
             }
         }
         for origin in &pass.changed_origins {
-            ctx.ack_ranges_peer_cache.remove(origin);
+            ctx.control_support_cache.remove(origin);
         }
         if pass.rebuilt && ctx.enable_sensing_coalescing {
             ctx.sensing_overlay_changed.send_modify(|generation| {

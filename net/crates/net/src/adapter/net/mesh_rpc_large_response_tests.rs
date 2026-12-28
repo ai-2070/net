@@ -979,6 +979,11 @@ async fn a_full_reply_window_holds_up_only_its_own_caller() {
     .unwrap();
     let stream = MeshNode::publish_stream_id(&ChannelId::new(channel));
     let session = server.peers.get(&slow.node_id()).unwrap().session.clone();
+    // The reply before is acknowledged a moment later, and that would open the
+    // window again.
+    while session.has_unacked() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let credit = session.try_stream(stream).unwrap().tx_credit_remaining();
     // Not through the guard: it takes a sequence number as well, and the
     // caller would wait for the packet that never carried it.

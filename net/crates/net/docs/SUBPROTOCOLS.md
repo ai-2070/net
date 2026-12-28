@@ -25,7 +25,7 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0A01` | Identity proof (`SUBPROTOCOL_IDENTITY_PROOF`) |
 | `0x0A02` | Subnet admission (`SUBPROTOCOL_SUBNET_ADMISSION`): ChallengeRequest / Challenge / Present / Verdict |
 | `0x0A03` | Session incumbency probe (`SUBPROTOCOL_SESSION_PROBE`, NHS-02): Probe / Ack, 9 bytes (kind, nonce), on the session being asked about. A node with sensing on also times it, to measure the round trip to its direct peers |
-| `0x0B00` | Stream-window flow control |
+| `0x0B00` | Stream-window flow control; may share a datagram with the packet behind it (see [`TRANSPORT.md`](TRANSPORT.md)) |
 | `0x0B01` | Stream retransmit request (NACK) |
 | `0x0B02` | Stream reset, 16 bytes (stream id, sequence to resume at): the sender gave up on what came before. Repeated until acknowledged. **Changed form:** 8 bytes, without the sequence, up to v0.50 |
 | `0x0B03` | Stream acknowledgement ranges (SACK) |

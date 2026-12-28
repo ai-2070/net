@@ -58,6 +58,7 @@ use super::identity::{
     SUBPROTOCOL_IDENTITY_PROOF,
 };
 use super::pool::PacketBuilder;
+use super::stream_grants::{AckWait, GrantsByStream, PendingGrants, PendingStreamGrant};
 
 use super::behavior::broadcast::{
     RouteWithdrawal, WithdrawalSeqGate, SUBPROTOCOL_CAPABILITY_ANN, SUBPROTOCOL_ROUTE_WITHDRAW,
@@ -196,6 +197,14 @@ pub const REORDER_POOL_CAPABILITY_TAG: &str = "net.reliable.reorder_pool@1";
 /// announce it; every other peer gets one pingwave per datagram, as before.
 pub const PINGWAVE_BATCH_CAPABILITY_TAG: &str = "net.pingwave.batch@1";
 
+/// Capability tag: this node takes a datagram with two packets in it, the
+/// first a `StreamWindow`. Each has its own header, seal and tag, and the
+/// first one's header says where it ends. A node acknowledges a small message
+/// that way to a peer that announces it, in front of the next packet that goes
+/// there anyway; every other peer gets one packet per datagram, as before.
+/// Announced like [`ACK_RANGES_CAPABILITY_TAG`].
+pub const SHARED_DATAGRAM_CAPABILITY_TAG: &str = "net.reliable.shared_datagram@1";
+
 /// First two bytes (little-endian) of a pingwave batch datagram: `magic`,
 /// a version byte (`1`), a count byte, then `count` 72-byte pingwaves.
 ///
@@ -315,7 +324,7 @@ fn encode_pingwave_batch(pingwaves: &[&[u8; EnhancedPingwave::SIZE]], out: &mut 
 /// through this cache instead of taking the fold lock every cycle.
 const ACK_RANGES_CAP_CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// Age bound for `ack_ranges_peer_cache` entries, enforced by the
+/// Age bound for `control_support_cache` entries, enforced by the
 /// heartbeat loop's sweep (review P2: the cache is insert-on-lookup,
 /// so without a sweep, peer churn grows it without bound). Entries
 /// belonging to peers with active gapped streams are refreshed every
@@ -338,6 +347,9 @@ pub struct ControlPlaneStats {
     pub grant_packets_sent: AtomicU64,
     /// Individual `StreamWindow` grant events emitted.
     pub grant_events_sent: AtomicU64,
+    /// `StreamWindow` packets that shared the datagram of another packet,
+    /// so no datagram was sent for them. Not in `grant_packets_sent`.
+    pub grant_packets_shared: AtomicU64,
     /// `StreamNack` control packets emitted (drainer piggyback +
     /// the 25 ms proactive gap tick).
     pub nack_packets_sent: AtomicU64,
@@ -622,44 +634,6 @@ pub(super) fn rebuild_packet(
     builder.build_subprotocol(d.stream_id, d.seq, &d.events, d.flags, subprotocol_id)
 }
 
-/// One entry in the per-mesh pending-grant queue. Captures the
-/// AEAD session (for cipher + packet pool + next_control_tx_seq)
-/// and the peer's wire address. The receive path already has both
-/// resolved, so the drainer doesn't need to redo the peer lookup.
-#[derive(Clone)]
-struct PendingStreamGrant {
-    session: Arc<NetSession>,
-    peer_addr: PeerAddr,
-    total_consumed: u64,
-    /// The cumulative ack when it was queued. The drainer reads a fresher one
-    /// from the stream; this is for a stream closed in between, as a receiver
-    /// does on the last packet it was waiting for. Without it the sender
-    /// never heard that its last packets had arrived, and sent them again
-    /// until it gave up.
-    ack_seq: u64,
-}
-
-/// Queue `grant`, in place of one already waiting for the same stream: the
-/// consumed total is authoritative, so the latest counts. The ack does not go
-/// back. A late duplicate that arrives after the stream was closed opens it
-/// anew, with nothing received, and must not take back what was.
-fn queue_stream_grant(
-    pending: &mut HashMap<(u64, u64), PendingStreamGrant>,
-    stream_id: u64,
-    mut grant: PendingStreamGrant,
-) {
-    use std::collections::hash_map::Entry;
-    match pending.entry((grant.session.session_id(), stream_id)) {
-        Entry::Vacant(entry) => {
-            entry.insert(grant);
-        }
-        Entry::Occupied(mut entry) => {
-            grant.ack_seq = NamedSeq::replace(entry.get().ack_seq, grant.ack_seq);
-            entry.insert(grant);
-        }
-    }
-}
-
 /// A queued grant of one session: what [`build_session_control_events`]
 /// needs of a [`PendingStreamGrant`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -712,7 +686,7 @@ enum InboundDisposition {
 /// grouping-key contract is unit-testable.
 #[allow(clippy::type_complexity)]
 fn group_grants_by_session(
-    drained: HashMap<(u64, u64), PendingStreamGrant>,
+    drained: GrantsByStream,
 ) -> HashMap<u64, (Arc<NetSession>, PeerAddr, Vec<QueuedGrant>)> {
     let mut by_session: HashMap<u64, (Arc<NetSession>, PeerAddr, Vec<QueuedGrant>)> =
         HashMap::new();
@@ -722,6 +696,7 @@ fn group_grants_by_session(
             peer_addr,
             total_consumed,
             ack_seq,
+            wait: _,
         } = grant;
         by_session
             .entry(session_id)
@@ -960,33 +935,48 @@ fn resend_from_dispatch(
     });
 }
 
-/// Capability gate for `StreamAckRanges` emission (STREAM_ACK_BATCHING
-/// R-5): does the peer behind `session_id` advertise
-/// [`ACK_RANGES_CAPABILITY_TAG`]? Resolution is session → node via
-/// `session_id_to_node`, then a per-node tag lookup in the capability
-/// fold, read through a [`ACK_RANGES_CAP_CACHE_TTL`] cache (the
-/// drainer asks at up to 1 kHz per session; the fold lookup takes the
-/// fold's read lock). Unknown node or no tag ⇒ `false` — the legacy
-/// cumulative-ACK + NACK path is always safe.
-fn peer_supports_ack_ranges(
-    cache: &DashMap<u64, (bool, Instant)>,
-    session_id_to_node: &DashMap<u64, u64>,
+/// What a peer says it takes from this node's control plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ControlSupport {
+    /// [`ACK_RANGES_CAPABILITY_TAG`] (STREAM_ACK_BATCHING R-5).
+    ack_ranges: bool,
+    /// [`SHARED_DATAGRAM_CAPABILITY_TAG`].
+    shared_datagrams: bool,
+}
+
+/// [`ControlSupport`] of the peer `node_id`, from its tags in the capability
+/// fold, read through a [`ACK_RANGES_CAP_CACHE_TTL`] cache: the fold lookup
+/// takes the fold's read lock, and this is asked per packet. A peer without
+/// tags supports nothing: what it gets then is always safe.
+fn control_support(
+    cache: &DashMap<u64, (ControlSupport, Instant)>,
     capability_fold: &super::behavior::fold::Fold<super::behavior::fold::CapabilityFold>,
-    session_id: u64,
-) -> bool {
-    let Some(node_id) = session_id_to_node.get(&session_id).map(|e| *e.value()) else {
-        return false;
-    };
+    node_id: u64,
+) -> ControlSupport {
     if let Some(hit) = cache.get(&node_id) {
         if hit.value().1.elapsed() < ACK_RANGES_CAP_CACHE_TTL {
             return hit.value().0;
         }
     }
-    let supports = super::behavior::fold::capability::capability_tags_for(capability_fold, node_id)
-        .iter()
-        .any(|t| t == ACK_RANGES_CAPABILITY_TAG);
-    cache.insert(node_id, (supports, Instant::now()));
-    supports
+    let tags = super::behavior::fold::capability::capability_tags_for(capability_fold, node_id);
+    let has = |tag: &str| tags.iter().any(|t| t == tag);
+    let support = ControlSupport {
+        ack_ranges: has(ACK_RANGES_CAPABILITY_TAG),
+        shared_datagrams: has(SHARED_DATAGRAM_CAPABILITY_TAG),
+    };
+    cache.insert(node_id, (support, Instant::now()));
+    support
+}
+
+/// Whether the peer behind `session_id` takes `StreamAckRanges`.
+fn peer_supports_ack_ranges(
+    cache: &DashMap<u64, (ControlSupport, Instant)>,
+    session_id_to_node: &DashMap<u64, u64>,
+    capability_fold: &super::behavior::fold::Fold<super::behavior::fold::CapabilityFold>,
+    session_id: u64,
+) -> bool {
+    let node_id = session_id_to_node.get(&session_id).map(|e| *e.value());
+    node_id.is_some_and(|id| control_support(cache, capability_fold, id).ack_ranges)
 }
 
 /// Capability gate for outbound stream fragmentation
@@ -1034,14 +1024,14 @@ fn peer_reassembles_fragments(
         .any(|t| t == super::behavior::capability::FRAGMENT_REASSEMBLY_TAG)
 }
 
-/// Drop `ack_ranges_peer_cache` entries not refreshed within
+/// Drop `control_support_cache` entries not refreshed within
 /// `max_age` — the heartbeat-tick backstop that keeps the
 /// insert-on-lookup cache bounded under peer churn (targeted removal
 /// at dead-peer eviction handles the common case; this catches peers
 /// that never reach eviction, e.g. a session that was replaced by a
 /// re-handshake). O(cache) per tick; cache size ≤ peers seen within
 /// the age window.
-fn sweep_ack_ranges_cache(cache: &DashMap<u64, (bool, Instant)>, max_age: Duration) {
+fn sweep_control_support_cache(cache: &DashMap<u64, (ControlSupport, Instant)>, max_age: Duration) {
     cache.retain(|_, (_, cached_at)| cached_at.elapsed() < max_age);
 }
 
@@ -1136,6 +1126,28 @@ fn build_session_control_events(
         }
     }
     (grant_entries, nack_events, ack_events)
+}
+
+/// The two packets of a datagram that has a `StreamWindow` in front of another
+/// packet ([`SHARED_DATAGRAM_CAPABILITY_TAG`]). The second is never one of
+/// those, so a datagram holds two packets at most.
+fn split_shared_datagram(data: &Bytes) -> Option<(Bytes, Bytes)> {
+    let window_packet = |packet: &[u8]| {
+        let header = protocol::NetHeader::from_bytes(packet)?;
+        (header.subprotocol_id == SUBPROTOCOL_STREAM_WINDOW)
+            .then(|| HEADER_SIZE + header.payload_len as usize + TAG_SIZE)
+    };
+    // Every packet comes through here, and nearly none is split.
+    if data.len() < 2 * (HEADER_SIZE + TAG_SIZE) {
+        return None;
+    }
+    let end = window_packet(data)?;
+    if data.len() <= end || window_packet(&data[end..]).is_some() {
+        return None;
+    }
+    let rest = data.slice(end..);
+    rest.starts_with(&MAGIC.to_le_bytes())
+        .then(|| (data.slice(..end), rest))
 }
 
 /// Greedily split `events` into consecutive chunks (as index ranges)
@@ -1850,7 +1862,7 @@ struct PeerEvictionCtx {
     addr_to_node: Arc<DashMap<PeerAddr, u64>>,
     peer_addrs: Arc<DashMap<u64, PeerAddr>>,
     session_id_to_node: Arc<DashMap<u64, u64>>,
-    ack_ranges_peer_cache: Arc<DashMap<u64, (bool, Instant)>>,
+    control_support_cache: Arc<DashMap<u64, (ControlSupport, Instant)>>,
     /// The admission projection the §12 gates read (R3). Ordinary
     /// eviction never cleared it, so a normally closed provisional
     /// endpoint stayed in the projection for ever (Kyra:
@@ -1903,7 +1915,7 @@ impl PeerEvictionCtx {
         let addr_to_node = &self.addr_to_node;
         let peer_addrs = &self.peer_addrs;
         let session_id_to_node = &self.session_id_to_node;
-        let ack_ranges_peer_cache = &self.ack_ranges_peer_cache;
+        let control_support_cache = &self.control_support_cache;
         commit_peer_transition(
             &self.session_routing,
             &self.routing_registry,
@@ -1925,7 +1937,7 @@ impl PeerEvictionCtx {
                     }
                     peer_addrs.remove_if(&node_id, |_, a| *a == old_info.addr());
                     session_id_to_node.remove_if(&session_id, |_, n| *n == node_id);
-                    ack_ranges_peer_cache.remove(&node_id);
+                    control_support_cache.remove(&node_id);
                     #[cfg(feature = "webrtc")]
                     self.provisional_endpoints.remove(&endpoint);
                     // N3: the session is gone, so the partial
@@ -1951,7 +1963,7 @@ impl PeerEvictionCtx {
         let addr_to_node = &self.addr_to_node;
         let peer_addrs = &self.peer_addrs;
         let session_id_to_node = &self.session_id_to_node;
-        let ack_ranges_peer_cache = &self.ack_ranges_peer_cache;
+        let control_support_cache = &self.control_support_cache;
         commit_peer_transition(
             &self.session_routing,
             &self.routing_registry,
@@ -1970,7 +1982,7 @@ impl PeerEvictionCtx {
                     }
                     peer_addrs.remove_if(&node_id, |_, a| *a == old_info.addr());
                     session_id_to_node.remove_if(&session_id, |_, n| *n == node_id);
-                    ack_ranges_peer_cache.remove(&node_id);
+                    control_support_cache.remove(&node_id);
                     // R3: same projection cleanup on the
                     // exact-session path.
                     #[cfg(feature = "webrtc")]
@@ -2003,7 +2015,7 @@ impl PeerEvictionCtx {
         let addr_to_node = &self.addr_to_node;
         let peer_addrs = &self.peer_addrs;
         let session_id_to_node = &self.session_id_to_node;
-        let ack_ranges_peer_cache = &self.ack_ranges_peer_cache;
+        let control_support_cache = &self.control_support_cache;
         let evicted = commit_peer_transition(
             &self.session_routing,
             &self.routing_registry,
@@ -2026,7 +2038,7 @@ impl PeerEvictionCtx {
                     }
                     peer_addrs.remove_if(&node_id, |_, a| *a == old_info.addr());
                     session_id_to_node.remove_if(&old_session_id, |_, n| *n == node_id);
-                    ack_ranges_peer_cache.remove(&node_id);
+                    control_support_cache.remove(&node_id);
                     // R3: the admission projection is part of the
                     // peer's state, so ordinary eviction clears it.
                     #[cfg(feature = "webrtc")]
@@ -3528,6 +3540,8 @@ impl Drop for ClearOnDrop {
 #[derive(Clone)]
 struct DispatchCtx {
     local_node_id: u64,
+    /// [`MeshNodeConfig::enable_shared_datagrams`].
+    shared_datagrams: bool,
     /// Accepted pingwaves for the forwarder task (perf audit 61).
     pingwave_forwards: Arc<PingwaveForwards>,
     peers: Arc<DashMap<u64, PeerInfo>>,
@@ -3883,7 +3897,7 @@ struct DispatchCtx {
     /// Pending StreamWindow grants enqueue by the receive path,
     /// drained by `MeshNode::spawn_stream_grant_drainer_loop`. T1.1
     /// from `PERF_AUDIT_2026_05_19_NRPC.md`.
-    pending_stream_grants: Arc<parking_lot::Mutex<HashMap<(u64, u64), PendingStreamGrant>>>,
+    pending_stream_grants: Arc<parking_lot::Mutex<PendingGrants>>,
     /// Wakes the grant drainer on enqueue.
     pending_stream_grants_notify: Arc<Notify>,
     /// Control-plane emission counters, shared with the mesh's
@@ -4071,7 +4085,7 @@ struct DispatchCtx {
     /// instead of serving a verdict cached before the announcement
     /// landed (STREAM_ACK_BATCHING R-5; see
     /// [`peer_supports_ack_ranges`]).
-    ack_ranges_peer_cache: Arc<DashMap<u64, (bool, Instant)>>,
+    control_support_cache: Arc<DashMap<u64, (ControlSupport, Instant)>>,
     /// Generation-keyed LRU cache of synthesized
     /// `Arc<CapabilitySet>` per node. Backs the per-packet greedy
     /// admission scope (mesh.rs `process_data_packet`) and other
@@ -4720,6 +4734,12 @@ pub struct MeshNodeConfig {
     /// announce fall back to the legacy path; call
     /// [`MeshNode::announce_capabilities`] to engage SACK ranges.
     pub enable_stream_ack_ranges: bool,
+    /// Let the acknowledgement of a small message wait up to 2 ms for a packet
+    /// that goes to the same peer anyway, such as the response to it, and send
+    /// both in one datagram; and announce that this node takes such datagrams
+    /// ([`SHARED_DATAGRAM_CAPABILITY_TAG`]). Only towards peers that announce
+    /// it too. Default `true`.
+    pub enable_shared_datagrams: bool,
     /// This node's subnet. Defaults to [`SubnetId::GLOBAL`] — "no
     /// restriction." Visibility checks compare against this value on
     /// both the publish and subscribe paths.
@@ -5176,6 +5196,7 @@ impl MeshNodeConfig {
             announce_noise_key: false,
             capability_parts: capability_parts_default(),
             enable_stream_ack_ranges: true,
+            enable_shared_datagrams: true,
             subnet: SubnetId::GLOBAL,
             subnet_policy: None,
             subnet_authorities: Vec::new(),
@@ -5393,6 +5414,12 @@ impl MeshNodeConfig {
     /// [`Self::enable_stream_ack_ranges`].
     pub fn with_stream_ack_ranges(mut self, enable: bool) -> Self {
         self.enable_stream_ack_ranges = enable;
+        self
+    }
+
+    /// See [`Self::enable_shared_datagrams`].
+    pub fn with_shared_datagrams(mut self, enable: bool) -> Self {
+        self.enable_shared_datagrams = enable;
         self
     }
 
@@ -5920,6 +5947,15 @@ impl PeerInfo {
 struct WireRoute {
     addr: PeerAddr,
     header: Option<RoutingHeader>,
+}
+
+/// Whom a grant for an inbound session goes to.
+struct GrantPeer {
+    node_id: u64,
+    addr: PeerAddr,
+    /// Its session crosses a relay hop.
+    routed: bool,
+    session: Arc<NetSession>,
 }
 
 impl WireRoute {
@@ -17547,7 +17583,7 @@ pub struct MeshNode {
     /// `total_consumed`) so a later push subsumes any pending
     /// earlier one for the same stream. T1.1 from
     /// `PERF_AUDIT_2026_05_19_NRPC.md`.
-    pending_stream_grants: Arc<parking_lot::Mutex<HashMap<(u64, u64), PendingStreamGrant>>>,
+    pending_stream_grants: Arc<parking_lot::Mutex<PendingGrants>>,
     /// Wakes the drainer task whenever a new pending grant lands.
     /// The drainer also self-wakes on a short interval timer so a
     /// missed notify (e.g. the drainer was already iterating when
@@ -17563,7 +17599,7 @@ pub struct MeshNode {
     /// Per-peer cache for the ack-ranges capability gate (R-5):
     /// `node_id → (supports, checked_at)`. See
     /// [`peer_supports_ack_ranges`].
-    ack_ranges_peer_cache: Arc<DashMap<u64, (bool, Instant)>>,
+    control_support_cache: Arc<DashMap<u64, (ControlSupport, Instant)>>,
     /// Whether the node has been started
     started: AtomicBool,
     /// Weak self-reference, set by [`Self::start`] when the node is
@@ -19313,11 +19349,11 @@ impl MeshNode {
             lifecycle_mu: parking_lot::Mutex::new(()),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
-            pending_stream_grants: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            pending_stream_grants: Arc::default(),
             pending_stream_grants_notify: Arc::new(Notify::new()),
             control_stats: Arc::new(ControlPlaneStats::default()),
             tx_progress: Arc::new(TxProgress::default()),
-            ack_ranges_peer_cache: Arc::new(DashMap::new()),
+            control_support_cache: Arc::new(DashMap::new()),
             started: AtomicBool::new(false),
             self_weak,
             accept_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -31140,7 +31176,7 @@ impl MeshNode {
             addr_to_node: Arc::clone(&self.addr_to_node),
             peer_addrs: Arc::clone(&self.peer_addrs),
             session_id_to_node: Arc::clone(&self.session_id_to_node),
-            ack_ranges_peer_cache: Arc::clone(&self.ack_ranges_peer_cache),
+            control_support_cache: Arc::clone(&self.control_support_cache),
             #[cfg(feature = "webrtc")]
             provisional_endpoints: Arc::clone(&self.provisional_endpoints),
             #[cfg(feature = "webrtc")]
@@ -34302,6 +34338,7 @@ impl MeshNode {
             sensing_capability_interests: self.sensing_capability_interests.clone(),
             sensing_observations: self.sensing_observations.clone(),
             sensing_local_projection_mu: self.sensing_local_projection_mu.clone(),
+            shared_datagrams: self.config.enable_shared_datagrams,
             pending_stream_grants: self.pending_stream_grants.clone(),
             pending_stream_grants_notify: self.pending_stream_grants_notify.clone(),
             control_stats: self.control_stats.clone(),
@@ -34343,7 +34380,7 @@ impl MeshNode {
             unregistered_channels: self.config.unregistered_channels,
             unregistered_warned: self.unregistered_warned.clone(),
             capability_fold: self.capability_fold.clone(),
-            ack_ranges_peer_cache: self.ack_ranges_peer_cache.clone(),
+            control_support_cache: self.control_support_cache.clone(),
             #[cfg(feature = "dataforts")]
             capability_set_cache: self.capability_set_cache.clone(),
             seen_announcements: self.seen_announcements.clone(),
@@ -36615,6 +36652,13 @@ impl MeshNode {
             return;
         }
 
+        // An acknowledgement in front of another packet.
+        if let Some((ack, rest)) = is_direct.then(|| split_shared_datagram(&data)).flatten() {
+            Self::dispatch_packet(ack, source, ctx);
+            Self::dispatch_packet(rest, source, ctx);
+            return;
+        }
+
         if is_routed {
             // Routed packet: parse routing header, decide forward or local
             if let Some(routing_header) = RoutingHeader::from_bytes(&data[..ROUTING_HEADER_SIZE]) {
@@ -38260,47 +38304,25 @@ impl MeshNode {
         peers: &DashMap<u64, PeerInfo>,
         addr_to_node: &DashMap<PeerAddr, u64>,
         session: &NetSession,
-    ) -> Option<(PeerAddr, Arc<NetSession>)> {
-        session
-            .cached_node_id()
-            .and_then(|nid| {
-                peers.get(&nid).and_then(|p| {
-                    (p.value().session.session_id() == session.session_id())
-                        .then(|| (p.value().addr(), p.value().session.clone()))
-                })
+    ) -> Option<GrantPeer> {
+        let of_session = |peer: &PeerInfo| {
+            (peer.session.session_id() == session.session_id()).then(|| GrantPeer {
+                node_id: peer.node_id,
+                addr: peer.addr(),
+                routed: peer.transport.needs_routing_header(),
+                session: peer.session.clone(),
             })
-            .or_else(|| {
-                let peer_addr = session.peer_addr();
-                let resolved = addr_to_node
-                    .get(&peer_addr)
-                    .and_then(|node_id| {
-                        peers.get(&*node_id).and_then(|p| {
-                            (p.value().session.session_id() == session.session_id()).then(|| {
-                                (
-                                    p.value().node_id,
-                                    p.value().addr(),
-                                    p.value().session.clone(),
-                                )
-                            })
-                        })
-                    })
-                    .or_else(|| {
-                        peers
-                            .iter()
-                            .find(|e| e.value().session.session_id() == session.session_id())
-                            .map(|e| {
-                                (
-                                    e.value().node_id,
-                                    e.value().addr(),
-                                    e.value().session.clone(),
-                                )
-                            })
-                    });
-                resolved.map(|(nid, addr, sess)| {
-                    session.cache_node_id(nid);
-                    (addr, sess)
-                })
-            })
+        };
+        let of_node = |node_id: u64| peers.get(&node_id).and_then(|p| of_session(p.value()));
+        if let Some(peer) = session.cached_node_id().and_then(of_node) {
+            return Some(peer);
+        }
+        let node_id = addr_to_node.get(&session.peer_addr()).map(|id| *id);
+        let peer = node_id
+            .and_then(of_node)
+            .or_else(|| peers.iter().find_map(|e| of_session(e.value())))?;
+        session.cache_node_id(peer.node_id);
+        Some(peer)
     }
 
     /// Decrypt one packet addressed to this node, dispatch it, and
@@ -40386,6 +40408,7 @@ impl MeshNode {
         // outright rather than reading this.
         let mut disposition;
         let ack_seq;
+        let accepted;
         let total_consumed = {
             // Make the receive-side stream reliable when the packet is
             // RELIABLE-flagged, so it tracks SACK and can NACK lost
@@ -40463,7 +40486,6 @@ impl MeshNode {
                 .filter(|next_expected| {
                     seq > *next_expected && !stream.has_reorder_room(payload_bytes as usize)
                 });
-            let accepted;
             (accepted, ack_seq) = match no_room_after {
                 Some(next_expected) => (false, next_expected),
                 None => stream.with_reliability(|r| (r.on_receive(seq), r.rx_grant_seq())),
@@ -40514,11 +40536,15 @@ impl MeshNode {
         // `addr_to_node` second tier, O(peers) scan last resort,
         // and the fallback publishes the cache so subsequent
         // packets take tier 1.
-        let Some((peer_addr, peer_session)) =
-            Self::resolve_grant_peer(&ctx.peers, &ctx.addr_to_node, session)
-        else {
+        let Some(peer) = Self::resolve_grant_peer(&ctx.peers, &ctx.addr_to_node, session) else {
             return disposition;
         };
+        let GrantPeer {
+            node_id: peer_node_id,
+            addr: peer_addr,
+            routed,
+            session: peer_session,
+        } = peer;
         if ctx.partition_filter.contains(&peer_addr) {
             return disposition;
         }
@@ -40537,29 +40563,39 @@ impl MeshNode {
         let total_consumed =
             ctx.inbound
                 .consumed_to_report(&peer_session, stream_id, total_consumed, ack_seq, fed);
-        // Enqueue for the per-mesh drainer
-        // (`spawn_stream_grant_drainer_loop`). Same-key
-        // overwrites — the latest `total_consumed` wins
-        // because grants are authoritative. Single
-        // `Notify::notify_one` after the insert wakes
-        // the drainer if it's currently sleeping;
-        // sticky-permit semantics make a wake during an
-        // in-flight drain safe (drainer will see the
-        // new entry on its next cycle).
-        {
-            let mut guard = ctx.pending_stream_grants.lock();
-            queue_stream_grant(
-                &mut guard,
-                stream_id,
-                PendingStreamGrant {
-                    session: peer_session,
-                    peer_addr,
-                    total_consumed,
-                    ack_seq,
-                },
-            );
+        // The acknowledgement of a small message that leaves no gap may wait
+        // for a packet that goes back to its sender.
+        let in_order = accepted && ack_seq.checked_sub(1) == Some(seq);
+        let wait = (ctx.shared_datagrams
+            && in_order
+            && parsed.header.subprotocol_id == 0
+            && parsed.header.flags.is_reliable()
+            && !routed
+            && matches!(peer_addr, PeerAddr::Udp(_)))
+        .then(|| AckWait::for_packet(Instant::now(), payload_bytes, window))
+        .flatten()
+        .filter(|_| {
+            control_support(
+                &ctx.control_support_cache,
+                &ctx.capability_fold,
+                peer_node_id,
+            )
+            .shared_datagrams
+        });
+        // Enqueue for the per-mesh drainer (`spawn_stream_grant_drainer_loop`).
+        // The latest `total_consumed` of a stream wins, because grants are
+        // authoritative. The permit of `notify_one` lasts, so a wake during
+        // a drain is safe: the drainer sees the new entry in its next cycle.
+        let grant = PendingStreamGrant {
+            session: peer_session,
+            peer_addr,
+            total_consumed,
+            ack_seq,
+            wait,
+        };
+        if ctx.pending_stream_grants.lock().queue(stream_id, grant) {
+            ctx.pending_stream_grants_notify.notify_one();
         }
-        ctx.pending_stream_grants_notify.notify_one();
         disposition
     }
 
@@ -40568,7 +40604,7 @@ impl MeshNode {
         inbound: &InboundQueue,
         peers: &DashMap<u64, PeerInfo>,
         addr_to_node: &DashMap<PeerAddr, u64>,
-        pending: &parking_lot::Mutex<HashMap<(u64, u64), PendingStreamGrant>>,
+        pending: &parking_lot::Mutex<PendingGrants>,
         notify: &Notify,
     ) {
         let due = inbound.credit_to_release(Instant::now());
@@ -40576,23 +40612,20 @@ impl MeshNode {
             return;
         }
         for (session, stream_id, total_consumed, ack_seq) in due {
-            let Some((peer_addr, session)) =
-                Self::resolve_grant_peer(peers, addr_to_node, &session)
-            else {
+            let Some(peer) = Self::resolve_grant_peer(peers, addr_to_node, &session) else {
                 continue;
             };
-            queue_stream_grant(
-                &mut pending.lock(),
-                stream_id,
-                PendingStreamGrant {
-                    session,
-                    peer_addr,
-                    total_consumed,
-                    ack_seq,
-                },
-            );
+            let grant = PendingStreamGrant {
+                session: peer.session,
+                peer_addr: peer.addr,
+                total_consumed,
+                ack_seq,
+                wait: None,
+            };
+            if pending.lock().queue(stream_id, grant) {
+                notify.notify_one();
+            }
         }
-        notify.notify_one();
     }
 
     /// Park one accounted-but-out-of-order arrival on its stream so
@@ -40806,19 +40839,24 @@ impl MeshNode {
         // R-4/R-5 emission gate inputs: config kill-switch + the
         // per-peer capability cache and its resolution maps.
         let ack_ranges_enabled = self.config.enable_stream_ack_ranges;
-        let ack_cache = self.ack_ranges_peer_cache.clone();
+        let ack_cache = self.control_support_cache.clone();
         let session_id_to_node = self.session_id_to_node.clone();
         let capability_fold = self.capability_fold.clone();
 
         tokio::spawn(async move {
+            let mut next_due: Option<Instant> = None;
             while !shutdown.load(Ordering::Acquire) {
-                // Wait for a fresh enqueue. The receive path notifies
-                // after it inserts, so permits that collapse into one
-                // wake still find every entry in the map below. The
-                // interval is for shutdown (see the constant).
+                // Wait for a fresh enqueue, or for the end of the longest
+                // wait. The receive path notifies after it inserts, so
+                // permits that collapse into one wake still find every
+                // entry in the map below. The interval is for shutdown
+                // (see the constant).
+                let idle = next_due.map_or(STREAM_GRANT_DRAIN_INTERVAL, |due| {
+                    due.saturating_duration_since(Instant::now())
+                });
                 tokio::select! {
                     _ = notify.notified() => {}
-                    _ = tokio::time::sleep(STREAM_GRANT_DRAIN_INTERVAL) => {}
+                    _ = tokio::time::sleep(idle) => {}
                     _ = shutdown_notify.notified() => {
                         if shutdown.load(Ordering::Acquire) {
                             break;
@@ -40826,10 +40864,10 @@ impl MeshNode {
                     }
                 }
 
-                // Swap the pending map out under a brief lock. New
-                // enqueues after the swap go into a fresh empty
-                // map; the next drainer cycle picks them up.
-                let drained = std::mem::take(&mut *pending.lock());
+                // Take what is due under a brief lock. What is queued
+                // after that is for the next cycle.
+                let (drained, next) = pending.lock().take_due();
+                next_due = next;
                 if drained.is_empty() {
                     continue;
                 }
@@ -41066,7 +41104,7 @@ impl MeshNode {
         let rpc_client_pending = self.rpc_client_pending.clone();
         // R-4/R-5 proactive SACK-range emission gate inputs.
         let ack_ranges_enabled = self.config.enable_stream_ack_ranges;
-        let ack_cache = self.ack_ranges_peer_cache.clone();
+        let ack_cache = self.control_support_cache.clone();
         let session_id_to_node = self.session_id_to_node.clone();
         let capability_fold = self.capability_fold.clone();
         let inbound = self.inbound.clone();
@@ -41363,7 +41401,7 @@ impl MeshNode {
         let addr_to_node = self.addr_to_node.clone();
         let peer_addrs = self.peer_addrs.clone();
         let session_id_to_node = self.session_id_to_node.clone();
-        let ack_ranges_peer_cache = self.ack_ranges_peer_cache.clone();
+        let control_support_cache = self.control_support_cache.clone();
         let subnet_challenges_evict = self.subnet_challenges.clone();
         let subnet_contexts_evict = self.subnet_contexts.clone();
         // X10: the failure sweep ends a session's lifetime, so it
@@ -42076,8 +42114,8 @@ impl MeshNode {
                         // refresh every ACK_RANGES_CAP_CACHE_TTL; a
                         // swept-but-live peer merely pays one fold
                         // lookup on its next gate check.
-                        sweep_ack_ranges_cache(
-                            &ack_ranges_peer_cache,
+                        sweep_control_support_cache(
+                            &control_support_cache,
                             ACK_RANGES_CAP_CACHE_MAX_AGE,
                         );
 
@@ -42254,7 +42292,7 @@ impl MeshNode {
                                 // maps. A reconnect under the same
                                 // node_id re-resolves through the fold
                                 // on its first gate check.
-                                ack_ranges_peer_cache.remove(&node_id);
+                                control_support_cache.remove(&node_id);
                                 // Admission state, same lockstep. The
                                 // context store already refuses to
                                 // serve a context whose session id no
@@ -52058,7 +52096,7 @@ impl MeshNode {
         // the peer just dropped (downgrade/re-handshake). Keyed on the
         // announcement origin — for a direct ann that is `from_node`,
         // for a forwarded one the origin whose caps we just folded.
-        ctx.ack_ranges_peer_cache.remove(&ann.node_id);
+        ctx.control_support_cache.remove(&ann.node_id);
     }
 
     /// Whether `caps` carries more than `MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE`
@@ -55102,6 +55140,39 @@ impl MeshNode {
         .await
     }
 
+    /// One packet with the grants that ride in front of the next one. If that
+    /// is lost they are lost with it, as a grant on its own can be: the peer
+    /// sends again what it did not hear of, and that is acknowledged again.
+    fn build_riding_grants(
+        &self,
+        session: &Arc<NetSession>,
+        builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
+        riding: GrantsByStream,
+    ) -> Option<Bytes> {
+        let (_, _, grants) = group_grants_by_session(riding).into_values().next()?;
+        // A gap since then has queued a grant of its own, with its NACK.
+        let (entries, _, _) = build_session_control_events(session, &grants, false);
+        let events: Vec<Bytes> = entries.iter().map(|(_, event)| event.clone()).collect();
+        let packet = builder.build_subprotocol(
+            CONTROL_STREAM_ID,
+            session.next_control_tx_seq(),
+            &events,
+            PacketFlags::NONE,
+            SUBPROTOCOL_STREAM_WINDOW,
+        );
+        for (stream_id, _) in &entries {
+            if let Some(state) = session.try_stream(*stream_id) {
+                state.note_grant_sent();
+            }
+        }
+        ControlPlaneStats::record_packet(
+            &self.control_stats.grant_packets_shared,
+            &self.control_stats.grant_events_sent,
+            events.len(),
+        );
+        Some(packet)
+    }
+
     /// Fragment sends may wait for credit, but must stay on the request's session.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn try_publish_to_peer_bound(
@@ -55244,6 +55315,14 @@ impl MeshNode {
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
+        // Acknowledgements that waited for a packet to this peer go in front.
+        let shares = route.header.is_none() && matches!(dest_addr, PeerAddr::Udp(_));
+        let ack = shares.then(|| {
+            let packet_bytes = HEADER_SIZE + payload_bytes + TAG_SIZE;
+            let riding = (self.pending_stream_grants.lock())
+                .take_for_a_ride(session.session_id(), packet_bytes);
+            self.build_riding_grants(&session, &mut builder, riding)
+        });
         // Stamp `channel_hash` on the outbound packet header so the
         // receiver can route per-channel. The mesh's pub/sub
         // historically routed entirely via the subscriber roster
@@ -55287,7 +55366,10 @@ impl MeshNode {
         // routing table's next hop when there was no header: a stale or
         // different entry there sent the first copy one way and its
         // retransmits another (CODE_REVIEW_2026_10_28 AIB-4).
-        let (wire, next_hop) = (route.frame(&packet), route.addr);
+        let (wire, next_hop) = match ack.flatten() {
+            Some(ack) => ([&ack[..], &packet[..]].concat().into(), route.addr),
+            None => (route.frame(&packet), route.addr),
+        };
 
         #[cfg(any(test, feature = "fixtures"))]
         let dropped_for_test = (reliable && self.publish_test_should_drop())
@@ -56213,6 +56295,11 @@ impl MeshNode {
         // never emit ranges to us, and we never emit to anyone).
         let caps = if self.config.enable_stream_ack_ranges {
             caps.add_tag(ACK_RANGES_CAPABILITY_TAG.to_string())
+        } else {
+            caps
+        };
+        let caps = if self.config.enable_shared_datagrams {
+            caps.add_tag(SHARED_DATAGRAM_CAPABILITY_TAG.to_string())
         } else {
             caps
         };
@@ -68384,11 +68471,11 @@ mod heartbeat_aead_tests {
 
         // First resolution: tier 1 misses, the fallback resolves via
         // addr_to_node AND publishes the node id.
-        let (resolved_addr, resolved_session) =
-            MeshNode::resolve_grant_peer(&node.peers, &node.addr_to_node, &session)
-                .expect("fallback chain resolves the installed peer");
-        assert_eq!(resolved_addr, peer_addr);
-        assert_eq!(resolved_session.session_id(), session.session_id());
+        let peer = MeshNode::resolve_grant_peer(&node.peers, &node.addr_to_node, &session)
+            .expect("fallback chain resolves the installed peer");
+        assert_eq!((peer.node_id, peer.addr), (peer_id, peer_addr));
+        assert!(!peer.routed);
+        assert_eq!(peer.session.session_id(), session.session_id());
         assert_eq!(
             session.cached_node_id(),
             Some(peer_id),
@@ -68399,9 +68486,9 @@ mod heartbeat_aead_tests {
         // addr_to_node entry to prove the fallback chain is no
         // longer needed for this session.
         node.addr_to_node.remove(&peer_addr);
-        let (addr2, _) = MeshNode::resolve_grant_peer(&node.peers, &node.addr_to_node, &session)
+        let peer = MeshNode::resolve_grant_peer(&node.peers, &node.addr_to_node, &session)
             .expect("tier-1 cached resolution");
-        assert_eq!(addr2, peer_addr);
+        assert_eq!(peer.addr, peer_addr);
 
         // Stale-cache safety: a re-handshake replaces the session
         // under the same node id. The OLD session's cached id now
@@ -71526,6 +71613,7 @@ mod stream_ack_batching_tests {
             peer_addr: PeerAddr::Udp(addr.parse().unwrap()),
             total_consumed: consumed,
             ack_seq: 0,
+            wait: None,
         }
     }
 
@@ -71565,6 +71653,33 @@ mod stream_ack_batching_tests {
         }
     }
 
+    /// Two packets in a datagram come apart where the first one ends, and only
+    /// a `StreamWindow` may have another behind it: anything else with bytes
+    /// after it stays the malformed packet it was, and so do three in one.
+    #[test]
+    fn only_an_acknowledgement_shares_a_datagram() {
+        let s = session_at("127.0.0.1:7011");
+        let pool = s.thread_local_pool();
+        let packet = |subprotocol: u16, len: usize| {
+            let events = [Bytes::from(vec![7u8; len])];
+            (pool.get()).build_subprotocol(1, 0, &events, PacketFlags::NONE, subprotocol)
+        };
+        let (ack, data) = (packet(SUBPROTOCOL_STREAM_WINDOW, 24), packet(0, 300));
+        let split = |parts: &[&Bytes]| {
+            let whole: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+            split_shared_datagram(&Bytes::from(whole))
+        };
+        assert_eq!(split(&[&ack, &data]), Some((ack.clone(), data.clone())));
+        for alone in [&[&ack][..], &[&data], &[&data, &ack], &[&data, &data]] {
+            assert_eq!(split(alone), None);
+        }
+        assert_eq!(split(&[&ack, &ack, &data]), None);
+        let junk = Bytes::from(vec![0u8; 200]);
+        assert_eq!(split(&[&ack, &junk]), None);
+        let cut = data.slice(..HEADER_SIZE / 2);
+        assert_eq!(split(&[&ack, &cut]), None);
+    }
+
     /// B-1 grouping-key contract: two DIFFERENT sessions behind the
     /// SAME peer address (e.g. a rotation mid-drain) must not share a
     /// batch — each owns its own AEAD cipher + control-seq counter.
@@ -71573,7 +71688,7 @@ mod stream_ack_batching_tests {
         let addr = "127.0.0.1:7001";
         let s1 = session_at(addr);
         let s2 = session_at(addr);
-        let mut drained = HashMap::new();
+        let mut drained = GrantsByStream::new();
         drained.insert((s1.session_id(), 10u64), pending(&s1, addr, 100));
         drained.insert((s2.session_id(), 10u64), pending(&s2, addr, 200));
         let grouped = group_grants_by_session(drained);
@@ -71586,7 +71701,7 @@ mod stream_ack_batching_tests {
     fn grouping_collects_all_streams_of_one_session() {
         let addr = "127.0.0.1:7002";
         let s = session_at(addr);
-        let mut drained = HashMap::new();
+        let mut drained = GrantsByStream::new();
         for stream_id in 0..100u64 {
             drained.insert(
                 (s.session_id(), stream_id),
@@ -71714,13 +71829,13 @@ mod stream_ack_batching_tests {
     fn a_late_duplicate_does_not_take_back_an_ack() {
         let addr = "127.0.0.1:7009";
         let s = session_at(addr);
-        let mut queue = HashMap::new();
+        let mut queue = GrantsByStream::new();
         for (consumed, ack_seq) in [(500, 5), (100, 0)] {
             let grant = PendingStreamGrant {
                 ack_seq,
                 ..pending(&s, addr, consumed)
             };
-            queue_stream_grant(&mut queue, 1, grant);
+            super::super::stream_grants::queue_stream_grant(&mut queue, 1, grant);
         }
         s.get_or_create_stream_for_packet(1, true, None)
             .with_reliability(|r| r.on_receive(4));
@@ -71740,13 +71855,13 @@ mod stream_ack_batching_tests {
         let addr = "127.0.0.1:7010";
         let s = session_at(addr);
         let sent = |queued: &[u64]| {
-            let mut queue = HashMap::new();
+            let mut queue = GrantsByStream::new();
             for &ack_seq in queued {
                 let grant = PendingStreamGrant {
                     ack_seq,
                     ..pending(&s, addr, 100)
                 };
-                queue_stream_grant(&mut queue, 1, grant);
+                super::super::stream_grants::queue_stream_grant(&mut queue, 1, grant);
             }
             let (_, _, grants) = &group_grants_by_session(queue)[&s.session_id()];
             let (entries, ..) = build_session_control_events(&s, grants, true);
@@ -71817,13 +71932,17 @@ mod stream_ack_batching_tests {
     /// insert-on-lookup cache bounded under peer churn (review P2).
     #[test]
     fn ack_ranges_cache_sweep_drops_only_stale_entries() {
-        let cache: DashMap<u64, (bool, Instant)> = DashMap::new();
+        let cache: DashMap<u64, (ControlSupport, Instant)> = DashMap::new();
         let stale_at = Instant::now() - ACK_RANGES_CAP_CACHE_MAX_AGE - Duration::from_secs(1);
-        cache.insert(1, (true, stale_at));
-        cache.insert(2, (false, stale_at));
-        cache.insert(3, (true, Instant::now()));
+        let all = ControlSupport {
+            ack_ranges: true,
+            shared_datagrams: true,
+        };
+        cache.insert(1, (all, stale_at));
+        cache.insert(2, (ControlSupport::default(), stale_at));
+        cache.insert(3, (all, Instant::now()));
 
-        sweep_ack_ranges_cache(&cache, ACK_RANGES_CAP_CACHE_MAX_AGE);
+        sweep_control_support_cache(&cache, ACK_RANGES_CAP_CACHE_MAX_AGE);
 
         assert!(!cache.contains_key(&1), "stale positive entry swept");
         assert!(!cache.contains_key(&2), "stale negative entry swept");
@@ -71848,7 +71967,7 @@ mod stream_ack_batching_tests {
         use crate::adapter::net::behavior::fold::capability_bridge::translate_announcement;
         use crate::adapter::net::behavior::fold::Fold;
 
-        let cache: DashMap<u64, (bool, Instant)> = DashMap::new();
+        let cache: DashMap<u64, (ControlSupport, Instant)> = DashMap::new();
         let session_id_to_node: DashMap<u64, u64> = DashMap::new();
         let fold: Fold<CapabilityFold> = Fold::new();
 
@@ -71864,7 +71983,10 @@ mod stream_ack_batching_tests {
             &fold,
             session_id
         ));
-        assert_eq!(cache.get(&node_id).map(|e| e.value().0), Some(false));
+        assert_eq!(
+            cache.get(&node_id).map(|e| e.value().0),
+            Some(ControlSupport::default())
+        );
 
         // Peer now advertises the tag; fold updated (as the dispatch
         // handler does before invalidating the cache).
@@ -71900,7 +72022,7 @@ mod stream_ack_batching_tests {
         use crate::adapter::net::behavior::fold::capability::CapabilityFold;
         use crate::adapter::net::behavior::fold::Fold;
 
-        let cache: DashMap<u64, (bool, Instant)> = DashMap::new();
+        let cache: DashMap<u64, (ControlSupport, Instant)> = DashMap::new();
         let session_id_to_node: DashMap<u64, u64> = DashMap::new();
         let fold: Fold<CapabilityFold> = Fold::new();
 
@@ -71944,7 +72066,7 @@ mod stream_ack_batching_tests {
         let a2 = "127.0.0.1:7004";
         let s1 = session_at(a1);
         let s2 = session_at(a2);
-        let mut drained = HashMap::new();
+        let mut drained = GrantsByStream::new();
         drained.insert((s1.session_id(), 1u64), pending(&s1, a1, 11));
         drained.insert((s2.session_id(), 1u64), pending(&s2, a2, 22));
         let grouped = group_grants_by_session(drained);

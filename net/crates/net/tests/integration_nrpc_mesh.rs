@@ -1092,3 +1092,118 @@ async fn rpc_unserved_service_is_answered_not_found_promptly() {
         .expect("echo");
     assert_eq!(&reply.body[..], b"still here");
 }
+
+/// What `calls` small calls in turn cost: `(shared, sent)`, the
+/// acknowledgements of both sides that rode with another packet, and the ones
+/// that took a datagram of their own.
+async fn acknowledgements_of(calls: u64, caller_shares: bool, server_shares: bool) -> (u64, u64) {
+    let node = |shares| async move {
+        let cfg = test_config().with_shared_datagrams(shares);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg).await;
+        Arc::new(node.expect("MeshNode::new"))
+    };
+    let (caller, server) = (node(caller_shares).await, node(server_shares).await);
+    handshake_pair(&caller, &server).await;
+    let _serve = server.serve_rpc("echo", Arc::new(EchoHandler)).unwrap();
+    for node in [&caller, &server] {
+        let announced = node.announce_capabilities(Default::default()).await;
+        announced.expect("announce");
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    let count = || {
+        let stats = [&caller, &server].map(|node| node.control_plane_stats());
+        let sum =
+            |of: fn(&net::adapter::net::ControlPlaneStats) -> &std::sync::atomic::AtomicU64| {
+                stats
+                    .iter()
+                    .map(|s| of(s).load(Ordering::Relaxed))
+                    .sum::<u64>()
+            };
+        let resent = sum(|s| &s.retransmit_packets_sent);
+        assert_eq!(resent, 0, "an acknowledgement came too late");
+        (
+            sum(|s| &s.grant_packets_shared),
+            sum(|s| &s.grant_packets_sent),
+        )
+    };
+    let before = count();
+    for n in 0..calls {
+        let body = Bytes::from(n.to_le_bytes().to_vec());
+        let reply = caller.call(
+            server.node_id(),
+            "echo",
+            body.clone(),
+            CallOptions::default(),
+        );
+        assert_eq!(reply.await.expect("call").body, body);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after = count();
+    (after.0 - before.0, after.1 - before.1)
+}
+
+/// Each response takes the acknowledgement of its request along, and each
+/// request that of the response before: a call is two datagrams, not four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledgement_rides_with_the_response() {
+    const CALLS: u64 = 300;
+    let (shared, sent) = acknowledgements_of(CALLS, true, true).await;
+    assert!(shared > CALLS, "{shared} shared, {sent} sent alone");
+    assert!(sent < CALLS / 2, "{shared} shared, {sent} sent alone");
+}
+
+/// A peer that does not announce it, such as an older version, gets one packet
+/// per datagram, whichever side it is on, and sends nothing else either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_without_shared_datagrams_gets_none() {
+    const CALLS: u64 = 50;
+    for (caller, server) in [(true, false), (false, true), (false, false)] {
+        let (shared, sent) = acknowledgements_of(CALLS, caller, server).await;
+        assert_eq!(shared, 0, "caller {caller}, server {server}");
+        assert!(sent >= CALLS, "{sent} sent alone");
+    }
+}
+
+/// Losing a datagram with two packets in it loses both, and both come again:
+/// every call is answered, and no request runs twice.
+#[cfg(feature = "fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_survive_the_loss_of_shared_datagrams() {
+    const CALLS: usize = 60;
+    let (caller, server) = (build_node().await, build_node().await);
+    handshake_pair(&caller, &server).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let handler = CountingHandler {
+        count: count.clone(),
+    };
+    let _serve = server.serve_rpc("count", Arc::new(handler)).unwrap();
+    for node in [&caller, &server] {
+        let announced = node.announce_capabilities(Default::default()).await;
+        announced.expect("announce");
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let call = |n: usize| {
+        let body = Bytes::from(n.to_le_bytes().to_vec());
+        let opts = CallOptions {
+            deadline: Some(Instant::now() + Duration::from_secs(20)),
+            ..Default::default()
+        };
+        let reply = caller.call(server.node_id(), "count", body.clone(), opts);
+        async move { assert_eq!(reply.await.expect("call").body, body) }
+    };
+    call(0).await;
+    for node in [&caller, &server] {
+        node.set_publish_drop_every_n_for_test(5);
+    }
+    for n in 1..CALLS / 2 {
+        call(n).await;
+    }
+    futures::future::join_all((CALLS / 2..CALLS).map(call)).await;
+    assert_eq!(count.load(Ordering::Relaxed), CALLS);
+    let shared = [&caller, &server].map(|node| {
+        let stats = node.control_plane_stats();
+        stats.grant_packets_shared.load(Ordering::Relaxed)
+    });
+    assert!(shared.iter().all(|&n| n > 0), "{shared:?}");
+}
