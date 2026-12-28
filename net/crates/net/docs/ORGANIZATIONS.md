@@ -318,10 +318,22 @@ org.call_client_stream(service).await?;                           // client-stre
 org.call_duplex(service).await?;                                  // duplex
 
 mesh.serve_org(service, OrgAccess::{SameOrg, Granted}, handler)?;           // unary
+mesh.serve_org_from(service, access, subnets, handler)?;                    // unary, callers in these subnets only
 mesh.serve_org_streaming(service, access, handler)?;                        // server-streaming
 mesh.serve_org_client_stream(service, access, handler)?;                    // client-streaming
 mesh.serve_org_duplex(service, access, handler)?;                           // duplex
 ```
+
+**Callers from named subnets (Rust, unary).** `serve_org` does not look at which
+subnet a caller is in: any member with the grant is answered. `serve_org_from`
+also asks that the caller is attached, at this provider, to one of the named
+subnets or to one inside it. A caller attaches with
+`mesh.attach_to_subnet_at(provider, credentials, subnet, timeout)`. The provider
+reads what it verified then, before any signature of the call, and again just
+before it records the call. So a caller is out as soon as its subnet credentials
+expire or are revoked, and after every reconnect until it attaches again. The
+service stays discoverable from outside, and a refusal is the same coarse
+`Denied` as any other.
 
 Every shape runs the same admission order above (the streaming proof kinds
 and the session fence included) and every handle surfaces the same frozen

@@ -1,0 +1,275 @@
+//! `serve_org_from`: a service of an organization that takes calls from named
+//! subnets only. Every caller here is a member with a grant for everything, so
+//! what refuses it is where it is.
+#![cfg(all(feature = "net", feature = "cortex"))]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use net::adapter::net::identity::EntityKeypair;
+use net::adapter::net::subnet::{
+    admission::unix_now_secs, SubnetCredentialSet, SubnetGrant, SubnetRights, SubnetSubjectFloor,
+};
+use net_sdk::identity::Identity;
+use net_sdk::mesh::{Mesh, MeshBuilder};
+use net_sdk::mesh_rpc::{ServeError, ServeHandle};
+use net_sdk::org::types::{
+    CoarseAdmissionReason, DispatcherScope, NodeAuthority, OrgDispatcherGrant, OrgKeypair,
+    OrgMembershipCert, OwnerAudienceCredential,
+};
+use net_sdk::org::{OrgAccess, OrgCaller, OrgClient, OrgCredentials, OrgSdkError};
+use net_sdk::subnet::{SubnetAdmissionError, SubnetAuthorityConfig, SubnetRef, TopologySubnetId};
+
+const PSK: [u8; 32] = [0x5C; 32];
+const HOUR: u64 = 60 * 60;
+const WAIT: Duration = Duration::from_secs(10);
+const SERVICE: &str = "brake.decelerate";
+const CHASSIS: &[u8] = &[3];
+const DYNAMICS: &[u8] = &[3, 1];
+const APPS: &[u8] = &[1, 3];
+
+struct Org {
+    keys: OrgKeypair,
+    audience: OwnerAudienceCredential,
+    subnets: EntityKeypair,
+    /// Another authority the provider knows, with the same paths.
+    other: EntityKeypair,
+    disk: tempfile::TempDir,
+}
+
+struct Member {
+    mesh: Mesh,
+    client: OrgClient,
+}
+
+impl Org {
+    fn new() -> Self {
+        let keys = OrgKeypair::generate();
+        Self {
+            audience: OwnerAudienceCredential::generate(keys.org_id()),
+            keys,
+            subnets: EntityKeypair::generate(),
+            other: EntityKeypair::generate(),
+            disk: tempfile::tempdir().expect("a directory"),
+        }
+    }
+
+    async fn member(&self, seed: u8) -> Member {
+        let identity = Identity::from_seed([seed; 32]);
+        let entity = identity.entity_id().clone();
+        let cert = OrgMembershipCert::try_issue(&self.keys, entity.clone(), 1, HOUR);
+        let cert = cert.expect("a certificate");
+        let any = DispatcherScope::Any;
+        let grant = OrgDispatcherGrant::try_issue(&self.keys, entity.clone(), any, HOUR);
+        let dir = self.disk.path().join(format!("{seed}-{}", unique()));
+        let authority = NodeAuthority::adopt_with_audience(
+            &dir,
+            cert.clone(),
+            &entity,
+            0,
+            None,
+            &self.audience,
+        );
+        let mut builder = MeshBuilder::new("127.0.0.1:0", &PSK).expect("a builder");
+        for root in [&self.subnets, &self.other] {
+            builder = builder.subnet_authority(SubnetAuthorityConfig {
+                authority: root.entity_id().clone(),
+                roots: vec![root.entity_id().clone()],
+                maximum_grant_lifetime_secs: HOUR,
+            });
+        }
+        let mesh = builder.identity(identity).build().await.expect("a node");
+        let authority = Arc::new(authority.expect("adopted"));
+        mesh.node()
+            .install_node_authority(authority)
+            .expect("installed");
+        mesh.node().set_owner_cert_emission(true).expect("emitting");
+        mesh.start().expect("started");
+        let held = OrgCredentials::new(cert, grant.expect("a grant"), Vec::new(), Vec::new());
+        let client = mesh.org(held.expect("credentials")).expect("a client");
+        Member { mesh, client }
+    }
+
+    fn at(&self, path: &[u8]) -> SubnetRef {
+        under(&self.subnets, path)
+    }
+
+    async fn attach(
+        &self,
+        root: &EntityKeypair,
+        member: &Member,
+        provider: &Mesh,
+        path: &[u8],
+    ) -> Result<(), SubnetAdmissionError> {
+        let grant = SubnetGrant::try_issue(
+            root,
+            root.entity_id().clone(),
+            TopologySubnetId::new(path),
+            0,
+            member.mesh.node().entity_id().clone(),
+            SubnetRights::ATTACH,
+            1,
+            unix_now_secs() - 60,
+            HOUR,
+        );
+        let credentials = SubnetCredentialSet::Direct(grant.expect("a grant")).to_bytes();
+        let (at, subnet) = (provider.node_id(), under(root, path));
+        (member
+            .mesh
+            .attach_to_subnet_at(at, &credentials, subnet, WAIT))
+        .await
+    }
+}
+
+fn unique() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn under(root: &EntityKeypair, path: &[u8]) -> SubnetRef {
+    SubnetRef {
+        authority: root.entity_id().clone(),
+        path: TopologySubnetId::new(path),
+    }
+}
+
+/// A provider that counts the calls its handler ran for.
+fn serve(provider: &Mesh, subnets: Vec<SubnetRef>) -> (ServeHandle, Arc<AtomicUsize>) {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let count = ran.clone();
+    let handler = move |_: OrgCaller, n: u32| {
+        count.fetch_add(1, Ordering::Relaxed);
+        async move { Ok(n + 1) }
+    };
+    let served = provider.serve_org_from(SERVICE, OrgAccess::SameOrg, subnets, handler);
+    (served.expect("served"), ran)
+}
+
+async fn join(member: &Member, provider: &Mesh) {
+    let (from, to) = (&member.mesh, provider);
+    let address = to.local_addr().to_string();
+    (from
+        .connect_via(&address, to.public_key(), to.node_id())
+        .await)
+        .expect("connected");
+    (from.node().prove_identity_to(to.node_id()).await).expect("proven");
+    (to.node().prove_identity_to(from.node_id()).await).expect("proven");
+    (to.announce_capabilities(Default::default()).await).expect("announced");
+    let until = Instant::now() + WAIT;
+    while !matches!(member.client.prepare(SERVICE).await, Ok(1)) {
+        assert!(Instant::now() < until, "the service was not found");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn call(member: &Member) -> Result<u32, OrgSdkError> {
+    member.client.call::<u32, u32>(SERVICE, &1).await
+}
+
+async fn is_refused(member: &Member) -> bool {
+    match call(member).await {
+        Ok(_) => false,
+        Err(OrgSdkError::AdmissionDenied(CoarseAdmissionReason::Denied)) => true,
+        Err(other) => panic!("neither answered nor denied: {other}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_caller_attached_inside_is_answered() {
+    let org = Org::new();
+    let provider = org.member(1).await.mesh;
+    let (_served, ran) = serve(&provider, vec![org.at(CHASSIS)]);
+    let (inside, outside) = (org.member(2).await, org.member(3).await);
+    for member in [&inside, &outside] {
+        join(member, &provider).await;
+        assert!(is_refused(member).await, "it is nowhere yet");
+    }
+
+    let attached = org.attach(&org.subnets, &inside, &provider, DYNAMICS).await;
+    attached.expect("dynamics is inside chassis");
+    let attached = org.attach(&org.subnets, &outside, &provider, APPS).await;
+    attached.expect("it may be there, which is elsewhere");
+    assert_eq!(call(&inside).await.expect("inside"), 2);
+    assert!(is_refused(&outside).await, "a grant alone is not enough");
+
+    // The same path under another authority is another place, and a node has
+    // one attachment: this replaces the one that let it in.
+    let attached = org.attach(&org.other, &inside, &provider, DYNAMICS).await;
+    attached.expect("the provider knows that authority too");
+    assert!(
+        is_refused(&inside).await,
+        "equal paths are not equal places"
+    );
+    // And a subnet does not let in the one that contains it.
+    let attached = org.attach(&org.subnets, &inside, &provider, &[]).await;
+    attached.expect("the whole car");
+    assert!(
+        is_refused(&inside).await,
+        "the car is not inside its chassis"
+    );
+    assert_eq!(ran.load(Ordering::Relaxed), 1, "a refused call never ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_is_out_again_when_revoked_and_after_a_restart() {
+    let org = Org::new();
+    let provider = org.member(1).await.mesh;
+    let (_served, _) = serve(&provider, vec![org.at(DYNAMICS)]);
+
+    let first = org.member(2).await;
+    join(&first, &provider).await;
+    let attached = org.attach(&org.subnets, &first, &provider, DYNAMICS).await;
+    attached.expect("attached");
+    assert_eq!(call(&first).await.expect("inside"), 2);
+
+    // The same node, started again: its old attachment is not its new one.
+    first.mesh.shutdown().await.expect("stopped");
+    let again = org.member(2).await;
+    join(&again, &provider).await;
+    assert!(is_refused(&again).await, "it has not attached since");
+    // Many tries before that do not count against it afterwards.
+    for _ in 0..200 {
+        assert!(is_refused(&again).await);
+    }
+    let attached = org.attach(&org.subnets, &again, &provider, DYNAMICS).await;
+    attached.expect("attached again");
+    assert_eq!(call(&again).await.expect("inside again"), 2);
+
+    let floor = SubnetSubjectFloor::try_issue(
+        &org.subnets,
+        org.at(DYNAMICS),
+        0,
+        again.mesh.node().entity_id().clone(),
+        SubnetRights::ATTACH,
+        2,
+        1,
+        unix_now_secs(),
+    );
+    let floor = floor.expect("a floor");
+    assert!((provider.node().apply_subnet_subject_floor(&floor)).expect("applied"));
+    assert!(is_refused(&again).await, "revoked");
+    let attached = org.attach(&org.subnets, &again, &provider, DYNAMICS).await;
+    assert!(
+        matches!(attached, Err(SubnetAdmissionError::Refused(_))),
+        "it cannot come back with what was revoked: {attached:?}"
+    );
+    assert!(is_refused(&again).await, "and stays out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_nobody_could_call_is_not_served() {
+    let org = Org::new();
+    let provider = org.member(1).await.mesh;
+    let unknown = under(&EntityKeypair::generate(), CHASSIS);
+    for subnets in [Vec::new(), vec![org.at(CHASSIS), unknown]] {
+        let handler = |_: OrgCaller, n: u32| async move { Ok::<u32, String>(n) };
+        let served = provider.serve_org_from(SERVICE, OrgAccess::SameOrg, subnets, handler);
+        assert!(matches!(
+            served,
+            Err(ServeError::InvalidProtectedRegistration(_))
+        ));
+    }
+    // Neither left the name taken.
+    let _served = serve(&provider, vec![org.at(CHASSIS)]);
+}

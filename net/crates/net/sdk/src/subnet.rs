@@ -57,6 +57,8 @@ pub use net::adapter::net::subnet::{
     TopologySubnetId,
 };
 
+pub use net::adapter::net::subnet::admission_wire::SubnetAdmissionError;
+
 // The subnet provisioning surface now lives in the CORE
 // (`net::adapter::net::subnet::provision`) and is re-exported here
 // verbatim — ONE definition, two reachable places (review-10 P1-7).
@@ -204,6 +206,32 @@ pub mod admin {
         fact: &[u8],
     ) -> Result<SubnetControlOutcome, SubnetProvisionError> {
         Ok(node.apply_subnet_control_fact(fact)?)
+    }
+}
+
+impl crate::mesh::Mesh {
+    /// Attach this node to `subnet` at the peer `at`: present the credentials it
+    /// was issued, in wire bytes (`net-mesh subnet issue-direct`), and wait for
+    /// the peer's verdict.
+    ///
+    /// Attachment is per peer and per session. A service that takes calls from
+    /// named subnets (`serve_org_from`) refuses this node until it has attached
+    /// there, and again after a reconnect. A node has one attachment at a peer:
+    /// attaching elsewhere replaces it.
+    pub async fn attach_to_subnet_at(
+        &self,
+        at: u64,
+        credentials: &[u8],
+        subnet: SubnetRef,
+        timeout: std::time::Duration,
+    ) -> Result<(), SubnetAdmissionError> {
+        let set = net::adapter::net::subnet::SubnetCredentialSet::from_bytes(credentials)
+            .map_err(|e| SubnetAdmissionError::Local(e.to_string()))?;
+        let rights = net::adapter::net::subnet::SubnetRights::ATTACH;
+        (self
+            .node()
+            .present_subnet_credentials(at, &set, subnet, rights, timeout))
+        .await
     }
 }
 

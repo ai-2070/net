@@ -257,6 +257,9 @@ pub enum AdmissionDenied {
     /// The provider-local policy (application veto, run LAST)
     /// rejected the call.
     ProviderPolicyRejected,
+    /// The service takes calls from named subnets only, and the caller is not
+    /// admitted at this provider to any of them on its current session.
+    CallerOutsideSubnets,
 }
 
 impl std::fmt::Display for AdmissionDenied {
@@ -309,7 +312,7 @@ impl CoarseAdmissionReason {
 
 impl AdmissionDenied {
     /// Whether the refusal is charged to the peer's failed-admission budget.
-    /// Two say nothing about what the caller sent:
+    /// Three are not:
     ///
     /// - `AuthorityChanged` (D7): the §9.5 stability recheck failed because
     ///   the provider's own security view moved mid-verification, an org
@@ -319,10 +322,16 @@ impl AdmissionDenied {
     ///   and was refused where a slot was free. Refusing it is cheap: the
     ///   node and caller limits are checked before any signature, and a call
     ///   over the organization's limit has used up a replay slot.
+    /// - `CallerOutsideSubnets`: an honest caller is outside after every
+    ///   reconnect, until it has presented its subnet credentials again.
+    ///   Charged, its retries would keep it out afterwards too. It is refused
+    ///   before any signature.
     pub fn counts_as_failed_admission(&self) -> bool {
         !matches!(
             self,
-            AdmissionDenied::AuthorityChanged | AdmissionDenied::ActiveStreamCapacity
+            AdmissionDenied::AuthorityChanged
+                | AdmissionDenied::ActiveStreamCapacity
+                | AdmissionDenied::CallerOutsideSubnets
         )
     }
 
@@ -376,7 +385,8 @@ impl AdmissionDenied {
             | D::BindingInvalid
             | D::Replay
             | D::CallIdCollision
-            | D::ProviderPolicyRejected => C::Denied,
+            | D::ProviderPolicyRejected
+            | D::CallerOutsideSubnets => C::Denied,
         }
     }
 }

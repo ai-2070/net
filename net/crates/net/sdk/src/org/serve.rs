@@ -53,13 +53,14 @@ use net::adapter::net::cortex::{
 use net::adapter::net::identity::EntityId;
 use net::adapter::net::MeshNode;
 
-use super::types::{CapabilityAuthorityId, OrgId};
+use super::types::{CapabilityAuthorityId, OrgAdmission, OrgId};
 use crate::mesh::Mesh;
 use crate::mesh_rpc::{
     Codec, RequestStreamTyped, ResponseSinkTyped, RpcContext, RpcHandler, RpcHandlerError,
     RpcResponsePayload, RpcStatus, ServeError, ServeHandle, NRPC_TYPED_BAD_REQUEST,
     NRPC_TYPED_HANDLER_ERROR,
 };
+use crate::subnet::SubnetRef;
 
 /// Who may call a protected service — the facade's name for the canonical
 /// admission mode, paired with the encrypted discovery it implies.
@@ -219,32 +220,85 @@ impl Mesh {
         F: Fn(OrgCaller, Req) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Resp, String>> + Send + 'static,
     {
+        self.serve_org_json(service, access, None, handler)
+    }
+
+    /// [`serve_org`](Self::serve_org) for callers in `subnets` only: on top of
+    /// everything `access` asks for, the caller must be admitted at this node to
+    /// one of them, or to a subnet inside one.
+    ///
+    /// Without it any node of the organization that holds the grant may call,
+    /// wherever it is. With it, a grant that is too broad opens nothing from
+    /// outside.
+    ///
+    /// A caller is admitted with
+    /// [`attach_to_subnet_at`](Self::attach_to_subnet_at), once per session. The
+    /// subnets' authority must be one this node was built with
+    /// ([`MeshBuilder::subnet_authority`](crate::mesh::MeshBuilder::subnet_authority)),
+    /// or this fails. A node outside still discovers the service; its calls are
+    /// denied like any without the right to call.
+    pub fn serve_org_from<Req, Resp, F, Fut>(
+        &self,
+        service: &str,
+        access: OrgAccess,
+        subnets: Vec<SubnetRef>,
+        handler: F,
+    ) -> Result<ServeHandle, ServeError>
+    where
+        Req: serde::de::DeserializeOwned + Send + Sync + 'static,
+        Resp: serde::Serialize + Send + Sync + 'static,
+        F: Fn(OrgCaller, Req) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Resp, String>> + Send + 'static,
+    {
+        self.serve_org_json(service, access, Some(subnets), handler)
+    }
+
+    fn serve_org_json<Req, Resp, F, Fut>(
+        &self,
+        service: &str,
+        access: OrgAccess,
+        subnets: Option<Vec<SubnetRef>>,
+        handler: F,
+    ) -> Result<ServeHandle, ServeError>
+    where
+        Req: serde::de::DeserializeOwned + Send + Sync + 'static,
+        Resp: serde::Serialize + Send + Sync + 'static,
+        F: Fn(OrgCaller, Req) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Resp, String>> + Send + 'static,
+    {
         let codec = Codec::Json;
         let inner = Arc::new(handler);
         // The typed verb IS the raw one plus JSON — one dispatch path, and the
         // codec layer is provably marshaling.
-        self.serve_org_bytes(service, access, move |caller, body: Bytes| {
-            let inner = inner.clone();
-            async move {
-                let req: Req = codec
-                    .decode(&body)
-                    .map_err(|e| OrgHandlerError::Application {
-                        code: NRPC_TYPED_BAD_REQUEST,
-                        message: format!("org handler: bad request body: {e}"),
-                    })?;
-                let resp =
-                    inner(caller, req)
-                        .await
-                        .map_err(|message| OrgHandlerError::Application {
+        let node = self.node().clone();
+        serve_org_unary_node(
+            node,
+            service,
+            access,
+            subnets,
+            move |caller, body: Bytes| {
+                let inner = inner.clone();
+                async move {
+                    let req: Req =
+                        codec
+                            .decode(&body)
+                            .map_err(|e| OrgHandlerError::Application {
+                                code: NRPC_TYPED_BAD_REQUEST,
+                                message: format!("org handler: bad request body: {e}"),
+                            })?;
+                    let resp = inner(caller, req).await.map_err(|message| {
+                        OrgHandlerError::Application {
                             code: NRPC_TYPED_HANDLER_ERROR,
                             message,
-                        })?;
-                let out = codec.encode(&resp).map_err(|e| {
-                    OrgHandlerError::Internal(format!("org handler: response encode: {e}"))
-                })?;
-                Ok(Bytes::from(out))
-            }
-        })
+                        }
+                    })?;
+                    let out = codec.encode(&resp).map_err(|e| {
+                        OrgHandlerError::Internal(format!("org handler: response encode: {e}"))
+                    })?;
+                    Ok(Bytes::from(out))
+                }
+            },
+        )
     }
 
     /// [`serve_org`](Self::serve_org) without the codec — bytes in, bytes out
@@ -467,6 +521,20 @@ where
     F: Fn(OrgCaller, Bytes) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Bytes, OrgHandlerError>> + Send + 'static,
 {
+    serve_org_unary_node(node, service, access, None, handler)
+}
+
+fn serve_org_unary_node<F, Fut>(
+    node: Arc<MeshNode>,
+    service: &str,
+    access: OrgAccess,
+    subnets: Option<Vec<SubnetRef>>,
+    handler: F,
+) -> Result<ServeHandle, ServeError>
+where
+    F: Fn(OrgCaller, Bytes) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Bytes, OrgHandlerError>> + Send + 'static,
+{
     let raw = Arc::new(OrgBytesHandler {
         inner: Arc::new(handler),
     });
@@ -475,6 +543,14 @@ where
     // facts in hand. The low-level API keeps the step-11 seam for providers
     // that must refuse before the replay insert.
     let policy: net::adapter::net::org_admission_gate::OrgProviderPolicy = Arc::new(|_| true);
+    if let Some(subnets) = subnets {
+        let admission = match access {
+            OrgAccess::SameOrg => OrgAdmission::OwnerDelegated,
+            OrgAccess::Granted => OrgAdmission::CrossOrgGranted,
+            OrgAccess::SameOrgOrGranted => OrgAdmission::OwnerOrGranted,
+        };
+        return node.serve_rpc_from_subnets(service, raw, admission, subnets, policy);
+    }
     match access {
         OrgAccess::SameOrg => node.serve_rpc_owner_scoped(service, raw, policy),
         OrgAccess::Granted => node.serve_rpc_granted(service, raw, policy),
