@@ -1,0 +1,40 @@
+net/crates/net/src/adapter/net/behavior/org_admission.rs
+  s_fc24630b08c695::t_5878ca0ae61f15 260-262,315,325-328,332-334,388-389
+net/crates/net/src/adapter/net/org_admission_gate.rs
+  s_fc24630b08c695::t_5878ca0ae61f15 401-426,485-487,521,548,572,598,621,654,660-671,731
+  s_fc24630b08c695::t_08985269e2f4fd 28
+net/crates/net/sdk/src/org/serve.rs
+  s_fc24630b08c695::t_1e7c4f8a6ff159 217-262,273,520-533,546-553
+  s_fc24630b08c695::t_9e6390b28fb50d 56,63,274-290,293-301
+net/crates/net/sdk/src/subnet.rs
+  s_fc24630b08c695::t_1e7c4f8a6ff159 60-61,212-230
+  s_fc24630b08c695::t_9e6390b28fb50d 231-234
+  s_fc24630b08c695::t_90b32c47ed1b38 235-237
+net/crates/net/src/adapter/net/mesh_rpc.rs
+  s_fc24630b08c695::t_08985269e2f4fd 77,6876-6884,6886,7413-7421,7423,7871-7879,7881,8460-8468,8470,11391-11436
+  s_fc24630b08c695::t_5878ca0ae61f15 1707-1716,6535-6588,11356-11361,11385,11473
+  s_fc24630b08c695::t_9e6390b28fb50d 75,1785-1787
+  s_fc24630b08c695::t_20849e9024adb9 6589-6592,11437-11438
+net/crates/net/docs/ORGANIZATIONS.md
+  s_fc24630b08c695::t_6eb4978a92e96e 321,327-337
+net/crates/net/docs/SUBNETS.md
+  s_fc24630b08c695::t_3ba6df71a8b730 198-203
+net/crates/net/sdk/tests/org_from_subnets.rs
+  s_fc24630b08c695::t_ca71d45b72d899 1-275
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e9485dd602fab721e7cc90c3cb53ef6b6a8a6a21",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "unknown"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
