@@ -1,0 +1,39 @@
+net/crates/net/src/adapter/net/failure.rs
+  s_fc24630b08c695::t_9c352cec5ae230 479-510,1235-1252
+  s_fc24630b08c695::t_a8be1fca9ecf30 1253
+net/crates/net/src/adapter/net/handshake_payload.rs
+  s_fc24630b08c695::t_9c352cec5ae230 74-76
+net/crates/net/sdk/tests/restart_reconnect.rs
+  s_fc24630b08c695::t_30fb2d4d393e94 241-242
+net/crates/net/tests/sensing_relay_delivery.rs
+  s_fc24630b08c695::t_30fb2d4d393e94 333-334
+net/crates/net/src/adapter/net/mesh_rpc_large_response_tests.rs
+  s_fc24630b08c695::t_f8486c9421cbce 854
+  s_fc24630b08c695::t_973acd2e9e4416 849-852
+net/crates/net/tests/integration_mesh_cancel.rs
+  s_fc24630b08c695::t_30fb2d4d393e94 448-449,922-923,1028-1029
+web/src/content/docs/reference/subprotocol-ids.md
+  s_fc24630b08c695::t_18d3ae5ada4016 30
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_b298cdc9064180 133-136,38681-38697,64283-64295
+net/crates/net/docs/SUBPROTOCOLS.md
+  s_fc24630b08c695::t_3789eece1b91f9 27
+net/crates/net/tests/integration_nrpc_mesh.rs
+  s_fc24630b08c695::t_6027a937ec2205 22,1211-1244
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9e0bc2b7a3c7e9f6ef30bbe1adeebd0638a31366",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
