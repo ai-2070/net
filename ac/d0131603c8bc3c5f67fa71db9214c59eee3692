@@ -1,0 +1,21 @@
+net/crates/net/src/adapter/net/mod.rs
+  s_fc24630b08c695::t_2562b6bb4b47d1 262-263
+net/crates/net/wire/src/session.rs
+  s_fc24630b08c695::t_626a58610ee91a 2164,2222,2227
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "acd0131603c8bc3c5f67fa71db9214c59eee3692",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
