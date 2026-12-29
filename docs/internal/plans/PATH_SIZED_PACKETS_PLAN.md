@@ -2,8 +2,9 @@
 
 ## Status
 
-**In progress** (2026-12-29, revision 3), on `LZL0/path-sized-packets`. Phases 1 and 2
-are built, and off by default. Neither is measured on cables yet.
+**In progress** (2026-12-29, revision 4), on `LZL0/path-sized-packets`. Phases 1 and 2
+are built, off by default, and [proven on cables](#measured-on-cables). Phase 3 follows on a
+branch of its own.
 
 ## The gap
 
@@ -128,6 +129,39 @@ And the G90 on loopback, against `master`, three runs that took turns:
   A gigabit link is still filled. A faster one is not, and needs `UDP_SEGMENT` or a
   larger size that the path is known to take.
 
+### Measured on cables
+
+The G90 on Linux in Docker, a gigabit network for each domain, the kernel's default
+settings: its cameras and an update of 117 MB/s to every node for 5 s. Three runs that
+took turns, except for 1,472 bytes, which ran after them. `Failed` is a stream that gave up.
+
+| Frames lost | 8,210 bytes | 1,472 bytes | 1,232 bytes |
+|---|---|---|---|
+| none | 116–117 MB/s | 89–113 MB/s | 96–107 MB/s |
+| 0.5 % | **failed, 3 of 3** | 110–112 MB/s | 106–108 MB/s |
+| 2 % | **failed, 3 of 3** | 108–110 MB/s | 97–104 MB/s |
+
+- **The update survives loss**, with nothing changed on the host.
+- **Without loss it is slower**, as the headers of small packets take 7 to 12 % of a
+  gigabit link and the update asks for nearly all of it. Two of the runs at 1,472 bytes also
+  had a sender wait for more than half a second, which is not explained.
+- **Calls wait longer on a full link.** Their p99 was 4 to 7 ms at 1,232 bytes without
+  loss, and about 2 ms at 8,210.
+
+**Found on the way: a lossy stream slows down when packets are lost.** The cameras send
+without repair. At 0.5 % loss, with no update, they get out this much of the 918
+pictures due in 5 s, two runs each:
+
+| | Sent | Arrived whole |
+|---|---|---|
+| 8,210 bytes | 101–111 | 49–54 |
+| 1,472 bytes | 410–431 | 187–188 |
+| 1,232 bytes | 402–426 | 155–172 |
+
+Small packets help, but half the pictures are still never sent. The likely cause is
+the stream's credit: bytes that were lost hold their part of the window until the sender
+writes them off. That is not looked into yet, and is not part of this plan.
+
 ## Alternatives considered
 
 - **Tell people to change the kernel's settings.** `TRANSFER.md` does. It needs root on
@@ -159,8 +193,8 @@ And the G90 on loopback, against `master`, three runs that took turns:
      also pass with 1,232 bytes as the default.
    - **Not cut:** sensing frames, of up to 4 KB. Each goes through a queue that keeps
      them in order and settles one packet at a time.
-   - **Still to prove:** the first point below, which needs the testbed's cables. Run it with
-     `VEHICLE_DATAGRAM=1232`.
+   - **Proven** on the testbed's cables ([numbers](#measured-on-cables)). Not proven with a
+     real 0.51 node: the test for older peers uses a node that has announced nothing.
    - **Proof:** the testbed's update runs at 0.5 % loss with the kernel's default
      settings. A 0.51 node still takes every event. The limits hold against a peer that
      opens groups and never ends them.
