@@ -1,0 +1,24 @@
+net/crates/net/sdk/src/org/call.rs
+  s_fc24630b08c695::t_2a15eac62928da 2185-2195
+net/crates/net/sdk/src/org/tests_call.rs
+  s_fc24630b08c695::t_2a15eac62928da 169,173-203
+  s_fc24630b08c695::t_dfbb623a2e41d2 204-205
+net/crates/net/src/adapter/net/mesh_rpc.rs
+  s_fc24630b08c695::t_2a15eac62928da 285-287
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c4f3fa80a1a280afeb7ff10a3ec75a0fc2e489a5",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}

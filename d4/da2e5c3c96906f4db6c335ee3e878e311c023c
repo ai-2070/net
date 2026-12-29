@@ -1,0 +1,21 @@
+net/crates/net/sdk/examples/vehicle/fleet.rs
+  s_fc24630b08c695::t_399a409a11fb75 244,248
+net/crates/net/sdk/examples/vehicle/faults.rs
+  s_fc24630b08c695::t_399a409a11fb75 252,419
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d4da2e5c3c96906f4db6c335ee3e878e311c023c",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
