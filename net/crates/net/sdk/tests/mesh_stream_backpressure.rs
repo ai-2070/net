@@ -58,6 +58,10 @@ async fn test_sdk_surfaces_backpressure_variant() {
     a.start().expect("mesh start");
     b.start().expect("mesh start");
 
+    let to_b = a.datagram_size_towards(nid_b).expect("a session over UDP");
+    assert!(to_b >= 1_232, "every path takes that: {to_b}");
+    assert_eq!(a.datagram_size_towards(nid_a), None, "no session");
+
     let a = Arc::new(a);
     // v2 wire-bytes accounting: each packet on the wire costs
     // 64 B Net header + 16 B AEAD tag + 6 B payload (2 B `{}` + 4 B

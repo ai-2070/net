@@ -1257,6 +1257,13 @@ impl Mesh {
         self.node.peer_session_heard_within(peer_node_id, window)
     }
 
+    /// The largest UDP datagram that this node fills for `peer_node_id` at
+    /// present ([`MeshBuilder::find_datagram_size`]). `None` when there is no
+    /// session with it, or one that does not go over UDP.
+    pub fn datagram_size_towards(&self, peer_node_id: u64) -> Option<usize> {
+        self.node.datagram_size_towards(peer_node_id)
+    }
+
     // ---- Sending ----
 
     /// Send a serializable event to a direct peer.
