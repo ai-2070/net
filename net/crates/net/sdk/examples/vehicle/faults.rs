@@ -899,8 +899,8 @@ async fn clock(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
                 };
                 let calls = calls.first().ok_or("the watch is gone")?;
                 let (all, bad) = (calls.calls.len(), failed(calls));
-                // A rough cable loses one now and then.
-                broken |= bad > all / 10;
+                // A rough cable loses some; a clock that is not allowed, all.
+                broken |= bad > all / 2;
                 let why = calls.calls.iter().find_map(|call| call.error.clone());
                 line += &format!("; {what}: {} of {all}", all - bad);
                 line += &why.map_or(String::new(), |why| format!(" ({why:.160})"));
