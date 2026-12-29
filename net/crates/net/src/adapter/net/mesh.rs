@@ -124,6 +124,13 @@ const TAIL_PROBE_TICK: Duration = Duration::from_millis(5);
 /// however many streams there are.
 const TAIL_PROBE_SHARE: u32 = 20;
 
+/// When to look for tail probes again after a look that took `scan`. Never
+/// later than [`RETRANSMIT_TICK`], which the timeouts depend on: a look that
+/// was preempted for 50 ms says nothing about the next.
+fn next_tail_probe_look(scan: Duration) -> Duration {
+    (scan.saturating_mul(TAIL_PROBE_SHARE)).clamp(TAIL_PROBE_TICK, RETRANSMIT_TICK)
+}
+
 /// How often calls are checked against their sessions
 /// ([`MeshNode::spawn_rpc_pending_loop`]), so the longest a call without a
 /// deadline outlives the session it was sent on.
@@ -41242,7 +41249,7 @@ impl MeshNode {
                 tick = if sends_now == sends {
                     RETRANSMIT_TICK
                 } else {
-                    TAIL_PROBE_TICK.max(began.elapsed() * TAIL_PROBE_SHARE)
+                    next_tail_probe_look(began.elapsed())
                 };
                 sends = sends_now;
                 resend(&sink, probes, &control_stats.tail_probe_packets_sent).await;
@@ -83733,6 +83740,27 @@ mod routed_batch_tests {
         assert!(
             routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod tail_probe_tick_tests {
+    use super::{next_tail_probe_look, RETRANSMIT_TICK, TAIL_PROBE_TICK};
+    use std::time::Duration;
+
+    /// RED without the upper limit: a look that took 50 ms put the next, and
+    /// every retransmit timeout with it, off by a second.
+    #[test]
+    fn a_slow_look_does_not_put_off_the_retransmits() {
+        let us = Duration::from_micros;
+        for (took, next) in [
+            (us(10), TAIL_PROBE_TICK),
+            (us(500), Duration::from_millis(10)),
+            (us(50_000), RETRANSMIT_TICK),
+            (Duration::MAX, RETRANSMIT_TICK),
+        ] {
+            assert_eq!(next_tail_probe_look(took), next, "after {took:?}");
+        }
     }
 }
 
