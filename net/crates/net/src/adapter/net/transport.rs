@@ -513,6 +513,9 @@ pub struct PeerSink {
     /// `MeshNodeConfig::rtc`, so compiling the feature changes nothing.
     #[cfg(feature = "webrtc")]
     rtc: Option<Arc<super::rtc::RtcTransport>>,
+    /// How large the packets that go out here may be. `None`: as large as the
+    /// protocol allows.
+    packer: Option<Arc<super::mesh::Packer>>,
 }
 
 impl PeerSink {
@@ -524,7 +527,21 @@ impl PeerSink {
             relay_tunnels: Arc::new(RelayTunnels::default()),
             #[cfg(feature = "webrtc")]
             rtc: None,
+            packer: None,
         }
+    }
+
+    /// Pack what goes out here by the rules of `packer`.
+    #[must_use]
+    pub(super) fn with_packer(mut self, packer: Arc<super::mesh::Packer>) -> Self {
+        self.packer = Some(packer);
+        self
+    }
+
+    /// The rules for what goes out here, if there are any.
+    #[inline]
+    pub(super) fn packer(&self) -> Option<&super::mesh::Packer> {
+        self.packer.as_deref()
     }
 
     /// Attach the RTC admission side (Stage 3).

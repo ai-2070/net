@@ -401,7 +401,7 @@ impl Control {
             (SUBPROTOCOL_STREAM_NACK, &self.nack),
             (SUBPROTOCOL_STREAM_RESET, &self.reset),
         ] {
-            for range in pack_control_events(events) {
+            for range in pack_control_events(events, super::protocol::MAX_PAYLOAD_SIZE) {
                 packets.push(session.thread_local_pool().get().build_subprotocol(
                     CONTROL_STREAM_ID,
                     session.next_control_tx_seq(),

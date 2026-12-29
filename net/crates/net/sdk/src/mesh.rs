@@ -607,11 +607,11 @@ impl MeshBuilder {
         self
     }
 
-    /// The largest UDP datagram to fill with small events and with the data of
-    /// blob transfers. Set it to 1,472 on Ethernet with IPv4, or to 1,232 where the
+    /// The largest UDP datagram to send. Set it to 1,472 on Ethernet with IPv4, or to 1,232 where the
     /// path is not known, if the network loses packets: a larger datagram is cut
-    /// up by IP, and one lost piece loses all of it. The default is about 8 KB,
-    /// and the receiver needs no support for less. See
+    /// up by IP, and one lost piece loses all of it. The default is about 8 KB.
+    /// Events that do not fit are cut for peers that put them together; one from
+    /// before 0.52 gets them in a larger datagram. See
     /// `MeshNodeConfig::max_datagram_bytes`.
     pub fn max_datagram_bytes(mut self, bytes: usize) -> Self {
         self.max_datagram_bytes = Some(bytes);

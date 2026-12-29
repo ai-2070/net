@@ -2,7 +2,8 @@
 
 ## Status
 
-**In progress** (2026-12-29, revision 2), on `LZL0/path-sized-packets`. Phase 1 is built.
+**In progress** (2026-12-29, revision 3), on `LZL0/path-sized-packets`. Phases 1 and 2
+are built, and off by default. Neither is measured on cables yet.
 
 ## The gap
 
@@ -49,7 +50,7 @@ already work like this: they are at most 1,232 bytes.
    Over UDP nothing does. A receiver that can says so with a tag.
 4. **To a peer without the tag** an event goes as it does today, in one large packet.
 
-### Limits that have to change
+### Limits that had to change
 
 - A group has at most 8 pieces, because a piece was 8 KB. An event of 8,104 bytes needs
   7 pieces at 1,232.
@@ -58,6 +59,24 @@ already work like this: they are at most 1,232 bytes.
   window.
 - Reassembly is done only for `PeerAddr::Rtc`, to keep a lookup off the UDP path. A test
   of `frag_flags`, which is in the header already, costs less than that.
+
+### What phase 2 does about them
+
+Over UDP, `net_wire::pieces` puts events together, and not `rtc/fragment.rs`:
+
+- **A reliable stream has one event open at most.** Its packets are taken in order, so
+  the next piece is always the next one. It needs no table and no limit of its own,
+  and nothing is dropped for age: the pieces have been acknowledged.
+- **Everything else shares 1 MiB for each session**, and the oldest event goes first. A piece
+  counts as 1,024 bytes at least, so tiny ones are not free.
+- **A piece has 1,024 bytes at least**, except the last. So an event of 8,104 bytes has
+  eight at most, whatever the sender does.
+- **`fragment_id` is the low half of the first piece's sequence.** With the piece's own
+  sequence that gives all of it. A counter of 16 bits comes round again in seconds on
+  a fast stream, and could join two events.
+- **A stream's credit has room for one event in pieces**, some 600 bytes more than a full
+  packet. A stream that was closed and opened again could otherwise wait for good. A
+  stream with a smaller window than that sends its events whole.
 
 ### What it costs
 
@@ -109,6 +128,15 @@ nodes.
      node takes them. [What it costs](#measured-in-phase-1) is measured on loopback, and
      not yet on cables.
 2. **Large events over UDP.** Points 3 and 4 with the new limits.
+   - **Built**, for peers that announce `net.event_pieces@1`: stream sends, publications,
+     nRPC, batches and control messages, directly and across a relay. The limit is still
+     `max_datagram_bytes`. `tests/event_pieces.rs` sends all of them over a wire that
+     loses datagrams and measures the largest. All unit tests and 16 integration suites
+     also pass with 1,232 bytes as the default.
+   - **Not cut:** sensing frames, of up to 4 KB. Each goes through a queue that keeps
+     them in order and settles one packet at a time.
+   - **Still to prove:** the first point below, which needs the testbed's cables. Run it with
+     `VEHICLE_DATAGRAM=1232`.
    - **Proof:** the testbed's update runs at 0.5 % loss with the kernel's default
      settings. A 0.51 node still takes every event. The limits hold against a peer that
      opens groups and never ends them.

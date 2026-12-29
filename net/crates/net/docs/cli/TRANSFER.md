@@ -268,7 +268,7 @@ sysctl -w net.ipv4.ipfrag_time=1 net.ipv4.ipfrag_high_thresh=67108864
 ```
 
 A program that uses the SDK can avoid it instead: `MeshBuilder::max_datagram_bytes(1472)`
-on the node that sends keeps a transfer's datagrams whole on Ethernet. It costs about
+on the node that sends keeps its datagrams whole on Ethernet. It costs about
 twice the processor time per byte. The CLI has no option for it yet.
 
 ### Memory use

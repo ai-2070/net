@@ -66,6 +66,7 @@ pub mod noise_resolver;
 pub mod parsed_packet;
 pub mod path;
 pub mod peer_addr;
+pub mod pieces;
 pub mod pool;
 pub mod protocol;
 pub mod reliability;

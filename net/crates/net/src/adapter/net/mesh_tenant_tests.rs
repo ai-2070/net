@@ -141,6 +141,7 @@ async fn attaching_replays_only_the_tenants_own_announcements() {
 
     MeshNode::replay_relay_announcements_once(
         0xB2,
+        ctx.local_node_id,
         &ctx.relay_announcements,
         &ctx.capability_parts,
         &ctx.peers,
@@ -150,6 +151,7 @@ async fn attaching_replays_only_the_tenants_own_announcements() {
     .await;
     MeshNode::replay_relay_announcements_once(
         0x0E,
+        ctx.local_node_id,
         &ctx.relay_announcements,
         &ctx.capability_parts,
         &ctx.peers,
@@ -300,6 +302,7 @@ async fn a_provisional_session_sees_no_tenants_announcements() {
     hold(&ctx, 0x0F, None);
     MeshNode::replay_relay_announcements_once(
         0xC1,
+        ctx.local_node_id,
         &ctx.relay_announcements,
         &ctx.capability_parts,
         &ctx.peers,
@@ -332,6 +335,7 @@ async fn a_departed_origins_announcement_stays_in_its_tenant() {
     install(&ctx, 0xB2, b_addr, Some(GAME_B));
     MeshNode::replay_relay_announcements_once(
         0xB2,
+        ctx.local_node_id,
         &ctx.relay_announcements,
         &ctx.capability_parts,
         &ctx.peers,
@@ -371,6 +375,7 @@ async fn the_second_replay_pass_leaves_out_what_parts_cover() {
         for (full, expected) in [(true, 2), (false, second)] {
             MeshNode::replay_relay_announcements_once(
                 peer,
+                ctx.local_node_id,
                 &ctx.relay_announcements,
                 &ctx.capability_parts,
                 &ctx.peers,
