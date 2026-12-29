@@ -1,11 +1,12 @@
 //! What small datagrams cost: a blob transfer, and a reliable stream of small
-//! events, between two nodes on loopback, with datagrams of at most so many
-//! bytes.
+//! events or of large ones that have to be cut, between two nodes on loopback,
+//! with datagrams of at most so many bytes.
 //!
 //! ```text
 //! cargo build --release --features net,dataforts --example packet_size
 //! /usr/bin/time -l target/release/examples/packet_size blob 1232 1024
 //! /usr/bin/time -l target/release/examples/packet_size events 8210 256
+//! /usr/bin/time -l target/release/examples/packet_size large 1232 512
 //! ```
 //!
 //! The last argument is how many MiB go over. The processor time is for both nodes.
@@ -14,14 +15,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use net::adapter::net::behavior::capability::{CapabilityFilter, CapabilitySet};
 use net::adapter::net::dataforts::blob::{BlobAdapter, BlobRef, MeshBlobAdapter};
 use net::adapter::net::redex::Redex;
 use net::adapter::net::{
     EntityKeypair, MeshNode, MeshNodeConfig, Reliability, SocketBufferConfig, StreamConfig,
+    EVENT_PIECES_CAPABILITY_TAG,
 };
 
 const CHUNK: usize = 4 << 20;
-const EVENT: usize = 200;
+const SMALL: usize = 200;
+const LARGE: usize = 8_000;
 const STREAM: u64 = 0x4000_0000_0000_0001;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -43,7 +47,7 @@ async fn node(datagram: usize) -> Result<Arc<MeshNode>, Error> {
 async fn main() -> Result<(), Error> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [what, datagram, mib] = &args[..] else {
-        return Err("packet_size blob|events <datagram bytes> <MiB>".into());
+        return Err("packet_size blob|events|large <datagram bytes> <MiB>".into());
     };
     let total = mib.parse::<usize>()? << 20;
     let (a, b) = (
@@ -57,6 +61,12 @@ async fn main() -> Result<(), Error> {
     accept.await??;
     a.start();
     b.start();
+    // Events are cut for a peer that has said that it puts them together.
+    let cuts = CapabilityFilter::new().require_tag(EVENT_PIECES_CAPABILITY_TAG);
+    b.announce_capabilities(CapabilitySet::new()).await?;
+    while !a.find_nodes_by_filter(&cuts).contains(&b_id) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 
     let start = match what.as_str() {
         "blob" => {
@@ -73,14 +83,16 @@ async fn main() -> Result<(), Error> {
             }
             start
         }
-        "events" => {
+        "events" | "large" => {
+            let size = if what == "large" { LARGE } else { SMALL };
             let inbox = b
                 .open_stream_inbox(STREAM, 1 << 20)
                 .ok_or("the stream is in use")?;
             let config = StreamConfig::new().with_reliability(Reliability::Reliable);
             let stream = a.open_stream(b_id, STREAM, config)?;
-            let events = vec![Bytes::from(vec![5; EVENT]); 32];
-            let calls = total / (EVENT * events.len());
+            let events = vec![Bytes::from(vec![5; size]); 6_400_usize.div_ceil(size)];
+            let calls = total / (size * events.len());
+            let mut left = calls * events.len();
             let start = Instant::now();
             let sender = tokio::spawn(async move {
                 for _ in 0..calls {
@@ -88,7 +100,6 @@ async fn main() -> Result<(), Error> {
                 }
                 Ok::<_, Error>(a)
             });
-            let mut left = calls * 32;
             while left > 0 {
                 match inbox.try_recv() {
                     Some(_) => left -= 1,

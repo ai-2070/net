@@ -104,6 +104,30 @@ nodes.
 - **Loopback has to keep large packets**, and a size cannot be small by default before
   phase 3 can tell loopback from a cable.
 
+### Measured in phase 2
+
+The same way, with events of 8,000 bytes, which are cut below 8,210:
+
+| Datagrams up to | Events of 8,000 bytes | |
+|---|---|---|
+| 1,232 bytes | 214 MB/s | 10.5 s per GB |
+| 1,472 bytes | 260 MB/s | 8.6 s per GB |
+| 8,210 bytes | 678 MB/s | 2.9 s per GB |
+
+And the G90 on loopback, against `master`, three runs that took turns:
+
+| | `master` | This branch | With 1,232 bytes |
+|---|---|---|---|
+| Public call, typical | 40 µs | 38 µs | 38 µs |
+| Protected call, typical | 115 µs | 113 µs | 113 µs |
+| Cameras and an update of 117 MB/s | all whole, 117 MB/s | the same | the same |
+| An update with no limit | 858–962 MB/s | 914–1,032 MB/s | 157–170 MB/s |
+
+- **Calls cost the same**, as most fit one small datagram anyway.
+- **Bulk data costs three to four times the processor time**, again for the system calls.
+  A gigabit link is still filled. A faster one is not, and needs `UDP_SEGMENT` or a
+  larger size that the path is known to take.
+
 ## Alternatives considered
 
 - **Tell people to change the kernel's settings.** `TRANSFER.md` does. It needs root on
