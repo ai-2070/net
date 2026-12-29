@@ -1,0 +1,19 @@
+net/crates/net/src/adapter/net/mesh.rs
+  s_9ce09313ba5086::t_f2547712a0fd85 45167-45171,45173-45182,45187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c48520a22536c61b6ed3df76ead257177c1dc264",
+  "prompts": {},
+  "sessions": {
+    "s_9ce09313ba5086": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f9f65f9b-dff2-4b20-b545-773ed4ed809d",
+        "model": "unknown"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
