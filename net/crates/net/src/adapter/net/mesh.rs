@@ -8430,17 +8430,10 @@ async fn flood_event_pingwave_rounds(
             .to_bytes();
         // Snapshot before awaiting — same shard-guard discipline as
         // the heartbeat loop's send pass.
-        let targets: Vec<PeerAddr> = peers
-            .iter()
-            .filter_map(|e| {
-                let addr = e.value().addr();
-                if filter.contains(&addr) {
-                    None
-                } else {
-                    Some(addr)
-                }
-            })
-            .collect();
+        // One for each address: that of a peer behind a relay is the relay's.
+        let mut targets: std::collections::HashSet<_> =
+            peers.iter().map(|e| e.value().addr()).collect();
+        targets.retain(|addr| !filter.contains(addr));
         for addr in targets {
             // Raw UDP, unencrypted — same as the heartbeat tick's
             // pingwave emission; topology is public.
@@ -14302,8 +14295,18 @@ enum RtcUpstream {
 
 struct PeerRecipient {
     node_id: u64,
-    addr: PeerAddr,
+    route: WireRoute,
     session: Arc<NetSession>,
+}
+
+impl PeerRecipient {
+    fn of(peer: &PeerInfo, local_node_id: u64) -> Self {
+        Self {
+            node_id: peer.node_id,
+            route: peer.wire_route(local_node_id),
+            session: peer.session.clone(),
+        }
+    }
 }
 
 /// Whether `peer` is down, as far as the failure detector knows. Such a peer
@@ -14315,7 +14318,12 @@ fn has_failed(detector: &FailureDetector, peer: u64) -> bool {
     detector.status(peer) == NodeStatus::Failed
 }
 
-/// Snapshot every live peer as an OWNED [`PeerRecipient`] list.
+/// Snapshot every live peer that is reached without a relay, as an OWNED
+/// [`PeerRecipient`] list.
+///
+/// What this node passes on for others goes from link to link. A peer behind a
+/// relay gets it from that relay, which is a peer of this node too; one more copy
+/// for each peer behind it would go over the same link.
 ///
 /// THE forwarding primitive: one place iterates the peer map, the iteration
 /// completes before anything awaits, and every fan-out sends from the owned
@@ -14332,16 +14340,14 @@ fn snapshot_peers(
     peers: &DashMap<u64, PeerInfo>,
     exclude: Option<u64>,
     detector: Option<&FailureDetector>,
+    local_node_id: u64,
 ) -> Vec<PeerRecipient> {
     peers
         .iter()
         .filter(|entry| exclude != Some(entry.value().node_id))
+        .filter(|entry| !entry.value().transport.needs_routing_header())
         .filter(|entry| detector.is_none_or(|d| !has_failed(d, entry.value().node_id)))
-        .map(|entry| PeerRecipient {
-            node_id: entry.value().node_id,
-            addr: entry.value().addr(),
-            session: entry.value().session.clone(),
-        })
+        .map(|entry| PeerRecipient::of(entry.value(), local_node_id))
         .collect()
 }
 
@@ -14416,7 +14422,8 @@ async fn send_subprotocol_event(
         PacketFlags::NONE,
         subprotocol_id,
     );
-    let sent = send_datagram(sink, &packet, peer.addr).await.is_ok();
+    let framed = peer.route.frame(&packet);
+    let sent = send_datagram(sink, &framed, peer.route.addr).await.is_ok();
     if sent {
         debit.commit();
     }
@@ -36392,8 +36399,8 @@ impl MeshNode {
             .retain(|_, (_, read_at)| now.duration_since(*read_at) < PINGWAVE_BATCH_TAKES_TTL);
         let mut chosen: Vec<&[u8; EnhancedPingwave::SIZE]> = Vec::with_capacity(pending.len());
         let mut datagram = Vec::with_capacity(4 + PINGWAVE_BATCH_MAX * EnhancedPingwave::SIZE);
-        for peer in snapshot_peers(&ctx.peers, None, None) {
-            let addr = peer.addr;
+        for peer in snapshot_peers(&ctx.peers, None, None, ctx.local_node_id) {
+            let addr = peer.route.addr;
             chosen.clear();
             chosen.extend(
                 pending
@@ -36514,11 +36521,7 @@ impl MeshNode {
                 let mut recipients = HashMap::new();
                 for entry in ctx.peers.iter().filter(|p| Self::is_direct_link(p, &ctx)) {
                     peers.push((entry.node_id, entry.session.session_id()));
-                    let recipient = PeerRecipient {
-                        node_id: entry.node_id,
-                        addr: entry.addr(),
-                        session: entry.session.clone(),
-                    };
+                    let recipient = PeerRecipient::of(&entry, ctx.local_node_id);
                     recipients.insert(entry.node_id, recipient);
                 }
                 let (message, to) = teller.round(links, &peers, std::time::Instant::now());
@@ -38122,6 +38125,7 @@ impl MeshNode {
             routing_registry: ctx.routing_registry.clone(),
             peer_entity_ids: ctx.peer_entity_ids.clone(),
         };
+        let me = ctx.local_node_id;
         let (relay, replay_parts, replay_peers, replay_sink) = (
             ctx.relay_announcements.clone(),
             ctx.capability_parts.clone(),
@@ -38135,30 +38139,24 @@ impl MeshNode {
         // that keeps the session non-quiescent, which the RTC install fence
         // then refuses for good (natsim `rtc_anchor_direct`, since S6).
         let replay = hop_count == 0;
-        // Only across a BLIND relay (not a mesh member, so nothing floods
-        // between the two ends); a mesh relay floods both announcements.
-        // And to a peer that attached to THIS node (`hop_count == 0`, the
-        // same peers that get the replay): no mesh hop sits between us to
-        // flood it, so without the push such a peer — a restarted node that
-        // redialed us — learned our capabilities only from our next
-        // keep-alive (RECONNECTION_LATENCY_PLAN slice 2). The push waits
-        // out the settle, as the replay does, because it could otherwise
-        // overtake the initiator's install of its end.
+        // This node's own announcement goes to every new peer. One behind a
+        // mesh relay has what is flooded from now on, and the relay's replay of
+        // the public parts, but no relay keeps a private announcement: without
+        // the push, a member that restarts there never learned of the private
+        // services that were announced before.
+        //
+        // Slice 4: the push is owed until the peer's first authenticated packet
+        // proves that its end is installed, because it could overtake that; the
+        // settle is only the fallback. Across a BLIND relay (not a mesh member)
+        // it always waits out the settle.
         let blind = matches!(source, PeerAddr::Relayed { .. });
-        // Slice 4: to a peer that attached to us, the push is owed until its
-        // first authenticated packet proves its end installed; the settle
-        // below is only the fallback.
-        let owed_push = hop_count == 0 && !blind;
+        let owed_push = !blind;
         if owed_push {
             ctx.first_inbound_push
                 .register(peer_node_id, registered_session_id);
         }
         let graph = ctx.proximity_graph.clone();
-        let this = if blind || owed_push {
-            ctx.self_weak.get().cloned()
-        } else {
-            None
-        };
+        let this = ctx.self_weak.get().cloned();
         ctx.short_tasks.spawn(async move {
             match sink.send(&payload, next_hop).await {
                 Ok(_) => {
@@ -38191,6 +38189,7 @@ impl MeshNode {
                             replay_parts,
                             replay_peers,
                             replay_sink,
+                            me,
                         )
                         .await;
                     }
@@ -38661,30 +38660,13 @@ impl MeshNode {
                     let dest_session = ctx
                         .peers
                         .get(&from_node)
-                        .map(|e| (e.value().addr(), e.value().session.clone()));
-                    if let Some((dest_addr, dest_sess)) = dest_session {
-                        if !ctx.partition_filter.contains(&dest_addr) {
+                        .map(|e| PeerRecipient::of(e.value(), ctx.local_node_id));
+                    if let Some(dest) = dest_session {
+                        if !ctx.partition_filter.contains(&dest.route.addr) {
                             let sink = ctx.sink.clone();
                             tokio::spawn(async move {
-                                let pool = dest_sess.thread_local_pool();
-                                let mut builder = pool.get();
-                                let events = vec![reply];
-                                let debit = outbound_subprotocol_tx_seq(
-                                    &dest_sess,
-                                    SUBPROTOCOL_MIGRATION as u64,
-                                    SUBPROTOCOL_MIGRATION,
-                                    &events,
-                                );
-                                let packet = builder.build_subprotocol(
-                                    SUBPROTOCOL_MIGRATION as u64,
-                                    debit.seq(),
-                                    &events,
-                                    PacketFlags::NONE,
-                                    SUBPROTOCOL_MIGRATION,
-                                );
-                                if sink.send(&packet, dest_addr).await.is_ok() {
-                                    debit.commit();
-                                }
+                                send_subprotocol_event(&sink, &dest, SUBPROTOCOL_MIGRATION, reply)
+                                    .await;
                             });
                         }
                     }
@@ -52331,10 +52313,11 @@ impl MeshNode {
             // Snapshot FIRST (HOLD-2 item 2): this path used the borrowed
             // session AFTER awaiting, so the shard stayed wedged for the whole
             // fan-out rather than for one send.
-            let mut recipients = snapshot_peers(&peers, Some(from_node), Some(&failure_detector));
+            let mut recipients =
+                snapshot_peers(&peers, Some(from_node), Some(&failure_detector), me);
             spare_direct_links(&mut recipients, &graph, origin, me, &failure_detector);
             for peer in recipients {
-                if partition_filter.contains(&peer.addr) {
+                if partition_filter.contains(&peer.route.addr) {
                     continue;
                 }
                 let session = &peer.session;
@@ -52355,7 +52338,7 @@ impl MeshNode {
                     PacketFlags::NONE,
                     SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
                 );
-                if send_datagram(&sink, &packet, peer.addr).await.is_ok() {
+                if send_datagram(&sink, &packet, peer.route.addr).await.is_ok() {
                     debit.commit();
                 }
                 drop(builder);
@@ -52440,6 +52423,8 @@ impl MeshNode {
             let mut recipients: Vec<PeerRecipient> = peers
                 .iter()
                 .filter(|entry| entry.value().node_id != sender_node_id)
+                // As in `snapshot_peers`.
+                .filter(|entry| !entry.value().transport.needs_routing_header())
                 .filter(|entry| !has_failed(&failure_detector, entry.value().node_id))
                 .filter(|entry| {
                     // Not to another tenant's session, and not to one
@@ -52455,15 +52440,11 @@ impl MeshNode {
                     }
                     meets
                 })
-                .map(|entry| PeerRecipient {
-                    node_id: entry.value().node_id,
-                    addr: entry.value().addr(),
-                    session: entry.value().session.clone(),
-                })
+                .map(|entry| PeerRecipient::of(entry.value(), me))
                 .collect();
             #[cfg(not(feature = "webrtc"))]
             let mut recipients =
-                snapshot_peers(&peers, Some(sender_node_id), Some(&failure_detector));
+                snapshot_peers(&peers, Some(sender_node_id), Some(&failure_detector), me);
             spare_direct_links(
                 &mut recipients,
                 &graph,
@@ -52472,10 +52453,10 @@ impl MeshNode {
                 &failure_detector,
             );
             for peer in recipients {
-                if Some(peer.addr) == next_hop_addr {
+                if Some(peer.route.addr) == next_hop_addr {
                     continue; // split horizon: that's our path to the origin
                 }
-                if partition_filter.contains(&peer.addr) {
+                if partition_filter.contains(&peer.route.addr) {
                     continue;
                 }
 
@@ -52512,17 +52493,23 @@ impl MeshNode {
         parts: Arc<capability_parts::CapabilityParts>,
         peers: Arc<DashMap<u64, PeerInfo>>,
         sink: PeerSink,
+        me: u64,
     ) {
         // The peer installs the session only once it has processed the
         // handshake reply; frames that overtake that are dropped. Replay
         // after a short settle, and once more later — the receiver dedups
         // on (origin, version), so the second pass costs it nothing.
         parts.owe_beacons(peer);
+        // A peer behind a relay has them from the relay, as in `snapshot_peers`.
+        let relayed = |p: &PeerInfo| p.transport.needs_routing_header();
+        if peers.get(&peer).is_none_or(|p| relayed(&p)) {
+            return;
+        }
         for (pass, settle) in REPLAY_SETTLE.into_iter().enumerate() {
             tokio::time::sleep(settle).await;
             let first = pass == 0;
             Self::replay_relay_announcements_once(peer, &relay, &parts, &peers, &sink, first).await;
-            Self::replay_capability_parts(peer, &parts, &peers, &sink, first).await;
+            Self::replay_capability_parts(peer, me, &parts, &peers, &sink, first).await;
         }
     }
 
@@ -52573,14 +52560,11 @@ impl MeshNode {
         if held.is_empty() {
             return;
         }
-        let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient {
-            node_id: p.node_id,
-            addr: p.addr(),
-            session: p.session.clone(),
-        }) else {
+        let recipient = |p: &PeerInfo| (p.addr(), p.session.clone());
+        let Some((addr, session)) = peers.get(&peer).map(|p| recipient(&p)) else {
             return;
         };
-        let session = &recipient.session;
+        let session = &session;
         let stream_id = SUBPROTOCOL_CAPABILITY_ANN as u64;
         let mut pacer = capability_parts::Pacer::new();
         for payload in held {
@@ -52606,7 +52590,7 @@ impl MeshNode {
                 PacketFlags::NONE,
                 SUBPROTOCOL_CAPABILITY_ANN,
             );
-            if send_datagram(sink, &packet, recipient.addr).await.is_ok() {
+            if send_datagram(sink, &packet, addr).await.is_ok() {
                 debit.commit();
             }
             drop(builder);
@@ -60520,6 +60504,7 @@ impl MeshNode {
             parts,
             peers,
             sink,
+            self.node_id,
         ));
     }
 
@@ -62106,23 +62091,17 @@ impl MeshNode {
                 },
             );
         }
-        // A peer behind a BLIND relay learns this node's own announcement
-        // (its direct hint included) now rather than at the next
-        // re-announce: the relay is not a mesh member, so nothing floods
-        // between the two ends. A mesh relay floods it already, and pushing
-        // there too was found to stall the RTC upgrade dialog
-        // (`rtc_classifier::an_ice_pair_schedules_the_upgrade_attempt`).
+        // The far end gets this node's own announcement now, not at the next
+        // re-announce, as `connect` sends it. Behind a mesh relay too: nobody
+        // keeps the private part of it for the far end, and gives it what was
+        // announced before this session.
+        //
+        // No settle is needed on this side: the responder installed its end
+        // before it sent the msg2 we just read. Across a BLIND relay the push
+        // still waits one out.
         if matches!(via, PeerAddr::Relayed { .. }) {
             self.spawn_routed_announcement_push(dest_node_id);
-        } else if hops == 0 {
-            // A single-hop routed handshake (the relay IS the destination:
-            // a remote attach, or a restarted node redialing its
-            // neighbour) is an adjacency, and no mesh hop floods our
-            // announcement to the far end: push it, as `connect` does.
-            // No settle is needed on this side: the responder installed
-            // its end before it sent the msg2 we just read. Without this
-            // the far end learned a restarted node's capabilities only
-            // from its next keep-alive (RECONNECTION_LATENCY_PLAN slice 2).
+        } else {
             self.push_local_announcement(dest_node_id).await;
         }
 

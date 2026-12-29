@@ -42,10 +42,12 @@ use net::adapter::net::behavior::org_scoped_ann::{
 };
 use net::adapter::net::behavior::org_scoped_parts::seal_org_repair;
 use net::adapter::net::behavior::org_scoped_relay::ScopedCapabilityRelayFrame;
+use net::adapter::net::behavior::sensing::Incarnation;
 use net::adapter::net::cortex::{
     RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload, RpcStatus,
 };
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, SocketBufferConfig};
+use net::adapter::Adapter;
 use net_wire::cap_part::{
     encode_records_part, EntryKind, EntryRecord, PartHeader, PartRange, RepairMessage, RevisionId,
     Want, SCOPE_ORG_OWNER, SCOPE_PUBLIC,
@@ -660,6 +662,121 @@ async fn a_lost_change_is_noticed_without_another_one() {
         );
         println!("after {:?}", since.elapsed());
         drop(more);
+    }
+}
+
+/// Two members that reach each other only through R, which is in no
+/// organization. `p` is the last to connect, as a node that restarts is.
+async fn connect_through(r: &Arc<MeshNode>, c: &Arc<MeshNode>, p: &Arc<MeshNode>) {
+    for (from, to) in [(c, r), (p, r), (p, c)] {
+        from.connect_via(r.local_addr(), to.public_key(), to.node_id())
+            .await
+            .expect("a session");
+    }
+}
+
+/// As [`a_lost_change_is_noticed_without_another_one`], with a relay between
+/// the two: what is lost is asked for, and sent again, through it.
+///
+/// RED against repairs that go to the relay's address without naming the peer.
+#[tokio::test]
+async fn a_change_lost_behind_a_relay_is_repaired_through_it() {
+    let org = Org::new(0xB8, "behind");
+    let (r, p, c) = (node(0xE5).await, node(0xE6).await, node(0xE7).await);
+    org.adopt(&p, "p");
+    org.adopt(&c, "c");
+    for node in [&r, &p, &c] {
+        node.start();
+    }
+    connect_through(&r, &c, &p).await;
+    let _first = serve_owner_set(&p, 3);
+    let (of, at) = (&p, &c);
+    let holds = |n| move || at.org_capability_entry_count(of.node_id()) == n;
+    assert!(wait_until(Duration::from_secs(10), holds(3)).await);
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+
+    c.set_capability_part_loss_for_test(1_000_000);
+    let _more = p
+        .serve_rpc_owner_scoped("one-more", Arc::new(TrivialHandler), Arc::new(|_| true))
+        .expect("owner-scoped serve");
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(c.capability_part_losses_for_test() > 0);
+    c.set_capability_part_loss_for_test(0);
+    assert!(wait_until(Duration::from_secs(5), holds(4)).await);
+}
+
+/// A member behind a relay restarts, with other services than before. The one
+/// on the other side has them within a second or so, and none of the old.
+#[tokio::test]
+async fn a_member_that_restarts_behind_a_relay_is_found_again() {
+    let org = Org::new(0xB9, "restart");
+    let (r, c) = (node(0xE8).await, node(0xE9).await);
+    org.adopt(&c, "c");
+    r.start();
+    c.start();
+    let boot = |n: u64| async move {
+        let config = test_config().with_sensing_incarnation(Incarnation::new(n));
+        let keys = EntityKeypair::from_bytes([0xEA; 32]);
+        Arc::new(MeshNode::new(keys, config).await.expect("MeshNode::new"))
+    };
+    for (n, services) in [(1, 3), (2, 5), (3, 4)] {
+        let p = boot(n).await;
+        org.adopt(&p, &format!("p{n}"));
+        p.start();
+        connect_through(&r, &c, &p).await;
+        let _serves = serve_owner_set(&p, services);
+        p.announce_capabilities(CapabilitySet::new())
+            .await
+            .expect("announced");
+        let since = Instant::now();
+        let holds = || c.org_capability_entry_count(p.node_id()) == services;
+        let found = wait_until(Duration::from_secs(5), || {
+            holds() && resolves(&c, &p, &service(services - 1))
+        });
+        assert!(
+            found.await,
+            "start {n}: holds {} of {services}, resolves {}",
+            c.org_capability_entry_count(p.node_id()),
+            resolves(&c, &p, &service(services - 1)),
+        );
+        println!("start {n}: found after {:?}", since.elapsed());
+        p.shutdown().await.expect("shutdown");
+    }
+}
+
+/// The other way round: the one that restarts has everything to learn, and
+/// those that stayed on have nothing new to say. It dials, or they do.
+///
+/// RED against leaving it to the relay, which keeps no private announcement.
+#[tokio::test]
+async fn a_member_that_restarts_behind_a_relay_finds_the_others_again() {
+    let org = Org::new(0xBA, "forgets");
+    let (r, p) = (node(0xEB).await, node(0xEC).await);
+    org.adopt(&p, "p");
+    r.start();
+    p.start();
+    let _serves = serve_owner_set(&p, 3);
+    p.connect_via(r.local_addr(), r.public_key(), r.node_id())
+        .await
+        .expect("a session");
+    for n in 1..9 {
+        let config = test_config().with_sensing_incarnation(Incarnation::new(n));
+        let keys = EntityKeypair::from_bytes([0xED; 32]);
+        let c = Arc::new(MeshNode::new(keys, config).await.expect("MeshNode::new"));
+        org.adopt(&c, &format!("c{n}"));
+        c.start();
+        c.connect_via(r.local_addr(), r.public_key(), r.node_id())
+            .await
+            .expect("a session");
+        let (from, to) = if n % 2 == 0 { (&p, &c) } else { (&c, &p) };
+        from.connect_via(r.local_addr(), to.public_key(), to.node_id())
+            .await
+            .expect("a session");
+        let since = Instant::now();
+        let found = wait_until(Duration::from_secs(1), || resolves(&c, &p, &service(2)));
+        assert!(found.await, "start {n}: {:?}", c.capability_part_stats());
+        println!("start {n}: found after {:?}", since.elapsed());
+        c.shutdown().await.expect("shutdown");
     }
 }
 

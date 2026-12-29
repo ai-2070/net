@@ -2720,11 +2720,11 @@ impl MeshNode {
         subprotocol_id: u16,
         events: Vec<Bytes>,
     ) {
-        let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
-            node_id: p.node_id,
-            addr: p.addr(),
-            session: p.session.clone(),
-        }) else {
+        let Some(recipient) = ctx
+            .peers
+            .get(&peer)
+            .map(|p| PeerRecipient::of(&p, ctx.local_node_id))
+        else {
             return;
         };
         let sink = ctx.sink.clone();
@@ -2740,6 +2740,7 @@ impl MeshNode {
     /// only one beacon per stream.
     pub(super) async fn replay_capability_parts(
         peer: u64,
+        me: u64,
         parts: &CapabilityParts,
         peers: &dashmap::DashMap<u64, super::PeerInfo>,
         sink: &super::PeerSink,
@@ -2761,11 +2762,7 @@ impl MeshNode {
         // The fetches for the cached parts that have expired go first:
         // their answers are passed on to `peer` as they arrive.
         for (source, want) in pulls {
-            let Some(recipient) = peers.get(&source).map(|p| PeerRecipient {
-                node_id: p.node_id,
-                addr: p.addr(),
-                session: p.session.clone(),
-            }) else {
+            let Some(recipient) = peers.get(&source).map(|p| PeerRecipient::of(&p, me)) else {
                 continue;
             };
             if let Ok(bytes) = RepairMessage::Want(want).encode() {
@@ -2781,11 +2778,7 @@ impl MeshNode {
         if events.is_empty() {
             return;
         }
-        let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient {
-            node_id: p.node_id,
-            addr: p.addr(),
-            session: p.session.clone(),
-        }) else {
+        let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient::of(&p, me)) else {
             return;
         };
         // Paced like this node's own parts: a relay holding many origins'
@@ -2804,11 +2797,9 @@ impl MeshNode {
     async fn send_due_beacons(ctx: &DispatchCtx) {
         let parts = &ctx.capability_parts;
         let recipient = |peer: u64| {
-            ctx.peers.get(&peer).map(|p| PeerRecipient {
-                node_id: p.node_id,
-                addr: p.addr(),
-                session: p.session.clone(),
-            })
+            ctx.peers
+                .get(&peer)
+                .map(|p| PeerRecipient::of(&p, ctx.local_node_id))
         };
         let due = parts.beacons.take_due();
         let beacon = (!due.is_empty()).then(|| parts.own().beacon()).flatten();
@@ -2900,11 +2891,11 @@ impl MeshNode {
             let Ok(bytes) = RepairMessage::Want(want).encode() else {
                 continue;
             };
-            let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
-                node_id: p.node_id,
-                addr: p.addr(),
-                session: p.session.clone(),
-            }) else {
+            let Some(recipient) = ctx
+                .peers
+                .get(&peer)
+                .map(|p| PeerRecipient::of(&p, ctx.local_node_id))
+            else {
                 continue;
             };
             send_subprotocol_event(

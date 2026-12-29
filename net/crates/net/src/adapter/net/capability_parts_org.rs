@@ -1949,11 +1949,11 @@ impl MeshNode {
             ) else {
                 continue;
             };
-            let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
-                node_id: p.node_id,
-                addr: p.addr(),
-                session: p.session.clone(),
-            }) else {
+            let Some(recipient) = ctx
+                .peers
+                .get(&peer)
+                .map(|p| PeerRecipient::of(&p, ctx.local_node_id))
+            else {
                 continue;
             };
             send_subprotocol_event(&ctx.sink, &recipient, SUBPROTOCOL_CAPABILITY_REPAIR, sealed)

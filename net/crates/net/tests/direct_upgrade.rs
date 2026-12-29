@@ -267,7 +267,8 @@ async fn busy_relay_session_defers_then_upgrades() {
 
     // Drop the stream → quiescent → the upgrade proceeds.
     session.close_stream(0xABCD);
-    assert!(!session.has_open_streams(), "stream removed");
+    // Those that carry announcements stay, and do not count.
+    assert!(session.try_stream(0xABCD).is_none(), "stream removed");
     a.attempt_direct_upgrade_for_test(b_id).await;
     assert_eq!(
         a.peer_addr(b_id),
