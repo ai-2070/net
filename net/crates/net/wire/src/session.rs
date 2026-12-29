@@ -2161,7 +2161,7 @@ pub struct TxTicket {
     cleared: u32,
     /// The event, when these positions are one fragment group — what lets a
     /// drop complete the group instead of breaking it.
-    group: Option<Group>,
+    group: Option<Box<Group>>,
     /// The bytes were debited without admission ([`CreditMode::Unconditional`]),
     /// so an unsent position gives them back as a control debit.
     unconditional: bool,
@@ -2219,12 +2219,12 @@ impl TxTicket {
         fragment_id: u16,
         header: Option<crate::reliability::HeaderStamp>,
     ) {
-        self.group = Some(Group {
+        self.group = Some(Box::new(Group {
             event,
             piece_size,
             fragment_id,
             header,
-        });
+        }));
     }
 
     fn flags_at(&self, seq: u64) -> PacketFlags {

@@ -259,8 +259,8 @@ pub use mesh::{
     SensingReadinessOverlay, SensingRegistrationError, SessionPath, StartRefused,
     StreamInboundEvent, StreamInboundSink, StreamInbox, StreamTerminal, StreamTerminalSink,
     StreamTerminals, SubnetFloorQueryError, UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG,
-    EVENT_PIECES_CAPABILITY_TAG, NOISE_STATIC_KEY_CONTEXT, SHARED_DATAGRAM_CAPABILITY_TAG,
-    TRANSFER_CHUNK_IDLE_TIMEOUT,
+    DEFAULT_MAX_DATAGRAM_BYTES, EVENT_PIECES_CAPABILITY_TAG, LEAST_MAX_DATAGRAM_BYTES,
+    NOISE_STATIC_KEY_CONTEXT, SHARED_DATAGRAM_CAPABILITY_TAG, TRANSFER_CHUNK_IDLE_TIMEOUT,
 };
 /// Exported only so the fixtures-gated ordered-egress accessors have nameable
 /// types in integration tests; each is `#[doc(hidden)]` at its definition and
