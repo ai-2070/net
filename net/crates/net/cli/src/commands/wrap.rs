@@ -148,8 +148,19 @@ pub struct WrapArgs {
     /// `join` / `up`): its identity, mesh PSK and the node it enrolled with,
     /// instead of `--identity` and a remote peer. `up` must not be running
     /// on it.
-    #[arg(long, value_name = "DIR", conflicts_with_all = ["identity", "listen"])]
+    #[arg(long, value_name = "DIR", group = "membership_state", conflicts_with_all = ["identity", "listen"])]
     pub joined: Option<PathBuf>,
+
+    /// Run on an open mesh, joining it first if needed: the name of one joined
+    /// before, or `<FILE or https:// address>#<ROOT_HEX>`. It has an identity
+    /// of its own there, so it runs beside `net-mesh up --mesh`.
+    #[arg(long, value_name = "MESH", group = "membership_state", conflicts_with_all = ["identity", "listen"])]
+    pub mesh: Option<String>,
+
+    /// Where `--mesh` keeps that identity, instead of a directory of its own
+    /// for each `<NAME>`.
+    #[arg(long, value_name = "DIR", requires = "mesh")]
+    pub state_dir: Option<PathBuf>,
 
     /// Whom that device connects to.
     #[command(flatten)]
@@ -162,6 +173,15 @@ pub struct WrapArgs {
     /// The stdio MCP server command + args, after `--`.
     #[arg(last = true, required = true, value_name = "COMMAND")]
     pub command: Vec<String>,
+}
+
+/// `name` as part of a directory name. The digest keeps apart two names that
+/// differ only in what is replaced, or in case.
+fn role_name(name: &str) -> String {
+    let safe = |c: char| if c.is_ascii_alphanumeric() { c } else { '_' };
+    let shown: String = name.chars().take(32).map(safe).collect();
+    let digest = blake3::hash(name.as_bytes()).to_hex();
+    format!("{shown}-{}", &digest[..8])
 }
 
 pub async fn run(
@@ -179,12 +199,15 @@ pub async fn run(
         Some(_) => crate::commands::joined::peer_override(&args.remote)?,
         None => None,
     };
+    if args.mesh.is_some() {
+        crate::commands::open_mesh::refuse_peer(&args.remote)?;
+    }
     let listener = if args.listen {
         Some(resolve_listener(&profile, &args.remote)?)
     } else {
         None
     };
-    let remote = if args.listen || args.joined.is_some() {
+    let remote = if args.listen || args.joined.is_some() || args.mesh.is_some() {
         None
     } else {
         Some(require_remote_attach_with_bind(
@@ -289,9 +312,9 @@ pub async fn run(
 
     // Operator identity — owner-only keys on this node's origin. An enrolled
     // device (`--joined`) runs as its enrolled identity instead.
-    let identity = match &args.joined {
-        Some(_) => None,
-        None => {
+    let identity = match args.joined.is_some() || args.mesh.is_some() {
+        true => None,
+        false => {
             let identity_path = args
                 .identity
                 .as_deref()
@@ -324,6 +347,19 @@ pub async fn run(
                 crate::commands::joined::attach(dir, &joined_bind, joined_peer.clone(), accepts)
                     .await?;
             eprintln!("net-mesh wrap: running as the enrolled device ({path} attach)");
+            return Ok((mesh, Some(guard)));
+        }
+        if let Some(mesh) = &args.mesh {
+            let (mesh, path, guard) = crate::commands::open_mesh::attach_role(
+                mesh,
+                args.state_dir.clone(),
+                profile_name,
+                &format!("wrap-{}", role_name(&args.name)),
+                args.remote.bind.as_deref(),
+                accepts,
+            )
+            .await?;
+            eprintln!("net-mesh wrap: running on the open mesh ({path} attach)");
             return Ok((mesh, Some(guard)));
         }
         let identity = identity.ok_or_else(|| invalid_args("wrap needs an operator identity"))?;

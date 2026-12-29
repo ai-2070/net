@@ -15,7 +15,7 @@
 //! # async fn f(join: net_sdk::enrollment::open_mesh::OpenMeshJoin) -> Result<(), Box<dyn std::error::Error>> {
 //! let mesh = join.mesh_builder("0.0.0.0:0".parse()?)?.build().await?;
 //! mesh.start()?;
-//! join.attach(&mesh, Duration::from_secs(20)).await?;
+//! let _link = join.keep_attached(&mesh, Duration::from_secs(20)).await?;
 //! # Ok(()) }
 //! ```
 
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use net::adapter::net::behavior::enrollment_storage::{EnrollmentStorage, StorageError};
 
-use super::attach::{attach_hubs, literal_ip, outbound_bind, AttachError, AttachedHub};
+use super::attach::{attach_hubs, literal_ip, outbound_bind, AttachError, AttachedHub, HubLink};
 use super::descriptor::{DescriptorError, MeshDescriptor};
 use super::{fingerprint, Reader};
 use crate::error::SdkError;
@@ -201,11 +201,18 @@ impl OpenMeshJoin {
         mesh: &Mesh,
         wait: Duration,
     ) -> Result<Option<AttachedHub>, AttachError> {
-        mesh.node()
-            .reannounce_current_capabilities()
-            .await
-            .map_err(|e| AttachError(format!("announce: {e}")))?;
+        announce(mesh).await?;
         attach_hubs(mesh.node(), self.state.descriptor.hubs(), wait).await
+    }
+
+    /// [`Self::attach`], and attach again whenever the hub is lost, for a node
+    /// that keeps running. The first attempt gets `wait`, and so does each
+    /// later one. A failed first attempt is not an error here: the link goes on
+    /// trying, and [`HubLink::state`] says why.
+    pub async fn keep_attached(&self, mesh: &Mesh, wait: Duration) -> Result<HubLink, AttachError> {
+        announce(mesh).await?;
+        let hubs = self.state.descriptor.hubs().to_vec();
+        Ok(HubLink::start(mesh.node().clone(), hubs, wait).await)
     }
 
     /// Where a node that only dials out can bind to reach the hubs.
@@ -234,6 +241,11 @@ impl OpenMeshJoin {
     pub fn left_at(&self) -> Option<u64> {
         self.state.left_at
     }
+}
+
+async fn announce(mesh: &Mesh) -> Result<(), AttachError> {
+    let announced = mesh.node().reannounce_current_capabilities().await;
+    announced.map_err(|e| AttachError(format!("announce: {e}")))
 }
 
 // MAGIC | u16 VERSION | seed[32] | u32 descriptor | u32 source (empty: none) |

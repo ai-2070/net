@@ -108,6 +108,34 @@ async fn two_strangers_join_by_descriptor_and_reach_each_other() {
     assert_eq!(path, SessionPath::Relayed);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_moves_to_the_next_hub_when_its_own_is_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Identity::generate();
+    let (first_id, first) = hub().await;
+    let (second_id, second) = hub().await;
+    let at =
+        |id: &Identity, hub: &Mesh| contact(id, *hub.public_key(), &hub.local_addr().to_string());
+    let hubs = vec![at(&first_id, &first), at(&second_id, &second)];
+    let join = install(&tmp.path().join("join"), &root, sign(&root, 1, hubs));
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let builder = join.mesh_builder(bind).unwrap().heartbeat_ms(200);
+    let mesh = builder.session_timeout_ms(1_000).build().await.unwrap();
+    mesh.start().unwrap();
+    let link = join.keep_attached(&mesh, Duration::from_secs(4)).await;
+    let link = link.unwrap();
+    assert_eq!(link.state().hub.unwrap().node_id, first.node_id());
+
+    first.shutdown().await.unwrap();
+    let moved = tokio::time::timeout(Duration::from_secs(30), async {
+        while link.state().hub.map(|h| h.node_id) != Some(second.node_id()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    moved.await.expect("attached to the second hub");
+    assert_eq!(link.state().reattaches, 1);
+}
+
 #[tokio::test]
 async fn a_hub_does_not_attach_to_itself() {
     let tmp = tempfile::tempdir().unwrap();

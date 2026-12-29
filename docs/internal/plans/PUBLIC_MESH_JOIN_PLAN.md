@@ -3,7 +3,7 @@
 ## Status
 
 **In progress** (planned 2026-12-18). No target release assigned. Branch
-`LZL0/public-net`. Slices 2 and 3 are built; no other slice is. Of the ten decisions in "The design",
+`LZL0/public-net`. Slices 2 to 4 are built; no other slice is. Of the ten decisions in "The design",
 the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
 accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
 blocks deployment.
@@ -220,17 +220,19 @@ side on one machine, each with its own identity and generated PSK, and a second
 It hides the organization from the public mesh. It does not hide the machine:
 both meshes use its address.
 
-### Command surface (proposed; final names at slice 4)
+### Command surface
 
 - `net-mesh mesh descriptor sign | inspect`: offline, with the root key. Built.
 - `net-mesh mesh hub-contact`: what a hub is called in a descriptor. It has to
   exist before the first descriptor does. Built.
-- `net-mesh up --mesh-descriptor <file>`: run a hub of that open mesh.
+- A hub is a node that the descriptor lists: `up --mesh` with a fixed `--bind`.
+  It needs no command of its own. Built.
 - `net-mesh join <descriptor file or URL>#<root key>`: join an open mesh. The
   root is the whole key (64 hex characters): `fingerprint()` is 64 bits, too
   short to pin. `net-mesh join public` joins the compiled-in one, with no prompt.
-- `net-mesh up --mesh <name>`: join if not yet joined, then run. Running it
-  again just runs. This is the line for a service file.
+- `net-mesh up --mesh <name, or descriptor#root key>`: join if not yet joined,
+  then run. Running it again just runs. This is the line for a service file.
+  Built, except that no `public` mesh is compiled in; the name is reserved.
 - `wrap --mesh <name>` and `mcp serve --mesh <name>`: the same for a provider
   or a consumer, each under its own state directory and identity, so they run
   beside `up`.
@@ -313,6 +315,13 @@ joined keeps running on the hubs it knows.
 device runs one command; one calls a capability on the other through the hub; a
 second run of the same command joins nothing new. A provider and a consumer run
 beside `up` on one machine.
+*Built:* `cli/src/commands/open_mesh.rs`, with four tests in
+`cli/tests/open_mesh.rs`. The provider runs beside `up`; the consumer is on
+another device. State lives in `nodes/<profile>@<name>.<root prefix>`, with
+`wrap` and `mcp serve` under `roles/` in it. The descriptor is fetched again only
+when a command names its address, so a running node learns of a new PSK or hub
+list at its next start. The CLI now links an HTTPS client (`reqwest`, already in
+the lockfile for `net-payments`).
 
 **Slice 5: the public mesh exists.** Deploy hubs and a relay, set
 `DEFAULT_RELAY` without applying it to a `--private` mesh, compile in the public

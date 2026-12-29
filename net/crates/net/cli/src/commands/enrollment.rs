@@ -382,9 +382,9 @@ impl EnrollOwner {
         // Relay fallback: register (and keep re-trying) in the background;
         // the node serves direct joiners whether or not the relay is up.
         let relay = match self.plan.relay {
-            Some(endpoint) => {
-                Some(RelayLink::start(mesh.node().clone(), endpoint, service.session_sink()).await)
-            }
+            Some(endpoint) => Some(
+                RelayLink::start(mesh.node().clone(), endpoint, Some(service.session_sink())).await,
+            ),
             None => None,
         };
         let context = Arc::new(EnrollContext {
@@ -428,7 +428,7 @@ const RELAY_SPLICE_BACKLOG: usize = 16;
 /// the background until it succeeds (and then refreshed by the core, which
 /// re-registers after a relay restart); each spliced enrollment stream is
 /// handed to the enrollment service like an accepted connection.
-struct RelayLink {
+pub(crate) struct RelayLink {
     locator: RelayLocator,
     state: Arc<parking_lot::Mutex<RelayLinkState>>,
     node: Arc<net::adapter::net::MeshNode>,
@@ -442,10 +442,11 @@ struct RelayLinkState {
 }
 
 impl RelayLink {
-    async fn start(
+    /// Without a `sink` the relay carries mesh sessions only.
+    pub(crate) async fn start(
         node: Arc<net::adapter::net::MeshNode>,
         endpoint: EnrollmentEndpoint,
-        sink: SessionSink,
+        sink: Option<SessionSink>,
     ) -> Self {
         let locator = RelayLocator {
             endpoint: endpoint.clone(),
@@ -481,7 +482,7 @@ impl Drop for RelayLink {
 async fn relay_loop(
     node: Arc<net::adapter::net::MeshNode>,
     endpoint: EnrollmentEndpoint,
-    sink: SessionSink,
+    sink: Option<SessionSink>,
     state: Arc<parking_lot::Mutex<RelayLinkState>>,
     first: tokio::sync::oneshot::Sender<()>,
 ) {
@@ -506,7 +507,9 @@ async fn relay_loop(
                 }
                 let mut streams = registration.accept_splices(RELAY_SPLICE_BACKLOG);
                 while let Some(stream) = streams.recv().await {
-                    sink.serve(stream);
+                    if let Some(sink) = &sink {
+                        sink.serve(stream);
+                    }
                 }
                 return;
             }
@@ -1781,7 +1784,8 @@ pub async fn run_invite(
 pub struct JoinArgs {
     /// The join token, or `-` to read it from stdin (keeps it out of shell
     /// history; `--yes` is then required because stdin cannot also answer the
-    /// confirmation prompt).
+    /// confirmation prompt). For an open mesh, its descriptor and root key
+    /// instead: `<FILE or https:// address>#<ROOT_HEX>`, with no prompt.
     pub token: String,
     /// State directory for this device's join and its later `net-mesh up`.
     #[arg(long, value_name = "DIR")]
@@ -1800,19 +1804,26 @@ pub struct JoinArgs {
 
 pub(crate) const JOIN_SUBDIR: &str = "join";
 
-/// Redeem a join token: confirm the issuer, persist identity and intent,
-/// redeem, verify and install the bundle, then prove live admission separately.
+/// Join a private mesh by its token, or an open one by its descriptor.
 pub async fn run_join(
     args: JoinArgs,
     output: Option<OutputFormat>,
     profile_name: &str,
 ) -> Result<(), CliError> {
-    use net_sdk::enrollment::device::{DeviceJoin, DeviceJoinError, JoinStatus};
-    use net_sdk::enrollment::redeem::RedeemError;
+    let joined = match super::open_mesh::join_target(&args.token, profile_name)? {
+        Some(mesh) => super::open_mesh::run_join(args, mesh, profile_name).await?,
+        None => {
+            let token = read_token(&args.token).await?;
+            join_by_token(args, token, profile_name).await?
+        }
+    };
+    emit_value(OutputFormat::resolve_oneshot(output), &joined)
+        .map_err(|e| generic(format!("write result: {e}")))
+}
 
-    let state = state_dir(args.state_dir, profile_name)?;
-    let from_stdin = args.token == "-";
-    let token = if from_stdin {
+/// The join token given on the command line, or on stdin for `-`.
+pub(crate) async fn read_token(raw: &str) -> Result<crate::secret::ScrubbedString, CliError> {
+    Ok(if raw == "-" {
         let mut buf = String::new();
         use tokio::io::AsyncReadExt as _;
         tokio::io::stdin()
@@ -1822,8 +1833,38 @@ pub async fn run_join(
             .map_err(|e| generic(format!("read token from stdin: {e}")))?;
         crate::secret::ScrubbedString::new(buf)
     } else {
-        crate::secret::ScrubbedString::new(args.token)
+        crate::secret::ScrubbedString::new(raw.to_string())
+    })
+}
+
+/// Whether `state` already holds the installed join of `token`.
+pub(crate) fn is_joined_by(state: &Path, token: &str) -> bool {
+    let Ok(invite) = MembershipInvite::decode(token) else {
+        return false;
     };
+    net_sdk::enrollment::device::DeviceJoin::open(&state.join(JOIN_SUBDIR))
+        .is_ok_and(|join| join.bundle().is_some() && join.invite().digest() == invite.digest())
+}
+
+/// Redeem a join token: confirm the issuer, persist identity and intent,
+/// redeem, verify and install the bundle, then prove live admission separately.
+/// `args.token` says only whether `token` came from stdin.
+pub(crate) async fn join_by_token(
+    args: JoinArgs,
+    token: crate::secret::ScrubbedString,
+    profile_name: &str,
+) -> Result<Value, CliError> {
+    use net_sdk::enrollment::device::{DeviceJoin, DeviceJoinError, JoinStatus};
+    use net_sdk::enrollment::redeem::RedeemError;
+
+    let state = state_dir(args.state_dir, profile_name)?;
+    let from_stdin = args.token == "-";
+    if state.join(super::open_mesh::OPEN_SUBDIR).exists() {
+        return Err(invalid_args(format!(
+            "{} belongs to an open mesh; a private mesh needs its own --state-dir",
+            state.display()
+        )));
+    }
     let invite = MembershipInvite::decode(token.as_str())
         .map_err(|e| invalid_args(format!("not a valid join token: {e}")))?;
     let policy = invite.policy();
@@ -1912,7 +1953,6 @@ pub async fn run_join(
         DeviceJoin::begin(&dir, &invite, Identity::generate()).map_err(storage_err)?
     };
     let device = hex::encode(join.identity().entity_id().as_bytes());
-    let fmt = OutputFormat::resolve_oneshot(output);
     let status = join.redeem(args.wait).await.map_err(|e| match e {
         DeviceJoinError::Redeem(RedeemError::Refused(r)) => {
             generic(format!("the issuer refused this join: {r}"))
@@ -1928,15 +1968,11 @@ pub async fn run_join(
         other => generic(format!("join failed: {other}")),
     })?;
     if status == JoinStatus::PendingApproval {
-        return emit_value(
-            fmt,
-            &json!({
-                "state": "pending_approval",
-                "device": device,
-                "detail": "the operator must approve this device; run the same join again afterwards",
-            }),
-        )
-        .map_err(|e| generic(format!("write result: {e}")));
+        return Ok(json!({
+            "state": "pending_approval",
+            "device": device,
+            "detail": "the operator must approve this device; run the same join again afterwards",
+        }));
     }
     let Some(bundle) = join.bundle() else {
         return Err(generic("join reported installed without a bundle"));
@@ -1991,9 +2027,7 @@ pub async fn run_join(
         )))
             }
         };
-    emit_value(
-        fmt,
-        &json!({
+    Ok(json!({
             "state": "joined",
             "device": device,
             "issuer_fingerprint": invite.issuer_fingerprint(),
@@ -2024,9 +2058,7 @@ pub async fn run_join(
             // `null` when the bundle was already installed before this run.
             "enroll_path": enroll_path,
             "attach_path": attach_path.as_str(),
-        }),
-    )
-    .map_err(|e| generic(format!("write result: {e}")))
+    }))
 }
 
 /// Publish a join token at `invite create --out` (CLI-03 follow-up).

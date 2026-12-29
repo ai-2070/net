@@ -29,9 +29,18 @@ use crate::error::{connection_failure, generic, invalid_args, CliError};
 /// How long the first attach may take (direct, then the relay).
 const ATTACH_WAIT: Duration = Duration::from_secs(20);
 
-/// The join store held for the consumer's lifetime.
+/// The join store (and an open mesh's hub link) held for the consumer's
+/// lifetime.
 pub(crate) struct JoinedGuard {
-    _join: DeviceJoin,
+    _held: Box<dyn std::any::Any + Send>,
+}
+
+impl JoinedGuard {
+    pub(crate) fn new(held: impl std::any::Any + Send) -> Self {
+        Self {
+            _held: Box::new(held),
+        }
+    }
 }
 
 /// Whom an enrolled device accepts, and is accepted by, once it belongs to an
@@ -45,14 +54,14 @@ pub struct JoinedPolicyArgs {
     #[arg(
         long = "partner-org",
         value_name = "ORG_HEX",
-        requires = "joined",
+        requires = "membership_state",
         conflicts_with = "accept_non_members"
     )]
     pub partner_orgs: Vec<String>,
 
     /// Connect to anyone who has the mesh key, although this device belongs to
     /// an organization.
-    #[arg(long, requires = "joined")]
+    #[arg(long, requires = "membership_state")]
     pub accept_non_members: bool,
 }
 
@@ -165,7 +174,19 @@ pub(crate) async fn attach(
         .build()
         .await
         .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
-    // A device that also joined an organization runs as its member.
+    install_membership(&mesh, state_root)?;
+    mesh.start()
+        .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
+    let contact = peer.unwrap_or_else(|| bundle.contact().clone());
+    let path = net_sdk::enrollment::attach::attach_contact(mesh.node(), &contact, ATTACH_WAIT)
+        .await
+        .map_err(|e| connection_failure(format!("attach to the enrolled node failed: {e}")))?;
+    Ok((mesh, path, JoinedGuard::new(join)))
+}
+
+/// A device that also joined an organization runs as its member. Before
+/// `start`, so that nobody connects in between.
+pub(crate) fn install_membership(mesh: &net_sdk::Mesh, state_root: &Path) -> Result<(), CliError> {
     let authority = state_root.join(super::lifecycle::AUTHORITY_SUBDIR);
     if authority.exists() && super::lifecycle::read_org_left(&authority).is_none() {
         use net::adapter::net::behavior::org_authority::OrgAuthorityError;
@@ -179,11 +200,5 @@ pub(crate) async fn attach(
             Err(e) => return Err(generic(format!("org authority: {e}"))),
         }
     }
-    mesh.start()
-        .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
-    let contact = peer.unwrap_or_else(|| bundle.contact().clone());
-    let path = net_sdk::enrollment::attach::attach_contact(mesh.node(), &contact, ATTACH_WAIT)
-        .await
-        .map_err(|e| connection_failure(format!("attach to the enrolled node failed: {e}")))?;
-    Ok((mesh, path, JoinedGuard { _join: join }))
+    Ok(())
 }

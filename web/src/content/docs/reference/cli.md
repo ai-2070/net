@@ -49,6 +49,9 @@ through its lifetime lock and authenticated control endpoint. The mesh PSK
 is generated and kept on first start, or supplied with `--psk-from
 file:<path>` or `stdin`, never on the command line.
 
+`up --join <token> --yes` redeems a private mesh's link and runs, and the same
+command runs again later without redeeming anything.
+
 With `up --enroll` the node hands out `netmesh-join_` links (bearer secrets
 unless bound with `--for`). A clean device runs `join <token>` and then
 `up`. It attaches direct first and falls back to a relay started with
@@ -571,7 +574,27 @@ Records the departure durably, then stops the running node; its next `up` runs o
 
 Prepare an **open mesh**, one that anybody may join. Its join material is a **mesh descriptor**: the mesh key, the hubs and an expiry, signed by a mesh root key that stays offline. A descriptor is public, so the mesh key in it identifies the network and authenticates nobody. Never put a private mesh's key in one.
 
-These commands write and check descriptors. No command joins a mesh from one yet.
+### Join and run
+
+```
+net-mesh up --mesh <DESCRIPTOR>#<ROOT_HEX>
+```
+
+One command joins and runs, and the same one runs again later. `<DESCRIPTOR>` is a file, an `https://` address or the `netmesh-open_` text. The root key is always given with it: a descriptor signed by another root is refused, so whoever serves it is not trusted, and there is nothing to confirm. After the first time the mesh's name is enough (`up --mesh street`), and an address that cannot be reached is not needed: the node uses the descriptor it has.
+
+| Command | What it does |
+|---|---|
+| `up --mesh <MESH>` | Join if needed, then run a node on it. |
+| `join <DESCRIPTOR>#<ROOT_HEX>` | Join and check that a hub answers, without running a node. Reports the node's `origin_hash`, which a provider's `wrap --allow` takes. |
+| `wrap <NAME> --mesh <MESH> -- <COMMAND>` | Provide tools on it. Still owner-only unless `--allow` or `--owner-root` widens that. |
+| `mcp serve --mesh <MESH>` | Use what others provide. |
+| `node status / down / leave --mesh <NAME>` | The node of that mesh. `leave` needs it stopped, is recorded on this machine only, and `join <NAME> --rejoin` undoes it. |
+
+Each mesh has its own state directory, so its node has its own identity and runs beside your other nodes. `wrap` and `mcp serve` have one each as well; a second `mcp serve` at the same time needs its own `--state-dir`. A state directory never holds both an open and a private mesh.
+
+Everybody on an open mesh can see what a node announces and the address it connects from. Joining gives nobody the right to call your tools.
+
+A node keeps trying the hubs in the descriptor's order when it loses one. To run a hub, list it in the descriptor (`hub-contact`, below), then run `up --mesh` there with the same `--state-dir` and a fixed `--bind`.
 
 ### `hub-contact`
 

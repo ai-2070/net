@@ -1432,6 +1432,22 @@ pub struct UpArgs {
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
 
+    /// Run on an open mesh, joining it first if needed: the name of one joined
+    /// before, or `<FILE or https:// address>#<ROOT_HEX>`. It has its own
+    /// state directory and identity, so it runs beside this profile's node.
+    /// The same command runs it again later.
+    #[arg(long, value_name = "MESH", conflicts_with_all = ["psk_from", "identity", "enroll"])]
+    pub mesh: Option<String>,
+
+    /// Redeem this join token first, unless it already was, then run (`-`
+    /// reads it from stdin). The same command runs the node again later.
+    #[arg(long, value_name = "TOKEN", conflicts_with_all = ["mesh", "psk_from", "identity", "enroll"])]
+    pub join: Option<String>,
+
+    /// Skip the confirmation of `--join` (scripts and services).
+    #[arg(long, requires = "join")]
+    pub yes: bool,
+
     /// Mesh bind address (IP:port). Defaults to the profile `bind`, else
     /// `0.0.0.0:0`.
     #[arg(long, value_name = "ADDR")]
@@ -1584,6 +1600,10 @@ pub struct DownArgs {
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
 
+    /// The open mesh of that node, by name, instead of `--state-dir`.
+    #[arg(long, value_name = "NAME", conflicts_with = "state_dir")]
+    pub mesh: Option<String>,
+
     /// How long to wait for the node to release its lifetime lock after it
     /// accepts the shutdown request.
     #[arg(long, value_name = "DURATION", default_value = "15s", value_parser = crate::humantime::parse_duration)]
@@ -1597,6 +1617,10 @@ pub struct LeaveArgs {
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
 
+    /// The open mesh of that node, by name, instead of `--state-dir`.
+    #[arg(long, value_name = "NAME", conflicts_with = "state_dir")]
+    pub mesh: Option<String>,
+
     /// How long to wait for a running joined node to release its lifetime
     /// lock after it records the departure.
     #[arg(long, value_name = "DURATION", default_value = "15s", value_parser = crate::humantime::parse_duration)]
@@ -1609,6 +1633,10 @@ pub struct StatusArgs {
     /// Node state directory (as given to `net-mesh up`).
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
+
+    /// The open mesh of that node, by name, instead of `--state-dir`.
+    #[arg(long, value_name = "NAME", conflicts_with = "state_dir")]
+    pub mesh: Option<String>,
 }
 
 pub(crate) fn state_dir(explicit: Option<PathBuf>, profile: &str) -> Result<PathBuf, CliError> {
@@ -1818,6 +1846,25 @@ fn acquire(dir: &Path, generate_psk: bool) -> Result<(EnrollmentStorage, NodeSec
             Ok((storage, secrets))
         }
     }
+}
+
+fn private_state(state: &Path) -> CliError {
+    invalid_args(format!(
+        "{} belongs to a private mesh; an open mesh needs its own --state-dir",
+        state.display()
+    ))
+}
+
+/// The identity of the node of `state` for an open mesh, created on first use.
+/// Refuses the state of a private mesh, whose key it holds.
+pub(crate) fn member_identity(state: &Path) -> Result<Identity, CliError> {
+    std::fs::create_dir_all(state)
+        .map_err(|e| generic(format!("create state directory {}: {e}", state.display())))?;
+    let (_storage, secrets) = acquire(&state.join(NODE_SUBDIR), false)?;
+    if secrets.psk.is_some() {
+        return Err(private_state(state));
+    }
+    Ok(Identity::from_seed(secrets.seed))
 }
 
 /// The public keys the node of `state` runs with, creating its identity on
@@ -2322,6 +2369,9 @@ struct NodeReport {
     enrollment: Option<super::enrollment::EnrollmentReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     joined: Option<JoinedReport>,
+    /// The open mesh this node is on, as it stood at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_mesh: Option<super::open_mesh::OpenMeshReport>,
     /// The org this node is a member of (its installed, adopted authority).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     org: Option<String>,
@@ -2364,6 +2414,8 @@ struct ControlState {
     joined: Option<Arc<parking_lot::Mutex<Option<net_sdk::enrollment::device::DeviceJoin>>>>,
     /// Live link of a joined node (see [`spawn_joined_link`]).
     link: Option<Arc<parking_lot::Mutex<JoinedLink>>>,
+    /// Live link of a node on an open mesh.
+    open_link: Option<Arc<super::open_mesh::NodeLink>>,
     /// Standalone subnet memberships of a joined node, and where they live.
     memberships: Option<SharedMemberships>,
     subnets_dir: PathBuf,
@@ -3182,7 +3234,13 @@ async fn control_session(
                 "state": if draining { "draining" } else { "ready" },
                 "node": state.report,
                 "subnet_expires_at": subnet_expires_at,
-                "link": state.link.as_ref().map(|l| l.lock().clone()),
+                "link": match &state.open_link {
+                    Some(open) => serde_json::to_value(open.report()).ok(),
+                    None => state
+                        .link
+                        .as_ref()
+                        .and_then(|l| serde_json::to_value(l.lock().clone()).ok()),
+                },
                 "org": state.node.node_authority().map(|a| hex::encode(a.owner_org().0)),
                 "org_pending": state.pending_orgs.lock().len(),
                 "channel": joined_channel_link(state),
@@ -3454,16 +3512,35 @@ pub async fn run_up(
     let profile = crate::context::resolve_profile(config_path, profile_name).await?;
     let fresh_revocations = parse_fresh_revocations(&args.require_fresh_revocations)?;
     let session_membership = args.session_membership()?;
-    let state = state_dir(args.state_dir, profile_name)?;
+    let mesh_ref = args.mesh.as_deref();
+    let mesh_ref = mesh_ref.map(super::open_mesh::MeshRef::parse).transpose()?;
     let source = PskSource::parse(args.psk_from.as_deref())?;
     let bind_raw = args
         .bind
-        .or_else(|| profile.bind.clone())
+        // The profile's address is for its own node, which may be running.
+        .or_else(|| profile.bind.clone().filter(|_| mesh_ref.is_none()))
         .unwrap_or_else(|| "0.0.0.0:0".to_string());
     let bind = crate::context::parse_bind_literal(&bind_raw)?;
     let explicit_identity = args.identity.is_some();
     let identity_path = args.identity.or_else(|| profile.identity.clone());
     let fmt = OutputFormat::resolve_stream(output);
+    let (state, selected) = match &mesh_ref {
+        Some(mesh) => {
+            let found = super::open_mesh::select(mesh, args.state_dir, profile_name, None).await?;
+            (found.state.clone(), Some(found))
+        }
+        None => {
+            let state = state_dir(args.state_dir, profile_name)?;
+            let held = state.join(super::open_mesh::OPEN_SUBDIR).exists();
+            let selected = held.then(|| super::open_mesh::Selected::held(state.clone()));
+            (state, selected)
+        }
+    };
+    if selected.is_some() && (args.enroll || args.psk_from.is_some() || explicit_identity) {
+        return Err(invalid_args(
+            "this node is on an open mesh; --enroll, --psk-from and --identity do not apply",
+        ));
+    }
     let enroll_plan = if args.enroll {
         let relay = if args.no_relay {
             None
@@ -3485,6 +3562,22 @@ pub async fn run_up(
     } else {
         None
     };
+    if let Some(raw) = &args.join {
+        let token = super::enrollment::read_token(raw).await?;
+        if !super::enrollment::is_joined_by(&state, token.as_str()) {
+            let join = super::enrollment::JoinArgs {
+                token: raw.clone(),
+                state_dir: Some(state.clone()),
+                yes: args.yes,
+                wait: JOIN_ATTACH_WAIT,
+                rejoin: false,
+            };
+            let mut joined = super::enrollment::join_by_token(join, token, profile_name).await?;
+            joined["event"] = joined["state"].take();
+            emit_stream_row(fmt, &joined)
+                .map_err(|e| generic(format!("write join result: {e}")))?;
+        }
+    }
     // A state directory holding a join runs as that joined device: its own
     // enrolled identity and delivered PSK, nothing that would contradict them.
     let join_dir = state.join(super::enrollment::JOIN_SUBDIR);
@@ -3512,7 +3605,7 @@ pub async fn run_up(
     std::fs::create_dir_all(&state)
         .map_err(|e| generic(format!("create state directory {}: {e}", state.display())))?;
     let dir = state.join(NODE_SUBDIR);
-    let generate = matches!(source, PskSource::Generated);
+    let generate = matches!(source, PskSource::Generated) && selected.is_none();
     let (dir_owned, gen) = (dir.clone(), generate);
     let (mut storage, mut secrets) = tokio::task::spawn_blocking(move || acquire(&dir_owned, gen))
         .await
@@ -3552,6 +3645,19 @@ pub async fn run_up(
     } else {
         None
     };
+    let open_join = match &selected {
+        Some(_) if secrets.psk.is_some() => return Err(private_state(&state)),
+        Some(found) => Some(super::open_mesh::open(
+            found,
+            Identity::from_seed(secrets.seed),
+            false,
+        )?),
+        None => None,
+    };
+    let session_membership = match &open_join {
+        Some(join) => super::open_mesh::membership(join, session_membership),
+        None => session_membership,
+    };
     // Enrollment is provisioned (fixed port, issuer, ledger lock) before any bind.
     let port_mapping = enroll_plan.as_ref().is_some_and(|p| p.port_mapping());
     let (bind, enroll_owner) = match enroll_plan {
@@ -3572,7 +3678,10 @@ pub async fn run_up(
         .as_ref()
         .and_then(|j| j.bundle())
         .map(|b| *b.psk().expose_bytes());
-    let mut psk = match supplied.or(joined_psk) {
+    let open_psk = open_join
+        .as_ref()
+        .map(|j| *j.descriptor().psk().expose_bytes());
+    let mut psk = match supplied.or(joined_psk).or(open_psk) {
         Some(psk) => psk,
         None => match secrets.psk {
             Some(psk) => psk,
@@ -3589,10 +3698,11 @@ pub async fn run_up(
     };
     let psk_value = Psk::new(psk);
     let trust_domain = psk_value.trust_domain().to_string();
-    let identity = match (&joined, &identity_path) {
-        (Some(join), _) => join.identity().clone(),
-        (None, Some(path)) => crate::context::load_operator_identity(path).await?,
-        (None, None) => Identity::from_seed(secrets.seed),
+    let identity = match (&joined, &open_join, &identity_path) {
+        (Some(join), _, _) => join.identity().clone(),
+        (None, Some(join), _) => join.identity().clone(),
+        (None, None, Some(path)) => crate::context::load_operator_identity(path).await?,
+        (None, None, None) => Identity::from_seed(secrets.seed),
     };
     drop(secrets);
 
@@ -3734,6 +3844,14 @@ pub async fn run_up(
         ),
         None => None,
     };
+    let open_link = match &open_join {
+        Some(join) => Some(Arc::new(
+            super::open_mesh::NodeLink::start(join, &mesh)
+                .await
+                .map_err(connection_failure)?,
+        )),
+        None => None,
+    };
     // A renewed leaf (at start) to persist once the join is mutable again.
     let mut renewed_at_start = None;
     // The channel credential's start state, handed to the supervisor.
@@ -3872,6 +3990,8 @@ pub async fn run_up(
         bind: mesh.local_addr().to_string(),
         psk_source: if joined.is_some() {
             "joined".to_string()
+        } else if open_join.is_some() {
+            "open_mesh".to_string()
         } else {
             source.kind().to_string()
         },
@@ -3879,6 +3999,7 @@ pub async fn run_up(
         started_at: now_unix(),
         enrollment: enrollment.as_ref().map(|e| e.report()),
         joined: joined_report,
+        open_mesh: open_link.as_ref().map(|l| l.report()),
         org: org_owner,
         org_state: org_ended
             .map(|(state, detail)| serde_json::json!({ "state": state, "detail": detail })),
@@ -4034,6 +4155,7 @@ pub async fn run_up(
         enroll: enrollment.as_ref().map(|e| e.context()),
         joined: joined.clone(),
         link: link.clone(),
+        open_link: open_link.clone(),
         memberships: memberships.clone(),
         subnets_dir,
         state_root: state.clone(),
@@ -4082,6 +4204,7 @@ pub async fn run_up(
         drop(joined.lock().take());
     }
     drop(joined);
+    drop(open_join);
     drop(lifetime_lock);
     drop(storage);
     match stopped {
@@ -4181,7 +4304,7 @@ pub async fn run_status(
     output: Option<OutputFormat>,
     profile_name: &str,
 ) -> Result<(), CliError> {
-    let state = state_dir(args.state_dir, profile_name)?;
+    let state = super::open_mesh::node_state(args.mesh.as_deref(), args.state_dir, profile_name)?;
     let view = observe(&state).await?;
     emit_value(OutputFormat::resolve_oneshot(output), &view)
         .map_err(|e| generic(format!("write status: {e}")))
@@ -4205,7 +4328,7 @@ pub async fn run_down(
     output: Option<OutputFormat>,
     profile_name: &str,
 ) -> Result<(), CliError> {
-    let state = state_dir(args.state_dir, profile_name)?;
+    let state = super::open_mesh::node_state(args.mesh.as_deref(), args.state_dir, profile_name)?;
     let dir = state.join(NODE_SUBDIR);
     let fmt = OutputFormat::resolve_oneshot(output);
     let emit = |v: &DownView| emit_value(fmt, v).map_err(|e| generic(format!("write result: {e}")));
@@ -4537,8 +4660,13 @@ pub async fn run_leave(
 ) -> Result<(), CliError> {
     use net_sdk::enrollment::device::{DeviceJoin, DeviceJoinError};
 
-    let state = state_dir(args.state_dir, profile_name)?;
+    let state = super::open_mesh::node_state(args.mesh.as_deref(), args.state_dir, profile_name)?;
     let join_dir = state.join(super::enrollment::JOIN_SUBDIR);
+    if state.join(super::open_mesh::OPEN_SUBDIR).exists() {
+        let left = super::open_mesh::leave(&state).await?;
+        return emit_value(OutputFormat::resolve_oneshot(output), &left)
+            .map_err(|e| generic(format!("write result: {e}")));
+    }
     if !join_dir.exists() {
         return Err(invalid_args(format!(
             "{} has not joined a mesh (no join state); nothing to leave",

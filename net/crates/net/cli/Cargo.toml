@@ -135,6 +135,12 @@ hex = "0.4"
 # format at a glance.
 sha2 = "0.11"
 
+# Fetches an open mesh's descriptor over HTTPS. The versions and the TLS setup
+# (ring, bundled roots, no process-global provider) are net-payments'.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-root-certs = "1"
+
 # Typed errors at the config / identity boundary.
 thiserror = "2"
 

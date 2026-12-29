@@ -34,6 +34,7 @@ pub mod mcp;
 pub mod mesh;
 pub mod netdb;
 pub mod node;
+pub mod open_mesh;
 pub mod org;
 pub mod peer;
 pub mod port;

@@ -192,6 +192,110 @@ pub async fn attach_hubs(
     Err(AttachError(failures.join("; ")))
 }
 
+/// How often [`HubLink`] looks at its session.
+const LINK_CHECK: Duration = Duration::from_secs(1);
+/// First and longest pause between attach attempts of [`HubLink`].
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// What a [`HubLink`] sees now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HubLinkState {
+    /// The hub the node is attached to. `None` while it is not, and for good
+    /// when the node is the only hub.
+    pub hub: Option<AttachedHub>,
+    /// Why the last attempt failed, until one succeeds.
+    pub error: Option<String>,
+    /// How often the link was lost and made again.
+    pub reattaches: u64,
+}
+
+/// Keeps a node attached to one of its hubs until dropped: when the session
+/// goes silent it tries the hubs again, in order.
+#[derive(Debug)]
+pub struct HubLink {
+    state: Arc<parking_lot::Mutex<HubLinkState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HubLink {
+    /// Try the hubs once within `wait`, then keep the link in the background.
+    /// Returns after the first attempt either way; see [`Self::state`].
+    pub(super) async fn start(node: Arc<MeshNode>, hubs: Vec<HubContact>, wait: Duration) -> Self {
+        let first = attach_hubs(&node, &hubs, wait).await;
+        let alone = first == Ok(None);
+        let state = Arc::new(parking_lot::Mutex::new(HubLinkState::default()));
+        record(&state, first);
+        let kept = state.clone();
+        let task = tokio::spawn(async move {
+            if !alone {
+                keep_attached(&node, &hubs, wait, &kept).await;
+            }
+        });
+        Self { state, task }
+    }
+
+    /// The link as it is now.
+    pub fn state(&self) -> HubLinkState {
+        self.state.lock().clone()
+    }
+}
+
+impl Drop for HubLink {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn record(
+    state: &parking_lot::Mutex<HubLinkState>,
+    attempt: Result<Option<AttachedHub>, AttachError>,
+) {
+    let mut state = state.lock();
+    match attempt {
+        Ok(hub) => {
+            state.hub = hub;
+            state.error = None;
+        }
+        Err(e) => state.error = Some(e.to_string()),
+    }
+}
+
+async fn keep_attached(
+    node: &Arc<MeshNode>,
+    hubs: &[HubContact],
+    wait: Duration,
+    state: &parking_lot::Mutex<HubLinkState>,
+) {
+    let mut pause = RETRY_MIN;
+    let mut was_attached = state.lock().hub.is_some();
+    loop {
+        // A dead peer keeps its table entry for a long while, so silence is
+        // what says that the link is down.
+        let up = state.lock().hub.is_some_and(|hub| {
+            node.peer_session_id(hub.node_id).is_some() && !node.peer_session_is_silent(hub.node_id)
+        });
+        if up {
+            tokio::time::sleep(LINK_CHECK).await;
+            continue;
+        }
+        state.lock().hub = None;
+        let attempt = attach_hubs(node, hubs, wait).await;
+        let attached = attempt.is_ok();
+        record(state, attempt);
+        if attached {
+            if was_attached {
+                state.lock().reattaches += 1;
+            }
+            was_attached = true;
+            pause = RETRY_MIN;
+        } else {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(RETRY_MAX);
+        }
+    }
+}
+
 async fn attach_hub(
     node: &Arc<MeshNode>,
     hub: &HubContact,
