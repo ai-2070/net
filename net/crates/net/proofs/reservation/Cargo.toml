@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 smallvec = "2"
 thiserror = "2"
 # The library of the Verus release that CI pins: the two move together.
-vstd = "=0.0.0-2026-12-20-0236"
+vstd = "=0.0.0-2026-12-27-0304"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(verus_only)", "cfg(nocap_canary)", "cfg(nocap_run, values(any()))"] }
