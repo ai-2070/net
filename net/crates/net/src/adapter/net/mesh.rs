@@ -42991,24 +42991,6 @@ impl MeshNode {
             .ok_or_else(|| AdapterError::Connection("unknown peer".into()))
     }
 
-    /// Send a batch of events to a specific peer by address.
-    ///
-    /// Reaches DIRECT peers only: the address is resolved through the
-    /// ownership index, and a relay's address identifies the relay
-    /// rather than any endpoint behind it. For a peer known by node id,
-    /// including one reached through a relay, use
-    /// [`Self::send_to_peer_node`].
-    pub async fn send_to_peer(
-        &self,
-        peer_addr: SocketAddr,
-        batch: &Batch,
-    ) -> Result<(), AdapterError> {
-        self.send_to_peer_node(self.node_owning_addr(PeerAddr::Udp(peer_addr))?, batch)
-            .await
-    }
-
-    /// Send a batch of events to a specific peer by NODE ID.
-    ///
     /// The largest event that shares no more than a packet of its own towards
     /// `node_id`, for a sender that may cut its data where it likes.
     pub(crate) fn event_that_fits(&self, node_id: u64) -> usize {
@@ -43032,6 +43014,24 @@ impl MeshNode {
         Some(packer.datagram_towards(&peer.session, &addr))
     }
 
+    /// Send a batch of events to a specific peer by address.
+    ///
+    /// Reaches DIRECT peers only: the address is resolved through the
+    /// ownership index, and a relay's address identifies the relay
+    /// rather than any endpoint behind it. For a peer known by node id,
+    /// including one reached through a relay, use
+    /// [`Self::send_to_peer_node`].
+    pub async fn send_to_peer(
+        &self,
+        peer_addr: SocketAddr,
+        batch: &Batch,
+    ) -> Result<(), AdapterError> {
+        self.send_to_peer_node(self.node_owning_addr(PeerAddr::Udp(peer_addr))?, batch)
+            .await
+    }
+
+    /// Send a batch of events to a specific peer by NODE ID.
+    ///
     /// The primitive. The peer's own transport supplies the wire
     /// address, so a relayed peer is reachable without anyone having to
     /// claim the relay's address belongs to it.
