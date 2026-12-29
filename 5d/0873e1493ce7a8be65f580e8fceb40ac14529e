@@ -1,0 +1,39 @@
+net/crates/net/sdk/src/enrollment/invite.rs
+  s_778d92749f7a73::t_3ae85359fd3c8b 902
+net/crates/net/sdk/src/enrollment.rs
+  s_778d92749f7a73::t_3ae85359fd3c8b 94-96
+net/crates/net/sdk/tests/enrollment_descriptor.rs
+  s_778d92749f7a73::t_3ae85359fd3c8b 1-176
+docs/internal/plans/PUBLIC_MESH_JOIN_PLAN.md
+  s_778d92749f7a73::t_b87cff548576b1 5-6,157,159,225-227,229-231,296-297
+web/src/content/docs/reference/cli.md
+  s_778d92749f7a73::t_b87cff548576b1 570-601
+net/crates/net/sdk/src/enrollment/descriptor.rs
+  s_778d92749f7a73::t_3ae85359fd3c8b 1-406
+net/crates/net/cli/src/commands/lifecycle.rs
+  s_778d92749f7a73::t_87ca954af49a92 1821-1844
+net/crates/net/cli/src/commands/mesh.rs
+  s_778d92749f7a73::t_3d13de54bef36a 1-312
+net/crates/net/cli/src/commands/mod.rs
+  s_778d92749f7a73::t_f0f5e19f135f15 34
+net/crates/net/cli/src/main.rs
+  s_778d92749f7a73::t_4813cb97e3a0de 171-175,391
+net/crates/net/cli/tests/open_mesh.rs
+  s_778d92749f7a73::t_df3e4a5426f0be 1-151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5d0873e1493ce7a8be65f580e8fceb40ac14529e",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "unknown"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
