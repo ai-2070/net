@@ -7484,7 +7484,7 @@ impl AnnounceGate {
             return left;
         }
         let wait = match self.deferral {
-            Some((wait, at)) if now.saturating_duration_since(at) < window * 2 => {
+            Some((wait, at)) if now.saturating_duration_since(at) < window.saturating_mul(2) => {
                 wait.saturating_mul(2).min(window)
             }
             _ => ANNOUNCE_SETTLE,
@@ -83791,6 +83791,19 @@ mod announce_burst_tests {
         now += window * 2;
         let wait = gate.next_deferral(now, window, window, 4);
         assert_eq!(wait, super::ANNOUNCE_SETTLE);
+    }
+
+    /// An interval that means "never again" is a window like any other. RED
+    /// against `window * 2`, which panics on overflow.
+    #[test]
+    fn the_longest_interval_there_is_does_not_overflow() {
+        let (mut gate, now) = (gate(), Instant::now());
+        let window = Duration::MAX;
+        let waits = [10, 20, 40].map(Duration::from_millis);
+        assert_eq!(
+            [(); 3].map(|()| gate.next_deferral(now, window, window, 4)),
+            waits
+        );
     }
 
     /// Never past the end of the window, and `announce_burst = 0` waits for it.
