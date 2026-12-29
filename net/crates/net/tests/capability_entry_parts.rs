@@ -968,7 +968,7 @@ async fn large_sets_are_discovered_two_hops_away() {
 }
 
 /// Slice 5, §6: a change of one tool is one diff of one part on each link,
-/// said once more by the beacon that follows a change, and the receiver sees
+/// said again by the beacons that follow a change, and the receiver sees
 /// exactly one per-entry change (`Added`).
 #[tokio::test]
 async fn a_one_tool_change_is_one_diff() {
@@ -1003,8 +1003,8 @@ async fn a_one_tool_change_is_one_diff() {
     assert_eq!(a1.eras_started, a0.eras_started, "no new era");
     assert_eq!(
         a1.parts_sent - a0.parts_sent,
-        2,
-        "the part and its first beacon on the one link: {a1:?}"
+        3,
+        "the part and its first two beacons on the one link: {a1:?}"
     );
     assert_eq!(
         b1.entry_changes - b0.entry_changes,

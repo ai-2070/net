@@ -4628,7 +4628,7 @@ pub struct MeshNodeConfig {
     /// dedupes on it (see `membership_dedupe`), so a retransmit is
     /// re-acked from the cached verdict instead of being re-authorized.
     /// With more than one attempt, the first is also repeated early
-    /// (after 200 ms, when the attempts are further apart than that).
+    /// (after 50 and 200 ms, when the attempts are further apart than that).
     ///
     /// `1` restores the pre-fix single-shot behavior.
     pub membership_max_attempts: u32,
@@ -4653,7 +4653,9 @@ pub struct MeshNodeConfig {
     /// on the wire, **counting the first transmission**. Same
     /// rationale as `membership_max_attempts`: one dropped datagram
     /// on a control plane with no retransmit window should not cost
-    /// the whole budget.
+    /// the whole budget. The waits between them grow from 50 ms threefold.
+    /// More than 4 are of no use on a path slower than that: a verifier
+    /// keeps the challenges of a peer's last 4 requests.
     pub identity_proof_max_attempts: u32,
     /// Drop inbound `CapabilityAnnouncement` packets whose signature
     /// is missing. Defaults to `true` because the cap data feeds
@@ -5222,7 +5224,7 @@ impl MeshNodeConfig {
             // preparation is comfortably shorter than the
             // membership ack timeout it precedes.
             identity_proof_timeout: Duration::from_secs(2),
-            identity_proof_max_attempts: 3,
+            identity_proof_max_attempts: 4,
             require_signed_capabilities: true,
             capability_gc_interval: Duration::from_secs(60),
             admission_replay: super::behavior::org_admission_replay::AdmissionReplayConfig::default(
@@ -6048,11 +6050,26 @@ fn msg1_ephemeral(msg1: &[u8]) -> Option<[u8; 32]> {
 /// Not an estimate of the round trip, and it need not exceed one: every copy
 /// is the same msg1, so whichever reply arrives, however late, completes the
 /// handshake. A path slower than this costs a duplicate datagram each way.
-const MSG1_RESEND_FIRST: Duration = Duration::from_millis(250);
+const MSG1_RESEND_FIRST: Duration = Duration::from_millis(50);
 
 /// Longest wait between copies of one msg1: how late a dial already in flight
 /// notices that its path came back.
 const MSG1_RESEND_CAP: Duration = Duration::from_secs(1);
+
+/// How long to wait for an answer after each copy of a request that nothing
+/// else repeats: 50, 150 and 450 ms, and what is left of `budget` after the last
+/// of `copies`. As with a msg1, whichever answer comes first will do. Few copies
+/// that lie far apart get past a short outage too.
+fn waits_for_answer(budget: Duration, copies: u32) -> impl Iterator<Item = Duration> {
+    let mut left = budget;
+    let mut next = Duration::from_millis(50);
+    (1..=copies.max(1)).map_while(move |copy| {
+        let wait = if copy < copies { next.min(left) } else { left };
+        left -= wait;
+        next *= 3;
+        (!wait.is_zero()).then_some(wait)
+    })
+}
 
 /// A verified routed msg1 whose session is not installed yet: the
 /// responder's msg2 and keys, held so the install can run now or after a
@@ -6499,22 +6516,24 @@ where
 }
 
 /// How long to wait for the ack after each transmission of a membership
-/// request: `attempts` even slices of `budget`, the first one split by an
-/// early repeat.
+/// request: `attempts` even slices of `budget`, the first one split by two
+/// early repeats, 50 and 200 ms after the request.
 ///
 /// Even slices alone put the first retransmit 1.7 s out by default, and the
-/// likeliest loss needs far less: a request sent the moment a session is
-/// replaced reaches the peer before the peer has that session. The later
+/// likeliest losses need far less: a request sent the moment a session is
+/// replaced reaches the peer before the peer has that session, and on a rough
+/// link one datagram goes missing, with a first call waiting for it. The later
 /// transmissions stay where they were, so a longer outage is still outlived.
 /// One attempt means one transmission.
 fn membership_waits(budget: Duration, attempts: u32) -> impl Iterator<Item = Duration> {
-    const EARLY: Duration = Duration::from_millis(200);
+    const EARLY: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(150)];
     let attempts = attempts.max(1);
     let slice = budget / attempts;
-    let early = (attempts > 1 && slice > EARLY * 2).then_some(EARLY);
-    early
-        .into_iter()
-        .chain(std::iter::once(slice - early.unwrap_or_default()))
+    let both = EARLY[0] + EARLY[1];
+    let early = attempts > 1 && slice > both * 2;
+    let rest = if early { slice - both } else { slice };
+    (EARLY.into_iter().filter(move |_| early))
+        .chain(std::iter::once(rest))
         .chain((1..attempts).map(move |_| slice))
 }
 
@@ -44210,10 +44229,10 @@ impl MeshNode {
         // that answer rather than a challenge timeout.
         live_session()?;
 
-        // Two exchanges at most, and the documented budget covers both:
-        // each exchange is two legs, so a leg gets a quarter of it.
+        // The documented budget covers every exchange. The first answer has
+        // half of it, so that a verifier that never answers costs no more.
         //
-        // The second exchange exists because the proof leg retransmits.
+        // Another exchange exists because the proof leg retransmits.
         // A challenge is consumed by the attempt that presents it, so if
         // the verifier admitted a proof and its `Verdict` was lost, the
         // retransmit lands on a spent nonce and comes back
@@ -44223,8 +44242,9 @@ impl MeshNode {
         // that was already sent), the prover simply starts a fresh
         // exchange: the re-proof takes the already-pinned-and-matching
         // path and is accepted.
-        const MAX_EXCHANGES: u32 = 2;
-        let per_leg = self.config.identity_proof_timeout / (2 * MAX_EXCHANGES);
+        const MAX_EXCHANGES: u32 = 4;
+        let until = Instant::now() + self.config.identity_proof_timeout;
+        let left = || until.saturating_duration_since(Instant::now());
         let attempts = self.config.identity_proof_max_attempts.max(1);
 
         let mut last_reject = None;
@@ -44233,7 +44253,7 @@ impl MeshNode {
             // memo below is keyed on.
             let session_id = live_session()?;
             let challenge_reply = self
-                .identity_proof_leg(verifier_node_id, per_leg, attempts, |nonce| {
+                .identity_proof_leg(verifier_node_id, left() / 2, attempts, |nonce| {
                     IdentityProofMsg::ChallengeRequest { nonce }
                 })
                 .await?;
@@ -44275,7 +44295,7 @@ impl MeshNode {
             let subject = self.entity_id().clone();
 
             let verdict = self
-                .identity_proof_leg(verifier_node_id, per_leg, attempts, move |nonce| {
+                .identity_proof_leg(verifier_node_id, left(), attempts, move |nonce| {
                     IdentityProofMsg::Proof {
                         nonce,
                         subject: subject.clone(),
@@ -44415,12 +44435,11 @@ impl MeshNode {
         self.pending_identity_proofs
             .insert(nonce, (verifier_node_id, tx));
 
-        let per_attempt = budget / attempts.max(1);
         let mut reply = None;
-        for _ in 0..attempts {
+        for wait in waits_for_answer(budget, attempts) {
             self.send_subprotocol_to_node(verifier_node_id, SUBPROTOCOL_IDENTITY_PROOF, &bytes)
                 .await?;
-            match tokio::time::timeout(per_attempt, &mut rx).await {
+            match tokio::time::timeout(wait, &mut rx).await {
                 Ok(Ok(r)) => {
                     reply = Some(r);
                     break;
@@ -45353,13 +45372,14 @@ impl MeshNode {
         };
         self.pending_subnet_admissions
             .insert(nonce, (verifier_node, tx));
-        const ATTEMPTS: u32 = 3;
-        let per_attempt = budget / ATTEMPTS;
-        for _ in 0..ATTEMPTS {
+        // No more than the challenges a verifier keeps for one peer: each copy
+        // of a request for one makes it issue another.
+        const COPIES: u32 = super::subnet::admission::MAX_CHALLENGES_PER_PEER as u32;
+        for wait in waits_for_answer(budget, COPIES) {
             self.send_subprotocol_to_node(verifier_node, SUBPROTOCOL_SUBNET_ADMISSION, &bytes)
                 .await
                 .map_err(|e| SubnetAdmissionError::Local(e.to_string()))?;
-            match tokio::time::timeout(per_attempt, &mut rx).await {
+            match tokio::time::timeout(wait, &mut rx).await {
                 Ok(Ok(reply)) => return Ok(reply),
                 Ok(Err(_)) => {
                     return Err(SubnetAdmissionError::Local("reply channel closed".into()))

@@ -990,9 +990,43 @@ async fn a_lost_handshake_datagram_costs_a_short_resend() {
     let msg2 = dial_losing([0, 1]).await;
     let both = dial_losing([1, 1]).await;
     eprintln!("[reconnect] lost_datagram msg1={msg1:?} msg2={msg2:?} both={both:?}");
-    assert!(msg1 < Duration::from_millis(1_000), "lost msg1: {msg1:?}");
-    assert!(msg2 < Duration::from_millis(1_000), "lost msg2: {msg2:?}");
-    assert!(both < Duration::from_millis(1_800), "lost both: {both:?}");
+    assert!(msg1 < Duration::from_millis(200), "lost msg1: {msg1:?}");
+    assert!(msg2 < Duration::from_millis(200), "lost msg2: {msg2:?}");
+    assert!(both < Duration::from_millis(400), "lost both: {both:?}");
+}
+
+/// The same for the proof of identity that follows. And when the peer's
+/// answers to the proof itself are lost, it has used up its challenge: repeats
+/// are refused, and the exchange starts over while there is time.
+///
+/// RED against three copies at fixed thirds of a quarter of the budget: a lost
+/// answer cost 167 ms, and half a second without any failed the proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_answer_does_not_fail_the_proof_of_identity() {
+    let a = build(&Ident::generate(), same).await;
+    let b = build(&Ident::generate(), same).await;
+    let link = Link::new(a.local_addr(), b.local_addr()).await;
+    pair(&a, &b, &link).await;
+    a.prove_identity_to(b.node_id()).await.expect("no loss");
+
+    let lose = |n| link.state.lose_next[1].store(n, Ordering::Release);
+    let t0 = Instant::now();
+    lose(1);
+    a.prove_identity_to(b.node_id()).await.expect("one lost");
+    let one = t0.elapsed();
+
+    // The answer with the challenge is through after two trips, and the first
+    // verdict leaves after three. None gets through for a while.
+    let t0 = Instant::now();
+    let (proof, ()) = tokio::join!(a.prove_identity_to(b.node_id()), async {
+        tokio::time::sleep(ONE_WAY * 5 / 2).await;
+        lose(u32::MAX);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        lose(0);
+    });
+    eprintln!("[reconnect] proof one={one:?} verdicts={:?}", t0.elapsed());
+    proof.expect("no verdict for 450 ms");
+    assert!(one < Duration::from_millis(150), "one lost: {one:?}");
 }
 
 /// A dial already running when its path comes back completes within about one

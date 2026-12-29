@@ -131,9 +131,14 @@ const MAX_PULL_WAITERS: usize = 16;
 /// When a peer that was given a new revision of this node's own parts gets a
 /// beacon of it. A receiver asks for what it knows of: without a beacon, one
 /// that lost the last change whole, which is often one packet, first heard of
-/// it at the next keep-alive. The second is for a peer that could not take
+/// it at the next keep-alive. The others are for a peer that could not take
 /// anything yet at the first, or lost that too.
-const BEACON_AFTER: [Duration; 2] = [Duration::from_millis(150), Duration::from_secs(2)];
+const BEACON_AFTER: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+    Duration::from_secs(2),
+];
 
 /// The peers that are owed beacons of one of this node's own streams.
 #[derive(Default)]
