@@ -1,0 +1,25 @@
+net/crates/net/docs/TRANSPORT.md
+  s_fc24630b08c695::t_c2ee64bf311504 158
+net/crates/net/wire/src/path_size.rs
+  s_fc24630b08c695::t_c2ee64bf311504 26,28-31,47-48,52-58,64-65,114-115,118,124,127,150-151,154-157,198,249-256,289,300,347-382,388,390,403,406
+docs/internal/plans/PATH_SIZED_PACKETS_PLAN.md
+  s_fc24630b08c695::t_c2ee64bf311504 186-187
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_710a9d7028416a 14721,14750
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "168e567dced0c203060c7ef15444e10c0dc50941",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
