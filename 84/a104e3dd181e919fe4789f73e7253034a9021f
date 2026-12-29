@@ -1,0 +1,35 @@
+net/crates/net/sdk/src/mesh.rs
+  s_fc24630b08c695::t_533f7f62f238df 274,320,610-620,795-796
+  s_fc24630b08c695::t_d1a8883fee0258 797
+docs/internal/plans/PATH_SIZED_PACKETS_PLAN.md
+  s_fc24630b08c695::t_1e8f1f88e937ae 5,69-87,104,106-110
+net/crates/net/src/adapter/net/dataforts/blob/transfer.rs
+  s_fc24630b08c695::t_d1266dc6982c9b 158-159,176,915,918
+net/crates/net/tests/blob_transfer.rs
+  s_fc24630b08c695::t_533f7f62f238df 673-745
+net/crates/net/src/adapter/net/mod.rs
+  s_fc24630b08c695::t_d1266dc6982c9b 1715-1718
+net/crates/net/examples/packet_size.rs
+  s_fc24630b08c695::t_533f7f62f238df 1-76,80-112
+  s_fc24630b08c695::t_07bc6b9afc78ff 77-79
+net/crates/net/docs/cli/TRANSFER.md
+  s_fc24630b08c695::t_0eed43bff4f132 270-273
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_9985f16f80d336 496-517,527-543,555,557,4806-4816,5276,5503-5508,42587-42612,42643,42645,42707-42710,61245-61246,61352,61409,61413,61426,83854-83855,83871,83875-83876,83879-83906
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "84a104e3dd181e919fe4789f73e7253034a9021f",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
