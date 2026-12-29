@@ -282,6 +282,14 @@ async fn check_faults(profile: &'static Profile, domains: bool) {
         let report = report.unwrap_or_else(|error| panic!("{name}: {error}"));
         println!("{name}\n{report}");
         assert!(report.wrong.is_empty(), "{name}\n{report}");
+        if name == "gateway" {
+            // It has nothing to check in a car that is one network.
+            let across = report
+                .seen
+                .iter()
+                .any(|s| s.contains("into another domain"));
+            assert_eq!(across, domains, "{report}");
+        }
     }
 }
 
