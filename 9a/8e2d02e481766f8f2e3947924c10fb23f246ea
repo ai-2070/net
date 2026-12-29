@@ -1,0 +1,24 @@
+net/crates/net/docs/TRANSPORT.md
+  s_fc24630b08c695::t_b618110f450070 229-230
+net/crates/net/tests/reconnect_latency.rs
+  s_fc24630b08c695::t_516084a386db8f 49,921,957-959
+  s_fc24630b08c695::t_82bae5a791a3d7 920,922-956,960-961
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_de36c81e4c386a 5985-5987,36209-36211,36217,36236,36792-36807,37025,41633,41635-41643,41646-41648,41650-41652,41659-41661,68111-68112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9a8e2d02e481766f8f2e3947924c10fb23f246ea",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
