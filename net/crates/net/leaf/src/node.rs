@@ -7402,26 +7402,22 @@ mod tests {
         }
     }
 
-    /// **Byte credit and packet ownership are different bounds**, and
-    /// the one tiny reliable messages reach is the second.
+    /// **Every tiny reliable message that is admitted stays owned.**
     ///
     /// One-byte sends cost ~89 on-wire bytes each, so ~736 of them
-    /// fit inside the 64 KiB window while the retransmit window
-    /// tracks 128 descriptors. Admitting on bytes alone therefore
-    /// accepted hundreds of packets the stream could not own:
-    /// `ReliableStream::on_send` evicts the oldest unacknowledged
-    /// descriptor to make room, the packet stays on the wire, and
-    /// nothing can rebuild it afterwards. `has_unacked()` still
-    /// reported `true` throughout — it says *something* is tracked,
-    /// not that everything accepted is.
+    /// fit inside the 64 KiB window. The retransmit window once
+    /// tracked 128 descriptors: `ReliableStream::on_send` evicted the
+    /// oldest unacknowledged one to make room, the packet stayed on
+    /// the wire, and nothing could rebuild it afterwards.
+    /// `has_unacked()` still reported `true` throughout — it says
+    /// *something* is tracked, not that everything accepted is.
     ///
-    /// So the refusal is asserted at the bound, and then the
-    /// ownership it protects is asserted where it has to hold: the
-    /// FIRST packet of the burst is withheld, the receiver's real
-    /// NACK asks for it, and the sender must still be able to
-    /// rebuild it.
+    /// It tracks more than the bytes allow now, so the bytes refuse. The
+    /// ownership is asserted where it has to hold: the FIRST packet of
+    /// the burst is withheld, the receiver's real NACK asks for it,
+    /// and the sender must still be able to rebuild it.
     #[test]
-    fn a_tiny_reliable_burst_is_refused_at_the_descriptor_bound_with_every_packet_still_owned() {
+    fn a_tiny_reliable_burst_is_refused_with_every_packet_still_owned() {
         const STREAM: u64 = crate::stream::LEAF_STREAM_DISCRIMINATOR | 15;
         let (mut a, mut b) = pair();
         let bid = b.node_id();
@@ -7441,41 +7437,23 @@ mod tests {
             }
         }
 
-        let bound = net_wire::reliability::ReliableStream::max_pending_for_window(
-            net_wire::stream::DEFAULT_STREAM_WINDOW_BYTES,
-        );
-        assert_eq!(
-            admitted, bound,
-            "admission must stop at the retransmit window's packet capacity"
-        );
         match refusal {
-            Some(LeafError::ReliableWindowFull {
+            Some(LeafError::Backpressure {
                 stream_id,
                 needed,
                 remaining,
             }) => {
                 assert_eq!(stream_id, STREAM);
-                assert_eq!(
-                    (needed, remaining),
-                    (1, 0),
-                    "the refusal must name packet capacity, not bytes"
-                );
+                assert!(remaining < needed, "{remaining} of {needed}");
+                let window = net_wire::stream::DEFAULT_STREAM_WINDOW_BYTES;
+                assert_eq!(admitted, (window / needed) as usize);
             }
-            other => panic!("expected a typed packet-capacity refusal, got {other:?}"),
+            other => panic!("expected a typed refusal for want of credit, got {other:?}"),
         }
-        let credit = a
-            .sessions
-            .get(bid)
-            .expect("session")
-            .wire()
-            .try_stream(STREAM)
-            .expect("stream")
-            .tx_credit_remaining();
-        assert!(
-            credit > 4_000,
-            "bytes were never the bound — {credit} credit was still unspent, \
-             which is exactly why admitting on bytes alone overran the window"
+        let slots = net_wire::reliability::ReliableStream::max_pending_for_window(
+            net_wire::stream::DEFAULT_STREAM_WINDOW_BYTES,
         );
+        assert!(admitted < slots, "each has a descriptor");
 
         // Every admitted packet is still owned. Withhold the first
         // and deliver a reorder-bounded run behind it, so the
@@ -8520,9 +8498,8 @@ mod tests {
         let (mut a, b) = pair();
         let bid = b.node_id();
         let base = 0x0002_0000_0000_0020u64;
-        let per_stream = net_wire::reliability::ReliableStream::max_pending_for_window(
-            net_wire::stream::DEFAULT_STREAM_WINDOW_BYTES,
-        );
+        // Less than the default window holds, by its bytes and its descriptors.
+        let per_stream = 512;
 
         // Fill the shared table: successive ids, each kept inside its
         // own per-stream descriptor window so no per-stream check is

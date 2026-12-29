@@ -255,14 +255,13 @@ async fn rpc06_reliable_publishes_are_refused_not_evicted() {
         "a full window refuses as backpressure: {refusal:?}"
     );
     let capacity = ReliableStream::max_pending_for_window(DEFAULT_STREAM_WINDOW_BYTES);
-    assert_eq!(published, capacity, "every slot was filled first");
     assert_eq!(
         session
             .try_stream(STREAM)
             .unwrap()
             .with_reliability(|r| r.retransmit_headroom()),
-        Some(0),
-        "and every one of them is still owned"
+        Some(capacity - published),
+        "every one of them is still owned"
     );
 }
 
@@ -821,4 +820,71 @@ async fn a_full_inbound_queue_drops_fire_and_forget_events() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(drain_queue(&b).await.is_empty());
+}
+
+/// One call may be for more packets than the retransmit window ever holds. It
+/// used to be refused as if that would pass, and a caller that waited did so for
+/// good. It goes in parts now, and all of it arrives in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_larger_than_the_retransmit_window_goes_in_parts() {
+    const STREAM: u64 = 0xC3C0;
+    const EVENTS: u32 = 3_000;
+    let (a, b, seen) = pair(STREAM).await;
+    let stream = reliable_stream(&a, &b, STREAM, DEFAULT_STREAM_WINDOW_BYTES);
+    // Two do not fit one packet.
+    let events: Vec<Bytes> = (0..EVENTS)
+        .map(|n| {
+            let mut event = vec![0; 4_100];
+            event[..4].copy_from_slice(&n.to_le_bytes());
+            event.into()
+        })
+        .collect();
+    assert!(EVENTS as usize > ReliableStream::max_pending_for_window(DEFAULT_STREAM_WINDOW_BYTES));
+    let sent = tokio::time::timeout(Duration::from_secs(30), a.send_blocking(&stream, &events));
+    sent.await.expect("in time").expect("sent");
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while seen.lock().len() < EVENTS as usize {
+        assert!(
+            std::time::Instant::now() < end,
+            "{} arrived",
+            seen.lock().len()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let seen = seen.lock();
+    let numbers = seen
+        .iter()
+        .map(|event| u32::from_le_bytes(event[..4].try_into().unwrap()));
+    assert!(numbers.eq(0..EVENTS), "in order, once each");
+}
+
+/// The count of packets and the parts that a call is cut into are one rule.
+#[test]
+fn parts_of_a_call_hold_what_they_say() {
+    let sizes = [1usize, 700, 1_100, 1_126, 1_127, 3_000, 8_104, 20, 500, 500];
+    let events: Vec<Bytes> = (0..400)
+        .map(|n| vec![0; sizes[n * 7 % 10]].into())
+        .collect();
+    for packing in [
+        Packing {
+            room: 1_130,
+            piece: Some(1_126),
+        },
+        Packing {
+            room: 8_108,
+            piece: None,
+        },
+    ] {
+        for most in [1, 2, 9, 100, usize::MAX] {
+            let mut rest = &events[..];
+            while !rest.is_empty() {
+                let (packets, end) = MeshNode::packets_up_to(rest, packing, most);
+                assert!(end > 0);
+                assert!(packets <= most || end == 1, "{packets} of {most}");
+                let part = rest[..end].iter().cloned();
+                assert_eq!(Packets::pack(part, packing).packets.len(), packets);
+                rest = &rest[end..];
+            }
+        }
+    }
 }

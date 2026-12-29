@@ -61642,6 +61642,16 @@ impl MeshNode {
             packing.piece = None;
         }
         let packets = Self::stream_call_packets(events, packing);
+        if requested_reliable
+            && packets > net_wire::reliability::ReliableStream::DEFAULT_MAX_PENDING
+        {
+            // It could wait for so many free slots for good.
+            let window = session.try_stream(stream_id).map_or(0, |s| s.tx_window());
+            let slots = net_wire::reliability::ReliableStream::max_pending_for_window(window);
+            if packets > slots {
+                return self.send_in_parts(stream, events, packing, slots / 2).await;
+            }
+        }
 
         // Refuses a stream that isn't open, or whose live state is a
         // different lifetime than the handle's (a close + reopen under the
@@ -61810,28 +61820,66 @@ impl MeshNode {
     /// any piece of it commits; the loop counts what it emits and
     /// debug-asserts the two agree.
     fn stream_call_packets(events: &[Bytes], packing: Packing) -> usize {
+        Self::packets_up_to(events, packing, usize::MAX).0
+    }
+
+    /// How many of `events` go in up to `most` packets, but at least one, and the
+    /// number of those packets, which comes first.
+    fn packets_up_to(events: &[Bytes], packing: Packing, most: usize) -> (usize, usize) {
         let mut packets = 0usize;
+        // What the events in the last packet take, if it has room for more.
         let mut pending = 0usize;
-        for event in events {
-            if let Some(piece) = packing.piece.filter(|piece| event.len() > *piece) {
-                if pending > 0 {
-                    packets += 1;
-                    pending = 0;
-                }
-                packets += event.len().div_ceil(piece);
-                continue;
-            }
+        for (index, event) in events.iter().enumerate() {
             let frame_size = EventFrame::LEN_SIZE + event.len();
-            if pending + frame_size > packing.room && pending > 0 {
-                packets += 1;
-                pending = 0;
+            let (more, left) = match packing.piece.filter(|piece| event.len() > *piece) {
+                Some(piece) => (event.len().div_ceil(piece), 0),
+                None if pending > 0 && pending + frame_size <= packing.room => {
+                    (0, pending + frame_size)
+                }
+                None => (1, frame_size),
+            };
+            if index > 0 && packets + more > most {
+                return (packets, index);
             }
-            pending += frame_size;
+            packets += more;
+            pending = left;
         }
-        if pending > 0 {
-            packets += 1;
-        }
-        packets
+        (packets, events.len())
+    }
+
+    /// [`Self::send_on_stream`] for more packets than the stream's retransmit
+    /// window holds: `events` in parts of up to `most` packets, one after the
+    /// other. Only the first can be refused for backpressure, as nothing has been
+    /// sent by then; the others wait. A concurrent send can come between two
+    /// parts, as it can between two events.
+    fn send_in_parts<'a>(
+        &'a self,
+        stream: &'a Stream,
+        mut events: &'a [Bytes],
+        packing: Packing,
+        most: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StreamError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let mut first = true;
+            while !events.is_empty() {
+                let (_, end) = Self::packets_up_to(events, packing, most);
+                let (part, rest) = events.split_at(end);
+                match self.send_on_stream(stream, part).await {
+                    Err(StreamError::Backpressure) if !first => {
+                        while let Err(error) = self.send_blocking(stream, part).await {
+                            if !matches!(error, StreamError::Backpressure) {
+                                return Err(error);
+                            }
+                        }
+                    }
+                    sent => sent?,
+                }
+                first = false;
+                events = rest;
+            }
+            Ok(())
+        })
     }
 
     /// Flush one built batch of a [`Self::send_on_stream`] call: acquire

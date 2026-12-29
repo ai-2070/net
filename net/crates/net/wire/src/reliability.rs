@@ -438,9 +438,9 @@ pub trait ReliabilityMode: Send + Sync {
     ///
     /// Byte credit and descriptor capacity are **independent
     /// bounds**, and a sender that admits on bytes alone can outrun
-    /// this one: with the default 64 KiB window and the default
-    /// 128-descriptor cap, 129 one-byte reliable messages cost
-    /// ~11.5 KiB — admitted on credit, and the 129th silently
+    /// this one: with a 512 KiB window and the default
+    /// 1024-descriptor cap, 1025 one-byte reliable messages cost
+    /// ~91 KiB — admitted on credit, and the last silently
     /// evicts the oldest unacknowledged descriptor, which no NACK
     /// or RTO can recover afterwards. `has_pending` cannot answer
     /// that question: it says *something* is tracked, not that
@@ -505,6 +505,12 @@ pub trait ReliabilityMode: Send + Sync {
     /// fill. Default: [`Self::has_pending`].
     fn has_outstanding(&self) -> bool {
         self.has_pending()
+    }
+
+    /// The wire bytes of the packets that are not acknowledged. Walks them all.
+    /// Default: none are kept.
+    fn unacknowledged_bytes(&self) -> u64 {
+        0
     }
 
     /// Test-only: every retained descriptor, oldest first.
@@ -912,7 +918,7 @@ impl Acknowledged {
 /// Reliable stream mode with selective NACKs.
 ///
 /// Features:
-/// - Bounded retransmit window (32 packets)
+/// - Bounded retransmit window ([`Self::DEFAULT_MAX_PENDING`] packets or more)
 /// - Selective NACKs (receiver-driven)
 /// - Per-stream state
 /// - Configurable RTO
@@ -1024,7 +1030,11 @@ impl ReliableStream {
     /// Default max pending packets — also the floor when the window is
     /// auto-sized from a stream's tx-window (see
     /// [`Self::max_pending_for_window`]).
-    pub const DEFAULT_MAX_PENDING: usize = 32;
+    ///
+    /// It holds 1 MiB in the smallest packets that a sender fills, on a stream
+    /// with the default window. Every receiver takes in packets this far ahead
+    /// of a gap.
+    pub const DEFAULT_MAX_PENDING: usize = 1_024;
 
     /// Lower bound on the per-packet size assumed when sizing the
     /// retransmit window from a tx-window. The window must track at least
@@ -1110,10 +1120,19 @@ impl ReliableStream {
         if tx_window == 0 {
             return Self::DEFAULT_MAX_PENDING;
         }
-        // DEFAULT_MAX_PENDING (32) <= MAX_RETRANSMIT_WINDOW (16384), so the
+        // DEFAULT_MAX_PENDING (1024) <= MAX_RETRANSMIT_WINDOW (16384), so the
         // clamp bounds are well-ordered.
         ((tx_window / Self::MIN_TRACKED_PACKET_BYTES) as usize)
             .clamp(Self::DEFAULT_MAX_PENDING, Self::MAX_RETRANSMIT_WINDOW)
+    }
+
+    /// What a sender without byte backpressure may have unacknowledged on a
+    /// stream of `tx_window`: as much as the retransmit window held in full
+    /// packets before there were small ones, 1 MiB for the default window.
+    pub(crate) fn most_unacknowledged(tx_window: u32) -> u64 {
+        let packets = (tx_window / Self::MIN_TRACKED_PACKET_BYTES)
+            .clamp(32, Self::MAX_RETRANSMIT_WINDOW as u32);
+        u64::from(packets) * crate::protocol::MAX_PACKET_SIZE as u64
     }
 
     /// Create a new reliable stream with default settings.
@@ -1977,6 +1996,11 @@ impl ReliabilityMode for ReliableStream {
     #[inline]
     fn has_outstanding(&self) -> bool {
         self.window.in_flight() > 0
+    }
+
+    fn unacknowledged_bytes(&self) -> u64 {
+        let packets = self.window.packets().iter();
+        packets.map(|packet| packet.descriptor.wire_bytes()).sum()
     }
 
     #[cfg(test)]

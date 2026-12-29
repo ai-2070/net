@@ -1841,6 +1841,18 @@ impl NetSession {
                             return TxAdmission::DescriptorsFull;
                         }
                     });
+            // Without byte credit to hold it back, a batch is held to this.
+            if tracked
+                && req.credit == CreditMode::Unconditional
+                && mode.unacknowledged_bytes() + u64::from(req.bytes)
+                    > ReliableStream::most_unacknowledged(state.tx_window())
+            {
+                if !from_call {
+                    mode.release_reserved(positions as usize);
+                }
+                state.window_was_full.store(true, Ordering::Relaxed);
+                return TxAdmission::DescriptorsFull;
+            }
             let gated = tracked && req.congestion;
             // Only the first position, which is the one to be sent now.
             let cleared = if gated {
@@ -6154,7 +6166,7 @@ mod tests {
             assert_eq!(state().tx_window(), window);
             assert_eq!(state().tx_credit_remaining(), window / 2);
             let slots = state().with_reliability(|r| r.retransmit_headroom());
-            assert_eq!(slots, Some(window as usize / 512));
+            assert_eq!(slots, Some((window as usize / 512).max(1_024)));
             fill(KIB);
             let sent = state().tx_bytes_sent();
             state().apply_authoritative_grant(sent - u64::from(window / 2) - 1);
@@ -8696,6 +8708,9 @@ mod tests {
         );
     }
 
+    /// The retransmit slots of a stream with a small window.
+    const SLOTS: usize = ReliableStream::DEFAULT_MAX_PENDING;
+
     fn admission_session(stream_id: u64, reliable: bool, window: u32) -> (Arc<NetSession>, u64) {
         let session = Arc::new(NetSession::new(
             test_keys(),
@@ -8872,7 +8887,7 @@ mod tests {
                 assert_eq!(state.tx_credit_remaining(), 1000, "{case}");
                 assert_eq!(
                     state.with_reliability(|r| (r.has_outstanding(), r.retransmit_headroom())),
-                    (false, reliable.then_some(32)),
+                    (false, reliable.then_some(SLOTS)),
                     "{case}: nothing is sent for them, and no slot stays taken"
                 );
             }
@@ -8930,7 +8945,7 @@ mod tests {
             assert_eq!(credit(), 700, "3, 4 and 5 are on their way");
             assert_eq!(
                 state().with_reliability(|r| r.retransmit_headroom()),
-                Some(32 - 4)
+                Some(SLOTS - 4)
             );
 
             // The one below was still being sent: it is written off as well.
@@ -8942,7 +8957,7 @@ mod tests {
             assert_eq!(waiting(), [3, 4, 5]);
             assert_eq!(
                 state().with_reliability(|r| r.retransmit_headroom()),
-                Some(32 - 3)
+                Some(SLOTS - 3)
             );
 
             grant(200, 5);
@@ -9230,7 +9245,7 @@ mod tests {
             TxAdmission::WindowFull
         ));
         assert!(matches!(
-            session.admit_tx(request(11, 33, 1, true)),
+            session.admit_tx(request(11, SLOTS as u32 + 1, 1, true)),
             TxAdmission::DescriptorsFull
         ));
         {
@@ -9240,7 +9255,7 @@ mod tests {
             assert!(!state.tx_promoted(), "no refusal claimed the boundary");
             assert_eq!(
                 state.with_reliability(|r| r.retransmit_headroom()),
-                Some(32),
+                Some(SLOTS),
                 "no refusal kept a retransmit slot"
             );
         }
@@ -9267,7 +9282,7 @@ mod tests {
         assert_eq!(state.current_tx_seq(), 0);
         assert_eq!(
             state.with_reliability(|r| r.retransmit_headroom()),
-            Some(32)
+            Some(SLOTS)
         );
     }
 
@@ -9319,6 +9334,7 @@ mod tests {
     /// admitted, drawn down by its packets, and returned when it ends.
     #[test]
     fn rpc06_call_reservations_are_held_drawn_and_returned() {
+        const HALF: usize = SLOTS / 2;
         let (session, epoch) = admission_session(7, true, 0);
         let lifetime = StreamLifetime {
             session_id: session.session_id(),
@@ -9332,13 +9348,13 @@ mod tests {
                 .unwrap()
         };
         let mut call = session
-            .reserve_tx_call(7, lifetime, 17, true)
-            .expect("17 of 32");
+            .reserve_tx_call(7, lifetime, HALF as u32 + 1, true)
+            .expect("one more than half");
         assert!(matches!(
-            session.reserve_tx_call(7, lifetime, 17, true),
+            session.reserve_tx_call(7, lifetime, HALF as u32 + 1, true),
             Err(TxAdmission::DescriptorsFull)
         ));
-        assert_eq!(headroom(), 15);
+        assert_eq!(headroom(), HALF - 1);
         for _ in 0..3 {
             let mut req = request(7, 1, 1, true);
             req.reservation = Some(&mut call);
@@ -9346,9 +9362,9 @@ mod tests {
             let d = tx_descriptor(&ticket);
             ticket.commit(1, || d);
         }
-        assert_eq!(headroom(), 15, "packets draw on the call's own slots");
+        assert_eq!(headroom(), HALF - 1, "packets draw on the call's own slots");
         drop(call);
-        assert_eq!(headroom(), 29, "the undrawn 14 came back");
+        assert_eq!(headroom(), SLOTS - 3, "the undrawn ones came back");
         // A call still in progress is owed to the peer: closing the stream
         // under it latches the id (RPC-04), and its reservation, dropped
         // afterwards, touches nothing.
@@ -9421,6 +9437,36 @@ mod tests {
             .contains(PacketFlags::RELIABLE.with(PacketFlags::MODE_BOUNDARY)));
     }
 
+    /// A batch is not held back by credit, so it is by what is unacknowledged:
+    /// 1 MiB on a stream with the default window, in packets of any size.
+    #[test]
+    fn a_batch_is_refused_past_what_may_be_unacknowledged() {
+        for bytes in [8_192u32, 1_232] {
+            let (session, _) = admission_session(14, true, DEFAULT_STREAM_WINDOW_BYTES);
+            let events = vec![Bytes::from(vec![0; bytes as usize - 88])];
+            let mut sent = 0;
+            loop {
+                let mut batch = request(14, 1, bytes, true);
+                batch.credit = CreditMode::Unconditional;
+                batch.congestion = false;
+                match session.admit_tx(batch) {
+                    TxAdmission::Admitted(mut ticket) => {
+                        let mut d = (*tx_descriptor(&ticket)).clone();
+                        d.events = events.clone();
+                        ticket.commit(bytes, || Arc::new(d));
+                    }
+                    TxAdmission::DescriptorsFull => break,
+                    other => panic!("{other:?}"),
+                }
+                sent += bytes;
+            }
+            assert!(sent <= 1 << 20 && sent + bytes > 1 << 20, "{sent}");
+            let state = session.try_stream(14).unwrap();
+            let slots = state.with_reliability(|r| r.retransmit_headroom());
+            assert_eq!(slots, Some(SLOTS - (sent / bytes) as usize), "all are kept");
+        }
+    }
+
     /// WIRE-08 (the ledger half) — a group abandoned after its head refunds
     /// only the pieces that were never sent.
     #[test]
@@ -9435,7 +9481,7 @@ mod tests {
         assert_eq!(state.current_tx_seq(), 1, "the unsent tail was reclaimed");
         assert_eq!(
             state.with_reliability(|r| r.retransmit_headroom()),
-            Some(31)
+            Some(SLOTS - 1)
         );
     }
 
@@ -9502,7 +9548,7 @@ mod tests {
         );
         assert_eq!(
             state.with_reliability(|r| r.retransmit_headroom()),
-            Some(30)
+            Some(SLOTS - 2)
         );
         drop(state);
         assert_eq!(
