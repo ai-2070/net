@@ -3,7 +3,7 @@
 ## Status
 
 **In progress** (planned 2026-12-18). No target release assigned. Branch
-`LZL0/public-net`. Slices 2 to 4 and 12 are built, and slice 1 in part: it found holes that
+`LZL0/public-net`. Slices 2 to 4, 9 and 12 are built, and slice 1 in part: it found holes that
 stay open and block deployment ("What a stranger can do"). No other slice is built. Of the ten decisions in "The design",
 the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
 accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
@@ -421,6 +421,16 @@ slices 1 and 4. Paid access comes later, on `net-payments`.
 *Proof:* a CLI test where a stranger calls a public tool, is refused the
 owner-only tool beside it, and is throttled at the limit; the credentialed
 server is refused at start.
+*Built.* The limits belong to the publication, so its tools share them: 30 calls a
+minute from one caller, 300 in all, 16 at once (2 of one caller), 60 s each. The
+total is what holds, since identities cost nothing. "Unknown" is what detection says
+of almost every server, so the owner has to add `--no-credentials --force`; that does
+not outweigh a credential in plain sight. The server gets a minimal environment, not
+the shell's. Switching off the limiter or the credential check turns the tests in
+`cli/tests/open_mesh.rs` red.
+*Left open:* asking a public provider to describe its tools is not limited. The
+language bindings can publish to any caller (`allowAnyCaller`) but without these
+limits.
 
 **Slice 10: organizations on the public mesh.** Joining an open mesh from an
 adopted node lists the descriptor's hub organization as a partner, keeps the

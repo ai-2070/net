@@ -641,80 +641,213 @@ fn a_private_mesh_takes_no_public_key_and_no_shared_identity() {
     assert!(why.contains("choose another name"), "{why}");
 }
 
+/// A provider of the recorded echo tool that runs until it is dropped.
+#[cfg(unix)]
+struct Echo {
+    _wrap: tokio::process::Child,
+    _control: tokio::net::TcpStream,
+    /// What `wrap` reported.
+    wrapped: Value,
+    id: u64,
+    audit: PathBuf,
+}
+
+#[cfg(unix)]
+impl Echo {
+    /// Run `wrap` on `mesh` with `flags`. The server writes the environment
+    /// it was given to `env` first.
+    async fn start(fx: &Fx, mesh: &str, flags: &[&str]) -> Self {
+        let audit = fx.path("invocations.jsonl");
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut wrap = fx.command();
+        wrap.args(["--output", "ndjson", "--timeout", "30s", "wrap", "echo"])
+            .args(["--mesh", mesh])
+            .args(flags)
+            .env("UNRELATED_SECRET", "do not hand on")
+            .args(["--", "sh", "-c", r#"env > "$0"; exec python3 "$@""#])
+            .arg(fx.path("env"))
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/capability_server.py"
+            ))
+            .arg(&audit)
+            .arg(control.local_addr().unwrap().to_string());
+        let mut wrap = tokio::process::Command::from(wrap);
+        wrap.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut wrap = wrap.kill_on_drop(true).spawn().unwrap();
+        let served = tokio::time::timeout(Duration::from_secs(30), control.accept());
+        let control = served.await.expect("the provider starts").unwrap().0;
+        let mut events = tokio::io::BufReader::new(wrap.stdout.take().unwrap()).lines();
+        let wrapped = events.next_line().await.unwrap().unwrap();
+        let wrapped: Value = serde_json::from_str(&wrapped).unwrap();
+        let id = wrapped["connection"]["node_id"].as_str().unwrap();
+        let id = u64::from_str_radix(id.trim_start_matches("0x"), 16).unwrap();
+        Self {
+            _wrap: wrap,
+            _control: control,
+            wrapped,
+            id,
+            audit,
+        }
+    }
+
+    /// How often the tool ran.
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(&self.audit).map_or(0, |a| a.lines().count())
+    }
+}
+
+/// Somebody who knows of the mesh only what its descriptor says.
+#[cfg(unix)]
+async fn stranger(mesh: &str, keys: net::adapter::net::EntityKeypair) -> net_sdk::mesh::Mesh {
+    use net::adapter::net::{ChannelConfigRegistry, MeshNode, MeshNodeConfig};
+    use net_sdk::enrollment::{attach, descriptor::MeshDescriptor};
+
+    let (file, _) = mesh.split_once('#').unwrap();
+    let descriptor = MeshDescriptor::inspect(&text(Path::new(file))).unwrap();
+    let psk = *descriptor.psk().expose_bytes();
+    let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), psk);
+    let node = std::sync::Arc::new(MeshNode::new(keys, config).await.unwrap());
+    node.start();
+    attach::attach_hubs(&node, descriptor.hubs(), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let channels = std::sync::Arc::new(ChannelConfigRegistry::new());
+    net_sdk::mesh::Mesh::from_node_arc(node, channels, None)
+}
+
+/// A session of `mesh` with `provider`, once the two know of each other.
+#[cfg(unix)]
+async fn reach(mesh: &net_sdk::mesh::Mesh, provider: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while let Err(e) = mesh.ensure_session(provider, Duration::from_secs(10)).await {
+        assert!(std::time::Instant::now() < deadline, "{e}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Call the echo tool: its answer, or why there is none.
+#[cfg(unix)]
+async fn echo(mesh: &net_sdk::mesh::Mesh, provider: u64) -> Result<(), String> {
+    let body = br#"{"message":"hello"}"#.to_vec().into();
+    let call = mesh.call(provider, "journey_echo", body, Default::default());
+    match tokio::time::timeout(Duration::from_secs(5), call).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("no answer".into()),
+    }
+}
+
 /// Being named with `--allow` is about who somebody is, not who they say they
 /// are. Everybody on an open mesh has its key and can read who else is there.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_impostor_of_an_allowed_caller_cannot_run_its_tools() {
-    use net::adapter::net::{ChannelConfigRegistry, EntityKeypair, MeshNode, MeshNodeConfig};
-    use net_sdk::enrollment::{attach, descriptor::MeshDescriptor};
+    use net::adapter::net::EntityKeypair;
 
     let street = Fx::new();
     let (_hub, mesh) = street.hub();
-    let (file, _) = mesh.split_once('#').unwrap();
-    let descriptor = MeshDescriptor::inspect(&text(Path::new(file))).unwrap();
-
     let owner = EntityKeypair::generate();
     let a = Fx::new();
-    let audit = a.path("invocations.jsonl");
-    let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut wrap = a.command();
-    wrap.args(["--output", "ndjson", "--timeout", "30s", "wrap", "echo"])
-        .args(["--mesh", &mesh, "--allow"])
-        .arg(format!("{:#x}", owner.origin_hash()))
-        .args(["--", "python3"])
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/capability_server.py"
-        ))
-        .arg(&audit)
-        .arg(control.local_addr().unwrap().to_string());
-    let mut wrap = tokio::process::Command::from(wrap);
-    wrap.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut provider = wrap.kill_on_drop(true).spawn().unwrap();
-    let served = tokio::time::timeout(Duration::from_secs(30), control.accept());
-    let _control = served.await.expect("the provider starts").unwrap();
-    let mut events = tokio::io::BufReader::new(provider.stdout.take().unwrap()).lines();
-    let wrapped: Value = serde_json::from_str(&events.next_line().await.unwrap().unwrap()).unwrap();
-    let id = wrapped["connection"]["node_id"].as_str().unwrap();
-    let id = u64::from_str_radix(id.trim_start_matches("0x"), 16).unwrap();
+    let origin = format!("{:#x}", owner.origin_hash());
+    let provider = Echo::start(&a, &mesh, &["--allow", &origin]).await;
 
-    let calls = || std::fs::read_to_string(&audit).map_or(0, |a| a.lines().count());
-    let call = |keys: EntityKeypair, prove: bool| {
-        let psk = *descriptor.psk().expose_bytes();
-        let hubs = descriptor.hubs().to_vec();
-        async move {
-            let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), psk);
-            let node = std::sync::Arc::new(MeshNode::new(keys, config).await.unwrap());
-            node.start();
-            let wait = Duration::from_secs(10);
-            attach::attach_hubs(&node, &hubs, wait).await.unwrap();
-            let mesh = net_sdk::mesh::Mesh::from_node_arc(
-                node.clone(),
-                std::sync::Arc::new(ChannelConfigRegistry::new()),
-                None,
-            );
-            let deadline = std::time::Instant::now() + Duration::from_secs(60);
-            while let Err(e) = mesh.ensure_session(id, wait).await {
-                assert!(std::time::Instant::now() < deadline, "{e}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            if prove {
-                node.reannounce_current_capabilities().await.unwrap();
-                node.prove_identity_to(id).await.unwrap();
-            }
-            let body = br#"{"message":"hello"}"#.to_vec().into();
-            let call = mesh.call(id, "journey_echo", body, Default::default());
-            let reply = tokio::time::timeout(Duration::from_secs(5), call).await;
-            let _ = mesh.shutdown().await;
-            reply.map(|r| r.map(|r| r.body))
-        }
-    };
     // The owner calls once and leaves; the provider goes on knowing it.
-    let real = call(owner.clone(), true).await;
-    assert_eq!(calls(), 1, "the control: the owner may call: {real:?}");
+    let real = stranger(&mesh, owner.clone()).await;
+    reach(&real, provider.id).await;
+    real.node().reannounce_current_capabilities().await.unwrap();
+    real.prove_identity_to(provider.id).await.unwrap();
+    let reply = echo(&real, provider.id).await;
+    let _ = real.shutdown().await;
+    assert_eq!(
+        provider.calls(),
+        1,
+        "the control: the owner may call: {reply:?}"
+    );
+
     // With the public half alone it has the owner's node id and origin.
     let impostor = EntityKeypair::public_only(owner.entity_id().clone());
-    let reply = call(impostor, false).await;
-    assert_eq!(calls(), 1, "the tool ran for an impostor: {reply:?}");
+    let impostor = stranger(&mesh, impostor).await;
+    reach(&impostor, provider.id).await;
+    let reply = echo(&impostor, provider.id).await;
+    let _ = impostor.shutdown().await;
+    assert_eq!(
+        provider.calls(),
+        1,
+        "the tool ran for an impostor: {reply:?}"
+    );
+}
+
+/// `--public` opens one provider's tools to anyone, within limits. The
+/// provider beside it stays its owner's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_calls_a_public_tool_within_its_limits() {
+    use net::adapter::net::EntityKeypair;
+
+    let street = Fx::new();
+    let (_hub, mesh) = street.hub();
+    let (a, b) = (Fx::new(), Fx::new());
+    let public = ["--public", "--no-credentials", "--force"];
+    let limits = ["--per-caller-limit", "2", "--total-limit", "3"];
+    let open = Echo::start(&a, &mesh, &[&public[..], &limits[..]].concat()).await;
+    let owned = Echo::start(&b, &mesh, &[]).await;
+    assert_eq!(open.wrapped["visibility"], "public");
+    assert_eq!(open.wrapped["scope"], "anyone");
+    assert_eq!(open.wrapped["limits"]["calls_per_minute"], 3);
+    assert_eq!(owned.wrapped["visibility"], "owner_only");
+    assert!(owned.wrapped.get("limits").is_none());
+
+    // Strangers drive the public one, so it does not get this shell's secrets.
+    let env = |fx: &Fx| text(&fx.path("env"));
+    assert!(env(&b).contains("UNRELATED_SECRET"), "the control");
+    assert!(!env(&a).contains("UNRELATED_SECRET"), "{}", env(&a));
+
+    let first = stranger(&mesh, EntityKeypair::generate()).await;
+    reach(&first, open.id).await;
+    reach(&first, owned.id).await;
+    let refused = echo(&first, owned.id).await.unwrap_err();
+    assert!(refused.contains("owner scope"), "{refused}");
+    echo(&first, open.id).await.unwrap();
+    echo(&first, open.id).await.unwrap();
+    let refused = echo(&first, open.id).await.unwrap_err();
+    assert!(refused.contains("from one caller"), "{refused}");
+
+    // Another identity gets its own share, but not past the total.
+    let second = stranger(&mesh, EntityKeypair::generate()).await;
+    reach(&second, open.id).await;
+    echo(&second, open.id).await.unwrap();
+    let refused = echo(&second, open.id).await.unwrap_err();
+    assert!(refused.contains("takes 3 calls a minute"), "{refused}");
+    assert_eq!((open.calls(), owned.calls()), (3, 0));
+    let _ = first.shutdown().await;
+    let _ = second.shutdown().await;
+}
+
+/// A server with a credential is never opened to strangers, and one that may
+/// have some only on the owner's word. Nothing is joined or started first.
+#[test]
+fn a_tool_that_may_hold_credentials_is_not_made_public() {
+    let fx = Fx::new();
+    let public = |flags: &[&str], server: &[&str]| {
+        let head = ["wrap", "x", "--mesh", "never-joined", "--public"];
+        fx.refused(&[&head[..], flags, &["--"], server].concat())
+    };
+    let sure = ["--no-credentials", "--force"];
+    let unknown = public(&[], &["server"]);
+    assert!(unknown.contains("--no-credentials --force"), "{unknown}");
+    let key = [&sure[..], &["--env", "GITHUB_TOKEN=hunter2"]].concat();
+    for (flags, server, says) in [
+        (&key[..], &["server"][..], "GITHUB_TOKEN"),
+        (&sure, &["server", "--api-key=hunter2"], "-api-key"),
+        (&sure, &["server", "db://me:hunter2@host/x"], "password"),
+        (&sure, &["npx", "server-github"], "external service"),
+    ] {
+        let refused = public(flags, server);
+        assert!(refused.contains(says), "{refused}");
+        assert!(!refused.contains("hunter2"), "{refused}");
+    }
+    // Whom to let in is one question with one answer.
+    let both = public(&[&sure[..], &["--allow", "0x1"]].concat(), &["server"]);
+    assert!(both.contains("cannot be used with"), "{both}");
 }

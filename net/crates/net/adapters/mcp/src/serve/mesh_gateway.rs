@@ -49,7 +49,7 @@ use crate::wrap::descriptor::{
     credential_status_key, schema_hash, schema_hash_key, substitutability_key,
 };
 use crate::wrap::invoke::{
-    ERR_BAD_REQUEST, ERR_DELEGATION, ERR_OWNER_SCOPE, ERR_PAYMENT, ERR_POLICY, ERR_TOOL,
+    ERR_BAD_REQUEST, ERR_BUSY, ERR_DELEGATION, ERR_OWNER_SCOPE, ERR_PAYMENT, ERR_POLICY, ERR_TOOL,
     ERR_UPSTREAM,
 };
 use crate::wrap::DelegationSigner;
@@ -741,7 +741,9 @@ fn map_invoke_server_error(
             .unwrap_or_else(|_| CallToolResult::text_error(message))),
         // The bridge couldn't reach the tool, or the request was malformed
         // (should not happen — we pre-validate). Surface in-band.
-        ERR_UPSTREAM | ERR_BAD_REQUEST => Ok(CallToolResult::text_error(message)),
+        // So is a public tool that has had its share of calls: the message says
+        // when to try again.
+        ERR_UPSTREAM | ERR_BAD_REQUEST | ERR_BUSY => Ok(CallToolResult::text_error(message)),
         _ => Ok(CallToolResult::text_error(format!(
             "provider error {status:#06x}: {message}"
         ))),

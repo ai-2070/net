@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use super::delegation::{DelegationGate, HDR_DELEGATION, HDR_DELEGATION_SIG};
 use super::policy::{InvokePolicy, PolicyContext, PolicyDecision};
+use super::public::{CallLimiter, Caller, PublicLimits};
 use super::stdio::StdioMcpClient;
 use super::McpError;
 use crate::spec::CallToolResult;
@@ -65,6 +66,10 @@ pub const ERR_PAYMENT: u16 = net_sdk::tool_payment::ERR_PAYMENT;
 /// [`ERR_OWNER_SCOPE`] / [`ERR_DELEGATION`], never a tool-level `is_error`.
 /// (0x8007: 0x8006 was taken by [`ERR_PAYMENT`] when the branches merged.)
 pub const ERR_POLICY: u16 = 0x8007;
+/// A public tool has had its share of calls, from this caller or from
+/// everybody ([`super::public::PublicLimits`]). It did not run; the message
+/// says when to try again. (`0x8008` is A2A's.)
+pub const ERR_BUSY: u16 = 0x8009;
 
 /// Find the first request header named `name` in `ctx.payload.headers`
 /// (`Vec<(String, Vec<u8>)>` — the substrate's `RpcHeader` alias). First match
@@ -108,9 +113,11 @@ fn payment_refusal(
 #[derive(Debug, Clone, Default)]
 pub struct OwnerScope {
     allowed: HashSet<u64>,
-    /// Admit every caller — the mechanism behind the (deferred) `--public`
-    /// exposure. Never set from the CLI in v0 (owner-only is the default).
+    /// Admit every caller.
     all: bool,
+    /// What strangers may use up, for [`Self::public`]. Shared by the clones,
+    /// so by every tool of a publication.
+    limiter: Option<Arc<CallLimiter>>,
 }
 
 impl OwnerScope {
@@ -121,18 +128,32 @@ impl OwnerScope {
         Self {
             allowed,
             all: false,
+            limiter: None,
         }
     }
 
-    /// Admit **any** caller — the eventual backing for `net wrap --public`,
-    /// which is deferred (not in v0), so this is not reachable from the CLI.
-    /// Provided for explicit public opt-in and to isolate the invoke/translate
-    /// path from the gate in tests.
+    /// Admit **any** caller, with no limit on how often. For a mesh whose
+    /// members are trusted with that; [`Self::public`] is for strangers.
     pub fn any() -> Self {
         Self {
             allowed: HashSet::new(),
             all: true,
+            limiter: None,
         }
+    }
+
+    /// Admit any caller, within `limits` (`net-mesh wrap --public`). Such a
+    /// publication is refused unless its credential status is `none`.
+    pub fn public(limits: PublicLimits) -> Self {
+        Self {
+            limiter: Some(Arc::new(CallLimiter::new(limits))),
+            ..Self::any()
+        }
+    }
+
+    /// Whether this is [`Self::public`].
+    pub fn is_public(&self) -> bool {
+        self.limiter.is_some()
     }
 
     /// Widen the scope to also admit `origin` (`net wrap --allow peer:<id>`).
@@ -357,6 +378,22 @@ impl RpcHandler for WrapInvokeHandler {
             }
         };
 
+        //     A public tool takes only so much from strangers. Before anything
+        //     is done with the call, and held until it has ended.
+        let limiter = self.scope.limiter.as_ref().filter(|_| !delegated);
+        let _running = match limiter {
+            Some(limiter) => Some(
+                limiter
+                    .enter(Caller::of(&ctx), std::time::Instant::now())
+                    .map_err(|message| RpcHandlerError::Application {
+                        code: ERR_BUSY,
+                        message,
+                    })?,
+            ),
+            None => None,
+        };
+        let call_timeout = limiter.map(|l| l.limits().call_timeout);
+
         // [2] Translate the request body into tool arguments — BEFORE the
         //     payment and policy gates, so a structurally invalid call (one
         //     that can never execute) is rejected as ERR_BAD_REQUEST without
@@ -448,6 +485,12 @@ impl RpcHandler for WrapInvokeHandler {
             () = ctx.cancellation.cancelled() => {
                 return Err(RpcHandlerError::Internal("the call was cancelled".into()));
             }
+            limit = overrun(call_timeout) => {
+                return Err(RpcHandlerError::Application {
+                    code: ERR_UPSTREAM,
+                    message: format!("a call to this public tool may run for {limit:?}"),
+                });
+            }
         };
         let result = called.map_err(|e| RpcHandlerError::Application {
             code: ERR_UPSTREAM,
@@ -467,6 +510,17 @@ impl RpcHandler for WrapInvokeHandler {
         }
         let body = encode_result(&result).map_err(RpcHandlerError::Internal)?;
         Ok(Self::ok(body))
+    }
+}
+
+/// Returns when a call with this limit has run for too long.
+async fn overrun(limit: Option<std::time::Duration>) -> std::time::Duration {
+    match limit {
+        Some(limit) => {
+            tokio::time::sleep(limit).await;
+            limit
+        }
+        None => std::future::pending().await,
     }
 }
 

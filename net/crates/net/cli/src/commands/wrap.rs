@@ -20,9 +20,12 @@ use std::path::PathBuf;
 
 use clap::Args;
 use net_mcp::spec::Implementation;
+use net_mcp::wrap::descriptor::{
+    INVOCATION_SCOPE_ANYONE, INVOCATION_SCOPE_SAME_ROOT, VISIBILITY_OWNER_ONLY, VISIBILITY_PUBLIC,
+};
 use net_mcp::wrap::{
-    CredentialOverride, DelegationAudit, DelegationGate, ServerPublisher, Substitutability,
-    WrapConfig,
+    check_public, CredentialOverride, DelegationAudit, DelegationGate, OwnerScope, PublicLimits,
+    ServerPublisher, Substitutability, WrapConfig, WrapEnv,
 };
 use net_sdk::delegation::RevocationRegistry;
 use net_sdk::identity::EntityId;
@@ -68,6 +71,9 @@ enum WrapEvent<'a> {
         /// the origin allowlist (`None`/omitted when no gate is configured).
         #[serde(skip_serializing_if = "Option::is_none")]
         delegation_root: Option<&'a str>,
+        /// What strangers may use up, with `--public`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<Limits>,
     },
     /// The wrapped server changed its tool set; the mesh was reconciled.
     ToolsChanged {
@@ -76,6 +82,12 @@ enum WrapEvent<'a> {
     },
     /// The wrapped server exited; capabilities were withdrawn.
     ServerExited,
+}
+
+#[derive(serde::Serialize)]
+struct Limits {
+    calls_per_minute: u32,
+    calls_per_minute_per_caller: u32,
 }
 
 #[derive(serde::Serialize)]
@@ -130,6 +142,27 @@ pub struct WrapArgs {
     /// subagent) is logged. Owner-scope still applies to callers with no chain.
     #[arg(long = "owner-root", value_name = "ENTITY_ID_HEX")]
     pub owner_root: Option<String>,
+
+    /// Let anyone on the open mesh call these tools. They run as you, so a
+    /// stranger can ask them for whatever they can reach here. Needs
+    /// `--no-credentials --force`, and is refused for a server that is seen to
+    /// hold a credential. The server gets a minimal environment; pass what
+    /// else it needs with `--env`.
+    #[arg(long, requires = "mesh", conflicts_with_all = ["allow", "owner_root", "credentialed"])]
+    pub public: bool,
+
+    /// Calls a minute that one caller of a `--public` tool gets.
+    #[arg(long, value_name = "CALLS", requires = "public",
+          default_value_t = PublicLimits::default().per_caller,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub per_caller_limit: u32,
+
+    /// Calls a minute that everybody together gets. Anyone can make another
+    /// identity, so this is the limit that holds.
+    #[arg(long, value_name = "CALLS", requires = "public",
+          default_value_t = PublicLimits::default().total,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub total_limit: u32,
 
     /// Path to the machine-shared delegation-revocation store the gate honors
     /// (default: the per-user shared file). A revocation written there — of a
@@ -251,6 +284,22 @@ pub async fn run(
             );
         }
         return view.emit(output);
+    }
+
+    let (program, prog_args) = args
+        .command
+        .split_first()
+        .ok_or_else(|| invalid_args("the wrapped command after `--` is empty"))?;
+    let envs = parse_env_pairs(&args.env)?;
+    let credentials = resolve_credential_override(args.credentialed, args.no_credentials);
+    if args.public {
+        // Before anything is joined or started.
+        let server = WrapEnv {
+            program,
+            args: prog_args,
+            envs: &envs,
+        };
+        check_public(&server, credentials, args.force).map_err(|e| invalid_args(e.to_string()))?;
     }
 
     // A delegation gate must start from its revocation floors. Load the
@@ -383,11 +432,6 @@ pub async fn run(
     let mesh = std::sync::Arc::new(mesh);
 
     // Parse the rest of the operator's intent.
-    let (program, prog_args) = args
-        .command
-        .split_first()
-        .ok_or_else(|| invalid_args("the wrapped command after `--` is empty"))?;
-    let envs = parse_env_pairs(&args.env)?;
     let allow = parse_allow_origins(&args.allow)?;
 
     let mut config = WrapConfig::owner_only(
@@ -397,14 +441,25 @@ pub async fn run(
         },
         mesh.origin_hash(),
     );
-    config.credential_override =
-        resolve_credential_override(args.credentialed, args.no_credentials);
+    config.credential_override = credentials;
     config.force = args.force;
     config.substitutability = if args.substitutable {
         Substitutability::ProviderEquivalent
     } else {
         Substitutability::ProviderLocal
     };
+    if args.public {
+        config.scope = OwnerScope::public(PublicLimits {
+            per_caller: args.per_caller_limit,
+            total: args.total_limit,
+            ..PublicLimits::default()
+        });
+        eprintln!(
+            "net-mesh wrap: anyone on this mesh can call these tools, and they run as you \
+             ({} calls a minute, {} from one caller)",
+            args.total_limit, args.per_caller_limit
+        );
+    }
     // Widen the local enforcement scope by ref so the origins remain available
     // to report in the output event below.
     for &origin in &allow {
@@ -480,10 +535,20 @@ pub async fn run(
             name: &args.name,
             tools: publication.tools(),
             skipped: publication.skipped_tools(),
-            visibility: "owner_only",
-            scope: "same_root_identity",
+            visibility: match args.public {
+                true => VISIBILITY_PUBLIC,
+                false => VISIBILITY_OWNER_ONLY,
+            },
+            scope: match args.public {
+                true => INVOCATION_SCOPE_ANYONE,
+                false => INVOCATION_SCOPE_SAME_ROOT,
+            },
             allowed_origins: &allow,
             delegation_root: args.owner_root.as_deref(),
+            limits: args.public.then_some(Limits {
+                calls_per_minute: args.total_limit,
+                calls_per_minute_per_caller: args.per_caller_limit,
+            }),
         },
     )
     .map_err(|e| generic(format!("write output: {e}")))?;
@@ -708,6 +773,7 @@ mod tests {
             scope: "same_root_identity",
             allowed_origins: allow,
             delegation_root: None,
+            limits: None,
         })
         .unwrap()
     }
@@ -726,6 +792,7 @@ mod tests {
             scope: "same_root_identity",
             allowed_origins: &[],
             delegation_root: Some(&root_hex),
+            limits: None,
         })
         .unwrap();
         // The delegation admission path is reported alongside the origin allowlist.

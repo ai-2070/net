@@ -586,13 +586,13 @@ One command joins and runs, and the same one runs again later. `<DESCRIPTOR>` is
 |---|---|
 | `up --mesh <MESH>` | Join if needed, then run a node on it. |
 | `join <DESCRIPTOR>#<ROOT_HEX>` | Join and check that a hub answers, without running a node. Reports the node's `origin_hash`, which a provider's `wrap --allow` takes. |
-| `wrap <NAME> --mesh <MESH> -- <COMMAND>` | Provide tools on it. Still owner-only unless `--allow` or `--owner-root` widens that. |
+| `wrap <NAME> --mesh <MESH> -- <COMMAND>` | Provide tools on it. Still owner-only unless `--allow` or `--owner-root` widens that, or `--public` opens them to everybody ([what that means](/docs/guides/wrap-mcp-server#open-a-tool-to-strangers)). |
 | `mcp serve --mesh <MESH>` | Use what others provide. |
 | `node status / down / leave --mesh <NAME>` | The node of that mesh. `leave` needs it stopped, is recorded on this machine only, and `join <NAME> --rejoin` undoes it. |
 
 Each mesh has its own state directory, so its node has its own identity and runs beside your other nodes. `wrap` and `mcp serve` have one each as well; a second `mcp serve` at the same time needs its own `--state-dir`. A state directory never holds both an open and a private mesh.
 
-Everybody on an open mesh can see what a node announces and the address it connects from. Joining gives nobody the right to call your tools.
+Everybody on an open mesh can see what a node announces and the address it connects from. Joining gives nobody the right to call your tools; only `wrap --public` does.
 
 A node keeps trying the hubs in the descriptor's order when it loses one. To run a hub, list it in the descriptor (`hub-contact`, below), then run `up --mesh` there with the same `--state-dir` and a fixed `--bind`.
 

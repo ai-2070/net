@@ -39,6 +39,8 @@ net-mesh wrap <name> [OPTIONS] -- <stdio-mcp-server-command...>
 | `--identity <file>`                       | operator identity (`seed_hex`); owner-only scoping keys on it                   |
 | `--env KEY=VALUE`                         | env for the child server (repeatable); **stays local, never transits the mesh** |
 | `--allow <origin>`                        | admit an extra caller origin beyond the owner (repeatable)                      |
+| `--public`                                | let anyone on the open mesh call the tools (needs `--mesh` and `--no-credentials --force`) |
+| `--per-caller-limit / --total-limit <n>`  | calls a minute that a `--public` tool takes from one caller (30) and in all (300) |
 | `--credentialed`                          | force credential status up (always allowed)                                     |
 | `--no-credentials --force`                | force credential status down (requires `--force`)                               |
 | `--substitutable`                         | declare the tools interchangeable across providers (enables failover)           |
@@ -46,7 +48,8 @@ net-mesh wrap <name> [OPTIONS] -- <stdio-mcp-server-command...>
 
 Builds a node, **joins the mesh via a peer** (it does not bootstrap the first
 node), reads `tools/list`, and announces each tool as a capability with
-`compat_tier: "mcp_bridge"`, `visibility: owner_only`. Long-running; emits
+`compat_tier: "mcp_bridge"` and `visibility: owner_only`, or `public` with
+`--public`. Long-running; emits
 `wrapped` → `tools_changed` → `server_exited` lifecycle events.
 
 ### `net-mesh mcp serve` (demand side)

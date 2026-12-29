@@ -136,6 +136,39 @@ impl Inner {
     }
 }
 
+/// Whether a program needs this variable to start, wherever it runs.
+fn is_basic_env(name: &str) -> bool {
+    const BASIC: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TZ",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        // Windows.
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "USERNAME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    ];
+    let name = name.to_ascii_uppercase();
+    BASIC.contains(&name.as_str()) || name.starts_with("LC_")
+}
+
 impl StdioMcpClient {
     /// Spawn `program args…` as a stdio MCP server and connect. `envs` are
     /// added to the child's environment — this is where a wrapped tool's
@@ -149,7 +182,30 @@ impl StdioMcpClient {
         envs: &[(String, String)],
         client_info: Implementation,
     ) -> Result<Self, McpError> {
+        Self::spawn_command(Command::new(program), args, envs, client_info)
+    }
+
+    /// [`Self::spawn`], but of this process's environment the server gets
+    /// only what programs need to start. A shell often holds secrets that
+    /// have nothing to do with the server.
+    pub async fn spawn_with_minimal_env(
+        program: &str,
+        args: &[String],
+        envs: &[(String, String)],
+        client_info: Implementation,
+    ) -> Result<Self, McpError> {
         let mut cmd = Command::new(program);
+        cmd.env_clear();
+        cmd.envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_basic_env)));
+        Self::spawn_command(cmd, args, envs, client_info)
+    }
+
+    fn spawn_command(
+        mut cmd: Command,
+        args: &[String],
+        envs: &[(String, String)],
+        client_info: Implementation,
+    ) -> Result<Self, McpError> {
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

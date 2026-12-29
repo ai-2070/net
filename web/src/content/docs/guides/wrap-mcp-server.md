@@ -82,8 +82,37 @@ net-mesh wrap github --allow 0x<caller-origin> --allow 0x<other-origin> \
 
 `--allow` widens the _local_ enforcement beyond the owner; the announced scope
 label stays the owner identity, so consumers read the reported `allowed_origins`
-to know who may actually invoke. There is no flag that grants blanket mesh-wide
-invocation — widening is always an explicit, per-origin decision.
+to know who may actually invoke.
+
+## Open a tool to strangers
+
+On an open mesh, `--public` lets anyone call the tools:
+
+```
+net-mesh wrap weather --mesh street --public --no-credentials --force \
+  -- python3 weather_server.py
+```
+
+**The server runs as you.** A stranger can ask it for anything that it can read or
+do on this machine, your files included. Open only a server whose tools you would
+let anyone use, and run it in a container or under another account if in doubt.
+
+- **No credentials.** You have to say that the server holds none, with
+  `--no-credentials --force`. It is refused all the same when a credential is in
+  plain sight: an `--env` name or an option that looks like a secret, an address
+  with a password in it, or a known client of an external service. This does not
+  find a secret that the server reads from a file.
+- **A minimal environment.** The server does not get the variables of your shell,
+  only what programs need to start (`PATH`, `HOME` and the like). Pass what else it
+  needs with `--env`.
+- **Limits.** One caller gets 30 calls a minute and everybody together 300; change
+  that with `--per-caller-limit` and `--total-limit`. At most 16 calls run at once, 2
+  of one caller, for up to 60 seconds each. Anyone can make another identity, so the
+  total is the limit that holds, and one person can use all of it up.
+
+`--public` cannot be combined with `--allow` or `--owner-root`. To offer some tools
+to everybody and others to a few, run `wrap` twice. If the server adds a tool while
+it runs, that one is public too.
 
 ## Credential status
 

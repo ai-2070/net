@@ -81,6 +81,15 @@ pub enum ClassifyError {
     /// plan requires `--force` to confirm the operator means it.
     #[error("--no-credentials lowers the credential status; pass --force to confirm")]
     DownwardOverrideRequiresForce,
+    /// Strangers would get to use a credential.
+    #[error("a public tool may not hold credentials, and this server has one: {0}")]
+    PublicWithCredentials(String),
+    /// Nobody said whether the server holds credentials.
+    #[error(
+        "a public tool may not hold credentials, and it is not known whether this server does; \
+         if it has none, say so with --no-credentials --force"
+    )]
+    PublicWithUnknownCredentials,
 }
 
 /// Substrings that mark an environment variable **key** as secret-shaped.
@@ -144,7 +153,7 @@ pub fn classify(
         CredentialOverride::Detect => {}
     }
 
-    if env_has_secret(env.envs) {
+    if secret_env(env.envs).is_some() {
         return Ok(CredentialStatus::Credentialed);
     }
     if is_known_external_api(env.program, env.args) {
@@ -154,11 +163,74 @@ pub fn classify(
     Ok(CredentialStatus::Unknown)
 }
 
-/// True if any env-addition key looks secret-shaped.
-fn env_has_secret(envs: &[(String, String)]) -> bool {
-    envs.iter().any(|(k, _)| {
+/// The first env-addition key that looks secret-shaped.
+fn secret_env(envs: &[(String, String)]) -> Option<&str> {
+    let secret = |k: &str| {
         let upper = k.to_ascii_uppercase();
         SECRET_KEY_MARKERS.iter().any(|m| upper.contains(m))
+    };
+    envs.iter().map(|(k, _)| k.as_str()).find(|k| secret(k))
+}
+
+/// Whether the server may be opened to strangers.
+///
+/// `--no-credentials --force` settles what is not known. It does not outweigh
+/// a credential in plain sight, which it does for a tool of the owner's own.
+pub fn check_public(
+    env: &WrapEnv,
+    over: CredentialOverride,
+    force: bool,
+) -> Result<(), ClassifyError> {
+    let seen = secret_env(env.envs)
+        .map(|key| format!("--env {key}"))
+        .or_else(|| secret_arg(env.args))
+        .or_else(|| {
+            is_known_external_api(env.program, env.args)
+                .then(|| "it is a client of an external service".to_string())
+        });
+    if let Some(seen) = seen {
+        return Err(ClassifyError::PublicWithCredentials(seen));
+    }
+    match classify(env, over, force)? {
+        CredentialStatus::None => Ok(()),
+        CredentialStatus::Credentialed => Err(ClassifyError::PublicWithCredentials(
+            "--credentialed says so".into(),
+        )),
+        _ => Err(ClassifyError::PublicWithUnknownCredentials),
+    }
+}
+
+/// What option names end with whose value is a secret. `--max-tokens` is not
+/// one.
+const SECRET_OPTION_ENDINGS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "credentials",
+    "bearer",
+    "api-key",
+    "apikey",
+    "access-key",
+    "private-key",
+];
+
+/// The first argument that carries a secret: an option named for one, or an
+/// address with a password in it. Never repeats the secret itself.
+fn secret_arg(args: &[String]) -> Option<String> {
+    args.iter().find_map(|arg| {
+        if let Some(option) = arg.strip_prefix('-') {
+            let name = option.split('=').next().unwrap_or(option);
+            let plain = name.to_ascii_lowercase().replace('_', "-");
+            if SECRET_OPTION_ENDINGS.iter().any(|end| plain.ends_with(end)) {
+                return Some(format!("the option -{name}"));
+            }
+        }
+        let (_, address) = arg.split_once("://")?;
+        let authority = address.split(['/', '?', '#']).next()?;
+        let (user, _) = authority.rsplit_once('@')?;
+        user.contains(':')
+            .then(|| "an address with a password in it".to_string())
     })
 }
 
@@ -305,5 +377,31 @@ mod tests {
         never_none("npx", &["-y", "server-github"], &[]);
         never_none("x", &["y"], &[("GITHUB_TOKEN", "t")]);
         never_none("random", &[], &[("PATH", "/usr/bin")]);
+    }
+
+    #[test]
+    fn a_public_server_shows_no_credential() {
+        let check = |args: &[&str], envs: &[(&str, &str)], over, force| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let own = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+            let envs: Vec<(String, String)> = envs.iter().map(own).collect();
+            let env = WrapEnv {
+                program: "server",
+                args: &args,
+                envs: &envs,
+            };
+            check_public(&env, over, force)
+        };
+        use CredentialOverride::{Credentialed, Detect, NoCredentials};
+        let ok = |args: &[&str]| check(args, &[("CITY", "Oslo")], NoCredentials, true);
+        assert_eq!(ok(&["--max-tokens", "5", "http://a.example/x@y:z"]), Ok(()));
+        let unknown = check(&[], &[], Detect, false);
+        assert_eq!(unknown, Err(ClassifyError::PublicWithUnknownCredentials));
+        assert!(check(&[], &[], NoCredentials, false).is_err());
+        assert!(check(&[], &[], Credentialed, true).is_err());
+        assert!(check(&[], &[("DB_PASSWORD", "x")], NoCredentials, true).is_err());
+        for arg in ["--token", "--API_KEY=x", "-password", "pg://me:x@db/main"] {
+            assert!(ok(&[arg]).is_err(), "{arg}");
+        }
     }
 }
