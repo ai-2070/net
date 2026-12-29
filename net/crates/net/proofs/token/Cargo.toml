@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # The library of the Verus release that CI pins: the two move together.
-vstd = "=0.0.0-2026-12-20-0236"
+vstd = "=0.0.0-2026-12-27-0304"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(nocap_canary)", "cfg(nocap_run, values(any()))", "cfg(feature, values(\"fixtures\"))"] }
