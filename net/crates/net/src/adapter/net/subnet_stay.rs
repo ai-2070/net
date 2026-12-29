@@ -34,6 +34,14 @@ const PAUSE_LONGEST: Duration = Duration::from_secs(60);
 /// A peer's word that it holds no attachment is acted on this often at most.
 const AGAIN_AT_MOST_EVERY: Duration = Duration::from_secs(1);
 
+/// When a peer whose attachment was dropped is told, and told again as long as
+/// it has none: nothing says whether it heard.
+const TELL_AFTER: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+];
+
 /// Attempts under way at once. A verifier answers 64 at a time, for all peers.
 const AT_ONCE: usize = 32;
 
@@ -70,6 +78,9 @@ struct AtPeer {
     /// Where the peer may hold this node: the subnet it admitted it to, and
     /// those from which no answer came.
     held: Vec<SubnetRef>,
+    /// The peer said during a visit that it holds nothing. It may have said so
+    /// after the answer that the visit ends with.
+    told_out: bool,
 }
 
 impl AtPeer {
@@ -82,6 +93,7 @@ impl AtPeer {
             failures: 0,
             next: Some(now),
             held: Vec::new(),
+            told_out: false,
         }
     }
 
@@ -90,6 +102,7 @@ impl AtPeer {
         self.answer = None;
         self.failures = 0;
         self.next = Some(now);
+        self.told_out = false;
     }
 
     /// What an attempt to get into `subnet` says about where this node is.
@@ -222,6 +235,9 @@ impl State {
             self.at.remove(&visit.peer);
         } else if let Some(answer) = visited.answer {
             at.answered(answer, now);
+            if std::mem::take(&mut at.told_out) {
+                self.ask_again(visit.peer, now);
+            }
         }
     }
 
@@ -236,7 +252,11 @@ impl State {
     }
 
     fn ask_again(&mut self, peer: u64, now: Instant) {
-        if let Some(at) = self.at.get_mut(&peer).filter(|at| !at.busy) {
+        if let Some(at) = self.at.get_mut(&peer) {
+            if at.busy {
+                at.told_out = true;
+                return;
+            }
             let earliest = at.asked.map_or(now, |asked| asked + AGAIN_AT_MOST_EVERY);
             at.answer = None;
             at.next = Some(at.next.unwrap_or(earliest).min(earliest).max(now));
@@ -412,7 +432,8 @@ impl MeshNode {
     }
 
     /// Say to `peer` that this node holds no attachment of it, if so. The
-    /// failure verdict drops attachments, and the session can outlive it.
+    /// failure verdict drops attachments, and so does a revocation of others,
+    /// and the session can outlive both.
     pub(super) async fn tell_if_unattached(&self, peer: u64) {
         let Some(session) = self.peer_session_id(peer) else {
             return;
@@ -434,6 +455,7 @@ impl MeshNode {
     pub(super) fn spawn_subnet_stay_loop(self: &Arc<Self>) {
         let (weak, stay) = (Arc::downgrade(self), self.subnet_stay.clone());
         let sessions = self.session_routing.clone();
+        let contexts = self.subnet_contexts.clone();
         let (shutdown, notify) = (self.shutdown.clone(), self.shutdown_notify.clone());
         tokio::spawn(async move {
             let shutting_down = notify.notified();
@@ -453,12 +475,32 @@ impl MeshNode {
                 };
                 tokio::select! {
                     _ = stay.wake.notified() => {}
+                    _ = contexts.any_dropped() => {
+                        if let Some(node) = weak.upgrade() {
+                            node.tell_dropped(contexts.take_dropped());
+                        }
+                    }
                     _ = sessions.attach_wake.notified() => {}
                     _ = pause => {}
                     _ = &mut shutting_down => return,
                 }
             }
         });
+    }
+
+    fn tell_dropped(self: &Arc<Self>, peers: Vec<u64>) {
+        for peer in peers {
+            let weak = Arc::downgrade(self);
+            self.short_tasks.spawn(async move {
+                for pause in TELL_AFTER {
+                    tokio::time::sleep(pause).await;
+                    let Some(node) = weak.upgrade() else {
+                        return;
+                    };
+                    node.tell_if_unattached(peer).await;
+                }
+            });
+        }
     }
 
     fn subnet_stay_round(self: &Arc<Self>) -> Option<Instant> {

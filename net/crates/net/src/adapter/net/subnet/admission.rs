@@ -179,6 +179,10 @@ impl SubnetChallengeStore {
 #[derive(Debug, Default)]
 pub struct SubnetContextStore {
     by_peer: DashMap<u64, VerifiedSubnetContext>,
+    /// Peers that lost their context to a revocation or a new topology that
+    /// may not have been about them.
+    dropped: parking_lot::Mutex<Vec<u64>>,
+    any_dropped: tokio::sync::Notify,
 }
 
 impl SubnetContextStore {
@@ -286,10 +290,11 @@ impl SubnetContextStore {
 
     /// Drop contexts whose authority auth epoch is behind `current` —
     /// the off-path invalidation an accepted revocation floor
-    /// triggers. Returns how many were dropped.
+    /// triggers. Returns how many were dropped. That is everyone under the
+    /// authority: [`Self::take_dropped`] says who, so that they can be told.
     pub fn invalidate_stale_epoch(&self, authority: &EntityId, current: u64) -> usize {
         let stale = self.sample(|c| &c.authority == authority && c.subnet_auth_epoch < current);
-        self.remove_sampled(stale)
+        self.drop_and_note(stale)
     }
 
     /// Drop only `subject`'s contexts under `authority` that a subject
@@ -322,7 +327,29 @@ impl SubnetContextStore {
     /// authority must not survive it.
     pub fn invalidate_stale_topology(&self, current_topology_epoch: u32) -> usize {
         let stale = self.sample(|c| c.topology_epoch != current_topology_epoch);
-        self.remove_sampled(stale)
+        self.drop_and_note(stale)
+    }
+
+    fn drop_and_note(&self, stale: Vec<(u64, VerifiedSubnetContext)>) -> usize {
+        let peers: Vec<u64> = stale.iter().map(|(peer, _)| *peer).collect();
+        let dropped = self.remove_sampled(stale);
+        if dropped > 0 {
+            self.dropped.lock().extend(peers);
+            self.any_dropped.notify_one();
+        }
+        dropped
+    }
+
+    /// The peers whose context was dropped with everybody's since the last
+    /// call. They do not know, and one that the revocation was not about can
+    /// come back at once.
+    pub(crate) fn take_dropped(&self) -> Vec<u64> {
+        std::mem::take(&mut self.dropped.lock())
+    }
+
+    /// Returns when [`Self::take_dropped`] has something.
+    pub(crate) async fn any_dropped(&self) {
+        self.any_dropped.notified().await;
     }
 
     /// The contexts an invalidation will drop, each with the exact value it

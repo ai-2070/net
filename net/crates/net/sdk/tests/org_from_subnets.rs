@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use net::adapter::net::behavior::capability::CapabilitySet;
 use net::adapter::net::identity::EntityKeypair;
 use net::adapter::net::subnet::{
-    admission::unix_now_secs, SubnetCredentialSet, SubnetGrant, SubnetRights, SubnetSubjectFloor,
+    admission::unix_now_secs, SubnetCredentialSet, SubnetGrant, SubnetRevocationFloor,
+    SubnetRights, SubnetSubjectFloor,
 };
 use net::adapter::net::{SubnetId, SubnetPolicy, SubnetRule};
 use net_sdk::identity::Identity;
@@ -482,4 +483,48 @@ async fn a_node_that_goes_elsewhere_leaves_where_it_was() {
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert_eq!(is_at(), Some(TopologySubnetId::new(APPS)), "{n}");
     }
+}
+
+/// A floor drops everybody's attachment under its authority, and is about one
+/// scope or one generation. Who it is not about is back at once, on the same
+/// session, and who it is about stays out.
+///
+/// RED before the provider told them: they thought they were in, asked for
+/// nothing, and were refused until they reconnected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_locks_out_only_whom_it_is_about() {
+    let org = Org::new();
+    let provider = org.member(1).await.mesh;
+    let (_served, _) = serve(&provider, vec![org.at(CHASSIS), org.at(APPS)]);
+    let (spared, meant) = (org.member(2).await, org.member(3).await);
+    let mut sessions = Vec::new();
+    for (member, path) in [(&spared, DYNAMICS), (&meant, APPS)] {
+        join(member, &provider).await;
+        let set = credentials(&org.subnets, member, path);
+        let stays = member.mesh.stay_in_subnet(&set, org.at(path));
+        stays.expect("well formed");
+        let at = provider.node_id();
+        member.mesh.wait_in_subnet(at, WAIT).await.expect("inside");
+        assert_eq!(call(member).await.expect("inside"), 2);
+        sessions.push(member.mesh.node().peer_session_id(at));
+    }
+    for revision in 1..=3 {
+        let now = unix_now_secs();
+        let floor =
+            SubnetRevocationFloor::try_issue(&org.subnets, org.at(APPS), 0, 9, revision, now);
+        let floor = floor.expect("a floor");
+        let raised = provider.node().apply_subnet_floor(&floor);
+        assert_eq!(raised.expect("applied"), revision == 1, "one floor");
+        let id = spared.mesh.node_id();
+        let until = Instant::now() + WAIT;
+        while provider.node().subnet_context_for(id).is_none() {
+            assert!(Instant::now() < until, "locked out");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(call(&spared).await.expect("still inside"), 2);
+        assert!(is_refused(&meant).await, "revoked");
+    }
+    let at = provider.node_id();
+    let now = [&spared, &meant].map(|member| member.mesh.node().peer_session_id(at));
+    assert_eq!(sessions, now, "nobody reconnected");
 }
