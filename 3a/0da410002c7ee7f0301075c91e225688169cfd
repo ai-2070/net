@@ -1,0 +1,135 @@
+net/crates/net/sdk/src/enrollment/attach.rs
+  s_778d92749f7a73::t_725aec081f7018 218-221,232-261,272
+net/crates/net/sdk/src/enrollment.rs
+  s_778d92749f7a73::t_d0f228750cd967 100-105
+net/crates/net/sdk/src/mesh.rs
+  s_778d92749f7a73::t_725aec081f7018 2256-2261
+net/crates/net/cli/src/commands/joined.rs
+  s_778d92749f7a73::t_5e690ac635a017 195-197
+net/crates/net/sdk-ts/test/mesh_node_surface.test.ts
+  s_778d92749f7a73::t_31937628028fb8 35-37
+go/abi_stability_session_membership_test.go
+  s_778d92749f7a73::t_65bd2358d14eef 4,13-14
+.claude/skills/net-event-bus/examples/openmesh.rs
+  s_778d92749f7a73::t_c7e9be86b72bfe 1-68
+.github/scripts/run-skill-examples.sh
+  s_778d92749f7a73::t_c7e9be86b72bfe 129-148
+docs/data/examples.yaml
+  s_778d92749f7a73::t_c7e9be86b72bfe 233-252
+net/crates/net/include/net_org.h
+  s_778d92749f7a73::t_3f776267c3228f 128-129,131,593-601
+  s_778d92749f7a73::t_e56f8df76d4785 127,602-648
+go/org.go
+  s_778d92749f7a73::t_65bd2358d14eef 258-259
+net/crates/net/cli/src/commands/open_mesh.rs
+  s_778d92749f7a73::t_5e690ac635a017 13-16,22-26,28,40-43,51-53,61-62,75-78,81,84-94,96,100-101,103,119,126,131,144,176,188-190,193,200,206-208,275-276,322
+  s_778d92749f7a73::t_e8b657729573c8 44-50,97-99
+net/crates/net/sdk/src/enrollment/node_state.rs
+  s_778d92749f7a73::t_bde7de0abc33c0 1-300
+net/crates/net/sdk-ts/src/mesh.ts
+  s_778d92749f7a73::t_0f81fb6a13ae27 39,701-717,720-727,730-736,739
+  s_778d92749f7a73::t_5cd50ea94339c5 728
+  s_778d92749f7a73::t_93072f7b883d31 718-719,729,737-738
+  s_778d92749f7a73::t_9c581bec239bb8 740
+.claude/skills/net-event-bus/examples/README.md
+  s_778d92749f7a73::t_c7e9be86b72bfe 7-8,24,52-60
+  s_778d92749f7a73::t_60b6c5f1c5cf53 61
+net/crates/net/sdk-py/tests/test_mesh_node_surface.py
+  s_778d92749f7a73::t_31937628028fb8 27-29,56-63
+  s_778d92749f7a73::t_3d59d2580ece3c 64-65
+net/crates/net/bindings/node/src/enrollment.rs
+  s_778d92749f7a73::t_f07a0250da56de 41,698-735,745
+  s_778d92749f7a73::t_3f0a9837de7731 736-744,746,749-762
+net/crates/net/cli/src/commands/enrollment.rs
+  s_778d92749f7a73::t_5e690ac635a017 1826
+net/crates/net/bindings/go/org-ffi/src/open_mesh.rs
+  s_778d92749f7a73::t_3f776267c3228f 8-191,198,200,202-209,212,214-218
+  s_778d92749f7a73::t_a6d2ecf60300b2 1-7,192-197,199,201,210-211,213
+net/crates/net/sdk/tests/enrollment_open_mesh.rs
+  s_778d92749f7a73::t_8685725d99ebd6 16,112-186
+  s_778d92749f7a73::t_fea937029af42c 187
+.claude/skills/net-event-bus/examples/openmesh.py
+  s_778d92749f7a73::t_c7e9be86b72bfe 1-56
+net/crates/net/sdk-ts/src/index.ts
+  s_778d92749f7a73::t_31937628028fb8 54
+go/open_mesh.go
+  s_778d92749f7a73::t_0f81fb6a13ae27 125,163
+  s_778d92749f7a73::t_65bd2358d14eef 1-124,126-162,164-171
+net/crates/net/bindings/python/python/net/_net.pyi
+  s_778d92749f7a73::t_3f776267c3228f 1540-1546,4325
+  s_778d92749f7a73::t_07d0df74aaa08e 1513-1539
+.claude/skills/net-event-bus/org.md
+  s_778d92749f7a73::t_65bd2358d14eef 512
+.claude/skills/net-event-bus/examples/openmesh.c
+  s_778d92749f7a73::t_c7e9be86b72bfe 1-89
+net/crates/net/sdk/examples/open_mesh_hub.rs
+  s_778d92749f7a73::t_65bd2358d14eef 1-51
+net/crates/net/bindings/python/tests/test_open_mesh.py
+  s_778d92749f7a73::t_0f81fb6a13ae27 1-80
+net/crates/net/bindings/go/net-ffi/exports.shipped.baseline
+  s_778d92749f7a73::t_d416e7b46c3cf1 28-32,456,460-462,465
+net/crates/net/bindings/go/net-ffi/exports.baseline
+  s_778d92749f7a73::t_d416e7b46c3cf1 33-37,469,473-475,478
+net/crates/net/cli/tests/open_mesh_sdk.rs
+  s_778d92749f7a73::t_8685725d99ebd6 1-104
+.claude/skills/net-event-bus/examples/openmesh.go
+  s_778d92749f7a73::t_c7e9be86b72bfe 1-96
+go/open_mesh_test.go
+  s_778d92749f7a73::t_0f81fb6a13ae27 1-164
+net/crates/net/bindings/go/org-ffi/src/lib.rs
+  s_778d92749f7a73::t_3f776267c3228f 220-222,2594,2626
+  s_778d92749f7a73::t_113eee8de55046 219,2629-2630
+net/crates/net/cli/src/commands/lifecycle.rs
+  s_778d92749f7a73::t_bde7de0abc33c0 53-55,1655,1692-1701,1705-1707
+  s_778d92749f7a73::t_e8b657729573c8 3515-3520
+  s_778d92749f7a73::t_5e690ac635a017 52,3521-3524
+.claude/skills/net-event-bus/examples/openmesh.ts
+  s_778d92749f7a73::t_c7e9be86b72bfe 1-63
+net/crates/net/bindings/node/test/open_mesh.test.ts
+  s_778d92749f7a73::t_0f81fb6a13ae27 1-89
+net/crates/net/sdk/src/enrollment/local.rs
+  s_778d92749f7a73::t_725aec081f7018 580-589
+  s_778d92749f7a73::t_d0f228750cd967 1-30,32-33,35-112,114-122,137-250,252,254,258,268-302,309,311,319-378,381-579,590-610,614-635,660,680-682
+  s_778d92749f7a73::t_5e690ac635a017 31,34,113,123-136,251,253,255-257,259-267,303-308,310,312-318,379-380,611-613,636-659,661-679
+net/crates/net/sdk-py/src/net_sdk/mesh.py
+  s_778d92749f7a73::t_c7e9be86b72bfe 34
+  s_778d92749f7a73::t_1c5703f3719cef 1338-1344
+  s_778d92749f7a73::t_0f81fb6a13ae27 307-356
+  s_778d92749f7a73::t_f6d2011f610bac 357,1345
+net/crates/net/sdk/Cargo.toml
+  s_778d92749f7a73::t_0f81fb6a13ae27 482-484
+  s_778d92749f7a73::t_3e26b0a578f525 481
+go/mesh.go
+  s_778d92749f7a73::t_65bd2358d14eef 600-601,662,698
+net/crates/net/bindings/node/src/lib.rs
+  s_778d92749f7a73::t_3f776267c3228f 2280,2998-3017
+  s_778d92749f7a73::t_f07a0250da56de 3418-3435
+  s_778d92749f7a73::t_99ddeba1535fde 1941-1943,2254-2255,2259-2279,2281-2284,3018-3019,3284-3288,3299-3302,3328-3330,3436-3438
+net/crates/net/bindings/python/src/lib.rs
+  s_778d92749f7a73::t_3f776267c3228f 2107,3281-3300,4122-4129,4770-4784
+  s_778d92749f7a73::t_0dca972c1d4005 1601-1603,2082-2106,2108-2144,2148-2164,4785-4787
+.github/scripts/check-rpc-abi-parity.py
+  s_778d92749f7a73::t_71dbab27657ae2 116
+  s_778d92749f7a73::t_5d0bd884bf5a15 71-72,101,114-115,319,541
+  s_778d92749f7a73::t_3759683daba7b1 113,244
+net/crates/net/src/adapter/net/mesh.rs
+  s_778d92749f7a73::t_423aad8541642d 14347-14357
+net/crates/net/src/ffi/mesh.rs
+  s_778d92749f7a73::t_c31653b7887f84 666-678,950,952
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3a0da410002c7ee7f0301075c91e225688169cfd",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
