@@ -793,7 +793,7 @@ pub(super) fn admit_batch(
         requested_reliable,
         lossy: false,
         credit: CreditMode::Unconditional,
-        congestion: false,
+        congestion: Congestion::Exempt,
         reservation: None,
     }) {
         TxAdmission::Admitted(ticket) => Ok(ticket),
@@ -1599,7 +1599,7 @@ use super::router::{NetRouter, RouterConfig};
 #[cfg(feature = "cortex")]
 use super::service_descriptions::{DescribeServiceError, ServiceDescription, ServiceDescriptions};
 use super::session::{
-    ControlDebitGuard, CreditMode, NetSession, StreamCloseOutcome, StreamDrainState,
+    Congestion, ControlDebitGuard, CreditMode, NetSession, StreamCloseOutcome, StreamDrainState,
     StreamLifetime, StreamState, StreamTerminalCause, TxAdmission, TxCallReservation, TxRequest,
     CONTROL_STREAM_ID,
 };
@@ -55923,7 +55923,9 @@ impl MeshNode {
         // window.
         //
         // What does not fit a packet of the size for this peer goes in several, of
-        // which the admission takes the sequences and the credit together.
+        // which the admission takes the sequences, the credit and the room in the
+        // congestion window together. So nothing is refused after the first packet,
+        // and none of them waits while the caller holds up other subscribers.
         let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
         let packing = packing_towards(&self.sink, peer_node_id, &session, &dest_addr, largest);
         let packets = Packets::pack(events.iter().cloned(), packing);
@@ -55956,7 +55958,8 @@ impl MeshNode {
                 requested_reliable: reliable,
                 lossy: false,
                 credit: CreditMode::Windowed,
-                congestion: true,
+                // A caller that is told of backpressure sends all of it again.
+                congestion: Congestion::AllPackets,
                 reservation: None,
             }) {
                 TxAdmission::Admitted(ticket) => break ticket,
@@ -56044,17 +56047,6 @@ impl MeshNode {
         };
         let mut dropped_for_test = false;
         for (index, (events, wire_bytes)) in packets.packets.iter().enumerate() {
-            // The admission asked for the first one's room in the congestion window.
-            while !ticket.try_clear(*wire_bytes) {
-                if tokio::time::Instant::now() >= credit_deadline {
-                    return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
-                        "publish: stream {:#x} {PUBLISH_BACKPRESSURED}",
-                        stream_id
-                    )));
-                }
-                let watch = || Some(self.tx_progress.watch(session.session_id(), stream_id));
-                pacer.pause(watch, BACKOFF_CAP).await;
-            }
             // Acknowledgements that waited for a packet to this peer go in front.
             let shares =
                 index == 0 && route.header.is_none() && matches!(dest_addr, PeerAddr::Udp(_));
@@ -56091,9 +56083,14 @@ impl MeshNode {
                     StreamDeliverVerdict::Deliver => false,
                     StreamDeliverVerdict::Lose => true,
                     StreamDeliverVerdict::Refuse => {
+                        // Only what was refused whole may be sent again.
+                        let how = if index == 0 {
+                            PUBLISH_BACKPRESSURED
+                        } else {
+                            "refused after its first packet"
+                        };
                         return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
-                            "publish: stream {:#x} {PUBLISH_BACKPRESSURED}",
-                            stream_id
+                            "publish: stream {stream_id:#x} {how}"
                         )));
                     }
                 };
@@ -61967,7 +61964,7 @@ impl MeshNode {
                 requested_reliable: stream.config().reliability.is_reliable(),
                 lossy: stream.config().lossy,
                 credit: CreditMode::Windowed,
-                congestion: true,
+                congestion: Congestion::EachPacket,
                 reservation: reservation.as_mut(),
             }) {
                 TxAdmission::Admitted(ticket) => ticket,
@@ -62128,7 +62125,7 @@ impl MeshNode {
                 requested_reliable: stream.config().reliability.is_reliable(),
                 lossy: stream.config().lossy,
                 credit: CreditMode::Windowed,
-                congestion: true,
+                congestion: Congestion::EachPacket,
                 reservation: reservation.as_mut(),
             }) {
                 TxAdmission::Admitted(ticket) => break ticket,

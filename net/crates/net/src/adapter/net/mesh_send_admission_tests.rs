@@ -959,3 +959,49 @@ async fn a_blob_arrives_over_a_path_that_shrinks_meanwhile() {
     let packets = session.try_stream(id).unwrap().current_tx_seq();
     assert_eq!(packets, 1, "an event of a transfer is never cut");
 }
+
+/// A publish of several packets with room for only one in the congestion window.
+/// It sent that one, waited a second for more, and then said that nothing had
+/// been sent, so its caller published all of it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_of_several_packets_is_not_held_up_after_the_first() {
+    const STREAM: u64 = 0xC3E0;
+    const BUSY: u64 = 0xC3E1;
+    let (a, b, seen) = pair(STREAM).await;
+    let session = a.peers.get(&b.node_id()).unwrap().session.clone();
+    shrink_path(&session);
+    // More is under way on another stream than the window takes.
+    session.open_stream_full(BUSY, true, 1, 0);
+    let mut under_way = Vec::new();
+    while let TxAdmission::Admitted(ticket) = session.admit_tx(TxRequest {
+        stream_id: BUSY,
+        lifetime: None,
+        positions: 1,
+        bytes: 8_192,
+        requested_reliable: true,
+        lossy: false,
+        credit: CreditMode::Windowed,
+        congestion: Congestion::EachPacket,
+        reservation: None,
+    }) {
+        under_way.push(ticket);
+        assert!(under_way.len() < 1_000, "the window has no end");
+    }
+
+    // The other packets cannot go because the first is acknowledged.
+    b.block_peer(a.local_addr());
+    let events: Vec<Bytes> = (0..7u8).map(|n| vec![n; 1_000].into()).collect();
+    let started = std::time::Instant::now();
+    a.publish_to_peer(b.node_id(), 0xC3, STREAM, true, &events)
+        .await
+        .expect("a stream with nothing under way may always send");
+    assert!(started.elapsed() < Duration::from_millis(500), "it waited");
+    let refused = (a.publish_to_peer(b.node_id(), 0xC3, STREAM, true, &events)).await;
+    let refused = refused.expect_err("there is no room at all");
+    assert!(is_publish_backpressure(&refused), "{refused}");
+    let sent = session.try_stream(STREAM).unwrap().current_tx_seq();
+    assert_eq!(sent, 7, "nothing of the second was sent");
+    b.unblock_peer(&a.local_addr());
+    let want: Vec<&[u8]> = events.iter().map(|e| &e[..]).collect();
+    expect_delivered(&seen, &want, "once each").await;
+}
