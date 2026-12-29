@@ -5106,7 +5106,8 @@ pub struct MeshNodeConfig {
     /// subscribes short-circuit with `AckReason::RateLimited` for
     /// [`Self::auth_throttle_duration`] without running the
     /// cap-filter + ed25519 path. Set to `u16::MAX` to disable.
-    /// A channel that does not exist (yet) is no such failure.
+    /// A channel that does not exist (yet) is no such failure: a peer may ask
+    /// for 64 times as many of those at once, and per window from then on.
     pub max_auth_failures_per_window: u16,
     /// Rolling window over which failed subscribes are counted for
     /// the throttle check above. Default: 60 s.
@@ -7066,7 +7067,17 @@ struct AuthFailureState {
     /// If set, the peer is throttled until this instant and every
     /// subscribe short-circuits with `RateLimited`.
     throttled_until: Option<std::time::Instant>,
+    /// Asks for channels that are not there, as of the instant. They wear off,
+    /// at [`ABSENT_PER_FAILURE`] times the auth-failure limit per window.
+    absent: Option<(f64, std::time::Instant)>,
 }
+
+/// So many asks for a channel that is not there weigh as much as one auth
+/// failure. They are no offence: callers of a node that restarts ask for its
+/// services until they are back. But each tells the peer which names exist, so
+/// it gets that many at once, and then only as fast as they wear off. It is
+/// never locked out for them.
+const ABSENT_PER_FAILURE: f64 = 64.0;
 
 /// A *rejected* membership request, remembered just long enough to
 /// answer the retransmits of the request that produced it.
@@ -44901,13 +44912,11 @@ impl MeshNode {
                     // rejected subscribe costs one slot of the budget
                     // no matter how many copies packet loss produces.
                     Self::record_membership_rejection(from_node, nonce, reason, ctx);
-                    if !matches!(
+                    if reason == Some(AckReason::UnknownChannel) {
+                        Self::record_absent_channel(from_node, ctx);
+                    } else if !matches!(
                         reason,
-                        Some(
-                            AckReason::TooManyChannels
-                                | AckReason::RateLimited
-                                | AckReason::UnknownChannel
-                        )
+                        Some(AckReason::TooManyChannels | AckReason::RateLimited)
                     ) {
                         // Count auth-rule rejections toward the
                         // failure budget. Resource limits
@@ -44915,10 +44924,8 @@ impl MeshNode {
                         // circuits (RateLimited) don't — the former
                         // is orthogonal, the latter is the *result*
                         // of past failures and would double-count.
-                        // Nor does a channel that is not there: the
-                        // callers of a node that restarts ask for its
-                        // services until they are, and were locked out
-                        // for the whole throttle when they are.
+                        // Nor does a channel that is not there
+                        // ([`ABSENT_PER_FAILURE`]).
                         Self::record_auth_failure(from_node, ctx);
                     }
                 }
@@ -53464,7 +53471,7 @@ impl MeshNode {
         // failure counter increments only on actual auth-rule
         // rejections below (not on `TooManyChannels`, which is a
         // resource-limit failure, not an auth failure).
-        if Self::is_auth_throttled(from_node, ctx) {
+        if Self::is_auth_throttled(from_node, ctx) || Self::asks_too_much(from_node, ctx) {
             return (false, Some(AckReason::RateLimited));
         }
         // Idempotent re-subscribe handling. Pre-fix a peer sitting
@@ -54006,7 +54013,57 @@ impl MeshNode {
     /// subscribe so honest peers that occasionally fail (stale
     /// token, renewal race) don't accumulate toward the throttle.
     fn clear_auth_failures(from_node: u64, ctx: &DispatchCtx) {
-        ctx.auth_failures.remove(&from_node);
+        // A channel it may have is no licence to look for others.
+        if let Some(mut entry) = ctx.auth_failures.get_mut(&from_node) {
+            let absent = entry.absent;
+            *entry = AuthFailureState {
+                absent,
+                ..AuthFailureState::default()
+            };
+        }
+        (ctx.auth_failures).remove_if(&from_node, |_, entry| entry.absent.is_none());
+    }
+
+    /// Count an ask for a channel that is not there.
+    fn record_absent_channel(from_node: u64, ctx: &DispatchCtx) {
+        if ctx.max_auth_failures_per_window == u16::MAX {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut entry = ctx.auth_failures.entry(from_node).or_default();
+        let before = Self::absent_channels(&entry, now, ctx);
+        entry.absent = Some((before + 1.0, now));
+    }
+
+    /// Whether `from_node` has asked for so many channels that are not there
+    /// that it has to wait until some of it wore off.
+    fn asks_too_much(from_node: u64, ctx: &DispatchCtx) -> bool {
+        let entry = ctx.auth_failures.get(&from_node);
+        entry.is_some_and(|entry| {
+            let limit = f64::from(ctx.max_auth_failures_per_window) * ABSENT_PER_FAILURE;
+            Self::absent_channels(&entry, std::time::Instant::now(), ctx) > limit - 1.0
+        })
+    }
+
+    /// What is left at `now` of the asks for channels that are not there.
+    fn absent_channels(
+        entry: &AuthFailureState,
+        now: std::time::Instant,
+        ctx: &DispatchCtx,
+    ) -> f64 {
+        let Some((count, at)) = entry.absent else {
+            return 0.0;
+        };
+        let limit = f64::from(ctx.max_auth_failures_per_window) * ABSENT_PER_FAILURE;
+        let window = ctx.auth_failure_window.as_secs_f64();
+        let passed = now.saturating_duration_since(at).as_secs_f64();
+        // Without a window, everything has worn off (and not NaN).
+        let worn_off = if window > 0.0 {
+            limit * passed / window
+        } else {
+            count
+        };
+        (count - worn_off).max(0.0)
     }
 
     /// `true` if a packet with `visibility` originating in `source`

@@ -801,6 +801,50 @@ async fn asking_for_a_channel_too_early_locks_nobody_out() {
         .expect("it is there now");
 }
 
+/// But it learns from each answer which names exist, so it is slowed down when
+/// it asks for very many. That never locks it out either.
+///
+/// RED against counting `UnknownChannel` not at all: it went on for ever.
+#[tokio::test]
+async fn nobody_tries_channel_names_without_end() {
+    let a = build_node_tight_rate_limit().await;
+    let b = build_node().await;
+    handshake(&a.mesh, &b.mesh).await;
+    let ask = |name: String| {
+        let channel = ChannelName::new(&name).unwrap();
+        b.mesh.subscribe_channel(a.mesh.node_id(), channel)
+    };
+    let open = ChannelName::new("auth/open").unwrap();
+    a.registry
+        .insert(ChannelConfig::new(ChannelId::new(open.clone())));
+
+    let mut answered = 0;
+    loop {
+        let refused = ask(format!("auth/guess-{answered}")).await;
+        let refused = refused.expect_err("it is not there").to_string();
+        if refused.contains("RateLimited") {
+            break;
+        }
+        assert!(refused.contains("UnknownChannel"), "got {refused}");
+        answered += 1;
+        // What it may have does not make up for it.
+        if answered == 100 {
+            ask("auth/open".into()).await.expect("it may have this one");
+        }
+        assert!(answered < 1_000, "no limit");
+    }
+    // 64 for each of the 3 failures allowed, and what wore off meanwhile.
+    assert!(answered >= 192, "only {answered}");
+
+    // The throttle for auth failures lasts 5 s here.
+    let began = std::time::Instant::now();
+    while let Err(refused) = ask("auth/open".into()).await {
+        assert!(refused.to_string().contains("RateLimited"), "{refused}");
+        assert!(began.elapsed() < Duration::from_secs(2), "locked out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 // ============================================================================
 // Config robustness — regression for a cubic-flagged panic
 // ============================================================================
