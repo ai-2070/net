@@ -558,6 +558,30 @@ which no sender makes and no endpoint takes, handshakes included. So a node behi
 gateway can reach any node beyond it, and what stops it is the provider's own check of
 the caller's subnet. Subnet boundaries hold for calls, not for packets.
 
+**Found by a review of the branch, and fixed.** It named fifteen points:
+
+- **Leaving a subnet, and going to another, did not always end the old attachment**
+  (`b375d5fda`). A presentation under way could bring the node back in.
+- **A revocation locked out members it was not about** (`b6b9ff37c`). A floor for one
+  scope drops everybody's attachment under the authority, and nobody told them. They
+  are told now, and are back on the same session.
+- **Smaller ones about subnets:** a verifier that is full said it knew no authority
+  (`c48520a22`), waiting to be inside ended with a spent challenge (`2d5c5535c`), and
+  calls to browsers waited for nothing (`8bd5632bd`) or could not be cancelled while
+  they waited (`7e5ab0053`).
+- **Loss recovery could pause for a second** after one slow look at the streams
+  (`d9ac68bf1`), and an announce interval of `Duration::MAX` panicked (`9857d0490`).
+- **Slow start ended while next to nothing was sent** (`5c517df72`). Confirmed, and on
+  loopback it costs nothing that can be measured.
+- **Asking for channels that are not there had no limit** (`c081939d9`). It has one of
+  its own now, which slows the asker down and does not lock it out.
+- **The testbed:** a comment (`fe923b97d`), and options about cables that were ignored
+  without `--cables` (`258b13300`).
+
+Two needed no fix. The library's tests compile since `dd19ce00a`, and a test already runs
+the faults with separate domains (`f56482221` makes sure that the gateway's fault is not
+skipped there).
+
 **Not covered:** delays below 2 ms, because the kernel of Docker Desktop has no timer for
 them, and the idle load of a parked car.
 

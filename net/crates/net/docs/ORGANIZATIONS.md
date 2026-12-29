@@ -341,7 +341,11 @@ peer it has a session with, now and after each reconnect.
 `mesh.attach_to_subnet_at(provider, credentials, subnet, timeout)` does it at one
 peer, for one session. The provider reads what it verified then, before any
 signature of the call, and again just before it records the call. So a caller is
-out as soon as its subnet credentials expire or are revoked. The service stays
+out as soon as its subnet credentials expire or are revoked. A floor for a whole
+scope, or a new topology epoch, drops every attachment under that authority; the
+provider tells those members, and the ones it is not about are back within about a
+second. Naming another subnet leaves the first one, also where the new one is
+refused, and `mesh.leave_subnet()` leaves for good. The service stays
 discoverable from outside, and a refusal is the same coarse `Denied` as any
 other.
 
