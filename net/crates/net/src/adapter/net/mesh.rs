@@ -45164,25 +45164,27 @@ impl MeshNode {
         use super::subnet::admission_wire::{SubnetAdmissionMsg, SUBPROTOCOL_SUBNET_ADMISSION};
         let reply = match msg {
             SubnetAdmissionMsg::ChallengeRequest { nonce } => {
-                let issued = if self.subnet_authorities.is_empty() {
-                    None
+                if self.subnet_authorities.is_empty() {
+                    SubnetAdmissionMsg::Verdict {
+                        nonce,
+                        refusal: Some(SubnetAuthError::UnknownAuthority),
+                    }
                 } else {
-                    self.peer_session_id(from_node).and_then(|session_id| {
-                        self.issue_subnet_challenge(from_node)
-                            .map(|challenge| (session_id, challenge))
-                    })
-                };
-                match issued {
-                    Some((session_id, challenge)) => SubnetAdmissionMsg::Challenge {
+                    // Without room for another challenge there is no answer,
+                    // as without a permit for this leg: the peer asks again.
+                    // Told that the authority is unknown here, it would not.
+                    let issued = self
+                        .peer_session_id(from_node)
+                        .zip(self.issue_subnet_challenge(from_node));
+                    let Some((session_id, challenge)) = issued else {
+                        return;
+                    };
+                    SubnetAdmissionMsg::Challenge {
                         nonce,
                         verifier: self.entity_id().clone(),
                         session_id,
                         challenge,
-                    },
-                    None => SubnetAdmissionMsg::Verdict {
-                        nonce,
-                        refusal: Some(SubnetAuthError::UnknownAuthority),
-                    },
+                    }
                 }
             }
             SubnetAdmissionMsg::Present {
