@@ -16,11 +16,10 @@ import { hostStore } from '../../browser-ts/src/store/host';
 import { joinStore } from '../../browser-ts/src/store/join';
 
 const PSK = '42'.repeat(32);
-let portSeed = 29_700;
 const nodes: MeshNode[] = [];
 
 async function node(): Promise<MeshNode> {
-  const mesh = await MeshNode.create({ bindAddr: `127.0.0.1:${portSeed++}`, psk: PSK });
+  const mesh = await MeshNode.create({ bindAddr: '127.0.0.1:0', psk: PSK });
   nodes.push(mesh);
   return mesh;
 }
@@ -50,11 +49,10 @@ afterEach(async () => {
 
 /** A host and two players, connected and started. */
 async function trio() {
-  const hostPort = portSeed;
   const host = await node();
   const alice = await node();
   const bob = await node();
-  const hostAddr = `127.0.0.1:${hostPort}`;
+  const hostAddr = host.localAddr();
   await connect(alice, host, hostAddr);
   await connect(bob, host, hostAddr);
   for (const mesh of [host, alice, bob]) await mesh.start();
