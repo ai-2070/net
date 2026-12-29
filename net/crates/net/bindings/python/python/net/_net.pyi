@@ -1510,6 +1510,12 @@ class NetMesh:
         every shard. `StoredEvent.raw` is the payload itself."""
         ...
 
+    def prove_identity_to(self, peer_node_id: int) -> None:
+        """Prove to `peer_node_id`, on the current session, that this node
+        holds its identity's key. A provider that lets in only the callers
+        it lists needs it before a direct call; the capability gateway does
+        it by itself. A new session needs it again."""
+
     def announce_capabilities(self, caps: dict) -> None:
         """Broadcast `caps` to every directly-connected peer and
         self-index so :meth:`find_nodes` matches. Multi-hop
@@ -4282,6 +4288,7 @@ class AsyncNetMesh:
         max_inflight: Optional[int] = None,
         max_wait_ms: Optional[int] = None,
     ) -> Dict[str, Any]: ...
+    async def prove_identity_to(self, peer_node_id: int) -> None: ...
     async def announce_capabilities(self, caps: Dict[str, Any]) -> None: ...
     def open_stream(
         self,

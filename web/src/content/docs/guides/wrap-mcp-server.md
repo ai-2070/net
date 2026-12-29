@@ -66,7 +66,11 @@ withdrawn from the mesh.
 Every wrapped tool is announced as **visible to the mesh but invocable only by the
 same root identity** — the owner. Discovery is not authorization: other nodes can
 _see_ and _describe_ the capability, but a call from outside the owner scope is
-rejected at the wrapper, verified against the AEAD-authenticated caller origin.
+rejected at the wrapper. The wrapper goes by the identity that the caller has
+proven on its connection with a signature, not by what the call says about itself.
+`net-mesh mcp serve` and the capability gateways prove it for you. Code that calls
+a wrapped tool directly does so first, with `prove_identity_to(<provider>)`
+(`proveIdentityTo` in Node), once per connection.
 
 To widen who may invoke, admit specific caller origins explicitly:
 

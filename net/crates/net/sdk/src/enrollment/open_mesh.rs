@@ -189,6 +189,7 @@ impl OpenMeshJoin {
             MeshBuilder::new(&bind.to_string(), descriptor.psk().expose_bytes())?
                 .identity(self.state.identity.clone())
                 .announce_noise_key(true)
+                .public_psk(true)
                 .session_membership(SessionMembership::Members { partners }),
         )
     }

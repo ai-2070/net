@@ -2964,6 +2964,20 @@ mod mesh_bindings {
             Ok(PublishReportJs::from_core(report))
         }
 
+        /// Prove to `peerNodeId`, on the current session, that this node
+        /// holds its identity's key. A provider that lets in only the
+        /// callers it lists needs it before a direct call; the capability
+        /// gateway does it by itself. A new session needs it again.
+        #[napi]
+        pub async fn prove_identity_to(&self, peer_node_id: BigInt) -> Result<()> {
+            let peer_node_id = crate::common::bigint_u64(peer_node_id)?;
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            node.prove_identity_to(peer_node_id)
+                .await
+                .map_err(|e| Error::from_reason(format!("prove identity: {e}")))
+        }
+
         /// Announce this node's capabilities to every directly-
         /// connected peer. Also self-indexes, so `findNodes` on the
         /// same node matches on the announcement.

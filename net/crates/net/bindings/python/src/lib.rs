@@ -3195,6 +3195,17 @@ mod mesh_bindings {
                 .map_err(super::capabilities::announce_error)
         }
 
+        /// Prove to `peer_node_id`, on the current session, that this
+        /// node holds its identity's key. A provider that lets in only
+        /// the callers it lists needs it before a direct call; the
+        /// capability gateway does it by itself. A new session needs it
+        /// again.
+        fn prove_identity_to(&self, py: Python<'_>, peer_node_id: u64) -> PyResult<()> {
+            let node = self.get_node()?;
+            py.detach(|| self.runtime.block_on(node.prove_identity_to(peer_node_id)))
+                .map_err(|e| PyRuntimeError::new_err(format!("prove identity: {e}")))
+        }
+
         // ---- Gang-claim resource-island scheduler ----
 
         /// Publish this node's island-topology record (its host is
@@ -4642,6 +4653,20 @@ mod mesh_bindings {
                 node.announce_capabilities(core)
                     .await
                     .map_err(super::capabilities::announce_error)
+            })
+        }
+
+        /// See `NetMesh.prove_identity_to`.
+        fn prove_identity_to<'py>(
+            &self,
+            py: Python<'py>,
+            peer_node_id: u64,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let node = self.node.clone();
+            pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                node.prove_identity_to(peer_node_id)
+                    .await
+                    .map_err(|e| PyRuntimeError::new_err(format!("prove identity: {e}")))
             })
         }
 

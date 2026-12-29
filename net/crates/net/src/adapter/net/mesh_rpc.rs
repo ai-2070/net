@@ -6763,6 +6763,7 @@ impl MeshNode {
         };
         let fold = Arc::new(Mutex::new(
             RpcServerFold::new(handler as Arc<dyn RpcHandler>, emit)
+                .with_proven_callers(self.proven_callers())
                 .with_metrics(metrics_handle)
                 .with_large_response_emitter(large_emit),
         ));
@@ -7371,6 +7372,7 @@ impl MeshNode {
         let metrics_for_bridge = Arc::clone(&metrics_handle);
         let fold = Arc::new(Mutex::new(
             RpcServerStreamingFold::new(handler as Arc<dyn RpcStreamingHandler>, emit)
+                .with_proven_callers(self.proven_callers())
                 .with_public_calls(PublicStreamOwner::new(
                     self.rpc_public_streams(),
                     MeshNode::publish_stream_id(&ChannelId::new(request_channel.clone())),

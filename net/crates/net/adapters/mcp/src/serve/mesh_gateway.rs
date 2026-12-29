@@ -347,7 +347,7 @@ impl MeshGateway {
         headers: Vec<(String, Vec<u8>)>,
     ) -> Result<Bytes, RpcError> {
         let started = tokio::time::Instant::now();
-        self.open_session(node, timeout).await;
+        self.open_session(node, timeout).await?;
         let timeout = timeout.saturating_sub(started.elapsed());
         self.send_once(node, service, body, timeout, headers).await
     }
@@ -355,11 +355,24 @@ impl MeshGateway {
     /// A provider discovered through a hub has no session with this
     /// node yet: open one (direct first, then relayed) through the SDK,
     /// bounded by the `timeout` of the call it is for. The session is the
-    /// provider's own, endpoint-authenticated — never the hub's. A failure is
-    /// left to the call, which reports the missing route itself.
-    async fn open_session(&self, node: u64, timeout: Duration) {
+    /// provider's own, endpoint-authenticated — never the hub's. Without one,
+    /// nothing is sent: somebody else may be answering to the provider's id.
+    async fn open_session(&self, node: u64, timeout: Duration) -> Result<(), RpcError> {
         let budget = (timeout / 2).min(ENSURE_SESSION_MAX);
-        let _ = self.mesh.ensure_session(node, budget).await;
+        let started = tokio::time::Instant::now();
+        if let Err(e) = self.mesh.ensure_session(node, budget).await {
+            if !self.mesh.peer_session_authenticated(node) {
+                return Err(RpcError::NoRoute {
+                    target: node,
+                    reason: e.to_string(),
+                });
+            }
+        }
+        // A provider lets in the callers it lists only once they have proven
+        // who they are. Whether it asks for that is its own business.
+        let left = budget.saturating_sub(started.elapsed());
+        let _ = tokio::time::timeout(left, self.mesh.prove_identity_to(node)).await;
+        Ok(())
     }
 
     /// [`Self::call_once`] over whatever session there is.
@@ -455,7 +468,12 @@ impl MeshGateway {
                     // Not beside another attempt: two handshakes with one peer
                     // would undo each other.
                     if asks.is_empty() {
-                        self.open_session(node, left()).await;
+                        if let Err(e) = self.open_session(node, left()).await {
+                            sent += 1;
+                            send_at = tokio::time::Instant::now() + RETRY_BACKOFF;
+                            last = Some(e);
+                            continue;
+                        }
                     }
                     sent += 1;
                     send_at = tokio::time::Instant::now() + DESCRIBE_RESEND;

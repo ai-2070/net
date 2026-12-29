@@ -152,16 +152,14 @@ impl DescribeHandler {
 impl RpcHandler for DescribeHandler {
     async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
         let snapshot = self.catalog.read().await.clone();
+        let proven = ctx.proven_caller.as_ref().map(|e| e.origin_hash());
 
-        // Owner-scope gate — describe is visibility; the same AEAD-verified
-        // origin check the invoke handler applies, per publication: the
+        // Owner-scope gate — describe is visibility; the same
+        // proven-identity check the invoke handler applies, per publication: the
         // caller sees exactly the parts whose scope admits it. A caller no
         // part admits gets the same structured rejection as invoke (this also
         // covers the transient zero-publication catalog).
-        if !snapshot
-            .iter()
-            .any(|part| part.scope.allows(ctx.caller_origin))
-        {
+        if !snapshot.iter().any(|part| part.scope.allows(proven)) {
             return Err(RpcHandlerError::Application {
                 code: ERR_OWNER_SCOPE,
                 message: OWNER_SCOPE_REJECTION.to_string(),
@@ -169,7 +167,7 @@ impl RpcHandler for DescribeHandler {
         }
         let visible: Vec<&BridgedToolInfo> = snapshot
             .iter()
-            .filter(|part| part.scope.allows(ctx.caller_origin))
+            .filter(|part| part.scope.allows(proven))
             .flat_map(|part| part.catalog.tools.iter())
             .collect();
 
@@ -327,7 +325,7 @@ mod tests {
                 catalog: theirs,
             },
         ];
-        let caller: u64 = 7;
+        let caller = Some(7);
         let visible: Vec<&BridgedToolInfo> = parts
             .iter()
             .filter(|p| p.scope.allows(caller))

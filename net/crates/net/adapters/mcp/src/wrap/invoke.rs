@@ -3,7 +3,7 @@
 //!
 //! One [`WrapInvokeHandler`] is served per bridged tool (nRPC service name =
 //! `tool_id`). Each call:
-//!   1. **owner-scope gate** — the AEAD-verified `caller_origin` must be in
+//!   1. **owner-scope gate** — the caller's proven identity must be in
 //!      the tool's [`OwnerScope`], else a structured rejection (the plan's
 //!      "caller root identity does not match owner scope");
 //!   2. **translate** — decode the request body as JSON tool arguments;
@@ -99,7 +99,8 @@ fn payment_refusal(
 /// caller origins the operator has admitted. Widening flags
 /// (`--allow peer:<node_id>`) add origins.
 ///
-/// v0 gates on the AEAD-verified `caller_origin` (`origin_hash`) directly.
+/// v0 gates on the `origin_hash` of the identity that the caller has proven on
+/// its session. What a call merely claims to come from admits nobody.
 /// Mapping an origin to a *root* identity (so a delegated sub-identity of the
 /// owner also passes) is a later refinement once the permission system lands;
 /// until then "same root identity" is approximated by an explicit origin set,
@@ -139,9 +140,10 @@ impl OwnerScope {
         self.allowed.insert(origin);
     }
 
-    /// Is `caller_origin` admitted?
-    pub fn allows(&self, caller_origin: u64) -> bool {
-        self.all || self.allowed.contains(&caller_origin)
+    /// Is the caller with this proven origin admitted? `None` is a caller that
+    /// has proven nothing.
+    pub fn allows(&self, proven_origin: Option<u64>) -> bool {
+        self.all || proven_origin.is_some_and(|origin| self.allowed.contains(&origin))
     }
 }
 
@@ -317,7 +319,8 @@ impl RpcHandler for WrapInvokeHandler {
         //     even though `caller_origin` is spoofable within a channel
         //     (`identity/origin.rs`), because the *signature* proves leaf-key
         //     possession. A caller with no chain falls back to the owner-scope
-        //     origin allowlist (the AEAD-verified `caller_origin`), unchanged.
+        //     origin allowlist, by the identity it proved on its session.
+        let proven = ctx.proven_caller.as_ref().map(|e| e.origin_hash());
         let delegated = match (
             &self.delegation,
             find_header(&ctx.payload.headers, HDR_DELEGATION),
@@ -344,7 +347,7 @@ impl RpcHandler for WrapInvokeHandler {
             }
             _ => {
                 // No chain (or no gate configured): owner-scope path.
-                if !self.scope.allows(ctx.caller_origin) {
+                if !self.scope.allows(proven) {
                     return Err(RpcHandlerError::Application {
                         code: ERR_OWNER_SCOPE,
                         message: OWNER_SCOPE_REJECTION.to_string(),
@@ -421,7 +424,7 @@ impl RpcHandler for WrapInvokeHandler {
             if let PolicyDecision::Deny { reason } = policy
                 .check(&PolicyContext {
                     tool_id: self.service.clone(),
-                    caller_origin: ctx.caller_origin,
+                    caller_origin: proven.unwrap_or(ctx.caller_origin),
                     delegated,
                 })
                 .await
@@ -485,25 +488,25 @@ mod tests {
     #[test]
     fn owner_scope_admits_only_listed_origins() {
         let mut scope = OwnerScope::owner_only(7);
-        assert!(scope.allows(7), "owner passes");
-        assert!(!scope.allows(9), "a stranger is rejected");
+        assert!(scope.allows(Some(7)), "owner passes");
+        assert!(!scope.allows(Some(9)), "a stranger is rejected");
         scope.allow(9);
-        assert!(scope.allows(9), "widening admits the peer");
+        assert!(scope.allows(Some(9)), "widening admits the peer");
     }
 
     #[test]
     fn empty_scope_admits_nobody() {
         let scope = OwnerScope::default();
-        assert!(!scope.allows(0));
-        assert!(!scope.allows(7));
+        assert!(!scope.allows(None));
+        assert!(!scope.allows(Some(7)));
     }
 
     #[test]
     fn any_scope_admits_everyone() {
         let scope = OwnerScope::any();
-        assert!(scope.allows(0));
-        assert!(scope.allows(0xDEAD_BEEF));
-        assert!(scope.allows(u64::MAX));
+        assert!(scope.allows(None));
+        assert!(scope.allows(Some(0xDEAD_BEEF)));
+        assert!(scope.allows(None));
     }
 
     #[test]

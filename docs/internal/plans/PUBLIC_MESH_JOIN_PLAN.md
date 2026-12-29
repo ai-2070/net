@@ -3,7 +3,8 @@
 ## Status
 
 **In progress** (planned 2026-12-18). No target release assigned. Branch
-`LZL0/public-net`. Slices 2 to 4 and 12 are built; no other slice is. Of the ten decisions in "The design",
+`LZL0/public-net`. Slices 2 to 4 and 12 are built, and slice 1 in part: it found holes that
+stay open and block deployment ("What a stranger can do"). No other slice is built. Of the ten decisions in "The design",
 the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
 accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
 blocks deployment.
@@ -134,6 +135,68 @@ consecutive runs.
   lists only the operator refuses the project's hubs.
 
 Not covered: the CLI path, real NATs, the blind relay, and load.
+
+## What a stranger can do
+
+Slice 1, 2026-12-29. A stranger has the public key and an identity it just made.
+"Run" means a test does it; "read" means it comes from reading the code only.
+
+**Fixed.** Both rested on a node id or an origin, which are what a peer says about
+itself. The session authenticates neither.
+
+| What a stranger could do | Fix | Witness |
+|---|---|---|
+| Run an owner-only `wrap` tool and read the answer, with the *public* key of a caller that `--allow` names. Run against `net-mesh wrap`, with an unmodified library. | A handler gets `RpcContext::proven_caller`, set only by a signed proof on the session that carries the call. `wrap` goes by that. The gateway gives the proof by itself. | `cli/tests/open_mesh.rs`, `tests/public_stranger.rs` |
+| Connect to a consumer under a provider's node id, and receive the arguments of calls to a tool that the user approved. Run at the core level. | `MeshNodeConfig::public_psk`, set on every open mesh: calls go only over a session that authenticates the provider. Without one nothing is sent. | `tests/public_stranger.rs` |
+
+**Open; each blocks deployment.** They need a limit per identity or a proof at
+the handshake, which is slice 8. Its design has to cover all of them.
+
+| What a stranger can do | Known from |
+|---|---|
+| Take the node id of any member that is not connected. The member is then cut off at that node or hub. The fix above keeps its calls from being read, not from being blocked. | run (the squatter gets in, the provider becomes unreachable); hub lockout read |
+| Fill memory: any number of identities, sessions and announced entries, all without a cap per identity. A minted identity's announcement is also flooded to every peer. | read |
+| Use up the handshake budget, which all sources share (256 a second), so that nobody can join. This needs no key at all. | read |
+| Claim any origin in a pingwave, and draw multi-hop routes to itself. | read |
+| Send traffic through an ordinary member: `wrap` and `mcp serve` nodes relay as hubs do. | read |
+| Make a node send small UDP packets to an address of the stranger's choice (4 trains in 10 s per source, 8 at once). | read |
+| Fill the 64 MiB queue of inbound events, which these commands never drain. | read |
+
+The owner put the open rows off on 2026-12-29, to go on with slice 9. The intended
+fixes, all for open meshes only (`public_psk`); nothing here is built or tried:
+
+1. **Sign for the node id in the first handshake message**, in the place where an
+   organization's membership proof goes today, and refuse a claim without one. This
+   closes taking an id, and gives a handler `proven_caller` without the extra round
+   trips.
+2. **Only hubs carry for others.** The descriptor names them. Forwarded
+   announcements, routes to other nodes, hole-punch introductions and traffic in
+   transit are accepted from hubs, or done by hubs, only. This closes the flood of
+   minted identities, false routes, relaying through members, and UDP to third
+   parties. Community hubs (slice 11) have to join that list.
+3. **Limits per source.** Handshakes and sessions per source address, with a total;
+   announced entries per publisher; no event queue in commands that never read it.
+
+A flood from forged addresses could still use up the shared handshake budget. That
+takes a cookie exchange, which is a wire change.
+
+Services that decide on `session_peer` have the same weakness once somebody turns
+them on: the operator lists of the aggregator registry and blob transfer, and the
+task owner of A2A. They are off in all three commands. They should move to
+`proven_caller` before they are used on an open mesh.
+
+**Closed.** Channels that nobody opened and the reply channels of others (run).
+Blob transfer, MeshDB, replication, migration and daemons, sensing, subnet
+admission, aggregator and admin RPC: no handler, or no authority to accept
+anything, in all three commands (read).
+
+**By design.** Announcing under one's own identity, reading what others announce,
+and relaying through a hub.
+
+A caller that uses neither the gateway nor `mcp serve` must now prove itself before
+it calls an owner-only tool: `prove_identity_to` in Rust and Python,
+`proveIdentityTo` in Node. Go has no such call yet (slice 6). This also applies to
+private meshes.
 
 ## The design
 
@@ -291,6 +354,10 @@ whose guard was "needs the PSK". Each surface is refused, closed by default for
 a node in an open domain, or recorded as a decision.
 *Proof:* a new `tests/public_stranger.rs`, pinned in `ci.yml`, with one inverse
 mutation per surface that turns it red.
+*Built in part:* the two holes that let a stranger run or read something are fixed,
+each with an inverse mutation that turns its test red. The other surfaces are
+recorded in "What a stranger can do", most of them from reading. They still need
+their tests, and the open ones their fixes.
 
 **Slice 2: the descriptor.** A descriptor type in `net-mesh-sdk`: sign, verify,
 encode, serial rollback refusal, expiry. The offline CLI verbs.
@@ -344,7 +411,8 @@ reference, and the release note.
 against the deployed mesh.
 
 **Slice 8: per-identity admission at hubs.** Design only, as a `_DESIGN.md`.
-Slices 9 and 11 make it more urgent.
+Slices 9 and 11 make it more urgent, and slice 1 found that deployment needs it.
+It has to cover every open row of "What a stranger can do".
 
 **Slice 9: put something up.** `wrap --mesh <name> --public`: any member may
 call the tool. Refused for a server that holds credentials or whose credential
@@ -430,7 +498,8 @@ is not in the test: the stranger never hears of the private node at all.
 - Running a stranger's daemon, or accepting its migration, on a member's node.
 - A bridge between a private mesh and the public one.
 - Hiding an organization's id on the public mesh.
-- Implementing per-identity admission. Slice 8 is its design.
+- Implementing per-identity admission. Slice 8 is its design. Slice 5 waits for
+  the implementation.
 - A PSK-free wire mode.
 - Short codes, QR or landing pages for private invites.
 - Moving the bindings onto `net_sdk::Mesh`.

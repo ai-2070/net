@@ -24,7 +24,9 @@
 pub struct PolicyContext {
     /// The served tool id (the nRPC service name the caller invoked).
     pub tool_id: String,
-    /// The AEAD-verified caller origin that was admitted.
+    /// The origin of the caller that was admitted. The caller has proven it
+    /// when the tool's scope let it in; behind a public scope or a delegation
+    /// chain it may be only what the call claims.
     pub caller_origin: u64,
     /// Whether admission used a verified delegation chain (vs. the owner-scope
     /// origin allowlist). A policy that gates on *who* delegated can branch on

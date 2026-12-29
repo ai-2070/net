@@ -281,6 +281,7 @@ pub struct MeshBuilder {
     #[cfg(feature = "cortex")]
     protected_call_limits: Option<ProtectedCallLimits>,
     session_membership: SessionMembership,
+    public_psk: bool,
 }
 
 impl MeshBuilder {
@@ -324,6 +325,7 @@ impl MeshBuilder {
             #[cfg(feature = "cortex")]
             protected_call_limits: None,
             session_membership: SessionMembership::default(),
+            public_psk: false,
         })
     }
 
@@ -677,6 +679,14 @@ impl MeshBuilder {
         self
     }
 
+    /// Say that the mesh key is public, as on an open mesh. Anybody can then
+    /// connect and claim any node id, so this node sends calls to a node it
+    /// knows by id only on a session that authenticates it.
+    pub fn public_psk(mut self, public: bool) -> Self {
+        self.public_psk = public;
+        self
+    }
+
     /// Whose sessions this node accepts, and whom it connects to, once it
     /// belongs to an organization. By default only current members of that
     /// organization: list the others it works with in
@@ -799,6 +809,7 @@ impl MeshBuilder {
             config = config.with_admission_replay_config(replay);
         }
         config = config.with_session_membership(self.session_membership);
+        config = config.with_public_psk(self.public_psk);
         #[cfg(feature = "cortex")]
         if let Some(limits) = self.protected_call_limits {
             config = config.with_protected_call_limits(limits);
@@ -1048,6 +1059,21 @@ impl Mesh {
         budget: std::time::Duration,
     ) -> Result<net::adapter::net::SessionPath> {
         Ok(self.node.ensure_session(node_id, budget).await?)
+    }
+
+    /// Whether the session with `node_id` is known to be that node's own.
+    /// Always so for a live session, unless the mesh key is public
+    /// ([`MeshBuilder::public_psk`]).
+    pub fn peer_session_authenticated(&self, node_id: u64) -> bool {
+        self.node.peer_session_authenticated(node_id)
+    }
+
+    /// Prove to `node_id`, on the current session, that this node holds its
+    /// identity's key. A service that lets in only certain callers can then
+    /// recognize this one (`RpcContext::proven_caller`). Cheap when already
+    /// done; a new session needs it again.
+    pub async fn prove_identity_to(&self, node_id: u64) -> Result<()> {
+        Ok(self.node.prove_identity_to(node_id).await?)
     }
 
     /// Keep `node_id` attached: redial it whenever its session is missing,

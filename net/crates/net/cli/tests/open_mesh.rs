@@ -640,3 +640,81 @@ fn a_private_mesh_takes_no_public_key_and_no_shared_identity() {
     let why = fx.refused(&["up", "--mesh", "street", "--private"]);
     assert!(why.contains("choose another name"), "{why}");
 }
+
+/// Being named with `--allow` is about who somebody is, not who they say they
+/// are. Everybody on an open mesh has its key and can read who else is there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_impostor_of_an_allowed_caller_cannot_run_its_tools() {
+    use net::adapter::net::{ChannelConfigRegistry, EntityKeypair, MeshNode, MeshNodeConfig};
+    use net_sdk::enrollment::{attach, descriptor::MeshDescriptor};
+
+    let street = Fx::new();
+    let (_hub, mesh) = street.hub();
+    let (file, _) = mesh.split_once('#').unwrap();
+    let descriptor = MeshDescriptor::inspect(&text(Path::new(file))).unwrap();
+
+    let owner = EntityKeypair::generate();
+    let a = Fx::new();
+    let audit = a.path("invocations.jsonl");
+    let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut wrap = a.command();
+    wrap.args(["--output", "ndjson", "--timeout", "30s", "wrap", "echo"])
+        .args(["--mesh", &mesh, "--allow"])
+        .arg(format!("{:#x}", owner.origin_hash()))
+        .args(["--", "python3"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/capability_server.py"
+        ))
+        .arg(&audit)
+        .arg(control.local_addr().unwrap().to_string());
+    let mut wrap = tokio::process::Command::from(wrap);
+    wrap.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut provider = wrap.kill_on_drop(true).spawn().unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(30), control.accept());
+    let _control = served.await.expect("the provider starts").unwrap();
+    let mut events = tokio::io::BufReader::new(provider.stdout.take().unwrap()).lines();
+    let wrapped: Value = serde_json::from_str(&events.next_line().await.unwrap().unwrap()).unwrap();
+    let id = wrapped["connection"]["node_id"].as_str().unwrap();
+    let id = u64::from_str_radix(id.trim_start_matches("0x"), 16).unwrap();
+
+    let calls = || std::fs::read_to_string(&audit).map_or(0, |a| a.lines().count());
+    let call = |keys: EntityKeypair, prove: bool| {
+        let psk = *descriptor.psk().expose_bytes();
+        let hubs = descriptor.hubs().to_vec();
+        async move {
+            let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), psk);
+            let node = std::sync::Arc::new(MeshNode::new(keys, config).await.unwrap());
+            node.start();
+            let wait = Duration::from_secs(10);
+            attach::attach_hubs(&node, &hubs, wait).await.unwrap();
+            let mesh = net_sdk::mesh::Mesh::from_node_arc(
+                node.clone(),
+                std::sync::Arc::new(ChannelConfigRegistry::new()),
+                None,
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while let Err(e) = mesh.ensure_session(id, wait).await {
+                assert!(std::time::Instant::now() < deadline, "{e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if prove {
+                node.reannounce_current_capabilities().await.unwrap();
+                node.prove_identity_to(id).await.unwrap();
+            }
+            let body = br#"{"message":"hello"}"#.to_vec().into();
+            let call = mesh.call(id, "journey_echo", body, Default::default());
+            let reply = tokio::time::timeout(Duration::from_secs(5), call).await;
+            let _ = mesh.shutdown().await;
+            reply.map(|r| r.map(|r| r.body))
+        }
+    };
+    // The owner calls once and leaves; the provider goes on knowing it.
+    let real = call(owner.clone(), true).await;
+    assert_eq!(calls(), 1, "the control: the owner may call: {real:?}");
+    // With the public half alone it has the owner's node id and origin.
+    let impostor = EntityKeypair::public_only(owner.entity_id().clone());
+    let reply = call(impostor, false).await;
+    assert_eq!(calls(), 1, "the tool ran for an impostor: {reply:?}");
+}

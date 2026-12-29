@@ -1530,8 +1530,8 @@ mod tests {
         assert_eq!(parts[0].catalog.tools[0].tool_id, "echo");
         assert_eq!(parts[1].catalog.tools[0].tool_id, "add");
         // Each part keeps its own publication's scope (distinct origins here).
-        assert!(parts[0].scope.allows(0) && !parts[0].scope.allows(1));
-        assert!(parts[1].scope.allows(1) && !parts[1].scope.allows(0));
+        assert!(parts[0].scope.allows(Some(0)) && !parts[0].scope.allows(Some(1)));
+        assert!(parts[1].scope.allows(Some(1)) && !parts[1].scope.allows(Some(0)));
     }
 
     #[test]

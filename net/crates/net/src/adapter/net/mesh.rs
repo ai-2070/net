@@ -4993,6 +4993,11 @@ pub struct MeshNodeConfig {
     /// Whose sessions this node accepts once it belongs to an organization:
     /// by default only those of current members of that organization.
     pub session_membership: SessionMembership,
+    /// The PSK is public, so holding a session says nothing about who the peer
+    /// is, and any peer can claim any node id. This node then talks to a peer
+    /// it looks up by id only on a session that authenticates it: see
+    /// [`MeshNode::peer_session_authenticated`]. Off by default.
+    pub public_psk: bool,
     /// OA-1: attach the installed authority's owner certificate to
     /// this node's own capability announcements from startup.
     /// `false` (the default) keeps announcements byte-identical to
@@ -5199,6 +5204,7 @@ impl MeshNodeConfig {
             sensing_owner_root: None,
             node_authority_dir: None,
             session_membership: SessionMembership::default(),
+            public_psk: false,
             emit_owner_cert: false,
             sensing_incarnation: None,
             token_sweep_interval: Duration::from_secs(30),
@@ -5479,6 +5485,12 @@ impl MeshNodeConfig {
     /// [`Self::sensing_owner_root`].
     pub fn with_sensing_owner_root(mut self, root: sensing::AudienceScopeCommitment) -> Self {
         self.sensing_owner_root = Some(root);
+        self
+    }
+
+    /// Set [`Self::public_psk`].
+    pub fn with_public_psk(mut self, public: bool) -> Self {
+        self.public_psk = public;
         self
     }
 
@@ -26174,6 +26186,22 @@ impl MeshNode {
         }
     }
 
+    /// Whether the session with `node_id` is known to be that node's own.
+    ///
+    /// Only the side that opened a session authenticates the other: a peer that
+    /// connected to us merely said which node it is. Where the PSK is a secret
+    /// that is enough. Where it is public ([`MeshNodeConfig::public_psk`]), we
+    /// must have opened the session with the Noise key that the node announced
+    /// under its signature, or the node must have proven its identity on it.
+    pub fn peer_session_authenticated(&self, node_id: u64) -> bool {
+        if !self.config.public_psk {
+            return self.peers.contains_key(&node_id);
+        }
+        self.peer_static_x25519(node_id)
+            .is_some_and(|key| self.peer_announced_noise_pubkey(node_id) == Some(key))
+            || self.peer_identity_established(node_id)
+    }
+
     /// Look up a peer's assigned subnet, if one has been recorded.
     /// Only populated from signature-verified
     /// `CapabilityAnnouncement`s — unsigned announcements do not
@@ -43862,6 +43890,19 @@ impl MeshNode {
                 .peer_identity_sessions
                 .get(&peer_node_id)
                 .is_some_and(|recorded| *recorded.value() == live)
+    }
+
+    /// Who a peer has proven to be on one session, for handlers that
+    /// authorize their callers.
+    #[cfg(feature = "cortex")]
+    pub(super) fn proven_callers(&self) -> crate::adapter::net::cortex::ProvenCallers {
+        let sessions = self.peer_identity_sessions.clone();
+        let entities = self.peer_entity_ids.clone();
+        Arc::new(move |peer, session| {
+            let proven = sessions.get(&peer).is_some_and(|at| *at.value() == session);
+            let entity = || entities.get(&peer).map(|e| e.value().clone());
+            proven.then(entity).flatten()
+        })
     }
 
     /// Prove this node's `EntityId` to `verifier_node_id` over the
@@ -62404,7 +62445,9 @@ impl MeshNode {
     /// with `target` before talking to it (V3 decision 1): a node learned
     /// through a hub is reachable even though no session was ever opened.
     ///
-    /// - A live session already held: [`SessionPath::Existing`].
+    /// - A live session already held: [`SessionPath::Existing`]. Where the PSK
+    ///   is public it has to be [authenticated](Self::peer_session_authenticated)
+    ///   too; one that is not is replaced.
     /// - Otherwise the target's Noise static key is read from ITS OWN
     ///   signed capability announcement (see
     ///   [`MeshNodeConfig::announce_noise_key`]); without one there is
@@ -62423,7 +62466,7 @@ impl MeshNode {
         target: u64,
         budget: Duration,
     ) -> Result<SessionPath, AdapterError> {
-        if self.peers.contains_key(&target) && !self.peer_session_is_silent(target) {
+        if self.peer_session_authenticated(target) && !self.peer_session_is_silent(target) {
             return Ok(SessionPath::Existing);
         }
         let key = self.peer_announced_noise_pubkey(target).ok_or_else(|| {

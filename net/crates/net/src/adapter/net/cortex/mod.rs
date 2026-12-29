@@ -60,6 +60,7 @@ pub use meta::{
     compute_checksum, compute_checksum_with_meta, EventMeta, DISPATCH_RAW, EVENT_META_SIZE,
     FLAG_CAUSAL, FLAG_CONTINUITY_PROOF,
 };
+pub(crate) use rpc::ProvenCallers;
 pub use rpc::{
     build_trace_headers, classify_streaming_chunk, decode_request_grant, decode_rpc_route,
     decode_stream_grant, encode_request_grant, encode_rpc_route, encode_stream_grant,

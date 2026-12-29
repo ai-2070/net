@@ -1484,6 +1484,7 @@ jobs:
           --test org_ownership
           --test session_membership
           --test public_hub
+          --test public_stranger
           --test org_admission_wire
           --test gang_claim_node
           --test gang_quorum_rpc

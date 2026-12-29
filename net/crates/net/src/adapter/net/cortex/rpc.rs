@@ -1608,12 +1608,25 @@ pub struct RpcContext {
     /// [`org_admission`](Self::org_admission), or an application-level
     /// signature over a transcript that binds the destination.
     ///
+    /// **Not an identity either.** A session authenticates a Noise key,
+    /// and its node id is what the peer said on connecting. To authorize
+    /// *who* is calling, use [`proven_caller`](Self::proven_caller).
+    ///
     /// Within those limits it is the same basis the RPC layer already
     /// uses for its own security decisions: response routing and the
     /// in-flight cancellation map are both keyed on `from_node`
     /// precisely so a peer that copies another's `caller_origin`
     /// cannot steer or cancel the victim's call.
     pub session_peer: u64,
+    /// Who is calling, when that peer has proven it: it signed a fresh
+    /// challenge of this node on the very session that carried the call
+    /// (`MeshNode::prove_identity_to` on its side). `None` when it did not,
+    /// or did so only on an earlier session.
+    ///
+    /// This is what a public handler authorizes on. The peer can choose
+    /// neither [`caller_origin`](Self::caller_origin) nor its node id here:
+    /// both are derived from a key that it had to sign with.
+    pub proven_caller: Option<crate::adapter::net::identity::EntityId>,
     /// Caller-generated correlation id. Same value on the matching
     /// CANCEL or RESPONSE.
     pub call_id: u64,
@@ -1642,6 +1655,11 @@ pub struct RpcContext {
     /// behavior.
     pub org_admission: Option<crate::adapter::net::behavior::org_admission::Admitted>,
 }
+
+/// The identity that a session peer (node id, session id) has proven on that
+/// session. See [`RpcContext::proven_caller`].
+pub(crate) type ProvenCallers =
+    Arc<dyn Fn(u64, u64) -> Option<crate::adapter::net::identity::EntityId> + Send + Sync>;
 
 /// Handler-side error that doesn't fit the application's normal
 /// `Ok(RpcResponsePayload)` channel. The fold maps these onto a
@@ -1807,6 +1825,8 @@ const EARLY_CANCEL_MAX: usize = 1024;
 /// on completion.
 pub struct RpcServerFold {
     handler: Arc<dyn RpcHandler>,
+    /// See [`RpcContext::proven_caller`].
+    proven: Option<ProvenCallers>,
     emit: RpcResponseEmitter,
     large_emit: Option<large_response::Emitter>,
     /// The **receiving incarnation** of the frame currently being
@@ -1867,6 +1887,7 @@ impl RpcServerFold {
     pub fn new(handler: Arc<dyn RpcHandler>, emit: RpcResponseEmitter) -> Self {
         Self {
             handler,
+            proven: None,
             emit,
             large_emit: None,
             session_id: 0,
@@ -1912,6 +1933,11 @@ impl RpcServerFold {
     #[cfg(test)]
     pub(crate) fn early_cancel_count(&self) -> usize {
         self.early_cancels.len()
+    }
+
+    pub(crate) fn with_proven_callers(mut self, proven: ProvenCallers) -> Self {
+        self.proven = Some(proven);
+        self
     }
 
     pub(crate) fn with_large_response_emitter(mut self, emit: large_response::Emitter) -> Self {
@@ -2210,6 +2236,8 @@ impl RpcServerFold {
                 // identity.
                 let session_id = self.session_id;
                 let caller_origin = meta.origin_hash;
+                let proven = self.proven.as_ref();
+                let proven_caller = proven.and_then(|of| of(from_node, session_id));
                 let call_id = meta.seq_or_ts;
                 // Decode the W3C Trace Context if the caller
                 // signaled it via `FLAG_RPC_PROPAGATE_TRACE` and
@@ -2269,6 +2297,7 @@ impl RpcServerFold {
                     let ctx = RpcContext {
                         caller_origin,
                         session_peer: from_node,
+                        proven_caller,
                         call_id,
                         payload,
                         cancellation,
@@ -7223,6 +7252,8 @@ pub struct RpcServerStreamingFold {
     /// [`RpcInboundEvent::held`] of the frame being applied.
     held: Option<HeldBytes>,
     handler: Arc<dyn RpcStreamingHandler>,
+    /// See [`RpcContext::proven_caller`].
+    proven: Option<ProvenCallers>,
     emit: RpcAsyncResponseEmitter,
     /// (from_node, receiving_session_id, caller_origin, call_id) →
     /// cancellation token — session-fenced so a forged CANCEL can't
@@ -7265,6 +7296,7 @@ impl RpcServerStreamingFold {
             session_id: 0,
             held: None,
             handler,
+            proven: None,
             emit,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             flow_control: Arc::new(Mutex::new(HashMap::new())),
@@ -7272,6 +7304,11 @@ impl RpcServerStreamingFold {
             metrics: None,
             public_calls: None,
         }
+    }
+
+    pub(crate) fn with_proven_callers(mut self, proven: ProvenCallers) -> Self {
+        self.proven = Some(proven);
+        self
     }
 
     /// Record public calls with the node, which ends one whose caller is gone.
@@ -7469,6 +7506,7 @@ impl RpcServerStreamingFold {
         let ctx = RpcContext {
             caller_origin: meta.origin_hash,
             session_peer: ev.from_node,
+            proven_caller: (self.proven.as_ref()).and_then(|of| of(ev.from_node, ev.session_id)),
             call_id: meta.seq_or_ts,
             payload,
             cancellation,
@@ -7664,6 +7702,8 @@ impl RpcServerStreamingFold {
                 let ctx = RpcContext {
                     caller_origin,
                     session_peer: from_node,
+                    proven_caller: (self.proven.as_ref())
+                        .and_then(|of| of(from_node, self.session_id)),
                     call_id,
                     payload,
                     cancellation,
@@ -11755,6 +11795,7 @@ mod tests {
         RpcContext {
             caller_origin: 0xD1A9,
             session_peer: 0xA,
+            proven_caller: None,
             call_id: 0xC0FFEE,
             payload: RpcRequestPayload {
                 service: "echo.v1".to_string(),

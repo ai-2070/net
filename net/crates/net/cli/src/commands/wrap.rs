@@ -124,7 +124,7 @@ pub struct WrapArgs {
 
     /// Admit callers that present a valid delegation chain rooted at this user
     /// **root** entity id (32-byte ed25519 pubkey, 64 hex chars, optional `0x`).
-    /// Unlike `--allow` (which trusts a spoofable origin), a delegated invoke is
+    /// Unlike `--allow`, which names callers one by one, a delegated invoke is
     /// admitted only if it carries a chain rooted here AND a per-invoke
     /// signature by the chain's leaf — the admitted leaf (which gateway /
     /// subagent) is logged. Owner-scope still applies to callers with no chain.
