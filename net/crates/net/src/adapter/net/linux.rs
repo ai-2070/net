@@ -49,7 +49,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::unix::io::RawFd;
 
-use super::protocol::MAX_PACKET_SIZE;
+use super::protocol::MAX_DATAGRAM_SIZE;
 
 /// Maximum number of messages in a single sendmmsg/recvmmsg call
 pub const MAX_BATCH_SIZE: usize = 64;
@@ -140,7 +140,7 @@ impl BatchedTransport {
             msgs.push(unsafe { std::mem::zeroed() });
 
             if with_recv_buffers {
-                recv_buffers.push(BytesMut::with_capacity(MAX_PACKET_SIZE));
+                recv_buffers.push(BytesMut::with_capacity(MAX_DATAGRAM_SIZE));
             }
         }
 
@@ -433,12 +433,12 @@ impl BatchedTransport {
     ///
     /// Per crypto-session perf #131 (Issue A) the slots are not
     /// pre-zeroed: that cost a ~512 KiB memset per batch call
-    /// (MAX_BATCH_SIZE × MAX_PACKET_SIZE) only for the kernel to
+    /// (MAX_BATCH_SIZE × MAX_DATAGRAM_SIZE) only for the kernel to
     /// overwrite the bytes. The buffers stay at length 0 here, and the
     /// iovec points at their *uninitialized spare capacity*, which is
     /// what `recvmmsg` writes into.
     ///
-    /// BUG_AUDIT_2026_11_14 LBAT-01: this used to `set_len(MAX_PACKET_SIZE)`
+    /// BUG_AUDIT_2026_11_14 LBAT-01: this used to `set_len(MAX_DATAGRAM_SIZE)`
     /// before the syscall and then take `as_mut_ptr()`, which goes
     /// through `DerefMut` and builds a `&mut [u8]` over uninitialized
     /// memory. That is undefined behaviour the moment the slice exists,
@@ -450,15 +450,15 @@ impl BatchedTransport {
         for i in 0..count {
             let buffer = &mut self.recv_buffers[i];
             buffer.clear();
-            buffer.reserve(MAX_PACKET_SIZE);
+            buffer.reserve(MAX_DATAGRAM_SIZE);
             // `spare_capacity_mut` yields `&mut [MaybeUninit<u8>]`, so no
             // initialized-byte slice is ever formed over these bytes.
             let spare = buffer.spare_capacity_mut();
-            debug_assert!(spare.len() >= MAX_PACKET_SIZE);
+            debug_assert!(spare.len() >= MAX_DATAGRAM_SIZE);
 
             self.iovecs[i] = libc::iovec {
                 iov_base: spare.as_mut_ptr() as *mut libc::c_void,
-                iov_len: MAX_PACKET_SIZE,
+                iov_len: MAX_DATAGRAM_SIZE,
             };
 
             self.addrs[i] = unsafe { std::mem::zeroed() };
@@ -481,15 +481,15 @@ impl BatchedTransport {
             // The kernel never reports more than `iov_len`; clamp anyway
             // so the length claimed below can never exceed what the
             // iovec allowed it to write.
-            let len = (self.msgs[i].msg_len as usize).min(MAX_PACKET_SIZE);
+            let len = (self.msgs[i].msg_len as usize).min(MAX_DATAGRAM_SIZE);
             let mut buffer = std::mem::replace(
                 &mut self.recv_buffers[i],
-                BytesMut::with_capacity(MAX_PACKET_SIZE),
+                BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
             );
             // SAFETY: `prepare_recv_slots` pointed this slot's iovec at
             // the start of `buffer`'s spare capacity (its length was 0)
-            // with `iov_len = MAX_PACKET_SIZE`, and `recvmmsg` reported
-            // writing `msg_len` bytes there. `len <= MAX_PACKET_SIZE <=
+            // with `iov_len = MAX_DATAGRAM_SIZE`, and `recvmmsg` reported
+            // writing `msg_len` bytes there. `len <= MAX_DATAGRAM_SIZE <=
             // capacity`, and bytes `[0, len)` are initialized.
             unsafe {
                 buffer.set_len(len);
@@ -599,7 +599,7 @@ mod tests {
     /// Source pin: crypto-session perf #131 (Issue A) — the
     /// recvmmsg batched receive paths MUST NOT pre-zero the
     /// receive buffer slots. Pre-fix every batch call paid a
-    /// ~512 KiB memset (MAX_BATCH_SIZE × MAX_PACKET_SIZE) just for
+    /// ~512 KiB memset (MAX_BATCH_SIZE × MAX_DATAGRAM_SIZE) just for
     /// the kernel to overwrite the same bytes immediately. A
     /// regression that flips back to the legacy form would
     /// re-introduce that bandwidth waste. Pin via source
@@ -610,9 +610,9 @@ mod tests {
     /// assembled at runtime (rather than written as inline
     /// string literals) so this test's own assertions don't
     /// match themselves in the inspected source — the file
-    /// contains `"resize({}, 0)"` and `"MAX_PACKET_SIZE"` as
+    /// contains `"resize({}, 0)"` and `"MAX_DATAGRAM_SIZE"` as
     /// separate literals, neither of which equals the
-    /// runtime-built needle `"resize(MAX_PACKET_SIZE, 0)"`.
+    /// runtime-built needle `"resize(MAX_DATAGRAM_SIZE, 0)"`.
     #[test]
     fn batched_recv_must_use_set_len_not_resize_zero() {
         let src = include_str!("linux.rs");
@@ -623,10 +623,10 @@ mod tests {
             .join("\n");
         // Build the needle at runtime — the source contains the
         // template `"resize({}, 0)"` and the identifier
-        // `"MAX_PACKET_SIZE"` as separate string pieces; only
+        // `"MAX_DATAGRAM_SIZE"` as separate string pieces; only
         // their interpolated combination matches actual
         // production code that pre-zeros the buffer.
-        let bad_needle = format!("resize({}, 0)", "MAX_PACKET_SIZE");
+        let bad_needle = format!("resize({}, 0)", "MAX_DATAGRAM_SIZE");
         assert!(
             !src_no_comments.contains(&bad_needle),
             "regression: recvmmsg batched recv must NOT pre-zero \
@@ -636,10 +636,10 @@ mod tests {
         );
         // BUG_AUDIT_2026_11_14 LBAT-01: the no-memset path must hand
         // recvmmsg the buffers' spare capacity, NOT claim the whole slot
-        // as initialized first. `set_len(MAX_PACKET_SIZE)` before the
+        // as initialized first. `set_len(MAX_DATAGRAM_SIZE)` before the
         // syscall built an initialized-byte slice over uninitialized
         // memory (undefined behaviour).
-        let ub_needle = format!("{}({})", "set_len", "MAX_PACKET_SIZE");
+        let ub_needle = format!("{}({})", "set_len", "MAX_DATAGRAM_SIZE");
         assert!(
             !src_no_comments.contains(&ub_needle),
             "regression (LBAT-01): batched recv must not claim slot \
@@ -656,7 +656,7 @@ mod tests {
 
     /// BUG_AUDIT_2026_11_14 LBAT-01: a receive that writes nothing must
     /// leave every slot at length 0. Before the fix, each prepared slot
-    /// was `set_len(MAX_PACKET_SIZE)` before `recvmmsg`, so after an
+    /// was `set_len(MAX_DATAGRAM_SIZE)` before `recvmmsg`, so after an
     /// empty `WouldBlock` receive the slots claimed 8 KiB of
     /// uninitialized bytes as initialized.
     #[test]
@@ -669,7 +669,7 @@ mod tests {
         assert!(received.is_empty());
         for (i, slot) in transport.recv_buffers.iter().enumerate() {
             assert_eq!(slot.len(), 0, "slot {i} claims bytes nobody wrote");
-            assert!(slot.capacity() >= MAX_PACKET_SIZE);
+            assert!(slot.capacity() >= MAX_DATAGRAM_SIZE);
         }
     }
 
@@ -683,7 +683,7 @@ mod tests {
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx_addr = rx.local_addr().unwrap();
 
-        let big = vec![0xA5u8; MAX_PACKET_SIZE];
+        let big = vec![0xA5u8; MAX_DATAGRAM_SIZE];
         let payloads: [&[u8]; 3] = [b"", b"seven b", &big];
         for p in payloads {
             tx.send_to(p, rx_addr).unwrap();

@@ -36,6 +36,7 @@ Every Net packet starts with a 64-byte header aligned to a single CPU cache line
 - Magic: `0x4E45` (ASCII "NE")
 - Version: 1
 - Max packet: 8,192 bytes
+- Max datagram: 8,244 bytes (a full packet, a routing header of 18 bytes, and the 34 of a protected hop). Receive buffers have this size, so a relay can forward any packet. Before 0.52 they had 8,192, and a relay cut a full packet short.
 - Max payload: 8,096 bytes (packet - header - Poly1305 tag)
 - Nonce: 12 bytes (counter-based)
 - Tag: 16 bytes (Poly1305)

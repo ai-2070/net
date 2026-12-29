@@ -91,6 +91,7 @@ The `FLAGS` byte is a bitfield:
 | Header wire size          | 68 bytes   |
 | Header in-memory size     | 72 bytes (aligned to 8) |
 | Max packet                | 8,192 bytes |
+| Max datagram              | 8,244 bytes (a full packet in a relay's envelopes) |
 | Max payload (excl. tag)   | 8,108 bytes |
 | Nonce size                | 12 bytes   |
 | AEAD tag size             | 16 bytes (Poly1305) |

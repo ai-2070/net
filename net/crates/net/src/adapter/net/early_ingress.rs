@@ -49,7 +49,7 @@ use dashmap::DashMap;
 use tokio::io::ReadBuf;
 use tokio::time::Instant;
 
-use super::super::protocol::{HEADER_SIZE, MAX_PACKET_SIZE};
+use super::super::protocol::{HEADER_SIZE, MAX_DATAGRAM_SIZE};
 use super::super::transport::{ParsedPacket, PeerAddr, PeerSink};
 use super::msg2_copies::Msg2Copies;
 use super::{MeshNode, PeerInfo, MSG1_RESEND_CAP};
@@ -420,7 +420,7 @@ impl EarlyIngress {
             id,
             sources: sources.clone(),
             room,
-            buf: vec![0u8; MAX_PACKET_SIZE],
+            buf: vec![0u8; MAX_DATAGRAM_SIZE],
             task,
         });
     }

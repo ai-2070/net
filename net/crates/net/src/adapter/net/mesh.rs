@@ -492,9 +492,10 @@ pub(super) fn batch_packets(events: impl Iterator<Item = Bytes>) -> Vec<(Vec<Byt
 }
 
 /// The inner payload a packet may carry when an 18-byte routing header
-/// will be prepended to it (RENV-01): the routed datagram must still fit
-/// [`protocol::MAX_PACKET_SIZE`], which is what every receive buffer —
-/// the 8 192-byte batched-ingress iovec included — is sized for.
+/// will be prepended to it (RENV-01). Receive buffers take
+/// [`protocol::MAX_DATAGRAM_SIZE`] since 0.52, so a full packet fits with its
+/// header. Those of an older relay take [`protocol::MAX_PACKET_SIZE`], and
+/// batches still keep to that.
 const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEADER_SIZE;
 
 /// [`batch_packets`] for a packet that will travel behind a routing
@@ -4346,17 +4347,15 @@ impl DispatchCtx {
 /// A re-sealed hop is exactly as long as the one that arrived: the
 /// envelope overhead is a constant and the inner packet is copied
 /// through byte for byte, so output length equals input length. An
-/// inbound datagram is bounded by [`protocol::MAX_PACKET_SIZE`] —
+/// inbound datagram is bounded by [`protocol::MAX_DATAGRAM_SIZE`] —
 /// that is what the receive path reserves — which makes this the exact
-/// ceiling rather than an estimate. It was previously
-/// `sealed_len(MAX_PACKET_SIZE)`, which double-counted the overhead an
-/// arriving envelope already carries.
+/// ceiling rather than an estimate.
 ///
 /// Sizing for the maximum up front is what makes the buffer genuinely
 /// allocation-free: a `Vec` that grew on demand still called the
 /// allocator on its first packet and again at every new high-water
 /// mark, both inside the forwarding path.
-const PROTECTED_FORWARD_BUF_SIZE: usize = protocol::MAX_PACKET_SIZE;
+const PROTECTED_FORWARD_BUF_SIZE: usize = protocol::MAX_DATAGRAM_SIZE;
 
 // The identity above, checked rather than trusted. The largest inner
 // packet a maximum-sized envelope can carry must re-seal back into
@@ -4364,11 +4363,7 @@ const PROTECTED_FORWARD_BUF_SIZE: usize = protocol::MAX_PACKET_SIZE;
 // this fails at compile time instead of silently dropping full-sized
 // hops at runtime.
 const _: () = assert!(
-    super::subnet::route_hop::sealed_len(
-        protocol::MAX_PACKET_SIZE
-            - super::subnet::route_hop::ROUTE_HOP_OVERHEAD
-            - ROUTING_HEADER_SIZE,
-    ) == PROTECTED_FORWARD_BUF_SIZE,
+    super::subnet::route_hop::sealed_len(protocol::MAX_PACKET_SIZE) == PROTECTED_FORWARD_BUF_SIZE,
     "the protected forwarding buffer must hold exactly one maximum-sized re-sealed hop",
 );
 
@@ -61034,7 +61029,7 @@ impl MeshNode {
             .peers
             .get(&stream.peer_node_id())
             .ok_or(StreamError::NotConnected)?;
-        let peer_addr = peer.addr();
+        let route = peer.wire_route(self.node_id);
         // R12: the incarnation check and the `Arc` clone happen under
         // the same `peers` lookup. Everything after this point — the
         // epoch check, the credit admission, every flush — runs
@@ -61048,7 +61043,7 @@ impl MeshNode {
         let session = peer.session.clone();
         drop(peer);
 
-        if self.partition_filter.contains(&peer_addr) {
+        if self.partition_filter.contains(&route.addr) {
             return Ok(()); // matches send_to_peer's silent drop
         }
 
@@ -61159,7 +61154,7 @@ impl MeshNode {
                         &mut builder,
                         stream,
                         stream_id,
-                        peer_addr,
+                        route,
                         scheduled,
                         &current_batch,
                         current_size,
@@ -61176,7 +61171,7 @@ impl MeshNode {
                     &mut builder,
                     stream,
                     stream_id,
-                    peer_addr,
+                    route,
                     scheduled,
                     event,
                     &mut reservation,
@@ -61193,7 +61188,7 @@ impl MeshNode {
                     &mut builder,
                     stream,
                     stream_id,
-                    peer_addr,
+                    route,
                     scheduled,
                     &current_batch,
                     current_size,
@@ -61215,7 +61210,7 @@ impl MeshNode {
                 &mut builder,
                 stream,
                 stream_id,
-                peer_addr,
+                route,
                 scheduled,
                 &current_batch,
                 current_size,
@@ -61308,7 +61303,7 @@ impl MeshNode {
         builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
         stream: &Stream,
         stream_id: u64,
-        peer_addr: PeerAddr,
+        route: WireRoute,
         scheduled: bool,
         batch: &[Bytes],
         batch_size: usize,
@@ -61379,7 +61374,7 @@ impl MeshNode {
             });
             let packet = builder.build_subprotocol(stream_id, seq, batch, flags, subprotocol_id);
             match self
-                .deliver_stream_packet(scheduled, &packet, peer_addr, stream_id)
+                .deliver_stream_packet(scheduled, &packet, route, stream_id)
                 .await
             {
                 Ok(()) => {
@@ -61465,7 +61460,7 @@ impl MeshNode {
         builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
         stream: &Stream,
         stream_id: u64,
-        peer_addr: PeerAddr,
+        route: WireRoute,
         scheduled: bool,
         event: &Bytes,
         reservation: &mut Option<TxCallReservation>,
@@ -61547,7 +61542,7 @@ impl MeshNode {
                 builder.set_fragment(stamp.fragment_id, stamp.fragment_offset, stamp.frag_flags);
                 let packet = builder.build(stream_id, seq, batch, flags);
                 match self
-                    .deliver_stream_packet(scheduled, &packet, peer_addr, stream_id)
+                    .deliver_stream_packet(scheduled, &packet, route, stream_id)
                     .await
                 {
                     Ok(()) => {
@@ -61615,7 +61610,7 @@ impl MeshNode {
         &self,
         scheduled: bool,
         packet: &[u8],
-        peer_addr: PeerAddr,
+        route: WireRoute,
         stream_id: u64,
     ) -> Result<(), StreamError> {
         #[cfg(any(test, feature = "fixtures"))]
@@ -61626,10 +61621,11 @@ impl MeshNode {
             StreamDeliverVerdict::Refuse => return Err(StreamError::Backpressure),
         }
         let _ = stream_id;
+        let framed = route.frame(packet);
         if scheduled {
             let queued = super::router::QueuedPacket {
-                data: Bytes::copy_from_slice(packet),
-                dest: peer_addr,
+                data: framed.into_owned().into(),
+                dest: route.addr,
                 stream_id,
                 // Bulk data rides non-priority; the scheduler's
                 // priority lane is reserved for control/interactive.
@@ -61643,10 +61639,10 @@ impl MeshNode {
             }
         } else {
             self.sink
-                .send(packet, peer_addr)
+                .send(&framed, route.addr)
                 .await
                 .map(|_| ())
-                .map_err(|e| Self::stream_send_error(peer_addr, e))
+                .map_err(|e| Self::stream_send_error(route.addr, e))
         }
     }
 
@@ -63115,7 +63111,7 @@ impl MeshNode {
             let outcome = tokio::time::timeout(timeout, async {
                 // One buffer for the whole wait — see the matching
                 // note in `try_handshake_responder`.
-                let mut recv_buf = vec![0u8; protocol::MAX_PACKET_SIZE];
+                let mut recv_buf = vec![0u8; protocol::MAX_DATAGRAM_SIZE];
                 loop {
                     // Both arms are cancel-safe, so losing the race
                     // costs nothing.
@@ -63357,7 +63353,7 @@ impl MeshNode {
         // happens before the pacer and so is not bounded by it. Copy
         // out only the `n` bytes that actually arrived instead; a
         // `msg1` is ~64 of them.
-        let mut recv_buf = vec![0u8; protocol::MAX_PACKET_SIZE];
+        let mut recv_buf = vec![0u8; protocol::MAX_DATAGRAM_SIZE];
 
         // Wait for the initiator's handshake. `read_message` runs
         // INSIDE the wait (see the doc above): a datagram that isn't

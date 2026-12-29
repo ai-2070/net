@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use net::adapter::net::{
-    EntityKeypair, MeshNode, MeshNodeConfig, SocketBufferConfig, StreamConfig,
+    EntityKeypair, MeshNode, MeshNodeConfig, Reliability, SessionMembership, SocketBufferConfig,
+    StreamConfig, MAX_EVENT_SIZE,
 };
 
 const TEST_BUFFER_SIZE: usize = 256 * 1024;
@@ -104,4 +105,68 @@ async fn scheduled_stream_routes_through_scheduler_default_does_not() {
         "a scheduled stream's send must route through the scheduler \
          (total_queued {before_sched} -> {after_sched})",
     );
+}
+
+/// Two nodes that reach each other only through a third. What one sends on a
+/// stream arrives whole and in order, directly or from the scheduler.
+///
+/// RED against stream packets that go to the relay's address without naming the
+/// peer: the relay dropped each of them, and only what was sent again arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_crosses_a_relay_whether_scheduled_or_not() {
+    const EVENTS: u64 = 1_000;
+    let node = || async {
+        let cfg = test_config().with_session_membership(SessionMembership::Anyone);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg).await;
+        let node = Arc::new(node.expect("MeshNode::new"));
+        node.start();
+        node
+    };
+    let (a, r, b) = (node().await, node().await, node().await);
+    for (from, to) in [(&a, &r), (&b, &r), (&a, &b)] {
+        from.connect_via(r.local_addr(), to.public_key(), to.node_id())
+            .await
+            .expect("a session");
+    }
+    assert_eq!(a.peer_addr(b.node_id()), Some(r.local_addr()));
+
+    for (id, scheduled) in [(0x20_0001, false), (0x20_0002, true)] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        b.register_stream_inbound(
+            id,
+            Arc::new(move |event| {
+                let _ = tx.send(event.payload);
+            }),
+        )
+        .expect("nobody reads this stream");
+        let config = StreamConfig::new()
+            .with_reliability(Reliability::Reliable)
+            .with_scheduled(scheduled);
+        let stream = a.open_stream(b.node_id(), id, config).expect("a stream");
+        let since = std::time::Instant::now();
+        let sender = tokio::spawn({
+            let a = a.clone();
+            async move {
+                for n in 0..EVENTS {
+                    let mut event = vec![0; MAX_EVENT_SIZE];
+                    event[..8].copy_from_slice(&n.to_le_bytes());
+                    let sent = a.send_blocking(&stream, &[Bytes::from(event)]).await;
+                    sent.expect("sent");
+                }
+            }
+        });
+        for n in 0..EVENTS {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+            let event = event.unwrap_or_else(|_| panic!("scheduled {scheduled}: stuck at {n}"));
+            let event = event.expect("the sink is there");
+            assert_eq!(event.len(), MAX_EVENT_SIZE);
+            assert_eq!(event[..8], n.to_le_bytes(), "scheduled {scheduled}");
+        }
+        sender.await.expect("the sender");
+        let mb = EVENTS as f64 * MAX_EVENT_SIZE as f64 / 1e6;
+        println!(
+            "scheduled {scheduled}: {:.0} MB/s",
+            mb / since.elapsed().as_secs_f64()
+        );
+    }
 }

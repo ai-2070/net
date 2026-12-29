@@ -13,7 +13,7 @@ use tokio::net::UdpSocket;
 
 use crate::error::AdapterError;
 
-use super::protocol::MAX_PACKET_SIZE;
+use super::protocol::MAX_DATAGRAM_SIZE;
 #[cfg(test)]
 use super::protocol::{NetHeader, HEADER_SIZE};
 
@@ -276,7 +276,7 @@ impl NetSocket {
         Ok(Self {
             socket: Arc::new(socket),
             local_addr,
-            recv_buf: BytesMut::with_capacity(MAX_PACKET_SIZE),
+            recv_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
         })
     }
 
@@ -286,7 +286,7 @@ impl NetSocket {
         Ok(Self {
             socket: Arc::new(socket),
             local_addr,
-            recv_buf: BytesMut::with_capacity(MAX_PACKET_SIZE),
+            recv_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
         })
     }
 
@@ -358,14 +358,14 @@ impl NetSocket {
     ///
     /// Routes through tokio's `recv_buf_from(&mut BufMut)` for the same
     /// reason as [`PacketReceiver::recv`] (crypto-session perf #130): the
-    /// legacy `resize(MAX_PACKET_SIZE, 0)` + `recv_from(&mut [u8])` shape
+    /// legacy `resize(MAX_DATAGRAM_SIZE, 0)` + `recv_from(&mut [u8])` shape
     /// memset ~1500 bytes per packet only for the kernel to overwrite them
     /// on the next syscall. `recv_buf_from` writes directly into the
     /// `BytesMut`'s spare capacity, so the kernel's bytes are the first
     /// writers and no pre-init is needed.
     pub async fn recv_from(&mut self) -> io::Result<(Bytes, SocketAddr)> {
         self.recv_buf.clear();
-        self.recv_buf.reserve(MAX_PACKET_SIZE);
+        self.recv_buf.reserve(MAX_DATAGRAM_SIZE);
         let (_len, addr) = self.socket.recv_buf_from(&mut self.recv_buf).await?;
         Ok((self.recv_buf.split().freeze(), addr))
     }
@@ -376,7 +376,7 @@ impl NetSocket {
     /// as [`Self::recv_from`] — see that method's docs.
     pub async fn recv(&mut self) -> io::Result<Bytes> {
         self.recv_buf.clear();
-        self.recv_buf.reserve(MAX_PACKET_SIZE);
+        self.recv_buf.reserve(MAX_DATAGRAM_SIZE);
         let _len = self.socket.recv_buf(&mut self.recv_buf).await?;
         Ok(self.recv_buf.split().freeze())
     }
@@ -387,7 +387,7 @@ impl NetSocket {
     /// same reason as [`Self::recv_from`] — see that method's docs.
     pub fn try_recv_from(&mut self) -> io::Result<Option<(Bytes, SocketAddr)>> {
         self.recv_buf.clear();
-        self.recv_buf.reserve(MAX_PACKET_SIZE);
+        self.recv_buf.reserve(MAX_DATAGRAM_SIZE);
         match self.socket.try_recv_buf_from(&mut self.recv_buf) {
             Ok((_len, addr)) => Ok(Some((self.recv_buf.split().freeze(), addr))),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
@@ -783,7 +783,7 @@ impl PacketReceiver {
     pub fn new(socket: Arc<UdpSocket>) -> Self {
         Self {
             socket,
-            recv_buf: BytesMut::with_capacity(MAX_PACKET_SIZE),
+            recv_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
         }
     }
 
@@ -791,7 +791,7 @@ impl PacketReceiver {
     ///
     /// Routes through tokio's `recv_buf_from(&mut BufMut)` per
     /// crypto-session perf #130. The legacy
-    /// `resize(MAX_PACKET_SIZE, 0)` + `recv_from(&mut [u8])` shape
+    /// `resize(MAX_DATAGRAM_SIZE, 0)` + `recv_from(&mut [u8])` shape
     /// zero-filled ~1500 bytes per packet just for the kernel to
     /// overwrite them on the next syscall — pure wasted memset
     /// bandwidth at packet rate. `recv_buf_from` writes directly
@@ -799,7 +799,7 @@ impl PacketReceiver {
     /// so the kernel's bytes are the first writers and no
     /// pre-init is needed.
     ///
-    /// `clear()` + `reserve(MAX_PACKET_SIZE)` returns the buffer
+    /// `clear()` + `reserve(MAX_DATAGRAM_SIZE)` returns the buffer
     /// to length 0 while keeping the existing allocation; the
     /// `reserve` is a no-op once steady-state capacity is reached.
     /// The `freeze()` at the end transfers ownership of the
@@ -808,7 +808,7 @@ impl PacketReceiver {
     /// to reuse via `reserve`.
     pub async fn recv(&mut self) -> io::Result<(Bytes, SocketAddr)> {
         self.recv_buf.clear();
-        self.recv_buf.reserve(MAX_PACKET_SIZE);
+        self.recv_buf.reserve(MAX_DATAGRAM_SIZE);
         let (_len, addr) = self.socket.recv_buf_from(&mut self.recv_buf).await?;
         Ok((self.recv_buf.split().freeze(), addr))
     }
@@ -1355,7 +1355,7 @@ mod tests {
     /// on the receive buffer. Pre-fix every packet paid a
     /// `~1500 byte memset` to zero just for the kernel to
     /// overwrite the same bytes immediately. A regression that
-    /// flips back to `resize(MAX_PACKET_SIZE, 0)` would silently
+    /// flips back to `resize(MAX_DATAGRAM_SIZE, 0)` would silently
     /// re-introduce gigabytes/sec of memset on high-pps
     /// deployments — observable only as a microbenchmark
     /// regression at runtime, so pin via source inspection.
@@ -1374,7 +1374,7 @@ mod tests {
              requires pre-zeroing the buffer. Body: {body}"
         );
         assert!(
-            !body.contains("resize(MAX_PACKET_SIZE, 0)"),
+            !body.contains("resize(MAX_DATAGRAM_SIZE, 0)"),
             "regression: PacketReceiver::recv must NOT pre-zero the receive buffer; \
              pre-fix this memset ~1500 bytes per packet only for the kernel to \
              overwrite them immediately. Body: {body}"
@@ -1396,7 +1396,7 @@ mod tests {
     /// Per the same runtime-built-needle pattern as
     /// `batched_recv_must_use_set_len_not_resize_zero` in `linux.rs`,
     /// the bad needle is assembled at runtime from the template
-    /// `"resize({}, 0)"` and the identifier `"MAX_PACKET_SIZE"` so
+    /// `"resize({}, 0)"` and the identifier `"MAX_DATAGRAM_SIZE"` so
     /// this test's own assertion strings don't self-match in the
     /// inspected source.
     #[test]
@@ -1418,7 +1418,7 @@ mod tests {
             .unwrap_or(src_no_comments.len());
         let impl_body = &src_no_comments[impl_start..impl_end];
 
-        let bad_needle = format!("resize({}, 0)", "MAX_PACKET_SIZE");
+        let bad_needle = format!("resize({}, 0)", "MAX_DATAGRAM_SIZE");
         assert!(
             !impl_body.contains(&bad_needle),
             "regression: NetSocket receive methods must NOT pre-zero \
