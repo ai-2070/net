@@ -531,7 +531,8 @@ async fn a_revocation_locks_out_only_whom_it_is_about() {
 
 /// A call that waits for the attachment ends when it is cancelled.
 ///
-/// RED when the wait came before the call could be cancelled: 300 ms.
+/// RED when the wait came before the call could be cancelled: 150 ms, until the
+/// first question to the provider had no answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_that_waits_to_be_inside_can_be_cancelled() {
     let org = Org::new();
@@ -559,6 +560,6 @@ async fn a_call_that_waits_to_be_inside_can_be_cancelled() {
         matches!(answer, Err(OrgSdkError::Rpc(RpcError::Cancelled))),
         "{answer:?}"
     );
-    assert!(took < Duration::from_millis(150), "after {took:?}");
+    assert!(took < Duration::from_millis(100), "after {took:?}");
     assert_eq!(ran.load(Ordering::Relaxed), 0);
 }
