@@ -1,0 +1,25 @@
+net/crates/net/sdk/examples/vehicle/network.rs
+  s_fc24630b08c695::t_f5f3c48c7c0080 130,211-223
+  s_fc24630b08c695::t_020f0f610c5c50 224-225
+net/crates/net/sdk/examples/vehicle/loads.rs
+  s_fc24630b08c695::t_a620a9e41cd38b 33-34,81-82,110-114,176,203,205,248-249,349,371-372,374-375,377
+  s_fc24630b08c695::t_9efd61702595f9 18
+net/crates/net/sdk/examples/vehicle/main.rs
+  s_fc24630b08c695::t_53f089d582bde8 106-112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c6befd7a60d7cd504af4249b6a65e30a89596051",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
