@@ -1,0 +1,22 @@
+docs/internal/plans/OPEN_MESH_ADMISSION_DESIGN.md
+  s_778d92749f7a73::t_810df29acec8a3 1-191,194-203
+  s_778d92749f7a73::t_37be73c5a02003 192-193
+docs/internal/plans/PUBLIC_MESH_JOIN_PLAN.md
+  s_778d92749f7a73::t_37be73c5a02003 165-167,418-421
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b9d56fd879c3b32dfbfbe93ffbf0360c453e76a0",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
