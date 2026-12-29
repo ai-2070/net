@@ -1,3 +1,6 @@
+//! The meshes of this machine beside a profile's own: open ones, and private
+//! ones (`--private`).
+//!
 //! Being a member of an open mesh: what `--mesh` names, where its state lives
 //! and how a node on it starts. Shared by `join`, `up`, `wrap` and `mcp serve`.
 //!
@@ -32,6 +35,9 @@ pub(crate) const OPEN_SUBDIR: &str = "open-mesh";
 /// name without taking the join's lock.
 const DESCRIPTOR_FILE: &str = "descriptor";
 const ROLES_SUBDIR: &str = "roles";
+/// Marks the state of a mesh started with `--private`, so that it stays one
+/// however it is started later.
+const PRIVATE_FILE: &str = "private-mesh";
 /// The mesh name kept for the project's own.
 const PUBLIC: &str = "public";
 /// How long the first attach may take.
@@ -115,8 +121,14 @@ pub(crate) async fn select(
             if let Some(state) = explicit.clone().filter(|s| s.join(OPEN_SUBDIR).exists()) {
                 return Ok(Selected::held(state));
             }
+            let private = find_private(profile, name)?.is_some();
             let (dir, descriptor) = find(profile, |d| d.name() == name)?.ok_or_else(|| {
-                invalid_args(if name == PUBLIC {
+                invalid_args(if private {
+                    format!(
+                        "`{name}` is a private mesh; only `up` takes it by name. A device \
+                         that joined it runs `wrap` and `mcp serve` with --joined"
+                    )
+                } else if name == PUBLIC {
                     "this build does not know a public mesh yet".to_string()
                 } else {
                     format!(
@@ -164,6 +176,12 @@ pub(crate) async fn select(
     }
     let state = match explicit {
         Some(state) => state,
+        None if find_private(profile, descriptor.name())?.is_some() => {
+            return Err(invalid_args(format!(
+                "a private mesh called `{}` exists here; give this open one a --state-dir",
+                descriptor.name()
+            )))
+        }
         None => {
             let dir = mesh_dir(profile, &descriptor)?;
             remember(&dir, &descriptor)?;
@@ -177,6 +195,93 @@ pub(crate) async fn select(
     })
 }
 
+/// Whether `state` was started with `--private`.
+pub(crate) fn is_private(state: &Path) -> bool {
+    state.join(PRIVATE_FILE).exists()
+}
+
+fn private_dir(profile: &str, name: &str) -> Result<PathBuf, CliError> {
+    Ok(state_dir(None, profile)?.with_file_name(format!("{profile}@{name}")))
+}
+
+/// The name of the private mesh in `dir`, which follows the `@`.
+pub(crate) fn private_name(dir: &Path) -> String {
+    let dir = dir.file_name().unwrap_or_default().to_string_lossy();
+    dir.split_once('@').map_or("", |(_, name)| name).to_string()
+}
+
+/// The state directory of the private mesh `name`, if there is one.
+pub(crate) fn find_private(profile: &str, name: &str) -> Result<Option<PathBuf>, CliError> {
+    if !usable_private_name(name) {
+        return Ok(None);
+    }
+    Ok(Some(private_dir(profile, name)?).filter(|dir| is_private(dir)))
+}
+
+/// A directory name that cannot be taken for that of an open mesh, which ends
+/// in a part of its root key.
+fn usable_private_name(name: &str) -> bool {
+    let like_open = name
+        .rsplit_once('.')
+        .is_some_and(|(_, end)| end.len() == 16 && end.bytes().all(|b| b.is_ascii_hexdigit()));
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    (1..=64).contains(&name.len()) && name.bytes().all(allowed) && !like_open && name != PUBLIC
+}
+
+/// The state of the private mesh `name`, marked as one before anything else is
+/// written there. An existing directory of another kind is refused.
+pub(crate) fn private_state(
+    name: &str,
+    explicit: Option<PathBuf>,
+    profile: &str,
+) -> Result<PathBuf, CliError> {
+    if !usable_private_name(name) {
+        return Err(invalid_args(
+            "a private mesh is named with 1-64 characters of [A-Za-z0-9._-], and not `public`",
+        ));
+    }
+    let state = match explicit {
+        Some(state) => state,
+        None if find(profile, |d| d.name() == name)?.is_some() => {
+            return Err(invalid_args(format!(
+                "an open mesh called `{name}` was joined here; choose another name"
+            )))
+        }
+        None => private_dir(profile, name)?,
+    };
+    if is_private(&state) {
+        return Ok(state);
+    }
+    let failed = |e: std::io::Error| generic(format!("{}: {e}", state.display()));
+    std::fs::create_dir_all(&state).map_err(failed)?;
+    if std::fs::read_dir(&state).map_err(failed)?.next().is_some() {
+        return Err(invalid_args(format!(
+            "{} is already used by a node that is not a private mesh",
+            state.display()
+        )));
+    }
+    std::fs::write(state.join(PRIVATE_FILE), b"").map_err(failed)?;
+    Ok(state)
+}
+
+/// Refuse a private node the key of an open mesh known here: it is public.
+pub(crate) fn refuse_public_key(
+    key: &net_sdk::bootstrap_credential::Psk,
+    profile: &str,
+) -> Result<(), CliError> {
+    let domain = key.trust_domain();
+    let open = meshes(profile)?.into_iter().filter_map(|(_, d)| d);
+    for descriptor in open {
+        if descriptor.trust_domain() == domain {
+            return Err(invalid_args(format!(
+                "this is the public key of the open mesh `{}`; run on it with --mesh",
+                descriptor.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The state directory of `up` for `--mesh` / `--state-dir`, for the commands
 /// that talk to a node or its state.
 pub(crate) fn node_state(
@@ -187,9 +292,16 @@ pub(crate) fn node_state(
     let (Some(name), None) = (mesh, &explicit) else {
         return state_dir(explicit, profile);
     };
-    find(profile, |d| d.name() == name)?
-        .map(|(dir, _)| dir)
-        .ok_or_else(|| invalid_args(format!("no mesh called `{name}` was joined here")))
+    let open = find(profile, |d| d.name() == name)?.map(|(dir, _)| dir);
+    match (open, find_private(profile, name)?) {
+        (Some(dir), None) | (None, Some(dir)) => Ok(dir),
+        (None, None) => Err(invalid_args(format!(
+            "no mesh called `{name}` is known here"
+        ))),
+        (Some(_), Some(_)) => Err(invalid_args(format!(
+            "`{name}` is both an open and a private mesh here; name one with --state-dir"
+        ))),
+    }
 }
 
 fn mesh_dir(profile: &str, descriptor: &MeshDescriptor) -> Result<PathBuf, CliError> {
@@ -203,29 +315,11 @@ fn find(
     profile: &str,
     wanted: impl Fn(&MeshDescriptor) -> bool,
 ) -> Result<Option<(PathBuf, MeshDescriptor)>, CliError> {
-    let base = state_dir(None, profile)?;
-    let Some(nodes) = base.parent() else {
-        return Ok(None);
-    };
-    let entries = match std::fs::read_dir(nodes) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(generic(format!("{}: {e}", nodes.display()))),
-    };
-    let prefix = format!("{profile}@");
     let mut found = None;
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(entry.path().join(DESCRIPTOR_FILE)) else {
+    for (dir, descriptor) in meshes(profile)? {
+        let Some(descriptor) = descriptor.filter(|d| wanted(d)) else {
             continue;
         };
-        let descriptor = MeshDescriptor::inspect(&text)
-            .map_err(|e| generic(format!("{}: {e}", entry.path().display())))?;
-        if !wanted(&descriptor) {
-            continue;
-        }
         if found.is_some() {
             return Err(invalid_args(format!(
                 "two meshes called `{}` were joined here, with different roots; \
@@ -233,8 +327,38 @@ fn find(
                 descriptor.name()
             )));
         }
-        found = Some((entry.path(), descriptor));
+        found = Some((dir, descriptor));
     }
+    Ok(found)
+}
+
+/// Every mesh of `profile` beside its own, with the descriptor of an open one.
+pub(crate) fn meshes(profile: &str) -> Result<Vec<(PathBuf, Option<MeshDescriptor>)>, CliError> {
+    let base = state_dir(None, profile)?;
+    let Some(nodes) = base.parent() else {
+        return Ok(Vec::new());
+    };
+    let entries = match std::fs::read_dir(nodes) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(generic(format!("{}: {e}", nodes.display()))),
+    };
+    let prefix = format!("{profile}@");
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(dir.join(DESCRIPTOR_FILE)) {
+            let descriptor = MeshDescriptor::inspect(&text)
+                .map_err(|e| generic(format!("{}: {e}", dir.display())))?;
+            found.push((dir, Some(descriptor)));
+        } else if is_private(&dir) {
+            found.push((dir, None));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
 }
 
@@ -266,7 +390,7 @@ pub(crate) fn open(
     let state = &selected.state;
     let dir = state.join(OPEN_SUBDIR);
     let failed = |e: OpenMeshError| in_state(state, e);
-    if state.join(super::enrollment::JOIN_SUBDIR).exists() {
+    if state.join(super::enrollment::JOIN_SUBDIR).exists() || is_private(state) {
         return Err(invalid_args(format!(
             "{} belongs to a private mesh; an open mesh needs its own --state-dir",
             state.display()
@@ -646,6 +770,17 @@ mod tests {
             MeshRef::parse("street").unwrap(),
             MeshRef::Named("street".into())
         );
+    }
+
+    #[test]
+    fn a_private_mesh_is_not_named_like_an_open_one() {
+        for name in ["home", "home.lab", "a-b_c", "x.0123"] {
+            assert!(usable_private_name(name), "{name}");
+        }
+        let long = "a".repeat(65);
+        for name in ["", "public", "a/b", "a@b", "x.0123456789abcdef", &long] {
+            assert!(!usable_private_name(name), "{name}");
+        }
     }
 
     #[tokio::test]

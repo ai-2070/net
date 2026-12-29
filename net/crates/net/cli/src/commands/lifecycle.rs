@@ -1435,13 +1435,21 @@ pub struct UpArgs {
     /// Run on an open mesh, joining it first if needed: the name of one joined
     /// before, or `<FILE or https:// address>#<ROOT_HEX>`. It has its own
     /// state directory and identity, so it runs beside this profile's node.
-    /// The same command runs it again later.
-    #[arg(long, value_name = "MESH", conflicts_with_all = ["psk_from", "identity", "enroll"])]
+    /// The same command runs it again later. With `--private` it names a
+    /// private mesh instead.
+    #[arg(long, value_name = "MESH")]
     pub mesh: Option<String>,
+
+    /// Run a private mesh of your own beside the others, called what `--mesh`
+    /// says: its own key and identity, and no relay unless `--relay` names
+    /// one. Off unless given. Later `--mesh <NAME>` is enough. Add `--enroll`
+    /// to invite others, or `--join` to join somebody else's.
+    #[arg(long, requires = "mesh", conflicts_with = "identity")]
+    pub private: bool,
 
     /// Redeem this join token first, unless it already was, then run (`-`
     /// reads it from stdin). The same command runs the node again later.
-    #[arg(long, value_name = "TOKEN", conflicts_with_all = ["mesh", "psk_from", "identity", "enroll"])]
+    #[arg(long, value_name = "TOKEN", conflicts_with_all = ["psk_from", "identity", "enroll"])]
     pub join: Option<String>,
 
     /// Skip the confirmation of `--join` (scripts and services).
@@ -1637,6 +1645,10 @@ pub struct StatusArgs {
     /// The open mesh of that node, by name, instead of `--state-dir`.
     #[arg(long, value_name = "NAME", conflicts_with = "state_dir")]
     pub mesh: Option<String>,
+
+    /// List this profile's own node and every other mesh it has here.
+    #[arg(long, conflicts_with_all = ["state_dir", "mesh"])]
+    pub all: bool,
 }
 
 pub(crate) fn state_dir(explicit: Option<PathBuf>, profile: &str) -> Result<PathBuf, CliError> {
@@ -3512,17 +3524,24 @@ pub async fn run_up(
     let profile = crate::context::resolve_profile(config_path, profile_name).await?;
     let fresh_revocations = parse_fresh_revocations(&args.require_fresh_revocations)?;
     let session_membership = args.session_membership()?;
-    let mesh_ref = args.mesh.as_deref();
-    let mesh_ref = mesh_ref.map(super::open_mesh::MeshRef::parse).transpose()?;
+    let own_private = match &args.mesh {
+        Some(name) if !args.private => super::open_mesh::find_private(profile_name, name)?,
+        _ => None,
+    };
+    let mesh_ref = match &args.mesh {
+        Some(mesh) if !args.private && own_private.is_none() => {
+            Some(super::open_mesh::MeshRef::parse(mesh)?)
+        }
+        _ => None,
+    };
     let source = PskSource::parse(args.psk_from.as_deref())?;
     let bind_raw = args
         .bind
         // The profile's address is for its own node, which may be running.
-        .or_else(|| profile.bind.clone().filter(|_| mesh_ref.is_none()))
+        .or_else(|| profile.bind.clone().filter(|_| args.mesh.is_none()))
         .unwrap_or_else(|| "0.0.0.0:0".to_string());
     let bind = crate::context::parse_bind_literal(&bind_raw)?;
     let explicit_identity = args.identity.is_some();
-    let identity_path = args.identity.or_else(|| profile.identity.clone());
     let fmt = OutputFormat::resolve_stream(output);
     let (state, selected) = match &mesh_ref {
         Some(mesh) => {
@@ -3530,31 +3549,47 @@ pub async fn run_up(
             (found.state.clone(), Some(found))
         }
         None => {
-            let state = state_dir(args.state_dir, profile_name)?;
+            let state = match (&args.mesh, own_private) {
+                (Some(name), None) => {
+                    super::open_mesh::private_state(name, args.state_dir, profile_name)?
+                }
+                (_, Some(found)) => args.state_dir.unwrap_or(found),
+                (None, None) => state_dir(args.state_dir, profile_name)?,
+            };
             let held = state.join(super::open_mesh::OPEN_SUBDIR).exists();
             let selected = held.then(|| super::open_mesh::Selected::held(state.clone()));
             (state, selected)
         }
     };
-    if selected.is_some() && (args.enroll || args.psk_from.is_some() || explicit_identity) {
+    let not_open = args.enroll || args.join.is_some() || args.psk_from.is_some();
+    if selected.is_some() && (not_open || explicit_identity) {
         return Err(invalid_args(
-            "this node is on an open mesh; --enroll, --psk-from and --identity do not apply",
+            "this node is on an open mesh; --enroll, --join, --psk-from and --identity do not \
+             apply (--private makes --mesh a private one)",
         ));
     }
+    let private = super::open_mesh::is_private(&state);
+    if private && explicit_identity {
+        return Err(invalid_args(
+            "a private mesh has an identity of its own; one used elsewhere would link the two",
+        ));
+    }
+    let identity_path = args
+        .identity
+        .or_else(|| profile.identity.clone().filter(|_| !private));
     let enroll_plan = if args.enroll {
         let relay = if args.no_relay {
             None
         } else {
-            args.relay
-                .or_else(|| profile.relay.clone())
-                .or_else(|| super::enrollment::DEFAULT_RELAY.map(str::to_string))
+            super::enrollment::pick_relay(args.relay, profile.relay.as_deref(), private)
         };
         Some(super::enrollment::EnrollPlan::validate(
             args.public_addr,
             relay,
             args.issuer_identity,
             args.ledger,
-            args.domain_name,
+            // Joiners see this label: the mesh's own name, not the profile's.
+            args.domain_name.or(args.mesh.clone().filter(|_| private)),
             !args.no_port_mapping,
             &state,
             profile_name,
@@ -3601,6 +3636,9 @@ pub async fn run_up(
         PskSource::File(path) => Some(read_psk_file(path).await?),
         PskSource::Stdin => Some(read_psk_stdin().await?),
     };
+    if let Some(psk) = &supplied {
+        super::open_mesh::refuse_public_key(&Psk::new(*psk), profile_name)?;
+    }
 
     std::fs::create_dir_all(&state)
         .map_err(|e| generic(format!("create state directory {}: {e}", state.display())))?;
@@ -4298,16 +4336,51 @@ async fn observe(state: &Path) -> Result<StatusView, CliError> {
     })
 }
 
+/// One mesh of `node status --all`.
+#[derive(Serialize)]
+struct Listed {
+    /// `own` (the profile's node), `open` or `private`.
+    kind: &'static str,
+    mesh: Option<String>,
+    #[serde(flatten)]
+    status: StatusView,
+}
+
+async fn listed(kind: &'static str, mesh: Option<String>, dir: &Path) -> Result<Listed, CliError> {
+    Ok(Listed {
+        kind,
+        mesh,
+        status: observe(dir).await?,
+    })
+}
+
 /// Report the selected node's verified state.
 pub async fn run_status(
     args: StatusArgs,
     output: Option<OutputFormat>,
     profile_name: &str,
 ) -> Result<(), CliError> {
+    let fmt = OutputFormat::resolve_oneshot(output);
+    if args.all {
+        let own = state_dir(None, profile_name)?;
+        let mut rows = vec![listed("own", None, &own).await?];
+        for (dir, descriptor) in super::open_mesh::meshes(profile_name)? {
+            let name = match &descriptor {
+                Some(d) => d.name().to_string(),
+                None => super::open_mesh::private_name(&dir),
+            };
+            let kind = if descriptor.is_some() {
+                "open"
+            } else {
+                "private"
+            };
+            rows.push(listed(kind, Some(name), &dir).await?);
+        }
+        return emit_value(fmt, &rows).map_err(|e| generic(format!("write status: {e}")));
+    }
     let state = super::open_mesh::node_state(args.mesh.as_deref(), args.state_dir, profile_name)?;
     let view = observe(&state).await?;
-    emit_value(OutputFormat::resolve_oneshot(output), &view)
-        .map_err(|e| generic(format!("write status: {e}")))
+    emit_value(fmt, &view).map_err(|e| generic(format!("write status: {e}")))
 }
 
 // ---- down ----------------------------------------------------------------------

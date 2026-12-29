@@ -596,6 +596,22 @@ Everybody on an open mesh can see what a node announces and the address it conne
 
 A node keeps trying the hubs in the descriptor's order when it loses one. To run a hub, list it in the descriptor (`hub-contact`, below), then run `up --mesh` there with the same `--state-dir` and a fixed `--bind`.
 
+### A private mesh beside it
+
+```
+net-mesh up --mesh <NAME> --private [--enroll | --join <TOKEN>]
+```
+
+Runs a private mesh of your own next to the others. It is off unless you ask for it: joining an open mesh never starts one. It has its own key and its own identity, and nothing crosses between the two. Later `up --mesh <NAME>` is enough. `--enroll` lets you invite others, and `--join <TOKEN>` joins somebody else's instead of starting your own.
+
+- It uses no relay unless `--relay` names one. The relay in your profile and any built-in default are ignored, because a relay learns the address of every node that uses it.
+- `--identity` is refused and the profile's identity is not used, because an identity seen on both meshes would link them.
+- A key that an open mesh known here has published is refused.
+
+Both meshes use this machine's IP address, so somebody who sees traffic to both can still connect them.
+
+`net-mesh node status --all` lists the profile's own node and every other mesh it has here.
+
 ### `hub-contact`
 
 ```

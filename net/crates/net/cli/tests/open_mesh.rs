@@ -502,3 +502,141 @@ fn a_private_token_is_redeemed_by_up_itself_once() {
     assert_eq!(again.before, [] as [Value; 0]);
     assert_eq!(again.entity(), entity);
 }
+
+/// One machine on both kinds of mesh: nothing of the private one shows on the
+/// open one, and the two cannot talk.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_mesh_runs_beside_an_open_one_and_stays_hidden() {
+    use net_sdk::enrollment::descriptor::MeshDescriptor;
+    use net_sdk::enrollment::open_mesh::OpenMeshJoin;
+
+    let street = Fx::new();
+    let (_hub, mesh) = street.hub();
+    let a = Fx::new();
+    let kinds = || {
+        let all = a.json(&["node", "status", "--all"]);
+        let row = |r: &Value| format!("{} {} {}", r["kind"], r["mesh"], r["state"]);
+        let rows: Vec<_> = all.as_array().unwrap().iter().map(row).collect();
+        rows.join(", ").replace('"', "")
+    };
+    // Joining the open mesh starts no private one.
+    let public = a.node(&["up", "--mesh", &mesh, LOCAL[0], LOCAL[1]]);
+    assert_eq!(kinds(), "own null stopped, open street ready");
+    // Nor does a name alone: it has to be asked for.
+    a.refused(&["up", "--mesh", "home", LOCAL[0], LOCAL[1]]);
+
+    // A relay and an identity in the profile are for the profile's own node.
+    let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let shared = a.root("shared.toml");
+    let profile = format!(
+        "[default]\nrelay = \"{}\"\nidentity = \"{shared}\"\n",
+        relay.local_addr().unwrap()
+    );
+    std::fs::write(a.path("config.toml"), profile).unwrap();
+    let enroll = ["--enroll", "--no-port-mapping", LOCAL[0], LOCAL[1]];
+    let start = |args: &[&str]| a.node(&[&["up"], args, &enroll[..]].concat());
+    let home = start(&["--mesh", "home", "--private"]);
+    assert_eq!(home.ready["enrollment"]["domain_name"], "home");
+    let mut buf = [0u8; 2048];
+    assert!(relay.recv_from(&mut buf).is_err(), "it called the relay");
+    assert_eq!(
+        kinds(),
+        "own null stopped, private home ready, open street ready"
+    );
+    let own = start(&[]);
+    relay
+        .recv_from(&mut buf)
+        .expect("the control: the profile's node calls it");
+    let ids = [&public, &home, &own].map(Node::entity);
+    assert!(ids[0] != ids[1] && ids[1] != ids[2], "{ids:?}");
+    assert_ne!(home.ready["trust_domain"], public.ready["trust_domain"]);
+
+    // A stranger on the open mesh hears of the node there, never of the other,
+    // and cannot connect to it even when told where it is.
+    let (file, root) = mesh.split_once('#').unwrap();
+    let descriptor = MeshDescriptor::inspect(&text(Path::new(file))).unwrap();
+    assert_eq!(hex::encode(descriptor.root().as_bytes()), root);
+    let (me, root) = (
+        net_sdk::identity::Identity::generate(),
+        descriptor.root().clone(),
+    );
+    let dir = a.path("stranger");
+    let join = OpenMeshJoin::install(&dir, me, descriptor, &root, None, 0).unwrap();
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let stranger = join.mesh_builder(bind).unwrap().build().await.unwrap();
+    stranger.start().unwrap();
+    let wait = Duration::from_secs(10);
+    join.attach(&stranger, wait).await.unwrap().unwrap();
+    let id = |n: &Node| {
+        let id = n.ready["node_id"].as_str().unwrap();
+        u64::from_str_radix(id.trim_start_matches("0x"), 16).unwrap()
+    };
+    let heard = |n: &Node| stranger.node().peer_announced_noise_pubkey(id(n)).is_some();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !heard(&public) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never heard of the open node"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!heard(&home));
+    let key: [u8; 32] = hex::decode(home.ready["public_key"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let addr = home.ready["bind"].as_str().unwrap();
+    let dial = stranger.connect_via(addr, &key, id(&home));
+    let dialed = tokio::time::timeout(Duration::from_secs(5), dial).await;
+    assert!(!matches!(dialed, Ok(Ok(()))));
+
+    // It stays private when started again by name, or by directory alone.
+    let entity = home.entity();
+    let state = home.ready["state_dir"].as_str().unwrap().to_string();
+    for by in [["--mesh", "home"], ["--state-dir", &state]] {
+        a.json(&["down", "--mesh", "home"]);
+        let again = start(&by);
+        assert_eq!(again.entity(), entity);
+        assert!(
+            again.ready["enrollment"]["relay"].is_null(),
+            "{}",
+            again.ready
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_mesh_takes_no_public_key_and_no_shared_identity() {
+    let fx = Fx::new();
+    let (_hub, mesh) = fx.hub();
+    fx.json(&["join", &mesh]);
+    let (file, _) = mesh.split_once('#').unwrap();
+    let descriptor =
+        net_sdk::enrollment::descriptor::MeshDescriptor::inspect(&text(Path::new(file))).unwrap();
+    let key = fx.arg("key");
+    std::fs::write(&key, hex::encode(descriptor.psk().expose_bytes())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let source = format!("file:{key}");
+    let why = fx.refused(&["up", "--mesh", "home", "--private", "--psk-from", &source]);
+    assert!(
+        why.contains("public key of the open mesh `street`"),
+        "{why}"
+    );
+    let own = fx.arg("own");
+    let why = fx.refused(&["up", "--state-dir", &own, "--psk-from", &source]);
+    assert!(
+        why.contains("public key of the open mesh `street`"),
+        "{why}"
+    );
+
+    let id = fx.root("id.toml");
+    fx.refused(&["up", "--mesh", "home", "--private", "--identity", &id]);
+    let why = fx.refused(&["up", "--mesh", "street", "--private"]);
+    assert!(why.contains("choose another name"), "{why}");
+}

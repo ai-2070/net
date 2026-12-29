@@ -3,7 +3,7 @@
 ## Status
 
 **In progress** (planned 2026-12-18). No target release assigned. Branch
-`LZL0/public-net`. Slices 2 to 4 are built; no other slice is. Of the ten decisions in "The design",
+`LZL0/public-net`. Slices 2 to 4 and 12 are built; no other slice is. Of the ten decisions in "The design",
 the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
 accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
 blocks deployment.
@@ -202,20 +202,21 @@ only the hubs it chose. A node with no organization can use any hub.
 
 On the public mesh an organization's nodes are visibly its own. An organization
 that cannot accept that runs a **private mesh** beside it: its own PSK, its own
-identities, its own hubs. It is **off by default**. Joining the public mesh never
+identities, its own hubs. It is **off by default**: `up --mesh <name> --private`. Joining the public mesh never
 creates or joins one, and nothing crosses between the two.
 
-Most of it exists. Two `up` processes with separate `--state-dir` run side by
-side on one machine, each with its own identity and generated PSK, and a second
-`up` on the same directory is refused. Three things are missing:
+Two `up` processes with separate `--state-dir` already ran side by side. Slice 12
+added what was missing:
 
-- **No project infrastructure unless it is named.** `up --enroll` registers with
-  `DEFAULT_RELAY` unless told `--no-relay` (`cli/src/commands/lifecycle.rs:3447`).
-  That is harmless while it is `None`. Once slice 5 sets it, the project's relay
-  would see the addresses of every such mesh that did not opt out.
-- **No shared identity.** `--identity` defaults to the profile's, so two state
-  directories under one profile can end up with the same one, which links them.
-- **A short way to ask for it**, and a status that shows both meshes.
+- **No relay unless the command line names one.** Neither the profile's nor
+  `DEFAULT_RELAY` is used. A relay would learn the addresses of the mesh.
+- **No shared identity.** `--identity` is refused and the profile's is ignored.
+- **No public key.** A PSK that an open mesh known here has published is refused,
+  for this and for every other node that is given one.
+- **A short way to ask for it**, and `node status --all`, which shows every mesh.
+
+The state directory is marked, so the mesh stays private when it is started by
+`--state-dir` alone.
 
 It hides the organization from the public mesh. It does not hide the machine:
 both meshes use its address.
@@ -381,6 +382,9 @@ a stranger on the public one learns neither the organization nor the private
 node, a call from one mesh to the other fails, a plain `up --mesh public` creates
 no private state, and with a default relay set the private node never contacts
 it.
+*Built:* two tests in `cli/tests/open_mesh.rs`. The relay there is the profile's,
+because no default is set yet; a unit test covers the default. The organization
+is not in the test: the stranger never hears of the private node at all.
 
 ## Risks
 
@@ -414,9 +418,9 @@ it.
 - **Privacy.** Hubs and peers see a member's address, and announcements are
   public, with the organization's id in them. Decision 4 limits linkage; the
   docs must say the rest plainly.
-- **A private mesh leaks into the public one**, through a shared identity or the
-  default relay. Slice 12 closes both. Until then the docs must name
-  `--no-relay` and a separate state directory.
+- **A private mesh leaks into the public one**, through a shared identity or a
+  relay. Slice 12 closes both for `--private`. A second mesh made by hand with
+  `--state-dir` alone still takes the profile's identity and relay.
 - **State directories are permission-gated differently on Windows.** New state
   paths need the `windows-security-tests` job to cover them.
 

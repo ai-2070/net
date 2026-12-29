@@ -41,7 +41,28 @@ const LEDGER_SUBDIR: &str = "ledger";
 /// The project-run default relay for `up --enroll`. Deliberately empty until a
 /// relay is actually deployed: an invented address would send every device's
 /// registration to whoever holds it. `--relay` or the profile `relay` apply.
-pub(crate) const DEFAULT_RELAY: Option<&str> = None;
+const DEFAULT_RELAY: Option<&str> = None;
+
+/// The relay that `up --enroll` registers with. A private mesh uses the one
+/// named on the command line or none: any other would learn the addresses of
+/// a mesh that nobody was to know of.
+pub(crate) fn pick_relay(
+    flag: Option<String>,
+    profile: Option<&str>,
+    private: bool,
+) -> Option<String> {
+    pick_relay_from(flag, profile, DEFAULT_RELAY, private)
+}
+
+fn pick_relay_from(
+    flag: Option<String>,
+    profile: Option<&str>,
+    default: Option<&str>,
+    private: bool,
+) -> Option<String> {
+    let unnamed = profile.or(default).filter(|_| !private);
+    flag.or_else(|| unnamed.map(str::to_string))
+}
 
 // ---- up --enroll -------------------------------------------------------------
 
@@ -2081,6 +2102,19 @@ mod tests {
 
     fn ep(s: &str) -> EnrollmentEndpoint {
         EnrollmentEndpoint::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_private_mesh_uses_only_the_relay_it_is_told_to() {
+        let (own, project) = (Some("own.example:1"), Some("project.example:1"));
+        let named = || Some("named.example:1".to_string());
+        let pick = |flag, profile, private| pick_relay_from(flag, profile, project, private);
+        assert_eq!(pick(None, None, true), None);
+        assert_eq!(pick(None, own, true), None);
+        assert_eq!(pick(named(), own, true), named());
+        // The control: elsewhere the profile comes first, then the default.
+        assert_eq!(pick(None, own, false).as_deref(), own);
+        assert_eq!(pick(None, None, false).as_deref(), project);
     }
 
     #[test]
