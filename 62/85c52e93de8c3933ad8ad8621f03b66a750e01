@@ -1,0 +1,22 @@
+net/crates/net/tests/public_stranger.rs
+  s_778d92749f7a73::t_d3ffc5800acf9e 113-114,128-154
+  s_778d92749f7a73::t_b3696c35f2f814 155-156
+net/crates/net/src/adapter/net/mesh.rs
+  s_778d92749f7a73::t_f2eddb05dd2234 57275-57281,80389,80391-80400,80403-80406
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6285c52e93de8c3933ad8ad8621f03b66a750e01",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
