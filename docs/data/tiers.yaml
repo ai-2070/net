@@ -113,6 +113,7 @@ pages:
   start: universal
   start/claude-skills: universal
   start/install: adaptive
+  start/join-a-mesh: adaptive
   start/quickstart: adaptive
   start/what-is-net: universal
   guides: universal

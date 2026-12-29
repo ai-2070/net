@@ -3,8 +3,10 @@
 ## Status
 
 **In progress** (planned 2026-12-18). No target release assigned. Branch
-`LZL0/public-net`. Slices 2 to 4, 9, 10 and 12 are built, and slice 1 in part: it found holes that
-stay open and block deployment ("What a stranger can do"). No other slice is built. Of the ten decisions in "The design",
+`LZL0/public-net`. Slices 2 to 4, 6, 9, 10 and 12 are built, and slice 1 in part: it found holes that
+stay open and block deployment ("What a stranger can do"). Slice 7 is written, except
+what needs a deployed mesh, and slice 8 is a design. Slices 0, 5 and 11 are not
+started. Of the ten decisions in "The design",
 the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
 accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
 blocks deployment.
@@ -197,7 +199,7 @@ and relaying through a hub.
 
 A caller that uses neither the gateway nor `mcp serve` must now prove itself before
 it calls an owner-only tool: `prove_identity_to` in Rust and Python,
-`proveIdentityTo` in Node. Go has no such call yet (slice 6). This also applies to
+`proveIdentityTo` in Node, `ProveIdentityTo` in Go. This also applies to
 private meshes.
 
 ## The design
@@ -405,12 +407,23 @@ that includes the kill switch (a higher-serial descriptor with a new PSK).
 forwarders in TypeScript, Python and Go, sharing the CLI's state layout.
 *Proof:* each SDK's own test joins a local open mesh, and a skills example that
 CI executes.
+*Built:* `Mesh::join_open` in `sdk/src/enrollment/local.rs`, which the CLI now uses
+as well, so a program and the command line share what they joined. `joinOpen`,
+`join_open`, `JoinOpenMesh` and `net_org_join_open_mesh` (C ABI 0x0005) forward to
+it. A program finds the others through its hub but has a session with none of them,
+so each language also got `ensure_session`. The tests and the `openmesh.*` example
+start their hub with `sdk/examples/open_mesh_hub.rs`. No name is compiled in, so
+there is no join-public call until slice 5.
 
 **Slice 7: docs and acceptance.** A start page that opens with the one command,
 the CLI on the install pages, the wrap guide's prerequisite rewritten, the CLI
 reference, and the release note.
 *Proof:* `bun run check`, and slice 0's measurement repeated on a clean machine
 against the deployed mesh.
+*Written:* `start/join-a-mesh.md`, whose commands were run as printed on one machine,
+and the other pages. The release note is a draft below, because the next release has
+no version or codename. *Not done:* the measurement, which needs a clean machine and
+a deployed mesh.
 
 **Slice 8: per-identity admission at hubs.** Design only, as a `_DESIGN.md`.
 Slices 9 and 11 make it more urgent, and slice 1 found that deployment needs it.
@@ -526,3 +539,27 @@ is not in the test: the stranger never hears of the private node at all.
 - Moving the bindings onto `net_sdk::Mesh`.
 - Browser and mobile joins. The anchor covers browsers.
 - LAN discovery.
+
+## Draft for the release note
+
+For whoever writes the next one (`net/crates/net/docs/releases/RELEASE_STEPS.md`).
+
+> - **Open meshes.** `net-mesh up --mesh <descriptor>#<root key>` joins a mesh that
+>   anybody may join, and runs a node on it. No invite and no account. The same is one
+>   call in Rust, TypeScript, Python, Go and C. There is no Net-wide public mesh yet:
+>   start your own, or use the descriptor of somebody who runs one.
+> - **Tools for strangers.** `wrap --mesh <name> --public` opens a tool to everybody on
+>   an open mesh, with a limit on calls. Without it a tool stays yours alone.
+> - **Organizations on an open mesh.** Members work together through hubs that accept
+>   anybody, and strangers get no connection to them. Everybody can see which
+>   organization a node belongs to.
+> - **Private meshes beside it.** `up --mesh <name> --private` runs one with its own key
+>   and identity. It is off unless you ask for it.
+>
+> **How to upgrade.** A wrapped tool that admits only its owner or listed callers now
+> goes by the identity a caller has proven, on private meshes too. `mcp serve` and the
+> capability gateways prove it for you. Code that calls such a tool directly must call
+> `prove_identity_to(<provider>)` first, once per connection, or it is refused.
+>
+> **Known limits.** Nothing yet stops a stranger from using up an open mesh hub's memory
+> or attention. Do not depend on a hub that is reachable from the internet.

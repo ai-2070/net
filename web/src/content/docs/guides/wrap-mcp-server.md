@@ -16,22 +16,24 @@ that MCP exists.
 
 ## Prerequisite: a mesh to join
 
-`net-mesh wrap` builds a real mesh node under your identity and **joins the mesh via a
-peer** — so it needs at least one reachable node to join. You provide that peer's
-address, Noise public key, and pre-shared key:
+`net-mesh wrap` runs a mesh node of its own, so it has to know which mesh. Say so
+in one of three ways:
 
-```
---node-addr <ip:port>   --node-pubkey <hex>   --psk-hex <psk>
-```
+| Mesh | Flags |
+|---|---|
+| An [open mesh](/docs/start/join-a-mesh), which anybody may join | `--mesh <DESCRIPTOR>#<ROOT_KEY>`, or `--mesh <NAME>` once this machine has joined it |
+| A private mesh you were invited to | `net-mesh join <TOKEN>` once, then `--joined <STATE_DIR>` |
+| A node whose details you have | `--node-addr <IP:PORT> --node-pubkey <HEX> --psk-hex <PSK>` |
 
-The bootstrap peer can be a managed node: run `net-mesh up --enroll` on it,
-redeem one of its links on this machine with `net-mesh join <token>`, and wrap
-with `--joined <state-dir>` instead of the three flags above. A node you stand
-up via the SDK (`MeshBuilder`) or an existing daemon works too. If you just want
-to see the wrap → discover → invoke loop end-to-end today, the self-contained
-two-node path is the SDK harness in
-[Discover and Invoke](/docs/guides/discover-and-invoke); this page is the operator
-command for federating a tool onto a mesh that already exists.
+The first is the shortest, and it does not open your tools to anybody: they stay
+[owner-only](#owner-only-by-default) until you say otherwise. For the second, the
+other side runs `net-mesh up --enroll` and gives you one of its links.
+
+The examples below use the third form. With `--mesh`, leave out its three flags
+and `--identity`: `wrap` then keeps an identity of its own for that mesh.
+
+To see the loop of wrap, discover and invoke with no mesh at all, use the SDK
+harness in [Discover and Invoke](/docs/guides/discover-and-invoke).
 
 ## Wrap a server
 

@@ -1,0 +1,139 @@
+---
+title: Join an Open Mesh
+description: One command puts your machine on a mesh that anybody may join. Then provide a tool, use someone else's, or join from your own program.
+---
+
+# Join an open mesh
+
+```sh
+net-mesh up --mesh <DESCRIPTOR>#<ROOT_KEY>
+```
+
+That joins the mesh and runs a node on it. The same line runs it again later, so
+it is also the line for a service file. There is no account, no invite and
+nothing to confirm.
+
+An **open mesh** is one that anybody may join. Whoever runs it publishes the two
+halves of that argument: a **descriptor**, which lists the mesh's hubs, and the
+**root key** that signed it. The descriptor can be a file, an `https://` address
+or the `netmesh-open_` text itself. A descriptor that another key signed is
+refused, so get the root key from somewhere you trust.
+
+There is no Net-wide public mesh to join yet. Until there is, use the descriptor
+of somebody who runs a mesh, or [start your own](#start-your-own).
+
+## Install the command
+
+```sh
+cargo install net-cli        # or: npm i -g @net-mesh/cli
+                             # or: pip install net-mesh-cli
+```
+
+All three install the same `net-mesh` binary.
+
+## What joining means
+
+- **You can reach everybody, and they can reach you.** A hub carries traffic
+  between nodes that cannot connect directly. It is encrypted end to end, so the
+  hub cannot read it.
+- **Nobody may call your tools.** Joining gives others no rights on your machine.
+- **You are visible.** Everybody on the mesh can see what your node announces and
+  the address it connects from. If the node belongs to an
+  [organization](/docs/concepts/organizations), they can see which one.
+- **You get a new identity for this mesh.** It is kept on this machine and is not
+  the one your other nodes use.
+
+If others must not see your organization, run
+[a private mesh beside it](/docs/reference/cli#a-private-mesh-beside-it).
+
+## Use it
+
+After the first time, the mesh's name is enough. Provide the tools of an MCP
+server:
+
+```sh
+net-mesh wrap my-tools --mesh street -- <SERVER COMMAND>
+```
+
+Only you can call them until you [open them to
+strangers](/docs/guides/wrap-mcp-server#open-a-tool-to-strangers). To use what
+others provide, add this to your MCP client as a server:
+
+```sh
+net-mesh mcp serve --mesh street
+```
+
+See how your node is doing, or stop it:
+
+```sh
+net-mesh node status --mesh street
+net-mesh node down --mesh street
+```
+
+## From your own program
+
+One call does the same for a program. It shares what the command line joined, so
+the name is enough there too.
+
+```rust
+let on = Mesh::join_open(OpenJoin::new("street", "my-app")).await?;
+```
+
+```typescript
+const node = await MeshNode.joinOpen({ mesh: 'street', app: 'my-app' });
+```
+
+```python
+node = NetMesh.join_open("street", "my-app")
+```
+
+```go
+node, err := net.JoinOpenMesh(net.OpenJoin{Mesh: "street", App: "my-app"})
+```
+
+`my-app` names the program on the mesh. Its identity is kept under that name, so
+it is the same node the next time. Two things to know:
+
+- **Whatever the program serves, strangers can call.** Unlike `net-mesh wrap`, a
+  plain service has no owner-only default.
+- **Open a session before the first call to somebody.** After joining, the program
+  is connected to a hub and to nobody else. `ensure_session(node)` connects it to
+  the node you want, directly or through the hub.
+
+## Start your own
+
+This runs a whole open mesh on one machine. For a real one, use an address that
+others can reach in place of `127.0.0.1:4433`.
+
+```sh
+# The root key. Whoever has this file decides what the mesh is: keep it offline.
+net-mesh identity generate --out root.toml
+
+# What others need to know about the hub. Prints the contact used below.
+net-mesh mesh hub-contact --addr 127.0.0.1:4433 --state-dir ./hub
+
+# The descriptor. Also prints the root key, as `root`.
+net-mesh mesh descriptor sign --root-identity root.toml --name street \
+  --hub '<CONTACT>' --out street.mesh
+
+# The hub. It keeps running.
+net-mesh up --mesh 'street.mesh#<ROOT_KEY>' --state-dir ./hub --bind 127.0.0.1:4433
+```
+
+Anybody with `street.mesh` and the root key can now join from another terminal:
+
+```sh
+net-mesh up --mesh 'street.mesh#<ROOT_KEY>'
+```
+
+It prints a `ready` line in which `open_mesh.attached` is `true`.
+
+**Do not put a hub on the internet yet if you need it to stay up.** Strangers
+cannot read your traffic or call your tools, but nothing limits how much of a
+hub's memory or attention one of them can take.
+
+## Next
+
+- [Wrap an MCP server](/docs/guides/wrap-mcp-server)
+- [`net-mesh mesh` reference](/docs/reference/cli#net-mesh-mesh)
+- [Discover and invoke](/docs/guides/discover-and-invoke)

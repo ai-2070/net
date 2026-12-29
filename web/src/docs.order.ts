@@ -93,7 +93,7 @@ export const DOCS_ORDER: DocsOrderConfig = {
       "right-and-wrong-use-cases",
       "how-net-compares",
     ],
-    start: ["what-is-net", "install", "quickstart", "claude-skills"],
+    start: ["what-is-net", "join-a-mesh", "install", "quickstart", "claude-skills"],
     concepts: [
       "architecture",
       "webrtc-transport",

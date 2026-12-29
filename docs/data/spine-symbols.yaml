@@ -157,6 +157,11 @@ inline:
     go: [NetConfig, IngestRaw, PollWith, PollOptions, EventsIngested, EventsDropped,
       Events, GenerateNetKeypair, BindAddr, PeerAddr, PSK, Role, PeerPublicKey,
       PublicKey]
+  start/join-a-mesh:
+    rust: [Mesh, join_open, OpenJoin]
+    typescript: [MeshNode, joinOpen]
+    python: [NetMesh, join_open]
+    go: [JoinOpenMesh, OpenJoin]
   guides/mesh-streams:
     rust: [MeshBuilder, Reliability, StreamConfig, open_stream, with_reliability,
       with_window_bytes, send_on_stream, SdkError, Backpressure, NotConnected,
