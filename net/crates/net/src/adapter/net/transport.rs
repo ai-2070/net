@@ -182,6 +182,33 @@ fn set_buffer_size(size: usize, set: impl Fn(usize) -> io::Result<()>) -> io::Re
     }
 }
 
+/// Set the receive buffer past Linux's `net.core.rmem_max`, which is often
+/// about 200 KiB: some 15 full packets, as each is counted with what the kernel
+/// needs to keep it. A process may do that with `CAP_NET_ADMIN`, as the network
+/// service of a gateway has. Returns whether it could.
+#[cfg(target_os = "linux")]
+fn force_recv_buffer_size(socket: &socket2::Socket, size: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    let size = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
+    // SAFETY: the socket is open for the whole call, and the value is a live
+    // `c_int` of the length that is given.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUFFORCE,
+            std::ptr::from_ref(&size).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    result == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn force_recv_buffer_size(_: &socket2::Socket, _: usize) -> bool {
+    false
+}
+
 impl SocketBufferConfig {
     /// The default of a [`MeshNode`](super::MeshNode).
     pub fn for_mesh() -> Self {
@@ -233,7 +260,9 @@ impl NetSocket {
         )?;
 
         // Set buffer sizes
-        set_buffer_size(config.recv_buffer_size, |n| socket2.set_recv_buffer_size(n))?;
+        if !force_recv_buffer_size(&socket2, config.recv_buffer_size) {
+            set_buffer_size(config.recv_buffer_size, |n| socket2.set_recv_buffer_size(n))?;
+        }
         set_buffer_size(config.send_buffer_size, |n| socket2.set_send_buffer_size(n))?;
 
         // The port is this node's alone. No SO_REUSEADDR: for UDP it buys
@@ -1177,6 +1206,20 @@ mod tests {
     use super::*;
 
     /// A tunnel nobody drains costs a shared loop the frame, not its time.
+    /// With `CAP_NET_ADMIN` a mesh socket has the buffer it asks for, whatever
+    /// `net.core.rmem_max` is. Without, it still opens, with what it can have.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_privileged_socket_has_the_receive_buffer_it_asks_for() {
+        let probe = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None);
+        let may = force_recv_buffer_size(&probe.expect("a socket"), MESH_RECV_BUFFER_SIZE);
+        let at = "127.0.0.1:0".parse().expect("an address");
+        let socket = NetSocket::with_config(at, SocketBufferConfig::for_mesh()).await;
+        let has = socket.expect("it opens").recv_buffer_size();
+        println!("privileged: {may}, has {has} bytes");
+        assert!(has >= if may { MESH_RECV_BUFFER_SIZE } else { 1 });
+    }
+
     #[tokio::test]
     async fn a_full_tunnel_refuses_a_shared_send_at_once() {
         let udp = NetSocket::new("127.0.0.1:0".parse().unwrap())

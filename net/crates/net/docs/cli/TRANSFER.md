@@ -252,6 +252,8 @@ On Linux the receiving node's socket buffer is limited by
 `net.core.rmem_max`, often to about 200 KiB. Many transfers at once on a fast
 link overrun it, and what is lost is sent again. Raise the limit to 4 MiB
 (`sysctl -w net.core.rmem_max=4194304`), which is what a node asks for.
+A node with `CAP_NET_ADMIN` has that buffer without it. Relays need it most:
+all that crosses one arrives at one socket.
 
 ### Memory use
 
