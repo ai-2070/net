@@ -1712,7 +1712,10 @@ impl Adapter for NetAdapter {
         if batch.events.is_empty() {
             return Ok(());
         }
-        let packets = mesh::batch_packets(batch.events.iter().map(|e| e.raw.clone()));
+        let packets = mesh::batch_packets(
+            batch.events.iter().map(|e| e.raw.clone()),
+            protocol::MAX_PAYLOAD_SIZE,
+        );
         // A reliable batch goes out as fast as the peer acknowledges it, a
         // part at a time, so it may be larger than the retransmit window.
         // One cut short (the caller's timeout, a dead peer) has been sent in

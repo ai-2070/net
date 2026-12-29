@@ -2,8 +2,7 @@
 
 ## Status
 
-**Draft for review** (2026-12-29, revision 1). No target release. Nothing here is built.
-The code references are to `3d95255d0` on `LZL0/car-subsytems`.
+**In progress** (2026-12-29, revision 2), on `LZL0/path-sized-packets`. Phase 1 is built.
 
 ## The gap
 
@@ -67,6 +66,25 @@ byte. Linux can send many of one size with one call (`UDP_SEGMENT`). The cost ha
 measured: the runs above are limited to 117 MB/s. Phase 1 measures it before anything
 changes by default.
 
+### Measured in phase 1
+
+`examples/packet_size.rs` on an M1 Max with macOS: two nodes on loopback, one stream, the
+median of three runs that took turns. The machine had other work. Processor time is that of both
+nodes.
+
+| Datagrams up to | Blob | | Events of 200 bytes | |
+|---|---|---|---|---|
+| 1,232 bytes | 132 MB/s | 7.7 s per GB | 137 MB/s | 8.5 s per GB |
+| 1,472 bytes | 147 MB/s | 6.9 s per GB | 149 MB/s | 8.1 s per GB |
+| 8,210 bytes | 272 MB/s | 3.6 s per GB | 356 MB/s | 3.1 s per GB |
+
+- **It costs half the speed of a stream and twice the processor time**, where nothing is
+  lost. It still fills a gigabit link.
+- **The cost is the system calls**, one to send and one to receive each packet. Net's own
+  code hardly shows in a profile. So `UDP_SEGMENT` is what helps on Linux.
+- **Loopback has to keep large packets**, and a size cannot be small by default before
+  phase 3 can tell loopback from a cable.
+
 ## Alternatives considered
 
 - **Tell people to change the kernel's settings.** `TRANSFER.md` does. It needs root on
@@ -83,8 +101,13 @@ changes by default.
 1. **Batches, and the cost.** Points 1 and 2 with a size set by configuration, no
    discovery. Off by default.
    - **Proof:** no datagram of a batch of small events is over the size. Throughput and
-     processor time at 1,232, 1,452 and 8,192 bytes, on loopback and on the
+     processor time at 1,232, 1,472 and 8,210 bytes, on loopback and on the
      testbed's cables.
+   - **Built**, as `max_datagram_bytes`. A size includes a routing header, so a packet
+     that is sent again through a relay still fits. Blob transfers are part of it: their
+     receiver appends events of any length, so they needed no new format, and a 0.51
+     node takes them. [What it costs](#measured-in-phase-1) is measured on loopback, and
+     not yet on cables.
 2. **Large events over UDP.** Points 3 and 4 with the new limits.
    - **Proof:** the testbed's update runs at 0.5 % loss with the kernel's default
      settings. A 0.51 node still takes every event. The limits hold against a peer that

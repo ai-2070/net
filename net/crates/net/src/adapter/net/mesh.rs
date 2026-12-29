@@ -493,9 +493,28 @@ async fn await_credit_or_stall(
 }
 
 /// One batch producer's packets: `events` cut where the next one would
-/// overflow [`protocol::MAX_PAYLOAD_SIZE`], each with its wire bytes.
-pub(super) fn batch_packets(events: impl Iterator<Item = Bytes>) -> Vec<(Vec<Bytes>, u32)> {
-    batch_packets_within(events, protocol::MAX_PAYLOAD_SIZE)
+/// overflow `room`, each with its wire bytes. An event that is larger than
+/// `room` has a packet to itself.
+pub(super) fn batch_packets(
+    events: impl Iterator<Item = Bytes>,
+    room: usize,
+) -> Vec<(Vec<Bytes>, u32)> {
+    let mut packets = Vec::new();
+    let mut current: Vec<Bytes> = Vec::with_capacity(64);
+    let mut size = 0usize;
+    for event in events {
+        let frame = EventFrame::LEN_SIZE + event.len();
+        if size + frame > room && !current.is_empty() {
+            packets.push((std::mem::take(&mut current), wire_bytes_for_payload(size)));
+            size = 0;
+        }
+        current.push(event);
+        size += frame;
+    }
+    if !current.is_empty() {
+        packets.push((current, wire_bytes_for_payload(size)));
+    }
+    packets
 }
 
 /// The inner payload a packet may carry when an 18-byte routing header
@@ -504,6 +523,23 @@ pub(super) fn batch_packets(events: impl Iterator<Item = Bytes>) -> Vec<(Vec<Byt
 /// header. Those of an older relay take [`protocol::MAX_PACKET_SIZE`], and
 /// batches still keep to that.
 const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEADER_SIZE;
+
+/// The least [`MeshNodeConfig::max_datagram_bytes`]: with its IPv6 and UDP
+/// headers such a datagram is 1,280 bytes, which every IPv6 path takes whole.
+pub const LEAST_MAX_DATAGRAM_BYTES: usize = 1_232;
+
+/// The default [`MeshNodeConfig::max_datagram_bytes`], and the most: a full
+/// packet behind a routing header.
+pub const DEFAULT_MAX_DATAGRAM_BYTES: usize = protocol::MAX_PACKET_SIZE + ROUTING_HEADER_SIZE;
+
+/// What the frames of a packet's events may take for the packet to fit a
+/// datagram of `datagram` bytes, also when it goes behind a routing header: a
+/// packet that was sent directly may be sent again through a relay.
+const fn room_for_events(datagram: usize) -> usize {
+    datagram - ROUTING_HEADER_SIZE - PACKET_WIRE_OVERHEAD
+}
+
+const _: () = assert!(room_for_events(DEFAULT_MAX_DATAGRAM_BYTES) == protocol::MAX_PAYLOAD_SIZE);
 
 /// [`batch_packets`] for a packet that will travel behind a routing
 /// header (RENV-01). Batching used to fill packets to the full inner
@@ -516,8 +552,9 @@ const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEAD
 /// rather than sent to be lost.
 fn routed_batch_packets(
     events: impl Iterator<Item = Bytes>,
+    room: usize,
 ) -> Result<Vec<(Vec<Bytes>, u32)>, AdapterError> {
-    let packets = batch_packets_within(events, ROUTED_MAX_PAYLOAD_SIZE);
+    let packets = batch_packets(events, room.min(ROUTED_MAX_PAYLOAD_SIZE));
     for (events, _) in &packets {
         if events.len() == 1 && EventFrame::LEN_SIZE + events[0].len() > ROUTED_MAX_PAYLOAD_SIZE {
             return Err(AdapterError::Fatal(format!(
@@ -529,29 +566,6 @@ fn routed_batch_packets(
         }
     }
     Ok(packets)
-}
-
-/// [`batch_packets`] against an explicit payload `budget`.
-fn batch_packets_within(
-    events: impl Iterator<Item = Bytes>,
-    budget: usize,
-) -> Vec<(Vec<Bytes>, u32)> {
-    let mut packets = Vec::new();
-    let mut current: Vec<Bytes> = Vec::with_capacity(64);
-    let mut size = 0usize;
-    for event in events {
-        let frame = EventFrame::LEN_SIZE + event.len();
-        if size + frame > budget && !current.is_empty() {
-            packets.push((std::mem::take(&mut current), wire_bytes_for_payload(size)));
-            size = 0;
-        }
-        current.push(event);
-        size += frame;
-    }
-    if !current.is_empty() {
-        packets.push((current, wire_bytes_for_payload(size)));
-    }
-    packets
 }
 
 /// Admit a batch producer's whole batch as one run of consecutive sequences
@@ -4789,6 +4803,17 @@ pub struct MeshNodeConfig {
     /// ([`SHARED_DATAGRAM_CAPABILITY_TAG`]). Only towards peers that announce
     /// it too. Default `true`.
     pub enable_shared_datagrams: bool,
+    /// The largest datagram this node fills with events. A larger one than the
+    /// path takes is cut up by IP, and then one lost piece loses all of it. On
+    /// Linux a receiver that has lost some 360 of them drops every further
+    /// one for up to 30 s.
+    ///
+    /// It applies to batches, stream sends and blob transfers over UDP. A single
+    /// event that is larger still goes in one larger datagram, and so do large
+    /// calls. The receiver needs no support for it. From
+    /// [`LEAST_MAX_DATAGRAM_BYTES`], which fits every path, to
+    /// [`DEFAULT_MAX_DATAGRAM_BYTES`], the default.
+    pub max_datagram_bytes: usize,
     /// This node's subnet. Defaults to [`SubnetId::GLOBAL`] — "no
     /// restriction." Visibility checks compare against this value on
     /// both the publish and subscribe paths.
@@ -5248,6 +5273,7 @@ impl MeshNodeConfig {
             capability_parts: capability_parts_default(),
             enable_stream_ack_ranges: true,
             enable_shared_datagrams: true,
+            max_datagram_bytes: DEFAULT_MAX_DATAGRAM_BYTES,
             subnet: SubnetId::GLOBAL,
             subnet_policy: None,
             subnet_authorities: Vec::new(),
@@ -5471,6 +5497,12 @@ impl MeshNodeConfig {
     /// See [`Self::enable_shared_datagrams`].
     pub fn with_shared_datagrams(mut self, enable: bool) -> Self {
         self.enable_shared_datagrams = enable;
+        self
+    }
+
+    /// See [`Self::max_datagram_bytes`]. Brought into its range.
+    pub fn with_max_datagram_bytes(mut self, bytes: usize) -> Self {
+        self.max_datagram_bytes = bytes;
         self
     }
 
@@ -42552,6 +42584,32 @@ impl MeshNode {
 
     /// Send a batch of events to a specific peer by NODE ID.
     ///
+    /// What the events of one packet to `addr` may take, by
+    /// [`MeshNodeConfig::max_datagram_bytes`]. A DataChannel cuts and repairs
+    /// its messages itself.
+    fn room_for_events(&self, addr: PeerAddr) -> usize {
+        if addr.udp().is_none() {
+            return protocol::MAX_PAYLOAD_SIZE;
+        }
+        room_for_events(
+            self.config
+                .max_datagram_bytes
+                .clamp(LEAST_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAM_BYTES),
+        )
+    }
+
+    /// The largest event that shares no more than a packet of its own towards
+    /// `node_id`, for a sender that may cut its data where it likes.
+    pub(crate) fn event_that_fits(&self, node_id: u64) -> usize {
+        let room = self
+            .peers
+            .get(&node_id)
+            .map_or(protocol::MAX_PAYLOAD_SIZE, |peer| {
+                self.room_for_events(peer.addr())
+            });
+        room - EventFrame::LEN_SIZE
+    }
+
     /// The primitive. The peer's own transport supplies the wire
     /// address, so a relayed peer is reachable without anyone having to
     /// claim the relay's address belongs to it.
@@ -42582,9 +42640,9 @@ impl MeshNode {
         // packet: budget for it (RENV-01).
         let events = batch.events.iter().map(|e| e.raw.clone());
         let packets = if route.header.is_some() {
-            routed_batch_packets(events)?
+            routed_batch_packets(events, self.room_for_events(peer_addr))?
         } else {
-            batch_packets(events)
+            batch_packets(events, self.room_for_events(peer_addr))
         };
         let mut ticket = admit_batch(session, stream_id, &packets)?;
 
@@ -42646,7 +42704,10 @@ impl MeshNode {
             return Ok(());
         }
         // Every packet here carries the routing header (RENV-01).
-        let packets = routed_batch_packets(batch.events.iter().map(|e| e.raw.clone()))?;
+        let packets = routed_batch_packets(
+            batch.events.iter().map(|e| e.raw.clone()),
+            self.room_for_events(next_hop),
+        )?;
         let mut ticket = admit_batch(&session, stream_id, &packets)?;
 
         let pool = session.thread_local_pool();
@@ -61181,7 +61242,8 @@ impl MeshNode {
         // message, or it is refused typed with nothing on the wire.
         // Reserved, not checked: two concurrent calls each saw the same
         // free slots (RPC-06).
-        let packets = Self::stream_call_packets(events, fragmenting);
+        let room = self.room_for_events(route.addr);
+        let packets = Self::stream_call_packets(events, fragmenting, room);
 
         // Refuses a stream that isn't open, or whose live state is a
         // different lifetime than the handle's (a close + reopen under the
@@ -61287,7 +61349,7 @@ impl MeshNode {
                 continue;
             }
             let frame_size = EventFrame::LEN_SIZE + event.len();
-            if current_size + frame_size > protocol::MAX_PAYLOAD_SIZE && !current_batch.is_empty() {
+            if current_size + frame_size > room && !current_batch.is_empty() {
                 self.flush_stream_batch(
                     &session,
                     &mut builder,
@@ -61344,11 +61406,11 @@ impl MeshNode {
     /// past the single-packet cap is its own group of
     /// `ceil(len / MAX_EVENT_SIZE)` pieces and flushes whatever was
     /// pending first, and everything else accumulates until the next
-    /// event would overflow `MAX_PAYLOAD_SIZE`. It exists so the
+    /// event would overflow `room`. It exists so the
     /// descriptor window can be asked to own the WHOLE call before
     /// any piece of it commits; the loop counts what it emits and
     /// debug-asserts the two agree.
-    fn stream_call_packets(events: &[Bytes], fragmenting: bool) -> usize {
+    fn stream_call_packets(events: &[Bytes], fragmenting: bool, room: usize) -> usize {
         let mut packets = 0usize;
         let mut pending = 0usize;
         for event in events {
@@ -61361,7 +61423,7 @@ impl MeshNode {
                 continue;
             }
             let frame_size = EventFrame::LEN_SIZE + event.len();
-            if pending + frame_size > protocol::MAX_PAYLOAD_SIZE && pending > 0 {
+            if pending + frame_size > room && pending > 0 {
                 packets += 1;
                 pending = 0;
             }
@@ -83789,7 +83851,8 @@ mod routed_batch_tests {
     #[test]
     fn routed_packets_fit_a_receive_buffer_with_their_routing_header() {
         let events: Vec<Bytes> = (0..40).map(|i| Bytes::from(vec![i as u8; 700])).collect();
-        let packets = routed_batch_packets(events.into_iter()).expect("all fit");
+        let full = protocol::MAX_PAYLOAD_SIZE;
+        let packets = routed_batch_packets(events.into_iter(), full).expect("all fit");
         for (events, _) in &packets {
             let inner =
                 protocol::HEADER_SIZE + EventFrame::calculate_size(events) + protocol::TAG_SIZE;
@@ -83805,12 +83868,41 @@ mod routed_batch_tests {
         // routing header: refused, not sent to be truncated.
         let largest_direct = protocol::MAX_PAYLOAD_SIZE - EventFrame::LEN_SIZE;
         assert_eq!(
-            batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).len(),
+            batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct])), full).len(),
             1
         );
         assert!(
-            routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).is_err()
+            routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct])), full)
+                .is_err()
         );
+    }
+
+    /// Whatever the size, no packet of small events is over it, behind a
+    /// routing header or not, nothing is lost, and none could have taken the
+    /// next event too.
+    #[test]
+    fn batches_keep_to_the_largest_datagram() {
+        let events: Vec<Bytes> = (0..400)
+            .map(|i| Bytes::from(vec![i as u8; i * 7 % 300]))
+            .collect();
+        for most in [LEAST_MAX_DATAGRAM_BYTES, 1_472, DEFAULT_MAX_DATAGRAM_BYTES] {
+            let packets = batch_packets(events.iter().cloned(), room_for_events(most));
+            let datagram = |wire: u32| wire as usize + ROUTING_HEADER_SIZE;
+            for pair in packets.windows(2) {
+                let next = EventFrame::LEN_SIZE + pair[1].0[0].len();
+                assert!(datagram(pair[0].1) <= most);
+                assert!(datagram(pair[0].1) + next > most, "room was left");
+            }
+            assert!(datagram(packets.last().unwrap().1) <= most);
+            assert_eq!(
+                packets.into_iter().flat_map(|(e, _)| e).collect::<Vec<_>>(),
+                events
+            );
+        }
+        // One that does not fit has a packet to itself, as it always had.
+        let mixed = [vec![0; 10], vec![0; 5_000], vec![0; 10]].map(Bytes::from);
+        let packets = batch_packets(mixed.into_iter(), room_for_events(LEAST_MAX_DATAGRAM_BYTES));
+        assert_eq!(packets.len(), 3);
     }
 }
 

@@ -271,6 +271,7 @@ pub struct MeshBuilder {
     /// `None` keeps the core's default.
     capability_parts: Option<bool>,
     inbound_queue_bytes: Option<usize>,
+    max_datagram_bytes: Option<usize>,
     proximity_limits: Option<(usize, usize)>,
     island_voters: Vec<u64>,
     #[cfg(feature = "nat-traversal")]
@@ -316,6 +317,7 @@ impl MeshBuilder {
             announce_noise_key: false,
             capability_parts: None,
             inbound_queue_bytes: None,
+            max_datagram_bytes: None,
             proximity_limits: None,
             island_voters: Vec::new(),
             #[cfg(feature = "nat-traversal")]
@@ -605,6 +607,17 @@ impl MeshBuilder {
         self
     }
 
+    /// The largest UDP datagram to fill with small events and with the data of
+    /// blob transfers. Set it to 1,472 on Ethernet with IPv4, or to 1,232 where the
+    /// path is not known, if the network loses packets: a larger datagram is cut
+    /// up by IP, and one lost piece loses all of it. The default is about 8 KB,
+    /// and the receiver needs no support for less. See
+    /// `MeshNodeConfig::max_datagram_bytes`.
+    pub fn max_datagram_bytes(mut self, bytes: usize) -> Self {
+        self.max_datagram_bytes = Some(bytes);
+        self
+    }
+
     /// The most other nodes, and edges between them, that the node keeps track
     /// of to find routes. Raise them on a mesh of more than 10,000 nodes, or
     /// a densely connected one. See `MeshNodeConfig::proximity_max_nodes`.
@@ -778,6 +791,9 @@ impl MeshBuilder {
         }
         if let Some(bytes) = self.inbound_queue_bytes {
             config = config.with_inbound_queue_bytes(bytes);
+        }
+        if let Some(bytes) = self.max_datagram_bytes {
+            config = config.with_max_datagram_bytes(bytes);
         }
         if let Some((nodes, edges)) = self.proximity_limits {
             config = config.with_proximity_limits(nodes, edges);
