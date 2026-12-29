@@ -46,7 +46,7 @@ use net::adapter::net::cortex::{
 };
 use net::adapter::net::mesh_rpc::CallOptions;
 use net::adapter::net::{
-    EntityKeypair, MeshNode, MeshNodeConfig, NoiseStaticKey, SocketBufferConfig,
+    EntityKeypair, MeshNode, MeshNodeConfig, NodeStatus, NoiseStaticKey, SocketBufferConfig,
 };
 use net::adapter::Adapter;
 use parking_lot::Mutex;
@@ -915,6 +915,48 @@ async fn a_peer_attached_by_a_routed_handshake_stays_relayable() {
     let call = time_to_call(&x, b.node_id(), "echo", Duration::from_secs(1)).await;
     eprintln!("[reconnect] stays_relayable call={}", ms(call));
     assert!(call.is_some(), "a stopped relaying to its live neighbour x");
+}
+
+/// X and B have a session through A and nothing to say to each other. Each is
+/// alive to the other for as long as it is, and failed once it is out of reach.
+///
+/// RED against heartbeats without a routing header: A dropped them, and either
+/// end took the other for failed 3 x session_timeout after its last call, 90 s
+/// at defaults.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_peer_behind_a_relay_stays_alive() {
+    let a = build(&Ident::generate(), same).await;
+    let b = build(&Ident::generate(), same).await;
+    let x = build(&Ident::generate(), same).await;
+    let ab = Link::new(a.local_addr(), b.local_addr()).await;
+    let xa = Link::new(x.local_addr(), a.local_addr()).await;
+    pair(&a, &b, &ab).await;
+    join_running(&x, &a, &xa).await;
+    serve(&b, "echo").await;
+    x.connect_via(xa.b_as_seen_by_a(), b.public_key(), b.node_id())
+        .await
+        .expect("x opens an end-to-end session with b through a");
+    let call = time_to_call(&x, b.node_id(), "echo", Duration::from_secs(5)).await;
+    assert!(call.is_some(), "precondition: x can call b through a");
+
+    let status = |of: &MeshNode, peer: &MeshNode| of.failure_detector().status(peer.node_id());
+    let verdict = scaled(Duration::from_secs(30)) * 3;
+    let idle_since = Instant::now();
+    while idle_since.elapsed() < verdict * 2 {
+        for (of, peer) in [(&x, &b), (&b, &x)] {
+            let after = idle_since.elapsed();
+            assert_ne!(
+                status(of, peer),
+                NodeStatus::Failed,
+                "a live peer behind a relay is taken for failed after {after:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    ab.cut();
+    let failed = time_until(verdict * 2, || status(&x, &b) == NodeStatus::Failed).await;
+    assert!(failed.is_some(), "x never notices that b is out of reach");
 }
 
 /// The default handshake budget: three attempts of 5 s.

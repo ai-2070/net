@@ -5982,8 +5982,9 @@ impl PeerInfo {
 /// routing header addressed to the peer, so the relay's forward arm
 /// carries it (the relay holds no session for the end-to-end session id,
 /// and drops a bare frame). The inner packet stays sealed end to end.
-/// Link-local frames (heartbeats, pingwaves, traversal probes) never use
-/// this: they are about the hop, not the far endpoint.
+/// Link-local frames (pingwaves, traversal probes) never use this: they are
+/// about the hop, not the far endpoint. A heartbeat is about the session, and
+/// does.
 #[derive(Clone, Copy, Debug)]
 struct WireRoute {
     addr: PeerAddr,
@@ -36205,11 +36206,15 @@ impl MeshNode {
     /// between the check and the record. Heartbeats are one frame per
     /// peer per heartbeat interval, so the fence stays off the data
     /// path.
+    ///
+    /// `bare`: it came without a routing header, so `source` is the peer's own
+    /// end of the link.
     fn publish_heartbeat_liveness(
         ctx: &DispatchCtx,
         peer_node_id: u64,
         source: PeerAddr,
         session: &Arc<NetSession>,
+        bare: bool,
     ) {
         let session_id = session.session_id();
         ctx.peer_transitions.with(peer_node_id, || {
@@ -36228,7 +36233,7 @@ impl MeshNode {
                 // Its route lives exactly as long as its liveness record:
                 // an idle neighbour sends nothing but heartbeats, and they
                 // are too few to need a rate limit.
-                if routed {
+                if routed && bare {
                     ctx.router.routing_table().refresh_ordinary_neighbour(
                         peer_node_id,
                         source,
@@ -36741,11 +36746,6 @@ impl MeshNode {
                         Some(p) => p,
                         None => return,
                     };
-                    // Heartbeats are link-local and don't make sense over
-                    // the routing layer — drop.
-                    if parsed.header.flags.is_heartbeat() {
-                        return;
-                    }
                     // Routed handshake arrival. Strip routing header and
                     // hand to the responder/msg2 dispatcher.
                     if parsed.header.flags.is_handshake() {
@@ -36789,6 +36789,22 @@ impl MeshNode {
                         })
                         .filter(|(_, session)| session.session_id() == session_id);
                     if let Some((peer_node_id, session)) = matched {
+                        // It vouches for the far end of the session, not for
+                        // the hop it came by.
+                        if parsed.header.flags.is_heartbeat() {
+                            if !session.is_receive_lifetime_retired()
+                                && session.verify_and_touch_heartbeat(&parsed)
+                            {
+                                Self::publish_heartbeat_liveness(
+                                    ctx,
+                                    peer_node_id,
+                                    source,
+                                    &session,
+                                    false,
+                                );
+                            }
+                            return;
+                        }
                         if Self::process_local_packet(parsed, peer_node_id, &session, ctx) {
                             Self::note_authenticated_liveness(peer_node_id, source, &session, ctx);
                         }
@@ -37006,7 +37022,7 @@ impl MeshNode {
             if !session.verify_and_touch_heartbeat(&parsed) {
                 return;
             }
-            Self::publish_heartbeat_liveness(ctx, peer_node_id, source, &session);
+            Self::publish_heartbeat_liveness(ctx, peer_node_id, source, &session, true);
             if moved {
                 Self::note_peer_moved(peer_node_id, source, ctx);
             }
@@ -41614,44 +41630,35 @@ impl MeshNode {
                         // loop — which is exactly how they are
                         // emitted, and why a coarser check would
                         // have taken the heartbeat with it.
-                        #[cfg(feature = "webrtc")]
-                        let snapshot: Vec<(PeerAddr, Arc<NetSession>, bool)> = peers
+                        let snapshot: Vec<(WireRoute, Arc<NetSession>, bool)> = peers
                             .iter()
-                            .filter_map(|entry| {
-                                let peer_addr = entry.value().addr();
-                                if partition_filter.contains(&peer_addr) {
-                                    None
-                                } else {
-                                    Some((
-                                        peer_addr,
-                                        entry.value().session.clone(),
-                                        entry.value().admission.is_provisional(),
-                                    ))
-                                }
+                            .filter(|entry| !partition_filter.contains(&entry.value().addr()))
+                            .map(|entry| {
+                                let peer = entry.value();
+                                #[cfg(feature = "webrtc")]
+                                let provisional = peer.admission.is_provisional();
+                                #[cfg(not(feature = "webrtc"))]
+                                let provisional = false;
+                                let route = peer.wire_route(local_node_id);
+                                (route, peer.session.clone(), provisional)
                             })
                             .collect();
-                        #[cfg(not(feature = "webrtc"))]
-                        let snapshot: Vec<(PeerAddr, Arc<NetSession>, bool)> = peers
-                            .iter()
-                            .filter_map(|entry| {
-                                let peer_addr = entry.value().addr();
-                                if partition_filter.contains(&peer_addr) {
-                                    None
-                                } else {
-                                    Some((peer_addr, entry.value().session.clone(), false))
-                                }
-                            })
-                            .collect();
-                        for (peer_addr, session, provisional) in snapshot {
+                        // The address of a peer behind a relay is the relay's.
+                        let mut waved = std::collections::HashSet::with_capacity(snapshot.len());
+                        for (route, session, provisional) in snapshot {
                             let packet = session.build_heartbeat();
-                            let _ = sink.send_unless_stuck(&packet, peer_addr).await;
+                            let _ = sink
+                                .send_unless_stuck(&route.frame(&packet), route.addr)
+                                .await;
                             if provisional {
                                 // No pingwave to an unenrolled peer:
                                 // a topology beacon is participation.
                                 continue;
                             }
                             // Pingwave (raw UDP — not encrypted, topology is public)
-                            let _ = sink.send_unless_stuck(&pw_bytes, peer_addr).await;
+                            if waved.insert(route.addr) {
+                                let _ = sink.send_unless_stuck(&pw_bytes, route.addr).await;
+                            }
                         }
 
                         // Round trips are timed on their own task: a slow
@@ -68101,8 +68108,8 @@ mod heartbeat_aead_tests {
         let e2 = node.peers.get(&peer_id).unwrap().session.clone();
 
         let ctx = node.dispatch_ctx();
-        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e2);
-        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e1);
+        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e2, true);
+        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e1, true);
 
         // The detector still names E2: an incarnation-exact removal for
         // E2 finds its record.
