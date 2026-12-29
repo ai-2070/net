@@ -645,7 +645,8 @@ impl Car {
         contact
     }
 
-    /// First those that reach each other, because the others need the gateway.
+    /// A session for each of these pairs. First those that reach each other,
+    /// because the others need the gateway.
     async fn connect(&self, pairs: &[(&Node, &Node)]) -> Result<(), Error> {
         let direct = |(one, other): &&(&Node, &Node)| {
             let network = self.network.as_ref();
@@ -1144,7 +1145,6 @@ async fn find_one(
     Ok(())
 }
 
-/// A session for each of these pairs.
 /// A socket belongs to the network of the thread that makes it.
 async fn inside<T: Send + 'static>(
     namespace: String,
