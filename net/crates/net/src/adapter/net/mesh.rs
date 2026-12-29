@@ -5954,6 +5954,16 @@ struct PeerInfo {
 }
 
 impl PeerInfo {
+    /// Whether this is no browser. A browser is told of no other peer, verifies
+    /// nobody's subnet, and is provisional until it has enrolled.
+    fn is_native(&self) -> bool {
+        #[cfg(feature = "webrtc")]
+        if self.admission.is_provisional() || self.admission.tenant().is_some() {
+            return false;
+        }
+        true
+    }
+
     /// Where datagrams for this peer are sent.
     #[inline]
     fn addr(&self) -> PeerAddr {
@@ -36569,11 +36579,8 @@ impl MeshNode {
     /// own announcements on it. A browser's session is not one. It may not be
     /// told of others, nor others of it.
     fn is_direct_link(peer: &PeerInfo, ctx: &DispatchCtx) -> bool {
-        #[cfg(feature = "webrtc")]
-        if peer.admission.is_provisional() || peer.admission.tenant().is_some() {
-            return false;
-        }
-        matches!(peer.addr(), PeerAddr::Udp(_))
+        peer.is_native()
+            && matches!(peer.addr(), PeerAddr::Udp(_))
             && !peer.transport.needs_routing_header()
             && !ctx.partition_filter.contains(&peer.addr())
             && !has_failed(&ctx.failure_detector, peer.node_id)

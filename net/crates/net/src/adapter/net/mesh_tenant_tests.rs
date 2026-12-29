@@ -795,3 +795,44 @@ fn forwarded_pair_counts_are_bounded() {
     assert_eq!(forwarded.get(1, 0xB1), 2);
     assert_eq!(forwarded.get(u32::MAX, 0xA2), 0);
 }
+
+/// A node that stays in its subnet presents its credentials to native peers
+/// only, so a call to a browser has nothing to wait for. RED before it looked
+/// at the peer: every protected call to one took 300 ms longer.
+#[tokio::test]
+async fn a_call_to_a_browser_does_not_wait_for_a_subnet() {
+    use crate::adapter::net::subnet::{SubnetCredentialSet, SubnetGrant, SubnetRights};
+    let (node, root) = (node().await, EntityKeypair::generate());
+    let ctx = node.dispatch_ctx();
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let (player, stranger, native) = (0xA1, 0xA2, 0x0E);
+    install(&ctx, player, addr, Some(GAME_A));
+    install(&ctx, stranger, addr, None);
+    make_provisional(&ctx, stranger);
+    install(&ctx, native, addr, None);
+
+    let subnet = crate::adapter::net::subnet::SubnetRef {
+        authority: root.entity_id().clone(),
+        path: crate::adapter::net::subnet::TopologySubnetId::new(&[1]),
+    };
+    let grant = SubnetGrant::try_issue(
+        &root,
+        subnet.authority.clone(),
+        subnet.path,
+        0,
+        node.entity_id().clone(),
+        SubnetRights::ATTACH,
+        1,
+        1,
+        60,
+    );
+    let set = SubnetCredentialSet::Direct(grant.expect("a grant"));
+    // The node is not started, so no peer is ever asked.
+    node.stay_in_subnet(set, subnet);
+    let within = Duration::from_millis(100);
+    for (peer, waits) in [(player, false), (stranger, false), (native, true)] {
+        let began = std::time::Instant::now();
+        node.settle_in_subnet(peer, within).await;
+        assert_eq!(began.elapsed() >= within, waits, "{peer:#x}");
+    }
+}

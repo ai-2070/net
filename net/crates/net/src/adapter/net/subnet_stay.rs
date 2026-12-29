@@ -406,8 +406,9 @@ impl MeshNode {
 
     /// Before a protected call: if this node is just attaching at `peer`,
     /// give that the time it needs. Whatever comes of it, the call goes ahead.
+    /// A browser is never asked, so there is nothing to wait for.
     pub(in crate::adapter::net) async fn settle_in_subnet(&self, peer: u64, within: Duration) {
-        if self.subnet_stay.is_on() {
+        if self.subnet_stay.is_on() && self.peers.get(&peer).is_some_and(|p| p.is_native()) {
             let within = within.min(CALL_WAITS);
             let _ = self.subnet_answer(peer, within, |_| true).await;
         }
@@ -515,14 +516,7 @@ impl MeshNode {
     }
 
     fn subnet_stay_round(self: &Arc<Self>) -> Option<Instant> {
-        // A browser is no verifier, and is not told of others.
-        #[cfg(feature = "webrtc")]
-        let is_native = |peer: &super::PeerInfo| {
-            !peer.admission.is_provisional() && peer.admission.tenant().is_none()
-        };
-        #[cfg(not(feature = "webrtc"))]
-        let is_native = |_: &super::PeerInfo| true;
-        let native = self.peers.iter().filter(|peer| is_native(peer));
+        let native = self.peers.iter().filter(|peer| peer.is_native());
         let sessions = native.map(|peer| (peer.node_id, peer.session.session_id()));
         // What reaches a peer before it has installed the session is lost.
         // `peer_is_ready` says when.
