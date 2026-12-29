@@ -19,7 +19,9 @@
 //! verifier → device `Withdrawn { nonce, dropped }`. The verifier drops the
 //! sender's context only if it is the named attachment under the named
 //! authority — never another scope's admission — and acknowledges either way
-//! (`dropped: false` means none was held there). The sender is the
+//! (`dropped: false` means none was held there). It also forgets the challenges
+//! it gave the sender, so that a presentation the withdrawal overtook admits
+//! nobody. The sender is the
 //! AEAD-resolved session peer, so a node can withdraw only itself. This is
 //! advisory self-withdrawal, not revocation: the credentials stay valid.
 //!

@@ -45201,14 +45201,19 @@ impl MeshNode {
                 nonce,
                 authority,
                 attachment,
-            } => SubnetAdmissionMsg::Withdrawn {
-                nonce,
-                dropped: self.subnet_contexts.forget_if_at(
-                    from_node,
-                    &authority,
-                    super::subnet::TopologySubnetId::from_raw(attachment),
-                ),
-            },
+            } => {
+                // A presentation that arrives after this was sent before it,
+                // and must not bring the peer back in.
+                self.subnet_challenges.forget_peer(from_node);
+                SubnetAdmissionMsg::Withdrawn {
+                    nonce,
+                    dropped: self.subnet_contexts.forget_if_at(
+                        from_node,
+                        &authority,
+                        super::subnet::TopologySubnetId::from_raw(attachment),
+                    ),
+                }
+            }
             // Prover legs never reach here.
             _ => return,
         };

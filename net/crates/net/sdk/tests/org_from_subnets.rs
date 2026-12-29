@@ -416,3 +416,70 @@ async fn staying_in_a_subnet_gives_nobody_what_they_may_not_have() {
     assert!(is_refused(&member).await, "it left");
     assert!(!stay.leave_subnet().await, "once");
 }
+
+/// An attempt that is under way when the node leaves does not bring it back in.
+///
+/// RED against withdrawing without waiting for it: the presentation reached the
+/// provider after the withdrawal, and the node was in for the whole session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_left_is_out_whatever_was_under_way() {
+    let org = Org::new();
+    let provider = org.member(1).await.mesh;
+    let member = org.member(2).await;
+    let (_served, _) = serve(&provider, vec![org.at(DYNAMICS)]);
+    join(&member, &provider).await;
+    let inside = credentials(&org.subnets, &member, DYNAMICS);
+    let id = member.mesh.node_id();
+    let is_in = || provider.node().subnet_context_for(id).is_some();
+    for n in 0..60 {
+        let stays = member.mesh.stay_in_subnet(&inside, org.at(DYNAMICS));
+        stays.expect("well formed");
+        // Leave at every point of the exchange, which takes under 2 ms.
+        tokio::time::sleep(Duration::from_micros(n * 40)).await;
+        assert!(member.mesh.leave_subnet().await);
+        assert!(!is_in(), "still in, {n}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!is_in(), "in again, {n}");
+    }
+}
+
+/// Going elsewhere means leaving, also for a peer that refuses the new place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_goes_elsewhere_leaves_where_it_was() {
+    let org = Org::new();
+    let provider = org.member(1).await.mesh;
+    let member = org.member(2).await;
+    let (_served, _) = serve(&provider, vec![org.at(DYNAMICS)]);
+    join(&member, &provider).await;
+    let (at, stay) = (provider.node_id(), &member.mesh);
+    let is_at = || {
+        let context = provider.node().subnet_context_for(stay.node_id());
+        context.map(|context| context.attachment)
+    };
+    let stranger = EntityKeypair::generate();
+    let inside = credentials(&org.subnets, &member, DYNAMICS);
+    let apps = credentials(&org.subnets, &member, APPS);
+    let unknown = credentials(&stranger, &member, APPS);
+
+    stay.stay_in_subnet(&inside, org.at(DYNAMICS))
+        .expect("well formed");
+    stay.wait_in_subnet(at, WAIT).await.expect("inside");
+    stay.stay_in_subnet(&unknown, under(&stranger, APPS))
+        .expect("well formed");
+    let refused = stay.wait_in_subnet(at, WAIT).await;
+    assert!(refused.is_err(), "the provider does not know that root");
+    assert_eq!(is_at(), None, "it kept the node where it was");
+    assert!(is_refused(&member).await);
+
+    // However quickly it changes its mind, the last wish counts.
+    for n in 0..40 {
+        let wishes = [(&inside, DYNAMICS), (&apps, APPS)];
+        for (set, path) in wishes {
+            stay.stay_in_subnet(set, org.at(path)).expect("well formed");
+            tokio::time::sleep(Duration::from_micros(n * 50)).await;
+        }
+        stay.wait_in_subnet(at, WAIT).await.expect("in the apps");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(is_at(), Some(TopologySubnetId::new(APPS)), "{n}");
+    }
+}

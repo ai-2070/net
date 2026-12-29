@@ -37,6 +37,10 @@ const AGAIN_AT_MOST_EVERY: Duration = Duration::from_secs(1);
 /// Attempts under way at once. A verifier answers 64 at a time, for all peers.
 const AT_ONCE: usize = 32;
 
+/// How long leaving takes at most: an attempt under way gets [`ASK_FIRST`] to
+/// end, and so does the withdrawal after it.
+const LEAVE_WITHIN: Duration = Duration::from_millis(900);
+
 /// How long a protected call waits for an attachment that is being made.
 pub(super) const CALL_WAITS: Duration = ASK_FIRST;
 
@@ -47,8 +51,6 @@ pub(super) const UNASKED: u64 = 0;
 
 #[derive(Clone)]
 struct Wanted {
-    /// Tells the answer to this wish from that to an earlier one.
-    generation: u64,
     set: Arc<SubnetCredentialSet>,
     subnet: SubnetRef,
 }
@@ -58,11 +60,16 @@ struct AtPeer {
     session: u64,
     /// The last attempt's result on this session.
     answer: Option<Result<(), SubnetAdmissionError>>,
-    asking: bool,
+    /// Something is under way with this peer. Never two things at once: the
+    /// peer keeps one attachment, and what reaches it last would count.
+    busy: bool,
     asked: Option<Instant>,
     failures: u32,
     /// `None` if there is nothing left to ask on this session.
     next: Option<Instant>,
+    /// Where the peer may hold this node: the subnet it admitted it to, and
+    /// those from which no answer came.
+    held: Vec<SubnetRef>,
 }
 
 impl AtPeer {
@@ -70,15 +77,42 @@ impl AtPeer {
         Self {
             session,
             answer: None,
-            asking: false,
+            busy: false,
             asked: None,
             failures: 0,
             next: Some(now),
+            held: Vec::new(),
+        }
+    }
+
+    /// Something else is wanted from now on.
+    fn start_over(&mut self, now: Instant) {
+        self.answer = None;
+        self.failures = 0;
+        self.next = Some(now);
+    }
+
+    /// What an attempt to get into `subnet` says about where this node is.
+    fn learn(&mut self, subnet: &SubnetRef, answer: &Result<(), SubnetAdmissionError>) {
+        use SubnetAdmissionError::Refused;
+        match answer {
+            // A peer keeps one attachment.
+            Ok(()) => self.held = vec![subnet.clone()],
+            // It may be that the verdict was lost and this answers a copy.
+            Err(Refused(SubnetAuthError::WrongChallenge)) => self.may_hold(subnet),
+            // Whatever it held before, it still does.
+            Err(Refused(_)) => {}
+            Err(_) => self.may_hold(subnet),
+        }
+    }
+
+    fn may_hold(&mut self, subnet: &SubnetRef) {
+        if !self.held.contains(subnet) {
+            self.held.push(subnet.clone());
         }
     }
 
     fn answered(&mut self, answer: Result<(), SubnetAdmissionError>, now: Instant) {
-        self.asking = false;
         self.next = match &answer {
             // A peer without the authority will not get it during a session.
             Ok(()) | Err(SubnetAdmissionError::Refused(SubnetAuthError::UnknownAuthority)) => None,
@@ -101,69 +135,108 @@ fn doubled(first: Duration, times: u32, longest: Duration) -> Duration {
 
 #[derive(Default)]
 struct State {
+    /// Counts what was wanted, to tell the answers apart.
     generation: u64,
     wanted: Option<Wanted>,
     at: HashMap<u64, AtPeer>,
 }
 
-/// An attempt to start.
-struct Ask {
+/// Something to do at one peer: leave these subnets, then get into that one.
+struct Visit {
     peer: u64,
     session: u64,
-    budget: Duration,
-    wanted: Wanted,
+    generation: u64,
+    leave: Vec<SubnetRef>,
+    enter: Option<(Wanted, Duration)>,
+}
+
+/// What came of a [`Visit`].
+struct Visited {
+    left: Vec<SubnetRef>,
+    /// `None` if it did not try to get in.
+    answer: Option<Result<(), SubnetAdmissionError>>,
 }
 
 impl State {
     /// Bring the peers up to date with `sessions`, and take what is due.
-    /// Returns when the next attempt is.
-    fn round(&mut self, sessions: &HashMap<u64, u64>, now: Instant) -> (Vec<Ask>, Option<Instant>) {
-        let Some(wanted) = &self.wanted else {
-            return (Vec::new(), None);
-        };
-        self.at.retain(|peer, _| sessions.contains_key(peer));
-        for (&peer, &session) in sessions {
-            let at = (self.at.entry(peer)).or_insert_with(|| AtPeer::on(session, now));
-            if at.session != session {
-                *at = AtPeer::on(session, now);
+    /// Returns when the next visit is.
+    fn round(
+        &mut self,
+        sessions: &HashMap<u64, u64>,
+        now: Instant,
+    ) -> (Vec<Visit>, Option<Instant>) {
+        // An attachment ends with its session.
+        (self.at).retain(|peer, at| sessions.get(peer) == Some(&at.session));
+        if self.wanted.is_some() {
+            for (&peer, &session) in sessions {
+                (self.at.entry(peer)).or_insert_with(|| AtPeer::on(session, now));
             }
+        } else {
+            self.at.retain(|_, at| at.busy || !at.held.is_empty());
         }
-        let mut room = AT_ONCE.saturating_sub(self.at.values().filter(|at| at.asking).count());
-        let (mut asks, mut next) = (Vec::new(), None::<Instant>);
-        for (&peer, at) in self.at.iter_mut().filter(|(_, at)| !at.asking) {
+        let mut room = match &self.wanted {
+            Some(_) => AT_ONCE.saturating_sub(self.at.values().filter(|at| at.busy).count()),
+            None => usize::MAX,
+        };
+        let (mut visits, mut next) = (Vec::new(), None::<Instant>);
+        for (&peer, at) in self.at.iter_mut().filter(|(_, at)| !at.busy) {
             match at.next {
                 Some(when) if when <= now && room > 0 => {
                     room -= 1;
-                    at.asking = true;
+                    at.busy = true;
                     at.asked = Some(now);
-                    asks.push(Ask {
+                    let wanted = self.wanted.clone();
+                    let stays = wanted.as_ref().map(|wanted| &wanted.subnet);
+                    let leave = at.held.iter().filter(|held| Some(*held) != stays);
+                    visits.push(Visit {
                         peer,
                         session: at.session,
-                        budget: doubled(ASK_FIRST, at.failures, ASK_LONGEST),
-                        wanted: wanted.clone(),
+                        generation: self.generation,
+                        leave: leave.cloned().collect(),
+                        enter: wanted.map(|w| (w, doubled(ASK_FIRST, at.failures, ASK_LONGEST))),
                     });
                 }
-                // Without room, the end of an attempt starts the next round.
+                // Without room, the end of a visit starts the next round.
                 Some(when) if when > now => next = Some(next.map_or(when, |n| n.min(when))),
                 _ => {}
             }
         }
-        (asks, next)
+        (visits, next)
     }
 
-    fn answered(&mut self, ask: &Ask, answer: Result<(), SubnetAdmissionError>, now: Instant) {
-        if self.wanted.as_ref().map(|w| w.generation) != Some(ask.wanted.generation) {
+    fn visited(&mut self, visit: &Visit, visited: Visited, now: Instant) {
+        let Some(at) = (self.at.get_mut(&visit.peer)).filter(|at| at.session == visit.session)
+        else {
             return;
+        };
+        at.busy = false;
+        at.held.retain(|held| !visited.left.contains(held));
+        if let (Some((wanted, _)), Some(answer)) = (&visit.enter, &visited.answer) {
+            at.learn(&wanted.subnet, answer);
         }
-        if let Some(at) = self.at.get_mut(&ask.peer) {
-            if at.session == ask.session {
-                at.answered(answer, now);
-            }
+        if visit.generation != self.generation {
+            at.start_over(now);
+        } else if visit.enter.is_none() {
+            // Once is enough: a peer that does not answer drops the attachment
+            // with the session.
+            self.at.remove(&visit.peer);
+        } else if let Some(answer) = visited.answer {
+            at.answered(answer, now);
         }
+    }
+
+    /// From now on, `wanted`.
+    fn change(&mut self, wanted: Option<(SubnetCredentialSet, SubnetRef)>, now: Instant) {
+        self.generation += 1;
+        self.wanted = wanted.map(|(set, subnet)| Wanted {
+            set: Arc::new(set),
+            subnet,
+        });
+        self.at.values_mut().for_each(|at| at.start_over(now));
     }
 
     fn ask_again(&mut self, peer: u64, now: Instant) {
-        if let Some(at) = self.at.get_mut(&peer).filter(|at| !at.asking) {
+        if let Some(at) = self.at.get_mut(&peer).filter(|at| !at.busy) {
             let earliest = at.asked.map_or(now, |asked| asked + AGAIN_AT_MOST_EVERY);
             at.answer = None;
             at.next = Some(at.next.unwrap_or(earliest).min(earliest).max(now));
@@ -197,30 +270,48 @@ impl SubnetStay {
 
     fn want(&self, set: SubnetCredentialSet, subnet: SubnetRef) {
         let mut state = self.state.lock();
-        state.generation += 1;
-        state.wanted = Some(Wanted {
-            generation: state.generation,
-            set: Arc::new(set),
-            subnet,
-        });
-        state.at.clear();
+        state.change(Some((set, subnet)), Instant::now());
         self.on.store(true, Ordering::Release);
         drop(state);
+        self.changed();
+    }
+
+    /// Want nothing more, and leave where this node is. `false` if nothing was
+    /// wanted.
+    fn stop(&self) -> bool {
+        let mut state = self.state.lock();
+        self.on.store(false, Ordering::Release);
+        let wanted = state.wanted.is_some();
+        if wanted {
+            state.change(None, Instant::now());
+        }
+        drop(state);
+        self.changed();
+        wanted
+    }
+
+    fn changed(&self) {
+        let _ = self.changed.send(());
         self.wake.notify_one();
     }
 
-    /// Want nothing more. Returns the subnet, and the peers that hold an
-    /// attachment there or may be about to.
-    fn stop(&self) -> Option<(SubnetRef, Vec<u64>)> {
-        let mut state = self.state.lock();
-        self.on.store(false, Ordering::Release);
-        let wanted = state.wanted.take()?;
-        let at = std::mem::take(&mut state.at).into_iter();
-        let held = at.filter(|(_, at)| at.asking || at.answer == Some(Ok(())));
-        let peers = held.map(|(peer, _)| peer).collect();
-        drop(state);
-        let _ = self.changed.send(());
-        Some((wanted.subnet, peers))
+    /// Whether there is anything to do at a peer.
+    fn is_busy(&self) -> bool {
+        self.is_on() || !self.state.lock().at.is_empty()
+    }
+
+    /// Returns when this node has left everywhere, or wants something again.
+    async fn left(&self) {
+        let mut changed = self.changed.subscribe();
+        while !self.is_on() && self.is_busy() && changed.changed().await.is_ok() {}
+    }
+
+    /// Returns a while after something else was wanted than at `generation`.
+    /// By then what was sent before has arrived, or never will.
+    async fn is_past(&self, generation: u64) {
+        let mut changed = self.changed.subscribe();
+        while self.state.lock().generation == generation && changed.changed().await.is_ok() {}
+        tokio::time::sleep(ASK_FIRST).await;
     }
 
     /// A peer that dialed this node was heard on the new session.
@@ -248,8 +339,9 @@ impl SubnetStay {
 impl MeshNode {
     /// Stay attached to `subnet` at every peer this node has a session with,
     /// now and later, by presenting `set` there. It replaces what an earlier
-    /// call asked for, and any attachment made with
-    /// [`Self::present_subnet_credentials`].
+    /// call asked for: this node leaves that subnet first, also where it is
+    /// then refused. It replaces any attachment made with
+    /// [`Self::present_subnet_credentials`] as well.
     ///
     /// `set` reaches every native peer that knows the subnet's authority.
     /// Needs a node that was started.
@@ -260,15 +352,11 @@ impl MeshNode {
     /// Stop [`Self::stay_in_subnet`] and withdraw from the peers. Returns
     /// whether it was on.
     pub async fn leave_subnet(&self) -> bool {
-        let Some((subnet, peers)) = self.subnet_stay.stop() else {
-            return false;
-        };
-        let withdrawn = peers.into_iter().map(|peer| {
-            // A peer that does not answer drops it with the session.
-            self.withdraw_own_subnet_admission(peer, &subnet, ASK_FIRST)
-        });
-        futures::future::join_all(withdrawn).await;
-        true
+        let was_on = self.subnet_stay.stop();
+        if was_on {
+            let _ = tokio::time::timeout(LEAVE_WITHIN, self.subnet_stay.left()).await;
+        }
+        was_on
     }
 
     /// Wait until `peer` admits this node to the subnet of
@@ -353,7 +441,7 @@ impl MeshNode {
             shutting_down.as_mut().enable();
             while !shutdown.load(Ordering::Acquire) {
                 let next = match weak.upgrade() {
-                    Some(node) if stay.is_on() => node.subnet_stay_round(),
+                    Some(node) if stay.is_busy() => node.subnet_stay_round(),
                     Some(_) => None,
                     None => return,
                 };
@@ -388,36 +476,193 @@ impl MeshNode {
         let ready =
             sessions.filter(|&(peer, session)| !self.first_inbound_push.owes(peer, session));
         let sessions = ready.collect();
-        let (asks, next) = self
+        let (visits, next) = self
             .subnet_stay
             .state
             .lock()
             .round(&sessions, Instant::now());
-        for ask in asks {
+        if !self.subnet_stay.is_on() {
+            // It may have left the last peer.
+            let _ = self.subnet_stay.changed.send(());
+        }
+        for visit in visits {
             let weak = Arc::downgrade(self);
             self.short_tasks.spawn(async move {
                 let Some(node) = weak.upgrade() else {
                     return;
                 };
-                let (set, subnet) = (&ask.wanted.set, ask.wanted.subnet.clone());
-                let answer = node
-                    .present_subnet_credentials(
-                        ask.peer,
-                        set,
-                        subnet,
-                        SubnetRights::ATTACH,
-                        ask.budget,
-                    )
-                    .await;
-                if let Err(why) = &answer {
-                    tracing::debug!(peer = format!("{:#x}", ask.peer), %why, "not attached");
-                }
+                let visited = node.visit_for_subnet(&visit).await;
                 let stay = &node.subnet_stay;
-                stay.state.lock().answered(&ask, answer, Instant::now());
-                let _ = stay.changed.send(());
-                stay.wake.notify_one();
+                (stay.state.lock()).visited(&visit, visited, Instant::now());
+                stay.changed();
             });
         }
         next
+    }
+
+    async fn visit_for_subnet(&self, visit: &Visit) -> Visited {
+        let stay = &self.subnet_stay;
+        let mut left = Vec::new();
+        for subnet in &visit.leave {
+            let gone = self.withdraw_own_subnet_admission(visit.peer, subnet, ASK_FIRST);
+            if gone.await.is_ok() {
+                left.push(subnet.clone());
+            }
+        }
+        let answer = match &visit.enter {
+            Some((wanted, budget)) if stay.state.lock().generation == visit.generation => {
+                let answer = tokio::select! {
+                    biased;
+                    answer = self.present_subnet_credentials(
+                        visit.peer,
+                        &wanted.set,
+                        wanted.subnet.clone(),
+                        SubnetRights::ATTACH,
+                        *budget,
+                    ) => answer,
+                    () = stay.is_past(visit.generation) => Err(SubnetAdmissionError::Timeout),
+                };
+                if let Err(why) = &answer {
+                    tracing::debug!(peer = format!("{:#x}", visit.peer), %why, "not attached");
+                }
+                Some(answer)
+            }
+            _ => None,
+        };
+        Visited { left, answer }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::identity::EntityKeypair;
+    use super::super::super::subnet::{SubnetGrant, TopologySubnetId};
+    use super::*;
+
+    const PEER: u64 = 7;
+
+    fn subnet(path: u8) -> SubnetRef {
+        SubnetRef {
+            authority: EntityKeypair::from_bytes([3; 32]).entity_id().clone(),
+            path: TopologySubnetId::new(&[path]),
+        }
+    }
+
+    fn wish(path: u8) -> Option<(SubnetCredentialSet, SubnetRef)> {
+        let (root, subnet) = (EntityKeypair::from_bytes([3; 32]), subnet(path));
+        let subject = EntityKeypair::from_bytes([4; 32]).entity_id().clone();
+        let (at, rights) = (subnet.path, SubnetRights::ATTACH);
+        let authority = subnet.authority.clone();
+        let grant = SubnetGrant::try_issue(&root, authority, at, 0, subject, rights, 1, 1, 60);
+        Some((SubnetCredentialSet::Direct(grant.expect("a grant")), subnet))
+    }
+
+    struct Node {
+        state: State,
+        sessions: HashMap<u64, u64>,
+        now: Instant,
+    }
+
+    impl Node {
+        fn new() -> Self {
+            Self {
+                state: State::default(),
+                sessions: HashMap::from([(PEER, 1)]),
+                now: Instant::now(),
+            }
+        }
+
+        fn wants(&mut self, wish: Option<(SubnetCredentialSet, SubnetRef)>) {
+            self.state.change(wish, self.now);
+        }
+
+        /// What it does next: the subnets it leaves, and the one it enters.
+        fn next(&mut self) -> Option<Visit> {
+            let (mut visits, _) = self.state.round(&self.sessions, self.now);
+            assert!(visits.len() <= 1, "one peer, one visit");
+            visits.pop()
+        }
+
+        fn ends(&mut self, visit: &Visit, answer: Option<Result<(), SubnetAdmissionError>>) {
+            let left = visit.leave.clone();
+            self.state
+                .visited(visit, Visited { left, answer }, self.now);
+        }
+    }
+
+    fn does(visit: &Visit) -> (Vec<SubnetRef>, Option<SubnetRef>) {
+        let enters = visit.enter.as_ref().map(|(w, _)| w.subnet.clone());
+        (visit.leave.clone(), enters)
+    }
+
+    #[test]
+    fn nothing_starts_at_a_peer_before_the_last_thing_ended() {
+        let mut node = Node::new();
+        node.wants(wish(1));
+        let first = node.next().expect("asks");
+        node.wants(wish(2));
+        assert!(node.next().is_none(), "the first may still arrive");
+        // It did, and this node is where it does not want to be any more.
+        node.ends(&first, Some(Ok(())));
+        let second = node.next().expect("asks for the other");
+        assert_eq!(does(&second), (vec![subnet(1)], Some(subnet(2))));
+        node.wants(None);
+        assert!(node.next().is_none());
+        node.ends(&second, Some(Err(SubnetAdmissionError::Timeout)));
+        let last = node.next().expect("leaves where it may be");
+        assert_eq!(does(&last), (vec![subnet(2)], None));
+        node.ends(&last, None);
+        assert!(node.next().is_none() && node.state.at.is_empty(), "gone");
+    }
+
+    #[test]
+    fn a_node_leaves_only_where_it_may_be() {
+        use SubnetAdmissionError::{Refused, Timeout};
+        for (answer, leaves) in [
+            (Ok(()), true),
+            (Err(Timeout), true),
+            (Err(Refused(SubnetAuthError::WrongChallenge)), true),
+            (Err(Refused(SubnetAuthError::Expired)), false),
+        ] {
+            let mut node = Node::new();
+            node.wants(wish(1));
+            let visit = node.next().expect("asks");
+            node.ends(&visit, Some(answer.clone()));
+            node.wants(None);
+            assert_eq!(node.next().is_some(), leaves, "after {answer:?}");
+        }
+    }
+
+    /// New credentials for the same subnet: no gap, and a refusal of them does
+    /// not mean that it is out.
+    #[test]
+    fn a_renewal_leaves_nothing() {
+        let mut node = Node::new();
+        node.wants(wish(1));
+        let visit = node.next().expect("asks");
+        node.ends(&visit, Some(Ok(())));
+        node.wants(wish(1));
+        let visit = node.next().expect("presents the new ones");
+        assert_eq!(does(&visit), (vec![], Some(subnet(1))));
+        let refused = SubnetAdmissionError::Refused(SubnetAuthError::Expired);
+        node.ends(&visit, Some(Err(refused)));
+        node.wants(None);
+        let visit = node.next().expect("is still there");
+        assert_eq!(does(&visit), (vec![subnet(1)], None));
+    }
+
+    #[test]
+    fn a_new_session_starts_with_no_attachment() {
+        let mut node = Node::new();
+        node.wants(wish(1));
+        let old = node.next().expect("asks");
+        node.sessions.insert(PEER, 2);
+        let new = node.next().expect("asks on the new session");
+        node.ends(&old, Some(Ok(())));
+        assert!(node.next().is_none(), "the old answer ended nothing");
+        node.ends(&new, Some(Ok(())));
+        node.sessions.clear();
+        node.wants(None);
+        assert!(node.next().is_none() && node.state.at.is_empty());
     }
 }
