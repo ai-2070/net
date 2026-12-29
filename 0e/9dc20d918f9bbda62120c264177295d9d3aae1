@@ -1,0 +1,31 @@
+net/crates/net/docs/SUBPROTOCOLS.md
+  s_fc24630b08c695::t_d3bee824e6f01b 135-136
+docs/internal/performance/VEHICLE_TESTBED_SCENARIOS.md
+  s_fc24630b08c695::t_d3bee824e6f01b 3,5-7,201-202,211-305
+net/crates/net/docs/ORGANIZATIONS.md
+  s_fc24630b08c695::t_d3bee824e6f01b 177-178
+docs/internal/plans/VEHICLE_TESTBED_PLAN.md
+  s_fc24630b08c695::t_d3bee824e6f01b 5-7,9-12,310-314,476,478,481,484-485,498-499,503-544,636-637
+docs/internal/misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md
+  s_fc24630b08c695::t_d3bee824e6f01b 402-406
+docs/internal/plans/ORG_SERVICE_VERSION_ANNOUNCEMENT_PLAN.md
+  s_fc24630b08c695::t_d3bee824e6f01b 5-6
+docs/internal/plans/PATH_SIZED_PACKETS_PLAN.md
+  s_fc24630b08c695::t_d3bee824e6f01b 1-106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0e9dc20d918f9bbda62120c264177295d9d3aae1",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
