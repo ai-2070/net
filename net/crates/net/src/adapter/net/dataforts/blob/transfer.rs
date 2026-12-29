@@ -156,7 +156,8 @@ pub fn next_transfer_stream_id_to(local: u64, peer: u64) -> u64 {
 /// packet without overflowing the payload, and each `send_on_stream`
 /// of a single event sends exactly one packet (no partial-batch on
 /// backpressure). A peer whose datagrams are to be smaller is sent smaller
-/// events; the receiver appends whatever comes.
+/// events; the receiver appends whatever comes. It orders them by the sequences
+/// of their packets, so an event of a transfer is never cut into pieces.
 const DATA_FRAME_BYTES: usize = 8000;
 
 /// Upper bound the receiver accepts for a chunk's `total_len`, so a
@@ -912,9 +913,10 @@ async fn serve_chunk(
                 // which is exactly what we want — the source
                 // `bytes` stays in scope for the whole loop.
                 let total = bytes.len();
-                let frame = DATA_FRAME_BYTES.min(mesh.event_that_fits(requester));
                 let mut offset = 0;
                 while offset < total {
+                    // The path can change while the chunk is on its way.
+                    let frame = DATA_FRAME_BYTES.min(mesh.event_that_fits(requester));
                     let end = (offset + frame).min(total);
                     if send_one(&mesh, &stream, bytes.slice(offset..end))
                         .await

@@ -888,3 +888,74 @@ fn parts_of_a_call_hold_what_they_say() {
         }
     }
 }
+
+/// The path of `session` takes only the smallest datagrams from now on, and
+/// nothing larger is asked for in the next minute.
+fn shrink_path(session: &NetSession) {
+    let (search, least) = (session.path_size(), LEAST_MAX_DATAGRAM_BYTES);
+    let later = std::time::Instant::now() + Duration::from_secs(60);
+    search.begin(least, least, 0, later);
+    for _ in 0..10 {
+        if search.get() == Some(least) {
+            return;
+        }
+        if let Some(ask) = search.due(later) {
+            search.refused(ask.nonce);
+        }
+    }
+    panic!("still {:?}", search.get());
+}
+
+/// The path of a blob shrinks while the blob is on it. An event that was cut to
+/// fit was never put in its place: the receiver waited for the sequences of its
+/// first pieces, until it gave up after 15 s.
+#[cfg(feature = "dataforts")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blob_arrives_over_a_path_that_shrinks_meanwhile() {
+    use super::super::dataforts::blob::{BlobAdapter, BlobRef, MeshBlobAdapter};
+    use crate::adapter::net::redex::Redex;
+
+    let (a, b, _) = pair(0xC3D0).await;
+    let blobs = |name| Arc::new(MeshBlobAdapter::new(name, Arc::new(Redex::new())));
+    let holder = blobs("a");
+    a.serve_blob_transfer(holder.clone());
+    b.serve_blob_transfer(blobs("b"));
+    let blob: Vec<u8> = (0..2_000_000u32).map(|n| (n % 251) as u8).collect();
+    let hash: [u8; 32] = blake3::hash(&blob).into();
+    let of = BlobRef::small("mesh://shrinks", hash, blob.len() as u64);
+    holder.store(&of, &blob).await.expect("stored");
+
+    let session = a.peers.get(&b.node_id()).unwrap().session.clone();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while session.path_size().get() != Some(DEFAULT_MAX_DATAGRAM_BYTES) {
+        assert!(std::time::Instant::now() < end, "the search has not begun");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let packer = a.sink.packer().expect("a packer");
+    let takes_pieces = ControlSupport {
+        event_pieces: true,
+        ..ControlSupport::default()
+    };
+    let known = (takes_pieces, std::time::Instant::now());
+    packer.support.insert(b.node_id(), known);
+    a.set_stream_deliver_hook_for_test(Some(Arc::new(move |_, seq, _| {
+        if seq == 100 {
+            shrink_path(&session);
+        }
+        Box::pin(async { StreamDeliverVerdict::Deliver })
+    })));
+    let fetched = b.transfer_fetch_chunk(a.node_id(), hash);
+    let fetched = tokio::time::timeout(Duration::from_secs(10), fetched).await;
+    assert!(fetched.expect("in time").expect("fetched") == blob);
+
+    // The path can shrink between the choice of an event's size and the packing
+    // of it, too.
+    let id = super::super::dataforts::blob::transfer_stream_id(77);
+    let stream = reliable_stream(&a, &b, id, DEFAULT_STREAM_WINDOW_BYTES);
+    a.send_on_stream(&stream, &[vec![1; 8_000].into()])
+        .await
+        .expect("sent");
+    let session = a.peers.get(&b.node_id()).unwrap().session.clone();
+    let packets = session.try_stream(id).unwrap().current_tx_seq();
+    assert_eq!(packets, 1, "an event of a transfer is never cut");
+}

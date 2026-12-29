@@ -61638,6 +61638,12 @@ impl MeshNode {
                 largest,
             )
         };
+        // The receiver of a blob orders its events by the sequences of their packets,
+        // and waits for those that hold only a part of one.
+        #[cfg(feature = "dataforts")]
+        if !fragmenting && super::dataforts::blob::is_transfer_stream_id(stream_id) {
+            packing.piece = None;
+        }
         // Cut, an event takes a little more credit than one full packet, and a
         // window without room for that would never let it go. Whoever opened the
         // stream first has set that, and it need not be this handle.
