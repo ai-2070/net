@@ -61639,10 +61639,13 @@ impl MeshNode {
             )
         };
         // Cut, an event takes a little more credit than one full packet, and a
-        // window without room for that would never let it go.
-        let window = stream.config().window_bytes as usize;
-        if !fragmenting && window != 0 && window < net_wire::pieces::MOST_EVENT_WIRE_BYTES {
-            packing.piece = None;
+        // window without room for that would never let it go. Whoever opened the
+        // stream first has set that, and it need not be this handle.
+        if !fragmenting && packing.piece.is_some() {
+            let window = session.try_stream(stream_id).map_or(0, |s| s.tx_window()) as usize;
+            if window != 0 && window < net_wire::pieces::MOST_EVENT_WIRE_BYTES {
+                packing.piece = None;
+            }
         }
         let packets = Self::stream_call_packets(events, packing);
         if requested_reliable

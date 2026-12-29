@@ -205,6 +205,23 @@ async fn a_reliable_stream_delivers_cut_events_in_order_under_loss() {
     no_larger_than_allowed(&wire);
 }
 
+/// A window that holds an event whole and not in pieces, set by the first handle
+/// on the stream, counts for the second one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_too_small_for_pieces_gets_the_event_whole() {
+    let wire = Arc::new(Wire::default());
+    let (a, b) = pair(&wire).await;
+    let inbox = b.open_stream_inbox(STREAM, 4_096).expect("inbox");
+    let reliable = StreamConfig::new().with_reliability(Reliability::Reliable);
+    let small = reliable.clone().with_window_bytes(8_300);
+    let _first = a.open_stream(b.node_id(), STREAM, small).expect("open");
+    let second = a.open_stream(b.node_id(), STREAM, reliable).expect("open");
+    let sent = [event(1, 8_104)];
+    a.send_with_retry(&second, &sent, 20).await.expect("sent");
+    assert_eq!(receive(&inbox, 1).await, sent);
+    assert!(wire.largest.load(Ordering::SeqCst) > 8_104);
+}
+
 /// Without repair an event that lost a piece is missing. The others are whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lossy_stream_delivers_whole_events_or_none() {
