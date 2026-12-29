@@ -959,6 +959,36 @@ async fn an_idle_peer_behind_a_relay_stays_alive() {
     assert!(failed.is_some(), "x never notices that b is out of reach");
 }
 
+/// X calls B through A with bodies around the size of a packet, where the
+/// relay's header no longer fits beside them, and with one of many packets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_of_any_size_crosses_a_relay() {
+    let a = build(&Ident::generate(), same).await;
+    let b = build(&Ident::generate(), same).await;
+    let x = build(&Ident::generate(), same).await;
+    let ab = Link::new(a.local_addr(), b.local_addr()).await;
+    let xa = Link::new(x.local_addr(), a.local_addr()).await;
+    pair(&a, &b, &ab).await;
+    join_running(&x, &a, &xa).await;
+    serve(&b, "echo").await;
+    x.connect_via(xa.b_as_seen_by_a(), b.public_key(), b.node_id())
+        .await
+        .expect("x opens an end-to-end session with b through a");
+    for size in (7_800..8_200).step_by(10).chain([100_000, 1_000_000]) {
+        let body = Bytes::from(vec![7u8; size]);
+        let reply = x
+            .call(
+                b.node_id(),
+                "echo",
+                body.clone(),
+                opts(Duration::from_secs(2)),
+            )
+            .await;
+        let reply = reply.unwrap_or_else(|e| panic!("{size} bytes: {e}"));
+        assert_eq!(reply.body, body, "{size} bytes");
+    }
+}
+
 /// The default handshake budget: three attempts of 5 s.
 fn default_handshake(cfg: MeshNodeConfig) -> MeshNodeConfig {
     cfg.with_handshake(3, Duration::from_secs(5))
