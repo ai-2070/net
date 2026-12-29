@@ -48,8 +48,9 @@ def main() -> None:
             # it.
             path = caller.ensure_session(providers[0])
             print(client.call(providers[0], "greet", "stranger"))
-            name = caller.open_mesh_status()["mesh"]
-            print(f"RESULT ok mesh={name} path={path}")
+            status = caller.open_mesh_status()
+            assert status is not None  # only for a node that did not join one
+            print(f"RESULT ok mesh={status['mesh']} path={path}")
 
 
 if __name__ == "__main__":
