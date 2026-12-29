@@ -33,7 +33,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 async fn node(datagram: usize) -> Result<Arc<MeshNode>, Error> {
     let mut config = MeshNodeConfig::new("127.0.0.1:0".parse()?, [7; 32])
         .with_heartbeat_interval(Duration::from_millis(500))
-        .with_max_datagram_bytes(datagram);
+        .with_max_datagram_bytes(datagram)
+        .with_find_datagram_size(false);
     config.socket_buffers = SocketBufferConfig {
         send_buffer_size: 4 << 20,
         recv_buffer_size: 4 << 20,

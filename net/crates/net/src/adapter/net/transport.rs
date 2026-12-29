@@ -235,6 +235,8 @@ pub struct NetSocket {
     local_addr: SocketAddr,
     /// Receive buffer
     recv_buf: BytesMut,
+    /// To send one datagram that IP must not cut up.
+    whole: super::whole::Whole,
 }
 
 impl NetSocket {
@@ -272,6 +274,7 @@ impl NetSocket {
         // that didn't, also claim the port exclusively.
         #[cfg(windows)]
         set_exclusive_addr_use(&socket2)?;
+        super::whole::may_be_cut(&socket2, bind_addr);
 
         // Set non-blocking for tokio
         socket2.set_nonblocking(true)?;
@@ -306,6 +309,7 @@ impl NetSocket {
             socket: Arc::new(socket),
             local_addr,
             recv_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
+            whole: Default::default(),
         })
     }
 
@@ -316,6 +320,7 @@ impl NetSocket {
             socket: Arc::new(socket),
             local_addr,
             recv_buf: BytesMut::with_capacity(MAX_DATAGRAM_SIZE),
+            whole: Default::default(),
         })
     }
 
@@ -359,7 +364,13 @@ impl NetSocket {
     /// Send a packet to a specific address
     #[inline]
     pub async fn send_to(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
-        self.socket.send_to(packet, target).await
+        let sent = self.socket.send_to(packet, target).await;
+        self.whole.or_retry(sent, &self.socket, packet, target)
+    }
+
+    /// Send a packet in one datagram that IP must not cut up, now or not at all.
+    pub(super) fn try_send_whole(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
+        self.whole.try_send(&self.socket, packet, target)
     }
 
     /// Send a packet to the connected address
@@ -380,7 +391,8 @@ impl NetSocket {
     /// [`Self::send_to`] with an owned copy on `WouldBlock`.
     #[inline]
     pub fn try_send_to(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
-        self.socket.try_send_to(packet, target)
+        let sent = self.socket.try_send_to(packet, target);
+        self.whole.or_retry(sent, &self.socket, packet, target)
     }
 
     /// Receive a packet, returning the data and source address.
@@ -722,6 +734,15 @@ impl PeerSink {
                 io::ErrorKind::Unsupported,
                 "rtc endpoint without the core's webrtc feature",
             )),
+        }
+    }
+
+    /// Send `packet` over UDP in one datagram that IP must not cut up, now or
+    /// not at all. What goes another way is cut up by that.
+    pub(super) fn try_send_whole(&self, packet: &[u8], to: PeerAddr) -> io::Result<usize> {
+        match to {
+            PeerAddr::Udp(addr) => self.udp.try_send_whole(packet, addr),
+            _ => Err(io::ErrorKind::Unsupported.into()),
         }
     }
 

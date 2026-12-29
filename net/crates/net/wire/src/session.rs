@@ -297,6 +297,8 @@ pub struct NetSession {
     /// Whether the peer makes room for windows above the default, and when
     /// that was last asked ([`Self::peer_takes_larger_windows`]).
     larger_windows: parking_lot::Mutex<(bool, Option<Instant>)>,
+    /// How large a datagram the path to the peer takes.
+    path_size: crate::path_size::PathSize,
     /// Out-of-order arrivals this session's reliable streams are
     /// holding, summed across streams.
     ///
@@ -535,6 +537,7 @@ impl NetSession {
             path: Arc::default(),
             reorder_pool: Arc::default(),
             larger_windows: Default::default(),
+            path_size: Default::default(),
             inorder_held: AtomicUsize::new(0),
             pieces: Default::default(),
             last_activity: AtomicU64::new(current_timestamp()),
@@ -3431,6 +3434,12 @@ impl NetSession {
         let since = self.answer_owed_since.load(Ordering::Acquire);
         since > self.last_inbound.load(Ordering::Acquire)
             && current_timestamp().saturating_sub(since) >= SILENT_AFTER.as_nanos() as u64
+    }
+
+    /// How large a datagram the path to the peer takes, and the search for it.
+    #[inline]
+    pub fn path_size(&self) -> &crate::path_size::PathSize {
+        &self.path_size
     }
 
     /// Has the far end sent an authenticated packet within `window`?

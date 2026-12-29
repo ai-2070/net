@@ -72,7 +72,8 @@ impl Wire {
 async fn node() -> Arc<MeshNode> {
     let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32])
         .with_heartbeat_interval(Duration::from_millis(200))
-        .with_max_datagram_bytes(MOST);
+        .with_max_datagram_bytes(MOST)
+        .with_find_datagram_size(false);
     let node = MeshNode::new(EntityKeypair::generate(), config).await;
     Arc::new(node.expect("node"))
 }

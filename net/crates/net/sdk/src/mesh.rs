@@ -272,6 +272,7 @@ pub struct MeshBuilder {
     capability_parts: Option<bool>,
     inbound_queue_bytes: Option<usize>,
     max_datagram_bytes: Option<usize>,
+    find_datagram_size: Option<bool>,
     proximity_limits: Option<(usize, usize)>,
     island_voters: Vec<u64>,
     #[cfg(feature = "nat-traversal")]
@@ -318,6 +319,7 @@ impl MeshBuilder {
             capability_parts: None,
             inbound_queue_bytes: None,
             max_datagram_bytes: None,
+            find_datagram_size: None,
             proximity_limits: None,
             island_voters: Vec::new(),
             #[cfg(feature = "nat-traversal")]
@@ -618,6 +620,16 @@ impl MeshBuilder {
         self
     }
 
+    /// Whether to find out how large a datagram the path to each peer takes, and
+    /// send none that is larger. The default is `true`. Turn it off to send
+    /// `max_datagram_bytes` to every peer, which costs less processor time for
+    /// bulk data over a network that loses nothing. See
+    /// `MeshNodeConfig::find_datagram_size`.
+    pub fn find_datagram_size(mut self, enable: bool) -> Self {
+        self.find_datagram_size = Some(enable);
+        self
+    }
+
     /// The most other nodes, and edges between them, that the node keeps track
     /// of to find routes. Raise them on a mesh of more than 10,000 nodes, or
     /// a densely connected one. See `MeshNodeConfig::proximity_max_nodes`.
@@ -794,6 +806,9 @@ impl MeshBuilder {
         }
         if let Some(bytes) = self.max_datagram_bytes {
             config = config.with_max_datagram_bytes(bytes);
+        }
+        if let Some(enable) = self.find_datagram_size {
+            config = config.with_find_datagram_size(enable);
         }
         if let Some((nodes, edges)) = self.proximity_limits {
             config = config.with_proximity_limits(nodes, edges);

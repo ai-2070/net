@@ -537,7 +537,7 @@ const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEAD
 
 /// The least [`MeshNodeConfig::max_datagram_bytes`]: with its IPv6 and UDP
 /// headers such a datagram is 1,280 bytes, which every IPv6 path takes whole.
-pub const LEAST_MAX_DATAGRAM_BYTES: usize = 1_232;
+pub const LEAST_MAX_DATAGRAM_BYTES: usize = net_wire::path_size::LEAST;
 
 /// The default [`MeshNodeConfig::max_datagram_bytes`], and the most: a full
 /// packet behind a routing header.
@@ -575,26 +575,58 @@ const TURN_CHANNEL_HEADER: usize = 4;
 pub(super) struct Packer {
     /// [`MeshNodeConfig::max_datagram_bytes`], in its range.
     datagram: usize,
+    /// [`MeshNodeConfig::find_datagram_size`].
+    find: bool,
     support: Arc<DashMap<u64, (ControlSupport, Instant)>>,
     capability_fold: Arc<super::behavior::fold::Fold<super::behavior::fold::CapabilityFold>>,
 }
 
-/// What the events of one packet from `sink` to `addr` may take. A DataChannel
-/// cuts and repairs its messages itself.
-fn room_towards(sink: &PeerSink, addr: &PeerAddr) -> usize {
+impl Packer {
+    /// The size for `addr` before anything is known of the path. Loopback cuts
+    /// nothing up. A search corrects it, if the peer is not on this host after
+    /// all.
+    fn first_size(&self, addr: &PeerAddr) -> usize {
+        match addr {
+            PeerAddr::Udp(addr) if addr.ip().to_canonical().is_loopback() => self.datagram,
+            _ => LEAST_MAX_DATAGRAM_BYTES,
+        }
+    }
+
+    /// The largest datagram for the peer of `session` at `addr`.
+    fn datagram_towards(&self, session: &NetSession, addr: &PeerAddr) -> usize {
+        if self.find {
+            let found = session.path_size().get();
+            found.unwrap_or_else(|| self.first_size(addr))
+        } else {
+            self.datagram
+        }
+    }
+}
+
+/// What the events of one packet from `sink` on `session` to `addr` may take. A
+/// DataChannel cuts and repairs its messages itself.
+fn room_towards(sink: &PeerSink, session: &NetSession, addr: &PeerAddr) -> usize {
     match sink.packer() {
         Some(packer) if !is_data_channel(addr) => {
             let relayed = matches!(addr, PeerAddr::Relayed { .. });
-            room_for_events(packer.datagram) - if relayed { TURN_CHANNEL_HEADER } else { 0 }
+            room_for_events(packer.datagram_towards(session, addr))
+                - if relayed { TURN_CHANNEL_HEADER } else { 0 }
         }
         _ => protocol::MAX_PAYLOAD_SIZE,
     }
 }
 
-/// How to pack events of up to `largest` bytes from `sink` for `node_id` at
-/// `addr`. They are cut if the peer has said that it puts them together.
-fn packing_towards(sink: &PeerSink, node_id: u64, addr: &PeerAddr, largest: usize) -> Packing {
-    let room = room_towards(sink, addr);
+/// How to pack events of up to `largest` bytes from `sink` for `node_id` on
+/// `session` at `addr`. They are cut if the peer has said that it puts them
+/// together.
+fn packing_towards(
+    sink: &PeerSink,
+    node_id: u64,
+    session: &NetSession,
+    addr: &PeerAddr,
+    largest: usize,
+) -> Packing {
+    let room = room_towards(sink, session, addr);
     let piece = room - EventFrame::LEN_SIZE;
     let cuts = largest > piece
         && !is_data_channel(addr)
@@ -1433,7 +1465,7 @@ async fn emit_control_chunks(
     packets_ctr: &AtomicU64,
     events_ctr: &AtomicU64,
 ) {
-    for range in pack_control_events(events, room_towards(sink, &route.addr)) {
+    for range in pack_control_events(events, room_towards(sink, session, &route.addr)) {
         let chunk = &events[range];
         let seq = session.next_control_tx_seq();
         let packet = builder.build_subprotocol(
@@ -4974,7 +5006,15 @@ pub struct MeshNodeConfig {
     /// datagram. A receiver needs no support for the rest. From
     /// [`LEAST_MAX_DATAGRAM_BYTES`], which fits every path, to
     /// [`DEFAULT_MAX_DATAGRAM_BYTES`], the default.
+    ///
+    /// With [`Self::find_datagram_size`] this is only the most that is tried.
     pub max_datagram_bytes: usize,
+    /// Find out how large a datagram the path to each peer takes in one piece,
+    /// and fill none that is larger. Until that is known a peer gets
+    /// [`LEAST_MAX_DATAGRAM_BYTES`], but one on this host
+    /// [`Self::max_datagram_bytes`]. Off, every peer gets the latter, which is
+    /// less work for bulk data over a network that loses nothing. Default `true`.
+    pub find_datagram_size: bool,
     /// This node's subnet. Defaults to [`SubnetId::GLOBAL`] — "no
     /// restriction." Visibility checks compare against this value on
     /// both the publish and subscribe paths.
@@ -5435,6 +5475,7 @@ impl MeshNodeConfig {
             enable_stream_ack_ranges: true,
             enable_shared_datagrams: true,
             max_datagram_bytes: DEFAULT_MAX_DATAGRAM_BYTES,
+            find_datagram_size: true,
             subnet: SubnetId::GLOBAL,
             subnet_policy: None,
             subnet_authorities: Vec::new(),
@@ -5664,6 +5705,12 @@ impl MeshNodeConfig {
     /// See [`Self::max_datagram_bytes`]. Brought into its range.
     pub fn with_max_datagram_bytes(mut self, bytes: usize) -> Self {
         self.max_datagram_bytes = bytes;
+        self
+    }
+
+    /// See [`Self::find_datagram_size`].
+    pub fn with_find_datagram_size(mut self, enable: bool) -> Self {
+        self.find_datagram_size = enable;
         self
     }
 
@@ -8919,7 +8966,7 @@ async fn run_route_withdrawal_flood(
         .collect();
     let stream_id = SUBPROTOCOL_ROUTE_WITHDRAW as u64;
     for (addr, session) in targets {
-        let most = room_towards(&sink, &addr) / (EventFrame::LEN_SIZE + events[0].len());
+        let most = room_towards(&sink, &session, &addr) / (EventFrame::LEN_SIZE + events[0].len());
         for events in events.chunks(most.min(MAX_WITHDRAWALS_PER_PACKET)) {
             let debit = outbound_subprotocol_tx_seq(
                 &session,
@@ -14636,6 +14683,98 @@ async fn send_probe_on(
     }
 }
 
+/// Ask on `session` whether the path takes a datagram of `ask.size` bytes: with
+/// a probe of that size, which IP must not cut up. A peer from before 0.52
+/// answers it too.
+async fn ask_path_size(
+    sink: &PeerSink,
+    route: &WireRoute,
+    session: &Arc<NetSession>,
+    ask: net_wire::path_size::Ask,
+) {
+    use super::handshake_payload::{encode_probe, ProbeKind, SUBPROTOCOL_SESSION_PROBE};
+    // A packet without a routing header is never as large as one with it.
+    let header = route.header.map_or(0, |_| ROUTING_HEADER_SIZE);
+    let packet = (ask.size - header).min(protocol::MAX_PACKET_SIZE);
+    let mut event = encode_probe(ProbeKind::Probe, ask.nonce).to_vec();
+    event.resize(packet - PACKET_WIRE_OVERHEAD - EventFrame::LEN_SIZE, 0);
+    let events = [Bytes::from(event)];
+    let stream_id = u64::from(SUBPROTOCOL_SESSION_PROBE);
+    let debit = outbound_subprotocol_tx_seq(session, stream_id, SUBPROTOCOL_SESSION_PROBE, &events);
+    let packet = session.thread_local_pool().get().build_subprotocol(
+        stream_id,
+        debit.seq(),
+        &events,
+        PacketFlags::NONE,
+        SUBPROTOCOL_SESSION_PROBE,
+    );
+    match sink.try_send_whole(&route.frame(&packet), route.addr) {
+        Ok(_) => debit.commit(),
+        // It is asked again.
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(error) => {
+            tracing::trace!(size = ask.size, %error, "this host sends no such datagram");
+            session.path_size().refused(ask.nonce);
+        }
+    }
+    if ask.also_small {
+        send_probe_on(sink, route, session, ProbeKind::Probe, !ask.nonce).await;
+    }
+}
+
+/// The probe that is due in the search for the largest datagram that `peer` can
+/// be sent, if it goes over UDP. `lost`: packets to it have just been lost.
+fn path_size_ask(sink: &PeerSink, peer: &PeerInfo, lost: bool) -> Option<net_wire::path_size::Ask> {
+    let packer = sink.packer().filter(|packer| packer.find)?;
+    let addr = peer.addr();
+    if !matches!(addr, PeerAddr::Udp(_)) {
+        return None;
+    }
+    let (session, now) = (&peer.session, std::time::Instant::now());
+    let search = session.path_size();
+    if search.get().is_none() {
+        // The far end of a relay may be on another host than the relay.
+        let start = if peer.is_direct() {
+            packer.first_size(&addr)
+        } else {
+            LEAST_MAX_DATAGRAM_BYTES
+        };
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).ok()?;
+        search.begin(start, packer.datagram, u64::from_le_bytes(nonce), now);
+    }
+    if lost {
+        search.doubt(now);
+    }
+    let before = search.get();
+    let ask = search.due(now, |window| session.heard_within(window));
+    if search.get() != before {
+        tracing::debug!(
+            peer = format!("{:#x}", peer.node_id),
+            ?before,
+            "the path takes no datagram of this size any more"
+        );
+    }
+    ask
+}
+
+/// Send on what is for another node. A probe that asks how much the path takes
+/// goes in one piece from here too, or it would find only the first hop.
+fn relay_onwards(sink: &PeerSink, packet: &[u8], next_hop: PeerAddr) -> std::io::Result<usize> {
+    let asks_size = packet.len() > LEAST_MAX_DATAGRAM_BYTES
+        && matches!(next_hop, PeerAddr::Udp(_))
+        && (packet.get(ROUTING_HEADER_SIZE..ROUTING_HEADER_SIZE + protocol::HEADER_SIZE))
+            .and_then(protocol::NetHeader::from_bytes)
+            .is_some_and(|inner| {
+                inner.subprotocol_id == super::handshake_payload::SUBPROTOCOL_SESSION_PROBE
+            });
+    if asks_size {
+        sink.try_send_whole(packet, next_hop)
+    } else {
+        sink.try_send(packet, next_hop)
+    }
+}
+
 /// Send one event on subprotocol `subprotocol_id` — on the stream of the
 /// same id — through `peer`'s session: the send path of
 /// every announcement fan-out (forward, replay, capability-part repair).
@@ -14674,7 +14813,7 @@ async fn send_control(
     let (session, route) = (&peer.session, &peer.route);
     let stream_id = u64::from(subprotocol_id);
     let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
-    let packing = packing_towards(sink, peer.node_id, &route.addr, largest);
+    let packing = packing_towards(sink, peer.node_id, session, &route.addr, largest);
     let packets = Packets::pack(events.into_iter(), packing);
     let pool = session.thread_local_pool();
     let mut builder = pool.get();
@@ -18368,6 +18507,7 @@ impl MeshNode {
         let packer = Arc::new(Packer {
             datagram: (config.max_datagram_bytes)
                 .clamp(LEAST_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAM_BYTES),
+            find: config.find_datagram_size,
             support: Arc::clone(&control_support_cache),
             capability_fold: Arc::clone(&capability_fold),
         });
@@ -37220,7 +37360,7 @@ impl MeshNode {
                     // wrong response at the moment this node should be
                     // dropping. Verbatim `send_to` semantics are not
                     // lost — UDP was always allowed to drop this.
-                    if let Err(e) = ctx.sink.try_send(&forwarded, next_hop) {
+                    if let Err(e) = relay_onwards(&ctx.sink, &forwarded, next_hop) {
                         tracing::debug!(
                             dest = format!("{:#x}", routing_header.dest_id),
                             reason = %e,
@@ -38999,6 +39139,25 @@ impl MeshNode {
             for payload in events {
                 let decoded = decode_probe(&payload);
                 if let Some((ProbeKind::Ack, nonce)) = decoded {
+                    let search = session.path_size();
+                    let before = search.get();
+                    let next = search.answered(nonce, std::time::Instant::now());
+                    if search.get() != before {
+                        tracing::debug!(
+                            peer = format!("{from_node:#x}"),
+                            size = search.get(),
+                            "the path takes larger datagrams"
+                        );
+                    }
+                    let peer = (ctx.peers.get(&from_node))
+                        .filter(|p| p.session.session_id() == session.session_id())
+                        .map(|p| (p.wire_route(ctx.local_node_id), Arc::clone(&p.session)));
+                    if let (Some(ask), Some((route, session))) = (next, peer) {
+                        let sink = ctx.sink.clone();
+                        tokio::spawn(async move {
+                            ask_path_size(&sink, &route, &session, ask).await;
+                        });
+                    }
                     let moved = ctx.proximity_graph.direct_rtts.reply(
                         node_id_to_graph_id(from_node),
                         session.session_id(),
@@ -41320,7 +41479,7 @@ impl MeshNode {
                         build_session_control_events(&session, &grants, emit_ack_ranges);
                     let pool = session.thread_local_pool();
                     let mut builder = pool.get();
-                    let most = grants_in(room_towards(&sink, &route.addr));
+                    let most = grants_in(room_towards(&sink, &session, &route.addr));
                     for chunk in grant_entries.chunks(most) {
                         // `Bytes` clone is a refcount bump — the chunk
                         // carries (stream_id, event) pairs so the
@@ -41522,6 +41681,7 @@ impl MeshNode {
         let addr_to_node = self.addr_to_node.clone();
         let grants = self.pending_stream_grants.clone();
         let grants_notify = self.pending_stream_grants_notify.clone();
+        let partition_filter = self.partition_filter.clone();
 
         tokio::spawn(async move {
             let mut last_full = Instant::now();
@@ -41567,6 +41727,7 @@ impl MeshNode {
                 // below (that could deadlock against a concurrent peer
                 // insert/remove on the same shard).
                 let mut work: Vec<DueResends> = Vec::new();
+                let mut asks = Vec::new();
                 for peer in peers.iter() {
                     // Asked each time: the peer may have moved to another
                     // channel, or to a route through a relay.
@@ -41580,6 +41741,12 @@ impl MeshNode {
                         },
                     );
                     let due = peer.value().session.collect_timed_out_retransmits();
+                    if let Some(ask) = path_size_ask(&sink, peer.value(), !due.is_empty()) {
+                        let route = peer.value().wire_route(local_id);
+                        if !partition_filter.contains(&route.addr) {
+                            asks.push((route, peer.value().session.clone(), ask));
+                        }
+                    }
                     if !due.is_empty() {
                         peer.value().session.note_awaiting_answer();
                         work.push((
@@ -41590,6 +41757,9 @@ impl MeshNode {
                     }
                 }
                 resend(&sink, work, &control_stats.retransmit_packets_sent).await;
+                for (route, session, ask) in asks {
+                    ask_path_size(&sink, &route, &session, ask).await;
+                }
 
                 // H-3: any stream whose reliable layer gave up
                 // retransmitting → tell the peer to fail its pending read
@@ -42843,9 +43013,20 @@ impl MeshNode {
             .peers
             .get(&node_id)
             .map_or(protocol::MAX_PAYLOAD_SIZE, |peer| {
-                room_towards(&self.sink, &peer.addr())
+                room_towards(&self.sink, &peer.session, &peer.addr())
             });
         room - EventFrame::LEN_SIZE
+    }
+
+    /// The largest UDP datagram that this node fills for `node_id` at present
+    /// ([`MeshNodeConfig::find_datagram_size`]). `None` if it has no session with
+    /// it, or one that does not go over UDP.
+    pub fn datagram_size_towards(&self, node_id: u64) -> Option<usize> {
+        let peer = self.peers.get(&node_id)?;
+        let addr = peer.addr();
+        let over_udp = matches!(addr, PeerAddr::Udp(_));
+        let packer = self.sink.packer().filter(|_| over_udp)?;
+        Some(packer.datagram_towards(&peer.session, &addr))
     }
 
     /// The primitive. The peer's own transport supplies the wire
@@ -42878,7 +43059,13 @@ impl MeshNode {
         // packet: budget for it (RENV-01).
         let events = batch.events.iter().map(|e| e.raw.clone());
         let largest = batch.events.iter().map(|e| e.raw.len()).max();
-        let packing = packing_towards(&self.sink, node_id, &peer_addr, largest.unwrap_or(0));
+        let packing = packing_towards(
+            &self.sink,
+            node_id,
+            session,
+            &peer_addr,
+            largest.unwrap_or(0),
+        );
         let packets = if route.header.is_some() {
             routed_batch_packets(events, packing)?
         } else {
@@ -42950,7 +43137,13 @@ impl MeshNode {
         let largest = batch.events.iter().map(|e| e.raw.len()).max();
         let packets = routed_batch_packets(
             batch.events.iter().map(|e| e.raw.clone()),
-            packing_towards(&self.sink, dest_node_id, &next_hop, largest.unwrap_or(0)),
+            packing_towards(
+                &self.sink,
+                dest_node_id,
+                &session,
+                &next_hop,
+                largest.unwrap_or(0),
+            ),
         )?;
         let mut ticket = admit_batch(&session, stream_id, &packets.packets)?;
         let first_seq = ticket.first_seq();
@@ -55729,7 +55922,7 @@ impl MeshNode {
         // What does not fit a packet of the size for this peer goes in several, of
         // which the admission takes the sequences and the credit together.
         let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
-        let packing = packing_towards(&self.sink, peer_node_id, &dest_addr, largest);
+        let packing = packing_towards(&self.sink, peer_node_id, &session, &dest_addr, largest);
         let packets = Packets::pack(events.iter().cloned(), packing);
         let needed = packets.bytes();
         let credit_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -61434,7 +61627,13 @@ impl MeshNode {
             }
         } else {
             let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
-            packing_towards(&self.sink, stream.peer_node_id(), &route.addr, largest)
+            packing_towards(
+                &self.sink,
+                stream.peer_node_id(),
+                &session,
+                &route.addr,
+                largest,
+            )
         };
         // Cut, an event takes a little more credit than one full packet, and a
         // window without room for that would never let it go.

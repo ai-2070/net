@@ -61,6 +61,7 @@ mod handshake_payload;
 pub mod identity;
 mod mesh;
 mod session_membership;
+mod whole;
 // nRPC glue + metrics depend on the cortex fold types (RpcServerFold,
 // RpcClientPending, etc.) and the per-channel-hash inbound dispatcher
 // hook the cortex layer wires up. They're meaningless without

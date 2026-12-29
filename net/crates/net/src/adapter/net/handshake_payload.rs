@@ -86,7 +86,8 @@ pub(super) fn encode_probe(kind: ProbeKind, nonce: u64) -> [u8; PROBE_MESSAGE_SI
 }
 
 /// Decode a probe message; `None` for an unknown kind or a short one.
-/// Bytes past the nonce are ignored, for later fields.
+/// Bytes past the nonce are ignored: a probe that asks how large a datagram the
+/// path takes is as long as that.
 pub(super) fn decode_probe(payload: &[u8]) -> Option<(ProbeKind, u64)> {
     let (&kind, rest) = payload.split_first()?;
     let kind = match kind {

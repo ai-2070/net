@@ -1723,6 +1723,7 @@ jobs:
           --test integration_nrpc_loopback
           --test integration_nrpc_mesh
           --test event_pieces
+          --test path_size
           --test cold_start_smoke
           --test integration_nrpc_protected
           --test subnet_auth_e2e

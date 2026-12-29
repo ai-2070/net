@@ -65,6 +65,7 @@ pub mod event;
 pub mod noise_resolver;
 pub mod parsed_packet;
 pub mod path;
+pub mod path_size;
 pub mod peer_addr;
 pub mod pieces;
 pub mod pool;
