@@ -60,6 +60,7 @@ again every few seconds, so that a renewed certificate reconnects it.
 | To | Do |
 |---|---|
 | Work with another organization | List it on **both** sides: `SessionMembership::Members { partners }`, or `net-mesh up --partner-org` |
+| Live on an open mesh | Nothing: `--mesh` lists the organization that certifies its hubs. `--no-hub-org` drops that entry, for a node that uses only the hubs `--partner-org` lists |
 | Connect a client no organization adopted | Show its certificate: `Mesh::present_membership` (`present_membership` in Python, `presentMembership` in TypeScript, `PresentMembership` in Go, `net_org_present_membership` in C), or `--membership` on the CLI |
 | Accept anyone who has the mesh key | `SessionMembership::Anyone`, or `net-mesh up --accept-non-members` |
 

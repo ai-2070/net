@@ -405,9 +405,17 @@ pub async fn run(
                 profile_name,
                 &format!("wrap-{}", role_name(&args.name)),
                 args.remote.bind.as_deref(),
-                accepts,
+                &args.joined_policy,
             )
             .await?;
+            let members_only = mesh.node().node_authority().is_some();
+            if args.public && members_only && !args.joined_policy.accept_non_members {
+                return Err(invalid_args(
+                    "this provider belongs to an organization and accepts its members only, so \
+                     strangers cannot reach a --public tool; add --accept-non-members, or give \
+                     it a --state-dir that no organization has adopted",
+                ));
+            }
             eprintln!("net-mesh wrap: running on the open mesh ({path} attach)");
             return Ok((mesh, Some(guard)));
         }

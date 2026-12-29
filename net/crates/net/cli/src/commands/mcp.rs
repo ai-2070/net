@@ -199,7 +199,6 @@ async fn run_serve(
     }
     if let Some(mesh) = &args.mesh {
         crate::commands::open_mesh::refuse_peer(&args.remote)?;
-        let accepts = args.joined_policy.session_membership()?;
         let (mesh, _path, guard) = crate::deadline::run_optional(
             deadline,
             crate::commands::open_mesh::attach_role(
@@ -208,7 +207,7 @@ async fn run_serve(
                 profile_name,
                 "mcp",
                 args.remote.bind.as_deref(),
-                accepts,
+                &args.joined_policy,
             ),
         )
         .await?;

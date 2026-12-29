@@ -898,6 +898,7 @@ fn adopt_and_install_org(
     let adopted = adopt_org_membership(state_root, cert, node.entity_id(), audience.as_ref())?;
     net_sdk::org::install_org_authority_node(node, &state_root.join(AUTHORITY_SUBDIR))
         .map_err(|e| format!("installing the org authority: {e}"))?;
+    super::open_mesh::note_public_org(state_root, node);
     Ok(adopted)
 }
 
@@ -1566,6 +1567,11 @@ pub struct UpArgs {
     /// device that joins is not a member yet.
     #[arg(long)]
     pub accept_non_members: bool,
+
+    /// On an open mesh, do not accept the organization that certifies its
+    /// hubs. This node then needs a hub that `--partner-org` lists.
+    #[arg(long, requires = "mesh", conflicts_with_all = ["accept_non_members", "private"])]
+    pub no_hub_org: bool,
 }
 
 impl UpArgs {
@@ -3693,7 +3699,7 @@ pub async fn run_up(
         None => None,
     };
     let session_membership = match &open_join {
-        Some(join) => super::open_mesh::membership(join, session_membership),
+        Some(join) => super::open_mesh::membership(join, session_membership, !args.no_hub_org),
         None => session_membership,
     };
     // Enrollment is provisioned (fixed port, issuer, ledger lock) before any bind.
@@ -3857,6 +3863,7 @@ pub async fn run_up(
     } else {
         (None, None)
     };
+    super::open_mesh::note_public_org(&state, mesh.node());
     mesh.start()
         .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
     // Any node may be asked, by a holder of the authority, what it observes.

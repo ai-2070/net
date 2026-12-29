@@ -3,7 +3,7 @@
 ## Status
 
 **In progress** (planned 2026-12-18). No target release assigned. Branch
-`LZL0/public-net`. Slices 2 to 4, 9 and 12 are built, and slice 1 in part: it found holes that
+`LZL0/public-net`. Slices 2 to 4, 9, 10 and 12 are built, and slice 1 in part: it found holes that
 stay open and block deployment ("What a stranger can do"). No other slice is built. Of the ten decisions in "The design",
 the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
 accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
@@ -435,10 +435,15 @@ limits.
 **Slice 10: organizations on the public mesh.** Joining an open mesh from an
 adopted node lists the descriptor's hub organization as a partner, keeps the
 `--partner-org` entries it was given, and never turns on `--accept-non-members`.
-It says once, at join, that the node's organization will be public, and names the
-private mesh as the alternative. Needs slice 4.
+It says at every start that the node's organization is public, and names the
+private mesh as the alternative. `--no-hub-org` drops the descriptor's entry. Needs
+slice 4.
 *Proof:* `tests/public_hub.rs` stays green, and a CLI test with
 one hub, two members and a stranger.
+*Built*, with that test in `cli/tests/open_mesh.rs`; opening the policy turns it red.
+Each `wrap` and `mcp serve` has an identity of its own, so each has to be adopted.
+`wrap --public` is refused on an adopted node that accepts only members, since no
+stranger could reach the tool.
 
 **Slice 11: anyone can run a hub.** The descriptor becomes first contact only.
 Hubs announce themselves; a joiner finds them, prefers the nearest and keeps

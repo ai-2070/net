@@ -88,13 +88,24 @@ impl Fx {
 
     /// A hub on loopback, and `<descriptor>#<root key>` of its mesh `street`.
     fn hub(&self) -> (Node, String) {
+        self.hub_of(None)
+    }
+
+    /// The same, certified by `org`. Such a hub is told to accept strangers.
+    fn hub_of(&self, org: Option<&Org>) -> (Node, String) {
         let root = self.root("root.toml");
         let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = port.local_addr().unwrap().to_string();
         drop(port);
         let (state, file) = (self.arg("hub"), self.arg("street.mesh"));
         let contact = self.hub_contact("hub", &addr);
-        let made = self.json(&[
+        let (mut certified, mut open) = (Vec::new(), None);
+        if let Some(org) = org {
+            org.adopt(self, "hub", contact.split_once('@').unwrap().0);
+            certified = vec!["--hub-org", &org.id];
+            open = Some("--accept-non-members");
+        }
+        let sign = [
             "mesh",
             "descriptor",
             "sign",
@@ -106,17 +117,13 @@ impl Fx {
             &contact,
             "--out",
             &file,
-        ]);
+        ];
+        let made = self.json(&[&sign[..], &certified].concat());
         let mesh = format!("{file}#{}", made["root"].as_str().unwrap());
-        let hub = self.node(&[
-            "up",
-            "--mesh",
-            &mesh,
-            "--state-dir",
-            &state,
-            "--bind",
-            &addr,
-        ]);
+        let mut up = vec!["up", "--mesh", &mesh, "--state-dir", &state];
+        up.extend(["--bind", &addr]);
+        up.extend(open);
+        let hub = self.node(&up);
         // It has nobody to attach to, and that is not a failure.
         assert_eq!(
             hub.ready["open_mesh"]["detail"],
@@ -144,6 +151,49 @@ impl Fx {
         let state = self.arg(state);
         let out = self.json(&["mesh", "hub-contact", "--addr", addr, "--state-dir", &state]);
         out["hub"].as_str().unwrap().to_string()
+    }
+}
+
+/// An organization, whose root key and shared audience are in `home`.
+struct Org {
+    home: Fx,
+    id: String,
+}
+
+impl Org {
+    fn new() -> Self {
+        let home = Fx::new();
+        let (key, audience) = (home.arg("org.toml"), home.arg("audience"));
+        let made = home.json(&["org", "keygen", "--out", &key]);
+        home.json(&[
+            "org",
+            "audience-keygen",
+            "--org-key",
+            &key,
+            "--out",
+            &audience,
+        ]);
+        let id = made["org_id_hex"].as_str().unwrap().to_string();
+        Self { home, id }
+    }
+
+    /// Make the node of `state`, which is `entity`, a member.
+    fn adopt(&self, fx: &Fx, state: &str, entity: &str) {
+        let (key, audience) = (self.home.arg("org.toml"), self.home.arg("audience"));
+        let cert = self.home.arg(&format!("{entity}.json"));
+        let issue = ["org", "issue-cert", "--org-key", &key, "--member", entity];
+        self.home.json(&[&issue[..], &["--out", &cert]].concat());
+        let authority = fx.path(state).join("authority").display().to_string();
+        let adopt = ["node", "adopt", "--cert", &cert, "--entity", entity];
+        let into = ["--authority-dir", &authority, "--audience", &audience];
+        fx.json(&[&adopt[..], &into].concat());
+    }
+
+    /// Join `mesh` in `state` and make that node a member. Its origin.
+    fn member(&self, fx: &Fx, state: &str, mesh: &str) -> String {
+        let joined = fx.json(&["join", mesh, "--state-dir", &fx.arg(state)]);
+        self.adopt(fx, state, joined["device"].as_str().unwrap());
+        joined["origin_hash"].as_str().unwrap().to_string()
     }
 }
 
@@ -336,49 +386,7 @@ async fn one_command_joins_and_a_provider_and_a_consumer_run_beside_it() {
     let provider_id = u64::from_str_radix(provider_node.trim_start_matches("0x"), 16).unwrap();
 
     // The consumer finds it through the hub and calls it.
-    let cap_id = format!("{provider_id}/echo_journey_echo");
-    let mut serve = b.command();
-    serve
-        .args([
-            "--timeout",
-            "30s",
-            "mcp",
-            "serve",
-            "--mesh",
-            &mesh,
-            "--state-dir",
-            &b_state,
-        ])
-        .arg("--pin-store")
-        .arg(b.path("pins.json"));
-    let mut caller = piped(serve).spawn().unwrap();
-    let mut mcp = client::Client::new(caller.stdin.take().unwrap(), caller.stdout.take().unwrap());
-    mcp.initialize().await;
-    let mut last = String::new();
-    let found = tokio::time::timeout(Duration::from_secs(45), async {
-        loop {
-            let query = json!({"query": "journey_echo"});
-            let found = mcp.tool("net_search_capabilities", query).await;
-            last = client::text(&found).to_string();
-            let rows: Value = serde_json::from_str(&last).unwrap_or_default();
-            let rows = rows["capabilities"].as_array().cloned().unwrap_or_default();
-            let of_provider = |r: &Value| {
-                let id = r["cap_id"].as_str()?;
-                id.starts_with(&format!("{provider_id}/"))
-                    .then(|| id.to_string())
-            };
-            if let Some(id) = rows.iter().find_map(of_provider) {
-                return id;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    });
-    let found = found.await;
-    let cap_id = found.unwrap_or_else(|_| panic!("{cap_id} is not found; last search: {last}"));
-    let pins = b.arg("pins.json");
-    b.json(&["mcp", "pin", "approve", &cap_id, "--pin-store", &pins]);
-    let call = json!({"cap_id": cap_id, "arguments": {"message": "hello"}});
-    let result = mcp.tool("net_invoke_capability", call).await;
+    let result = use_echo(&b, "caller", &mesh, provider_id).await;
     assert_eq!(result["isError"], false, "{result}");
     assert_eq!(std::fs::read_to_string(&audit).unwrap().lines().count(), 1);
 
@@ -697,6 +705,43 @@ impl Echo {
     }
 }
 
+/// Run `mcp serve` in `state`, find the echo tool of `provider` with it, and
+/// call that.
+#[cfg(unix)]
+async fn use_echo(fx: &Fx, state: &str, mesh: &str, provider: u64) -> Value {
+    let pins = fx.arg("pins.json");
+    let mut serve = fx.command();
+    serve
+        .args(["--timeout", "30s", "mcp", "serve", "--mesh", mesh])
+        .args(["--state-dir", &fx.arg(state), "--pin-store", &pins]);
+    let mut serve = tokio::process::Command::from(serve);
+    serve.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut caller = serve.kill_on_drop(true).spawn().unwrap();
+    let mut mcp = client::Client::new(caller.stdin.take().unwrap(), caller.stdout.take().unwrap());
+    mcp.initialize().await;
+    let mut last = String::new();
+    let found = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let query = json!({"query": "journey_echo"});
+            let found = mcp.tool("net_search_capabilities", query).await;
+            last = client::text(&found).to_string();
+            let rows: Value = serde_json::from_str(&last).unwrap_or_default();
+            let rows = rows["capabilities"].as_array().cloned().unwrap_or_default();
+            let ids = rows.iter().filter_map(|r| r["cap_id"].as_str());
+            let mut ours = ids.filter(|id| id.starts_with(&format!("{provider}/")));
+            if let Some(id) = ours.next() {
+                return id.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let found = found.await;
+    let id = found.unwrap_or_else(|_| panic!("{provider} is not found; last search: {last}"));
+    fx.json(&["mcp", "pin", "approve", &id, "--pin-store", &pins]);
+    let call = json!({"cap_id": id, "arguments": {"message": "hello"}});
+    mcp.tool("net_invoke_capability", call).await
+}
+
 /// Somebody who knows of the mesh only what its descriptor says.
 #[cfg(unix)]
 async fn stranger(mesh: &str, keys: net::adapter::net::EntityKeypair) -> net_sdk::mesh::Mesh {
@@ -850,4 +895,82 @@ fn a_tool_that_may_hold_credentials_is_not_made_public() {
     // Whom to let in is one question with one answer.
     let both = public(&[&sure[..], &["--allow", "0x1"]].concat(), &["server"]);
     assert!(both.contains("cannot be used with"), "{both}");
+}
+
+/// Two members of an organization work together through a hub that takes
+/// anybody. A stranger on that hub gets no session with either.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_organization_works_on_an_open_mesh_and_strangers_stay_out() {
+    use net::adapter::net::EntityKeypair;
+
+    let (street, project, acme) = (Fx::new(), Org::new(), Org::new());
+    let (_hub, mesh) = street.hub_of(Some(&project));
+    let (a, b) = (Fx::new(), Fx::new());
+    acme.member(&a, "tools", &mesh);
+    let colleague = acme.member(&b, "caller", &mesh);
+    let state = a.arg("tools");
+    let member = ["--state-dir", &state, "--allow", &colleague];
+    let provider = Echo::start(&a, &mesh, &member).await;
+
+    let result = use_echo(&b, "caller", &mesh, provider.id).await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(provider.calls(), 1);
+
+    // The control: the stranger reaches a provider that is nobody's member.
+    let c = Fx::new();
+    let public = ["--public", "--no-credentials", "--force"];
+    let open = Echo::start(&c, &mesh, &public).await;
+    let someone = stranger(&mesh, EntityKeypair::generate()).await;
+    reach(&someone, open.id).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !someone
+        .find_nodes(&Default::default())
+        .contains(&provider.id)
+    {
+        assert!(std::time::Instant::now() < deadline, "it is not hidden");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let wait = Duration::from_secs(5);
+    let refused = someone.ensure_session(provider.id, wait).await.unwrap_err();
+    let why = "no organization membership was shown";
+    assert!(refused.to_string().contains(why), "{refused}");
+    let _ = someone.shutdown().await;
+
+    // Strangers could not get at a tool of a member, so it is not called public.
+    let head = ["wrap", "x", "--mesh", &mesh, "--state-dir"];
+    let state = b.arg("caller");
+    let why = b.refused(&[&head[..], &[&state], &public, &["--", "server"]].concat());
+    assert!(why.contains("--accept-non-members"), "{why}");
+}
+
+/// The project's hubs are a default. An organization can go without them, and
+/// is told what strangers see of it.
+#[test]
+fn a_member_chooses_whose_hubs_it_uses() {
+    let (street, project, acme) = (Fx::new(), Org::new(), Org::new());
+    let (_hub, mesh) = street.hub_of(Some(&project));
+    let a = Fx::new();
+    acme.member(&a, "node", &mesh);
+    let state = a.arg("node");
+    let wrap = |more: &[&str]| {
+        let head = ["--timeout", "20s", "wrap", "x", "--mesh", &mesh];
+        let server = ["--state-dir", &state, "--", "/no/such/server"];
+        a.refused(&[&head[..], more, &server].concat())
+    };
+    // With a hub it gets as far as the server, which does not exist.
+    let listed = wrap(&[]);
+    assert!(listed.contains("spawn"), "{listed}");
+    let told = format!("belongs to organization {}", acme.id);
+    assert!(listed.contains(&told), "{listed}");
+    assert!(listed.contains("--private"), "{listed}");
+    let without = wrap(&["--no-hub-org"]);
+    assert!(without.contains("no hub of `street` answered"), "{without}");
+    let direct = wrap(&["--no-hub-org", "--partner-org", &project.id]);
+    assert!(direct.contains("spawn"), "{direct}");
+
+    // A node that belongs to nobody is told nothing.
+    let joined = Fx::new().run(&["join", &mesh]);
+    assert!(joined.status.success(), "{}", stderr(&joined));
+    assert!(!stderr(&joined).contains("organization"));
 }

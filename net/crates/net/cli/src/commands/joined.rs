@@ -63,6 +63,11 @@ pub struct JoinedPolicyArgs {
     /// an organization.
     #[arg(long, requires = "membership_state")]
     pub accept_non_members: bool,
+
+    /// On an open mesh, do not accept the organization that certifies its
+    /// hubs. This node then needs a hub that `--partner-org` lists.
+    #[arg(long, requires = "mesh", conflicts_with = "accept_non_members")]
+    pub no_hub_org: bool,
 }
 
 impl JoinedPolicyArgs {
@@ -199,6 +204,7 @@ pub(crate) fn install_membership(mesh: &net_sdk::Mesh, state_root: &Path) -> Res
             )) => {}
             Err(e) => return Err(generic(format!("org authority: {e}"))),
         }
+        super::open_mesh::note_public_org(state_root, mesh.node());
     }
     Ok(())
 }

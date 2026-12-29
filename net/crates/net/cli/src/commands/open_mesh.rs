@@ -453,16 +453,36 @@ fn in_state(state: &Path, e: OpenMeshError) -> CliError {
     }
 }
 
-/// The sessions a member accepts: `asked`, and the organization that certifies
-/// the hubs. A node without an organization accepts anyone.
-pub(crate) fn membership(join: &OpenMeshJoin, asked: SessionMembership) -> SessionMembership {
+/// The sessions a member accepts: `asked`, and with `hub_org` the organization
+/// that certifies the hubs. A node without an organization accepts anyone.
+pub(crate) fn membership(
+    join: &OpenMeshJoin,
+    asked: SessionMembership,
+    hub_org: bool,
+) -> SessionMembership {
     match asked {
         SessionMembership::Members { mut partners } => {
-            let hubs = join.descriptor().hub_org();
+            let hubs = join.descriptor().hub_org().filter(|_| hub_org);
             partners.extend(hubs.filter(|org| !partners.contains(org)));
             SessionMembership::Members { partners }
         }
         SessionMembership::Anyone => SessionMembership::Anyone,
+    }
+}
+
+/// Say that strangers can see which organization `node` belongs to, if its
+/// state is that of an open mesh. Its announcement carries that, and private
+/// discovery among the members depends on it.
+pub(crate) fn note_public_org(state: &Path, node: &net::adapter::net::MeshNode) {
+    let Some(authority) = node.node_authority() else {
+        return;
+    };
+    if state.join(OPEN_SUBDIR).exists() {
+        eprintln!(
+            "note: anyone on this open mesh can see that this node belongs to organization {}. \
+             To keep that to yourselves, use a private mesh: `net-mesh up --mesh <name> --private`",
+            hex::encode(authority.owner_org().0)
+        );
     }
 }
 
@@ -490,8 +510,9 @@ pub(crate) async fn attach_role(
     profile: &str,
     role: &str,
     bind: Option<&str>,
-    accepts: SessionMembership,
+    policy: &super::joined::JoinedPolicyArgs,
 ) -> Result<(net_sdk::Mesh, String, super::joined::JoinedGuard), CliError> {
+    let accepts = policy.session_membership()?;
     let selected = select(&MeshRef::parse(mesh)?, explicit, profile, Some(role)).await?;
     let join = tokio::task::spawn_blocking(move || {
         let identity = super::lifecycle::member_identity(&selected.state)?;
@@ -506,7 +527,7 @@ pub(crate) async fn attach_role(
     };
     let failed =
         |e: net_sdk::error::SdkError| connection_failure(format!("mesh start on {bind}: {e}"));
-    let accepts = membership(&join, accepts);
+    let accepts = membership(&join, accepts, !policy.no_hub_org);
     let builder = join.mesh_builder(bind).map_err(failed)?;
     let mesh = builder.session_membership(accepts);
     let mesh = mesh.build().await.map_err(failed)?;

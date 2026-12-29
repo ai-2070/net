@@ -596,6 +596,21 @@ Everybody on an open mesh can see what a node announces and the address it conne
 
 A node keeps trying the hubs in the descriptor's order when it loses one. To run a hub, list it in the descriptor (`hub-contact`, below), then run `up --mesh` there with the same `--state-dir` and a fixed `--bind`.
 
+#### With an organization
+
+A node of an organization accepts its own members, and on an open mesh the organization that certifies the hubs, which the descriptor names. Strangers on the same hub get no session with it. Adopt the node after `join`, which prints its `device`:
+
+```
+net-mesh join <DESCRIPTOR>#<ROOT_HEX> --state-dir <DIR>
+net-mesh node adopt --cert <CERT> --entity <DEVICE> --authority-dir <DIR>/authority --audience <AUDIENCE>
+net-mesh up --mesh <MESH> --state-dir <DIR>
+```
+
+- `--partner-org <ORG>` adds an organization, such as one that runs a hub of its own. `--no-hub-org` drops the one that certifies the mesh's hubs; the node then needs a hub that `--partner-org` lists. `up`, `wrap` and `mcp serve` take both, each time they start.
+- Anyone on the mesh can see which organization the node belongs to. It says so when it starts. Use a private mesh if that must not be known.
+- A provider with an organization is out of reach for strangers, so `wrap --public` is refused there unless `--accept-non-members` is given too.
+- A hub that belongs to an organization needs `--accept-non-members`, or it turns strangers away.
+
 ### A private mesh beside it
 
 ```
