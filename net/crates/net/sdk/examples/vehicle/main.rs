@@ -103,6 +103,13 @@ async fn run() -> Result<(), Error> {
     let given = |name: &str| std::env::args().any(|arg| arg == name);
     let cable = given("--cables").then_some(cable);
     let domains = given("--domains") || cable.is_some();
+    if domains {
+        println!(
+            "  the domains meet only at {}, a plain relay: Net's senders cannot cross a gateway \
+             with subnet credentials yet",
+            topology.gateway()
+        );
+    }
     if let Some(name) = option("--fault") {
         drop(topology);
         let settings = fleet::Settings {

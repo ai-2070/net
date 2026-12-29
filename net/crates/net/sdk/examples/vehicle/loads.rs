@@ -15,7 +15,7 @@ use bytes::Bytes;
 
 use net::adapter::net::{Reliability, StreamConfig, MAX_EVENT_SIZE};
 
-use super::car::{every, noise, Car, DEADLINE};
+use super::car::{every, noise, Car};
 use super::runs::{Profile, Times};
 use super::topology::{Error, Kind};
 
@@ -30,6 +30,8 @@ const CAMERAS: u64 = 0x10_0000;
 const UPDATE: u64 = 0x20_0000;
 /// How much of an update is handed to Net at once.
 const UPDATE_CHUNK: usize = 8;
+/// A sender that waits this long will wait for ever.
+const STUCK: Duration = Duration::from_secs(20);
 /// What a gigabit link carries, less headers.
 const LINK_BYTES_PER_SECOND: usize = 117_000_000;
 
@@ -76,6 +78,8 @@ pub struct Driven {
     /// Those of which Net did not take every part.
     pub pictures_refused: u64,
     pub update_bytes: u64,
+    /// The longest that one of its senders waited to send [`UPDATE_CHUNK`].
+    pub update_waited: Duration,
 }
 
 impl fmt::Display for Driven {
@@ -103,7 +107,11 @@ impl fmt::Display for Driven {
         }
         if self.update_bytes > 0 {
             let rate = self.update_bytes as f64 / 1e6 / seconds;
-            write!(f, "\n    update: {rate:.0} MB/s in all")?;
+            let waited = self.update_waited;
+            write!(
+                f,
+                "\n    update: {rate:.0} MB/s in all, waited {waited:.0?} at most"
+            )?;
         }
         Ok(())
     }
@@ -165,6 +173,7 @@ pub async fn drive(
         pictures_whole: 0,
         pictures_refused: 0,
         update_bytes: load.update_bytes.load(Ordering::Relaxed),
+        update_waited: Duration::ZERO,
     };
     for reader in readers {
         let (period_ms, times, late, failed) = reader.await??;
@@ -191,7 +200,9 @@ pub async fn drive(
     driven.pictures_sent = count(&load.pictures_sent);
     driven.pictures_whole = count(&load.pictures_whole);
     driven.pictures_refused = count(&load.pictures_refused);
+    let waited = load.update_waited.clone();
     load.end().await?;
+    driven.update_waited = Duration::from_micros(count(&waited));
     Ok(driven)
 }
 
@@ -234,6 +245,8 @@ struct Load {
     pictures_whole: Arc<AtomicU64>,
     pictures_refused: Arc<AtomicU64>,
     update_bytes: Arc<AtomicU64>,
+    /// In microseconds.
+    update_waited: Arc<AtomicU64>,
     senders: Vec<tokio::task::JoinHandle<Result<(), Error>>>,
     /// Receivers, which end when dropped.
     receivers: Vec<net_sdk::mesh::StreamDataSubscription>,
@@ -333,6 +346,7 @@ impl Load {
         stop: &Arc<AtomicBool>,
     ) -> Result<(), Error> {
         let bytes = self.update_bytes.clone();
+        let waited = self.update_waited.clone();
         let to = car.node(to);
         let to = &to.mesh;
         let receiver = to.on_stream_data(stream, move |event| {
@@ -354,10 +368,13 @@ impl Load {
                     due.tick().await;
                 }
                 // A send that waits for the receiver outlives `stop`.
-                let sent = tokio::time::timeout(DEADLINE, mesh.send_blocking(&open, &chunk));
+                let begun = Instant::now();
+                let sent = tokio::time::timeout(STUCK, mesh.send_blocking(&open, &chunk));
                 sent.await.map_err(|_| "the update got stuck")??;
+                let took = begun.elapsed().as_micros() as u64;
+                waited.fetch_max(took, Ordering::Relaxed);
             }
-            mesh.close_stream_gracefully(&open, DEADLINE).await?;
+            mesh.close_stream_gracefully(&open, STUCK).await?;
             Ok(())
         }));
         Ok(())

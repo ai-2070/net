@@ -127,6 +127,7 @@ impl Network {
             batch("tc", Some(&space), &queues)?;
         }
         batch("ip", Some(&switch), &switched)?;
+        forward_only(&switch)?;
         batch("tc", Some(&switch), &switch_queues)?;
         // The kernel takes up to a second to let a new port take part.
         let ports: usize = self.places.values().map(|(_, own)| own.len()).sum();
@@ -205,6 +206,21 @@ impl Drop for Network {
 
 fn ip(domain: u8, n: usize) -> String {
     format!("10.0.{domain}.{n}")
+}
+
+/// A bridge of Linux can hand what it forwards to the firewall, which puts the
+/// pieces of a large datagram together first and drops them when it has no more
+/// room. Docker turns that on for every namespace. A switch does no such thing.
+fn forward_only(switch: &str) -> Result<(), Error> {
+    const OFF: &str = "cd /proc/sys/net/bridge 2>/dev/null || exit 0
+        mount -o remount,rw /proc/sys
+        for call in iptables ip6tables arptables; do echo 0 > bridge-nf-call-$call || exit 1; done";
+    let run = ["netns", "exec", switch, "sh", "-c", OFF];
+    let done = Command::new("ip").args(run).output()?;
+    match done.status.success() {
+        true => Ok(()),
+        false => Err(format!("the switch: {}", String::from_utf8_lossy(&done.stderr)).into()),
+    }
 }
 
 /// `ip` or `tc`, in a namespace, for all these lines at once.
