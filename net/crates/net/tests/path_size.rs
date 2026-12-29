@@ -142,10 +142,11 @@ async fn finds(node: &MeshNode, peer: u64, size: usize, within: Duration) {
     }
 }
 
+/// Send much more than the window of a stream, so that most of it has to arrive.
 async fn send_all(from: &MeshNode, to: u64, stream_id: u64) {
     let config = StreamConfig::new().with_reliability(Reliability::Reliable);
     let stream = from.open_stream(to, stream_id, config).expect("stream");
-    let events: Vec<_> = (0..200).map(|_| Bytes::from(vec![7u8; 500])).collect();
+    let events: Vec<_> = (0..2_000).map(|_| Bytes::from(vec![7u8; 500])).collect();
     from.send_blocking(&stream, &events).await.expect("sent");
 }
 
@@ -234,4 +235,117 @@ async fn it_can_be_turned_off() {
     );
     send_all(&a, b.node_id(), STREAM).await;
     assert!(wire.largest.load(Ordering::SeqCst) > 4_000);
+}
+
+/// The same over real links, with what the kernel makes of them.
+///
+/// Needs Linux, `ip`, and the right to make networks (`CAP_NET_ADMIN` and
+/// `CAP_SYS_ADMIN`), so it only runs when asked to:
+/// `cargo test --test path_size -- --ignored`.
+#[cfg(target_os = "linux")]
+mod links {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::process::Command;
+
+    fn ip(args: &str) {
+        let done = Command::new("ip").args(args.split(' ')).status();
+        assert!(done.expect("ip").success(), "ip {args}");
+    }
+
+    /// Networks `near` and `far`, joined by `relay`, which has a link to each.
+    /// They are gone when this is.
+    struct Links;
+
+    impl Links {
+        fn new() -> Self {
+            for name in ["near", "relay", "far"] {
+                ip(&format!("netns add {name}"));
+                ip(&format!("-n {name} link set lo up"));
+            }
+            for (name, net) in [("near", 1), ("far", 2)] {
+                ip(&format!("link add {name} type veth peer name to{name}"));
+                ip(&format!("link set {name} netns {name}"));
+                ip(&format!("link set to{name} netns relay"));
+                ip(&format!("-n {name} addr add 10.9.{net}.2/24 dev {name}"));
+                ip(&format!("-n relay addr add 10.9.{net}.1/24 dev to{name}"));
+                ip(&format!("-n {name} link set {name} up"));
+                ip(&format!("-n relay link set to{name} up"));
+            }
+            Self
+        }
+
+        fn mtu(&self, name: &str, mtu: u32) {
+            ip(&format!("-n {name} link set {name} mtu {mtu}"));
+            ip(&format!("-n relay link set to{name} mtu {mtu}"));
+        }
+    }
+
+    impl Drop for Links {
+        fn drop(&mut self) {
+            for name in ["near", "relay", "far"] {
+                let _ = Command::new("ip").args(["netns", "del", name]).status();
+            }
+        }
+    }
+
+    /// A node with its socket in the network `name`.
+    fn node_in(name: &str, addr: &str) -> Arc<MeshNode> {
+        extern "C" {
+            fn setns(fd: std::ffi::c_int, kind: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let runtime = tokio::runtime::Handle::current();
+        let (path, addr) = (format!("/run/netns/{name}"), addr.parse().unwrap());
+        // A thread stays in the network that it has entered, so it gets one of
+        // its own.
+        std::thread::spawn(move || {
+            let network = std::fs::File::open(path).expect("network");
+            // SAFETY: the file is open for the whole call, and only this thread,
+            // which ends right after, changes networks.
+            assert_eq!(unsafe { setns(network.as_raw_fd(), 0) }, 0);
+            let config = MeshNodeConfig::new(addr, [0x42; 32])
+                .with_heartbeat_interval(Duration::from_millis(200));
+            runtime.block_on(node(config))
+        })
+        .join()
+        .expect("node")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Linux and the right to make networks"]
+    async fn sizes_are_found_over_real_links_and_across_a_relay() {
+        let links = Links::new();
+        links.mtu("near", 9_000);
+        links.mtu("far", 1_500);
+        let near = node_in("near", "10.9.1.2:9000");
+        let relay = node_in("relay", "0.0.0.0:9000");
+        let far = node_in("far", "10.9.2.2:9000");
+        let relay_seen_by_near = "10.9.1.1:9000".parse().unwrap();
+        connect(&relay, &far, "10.9.2.2:9000".parse().unwrap()).await;
+        connect(&near, &relay, relay_seen_by_near).await;
+        for node in [&near, &relay, &far] {
+            node.start();
+        }
+        near.connect_via(relay_seen_by_near, far.public_key(), far.node_id())
+            .await
+            .expect("connect through the relay");
+
+        let within = Duration::from_secs(10);
+        let most = DEFAULT_MAX_DATAGRAM_BYTES;
+        finds(&near, relay.node_id(), most, within).await;
+        finds(&relay, far.node_id(), 1_472, within).await;
+        // The near end's own link takes more, and nobody tells it.
+        finds(&near, far.node_id(), 1_472, within).await;
+        finds(&far, near.node_id(), 1_472, within).await;
+        send_all(&near, far.node_id(), STREAM).await;
+
+        // Both links shrink while they are in use.
+        links.mtu("near", 1_420);
+        links.mtu("far", 1_300);
+        let within = Duration::from_secs(25);
+        finds(&near, relay.node_id(), 1_392, within).await;
+        finds(&relay, far.node_id(), 1_232, within).await;
+        finds(&near, far.node_id(), 1_232, within).await;
+        send_all(&near, far.node_id(), STREAM + 1).await;
+    }
 }
