@@ -174,8 +174,8 @@ an authority lets the clocks of members be. It covers discovery as it covers
 admission: a member goes on seeing a provider's services for that long after
 their signed expiry, and answers a request for a part that is that old or that
 early (never less than 60 s). An announcement lives 300 s and is renewed at half
-of that, so a member whose clock is more than 150 s ahead of its providers and
-whose authority allows for less loses sight of them now and then.
+of that, so a member loses sight of its providers now and then once its clock is
+ahead of theirs by more than 150 s and the tolerance together.
 
 ## Revocation floors, and why they persist
 

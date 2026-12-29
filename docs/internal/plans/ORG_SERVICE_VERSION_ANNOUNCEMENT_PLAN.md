@@ -2,8 +2,8 @@
 
 ## Status
 
-**Draft for review** (2026-12-28, revision 1). No target release. Nothing here is
-built. The code references are to `15e8b01be` on `LZL0/car-subsytems`, and to the
+**Not planned** (decided 2026-12-29). Drafted 2026-12-28, revision 1. Nothing here is
+built. The code references are to `57761b720` on `LZL0/car-subsytems`, and to the
 v0.51.0 release where it says so.
 
 ## The gap

@@ -1,9 +1,10 @@
 # Vehicle testbed: scenarios and calls under load
 
-Measured for slices 3 and 4 of
+Measured for slices 3 to 5 of
 [`VEHICLE_TESTBED_PLAN.md`](../plans/VEHICLE_TESTBED_PLAN.md) on 2026-12-28. The
-scenarios and loads on macOS are from `03c18b576`, the faults from `d65b8106b`, and
-everything on Linux from `15e8b01be`.
+scenarios and loads on macOS are from `03c18b576`, the faults from `882805bee`, and
+everything under "On Linux" from `57761b720`. "A network for each domain" is of
+2026-12-29, from `d5f561f41`, `48f32fbda` and the commits between them.
 
 **Machine:** MacBook Pro 16", M1 Max, macOS 13.5. All nodes run in one process and
 talk over loopback UDP. The build is `release` without LTO and with 16 codegen
@@ -197,8 +198,8 @@ Linux systems start with. Three runs per car, all as declared:
 | And a flood, 2.1 to 2.3 GB/s | 0.6 / 12 / 33 to 43 ms | 0.6 / 12 / 21 to 53 ms |
 
 - **The flood's tail is Net's own.** The bare ping beside it has a p99 of 0.6 to 1.0 ms.
-  Before a sender noticed its queue on a short path (`beb7f3d8b`) and the last packet of
-  a burst stopped waiting for a timeout (`0174aa06f`), this p99 was 48 to 66 ms.
+  Before a sender noticed its queue on a short path (`bbc3d4898`) and the last packet of
+  a burst stopped waiting for a timeout (`8796bb6ab`), this p99 was 48 to 66 ms.
 - **In the other rows most of the tail is the machine's.** The ping alone has a p99 of 1.1
   to 3.4 ms there.
 - **A flood starves the cameras.** They send without asking for a repair, and beside the
@@ -207,3 +208,98 @@ Linux systems start with. Three runs per car, all as declared:
 - **A start loses 3 to 16 % of its packets**, and Net repairs that. If the lost packet is
   part of a handshake, a node connects about 180 ms later. That is why a few restarts of
   the W214 take 200 ms and not 30.
+
+## A network for each domain
+
+The same Linux. Every node has a network namespace and one cable to the switch of its
+domain, and only the gateway has one to each. *Clean* cables have no limits. *Rough* ones
+carry 100 Mbit/s (the gateway's 1 Gbit/s) and lose one frame in 200. From
+`net/crates/net`:
+
+```bash
+sdk/examples/vehicle/linux.sh --car g90 --cables
+sdk/examples/vehicle/linux.sh --car g90 --cables --mbit 100 --loss 0.5 --scenario all
+sdk/examples/vehicle/linux.sh --car g90 --cables --mbit 100 --loss 0.5 --cpu 25 --fault all
+```
+
+One run each. The matrix has 0 wrong answers in all four, and all scenarios end as
+declared.
+
+| | G90 clean | G90 rough | W214 clean | W214 rough |
+|---|---|---|---|---|
+| Public call, median and p99 | 91, 158 us | 93 us, 1.5 ms | 105, 180 us | 114 us, 9.0 ms |
+| Grant and subnet | 166, 250 us | 173 us, 6.1 ms | 201, 295 us | 217 us, 9.1 ms |
+| The same through the gateway | 198, 309 us | 210 us, 9.5 ms | 200, 297 us | 217 us, 9.6 ms |
+| Whole car, 100 at once | 56,600 calls/s | 48,800 calls/s | 48,900 calls/s | 44,700 calls/s |
+| Calls that failed | 0 | 0 | 0 | 0 |
+
+A lost packet costs a call 10 to 25 ms, and does not make it fail.
+
+| Control reads on clean cables, median / p99 | G90 | W214 |
+|---|---|---|
+| Nothing beside them | 0.7 / 2.2 ms | 0.5 / 3.2 ms |
+| Six cameras | 0.7 / 4.6 ms | 0.5 / 2.6 ms |
+| And an update, 117 MB/s | 0.6 / 2.1 ms | 0.5 / 2.2 ms |
+| And a flood, 0.6 GB/s | 0.5 / 10.7 ms | 7.4 / 11.2 ms |
+
+### Restarts
+
+One node starts again 30 times. Median, nine in ten, and worst, from its start until
+everything is found both ways:
+
+| | G90 | W214 |
+|---|---|---|
+| Clean | 45, 51, 52 ms | 47, 52, 56 ms |
+| One frame in 200 lost, before `7b34e1c42` | 291, 749, 972 ms | 295, 473, 673 ms |
+| The same, now | 107, 309, 623 ms | 133, 219, 565 ms |
+| Rough and a quarter of a core per node, 120 starts | 0.33, 0.59, 0.71 s | 0.36, 0.73, 2 s |
+
+The last row has the median of four runs' medians, and the worst of the rest.
+
+### Faults
+
+All eleven on both cars, clean, and rough with a quarter of a core per node. One of the
+four runs reported a wrong clock as breaking the car: the unit worked and had not found
+everything within 4 s. That led to `48f32fbda`.
+
+| | Clean | Rough, a quarter of a core |
+|---|---|---|
+| Next unit holds the brakes | 83 to 105 ms | 83 to 100 ms |
+| Nobody asks: declared mode | 93 to 105 ms | 92 to 93 ms |
+| The gateway dies: its callers know | 59 to 60 ms | 62 to 63 ms |
+| And get through again after it starts | 40 to 53 ms | 0.4 to 0.7 s |
+| A cable is cut: first call fails | 8 ms | 5 to 8 ms |
+| And gets through again | 5 to 6 ms | 4 to 5 ms |
+| Heartbeat of 100 ms: death known, no false alarm | 283 to 314 ms | 308 to 331 ms |
+
+With a heartbeat of 50 ms a busy node is declared dead, also on clean cables.
+
+### A clock 250 s off, and lost packets
+
+A node of an organization that allows for 300 s starts again and again, with its clock
+250 s ahead and 250 s behind in turn, on rough cables with a quarter of a core:
+
+| | Found everything | Slowest |
+|---|---|---|
+| Before `48f32fbda`, W214 | 15 of 22 | the others not within 20 s |
+| Now, both cars | 160 of 160 | 0.6 s |
+
+On clean cables all 40 of 40 did before as well.
+
+### An update over cables that lose packets
+
+The G90's update, 117 MB/s from the telematics unit through the gateway to every node,
+for 5 s. "Fragments" is what the kernel does with datagrams that lost one:
+
+| Packets of the update | Frames lost | Fragments | Update | Longest wait of a sender |
+|---|---|---|---|---|
+| 8 KB | none | default: 30 s, 4 MiB | 117 MB/s | 4 ms |
+| 8 KB | 0.1 % or 0.5 % | default | **its streams fail** | |
+| 8 KB | 0.5 % | 1 s, 4 MiB | 92 MB/s | 1 s |
+| 8 KB | 0.5 % | 1 s, 64 MiB | 117 MB/s | 49 ms |
+| 1.3 KB | 0.5 % | default | 117 MB/s | 27 ms |
+| 1.3 KB | 2 % | default | 117 MB/s | 52 ms |
+
+When the streams fail, the gateway holds 364 broken datagrams in 4,194,912 bytes, the most
+it may. The rows with 1.3 KB are from a testbed that hands Net one event of 1,300 bytes at
+a time; that change is not committed.

@@ -2,10 +2,14 @@
 
 ## Status
 
-**In progress** (2026-12-28, revision 7). No target release. Slices 1 to 3 are
-reviewed. Slice 4 is built and waits for review; see "What slice 4 found".
+**In progress** (2026-12-29, revision 8). Slices 1 to 4 are reviewed. Slice 5 is built
+and waits for review; see "What slice 5 found". What it fixes in Net goes out with
+0.52.
 
-Revision 7, same day: slice 4's results. A process for each node, nine faults, real
+Revision 8, 2026-12-29: slice 5's results. Every domain has a network of its own, and
+cables that lose packets.
+
+Revision 7, 2026-12-28: slice 4's results. A process for each node, nine faults, real
 0.50 and 0.51 nodes, and the first runs on Linux.
 
 Revision 6, same day: slice 3's results. All seven scenarios run on both cars.
@@ -303,10 +307,11 @@ assumed too.
 - **Performance is improved throughout, not at the end.** Each slice leaves a
   benchmark behind. A change is kept when that benchmark shows a gain larger than
   the spread between repeated runs.
-- **Known candidates:** route-hop envelopes made by senders (slice 5), the contract
-  version of protected services
-  ([`ORG_SERVICE_VERSION_ANNOUNCEMENT_PLAN.md`](ORG_SERVICE_VERSION_ANNOUNCEMENT_PLAN.md)),
-  and dropping the old announcement format (see "What slice 4 found").
+- **Known candidates:** packets that fit the path
+  ([`PATH_SIZED_PACKETS_PLAN.md`](PATH_SIZED_PACKETS_PLAN.md)), route-hop envelopes made
+  by senders (see "What slice 5 found"), and dropping the old announcement format (see
+  "What slice 4 found"). Announcing the contract version of protected services was
+  looked at and is not planned.
 
 ### What slice 1 found
 
@@ -468,16 +473,16 @@ macOS and on Linux. The numbers are in
 **Fixed in Net.** Most of these showed only on Linux, whose socket buffers are 20 times
 smaller than those of macOS, so a start loses packets there:
 
-- **A lost announcement stayed lost**, for up to 150 s (`a3dcab675`). About one start
+- **A lost announcement stayed lost**, for up to 150 s (`807715fdd`). About one start
   in ten left a node without some service. Now 90 starts of 90 find everything.
-- **Asking for a service too early locked the caller out for 30 s** (`608aea4b8`). It
+- **Asking for a service too early locked the caller out for 30 s** (`4fd0bcb19`). It
   hit callers of a node that restarts: 2 of about 120 restarts of the W214's
   cockpit. Now none of 100.
-- **A clock 20 ms ahead had every protected call refused** (`1e5094def`), with the default
+- **A clock 20 ms ahead had every protected call refused** (`c4f3fa80a`), with the default
   settings. Clocks may now be up to 15 s apart. A tolerance set at adoption still adds
   to that, up to 5 minutes.
-- **A node attaches to its subnet again by itself** (`1af01a3ee`, `02c86105a`).
-- **A flood filled the queue ahead of small calls** (`beb7f3d8b`, `0174aa06f`). On Linux
+- **A node attaches to its subnet again by itself** (`1af01a3ee`, `98cb1127a`).
+- **A flood filled the queue ahead of small calls** (`bbc3d4898`, `8796bb6ab`). On Linux
   the p99 of a control read beside it went from 48 to 66 ms down to 12 ms.
 
 **A dead clock battery still stops a node.** At 56 years behind, its own certificate is
@@ -490,10 +495,52 @@ lost, and are repaired. Removing the old format is planned already, as slice 10 
 [`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`](CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md),
 for the next breaking release. The testbed is a reason not to put it off.
 
-**Open: a lost handshake packet delays a restart by about 180 ms.** It is the next thing
-to look at for a faster start on Linux.
+A lost handshake packet delayed a restart by about 180 ms. Slice 5 brought that down to
+about 50 ms.
 
 **Not covered:** the idle load of a parked car.
+
+### What slice 5 found
+
+Each node has a network namespace of its own and one cable to the switch of its domain.
+Only the gateway has one to each. `sdk/examples/vehicle/linux.sh` runs it in Docker. The
+call matrix, the seven scenarios and the eleven faults end as declared on both cars, on
+clean cables and on ones of 100 Mbit/s that lose one packet in 200 (the faults also
+with a quarter of a processor core for each node). The numbers are in
+[`VEHICLE_TESTBED_SCENARIOS.md`](../performance/VEHICLE_TESTBED_SCENARIOS.md#a-network-for-each-domain).
+
+**Fixed in Net.** Until this slice every node had a direct path to every other, so nothing
+had tested a peer that is only reachable through a relay:
+
+- **Announcements, streams and heartbeats did not all reach a peer behind a relay**
+  (`8c4290476`, `a3c914df0`, `9a8e2d02e`). Repairs and stream packets were dropped by the
+  relay, and an idle peer behind it was declared dead.
+- **The gateway lost 6 % of its packets beside cameras and an update** (`f738ed6a3`). A
+  node with the right to do so now has the receive buffer it asks for. The p99 of
+  a control read went from 12.2 to 2.4 ms, and all pictures arrive.
+- **One lost packet while joining cost up to seconds** (`7b34e1c42`). A restart with one
+  packet in 200 lost takes 107 ms in the median where it took 291.
+- **Discovery did not allow for the clocks that admission allows for** (`48f32fbda`). With
+  a clock 250 s off and a tolerance of 300 s, one lost packet hid a service for good:
+  7 of 22 restarts never found everything. Now 160 of 160 do.
+
+**Open: a cable that loses packets stops large transfers on Linux.** A full packet of Net
+is 8 KB, which is six fragments on Ethernet. Linux keeps the rest of a broken one for
+30 s in 4 MiB, and once some 360 are in there it drops every larger datagram to that
+host. In the testbed that takes less than a second at a loss of 0.5 %. The update's streams
+then fail, and small calls go on. With packets that fit the cable the same update runs at
+its full 117 MB/s with 2 % lost. A setting of the kernel helps
+([`TRANSFER.md`](../../../net/crates/net/docs/cli/TRANSFER.md)); the fix is
+[`PATH_SIZED_PACKETS_PLAN.md`](PATH_SIZED_PACKETS_PLAN.md), and it is not built.
+
+**Not done: a gateway with subnet credentials.** The gateway here is a plain relay, and
+the testbed says so when it runs. A credentialed one forwards only route-hop envelopes,
+which no sender makes and no endpoint takes, handshakes included. So a node behind the
+gateway can reach any node beyond it, and what stops it is the provider's own check of
+the caller's subnet. Subnet boundaries hold for calls, not for packets.
+
+**Not covered:** delays below 2 ms, because the kernel of Docker Desktop has no timer for
+them, and the idle load of a parked car.
 
 ### Alternatives considered
 
@@ -586,8 +633,8 @@ to look at for a faster start on Linux.
   containers, and slice 4 says it was skipped.
 - **Measuring changes the timing.** The tape is written off the call path, and one
   run without it shows what it costs.
-- **Slice 5 cannot use a credentialed gateway yet** (see "The gap"). Until senders can
-  make route-hop envelopes it uses a plain relay, and says so in its output.
+- **Slice 5 does not use a credentialed gateway** (see "What slice 5 found"). Until
+  senders can make route-hop envelopes it uses a plain relay, and says so in its output.
 
 ## Not in scope
 

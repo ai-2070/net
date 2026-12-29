@@ -399,6 +399,11 @@ event-bus guide uses it as its main example (†). `MeshNode` does not use it.
   fragments loses every large packet. The 1% figures in
   `docs/internal/plans/STREAM_WINDOW_AND_CONGESTION_PLAN.md` appear to come from
   dropping whole datagrams (†), so a real link would do worse.
+- **Worse on Linux** (measured 2026-12-29 in the vehicle testbed): a receiver holds
+  at most 4 MiB of incomplete datagrams, each for 30 s. About 360 lost ones fill
+  it, and then every datagram over the MTU to that host is dropped. At a loss of
+  0.1 % and 117 MB/s, reliable streams fail.
+- **Plan:** [`PATH_SIZED_PACKETS_PLAN.md`](../plans/PATH_SIZED_PACKETS_PLAN.md).
 - **Partly known:** `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md` states the
   dependency (†), and capability parts already use 1,232 bytes.
 - **Fix:** a packet size that depends on the path. It means more packets per

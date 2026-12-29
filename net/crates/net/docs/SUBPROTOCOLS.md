@@ -132,8 +132,8 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 >     for the owner stream, sealed under the owner audience key with
 >     associated data `net.cap.org-repair.v1 ‖ asker ‖ issued_at`, and signed
 >     by the asker.
->   - It is accepted only from the asker's own session, within ±60 s, from a
->     member whose certificate is valid and at or above its floor. Anything
+>   - It is accepted only from the asker's own session, within ±60 s or the
+>     authority's `verification_skew_secs` if that is more, from a member whose certificate is valid and at or above its floor. Anything
 >     else gets no answer.
 > - **Cleartext `Want` / `NotHeld`** never name a scope but 0. A cleartext
 >   `Want` for another scope is answered with nothing at all.
