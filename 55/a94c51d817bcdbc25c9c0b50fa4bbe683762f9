@@ -1,0 +1,31 @@
+.claude/skills/net-event-bus/examples/openmesh.py
+  s_778d92749f7a73::t_ffe12c28508735 51-53
+.claude/skills/net-event-bus/bindings/c.md
+  s_778d92749f7a73::t_58a5bac2ce13de 22,133
+net/crates/net/src/adapter/net/dataforts/blob/transfer_rpc.rs
+  s_778d92749f7a73::t_f61687a503eef3 507,577
+net/crates/net/tests/c_abi/SURFACE.md
+  s_778d92749f7a73::t_58a5bac2ce13de 20,164,200,207,228,632,636-637,640-642,645
+.claude/skills/net-event-bus/bindings/go.md
+  s_778d92749f7a73::t_58a5bac2ce13de 97
+.claude/skills/net-event-bus/org.md
+  s_778d92749f7a73::t_58a5bac2ce13de 518
+net/crates/net/tests/c_abi/breaks.toml
+  s_778d92749f7a73::t_58a5bac2ce13de 46-58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "55a94c51d817bcdbc25c9c0b50fa4bbe683762f9",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
