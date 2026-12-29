@@ -597,6 +597,8 @@ type MeshNode struct {
 	// in progress — before that call (code review 2026-10-11).
 	ctorMu       sync.RWMutex
 	shuttingDown bool
+	// openMesh keeps a node of JoinOpenMesh on its mesh; nil for any other.
+	openMesh *openMeshLink
 }
 
 // withHandleForChild runs fn with the live handle for a constructor that
@@ -657,6 +659,7 @@ func (m *MeshNode) free() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.handle != nil {
+		m.openMesh.free()
 		C.net_mesh_free(m.handle)
 		m.handle = nil
 		runtime.SetFinalizer(m, nil)
@@ -692,6 +695,7 @@ func (m *MeshNode) Shutdown() error {
 	if m.handle == nil {
 		return nil // a concurrent Shutdown freed it
 	}
+	m.openMesh.free()
 	C.net_mesh_free(m.handle)
 	m.handle = nil
 	runtime.SetFinalizer(m, nil)

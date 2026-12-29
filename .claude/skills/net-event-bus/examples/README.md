@@ -4,8 +4,8 @@ Each file in this directory is a **minimal, runnable** example. Use these as the
 
 The two install-check routes (`hello.*`, `observe.*`) use the **memory
 transport** — no network, no peers needed — and run in a single process. The
-other routes here do not: `a2a_paid.*` stands up live mesh nodes, and so does
-`net_org_streaming.c`. See below.
+other routes here do not: `openmesh.*` and `a2a_paid.*` stand up live mesh
+nodes, and so does `net_org_streaming.c`. See below.
 
 **Memory transport does not deliver events, and that is by design.** It selects
 the Noop adapter, which counts batches and discards them — `adapter/noop.rs`
@@ -21,7 +21,7 @@ without needing a broker or a second host. To actually receive events you need
 an adapter that retains them: Redis, JetStream, or the mesh transport between
 two nodes. See `mesh.md`.
 
-Four routes. The first two are in all five bindings; `a2a_paid.*` is in the two
+The routes covered here: `hello.*`, `observe.*` and `openmesh.*` are in all five bindings; `a2a_paid.*` is in the two
 that have the paid surface; `net_org_streaming.c` is C-only, because C is the
 one binding without its own org test suite.
 
@@ -48,6 +48,16 @@ where they differ most:
 | `observe.py` | `events_evicted` is where the default mode's loss shows |
 | `observe.go` | Go-cased fields; `BatchesDispatched`, whose misspelled predecessor `BatchesDispathed` is a deprecated alias |
 | `observe.c` | `net_stats_ex`, `events_evicted` from the JSON of `net_stats`, and why `net.h` cannot be combined with `net.go.h` |
+
+**`openmesh.*` — join an open mesh · find a stranger's service · call it.** In
+all five bindings. Two programs join with one call each (`Mesh::join_open`,
+`MeshNode.joinOpen`, `NetMesh.join_open`, `JoinOpenMesh`,
+`net_org_join_open_mesh`) and nothing but the mesh's public descriptor, which
+`NET_OPEN_MESH` names. For a mesh of your own on this machine, run
+`cargo run -p net-mesh-sdk --example open_mesh_hub` from a checkout and give the
+example the line it prints. `ensure_session` is the step people miss: after
+joining, a program is attached to a hub and to nobody else. Whoever is on an
+open mesh can call what you serve.
 
 **`a2a_paid.*` — prepare · unpaid submit refused · purchase · submit.** Not an
 install check, and the one example here that is not memory-transport: it

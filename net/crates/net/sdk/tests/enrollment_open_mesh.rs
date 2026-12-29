@@ -13,6 +13,7 @@ use net_sdk::enrollment::descriptor::{
     DescriptorError, DescriptorSpec, HubContact, MeshDescriptor,
 };
 use net_sdk::enrollment::invite::EnrollmentEndpoint;
+use net_sdk::enrollment::local::{LocalMeshError, OpenJoin};
 use net_sdk::enrollment::open_mesh::{OpenMeshError, OpenMeshJoin};
 use net_sdk::identity::Identity;
 use net_sdk::{Mesh, MeshBuilder};
@@ -106,6 +107,82 @@ async fn two_strangers_join_by_descriptor_and_reach_each_other() {
     heard.await.expect("a hears of b through the hub");
     let path = a.node().ensure_session(b.node_id(), WAIT).await.unwrap();
     assert_eq!(path, SessionPath::Relayed);
+}
+
+/// `<descriptor text>#<root key>` of a mesh with `hubs`, valid today.
+fn published(root: &Identity, hubs: Vec<HubContact>) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let spec = DescriptorSpec {
+        name: "street".into(),
+        psk: Psk::new(KEY),
+        hubs,
+        hub_org: None,
+        serial: 1,
+        not_after: now.as_secs() + 3_600,
+    };
+    let text = MeshDescriptor::sign(root, spec).unwrap().encode();
+    let key: String = root
+        .entity_id()
+        .as_bytes()
+        .map(|b| format!("{b:02x}"))
+        .concat();
+    format!("{text}#{key}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_call_puts_a_program_on_the_mesh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (hub_id, hub) = hub().await;
+    let at = contact(&hub_id, *hub.public_key(), &hub.local_addr().to_string());
+    let root = Identity::generate();
+    let street = published(&root, vec![at]);
+    let program = |app: &str| OpenJoin {
+        state_dir: Some(tmp.path().join(app)),
+        ..OpenJoin::new(&street, app)
+    };
+    let a = Mesh::join_open(program("a")).await.unwrap();
+    let b = Mesh::join_open(program("b")).await.unwrap();
+    assert_eq!(a.link.descriptor().name(), "street");
+    assert_eq!(a.link.state().hub.unwrap().node_id, hub.node_id());
+    let heard = tokio::time::timeout(Duration::from_secs(20), async {
+        let b = b.mesh.node_id();
+        while a.mesh.node().peer_announced_noise_pubkey(b).is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    heard.await.expect("a hears of b through the hub");
+    let path = a.mesh.node().ensure_session(b.mesh.node_id(), WAIT).await;
+    assert_eq!(path.unwrap(), SessionPath::Relayed);
+
+    // One identity, one running program; the next run gets it back.
+    let twice = Mesh::join_open(program("a")).await.err();
+    assert!(matches!(twice, Some(LocalMeshError::Busy(_))), "{twice:?}");
+    let was = a.mesh.node_id();
+    a.mesh.shutdown().await.unwrap();
+    drop(a.link);
+    let again = Mesh::join_open(program("a")).await.unwrap();
+    assert_eq!(again.mesh.node_id(), was);
+
+    // A dead hub is an error, and leaves the identity free to try again.
+    let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let nobody = contact(&hub_id, [3; 32], &gone.local_addr().unwrap().to_string());
+    let alone = OpenJoin {
+        state_dir: Some(tmp.path().join("c")),
+        wait: Duration::from_secs(1),
+        ..OpenJoin::new(&published(&root, vec![nobody]), "c")
+    };
+    for _ in 0..2 {
+        let why = Mesh::join_open(alone.clone()).await.err().unwrap();
+        assert!(matches!(why, LocalMeshError::Connect(_)), "{why}");
+        assert!(why.to_string().contains("no hub of `street`"), "{why}");
+    }
+
+    // An address is not fetched, and the reader is told what to do instead.
+    let far = OpenJoin::new(&format!("https://example.net/m#{}", "ab".repeat(32)), "d");
+    let why = Mesh::join_open(far).await.err().unwrap().to_string();
+    assert!(why.contains("give the text"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

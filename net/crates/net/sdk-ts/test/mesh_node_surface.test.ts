@@ -32,6 +32,9 @@ import { MeshNode } from '../src/index';
 // name → the arguments to pass. Sentinel objects, so identity is checked.
 const S = (tag: string) => ({ sentinel: tag });
 const ROWS: [string, unknown[]][] = [
+  ['openMeshStatus', []],
+  ['ensureSession', [S('node'), S('timeout')]],
+  ['proveIdentityTo', [S('peer')]],
   ['natType', []],
   ['reflexAddr', []],
   ['peerNatType', [S('peer')]],

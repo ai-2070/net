@@ -97,6 +97,12 @@ pub mod descriptor;
 // A node's durable membership of an open mesh.
 pub mod open_mesh;
 
+/// The state directory of a node on this machine, shared with the CLI.
+pub mod node_state;
+
+/// The meshes of this machine, and a program's place on an open one.
+pub mod local;
+
 // Attach to the contact or hubs a join names: direct first, then the relay.
 pub mod attach;
 

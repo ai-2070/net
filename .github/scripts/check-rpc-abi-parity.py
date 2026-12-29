@@ -68,6 +68,8 @@ class Surface(NamedTuple):
     #: is renamed shows up here as a failure until someone records the
     #: new correspondence, which is where a reader can find it.
     aliases: dict[str, str] = {}
+    #: More files of `impl`'s crate with functions of the same header.
+    more_impl: tuple[Path, ...] = ()
 
 
 SURFACES = (
@@ -96,6 +98,7 @@ SURFACES = (
         name="org",
         header=Path("net/crates/net/include/net_org.h"),
         impl=Path("net/crates/net/bindings/go/org-ffi/src/lib.rs"),
+        more_impl=(Path("net/crates/net/bindings/go/org-ffi/src/open_mesh.rs"),),
         prefix="net_org_",
         abi_const="NET_ORG_ABI_VERSION",
         aliases={
@@ -107,6 +110,10 @@ SURFACES = (
             # name `Arc<MeshNode>`.
             "net_compute_mesh_arc_t": "void",
             "Arc<MeshNode>": "void",
+            "net_meshnode_s": "mesh_node",
+            "MeshNodeHandle": "mesh_node",
+            "net_org_open_mesh_t": "open_mesh",
+            "NetOrgOpenMesh": "open_mesh",
         },
     ),
     Surface(
@@ -234,7 +241,7 @@ def shape(text: str, aliases: dict[str, str] | None = None) -> str:
     conventions; what has to agree is pointer-versus-value and
     argument position, and those survive the rename.
     """
-    t = " ".join(text.split())
+    t = " ".join(text.split()).replace("struct ", "")
     if not t or t in {"void", "()"}:
         return "void"
     # `Option<SomeFnPtr>` is ABI-identical to a nullable function
@@ -309,7 +316,7 @@ def header_surface(sf: Surface) -> tuple[str | None, dict[str, tuple[str, list[s
 
 
 def impl_surface(sf: Surface) -> tuple[str | None, dict[str, tuple[str, list[str]]]]:
-    raw = sf.impl.read_text(encoding="utf-8")
+    raw = "\n".join(p.read_text(encoding="utf-8") for p in (sf.impl, *sf.more_impl))
     abi = r_abi_re(sf.abi_const).search(raw) if sf.abi_const else None
     src = LINE_COMMENT.sub("", raw)
     fns: dict[str, tuple[str, list[str]]] = {}
@@ -531,7 +538,7 @@ def main() -> int:
 
     failed = False
     for sf in SURFACES:
-        missing = [p for p in (sf.header, sf.impl) if not p.is_file()]
+        missing = [p for p in (sf.header, sf.impl, *sf.more_impl) if not p.is_file()]
         if missing:
             print(f"FAIL  {sf.name}: missing {', '.join(str(p) for p in missing)}")
             failed = True

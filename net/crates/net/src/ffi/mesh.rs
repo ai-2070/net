@@ -663,6 +663,19 @@ pub struct MeshNodeHandle {
     guard: HandleGuard,
 }
 
+impl MeshNodeHandle {
+    /// A handle, to be freed with [`net_mesh_free`], for a node that another
+    /// crate of this library built. `channel_configs` is the registry that is
+    /// installed on it.
+    pub fn into_raw(node: Arc<MeshNode>, channel_configs: Arc<ChannelConfigRegistry>) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            inner: ManuallyDrop::new(node),
+            channel_configs: ManuallyDrop::new(channel_configs),
+            guard: HandleGuard::new(),
+        }))
+    }
+}
+
 /// Create a new mesh node. `config_json` is:
 ///
 /// ```json
@@ -934,13 +947,9 @@ pub unsafe extern "C" fn net_mesh_new(
             // verified inline against the channel's `token_roots` and
             // retained as chains. Matches the PyO3 / NAPI behaviour.
             node.set_token_cache(Arc::new(TokenCache::new()));
-            let handle = Box::new(MeshNodeHandle {
-                inner: ManuallyDrop::new(Arc::new(node)),
-                channel_configs: ManuallyDrop::new(channel_configs),
-                guard: HandleGuard::new(),
-            });
+            let handle = MeshNodeHandle::into_raw(Arc::new(node), channel_configs);
             unsafe {
-                *out_handle = Box::into_raw(handle);
+                *out_handle = handle;
             }
             0
         }

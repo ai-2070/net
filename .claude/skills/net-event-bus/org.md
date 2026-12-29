@@ -509,7 +509,7 @@ The byte rows take `OrgStreamingHandler` / `OrgClientStreamingHandler` / `OrgDup
 
 ### C (`net_org.h`, `libnet`)
 
-Its own header next to `net_rpc.h`, with an **independently versioned ABI** at `NET_ORG_ABI_VERSION 0x0004`:
+Its own header next to `net_rpc.h`, with an **independently versioned ABI** at `NET_ORG_ABI_VERSION 0x0005`:
 
 ```c
 if (net_org_check_abi_version(NET_ORG_ABI_VERSION) != NET_ORG_OK) abort();

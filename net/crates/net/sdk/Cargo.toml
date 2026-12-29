@@ -479,6 +479,10 @@ full = ["local", "nat-traversal", "redis", "jetstream", "meshos", "deck", "tool"
 
 # nRPC quickstart — requires net + cortex.
 [[example]]
+name = "open_mesh_hub"
+required-features = ["net"]
+
+[[example]]
 name = "nrpc_echo"
 required-features = ["net", "cortex"]
 

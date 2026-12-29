@@ -2253,6 +2253,12 @@ impl Mesh {
         self.node.clone()
     }
 
+    /// The channel registry that the node of [`Self::node_arc`] uses, for the
+    /// same bindings.
+    pub fn channel_configs_arc(&self) -> Arc<ChannelConfigRegistry> {
+        self.channel_configs.clone()
+    }
+
     /// Construct a `Mesh` that shares an existing `MeshNode` with
     /// another owner. Used by FFI bindings that already hold an
     /// `Arc<MeshNode>` (e.g. NAPI's `NetMesh`) and need a `Mesh`

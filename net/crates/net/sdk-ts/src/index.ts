@@ -51,6 +51,7 @@ export {
   ChannelAuthError,
   announceRefusalKind,
 } from './mesh';
+export type { JoinOpenOptions, OpenMeshStatus } from '@net-mesh/core';
 export type {
   MeshNodeConfig,
   ProtectedCallLimits,

@@ -126,6 +126,26 @@ PY
   ok "$label"
 }
 
+# The open-mesh example joins a mesh that has to exist: one hub on loopback, from
+# the SDK's own example. It stops when its standard input closes, so when this
+# script ends; the descriptor it prints is what the example is given.
+if printf '%s\n' "$SPEC" | cut -f2 | grep -qx open-mesh; then
+  mkfifo "$TMP/hub.stop"
+  ( cd "$ROOT/net/crates/net" &&
+    exec cargo run -q -p net-mesh-sdk --features net,cortex,fixtures \
+      --example open_mesh_hub ) <"$TMP/hub.stop" >"$TMP/hub.out" 2>"$TMP/hub.err" &
+  hub=$!
+  exec 9>"$TMP/hub.stop"
+  # The first run compiles it.
+  while [ ! -s "$TMP/hub.out" ] && kill -0 "$hub" 2>/dev/null; do sleep 1; done
+  NET_OPEN_MESH=$(head -1 "$TMP/hub.out")
+  export NET_OPEN_MESH
+  if [ -z "$NET_OPEN_MESH" ]; then
+    note "the hub of the open-mesh example did not start"
+    sed 's/^/      /' "$TMP/hub.err" | tail -20
+  fi
+fi
+
 case "$LANG_ARG" in
   rust)
     # One scratch crate holding every example, so the SDK compiles once.

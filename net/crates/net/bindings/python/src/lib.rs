@@ -1598,6 +1598,9 @@ mod mesh_bindings {
         /// is where the credentials to mint one live.
         #[cfg(all(feature = "a2a", feature = "org"))]
         a2a_org_caller: Arc<parking_lot::Mutex<Option<Arc<net_sdk::org::OrgClient>>>>,
+        /// What keeps a `join_open` node on its mesh, until `shutdown`.
+        #[cfg(feature = "delegation")]
+        open_mesh: parking_lot::Mutex<Option<net_sdk::enrollment::local::OpenMeshLink>>,
     }
 
     /// Build the core `MatchCriteria` from flat Python kwargs (so callers
@@ -2076,7 +2079,87 @@ mod mesh_bindings {
                 recv_cursor: Arc::new(std::sync::atomic::AtomicU16::new(0)),
                 #[cfg(all(feature = "a2a", feature = "org"))]
                 a2a_org_caller: Arc::new(parking_lot::Mutex::new(None)),
+                #[cfg(feature = "delegation")]
+                open_mesh: parking_lot::Mutex::new(None),
             })
+        }
+
+        /// Put this program on an open mesh: find or make its identity
+        /// there, start its node and attach it to a hub. The node it returns
+        /// is started.
+        ///
+        /// The mesh key is public, so anyone may be on the other end:
+        /// whatever the node serves, strangers can call.
+        ///
+        /// Args:
+        ///     mesh: The name of a mesh joined on this machine (by the CLI
+        ///         too), or "<descriptor file or text>#<root key>"
+        ///     app: Names this program on the mesh; its identity is kept
+        ///         under this name and used the next time
+        ///     profile: The CLI's --profile (default: "default")
+        ///     state_dir: Where to keep the identity instead
+        ///     bind_addr: Local bind address (default: any free port)
+        ///     wait_ms: How long the hubs have to answer (default: 20000)
+        #[cfg(feature = "delegation")]
+        #[staticmethod]
+        #[pyo3(signature = (mesh, app, *, profile=None, state_dir=None, bind_addr=None, wait_ms=None))]
+        fn join_open(
+            py: Python<'_>,
+            mesh: &str,
+            app: &str,
+            profile: Option<String>,
+            state_dir: Option<std::path::PathBuf>,
+            bind_addr: Option<&str>,
+            wait_ms: Option<u64>,
+        ) -> PyResult<Self> {
+            use net_sdk::enrollment::local::{LocalMeshError, OpenJoin};
+            let mut join = OpenJoin::new(mesh, app);
+            join.profile = profile.unwrap_or(join.profile);
+            join.state_dir = state_dir;
+            join.bind = bind_addr
+                .map(str::parse)
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("bind_addr: {e}")))?;
+            join.wait = wait_ms.map_or(join.wait, std::time::Duration::from_millis);
+            let runtime =
+                Arc::new(GuardedRuntime::new(Runtime::new().map_err(|e| {
+                    PyRuntimeError::new_err(format!("runtime: {}", e))
+                })?));
+            let joined = py
+                .detach(|| runtime.block_on(net_sdk::Mesh::join_open(join)))
+                .map_err(|e| match e {
+                    LocalMeshError::Refused(_) => PyValueError::new_err(e.to_string()),
+                    e => PyRuntimeError::new_err(e.to_string()),
+                })?;
+            Ok(Self {
+                node: parking_lot::RwLock::new(Some(joined.mesh.node_arc())),
+                shutdown_gate: parking_lot::Mutex::new(()),
+                runtime,
+                #[cfg(feature = "org")]
+                subnet_exports: Default::default(),
+                channel_configs: joined.mesh.channel_configs_arc(),
+                recv_cursor: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+                #[cfg(all(feature = "a2a", feature = "org"))]
+                a2a_org_caller: Arc::new(parking_lot::Mutex::new(None)),
+                open_mesh: parking_lot::Mutex::new(Some(joined.link)),
+            })
+        }
+
+        /// How a `join_open` node stands on its mesh: a dict with the
+        /// `mesh`'s name, the node id of the `hub` it is attached to (None
+        /// while there is none) and the last `error`. None for any other
+        /// node.
+        #[cfg(feature = "delegation")]
+        fn open_mesh_status<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+            let link = self.open_mesh.lock();
+            let Some(link) = link.as_ref() else {
+                return Ok(None);
+            };
+            let (status, state) = (PyDict::new(py), link.state());
+            status.set_item("mesh", link.descriptor().name())?;
+            status.set_item("hub", state.hub.map(|hub| hub.node_id))?;
+            status.set_item("error", state.error)?;
+            Ok(Some(status))
         }
 
         /// Install (or clear with ``None``) the organization identity
@@ -3195,6 +3278,26 @@ mod mesh_bindings {
                 .map_err(super::capabilities::announce_error)
         }
 
+        /// Make sure there is a session with `node_id` before talking to
+        /// it: a node learned of through a hub is reachable even though none
+        /// was ever opened. Tries it directly, then through the hub, within
+        /// `timeout_ms` (default: 10000). Returns "existing", "direct" or
+        /// "relayed". The node has to have announced its Noise key, as every
+        /// node on an open mesh does.
+        #[pyo3(signature = (node_id, timeout_ms=10_000))]
+        fn ensure_session(
+            &self,
+            py: Python<'_>,
+            node_id: u64,
+            timeout_ms: u64,
+        ) -> PyResult<&'static str> {
+            let node = self.get_node()?;
+            let budget = std::time::Duration::from_millis(timeout_ms);
+            py.detach(|| self.runtime.block_on(node.ensure_session(node_id, budget)))
+                .map(|path| path.as_str())
+                .map_err(|e| PyRuntimeError::new_err(format!("ensure session: {e}")))
+        }
+
         /// Prove to `peer_node_id`, on the current session, that this
         /// node holds its identity's key. A provider that lets in only
         /// the callers it lists needs it before a direct call; the
@@ -4016,6 +4119,14 @@ mod mesh_bindings {
                 // Stop the services this node owns (a dropped handle no
                 // longer stops one), releasing their node references.
                 crate::keepalive::release_all(&node);
+                // It must not attach again while the node stops; its identity
+                // is free for another process once the node has.
+                #[cfg(feature = "delegation")]
+                let open_mesh = self.open_mesh.lock().take();
+                #[cfg(feature = "delegation")]
+                if let Some(link) = &open_mesh {
+                    link.pause();
+                }
                 self.runtime.block_on(node.shutdown())
             })
             .map_err(|e| PyRuntimeError::new_err(format!("shutdown: {}", e)))
@@ -4653,6 +4764,24 @@ mod mesh_bindings {
                 node.announce_capabilities(core)
                     .await
                     .map_err(super::capabilities::announce_error)
+            })
+        }
+
+        /// See `NetMesh.ensure_session`.
+        #[pyo3(signature = (node_id, timeout_ms=10_000))]
+        fn ensure_session<'py>(
+            &self,
+            py: Python<'py>,
+            node_id: u64,
+            timeout_ms: u64,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let node = self.node.clone();
+            let budget = std::time::Duration::from_millis(timeout_ms);
+            pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                node.ensure_session(node_id, budget)
+                    .await
+                    .map(|path| path.as_str())
+                    .map_err(|e| PyRuntimeError::new_err(format!("ensure session: {e}")))
             })
         }
 

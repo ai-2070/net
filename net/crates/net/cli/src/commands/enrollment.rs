@@ -1823,7 +1823,7 @@ pub struct JoinArgs {
     pub rejoin: bool,
 }
 
-pub(crate) const JOIN_SUBDIR: &str = "join";
+pub(crate) use net_sdk::enrollment::local::DEVICE_SUBDIR as JOIN_SUBDIR;
 
 /// Join a private mesh by its token, or an open one by its descriptor.
 pub async fn run_join(

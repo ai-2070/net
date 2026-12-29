@@ -230,6 +230,26 @@ examples:
       timeout_s: 120
       not_wired: {}
 
+  - id: open-mesh
+    skill: net-event-bus
+    title: Meet a stranger on an open mesh
+    route: two programs join with one call each and nothing but the public descriptor · one finds the other's service · a session through the hub
+    dir: .claude/skills/net-event-bus/examples
+    # The runner starts the mesh: the Rust SDK's open_mesh_hub example, whose
+    # one line of output goes to NET_OPEN_MESH.
+    level: run
+    files:
+      rust: openmesh.rs
+      typescript: openmesh.ts
+      python: openmesh.py
+      go: openmesh.go
+      c: openmesh.c
+    absent: {}
+    run:
+      expect: "RESULT ok mesh=street path=relayed$"
+      timeout_s: 120
+      not_wired: {}
+
   - id: a2a-paid
     skill: net-event-bus
     title: Paid agent-to-agent admission

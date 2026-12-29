@@ -49,6 +49,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::Args;
 use net::adapter::net::behavior::enrollment_storage::{EnrollmentStorage, StorageError};
 use net_sdk::bootstrap_credential::Psk;
+use net_sdk::enrollment::node_state::{self, NodeStateError};
+pub(crate) use net_sdk::enrollment::node_state::{
+    org_left_marker, NodeSecrets, AUTHORITY_SUBDIR, NODE_SUBDIR,
+};
 use net_sdk::identity::Identity;
 use net_sdk::mesh::SessionMembership;
 use serde::{Deserialize, Serialize};
@@ -60,12 +64,8 @@ use crate::error::{connection_failure, generic, invalid_args, timeout, CliError}
 use crate::prelude::{emit_stream_row, emit_value, OutputFormat};
 use crate::secret::{zeroize_slice, ScrubbedBytes};
 
-pub(crate) const NODE_SUBDIR: &str = "node";
 const LOCK_FILE: &str = "up.lock";
 const CONTROL_FILE: &str = "control.json";
-const SECRETS_MAGIC: [u8; 4] = *b"NMUP";
-const SECRETS_VERSION: u16 = 3;
-const SECRETS_CHECKSUM: &str = "net-mesh up node secrets v1";
 const CONTROL_MAGIC: [u8; 4] = *b"NMCT";
 const MAX_CONTROL_FRAME: usize = 16 * 1024;
 /// Client-side bound on an ordinary control exchange.
@@ -220,8 +220,6 @@ type SharedMemberships =
 
 /// Directory (under the state root) holding standalone subnet memberships.
 const SUBNETS_SUBDIR: &str = "subnets";
-/// This node's adopted org authority (under the state root).
-pub(crate) const AUTHORITY_SUBDIR: &str = "authority";
 /// Standalone org links awaiting operator approval (under the state root).
 const ORGS_PENDING_SUBDIR: &str = "orgs-pending";
 /// Clock skew accepted when adopting an org membership.
@@ -263,13 +261,6 @@ pub(crate) fn adopt_org_membership(
         "adopted": true,
         "audience": if audience.is_some() { "org" } else { "node-local (no private discovery with other members)" },
     }))
-}
-
-/// The durable record that this node LEFT its org (`org leave`), kept beside
-/// the authority directory (`<authority>.left`) so the authority files —
-/// revocation floors included — stay intact for a later authorized rejoin.
-pub(crate) fn org_left_marker(authority_dir: &Path) -> PathBuf {
-    authority_dir.with_extension("left")
 }
 
 /// The recorded departure, if this node left its org.
@@ -1661,19 +1652,7 @@ pub(crate) fn state_dir(explicit: Option<PathBuf>, profile: &str) -> Result<Path
     if let Some(dir) = explicit {
         return Ok(dir);
     }
-    let usable = !profile.is_empty()
-        && !profile.starts_with('.')
-        && profile
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    if !usable {
-        return Err(invalid_args(
-            "profile name is not usable as a directory name; pass --state-dir",
-        ));
-    }
-    dirs::data_local_dir()
-        .map(|d| d.join("net-mesh").join("nodes").join(profile))
-        .ok_or_else(|| invalid_args("no platform data directory is available; pass --state-dir"))
+    node_state::state_dir(profile).map_err(|e| invalid_args(format!("{e} (--state-dir)")))
 }
 
 pub(crate) fn now_unix() -> u64 {
@@ -1687,129 +1666,6 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], CliError> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).map_err(|_| generic("operating-system CSPRNG unavailable"))?;
     Ok(b)
-}
-
-// ---- node secrets (identity seed, PSK, issuer seed, Noise key) -------------
-
-pub(crate) struct NodeSecrets {
-    seed: [u8; 32],
-    psk: Option<[u8; 32]>,
-    /// Auto-provisioned enrollment issuer seed (`up --enroll` without
-    /// `--issuer-identity`). Distinct from the node identity.
-    pub(crate) issuer: Option<[u8; 32]>,
-    /// Fixed enrollment port chosen on first `up --enroll` with port 0.
-    pub(crate) enroll_port: Option<u16>,
-    /// The node's Noise static private key, generated on first start and
-    /// reused: invites and bundles pin its public half, so a fresh key per
-    /// start would strand every node that enrolled here.
-    noise: Option<[u8; 32]>,
-}
-
-impl Drop for NodeSecrets {
-    fn drop(&mut self) {
-        zeroize_slice(&mut self.seed);
-        if let Some(psk) = self.psk.as_mut() {
-            zeroize_slice(psk);
-        }
-        if let Some(issuer) = self.issuer.as_mut() {
-            zeroize_slice(issuer);
-        }
-        if let Some(noise) = self.noise.as_mut() {
-            zeroize_slice(noise);
-        }
-    }
-}
-
-// v3: MAGIC | u16 3 | seed[32] | u8 has_psk [32] | u8 has_issuer [32] |
-//     u16 enroll_port (0 = none) | u8 has_noise [32] | blake3 checksum[32].
-// v2 (still read): v3 without the Noise key.
-// v1 (still read): MAGIC | u16 1 | seed[32] | u8 has_psk [32] | checksum[32].
-impl NodeSecrets {
-    fn encode(&self) -> ScrubbedBytes {
-        let mut out = Vec::with_capacity(4 + 2 + 32 + 33 + 33 + 2 + 33 + 32);
-        out.extend_from_slice(&SECRETS_MAGIC);
-        out.extend_from_slice(&SECRETS_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.seed);
-        for field in [&self.psk, &self.issuer] {
-            match field {
-                Some(bytes) => {
-                    out.push(1);
-                    out.extend_from_slice(bytes);
-                }
-                None => out.push(0),
-            }
-        }
-        out.extend_from_slice(&self.enroll_port.unwrap_or(0).to_le_bytes());
-        match &self.noise {
-            Some(bytes) => {
-                out.push(1);
-                out.extend_from_slice(bytes);
-            }
-            None => out.push(0),
-        }
-        let sum = blake3::derive_key(SECRETS_CHECKSUM, &out);
-        out.extend_from_slice(&sum);
-        ScrubbedBytes::new(out)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, CliError> {
-        let corrupt = || {
-            generic("node state is corrupt or from an unsupported version; refusing to replace it")
-        };
-        let body_len = bytes.len().checked_sub(32).ok_or_else(corrupt)?;
-        let (body, sum) = bytes.split_at(body_len);
-        if blake3::derive_key(SECRETS_CHECKSUM, body) != sum
-            || body.len() < 4 + 2 + 32 + 1
-            || body[..4] != SECRETS_MAGIC
-        {
-            return Err(corrupt());
-        }
-        let version = u16::from_le_bytes([body[4], body[5]]);
-        let mut secrets = Self {
-            seed: [0u8; 32],
-            psk: None,
-            issuer: None,
-            enroll_port: None,
-            noise: None,
-        };
-        secrets.seed.copy_from_slice(&body[6..38]);
-        let mut pos = 38;
-        let take32 = |pos: &mut usize| -> Option<Option<[u8; 32]>> {
-            match *body.get(*pos)? {
-                0 => {
-                    *pos += 1;
-                    Some(None)
-                }
-                1 => {
-                    let raw = body.get(*pos + 1..*pos + 33)?;
-                    let mut out = [0u8; 32];
-                    out.copy_from_slice(raw);
-                    *pos += 33;
-                    Some(Some(out))
-                }
-                _ => None,
-            }
-        };
-        secrets.psk = take32(&mut pos).ok_or_else(corrupt)?;
-        match version {
-            1 => {}
-            2 | 3 => {
-                secrets.issuer = take32(&mut pos).ok_or_else(corrupt)?;
-                let port = body.get(pos..pos + 2).ok_or_else(corrupt)?;
-                let port = u16::from_le_bytes([port[0], port[1]]);
-                secrets.enroll_port = (port != 0).then_some(port);
-                pos += 2;
-                if version == 3 {
-                    secrets.noise = take32(&mut pos).ok_or_else(corrupt)?;
-                }
-            }
-            _ => return Err(corrupt()),
-        }
-        if pos != body.len() {
-            return Err(corrupt());
-        }
-        Ok(secrets)
-    }
 }
 
 fn storage_error(dir: &Path, e: StorageError) -> CliError {
@@ -1833,56 +1689,22 @@ fn already_running(dir: &Path) -> CliError {
     ))
 }
 
-/// Open or initialize the node store, taking its exclusive lock. A generated
-/// PSK is committed in the same initial snapshot, before any bind.
+fn node_state_error(dir: &Path, e: NodeStateError) -> CliError {
+    match e {
+        NodeStateError::Storage(StorageError::AlreadyExists) => generic(format!(
+            "another `net-mesh up` is initializing {}",
+            dir.display()
+        )),
+        NodeStateError::Storage(e) => storage_error(dir, e),
+        e @ (NodeStateError::Profile | NodeStateError::NoDataDir) => invalid_args(e.to_string()),
+        e @ NodeStateError::Random => generic(e.to_string()),
+        e => generic(format!("node state {}: {e}", dir.display())),
+    }
+}
+
+/// [`node_state::acquire`], saying who holds the state when it is taken.
 fn acquire(dir: &Path, generate_psk: bool) -> Result<(EnrollmentStorage, NodeSecrets), CliError> {
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let secrets = NodeSecrets {
-                seed: random()?,
-                psk: if generate_psk { Some(random()?) } else { None },
-                issuer: None,
-                enroll_port: None,
-                noise: Some(random()?),
-            };
-            let storage = EnrollmentStorage::create(dir, secrets.encode().as_slice()).map_err(
-                |e| match e {
-                    StorageError::AlreadyExists => generic(format!(
-                        "another `net-mesh up` is initializing {}",
-                        dir.display()
-                    )),
-                    other => storage_error(dir, other),
-                },
-            )?;
-            Ok((storage, secrets))
-        }
-        Err(e) => Err(generic(format!("node state {}: {e}", dir.display()))),
-        Ok(_) => {
-            let storage = EnrollmentStorage::open(dir).map_err(|e| storage_error(dir, e))?;
-            let bytes = ScrubbedBytes::new(storage.read().map_err(|e| storage_error(dir, e))?);
-            let secrets = NodeSecrets::decode(bytes.as_slice())?;
-            Ok((storage, secrets))
-        }
-    }
-}
-
-fn private_state(state: &Path) -> CliError {
-    invalid_args(format!(
-        "{} belongs to a private mesh; an open mesh needs its own --state-dir",
-        state.display()
-    ))
-}
-
-/// The identity of the node of `state` for an open mesh, created on first use.
-/// Refuses the state of a private mesh, whose key it holds.
-pub(crate) fn member_identity(state: &Path) -> Result<Identity, CliError> {
-    std::fs::create_dir_all(state)
-        .map_err(|e| generic(format!("create state directory {}: {e}", state.display())))?;
-    let (_storage, secrets) = acquire(&state.join(NODE_SUBDIR), false)?;
-    if secrets.psk.is_some() {
-        return Err(private_state(state));
-    }
-    Ok(Identity::from_seed(secrets.seed))
+    node_state::acquire(dir, generate_psk).map_err(|e| node_state_error(dir, e))
 }
 
 /// The public keys the node of `state` runs with, creating its identity on
@@ -3690,12 +3512,16 @@ pub async fn run_up(
         None
     };
     let open_join = match &selected {
-        Some(_) if secrets.psk.is_some() => return Err(private_state(&state)),
-        Some(found) => Some(super::open_mesh::open(
-            found,
-            Identity::from_seed(secrets.seed),
-            false,
-        )?),
+        Some(_) if secrets.psk.is_some() => {
+            return Err(invalid_args(format!(
+                "{} belongs to a private mesh; an open mesh needs its own --state-dir",
+                state.display()
+            )))
+        }
+        Some(found) => {
+            let identity = Identity::from_seed(secrets.seed);
+            Some(super::open_mesh::open(found, identity)?)
+        }
         None => None,
     };
     let session_membership = match &open_join {
@@ -4835,69 +4661,6 @@ pub async fn run_leave(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn node_state_v3_round_trips_and_v1_v2_state_still_reads() {
-        let v3 = NodeSecrets {
-            seed: [1; 32],
-            psk: Some([2; 32]),
-            issuer: Some([3; 32]),
-            enroll_port: Some(7443),
-            noise: Some([6; 32]),
-        };
-        let back = NodeSecrets::decode(v3.encode().as_slice()).unwrap();
-        assert_eq!(
-            (
-                back.seed,
-                back.psk,
-                back.issuer,
-                back.enroll_port,
-                back.noise
-            ),
-            (
-                [1; 32],
-                Some([2; 32]),
-                Some([3; 32]),
-                Some(7443),
-                Some([6; 32])
-            )
-        );
-
-        // A v2 snapshot (before the Noise key was kept) still reads, keyless.
-        let mut v2 = SECRETS_MAGIC.to_vec();
-        v2.extend_from_slice(&2u16.to_le_bytes());
-        v2.extend_from_slice(&[7; 32]);
-        v2.push(0);
-        v2.push(1);
-        v2.extend_from_slice(&[8; 32]);
-        v2.extend_from_slice(&9000u16.to_le_bytes());
-        let sum = blake3::derive_key(SECRETS_CHECKSUM, &v2);
-        v2.extend_from_slice(&sum);
-        let old = NodeSecrets::decode(&v2).unwrap();
-        assert_eq!(
-            (old.seed, old.psk, old.issuer, old.enroll_port, old.noise),
-            ([7; 32], None, Some([8; 32]), Some(9000), None)
-        );
-
-        // A v1 snapshot (before enrollment fields existed) is still accepted.
-        let mut v1 = SECRETS_MAGIC.to_vec();
-        v1.extend_from_slice(&1u16.to_le_bytes());
-        v1.extend_from_slice(&[4; 32]);
-        v1.push(1);
-        v1.extend_from_slice(&[5; 32]);
-        let sum = blake3::derive_key(SECRETS_CHECKSUM, &v1);
-        v1.extend_from_slice(&sum);
-        let old = NodeSecrets::decode(&v1).unwrap();
-        assert_eq!(
-            (old.seed, old.psk, old.issuer, old.enroll_port),
-            ([4; 32], Some([5; 32]), None, None)
-        );
-
-        // Any altered byte is refused rather than repaired.
-        let mut bad = v3.encode().as_slice().to_vec();
-        bad[40] ^= 1;
-        assert!(NodeSecrets::decode(&bad).is_err());
-    }
 
     #[tokio::test]
     async fn control_messages_are_encrypted_and_bound_to_direction_and_sequence() {

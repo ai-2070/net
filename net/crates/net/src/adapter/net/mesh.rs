@@ -14344,6 +14344,17 @@ pub enum SessionPath {
     Relayed,
 }
 
+impl SessionPath {
+    /// `existing`, `direct` or `relayed`, as the language bindings say it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Existing => "existing",
+            Self::Direct => "direct",
+            Self::Relayed => "relayed",
+        }
+    }
+}
+
 /// Send ONE datagram under [`DATAGRAM_SEND_DEADLINE`].
 ///
 /// Every send on a caller-facing path goes through here, so the bound is a

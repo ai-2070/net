@@ -1938,6 +1938,9 @@ mod mesh_bindings {
         #[cfg(all(feature = "a2a", feature = "org"))]
         #[cfg_attr(test, allow(dead_code))]
         a2a_org_caller: Arc<parking_lot::Mutex<A2aOrgCallerSlot>>,
+        /// What keeps a `joinOpen` node on its mesh, until `shutdown`.
+        #[cfg(feature = "delegation")]
+        open_mesh: parking_lot::Mutex<Option<net_sdk::enrollment::local::OpenMeshLink>>,
     }
 
     /// The `setA2aOrgCaller` slot: the installed org client, and a
@@ -2248,7 +2251,35 @@ mod mesh_bindings {
                 subnet_exports,
                 #[cfg(all(feature = "a2a", feature = "org"))]
                 a2a_org_caller: Arc::new(parking_lot::Mutex::new(A2aOrgCallerSlot::default())),
+                #[cfg(feature = "delegation")]
+                open_mesh: parking_lot::Mutex::new(None),
             })
+        }
+
+        /// The node of `NetMesh.joinOpen`, inside the napi runtime.
+        #[cfg(feature = "delegation")]
+        #[cfg_attr(test, allow(dead_code))]
+        pub(crate) fn from_open(joined: net_sdk::enrollment::local::OpenMeshNode) -> Self {
+            Self {
+                node: Arc::new(ArcSwapOption::new(Some(joined.mesh.node_arc()))),
+                runtime: tokio::runtime::Handle::current(),
+                channel_configs: joined.mesh.channel_configs_arc(),
+                recv_cursor: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+                #[cfg(feature = "org")]
+                subnet_exports: Default::default(),
+                #[cfg(all(feature = "a2a", feature = "org"))]
+                a2a_org_caller: Arc::new(parking_lot::Mutex::new(A2aOrgCallerSlot::default())),
+                open_mesh: parking_lot::Mutex::new(Some(joined.link)),
+            }
+        }
+
+        /// What keeps a `joinOpen` node on its mesh.
+        #[cfg(feature = "delegation")]
+        #[cfg_attr(test, allow(dead_code))]
+        pub(crate) fn open_mesh_link(
+            &self,
+        ) -> &parking_lot::Mutex<Option<net_sdk::enrollment::local::OpenMeshLink>> {
+            &self.open_mesh
         }
 
         /// Get this node's Noise public key (hex-encoded).
@@ -2964,6 +2995,28 @@ mod mesh_bindings {
             Ok(PublishReportJs::from_core(report))
         }
 
+        /// Make sure there is a session with `nodeId` before talking to it: a
+        /// node learned of through a hub is reachable even though none was
+        /// ever opened. Tries it directly, then through the hub, within
+        /// `timeoutMs` (default: 10000). Resolves to `existing`, `direct` or
+        /// `relayed`. The node has to have announced its Noise key, as every
+        /// node on an open mesh does.
+        #[napi(ts_return_type = "Promise<'existing' | 'direct' | 'relayed'>")]
+        pub async fn ensure_session(
+            &self,
+            node_id: BigInt,
+            timeout_ms: Option<u32>,
+        ) -> Result<String> {
+            let node_id = crate::common::bigint_u64(node_id)?;
+            let budget = std::time::Duration::from_millis(timeout_ms.unwrap_or(10_000).into());
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            node.ensure_session(node_id, budget)
+                .await
+                .map(|path| path.as_str().to_string())
+                .map_err(|e| Error::from_reason(format!("ensure session: {e}")))
+        }
+
         /// Prove to `peerNodeId`, on the current session, that this node
         /// holds its identity's key. A provider that lets in only the
         /// callers it lists needs it before a direct call; the capability
@@ -3228,6 +3281,11 @@ mod mesh_bindings {
                 .node
                 .swap(None)
                 .ok_or_else(|| Error::from_reason("already shut down"))?;
+            // It holds a node reference while it looks after the hub.
+            #[cfg(feature = "delegation")]
+            if let Some(link) = self.open_mesh.lock().as_ref() {
+                link.pause();
+            }
 
             let mut attempt = 0u32;
             let node = loop {
@@ -3238,6 +3296,10 @@ mod mesh_bindings {
                             // Genuine outstanding reference — put it back
                             // so a later shutdown (after the caller
                             // releases it) can still succeed.
+                            #[cfg(feature = "delegation")]
+                            if let Some(link) = self.open_mesh.lock().as_ref() {
+                                link.resume(arc.clone());
+                            }
                             self.node.store(Some(arc));
                             // Restore the identity too — unless a concurrent
                             // `setA2aOrgCaller` (an install OR a clear) landed
@@ -3263,6 +3325,9 @@ mod mesh_bindings {
             node.shutdown()
                 .await
                 .map_err(|e| Error::from_reason(format!("shutdown failed: {}", e)))?;
+            // Lets another process use the identity.
+            #[cfg(feature = "delegation")]
+            drop(self.open_mesh.lock().take());
             Ok(())
         }
 
@@ -3347,6 +3412,27 @@ mod mesh_bindings {
         )]
         pub(crate) fn channel_configs_arc(&self) -> Arc<net::adapter::net::ChannelConfigRegistry> {
             self.channel_configs.clone()
+        }
+    }
+
+    /// Joining an open mesh. A block of its own, like the other surfaces that
+    /// ride a feature; it is here and not in `enrollment.rs` because napi
+    /// takes a factory only after the class.
+    #[cfg(feature = "delegation")]
+    #[napi]
+    impl NetMesh {
+        /// Put this program on an open mesh: find or make its identity there,
+        /// start its node and attach it to a hub. The node it returns is
+        /// started. Fails when no hub answers.
+        ///
+        /// The mesh key is public, so anyone may be on the other end: whatever
+        /// the node serves, strangers can call. (Requires the `delegation`
+        /// feature.)
+        #[napi(factory)]
+        pub async fn join_open(options: crate::enrollment::JoinOpenOptions) -> Result<NetMesh> {
+            Ok(Self::from_open(
+                crate::enrollment::join_open(options).await?,
+            ))
         }
     }
 

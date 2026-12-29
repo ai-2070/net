@@ -192,18 +192,9 @@ pub(crate) async fn attach(
 /// A device that also joined an organization runs as its member. Before
 /// `start`, so that nobody connects in between.
 pub(crate) fn install_membership(mesh: &net_sdk::Mesh, state_root: &Path) -> Result<(), CliError> {
-    let authority = state_root.join(super::lifecycle::AUTHORITY_SUBDIR);
-    if authority.exists() && super::lifecycle::read_org_left(&authority).is_none() {
-        use net::adapter::net::behavior::org_authority::OrgAuthorityError;
-        use net_sdk::org::OrgProvisionError;
-        match mesh.install_org_authority(&authority) {
-            // A membership that ended leaves the device on the mesh without it.
-            Ok(())
-            | Err(OrgProvisionError::Authority(
-                OrgAuthorityError::CertBelowFloor { .. } | OrgAuthorityError::CertInvalid(_),
-            )) => {}
-            Err(e) => return Err(generic(format!("org authority: {e}"))),
-        }
+    let member = net_sdk::enrollment::local::install_membership(mesh, state_root)
+        .map_err(|e| generic(format!("org authority: {e}")))?;
+    if member {
         super::open_mesh::note_public_org(state_root, mesh.node());
     }
     Ok(())

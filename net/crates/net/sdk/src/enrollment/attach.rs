@@ -215,7 +215,10 @@ pub struct HubLinkState {
 #[derive(Debug)]
 pub struct HubLink {
     state: Arc<parking_lot::Mutex<HubLinkState>>,
-    task: tokio::task::JoinHandle<()>,
+    hubs: Arc<[HubContact]>,
+    wait: Duration,
+    // `None` while paused, and for the only hub of a mesh.
+    task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl HubLink {
@@ -226,13 +229,36 @@ impl HubLink {
         let alone = first == Ok(None);
         let state = Arc::new(parking_lot::Mutex::new(HubLinkState::default()));
         record(&state, first);
-        let kept = state.clone();
-        let task = tokio::spawn(async move {
-            if !alone {
-                keep_attached(&node, &hubs, wait, &kept).await;
-            }
-        });
-        Self { state, task }
+        let link = Self {
+            state,
+            // A node that is the only hub has nobody to look for.
+            hubs: if alone { Vec::new() } else { hubs }.into(),
+            wait,
+            task: parking_lot::Mutex::new(None),
+        };
+        link.resume(node);
+        link
+    }
+
+    /// Stop looking after the link, and let go of the node. The session with
+    /// the hub stays as it is.
+    pub fn pause(&self) {
+        if let Some(task) = self.task.lock().take() {
+            task.abort();
+        }
+    }
+
+    /// Look after the link of `node`, the one this link was started for,
+    /// again after [`Self::pause`]. Needs a Tokio runtime.
+    pub fn resume(&self, node: Arc<MeshNode>) {
+        let mut task = self.task.lock();
+        if task.is_some() || self.hubs.is_empty() {
+            return;
+        }
+        let (hubs, wait, state) = (self.hubs.clone(), self.wait, self.state.clone());
+        *task = Some(tokio::spawn(async move {
+            keep_attached(&node, &hubs, wait, &state).await;
+        }));
     }
 
     /// The link as it is now.
@@ -243,7 +269,7 @@ impl HubLink {
 
 impl Drop for HubLink {
     fn drop(&mut self) {
-        self.task.abort();
+        self.pause();
     }
 }
 
