@@ -5959,10 +5959,10 @@ impl PeerInfo {
     /// nobody's subnet, and is provisional until it has enrolled.
     fn is_native(&self) -> bool {
         #[cfg(feature = "webrtc")]
-        if self.admission.is_provisional() || self.admission.tenant().is_some() {
-            return false;
-        }
-        true
+        let browser = self.admission.is_provisional() || self.admission.tenant().is_some();
+        #[cfg(not(feature = "webrtc"))]
+        let browser = false;
+        !browser
     }
 
     /// Where datagrams for this peer are sent.

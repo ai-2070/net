@@ -726,8 +726,8 @@ mod tests {
             "what small messages took says nothing about the large ones"
         );
         assert_eq!(look(&mut state, 2_200, true), (true, true), "a queue");
-        assert_eq!(look(&mut state, 2_200, false).0, true, "it may be there");
-        assert_eq!(look(&mut state, 200, false).0, false, "it is gone");
+        assert!(look(&mut state, 2_200, false).0, "it may be there");
+        assert!(!look(&mut state, 200, false).0, "it is gone");
     }
 
     #[test]

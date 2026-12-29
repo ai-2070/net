@@ -1077,6 +1077,7 @@ impl OrgParts {
     /// announces is held for that much longer than it signed: an authority that
     /// takes its envelopes and calls has to go on seeing its services too. The
     /// cache keeps the signed expiry, as a member that asks may allow for less.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ingest(
         &self,
         from: u64,

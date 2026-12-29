@@ -291,7 +291,7 @@ impl SubnetContextStore {
     /// Drop contexts whose authority auth epoch is behind `current` —
     /// the off-path invalidation an accepted revocation floor
     /// triggers. Returns how many were dropped. That is everyone under the
-    /// authority: [`Self::take_dropped`] says who, so that they can be told.
+    /// authority: `take_dropped` says who, so that they can be told.
     pub fn invalidate_stale_epoch(&self, authority: &EntityId, current: u64) -> usize {
         let stale = self.sample(|c| &c.authority == authority && c.subnet_auth_epoch < current);
         self.drop_and_note(stale)
