@@ -273,7 +273,12 @@ impl State {
     /// Find out whether a queue is building up. That also ends slow start, as
     /// doubling once more would lose packets: HyStart++ (RFC 9406) without its
     /// conservative phase.
-    fn watch_round_trip(&mut self, round_trip: Duration, sent_at: Instant) {
+    ///
+    /// With little in flight (`used` is false) there is no queue of this
+    /// session's making, and a long round trip says something else: the peer may
+    /// hold the acknowledgement of a small message back for 2 ms, many times
+    /// what a short path takes. Such round trips can end a queue, not begin one.
+    fn watch_round_trip(&mut self, round_trip: Duration, sent_at: Instant, used: bool) {
         let now = SystemClock::now();
         self.round_trip = round_trip;
         let least = self.least_with(round_trip, now);
@@ -282,6 +287,11 @@ impl State {
         let queue = (least / 8)
             .max((least * 2).min(Duration::from_millis(4)))
             .min(Duration::from_millis(16));
+        if !used {
+            self.queued &= round_trip > least + queue;
+            (self.round_began, self.round_samples) = (None, 0);
+            return;
+        }
         if self.round_began.is_none_or(|began| sent_at >= began) {
             if self.round_samples > 0 {
                 self.queued = self.round_least > least + queue;
@@ -436,12 +446,12 @@ impl PathShare {
     ) {
         let path = Arc::clone(&self.path);
         let mut state = path.state.lock();
-        if let Some(round_trip) = round_trip {
-            state.watch_round_trip(round_trip, newest);
-        }
         // A window that is not used says nothing about the path, and neither
         // does what was sent before the last cut.
         let used = state.in_flight >= state.window / 2;
+        if let Some(round_trip) = round_trip {
+            state.watch_round_trip(round_trip, newest, used);
+        }
         if used && state.cut_at.is_none_or(|cut| newest >= cut) {
             state.grow(bytes);
         }
@@ -654,11 +664,11 @@ mod tests {
             state.round_began = None;
             state.round_samples = 0;
             for _ in 0..ROUND_SAMPLES {
-                state.watch_round_trip(ms(100), long_ago);
+                state.watch_round_trip(ms(100), long_ago, true);
             }
             state.queued
         };
-        state.watch_round_trip(ms(50), long_ago);
+        state.watch_round_trip(ms(50), long_ago, true);
         assert!(round(&mut state));
         for _ in 0..2 {
             state.least_since = state.least_since.map(|since| since - LEAST_ROUND_TRIP_KEPT);
@@ -680,14 +690,44 @@ mod tests {
         ] {
             let (path, _) = shares::<0>();
             let mut state = path.state.lock();
-            state.watch_round_trip(us(path_takes), long_ago);
+            state.watch_round_trip(us(path_takes), long_ago, true);
             state.round_began = None;
             state.round_samples = 0;
             for _ in 0..ROUND_SAMPLES {
-                state.watch_round_trip(us(with_queue), long_ago);
+                state.watch_round_trip(us(with_queue), long_ago, true);
             }
             assert_eq!(state.queued, queued, "{path_takes} µs, then {with_queue}");
         }
+    }
+
+    /// The peer holds the acknowledgements of small messages back. RED when
+    /// every long round trip was a queue: the next large transfer began with
+    /// slow start already over.
+    #[test]
+    fn small_messages_are_no_queue() {
+        let us = Duration::from_micros;
+        let long_ago = SystemClock::now() - us(60_000_000);
+        let (path, _) = shares::<0>();
+        let mut state = path.state.lock();
+        let look = |state: &mut State, round_trip, used| {
+            if used {
+                (state.round_began, state.round_samples) = (None, 0);
+            }
+            for _ in 0..=ROUND_SAMPLES {
+                state.watch_round_trip(us(round_trip), long_ago, used);
+            }
+            (state.queued, state.threshold < u64::MAX)
+        };
+        assert_eq!(look(&mut state, 200, false), (false, false));
+        assert_eq!(look(&mut state, 2_200, false), (false, false));
+        assert_eq!(
+            look(&mut state, 300, true),
+            (false, false),
+            "what small messages took says nothing about the large ones"
+        );
+        assert_eq!(look(&mut state, 2_200, true), (true, true), "a queue");
+        assert_eq!(look(&mut state, 2_200, false).0, true, "it may be there");
+        assert_eq!(look(&mut state, 200, false).0, false, "it is gone");
     }
 
     #[test]
@@ -700,7 +740,7 @@ mod tests {
             state.round_began = None;
             state.round_samples = 0;
             for round_trip in round_trips {
-                state.watch_round_trip(ms(round_trip), long_ago);
+                state.watch_round_trip(ms(round_trip), long_ago, true);
             }
             state.threshold
         };
