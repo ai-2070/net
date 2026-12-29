@@ -110,6 +110,8 @@ async fn a_handler_learns_who_calls_only_from_a_proof_on_that_session() {
     knock(&first, &target).await;
     first.prove_identity_to(target.node_id()).await.unwrap();
     knock(&first, &target).await;
+    // It crashes: the target would forget a member that says it leaves.
+    first.block_peer(target.local_addr());
     first.shutdown().await.unwrap();
 
     // Anybody can take the public half of its key and say the same things.
@@ -121,6 +123,35 @@ async fn a_handler_learns_who_calls_only_from_a_proof_on_that_session() {
     let told = |proven| (said.0, said.1, proven);
     let expected = [told(None), told(Some(member.clone())), told(None)];
     assert_eq!(*seen.lock(), expected);
+}
+
+/// Once a member has said that it leaves, nobody without its key gets an answer
+/// under its id, and asking for one does not bring the asking node down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_calls_as_a_member_that_left() {
+    let target = node(EntityKeypair::generate()).await;
+    let seen = Seen::default();
+    let _door = target
+        .serve_rpc(DOOR, Arc::new(Door(seen.clone())))
+        .expect("serve");
+    let keys = EntityKeypair::generate();
+    let member = keys.entity_id().clone();
+
+    let first = node(keys).await;
+    dial(&first, &target).await;
+    first
+        .announce_capabilities(CapabilitySet::new())
+        .await
+        .unwrap();
+    knock(&first, &target).await;
+    first.shutdown().await.unwrap();
+
+    let impostor = node(EntityKeypair::public_only(member)).await;
+    dial(&impostor, &target).await;
+    let call = impostor.call(target.node_id(), DOOR, Bytes::new(), CallOptions::default());
+    let answer = tokio::time::timeout(Duration::from_secs(5), call).await;
+    assert!(answer.expect("in time").is_err());
+    assert_eq!(seen.lock().len(), 1, "only the member was heard");
 }
 
 /// Channels that nobody configured are closed, and so are the reply channels of

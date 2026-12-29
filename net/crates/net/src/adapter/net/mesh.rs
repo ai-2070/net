@@ -57272,6 +57272,13 @@ impl MeshNode {
         start_mode: AnnounceMode,
         probe: Option<&(dyn Fn() + Sync)>,
     ) -> Result<(), AdapterError> {
+        // A refused subscribe gets here on the call path, so a node that holds
+        // only a public key must be told, not brought down.
+        if sign && self.identity.is_read_only() {
+            return Err(AdapterError::Fatal(
+                "a node that holds only a public key cannot sign its announcement".into(),
+            ));
+        }
         let mut baseline = new_baseline;
         let mut mode = start_mode;
         for _ in 0..=SECURITY_CORRECTIVE_ATTEMPTS {
@@ -80379,9 +80386,23 @@ mod protected_forward_allocation_pins {
             "dispatch_packet must not await send_datagram on a forwarding path — \
              it carries a send deadline, which is a bounded wait, not a drop",
         );
+        // The send itself is in `relay_onwards`, which must shed just the same.
         assert!(
-            body.contains(&format!("try_send{}", "(")),
+            body.contains(&format!("relay_onwards{}", "(")),
+            "dispatch_packet must forward through relay_onwards",
+        );
+        let start = src
+            .find("\nfn relay_onwards(")
+            .expect("relay_onwards must exist in mesh.rs");
+        let relay = &src[start..];
+        let relay = &relay[..relay.find("\n}").expect("relay_onwards must end")];
+        assert!(
+            relay.contains(&format!("try_send{}", "(")),
             "the forwarding egress must be the non-blocking send",
+        );
+        assert!(
+            !relay.contains(&spawn) && !relay.contains(&awaited_send) && !relay.contains(".await"),
+            "relay_onwards must neither spawn nor wait",
         );
     }
 
