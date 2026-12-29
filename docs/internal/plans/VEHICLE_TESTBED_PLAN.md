@@ -509,6 +509,25 @@ clean cables and on ones of 100 Mbit/s that lose one packet in 200 (the faults a
 with a quarter of a processor core for each node). The numbers are in
 [`VEHICLE_TESTBED_SCENARIOS.md`](../performance/VEHICLE_TESTBED_SCENARIOS.md#a-network-for-each-domain).
 
+On clean cables, on an M1 Max and in Docker's virtual machine:
+
+| | G90 | W214 |
+|---|---|---|
+| Call matrix: wrong answers | 0 | 0 |
+| Public call, median / p99 | 91 / 158 us | 105 / 180 us |
+| Protected by a grant and a subnet | 166 / 250 us | 201 / 295 us |
+| The same through the gateway | 198 / 309 us | 200 / 297 us |
+| Whole car, 100 calls at once | 56,600 calls/s | 48,900 calls/s |
+| Control reads beside cameras and an update | 0.6 / 2.1 ms | 0.5 / 2.2 ms |
+| Pictures that arrive whole beside the update | 918 of 918 | 918 of 918 |
+| A node starts again and finds everything, median / worst | 47 / 53 ms | 44 / 55 ms |
+| Next unit holds the brakes | 102 ms | 83 ms |
+| Nobody asks: declared mode | 96 ms | 98 ms |
+| The gateway starts again: calls cross it after | 58 ms | 43 ms |
+| Death known with a heartbeat of 100 ms | 296 ms | 286 ms |
+
+The last five rows are from the final code (`0e9dc20d9`), the others from `d5f561f41`.
+
 **Fixed in Net.** Until this slice every node had a direct path to every other, so nothing
 had tested a peer that is only reachable through a relay:
 

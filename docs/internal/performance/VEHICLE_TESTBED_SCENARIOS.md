@@ -249,7 +249,7 @@ everything is found both ways:
 
 | | G90 | W214 |
 |---|---|---|
-| Clean | 45, 51, 52 ms | 47, 52, 56 ms |
+| Clean, two runs | 45 to 47, 50 to 51, 52 to 53 ms | 44 to 47, 49 to 52, 55 to 56 ms |
 | One frame in 200 lost, before `7b34e1c42` | 291, 749, 972 ms | 295, 473, 673 ms |
 | The same, now | 107, 309, 623 ms | 133, 219, 565 ms |
 | Rough and a quarter of a core per node, 120 starts | 0.33, 0.59, 0.71 s | 0.36, 0.73, 2 s |
@@ -258,21 +258,25 @@ The last row has the median of four runs' medians, and the worst of the rest.
 
 ### Faults
 
-All eleven on both cars, clean, and rough with a quarter of a core per node. One of the
-four runs reported a wrong clock as breaking the car: the unit worked and had not found
-everything within 4 s. That led to `48f32fbda`.
+All eleven on both cars, clean, and rough with a quarter of a core per node. Each was run
+twice, before and after `48f32fbda`. In the first round one rough run reported a wrong
+clock as breaking the car: the unit worked and had not found everything within 4 s. That
+led to the fix. In the second round nothing was wrong. The rough G90 was late twice: one
+call beside the flood had no answer within 50 ms, and calls past the cut cable had none for
+147 ms where 120 are allowed.
 
 | | Clean | Rough, a quarter of a core |
 |---|---|---|
-| Next unit holds the brakes | 83 to 105 ms | 83 to 100 ms |
-| Nobody asks: declared mode | 93 to 105 ms | 92 to 93 ms |
-| The gateway dies: its callers know | 59 to 60 ms | 62 to 63 ms |
-| And get through again after it starts | 40 to 53 ms | 0.4 to 0.7 s |
-| A cable is cut: first call fails | 8 ms | 5 to 8 ms |
-| And gets through again | 5 to 6 ms | 4 to 5 ms |
-| Heartbeat of 100 ms: death known, no false alarm | 283 to 314 ms | 308 to 331 ms |
+| Next unit holds the brakes | 83 to 105 ms | 83 to 103 ms |
+| Nobody asks: declared mode | 93 to 105 ms | 92 to 102 ms |
+| The gateway dies: its callers know | 59 to 62 ms | 60 to 63 ms |
+| And get through again after it starts | 40 to 58 ms | 0.3 to 0.7 s |
+| A cable is cut: first call fails | 7 to 8 ms | 5 to 8 ms |
+| And gets through again | 5 to 10 ms | 4 to 8 ms |
+| Heartbeat of 100 ms: death known, no false alarm | 283 to 314 ms | 308 to 361 ms, once 2.2 s |
 
-With a heartbeat of 50 ms a busy node is declared dead, also on clean cables.
+With a heartbeat of 50 ms a busy node is declared dead, also on clean cables, and on the
+rough W214 an idle one was too.
 
 ### A clock 250 s off, and lost packets
 
