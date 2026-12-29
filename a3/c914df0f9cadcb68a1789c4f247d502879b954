@@ -1,0 +1,34 @@
+net/crates/net/tests/scheduled_stream.rs
+  s_fc24630b08c695::t_5afdd7f2c8b2e7 21-22,109-171
+  s_fc24630b08c695::t_d378ffcf6f5848 172
+net/crates/net/src/adapter/net/linux.rs
+  s_fc24630b08c695::t_cd428bd752e332 52,143,436,441,453,457,461,484,487,491-492,602,613,615,626,629,639,642,659,672,686
+net/crates/net/src/adapter/net/transport.rs
+  s_fc24630b08c695::t_cd428bd752e332 16,279,289,361,368,379,390,786,794,802,811,1358,1377,1399,1421
+net/crates/net/src/adapter/net/early_ingress.rs
+  s_fc24630b08c695::t_cd428bd752e332 52,423
+net/crates/net/wire/src/protocol.rs
+  s_fc24630b08c695::t_cd428bd752e332 52-59
+net/crates/net/docs/TRANSPORT.md
+  s_fc24630b08c695::t_6720518b1de8ce 39
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_e8df1d154e4cad 495-498,4350,4352,4358,4366,61032,61046,61157,61174,61191,61213,61306,61377,61463,61545,61613,61624,61627-61628,61642,61645,63114,63356
+web/src/content/docs/reference/wire-format.md
+  s_fc24630b08c695::t_14e7c90b8bbe2c 94
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a3c914df0f9cadcb68a1789c4f247d502879b954",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
