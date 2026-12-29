@@ -31,6 +31,7 @@ pub mod lifecycle;
 pub mod logs;
 pub mod man;
 pub mod mcp;
+pub mod mesh;
 pub mod netdb;
 pub mod node;
 pub mod org;

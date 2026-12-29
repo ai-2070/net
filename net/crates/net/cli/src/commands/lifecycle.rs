@@ -1818,6 +1818,30 @@ fn acquire(dir: &Path, generate_psk: bool) -> Result<(EnrollmentStorage, NodeSec
     }
 }
 
+/// The public keys the node of `state` runs with, creating its identity on
+/// first use. No mesh key is made: which mesh it joins is decided later.
+pub(crate) fn hub_keys(state: &Path) -> Result<(net_sdk::identity::EntityId, [u8; 32]), CliError> {
+    std::fs::create_dir_all(state)
+        .map_err(|e| generic(format!("create state directory {}: {e}", state.display())))?;
+    let dir = state.join(NODE_SUBDIR);
+    let (mut storage, mut secrets) = acquire(&dir, false)?;
+    let noise = match secrets.noise {
+        Some(key) => key,
+        // State from before v3 has no Noise key.
+        None => {
+            let key = random()?;
+            secrets.noise = Some(key);
+            storage
+                .replace(secrets.encode().as_slice())
+                .map_err(|e| storage_error(&dir, e))?;
+            key
+        }
+    };
+    let entity = Identity::from_seed(secrets.seed).entity_id().clone();
+    let noise = net::adapter::net::NoiseStaticKey::from_private(noise).public_key();
+    Ok((entity, noise))
+}
+
 /// Take the lifetime lock that `down` / `node status` probe. The store lock is
 /// already held, so contention here is only a momentary status probe.
 fn hold_lifetime_lock(dir: &Path) -> Result<File, CliError> {

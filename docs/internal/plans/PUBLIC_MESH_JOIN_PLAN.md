@@ -2,8 +2,8 @@
 
 ## Status
 
-**Planned** (2026-12-18). No target release assigned. Branch
-`LZL0/easy-mesh-join`. Nothing is built. Of the ten decisions in "The design",
+**In progress** (planned 2026-12-18). No target release assigned. Branch
+`LZL0/public-net`. Slice 2 is built; no other slice is. Of the ten decisions in "The design",
 the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
 accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
 blocks deployment.
@@ -154,9 +154,9 @@ A descriptor carries:
 - a serial, a not-after time, and a signature by the mesh root key.
 
 The root key stays offline, as every V3 root does. A joiner verifies the
-signature against a pinned root fingerprint, keeps the highest serial it has
+signature against a pinned root key, keeps the highest serial it has
 seen, and refuses a lower one. The **public mesh** is the one open mesh whose
-root fingerprint, bootstrap descriptor and refresh URL are compiled into the
+root key, bootstrap descriptor and refresh URL are compiled into the
 binaries. The refresh is fetched over HTTPS and trusted only through the pinned
 key, so the web host cannot redirect joiners.
 
@@ -222,10 +222,13 @@ both meshes use its address.
 
 ### Command surface (proposed; final names at slice 4)
 
-- `net-mesh mesh descriptor sign | inspect`: offline, with the root key.
+- `net-mesh mesh descriptor sign | inspect`: offline, with the root key. Built.
+- `net-mesh mesh hub-contact`: what a hub is called in a descriptor. It has to
+  exist before the first descriptor does. Built.
 - `net-mesh up --mesh-descriptor <file>`: run a hub of that open mesh.
-- `net-mesh join <descriptor file or URL>#<root fingerprint>`: join an open
-  mesh. `net-mesh join public` joins the compiled-in one, with no prompt.
+- `net-mesh join <descriptor file or URL>#<root key>`: join an open mesh. The
+  root is the whole key (64 hex characters): `fingerprint()` is 64 bits, too
+  short to pin. `net-mesh join public` joins the compiled-in one, with no prompt.
 - `net-mesh up --mesh <name>`: join if not yet joined, then run. Running it
   again just runs. This is the line for a service file.
 - `wrap --mesh <name>` and `mcp serve --mesh <name>`: the same for a provider
@@ -290,6 +293,8 @@ mutation per surface that turns it red.
 encode, serial rollback refusal, expiry. The offline CLI verbs.
 *Proof:* unit tests for a forged signature, a lower serial, an expired
 descriptor and a wrong pinned root.
+*Built:* `sdk/src/enrollment/descriptor.rs` and `cli/src/commands/mesh.rs`, with
+`sdk/tests/enrollment_descriptor.rs` and `cli/tests/open_mesh.rs`.
 
 **Slice 3: join and attach in the SDK.** Move "build a mesh from an installed
 join and attach direct-then-relay" out of the CLI into `net-mesh-sdk`, and add

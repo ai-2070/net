@@ -567,6 +567,38 @@ net-mesh org leave --state-dir <DIR>
 
 Records the departure durably, then stops the running node; its next `up` runs on the mesh without the org. Local only: the org still accepts the certificate until `org remove`, and leaving is not revocation. Rejoining takes a new link approved with the org root.
 
+## `net-mesh mesh`
+
+Prepare an **open mesh**, one that anybody may join. Its join material is a **mesh descriptor**: the mesh key, the hubs and an expiry, signed by a mesh root key that stays offline. A descriptor is public, so the mesh key in it identifies the network and authenticates nobody. Never put a private mesh's key in one.
+
+These commands write and check descriptors. No command joins a mesh from one yet.
+
+### `hub-contact`
+
+```
+net-mesh mesh hub-contact --addr <HOST:PORT> [--relay <HOST:PORT>] [--state-dir <DIR>]
+```
+
+Prints how others reach this node as a hub, as `ENTITY_HEX@HOST:PORT#NOISE_PUBKEY_HEX`, with `+relay=HOST:PORT` when it is also on a relay. It creates the node's identity on first use, without a mesh key. Run it while the node is stopped. At least one of `--addr` and `--relay` is required.
+
+### `descriptor sign`
+
+```
+net-mesh mesh descriptor sign --root-identity <PATH> (--name <NAME> | --previous <PATH>)
+                              --hub <CONTACT>... [--hub-org <ORG_HEX>] [--new-key]
+                              [--valid-for <DURATION>] --out <PATH>
+```
+
+The root is an identity file from `net-mesh identity generate`. The first descriptor gets a new mesh key and serial 1. With `--previous`, the name, the mesh key and the hub organization are kept and the serial goes up by one; the hubs are always given again. `--new-key` replaces the mesh key, which cuts off every member until it has the new descriptor. `--valid-for` defaults to `365d`. An existing `--out` file is never replaced.
+
+### `descriptor inspect`
+
+```
+net-mesh mesh descriptor inspect <FILE | - | TEXT> [--root <ROOT_HEX>]
+```
+
+Checks the signature and shows the contents. Anybody can sign a descriptor with a root of their own, so the signature alone does not show that it is the right mesh. `--root` fails unless that root signed it and it has not expired.
+
 ## `net-mesh subnet`
 
 `show`, `ls`, and `tree` read a temporary supervisor's topology view. **Starts a temporary supervisor for this command; does not inspect a running node.** The issuance commands below author subnet authority offline: signed credentials and control facts for protected attachment, routing, and export. Signed artifacts use framed **canonical wire bytes**, not a JSON mirror. `inspect` decodes an artifact; it does not verify its signature. The V3 link and membership verbs below (`invite`, `join`, `leave`, `remove`, `members`, `activate`) act on a running node through its control endpoint instead.

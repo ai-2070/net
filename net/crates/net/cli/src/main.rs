@@ -168,6 +168,11 @@ enum Command {
     /// erase the delivered credentials and keep the device identity.
     Leave(commands::lifecycle::LeaveArgs),
 
+    /// Run an open mesh that anybody may join: hub contacts and the signed
+    /// descriptor.
+    #[command(subcommand)]
+    Mesh(commands::mesh::MeshCommand),
+
     /// Run a blind UDP relay (the fallback path for unreachable devices).
     #[command(subcommand)]
     Relay(commands::relay::RelayCommand),
@@ -383,6 +388,7 @@ async fn dispatch_inner(cli: Cli, deadline: Option<deadline::Deadline>) -> Resul
             commands::enrollment::run_enrollment(cmd, output, profile).await
         }
         Command::Invite(cmd) => commands::enrollment::run_invite(cmd, output, profile).await,
+        Command::Mesh(cmd) => commands::mesh::run(cmd, output, profile).await,
         Command::Relay(cmd) => commands::relay::run(cmd, output).await,
         Command::Join(args) => {
             Box::pin(commands::enrollment::run_join(args, output, profile)).await

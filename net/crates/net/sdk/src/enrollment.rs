@@ -91,6 +91,9 @@ pub mod bundle;
 // Device-side durable join: persist, redeem, verify, install.
 pub mod device;
 
+// Signed, public join material of an open mesh.
+pub mod descriptor;
+
 // Durable, issuer-bound invitation ledger for the same V3 path; not a verifier.
 // (Outer `///` docs here would resolve the module's intra-doc links in this scope.)
 pub mod store;
