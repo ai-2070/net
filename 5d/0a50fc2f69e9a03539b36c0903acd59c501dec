@@ -1,0 +1,21 @@
+docs/internal/performance/VEHICLE_TESTBED_SCENARIOS.md
+  s_fc24630b08c695::t_eda803b6051600 252,261-266,270-279
+docs/internal/plans/VEHICLE_TESTBED_PLAN.md
+  s_fc24630b08c695::t_332238f4539336 512-530
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5d0a50fc2f69e9a03539b36c0903acd59c501dec",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
