@@ -14710,8 +14710,9 @@ async fn ask_path_size(
     );
     match sink.try_send_whole(&route.frame(&packet), route.addr) {
         Ok(_) => debit.commit(),
-        // It is asked again.
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            session.path_size().not_sent(ask.nonce);
+        }
         Err(error) => {
             tracing::trace!(size = ask.size, %error, "this host sends no such datagram");
             session.path_size().refused(ask.nonce);

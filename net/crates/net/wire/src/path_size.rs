@@ -173,6 +173,15 @@ impl PathSize {
         }
     }
 
+    /// The probe `nonce` did not leave this host, for a reason that has nothing to
+    /// do with its size. It is no try, and is repeated like any other.
+    pub fn not_sent(&self, nonce: u64) {
+        let mut search = self.search.lock();
+        if let Some(asked) = search.asked.as_mut().filter(|asked| asked.nonce == nonce) {
+            asked.tries = asked.tries.saturating_sub(1);
+        }
+    }
+
     /// Packets were lost: ask for the size in use again soon.
     pub fn doubt(&self, now: Instant) {
         let mut search = self.search.lock();
@@ -361,6 +370,22 @@ mod tests {
                 assert_eq!((least, path.get()), (start, MOST), "after {lasts:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_probe_that_did_not_leave_is_no_try() {
+        let (size, start) = (PathSize::default(), Instant::now());
+        size.begin(MOST, MOST, 0, start);
+        for n in 0..20 {
+            let ask = size.due(start + n * ASK_AGAIN).expect("asked again");
+            size.not_sent(ask.nonce);
+            // The small one did leave.
+            size.answered(ask.small_nonce(), start);
+            assert_eq!((ask.size, size.get()), (MOST, Some(MOST)));
+        }
+        let ask = size.due(start + 20 * ASK_AGAIN).unwrap();
+        size.answered(ask.nonce, start);
+        assert_eq!(size.get(), Some(MOST));
     }
 
     #[test]
