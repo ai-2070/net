@@ -236,6 +236,26 @@ impl DeviceJoin {
         Ok(())
     }
 
+    /// A builder for this device on the mesh it joined, bound to `bind`: its
+    /// enrolled identity and the delivered PSK, with its Noise key announced so
+    /// that peers which learn of it through its contact can reach it. Fails
+    /// while no bundle is installed.
+    pub fn mesh_builder(
+        &self,
+        bind: std::net::SocketAddr,
+    ) -> crate::error::Result<crate::mesh::MeshBuilder> {
+        let Some(bundle) = &self.bundle else {
+            return Err(crate::error::SdkError::Config(
+                "the join has no installed bundle".to_string(),
+            ));
+        };
+        Ok(
+            crate::mesh::MeshBuilder::new(&bind.to_string(), bundle.psk().expose_bytes())?
+                .identity(self.identity.clone())
+                .announce_noise_key(true),
+        )
+    }
+
     /// When this device left the mesh, if it has.
     pub fn left_at(&self) -> Option<u64> {
         self.left_at

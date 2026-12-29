@@ -1273,7 +1273,9 @@ fn spawn_joined_link(
                     });
                     super::channel_link::lost_session(&node, &c.cred, track, &c.link);
                 }
-                match super::enrollment::attach_contact(&node, &contact, JOIN_ATTACH_WAIT).await {
+                match net_sdk::enrollment::attach::attach_contact(&node, &contact, JOIN_ATTACH_WAIT)
+                    .await
+                {
                     Ok(path) => {
                         let mut l = link.lock();
                         l.attached = true;
@@ -3745,7 +3747,9 @@ pub async fn run_up(
         Some((join, bundle)) => {
             let c = bundle.contact();
             let (path, detail) =
-                match super::enrollment::attach_contact(mesh.node(), c, JOIN_ATTACH_WAIT).await {
+                match net_sdk::enrollment::attach::attach_contact(mesh.node(), c, JOIN_ATTACH_WAIT)
+                    .await
+                {
                     Ok(path) => (Some(path.to_string()), None),
                     Err(e) => (None, Some(format!("attach failed: {e}"))),
                 };

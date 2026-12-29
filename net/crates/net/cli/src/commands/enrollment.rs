@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use net::error::AdapterError;
 use net_sdk::bootstrap_credential::{Psk, TrustDomainId};
+use net_sdk::enrollment::attach::attach_mesh;
 use net_sdk::enrollment::bundle::{MembershipIssuer, MeshContact};
 use net_sdk::enrollment::invite::{
     EnrollmentEndpoint, EnrollmentKey, InviteSpec, MembershipInvite, Relation, RelayLocator,
@@ -1800,131 +1800,6 @@ pub struct JoinArgs {
 
 pub(crate) const JOIN_SUBDIR: &str = "join";
 
-/// How long a direct mesh attach may take before the relay fallback, when the
-/// contact also names a relay. Without a relay the direct path has the whole
-/// wait.
-const DIRECT_ATTACH_WAIT: Duration = Duration::from_secs(5);
-/// Pause between direct handshake attempts inside one attach budget.
-const DIRECT_RETRY_PAUSE: Duration = Duration::from_millis(500);
-
-/// Attach `mesh` to `contact` via the routed handshake: **direct first**, the
-/// contact's blind relay only if the direct attempt fails. The session
-/// authenticates the contact's key end-to-end on either path. Returns the path
-/// used (`"direct"`, `"relay"`, or `"relay_tcp"` when the relay is reached
-/// through its TCP tunnel because UDP to it went unanswered).
-pub(crate) async fn attach_contact(
-    node: &Arc<net::adapter::net::MeshNode>,
-    contact: &MeshContact,
-    wait: Duration,
-) -> Result<&'static str, String> {
-    let deadline = tokio::time::Instant::now() + wait;
-    let mut direct_failure = None;
-    if let Some(addr) = contact.addr {
-        let budget = if contact.relay.is_some() {
-            DIRECT_ATTACH_WAIT.min(wait)
-        } else {
-            wait
-        };
-        // Keep trying within the budget: a peer that just restarted can be
-        // refused for a few heartbeats while its old session still looks
-        // busy at the other end (C3), which outlasts one handshake's retries.
-        let direct_deadline = tokio::time::Instant::now() + budget;
-        loop {
-            let attempt = tokio::time::timeout_at(
-                direct_deadline,
-                node.connect_via(addr, &contact.noise_pubkey, contact.node_id),
-            )
-            .await;
-            match attempt {
-                Ok(Ok(_)) => return Ok("direct"),
-                // The contact itself answered, and says the same over the relay.
-                Ok(Err(e @ AdapterError::SessionRefused(_))) => {
-                    return Err(format!("direct {addr}: {e}"))
-                }
-                Ok(Err(e)) => direct_failure = Some(format!("direct {addr}: {e}")),
-                Err(_) => {
-                    direct_failure = Some(format!("direct {addr}: timed out"));
-                    break;
-                }
-            }
-            if direct_deadline.saturating_duration_since(tokio::time::Instant::now())
-                < DIRECT_RETRY_PAUSE
-            {
-                break;
-            }
-            tokio::time::sleep(DIRECT_RETRY_PAUSE).await;
-        }
-    }
-    let Some(relay) = &contact.relay else {
-        return Err(direct_failure.unwrap_or_else(|| "the contact names no address".to_string()));
-    };
-    let relayed = tokio::time::timeout_at(deadline, async {
-        let addr = tokio::net::lookup_host(relay.endpoint.as_str())
-            .await
-            .map_err(|e| format!("resolve {}: {e}", relay.endpoint.as_str()))?
-            .next()
-            .ok_or_else(|| format!("{} does not resolve", relay.endpoint.as_str()))?;
-        let via = node
-            .relay_bind(addr, relay.registration)
-            .await
-            .map_err(|e| e.to_string())?;
-        node.connect_via_endpoint(via, &contact.noise_pubkey, contact.node_id)
-            .await
-            .map(|_| addr)
-            .map_err(|e| e.to_string())
-    })
-    .await;
-    let relay_failure = match relayed {
-        // Over the relay's TCP tunnel when UDP to the relay went unanswered.
-        Ok(Ok(addr)) if node.relay_tunneled(addr) => return Ok("relay_tcp"),
-        Ok(Ok(_)) => return Ok("relay"),
-        Ok(Err(e)) => format!("relay {}: {e}", relay.endpoint.as_str()),
-        Err(_) => format!("relay {}: timed out", relay.endpoint.as_str()),
-    };
-    Err(match direct_failure {
-        Some(direct) => format!("{direct}; {relay_failure}"),
-        None => relay_failure,
-    })
-}
-
-/// Build a mesh as `identity` with `psk` and attach it to `contact`
-/// ([`attach_contact`]). The local socket binds loopback for a loopback
-/// contact and the wildcard otherwise (outbound only).
-pub(crate) async fn attach_mesh(
-    identity: Identity,
-    psk: &Psk,
-    contact: &MeshContact,
-    bind: Option<SocketAddr>,
-    wait: Duration,
-) -> Result<(net_sdk::Mesh, &'static str), String> {
-    let hint = contact.addr.map(|a| a.ip()).or_else(|| {
-        contact
-            .relay
-            .as_ref()
-            .and_then(|r| r.endpoint.as_str().parse::<SocketAddr>().ok())
-            .map(|a| a.ip())
-    });
-    let bind = bind.unwrap_or_else(|| match hint {
-        Some(ip) if ip.is_loopback() => SocketAddr::new(ip, 0),
-        Some(ip) if ip.is_ipv6() => SocketAddr::from(([0u16; 8], 0)),
-        _ => SocketAddr::from(([0, 0, 0, 0], 0)),
-    });
-    let mesh = net_sdk::MeshBuilder::new(&bind.to_string(), psk.expose_bytes())
-        .map_err(|e| e.to_string())?
-        .identity(identity)
-        .build()
-        .await
-        .map_err(|e| e.to_string())?;
-    mesh.start().map_err(|e| e.to_string())?;
-    match attach_contact(mesh.node(), contact, wait).await {
-        Ok(path) => Ok((mesh, path)),
-        Err(e) => {
-            let _ = mesh.shutdown().await;
-            Err(e)
-        }
-    }
-}
-
 /// Redeem a join token: confirm the issuer, persist identity and intent,
 /// redeem, verify and install the bundle, then prove live admission separately.
 pub async fn run_join(
@@ -2104,25 +1979,18 @@ pub async fn run_join(
         None => None,
     };
     // Installation is credential state; live admission is observed separately.
-    let attach_path = match attach_mesh(
-        join.identity().clone(),
-        bundle.psk(),
-        &contact,
-        None,
-        args.wait,
-    )
-    .await
-    {
-        Ok((mesh, path)) => {
-            let _ = mesh.shutdown().await;
-            path
-        }
-        Err(e) => {
-            return Err(connection_failure(format!(
+    let attach_path =
+        match attach_mesh(join.identity().clone(), bundle.psk(), &contact, args.wait).await {
+            Ok((mesh, path)) => {
+                let _ = mesh.shutdown().await;
+                path
+            }
+            Err(e) => {
+                return Err(connection_failure(format!(
             "credentials are installed, but the live attach failed ({e}); `net-mesh up` retries it"
         )))
-        }
-    };
+            }
+        };
     emit_value(
         fmt,
         &json!({
@@ -2155,7 +2023,7 @@ pub async fn run_join(
             "attached": true,
             // `null` when the bundle was already installed before this run.
             "enroll_path": enroll_path,
-            "attach_path": attach_path,
+            "attach_path": attach_path.as_str(),
         }),
     )
     .map_err(|e| generic(format!("write result: {e}")))
@@ -2322,8 +2190,13 @@ mod tests {
             relay: None,
         };
         let started = std::time::Instant::now();
-        let refused = attach_contact(stranger.node(), &contact, Duration::from_secs(20)).await;
-        let refused = refused.unwrap_err();
+        let refused = net_sdk::enrollment::attach::attach_contact(
+            stranger.node(),
+            &contact,
+            Duration::from_secs(20),
+        )
+        .await;
+        let refused = refused.unwrap_err().to_string();
         assert!(
             refused.contains("no organization membership was shown"),
             "{refused}"

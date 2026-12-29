@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Join an open mesh with nothing but its public descriptor. Real nodes on
+//! loopback.
+#![cfg(feature = "net")]
+
+use std::path::Path;
+use std::time::Duration;
+
+use net::adapter::net::SessionPath;
+use net_sdk::bootstrap_credential::Psk;
+use net_sdk::enrollment::attach::AttachPath;
+use net_sdk::enrollment::descriptor::{
+    DescriptorError, DescriptorSpec, HubContact, MeshDescriptor,
+};
+use net_sdk::enrollment::invite::EnrollmentEndpoint;
+use net_sdk::enrollment::open_mesh::{OpenMeshError, OpenMeshJoin};
+use net_sdk::identity::Identity;
+use net_sdk::{Mesh, MeshBuilder};
+
+const NOW: u64 = 1_800_000_000;
+const KEY: [u8; 32] = [0x0A; 32];
+const WAIT: Duration = Duration::from_secs(10);
+
+fn sign(root: &Identity, serial: u64, hubs: Vec<HubContact>) -> MeshDescriptor {
+    let spec = DescriptorSpec {
+        name: "street".into(),
+        psk: Psk::new(KEY),
+        hubs,
+        hub_org: None,
+        serial,
+        not_after: NOW + 1_000,
+    };
+    MeshDescriptor::sign(root, spec).unwrap()
+}
+
+fn contact(entity: &Identity, noise_pubkey: [u8; 32], endpoint: &str) -> HubContact {
+    HubContact {
+        entity: entity.entity_id().clone(),
+        noise_pubkey,
+        endpoint: Some(EnrollmentEndpoint::parse(endpoint).unwrap()),
+        relay: None,
+    }
+}
+
+fn install(dir: &Path, root: &Identity, descriptor: MeshDescriptor) -> OpenMeshJoin {
+    let root = root.entity_id();
+    OpenMeshJoin::install(dir, Identity::generate(), descriptor, root, None, NOW).unwrap()
+}
+
+async fn hub() -> (Identity, Mesh) {
+    let identity = Identity::generate();
+    let mesh = MeshBuilder::new("127.0.0.1:0", &KEY)
+        .unwrap()
+        .identity(identity.clone())
+        .build()
+        .await
+        .unwrap();
+    mesh.start().unwrap();
+    (identity, mesh)
+}
+
+async fn started(join: &OpenMeshJoin) -> Mesh {
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let mesh = join.mesh_builder(bind).unwrap().build().await.unwrap();
+    mesh.start().unwrap();
+    mesh
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_strangers_join_by_descriptor_and_reach_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Identity::generate();
+    let (hub_id, hub) = hub().await;
+    // The first hub is gone; the second one is found by name.
+    let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let hubs = vec![
+        contact(
+            &Identity::generate(),
+            [3; 32],
+            &gone.local_addr().unwrap().to_string(),
+        ),
+        contact(
+            &hub_id,
+            *hub.public_key(),
+            &format!("localhost:{}", hub.local_addr().port()),
+        ),
+    ];
+    let descriptor = sign(&root, 1, hubs);
+
+    let mut members = Vec::new();
+    for name in ["a", "b"] {
+        let join = install(&tmp.path().join(name), &root, descriptor.clone());
+        let mesh = started(&join).await;
+        let at = join.attach(&mesh, WAIT).await.unwrap().unwrap();
+        assert_eq!((at.node_id, at.path), (hub.node_id(), AttachPath::Direct));
+        members.push(mesh);
+    }
+
+    // Neither was told about the other, and neither announced by hand.
+    let (a, b) = (&members[0], &members[1]);
+    let heard = tokio::time::timeout(Duration::from_secs(20), async {
+        while a.node().peer_announced_noise_pubkey(b.node_id()).is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    heard.await.expect("a hears of b through the hub");
+    let path = a.node().ensure_session(b.node_id(), WAIT).await.unwrap();
+    assert_eq!(path, SessionPath::Relayed);
+}
+
+#[tokio::test]
+async fn a_hub_does_not_attach_to_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, me) = (Identity::generate(), Identity::generate());
+    let descriptor = sign(&root, 1, vec![contact(&me, [3; 32], "127.0.0.1:9")]);
+    let dir = tmp.path().join("hub");
+    let join = OpenMeshJoin::install(&dir, me, descriptor, root.entity_id(), None, NOW).unwrap();
+    let mesh = started(&join).await;
+    assert_eq!(join.attach(&mesh, WAIT).await, Ok(None));
+}
+
+#[test]
+fn a_descriptor_that_is_not_the_roots_or_has_expired_installs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("join");
+    let (root, other) = (Identity::generate(), Identity::generate());
+    let made = sign(&root, 1, vec![contact(&other, [3; 32], "127.0.0.1:9")]);
+    let me = Identity::generate();
+    for (root, now) in [(&other, NOW), (&root, NOW + 1_000)] {
+        let refused =
+            OpenMeshJoin::install(&dir, me.clone(), made.clone(), root.entity_id(), None, now);
+        assert!(matches!(refused, Err(OpenMeshError::Descriptor(_))));
+        assert!(!dir.exists());
+    }
+}
+
+#[test]
+fn a_join_survives_restart_and_only_moves_forward() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("join");
+    let (root, me) = (Identity::generate(), Identity::generate());
+    let hub = |port: u16| vec![contact(&root, [3; 32], &format!("127.0.0.1:{port}"))];
+    let (first, second) = (sign(&root, 1, hub(1)), sign(&root, 2, hub(2)));
+    let source = Some("https://example.net/mesh".to_string());
+    let mut join = OpenMeshJoin::install(
+        &dir,
+        me.clone(),
+        first.clone(),
+        root.entity_id(),
+        source,
+        NOW,
+    )
+    .unwrap();
+    // One owner at a time.
+    assert!(matches!(
+        OpenMeshJoin::open(&dir),
+        Err(OpenMeshError::Storage(_))
+    ));
+    assert!(!join.refresh(first.clone(), NOW).unwrap());
+    assert!(join.refresh(second.clone(), NOW).unwrap());
+    drop(join);
+
+    let mut join = OpenMeshJoin::open(&dir).unwrap();
+    assert_eq!(join.identity().entity_id(), me.entity_id());
+    assert_eq!(join.source(), Some("https://example.net/mesh"));
+    let rolled_back = join.refresh(first, NOW);
+    let (presented, held) = (1, 2);
+    assert!(matches!(
+        rolled_back,
+        Err(OpenMeshError::Descriptor(DescriptorError::Rollback { presented: p, held: h }))
+            if (p, h) == (presented, held)
+    ));
+    let forged = sign(&Identity::generate(), 3, hub(3));
+    assert!(join.refresh(forged, NOW).is_err());
+    assert_eq!(join.descriptor(), &second);
+
+    // Leaving is remembered, and undone only on request.
+    assert!(join.leave(NOW).unwrap() && !join.leave(NOW + 1).unwrap());
+    drop(join);
+    let mut join = OpenMeshJoin::open(&dir).unwrap();
+    assert_eq!(join.left_at(), Some(NOW));
+    assert!(join.mesh_builder("127.0.0.1:0".parse().unwrap()).is_err());
+    assert!(matches!(
+        join.refresh(sign(&root, 3, hub(3)), NOW),
+        Err(OpenMeshError::Left { at: NOW })
+    ));
+    join.rejoin().unwrap();
+    assert!(join.mesh_builder("127.0.0.1:0".parse().unwrap()).is_ok());
+}

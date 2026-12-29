@@ -252,7 +252,7 @@ impl MeshDescriptor {
         Self::from_bytes(&bytes)
     }
 
-    fn from_bytes(bytes: &[u8]) -> Result<Self, DescriptorError> {
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self, DescriptorError> {
         const TRUNCATED: DescriptorError = DescriptorError::Malformed("truncated");
         let body_len = bytes.len().checked_sub(64).ok_or(TRUNCATED)?;
         let (body, sig) = bytes.split_at(body_len);
@@ -337,6 +337,11 @@ impl MeshDescriptor {
         let mut s = String::from(DESCRIPTOR_PREFIX);
         s.push_str(&URL_SAFE_NO_PAD.encode(&self.bytes));
         s
+    }
+
+    /// Canonical signed bytes, for [`Self::from_bytes`].
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// The root that signed it.

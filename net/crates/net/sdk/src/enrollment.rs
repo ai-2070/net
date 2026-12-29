@@ -94,6 +94,12 @@ pub mod device;
 // Signed, public join material of an open mesh.
 pub mod descriptor;
 
+// A node's durable membership of an open mesh.
+pub mod open_mesh;
+
+// Attach to the contact or hubs a join names: direct first, then the relay.
+pub mod attach;
+
 // Durable, issuer-bound invitation ledger for the same V3 path; not a verifier.
 // (Outer `///` docs here would resolve the module's intra-doc links in this scope.)
 pub mod store;

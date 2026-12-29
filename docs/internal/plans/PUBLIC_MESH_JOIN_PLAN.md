@@ -3,7 +3,7 @@
 ## Status
 
 **In progress** (planned 2026-12-18). No target release assigned. Branch
-`LZL0/public-net`. Slice 2 is built; no other slice is. Of the ten decisions in "The design",
+`LZL0/public-net`. Slices 2 and 3 are built; no other slice is. Of the ten decisions in "The design",
 the owner settled 7 to 10 on 2026-12-28 and then said to start, which is taken as
 accepting the recommendations of 1 to 4 and 6. Decision 5, hosting, is open and
 blocks deployment.
@@ -301,6 +301,11 @@ join and attach direct-then-relay" out of the CLI into `net-mesh-sdk`, and add
 the open-mesh join beside it. The CLI calls the SDK.
 *Proof:* `cli/tests/enrollment_workflow.rs` stays green unchanged, and a new SDK
 test joins a local open mesh.
+*Built:* `sdk/src/enrollment/attach.rs` (moved) and `open_mesh.rs`, with
+`sdk/tests/enrollment_open_mesh.rs`. Attaching announces the node first, because
+the spike showed that a node which never announced cannot be answered from beyond
+its own hub. An expired descriptor is refused when joining; a node that already
+joined keeps running on the hubs it knows.
 
 **Slice 4: the one command.** `join <descriptor>`, `up --mesh`, `up --join`,
 `wrap --mesh` and `mcp serve --mesh`.

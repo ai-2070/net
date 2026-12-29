@@ -19,6 +19,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use net::adapter::net::behavior::enrollment_storage::StorageError;
+use net_sdk::enrollment::attach::AttachPath;
 use net_sdk::enrollment::bundle::MeshContact;
 use net_sdk::enrollment::device::{DeviceJoin, DeviceJoinError};
 use net_sdk::mesh::SessionMembership;
@@ -128,7 +129,7 @@ pub(crate) async fn attach(
     bind: &str,
     peer: Option<MeshContact>,
     accepts: SessionMembership,
-) -> Result<(net_sdk::Mesh, &'static str, JoinedGuard), CliError> {
+) -> Result<(net_sdk::Mesh, AttachPath, JoinedGuard), CliError> {
     let join_dir = state_root.join(super::enrollment::JOIN_SUBDIR);
     if !join_dir.exists() {
         return Err(invalid_args(format!(
@@ -157,14 +158,9 @@ pub(crate) async fn attach(
         invalid_args("the join is not complete (no delivered bundle); finish `net-mesh join` first")
     })?;
     let bind = crate::context::parse_bind_literal(bind)?;
-    let mut psk = *bundle.psk().expose_bytes();
-    let built = net_sdk::MeshBuilder::new(&bind.to_string(), &psk)
-        .map_err(|e| invalid_args(format!("mesh bind {bind}: {e}")));
-    crate::secret::zeroize_slice(&mut psk);
-    let mesh = built?
-        .identity(join.identity().clone())
-        // Reachable by peers that learn of it through the hub.
-        .announce_noise_key(true)
+    let mesh = join
+        .mesh_builder(bind)
+        .map_err(|e| invalid_args(format!("mesh bind {bind}: {e}")))?
         .session_membership(accepts)
         .build()
         .await
@@ -186,7 +182,7 @@ pub(crate) async fn attach(
     mesh.start()
         .map_err(|e| connection_failure(format!("mesh start on {bind}: {e}")))?;
     let contact = peer.unwrap_or_else(|| bundle.contact().clone());
-    let path = super::enrollment::attach_contact(mesh.node(), &contact, ATTACH_WAIT)
+    let path = net_sdk::enrollment::attach::attach_contact(mesh.node(), &contact, ATTACH_WAIT)
         .await
         .map_err(|e| connection_failure(format!("attach to the enrolled node failed: {e}")))?;
     Ok((mesh, path, JoinedGuard { _join: join }))
