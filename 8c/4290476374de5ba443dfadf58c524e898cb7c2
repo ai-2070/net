@@ -1,0 +1,32 @@
+net/crates/net/src/adapter/net/capability_parts.rs
+  s_fc24630b08c695::t_fd96be63b2aa26 2723-2727,2800-2802,2894-2898
+  s_fc24630b08c695::t_294a39b2e83d27 2743,2765,2781
+net/crates/net/tests/capability_org_parts.rs
+  s_fc24630b08c695::t_c90167e2f026d2 762
+  s_fc24630b08c695::t_95c78d250ebeed 744-745,747,751-761,763-767,775,779-782
+  s_fc24630b08c695::t_63c89eb195dc8e 45,50,668-743
+  s_fc24630b08c695::t_5decc79d671726 748-750,768-774,776-778
+  s_fc24630b08c695::t_93bf015e10f8d0 746
+net/crates/net/src/adapter/net/capability_parts_org.rs
+  s_fc24630b08c695::t_fd96be63b2aa26 1952-1956
+net/crates/net/tests/direct_upgrade.rs
+  s_fc24630b08c695::t_cc61db27631d3e 270-271
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_0177e406496c54 8433-8436,14298,14302-14311,14321-14326,14343,14348,14350,14425-14426,36402-36403,36524,38128,38142-38151,38153,38159,38192,38663-38665,38668-38669,52316-52317,52320,52341,52426-52427,52443,52447,52456,52459,52496,52503-52507,52512,52563-52564,52567,52593,60507,62094-62101,62104
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8c4290476374de5ba443dfadf58c524e898cb7c2",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
