@@ -1,0 +1,56 @@
+net/crates/net/cli/src/commands/mod.rs
+  s_778d92749f7a73::t_43656f5be3f4ed 37
+net/crates/net/sdk/src/enrollment/open_mesh.rs
+  s_778d92749f7a73::t_50086840e66915 18,204,208-217,246-248
+  s_778d92749f7a73::t_43656f5be3f4ed 28
+  s_778d92749f7a73::t_5ecb7f037cfd8f 249-250
+net/crates/net/cli/src/commands/wrap.rs
+  s_778d92749f7a73::t_43656f5be3f4ed 151,154-164,178-186,202-204,210,315-317,352-362
+  s_778d92749f7a73::t_9ab13a674ab7b3 363-364
+net/crates/net/sdk/tests/enrollment_open_mesh.rs
+  s_778d92749f7a73::t_50086840e66915 111-116,119-138
+  s_778d92749f7a73::t_43656f5be3f4ed 117-118
+docs/internal/plans/PUBLIC_MESH_JOIN_PLAN.md
+  s_778d92749f7a73::t_4d0c9185c333ef 6,223,228-229,233-235,318-324
+net/crates/net/cli/Cargo.toml
+  s_778d92749f7a73::t_43656f5be3f4ed 138-143
+net/crates/net/sdk/src/enrollment/attach.rs
+  s_778d92749f7a73::t_43656f5be3f4ed 276
+  s_778d92749f7a73::t_50086840e66915 195-275,277-298
+net/crates/net/cli/src/commands/joined.rs
+  s_778d92749f7a73::t_43656f5be3f4ed 32-33,35-43,57,64,177-189,203
+net/crates/net/cli/src/commands/open_mesh.rs
+  s_778d92749f7a73::t_50086840e66915 1-71,81-87,99-115,117-267,269-318,330-344,361-369,371-382,385-404,407-457,480,514-574,576-579,581-587,599-624,630-636,642-658
+  s_778d92749f7a73::t_2b5f990c53b573 575,580,588-598
+  s_778d92749f7a73::t_43656f5be3f4ed 72-80,88-98,116,268,319-329,345-360,370,383-384,405-406,458-479,481-513,625-629,637-641
+net/crates/net/cli/src/commands/mcp.rs
+  s_778d92749f7a73::t_43656f5be3f4ed 118-123,126-141,200-212
+  s_778d92749f7a73::t_862a22d1b2cf49 213-218
+net/crates/net/cli/tests/open_mesh.rs
+  s_778d92749f7a73::t_727cda81da3b20 47,54-58
+  s_778d92749f7a73::t_dbd50fa036d7a1 4-7,9-10,12-13,44-46,67-129,150-178,257-504
+net/crates/net/cli/src/commands/enrollment.rs
+  s_778d92749f7a73::t_43656f5be3f4ed 385-387,431,445-446,449,485,510-512,1787-1788,1807,1813-1822,1824-1826,1836-1843,1845-1867,1971-1975,2030,2061
+net/crates/net/cli/src/commands/lifecycle.rs
+  s_778d92749f7a73::t_43656f5be3f4ed 1435-1450,1603-1606,1620-1623,1636-1639,1851-1869,2372-2374,2417-2418,3237-3243,3515-3516,3520-3521,3527-3543,3565-3580,3608,3648-3660,3681-3684,3701-3705,3847-3854,3993-3994,4002,4158,4207,4307,4331,4663,4665-4669
+web/src/content/docs/reference/cli.md
+  s_778d92749f7a73::t_4d0c9185c333ef 52-54,577-597
+net/crates/net/Cargo.lock
+  s_778d92749f7a73::t_5f4f4c86fde584 3367-3368,3379
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "618efa95afac3b8bb90f0b404b48b7dcd03e97b2",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
