@@ -1,0 +1,21 @@
+net/crates/net/src/adapter/net/mesh.rs
+  s_fc24630b08c695::t_271724762f5526 14713-14715
+net/crates/net/wire/src/path_size.rs
+  s_fc24630b08c695::t_a53017c91e1692 176-184,375-390
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "361c550795aa850bb79b0aba61e083cbd4a3cb05",
+  "prompts": {},
+  "sessions": {
+    "s_fc24630b08c695": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b773d-0b9e-4454-9944-4e787c914334",
+        "model": "unknown"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
