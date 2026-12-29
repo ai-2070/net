@@ -255,6 +255,18 @@ link overrun it, and what is lost is sent again. Raise the limit to 4 MiB
 A node with `CAP_NET_ADMIN` has that buffer without it. Relays need it most:
 all that crosses one arrives at one socket.
 
+A full packet of a transfer is 8 KB. On an Ethernet of 1,500-byte frames that is
+six IP fragments, and Linux keeps the rest of a datagram that lost one for 30 s,
+in at most 4 MiB. Some 360 lost datagrams fill that. Then every larger datagram
+to that host is dropped until the old ones time out, transfers stop, and streams
+fail, while small calls still work. `ReasmFails` in `/proc/net/snmp` counts up
+when it happens. If the network loses packets at all, give up on such a datagram
+sooner and make room for more:
+
+```bash
+sysctl -w net.ipv4.ipfrag_time=1 net.ipv4.ipfrag_high_thresh=67108864
+```
+
 ### Memory use
 
 `send-blob` and `recv-blob` **stream to and from disk** — they never hold
