@@ -162,7 +162,9 @@ the handshake, which is slice 8. Its design has to cover all of them.
 | Make a node send small UDP packets to an address of the stranger's choice (4 trains in 10 s per source, 8 at once). | read |
 | Fill the 64 MiB queue of inbound events, which these commands never drain. | read |
 
-The owner put the open rows off on 2026-12-29, to go on with slice 9. The intended
+The owner put the open rows off on 2026-12-29, to go on with slice 9.
+[`OPEN_MESH_ADMISSION_DESIGN.md`](OPEN_MESH_ADMISSION_DESIGN.md) has the design
+(slice 8). In short, the intended
 fixes, all for open meshes only (`public_psk`); nothing here is built or tried:
 
 1. **Sign for the node id in the first handshake message**, in the place where an
@@ -413,6 +415,10 @@ against the deployed mesh.
 **Slice 8: per-identity admission at hubs.** Design only, as a `_DESIGN.md`.
 Slices 9 and 11 make it more urgent, and slice 1 found that deployment needs it.
 It has to cover every open row of "What a stranger can do".
+*Written:* [`OPEN_MESH_ADMISSION_DESIGN.md`](OPEN_MESH_ADMISSION_DESIGN.md). It
+finds that the proof of a node id already exists in the handshake as the restart
+proof, and that all of it should be in the first release that has open meshes. It
+has three decisions for the owner.
 
 **Slice 9: put something up.** `wrap --mesh <name> --public`: any member may
 call the tool. Refused for a server that holds credentials or whose credential
