@@ -296,9 +296,6 @@ gh run list -L 40 --json databaseId,headBranch,workflowName,status,conclusion \
   -q '.[]|select(.headBranch|endswith("vX"))|"\(.databaseId) \(.headBranch) \(.workflowName) \(.status) \(.conclusion)"'
 ```
 
-`natsim-enroll` and `Panic strategy witness` also run on every tag. They
-publish nothing.
-
 ## Step 10: Wait for the crates, then push `cli` and `deck`
 
 `net-cli` and `net-deck` depend on `net-mesh`, `net-mesh-sdk` and

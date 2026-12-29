@@ -19,6 +19,9 @@ on:
     # still gets caught before a release.
     - cron: "17 4 * * 1"
   push:
+    # Branches only: GitHub does not apply `paths` to tag pushes, so without
+    # this filter every release tag runs the workflow again on one commit.
+    branches: ["**"]
     paths:
       - "net/crates/net/Cargo.toml"
       - "net/crates/net/bindings/python/Cargo.toml"
