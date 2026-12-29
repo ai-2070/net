@@ -115,7 +115,9 @@ fn a_sealed_repair_opens_only_for_a_current_member_asking_directly() {
 
     // The happy path.
     let parsed = SealedOrgRepair::parse(&sealed).expect("parse");
-    parsed.check_binding(from, now).expect("direct and fresh");
+    parsed
+        .check_binding(from, now, 0)
+        .expect("direct and fresh");
     let opened = parsed
         .open(&key, &org.org_id(), &floors, now, 0)
         .expect("a current member opens");
@@ -133,22 +135,33 @@ fn a_sealed_repair_opens_only_for_a_current_member_asking_directly() {
 
     // Relayed: delivered by someone else.
     assert_eq!(
-        parsed.check_binding(from ^ 1, now).unwrap_err(),
+        parsed.check_binding(from ^ 1, now, 0).unwrap_err(),
         OrgRepairRefusal::NotSessionPeer
     );
     // Stale, either direction.
     assert_eq!(
         parsed
-            .check_binding(from, now + ORG_REPAIR_MAX_SKEW_SECS + 1)
+            .check_binding(from, now + ORG_REPAIR_MAX_SKEW_SECS + 1, 0)
             .unwrap_err(),
         OrgRepairRefusal::Stale
     );
     assert_eq!(
         parsed
-            .check_binding(from, now - ORG_REPAIR_MAX_SKEW_SECS - 1)
+            .check_binding(from, now - ORG_REPAIR_MAX_SKEW_SECS - 1, 0)
             .unwrap_err(),
         OrgRepairRefusal::Stale
     );
+    // Clocks as far apart as the node's authority allows for: repair works
+    // wherever admission does, and no further.
+    for off in [now - 300, now + 300] {
+        assert_eq!(parsed.check_binding(from, off, 300), Ok(()));
+    }
+    for off in [now - 301, now + 301] {
+        assert_eq!(
+            parsed.check_binding(from, off, 300),
+            Err(OrgRepairRefusal::Stale)
+        );
+    }
     // A non-member: another audience key.
     assert_eq!(
         parsed

@@ -46,8 +46,9 @@ pub const SEALED_ORG_REPAIR_VERSION: u8 = 0x01;
 /// Signing and associated-data domain of a [`SealedOrgRepair`].
 pub const ORG_REPAIR_DOMAIN: &[u8] = b"net.cap.org-repair.v1";
 
-/// How far a sealed repair's `issued_at` may be from the receiver's clock.
-/// Bounds how long a captured request can be replayed, by the asker's own
+/// How far a sealed repair's `issued_at` may be from the receiver's clock,
+/// unless the receiver's authority allows for clocks further apart
+/// (`verification_skew_secs`, at most 300 s). Bounds how long a captured request can be replayed, by the asker's own
 /// session peer only (the request must come from the asker itself).
 pub const ORG_REPAIR_MAX_SKEW_SECS: u64 = 60;
 
@@ -118,7 +119,8 @@ pub enum OrgRepairRefusal {
     /// The asker is not the session peer that delivered it: a sealed request
     /// is never relayed.
     NotSessionPeer,
-    /// `issued_at` is further than [`ORG_REPAIR_MAX_SKEW_SECS`] from now.
+    /// `issued_at` is further from now than [`ORG_REPAIR_MAX_SKEW_SECS`] and
+    /// the authority's own tolerance.
     Stale,
     /// The asker's signature does not verify.
     BadSignature,
@@ -248,11 +250,18 @@ impl<'a> SealedOrgRepair<'a> {
 
     /// The cheap checks, before any cryptography: the asker must be the
     /// session peer that delivered it, and `issued_at` must be fresh.
-    pub fn check_binding(&self, from_node: u64, now_secs: u64) -> Result<(), OrgRepairRefusal> {
+    /// `skew_secs` is the tolerance of this node's authority: a member whose
+    /// announcements and calls it takes must be able to ask it for a part.
+    pub fn check_binding(
+        &self,
+        from_node: u64,
+        now_secs: u64,
+        skew_secs: u64,
+    ) -> Result<(), OrgRepairRefusal> {
         if from_node == 0 || self.asker.node_id() != from_node {
             return Err(OrgRepairRefusal::NotSessionPeer);
         }
-        if self.issued_at.abs_diff(now_secs) > ORG_REPAIR_MAX_SKEW_SECS {
+        if self.issued_at.abs_diff(now_secs) > skew_secs.max(ORG_REPAIR_MAX_SKEW_SECS) {
             return Err(OrgRepairRefusal::Stale);
         }
         Ok(())

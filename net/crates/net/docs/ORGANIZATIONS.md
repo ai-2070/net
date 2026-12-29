@@ -169,6 +169,14 @@ Supporting types: `ScopedDiscoveryStore`, `ScopedDiscoveryState`,
 `ScopedAnnRelayGate`, `ScopedRelayAdmit`, `ScopedCapabilityRelayFrame`,
 `OrgAudienceSecret`, `OrgAudienceLeases`, `CapabilityAudienceScope`.
 
+**Clocks that differ.** `verification_skew_secs` (at most 300) is how far apart
+an authority lets the clocks of members be. It covers discovery as it covers
+admission: a member goes on seeing a provider's services for that long after
+their signed expiry, and answers a request for a part that is that old or that
+early (never less than 60 s). An announcement lives 300 s and is renewed at half
+of that, so a member whose clock is more than 150 s ahead of its providers and
+whose authority allows for less loses sight of them now and then.
+
 ## Revocation floors, and why they persist
 
 An in-memory monotone merge of `OrgRevocationBundle` floors is **not enough.**
