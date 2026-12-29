@@ -169,6 +169,14 @@ Supporting types: `ScopedDiscoveryStore`, `ScopedDiscoveryState`,
 `ScopedAnnRelayGate`, `ScopedRelayAdmit`, `ScopedCapabilityRelayFrame`,
 `OrgAudienceSecret`, `OrgAudienceLeases`, `CapabilityAudienceScope`.
 
+**Clocks that differ.** `verification_skew_secs` (at most 300) is how far apart
+an authority lets the clocks of members be. It covers discovery as it covers
+admission: a member goes on seeing a provider's services for that long after
+their signed expiry, and answers a request for a part that is that old or that
+early (never less than 60 s). An announcement lives 300 s and is renewed at half
+of that, so a member loses sight of its providers now and then once its clock is
+ahead of theirs by more than 150 s and the tolerance together.
+
 ## Revocation floors, and why they persist
 
 An in-memory monotone merge of `OrgRevocationBundle` floors is **not enough.**
@@ -318,10 +326,28 @@ org.call_client_stream(service).await?;                           // client-stre
 org.call_duplex(service).await?;                                  // duplex
 
 mesh.serve_org(service, OrgAccess::{SameOrg, Granted}, handler)?;           // unary
+mesh.serve_org_from(service, access, subnets, handler)?;                    // unary, callers in these subnets only
 mesh.serve_org_streaming(service, access, handler)?;                        // server-streaming
 mesh.serve_org_client_stream(service, access, handler)?;                    // client-streaming
 mesh.serve_org_duplex(service, access, handler)?;                           // duplex
 ```
+
+**Callers from named subnets (Rust, unary).** `serve_org` does not look at which
+subnet a caller is in: any member with the grant is answered. `serve_org_from`
+also asks that the caller is attached, at this provider, to one of the named
+subnets or to one inside it. A caller calls
+`mesh.stay_in_subnet(credentials, subnet)` once, and its node attaches at every
+peer it has a session with, now and after each reconnect.
+`mesh.attach_to_subnet_at(provider, credentials, subnet, timeout)` does it at one
+peer, for one session. The provider reads what it verified then, before any
+signature of the call, and again just before it records the call. So a caller is
+out as soon as its subnet credentials expire or are revoked. A floor for a whole
+scope, or a new topology epoch, drops every attachment under that authority; the
+provider tells those members, and the ones it is not about are back within about a
+second. Naming another subnet leaves the first one, also where the new one is
+refused, and `mesh.leave_subnet()` leaves for good. The service stays
+discoverable from outside, and a refusal is the same coarse `Denied` as any
+other.
 
 Every shape runs the same admission order above (the streaming proof kinds
 and the session fence included) and every handle surfaces the same frozen

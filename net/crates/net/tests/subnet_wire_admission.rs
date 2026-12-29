@@ -157,6 +157,32 @@ async fn a_device_is_admitted_over_the_wire_and_refused_after_removal() {
     assert_eq!(v.subnet_context_for(c_kp.node_id()), Some(c_ctx));
 }
 
+/// A challenge that is gone when its answer arrives, as after a repeated
+/// presentation, is not a verdict on the credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spent_challenge_starts_the_exchange_over() {
+    let v = node(&EntityKeypair::generate(), true).await;
+    let b_kp = EntityKeypair::generate();
+    let b = node(&b_kp, false).await;
+    connect(&b, &v).await;
+
+    // The verifier keeps a few challenges for each peer: new ones push out the
+    // one that B is about to answer.
+    let (verifier, peer) = (v.clone(), b_kp.node_id());
+    let crowd = std::thread::spawn(move || {
+        let begun = std::time::Instant::now();
+        while begun.elapsed() < Duration::from_millis(50) {
+            verifier.issue_subnet_challenge(peer).expect("a session");
+        }
+    });
+    let set = direct(&b_kp, 1);
+    b.present_subnet_credentials(v.node_id(), &set, scope(), SubnetRights::ATTACH, T)
+        .await
+        .expect("admitted in the end");
+    crowd.join().unwrap();
+    assert!(v.subnet_context_for(b_kp.node_id()).is_some());
+}
+
 /// Delegated (one-hop) credentials are admitted over the wire too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delegated_credentials_are_admitted_over_the_wire() {

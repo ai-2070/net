@@ -103,7 +103,7 @@ Channels carry policy and names; they do not carry membership. To publish the sa
 `SubscriberRoster` in `channel/roster.rs` tracks, for every `ChannelId`, the set of peer `node_id`s that have subscribed. The roster is populated by the `SUBPROTOCOL_CHANNEL_MEMBERSHIP` subprotocol (`0x0A00`, carrying `Subscribe` / `Unsubscribe` / `Ack` messages) and reaped automatically when the failure detector marks a peer `Failed`.
 
 - `MeshNode::subscribe_channel(publisher_node_id, channel)` and `unsubscribe_channel(...)` send one `Subscribe` / `Unsubscribe` and block until the `Ack` (or the configured `membership_ack_timeout`).
-- Incoming `Subscribe` packets are authorized by `max_channels_per_peer` cap, then by the `ChannelConfigRegistry` (if one is set via `MeshNode::set_channel_configs`): unknown channel names are rejected with `AckReason::UnknownChannel`. Full capability / token checks are a follow-up.
+- Incoming `Subscribe` packets are authorized by `max_channels_per_peer` cap, then by the `ChannelConfigRegistry` (if one is set via `MeshNode::set_channel_configs`): unknown channel names are rejected with `AckReason::UnknownChannel`. A peer that asks for very many of those (1,024 at once by default, then 17 a second) hears `RateLimited` instead until it slows down. Full capability / token checks are a follow-up.
 - `MeshNode::roster()` exposes the live roster for diagnostics.
 
 ### `ChannelPublisher` API

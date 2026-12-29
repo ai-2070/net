@@ -25,7 +25,7 @@ use super::behavior::org_revocation::{
 use super::cortex::{RpcCodecError, RpcHeader, RpcRequestPayload};
 use super::identity::EntityId;
 use super::mesh::{MeshNode, SubnetGatewayAuthorityState};
-use super::subnet::SubnetExportBinding;
+use super::subnet::{SubnetExportBinding, SubnetRef, SubnetRights, VerifiedSubnetContext};
 
 /// blake3 `derive_key` context for the canonical org-RPC request
 /// digest (E1.7). Distinct, versioned domain string so a future wire
@@ -256,7 +256,12 @@ pub fn verify_provider_authority(
     // verification.
     authority
         .config
-        .self_verify_at(&provider, &floors, clock.wall_secs())
+        .self_verify_known_at(
+            &provider,
+            &floors,
+            clock.wall_secs(),
+            mesh.verified_credentials(),
+        )
         .map_err(|_| AdmissionDenied::ProviderAuthorityUnavailable)?;
     // A poison could have raced in after the check above; deny rather
     // than admit against a durability-uncertain store.
@@ -393,6 +398,32 @@ pub fn verify_subnet_export(
     })
 }
 
+/// Whether `caller`, calling over its session as `from_node`, is admitted here
+/// to one of `subnets` or to a subnet inside one. Returns the context it was
+/// admitted under, for the stability recheck before the call is recorded.
+///
+/// It reads what this node verified when the peer presented its credentials
+/// and checks no signature. The context belongs to one session and lapses when
+/// it expires or a revocation moves the authority's epoch, so a caller is
+/// outside from that moment and after a reconnect until it presents again.
+pub fn verify_caller_subnet(
+    mesh: &MeshNode,
+    from_node: u64,
+    caller: &EntityId,
+    subnets: &[SubnetRef],
+) -> Result<VerifiedSubnetContext, AdmissionDenied> {
+    mesh.subnet_context_for(from_node)
+        .filter(|ctx| {
+            ctx.subject == *caller
+                && ctx.rights.contains(SubnetRights::ATTACH)
+                && subnets.iter().any(|subnet| {
+                    subnet.authority == ctx.authority
+                        && subnet.path.is_ancestor_or_self_of(ctx.attachment)
+                })
+        })
+        .ok_or(AdmissionDenied::CallerOutsideSubnets)
+}
+
 /// The visibility of a registered capability (E1.1). Emission projects by
 /// visibility (Kyra OA3 ruling): `Public` → plaintext CAP-ANN; the two scoped
 /// forms → an encrypted `ScopedCapabilityAnnouncement` ONLY, never plaintext.
@@ -451,6 +482,9 @@ pub struct RegisteredRpcService {
     /// `None` for every non-subnet-exported mode: those services are
     /// org-protected but not bound to a gateway boundary.
     subnet_export: Option<SubnetExportBinding>,
+    /// The subnets a caller must be admitted to, one of them at least.
+    /// `None` when the service does not ask.
+    callers_from: Option<Arc<[SubnetRef]>>,
     /// Test-only (review-7 RED negative control): when set, the protected
     /// dispatch bypasses ONLY `verify_org_admission` for this registration. Never
     /// selectable from a production constructor; compiled out entirely without
@@ -484,6 +518,7 @@ impl RegisteredRpcService {
             admission: OrgAdmission::PublicAuthenticated,
             provider_policy: Arc::new(|_| true),
             subnet_export: None,
+            callers_from: None,
             #[cfg(test)]
             red_witness_disabled: false,
         }
@@ -510,6 +545,7 @@ impl RegisteredRpcService {
             admission,
             provider_policy,
             subnet_export: None,
+            callers_from: None,
             #[cfg(test)]
             red_witness_disabled: false,
         })
@@ -533,6 +569,7 @@ impl RegisteredRpcService {
             admission: OrgAdmission::OwnerDelegated,
             provider_policy,
             subnet_export: None,
+            callers_from: None,
             #[cfg(test)]
             red_witness_disabled: false,
         }
@@ -558,6 +595,7 @@ impl RegisteredRpcService {
             admission: OrgAdmission::CrossOrgGranted,
             provider_policy,
             subnet_export: None,
+            callers_from: None,
             #[cfg(test)]
             red_witness_disabled: false,
         }
@@ -580,6 +618,7 @@ impl RegisteredRpcService {
             admission: OrgAdmission::OwnerOrGranted,
             provider_policy,
             subnet_export: None,
+            callers_from: None,
             #[cfg(test)]
             red_witness_disabled: false,
         }
@@ -612,9 +651,22 @@ impl RegisteredRpcService {
             admission,
             provider_policy,
             subnet_export: Some(export),
+            callers_from: None,
             #[cfg(test)]
             red_witness_disabled: false,
         })
+    }
+
+    /// Take calls only from peers admitted to one of `subnets`, or to a
+    /// subnet inside one. Checked on every call by [`verify_caller_subnet`].
+    pub fn from_subnets(mut self, subnets: Arc<[SubnetRef]>) -> Self {
+        self.callers_from = Some(subnets);
+        self
+    }
+
+    /// The subnets this service takes calls from, if it asks.
+    pub fn callers_from(&self) -> Option<&[SubnetRef]> {
+        self.callers_from.as_deref()
     }
 
     /// The exact subnet crossing this service exports through, if the
@@ -676,6 +728,7 @@ impl std::fmt::Debug for RegisteredRpcService {
             .field("visibility", &self.visibility)
             .field("admission", &self.admission)
             .field("provider_policy", &"<fn>")
+            .field("callers_from", &self.callers_from)
             .finish()
     }
 }

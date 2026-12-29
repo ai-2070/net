@@ -1803,7 +1803,8 @@ jobs:
           python3 "$CHECK" \
             --junit target/nextest/default/junit.xml \
             --suite capability_org_parts \
-            --min 9 \
+            --min 10 \
+            a_lost_change_is_noticed_without_another_one \
             a_non_member_relay_forwards_but_never_learns_entries \
             a_non_member_cannot_obtain_an_org_part_by_want \
             a_spliced_or_replayed_org_part_is_refused \

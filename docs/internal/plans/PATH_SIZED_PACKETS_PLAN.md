@@ -1,0 +1,106 @@
+# Packets that fit the path
+
+## Status
+
+**Draft for review** (2026-12-29, revision 1). No target release. Nothing here is built.
+The code references are to `3d95255d0` on `LZL0/car-subsytems`.
+
+## The gap
+
+Net fills packets up to 8,192 bytes (`MAX_PACKET_SIZE`, `wire/src/protocol.rs`) and leaves
+it to IP to cut them. On Ethernet, with 1,500 bytes in a frame, a full packet is six IP
+fragments. That has two costs:
+
+- **Loss counts six times.** One lost fragment loses the packet, and all of it is sent
+  again (item 126 of
+  [`PERF_AUDIT_2026_12_23_FAILURE_MODES.md`](../misc/PERF_AUDIT_2026_12_23_FAILURE_MODES.md)).
+- **On Linux, large packets stop altogether.** The kernel keeps the rest of a broken
+  datagram for 30 s, in at most 4 MiB. About 360 of them fill that. From then on every
+  datagram over 1,500 bytes to that host is dropped until the old ones time out.
+  Reliable streams give up in the meantime. Small calls go on, so the node looks well.
+
+The vehicle testbed measured the second one, with an update of 117 MB/s through the
+gateway ([numbers](../performance/VEHICLE_TESTBED_SCENARIOS.md#an-update-over-cables-that-lose-packets)):
+
+| Packets | Frames lost | Result |
+|---|---|---|
+| 8 KB | 0.1 % | streams fail |
+| 1.3 KB | 0.5 % | 117 MB/s, a sender waits 27 ms at most |
+| 1.3 KB | 2 % | 117 MB/s, a sender waits 52 ms at most |
+
+It needs no fault of the network. Any path that loses 12 large packets a second for 30 s
+gets there, such as Wi-Fi or a busy switch.
+
+## The design
+
+**A session has a packet size, and nothing it sends is larger.** Announcement parts
+already work like this: they are at most 1,232 bytes.
+
+1. **How large.** 1,232 bytes until the path is known to take more. That fits every IPv6
+   path. A loopback address starts at 8,192. For others the sender tries the size
+   of an Ethernet frame, and later larger ones, with a padded packet that must not be
+   fragmented; an answer raises the size. Across a relay the size is found from end to
+   end, as a relay forwards the packet as it is.
+2. **Batches** are filled up to that size and not to `MAX_PAYLOAD_SIZE`. This needs
+   nothing from the receiver: it takes smaller packets today.
+3. **An event that is larger than a packet** is cut into pieces with the fields the header
+   has for that (`fragment_id`, `fragment_offset`, `frag_flags`). Each piece is a packet
+   with its own sequence, so only the lost one is sent again. A browser peer is sent
+   pieces already (`flush_stream_fragment_group`), and `rtc/fragment.rs` puts them together.
+   Over UDP nothing does. A receiver that can says so with a tag.
+4. **To a peer without the tag** an event goes as it does today, in one large packet.
+
+### Limits that have to change
+
+- A group has at most 8 pieces, because a piece was 8 KB. An event of 8,104 bytes needs
+  7 pieces at 1,232.
+- A session has at most 8 groups open and drops one after 2 s. A fast transfer has far
+  more than 8 events on the way. The limit has to be in bytes, and tied to the stream's
+  window.
+- Reassembly is done only for `PeerAddr::Rtc`, to keep a lookup off the UDP path. A test
+  of `frag_flags`, which is in the header already, costs less than that.
+
+### What it costs
+
+About six times as many packets for bulk data, so more seals and more system calls per
+byte. Linux can send many of one size with one call (`UDP_SEGMENT`). The cost has not been
+measured: the runs above are limited to 117 MB/s. Phase 1 measures it before anything
+changes by default.
+
+## Alternatives considered
+
+- **Tell people to change the kernel's settings.** `TRANSFER.md` does. It needs root on
+  every host, and loss still counts six times.
+- **Cut a sealed packet into datagrams below Net's own packets.** Less to change, and all
+  kinds of packets get it at once. But a lost piece still loses all 8 KB, and the pieces
+  would have to be kept before anything proves who sent them, which is the kernel's
+  problem again in our memory.
+- **1,232 bytes always.** Simplest, and the wrong choice for loopback and for networks
+  with 9,000-byte frames.
+
+## Phases
+
+1. **Batches, and the cost.** Points 1 and 2 with a size set by configuration, no
+   discovery. Off by default.
+   - **Proof:** no datagram of a batch of small events is over the size. Throughput and
+     processor time at 1,232, 1,452 and 8,192 bytes, on loopback and on the
+     testbed's cables.
+2. **Large events over UDP.** Points 3 and 4 with the new limits.
+   - **Proof:** the testbed's update runs at 0.5 % loss with the kernel's default
+     settings. A 0.51 node still takes every event. The limits hold against a peer that
+     opens groups and never ends them.
+3. **Finding the size**, and on by default.
+   - **Proof:** a path whose size falls while it is in use goes on working. A relay
+     between two sizes works.
+
+## Decisions to make
+
+1. **Is it on by default in 0.52?** Proposed: phases 1 and 2 in 0.52 and off by default,
+   unless phase 1 shows that it costs little.
+2. **What about the leaf and the bindings?** Proposed: they follow in phase 3. They take
+   smaller packets today.
+
+## Not in scope
+
+- A limit on how fast a node sends; that is the congestion window's job.
+- Correcting losses without sending again.

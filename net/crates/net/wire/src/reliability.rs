@@ -269,6 +269,19 @@ pub trait ReliabilityMode: Send + Sync {
     /// [`Self::on_nack`] for the `Arc`-sharing contract.
     fn get_timed_out(&mut self) -> Vec<Arc<RetransmitDescriptor>>;
 
+    /// The newest packet, to be sent once more, if its acknowledgement is late.
+    ///
+    /// When the last packet of a burst is lost, nothing arrives behind it and
+    /// the receiver cannot ask for it. The timeout leaves room for a path that
+    /// just got slower: at least 25 ms, where a round trip can take a tenth of
+    /// one. This does not wait for that (RFC 8985 §7). It costs a duplicate if
+    /// the packet was not lost, so it says nothing about the path: no loss, no
+    /// backoff, and no attempt less. If more is missing, the receiver sees that
+    /// now and asks for it. Default: nothing.
+    fn take_tail_probe(&mut self) -> Option<Arc<RetransmitDescriptor>> {
+        None
+    }
+
     /// The lost packets that the congestion window has room for now, after an
     /// acknowledgement. [`Self::get_timed_out`] returns them as well, but only
     /// as often as it is called. Default: nothing.
@@ -1209,6 +1222,22 @@ impl ReliableStream {
         }
     }
 
+    /// What a probe waits beyond the round trip: a receiver may keep an
+    /// acknowledgement for 2 ms, and be as late again.
+    const PROBE_MARGIN: Duration = Duration::from_millis(4);
+
+    /// When the newest packet is late enough for
+    /// [`ReliabilityMode::take_tail_probe`]. Never without a known round trip,
+    /// nor on a carrier that repairs its own losses.
+    fn probe_wait(&self) -> Option<Duration> {
+        let path = self.share.path();
+        if !path.least_timeout().is_zero() {
+            return None;
+        }
+        let round_trip = self.srtt.or_else(|| path.round_trip())?;
+        Some(round_trip + round_trip.max(self.rttvar * 4) + Self::PROBE_MARGIN)
+    }
+
     /// How long a packet that has already been retransmitted
     /// `retries` times waits before the timeout backstop resends it
     /// again: the RTO doubled once per attempt (RFC 6298 §5.5's
@@ -1744,6 +1773,18 @@ impl ReliabilityMode for ReliableStream {
         self.resend_lost(now)
     }
 
+    fn take_tail_probe(&mut self) -> Option<Arc<RetransmitDescriptor>> {
+        let wait = self.probe_wait()?;
+        let now = SystemClock::now();
+        let newest = self.window.packets_mut().0.next_back()?;
+        let first = newest.first_sent_at.is_none() && !newest.lost;
+        if !first || now.duration_since(newest.sent_at) < wait {
+            return None;
+        }
+        newest.sent_again(now);
+        Some(Arc::clone(&newest.descriptor))
+    }
+
     fn take_failed(&mut self) -> bool {
         std::mem::take(&mut self.failed)
     }
@@ -2167,6 +2208,38 @@ mod tests {
             resent.iter().any(|d| d.seq == 0),
             "oldest in-flight packet must still be retransmittable"
         );
+    }
+
+    /// The newest packet goes out once more, soon after its acknowledgement is
+    /// late, and that is no loss to the path or to the stream.
+    #[test]
+    fn a_late_tail_is_probed_once() {
+        let mut s = ReliableStream::with_settings(Duration::from_secs(5), 32, 7);
+        s.on_send(descriptor(0, Bytes::from_static(b"p")));
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(s.take_tail_probe().is_none(), "no round trip is known yet");
+        s.srtt = Some(Duration::from_millis(1));
+        s.on_send(descriptor(1, Bytes::from_static(b"p")));
+        s.on_send(descriptor(2, Bytes::from_static(b"p")));
+        assert!(s.take_tail_probe().is_none(), "too early");
+        std::thread::sleep(Duration::from_millis(15));
+        let window = s.share.path().window();
+        assert_eq!(s.take_tail_probe().unwrap().seq, 2);
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(s.take_tail_probe().is_none(), "once");
+        assert_eq!(s.share.path().window(), window);
+        assert_eq!(s.share.counted().1, 0, "nothing counts as lost");
+        assert!(s.window.packets().iter().all(|p| p.retries == 0));
+
+        // The next newest one gets its own, unless the carrier is reliable.
+        s.on_send(descriptor(3, Bytes::from_static(b"p")));
+        std::thread::sleep(Duration::from_millis(15));
+        s.share.path().set_reliable_carrier(true);
+        assert!(s.take_tail_probe().is_none());
+        s.share.path().set_reliable_carrier(false);
+        assert_eq!(s.take_tail_probe().unwrap().seq, 3);
+        assert!(s.on_ack(4, SENT));
+        assert!(s.take_tail_probe().is_none());
     }
 
     /// RECONNECTION_LATENCY_PLAN slice 6: a fresh send collects the packets

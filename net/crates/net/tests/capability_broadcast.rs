@@ -976,8 +976,8 @@ async fn in_window_burst_coalesces_to_newest() {
 
 /// RECONNECTION_LATENCY_PLAN slice 1: the window limits sustained churn,
 /// not a burst. With `announce_burst = 2`, the two announces right after
-/// the leading edge go out at once; the third coalesces into the
-/// trailing-edge flush like any in-window announce without a token.
+/// the leading edge go out at once; those after them coalesce, and settle in
+/// about the time the burst took.
 #[tokio::test]
 async fn in_window_announces_within_the_burst_go_out_at_once() {
     let window = Duration::from_secs(3);
@@ -1013,24 +1013,25 @@ async fn in_window_announces_within_the_burst_go_out_at_once() {
         );
     }
 
-    // The bucket is empty: the next in-window announce is withheld until
-    // the trailing edge.
-    a.announce_capabilities(CapabilitySet::new().add_tag("bucket:v4"))
-        .await
-        .expect("in-window announce without a token");
-    let v4 = CapabilityFilter::new().require_tag("bucket:v4");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The bucket is empty: the rest of a longer burst coalesces, and its
+    // newest set is out long before the window ends. A node with more
+    // services than the bucket holds used to stay unknown until then.
+    let before = b.capability_part_stats().parts_received;
+    for n in 0..40 {
+        a.announce_capabilities(CapabilitySet::new().add_tag(format!("bucket:late{n}")))
+            .await
+            .expect("in-window announce without a token");
+    }
+    let newest = CapabilityFilter::new().require_tag("bucket:late39");
     assert!(
-        !b.find_nodes_by_filter(&v4).contains(&a_id),
-        "an in-window announce past the burst hit the wire at once",
-    );
-    assert!(
-        wait_until_for(&b, window + Duration::from_secs(2), |n| {
-            n.find_nodes_by_filter(&v4).contains(&a_id)
-        })
+        wait_until_for(&b, window / 3, |n| n
+            .find_nodes_by_filter(&newest)
+            .contains(&a_id))
         .await,
-        "the announce past the burst was never flushed",
+        "the end of a burst waited for the window",
     );
+    let parts = b.capability_part_stats().parts_received - before;
+    assert!(parts <= 10, "{parts} parts for 40 announces in a row");
 }
 
 // =========================================================================

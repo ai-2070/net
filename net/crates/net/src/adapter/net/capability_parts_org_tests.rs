@@ -253,9 +253,10 @@ fn a_reflood_carries_parts_a_member_that_missed_the_era_can_still_take() {
         member.ingest(
             7,
             o.kp.entity_id(),
-            &plain(envelope),
+            plain(envelope),
             envelope,
             cert,
+            0,
             at(1, reflood_at),
         );
     }
@@ -329,9 +330,10 @@ fn a_keep_alive_reseals_the_renewed_parts_so_a_late_peer_gets_them_unexpired() {
         member.ingest(
             1,
             o.kp.entity_id(),
-            &plain(envelope),
+            plain(envelope),
             envelope,
             cert,
+            0,
             at(1, late),
         );
     }
@@ -608,9 +610,10 @@ fn member_with(n: usize, org_keys: &OrgKeypair) -> Member {
         org.ingest(
             5,
             provider.entity_id(),
-            &part,
+            part,
             envelope.as_bytes(),
             cert,
+            0,
             at(1, now_ms),
         );
     }
@@ -622,6 +625,49 @@ fn member_with(n: usize, org_keys: &OrgKeypair) -> Member {
         cert,
         at_ms: now_ms,
     }
+}
+
+/// A member whose clock is ahead sees a provider's services for as long as its
+/// authority allows for that: until the signed expiry and the tolerance have
+/// both passed, and not at all with no tolerance.
+///
+/// RED against holding a part until its signed expiry alone: the envelope was
+/// taken, and its services were gone or never there.
+#[test]
+fn a_member_whose_clock_is_ahead_holds_services_for_the_tolerance_too() {
+    const TTL: u64 = 300;
+    let origin = OrgParts::new();
+    let mut o = Origin {
+        kp: EntityKeypair::generate(),
+        version: 0,
+    };
+    let set = services(3);
+    o.sync(&origin, &set, NOW_MS, &Seals::default());
+    let sent = origin.own_for(7, 1);
+    // What a member `ahead` seconds ahead that allows for `skew_secs` finds.
+    let found = |ahead: u64, skew_secs: u64| {
+        let member = OrgParts::new();
+        let now = at(1, NOW_MS + ahead * 1_000);
+        for send in &sent {
+            let envelope = send.envelope();
+            let part = plain(envelope);
+            let (from, cert) = (o.kp.entity_id(), cert_at(NOW_MS));
+            member.ingest(7, from, part, envelope, cert, skew_secs, now);
+        }
+        let records = member.housekeeping(now, None, skew_secs, &|_| true).records;
+        let live = |record: &OrgRecord| record.expires_at > now.unix_ms / 1_000;
+        let services = records.into_iter().filter(live).flat_map(|r| r.services);
+        services.count()
+    };
+    assert_eq!(found(TTL - 1, 0), set.len(), "not expired yet");
+    assert_eq!(found(TTL, 0), 0, "no tolerance");
+    assert_eq!(found(TTL, 300), set.len());
+    assert_eq!(
+        found(TTL + 299, 300),
+        set.len(),
+        "just within the tolerance"
+    );
+    assert_eq!(found(TTL + 300, 300), 0, "past it");
 }
 
 /// A provider floored above its certificate leaves the org plane at the
@@ -769,9 +815,10 @@ fn the_org_cache_withholds_an_expired_part_fetches_an_unexpired_one_and_passes_i
         let ingested = m.org.ingest(
             5,
             m.provider.entity_id(),
-            &part,
+            part,
             envelope.as_bytes(),
             m.cert,
+            0,
             at(10_100, later),
         );
         passed.extend(ingested.pass_on);

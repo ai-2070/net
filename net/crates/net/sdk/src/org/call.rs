@@ -2182,11 +2182,17 @@ impl OrgClient {
     }
 }
 
-/// The shared proof TTL (`MAX_ORG_PROOF_TTL_SECS`). Owned by the SDK: it must be
-/// long enough to survive one network round trip and short enough that a
-/// captured proof is worthless, and there is no per-call knowledge that improves
-/// on the substrate's frozen value.
-const DEFAULT_PROOF_TTL_SECS: u64 = net::adapter::net::behavior::org_call::MAX_ORG_PROOF_TTL_SECS;
+/// How long a call's proof is good for: half of what a provider accepts
+/// (`MAX_ORG_PROOF_TTL_SECS`). Owned by the SDK: it must be long enough to
+/// survive one network round trip and short enough that a captured proof is
+/// worthless, and there is no per-call knowledge that improves on one value.
+///
+/// Not the maximum. The provider measures it by its own clock, so a proof that
+/// is good for all of it is refused if the caller's clock is ahead by more than
+/// the way there takes, which is milliseconds. Half leaves the clocks of both
+/// the same room in either direction.
+pub(super) const DEFAULT_PROOF_TTL_SECS: u64 =
+    net::adapter::net::behavior::org_call::MAX_ORG_PROOF_TTL_SECS / 2;
 
 // Test-only: proof intents constructed on THIS thread.
 //

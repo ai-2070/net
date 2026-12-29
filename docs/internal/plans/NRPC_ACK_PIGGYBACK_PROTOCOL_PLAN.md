@@ -8,6 +8,21 @@
 > ack on the data packet so unary needs no separate grant packet. **Design doc —
 > not yet approved for implementation** (wire/interop change).
 
+> **Done, 2026-12-28, in another form than Option B.** The acknowledgement is
+> not an event inside the RPC frame. It stays the `StreamWindow` packet it was
+> and shares the *datagram* of the next packet to the same peer
+> (`src/adapter/net/stream_grants.rs`, `net.reliable.shared_datagram@1`). RPC
+> does not know about it, so it works for every reliable publish, in both
+> directions, and the receive path applies it with the code it had. What it
+> costs over Option B is a second header and tag, 84 bytes, and a second seal.
+> There was no additive phase: a peer that does not announce the tag gets what
+> it always got.
+>
+> Measured with the simulated G90 on an M1 Max (`sdk/examples/vehicle`, two
+> runs each): 3.6 → 2.1 datagrams per call; 10 calls at once 29,300 → 35,700
+> calls/s; 100 at once 43,000 → 49,800; one public call at a time 46 → 40 µs.
+> The rest of this document is the design as it was proposed.
+
 ## Problem
 
 A **reliable unary RPC is four packets**, not two:

@@ -181,8 +181,10 @@ mod stream {
 }
 #[cfg(feature = "cortex")]
 mod service_descriptions;
+mod short_tasks;
 #[cfg(feature = "cortex")]
 mod single_flight;
+mod stream_grants;
 mod stream_handle;
 pub mod subnet;
 pub mod subprotocol;
@@ -257,7 +259,7 @@ pub use mesh::{
     SensingReadinessOverlay, SensingRegistrationError, SessionPath, StartRefused,
     StreamInboundEvent, StreamInboundSink, StreamInbox, StreamTerminal, StreamTerminalSink,
     StreamTerminals, SubnetFloorQueryError, UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG,
-    NOISE_STATIC_KEY_CONTEXT, TRANSFER_CHUNK_IDLE_TIMEOUT,
+    NOISE_STATIC_KEY_CONTEXT, SHARED_DATAGRAM_CAPABILITY_TAG, TRANSFER_CHUNK_IDLE_TIMEOUT,
 };
 /// Exported only so the fixtures-gated ordered-egress accessors have nameable
 /// types in integration tests; each is `#[doc(hidden)]` at its definition and

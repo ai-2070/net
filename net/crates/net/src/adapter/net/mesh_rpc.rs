@@ -72,8 +72,9 @@ use super::mesh::Promotion;
 use super::mesh::{MeshNode, PeerPublishOutcome, ReplySubscription};
 use super::org_admission_gate::{
     org_request_digest, CapabilityVisibility, OrgProviderPolicy, RegisteredRpcService,
+    RegisteredServiceError,
 };
-use super::subnet::SubnetExportBinding;
+use super::subnet::{SubnetExportBinding, SubnetRef};
 
 // ============================================================================
 // Public types.
@@ -281,7 +282,9 @@ pub struct OrgProofIntent {
     pub provider: crate::adapter::net::identity::EntityId,
     /// The invoked capability (`nrpc:<service>`).
     pub capability: CapabilityAuthorityId,
-    /// Proof lifetime in seconds from `call` time.
+    /// Proof lifetime in seconds from `call` time, by this node's clock. The
+    /// provider refuses one that is more than `MAX_ORG_PROOF_TTL_SECS` by its
+    /// own, so asking for all of that leaves no room for a clock that is ahead.
     pub proof_ttl_secs: u64,
 }
 
@@ -1703,6 +1706,16 @@ pub fn admit_protected_opening(
         None => None,
     };
 
+    let caller_subnet = match reg.callers_from() {
+        Some(subnets) => Some(gate::verify_caller_subnet(
+            mesh,
+            inbound.from_node,
+            caller,
+            subnets,
+        )?),
+        None => None,
+    };
+
     let facts = gate::verify_provider_authority(mesh, &clock)?;
     let invoked_capability =
         crate::adapter::net::behavior::org_grant::CapabilityAuthorityId::for_tag(tag);
@@ -1722,6 +1735,7 @@ pub fn admit_protected_opening(
         floors: facts.floors.as_ref(),
         skew_secs: facts.skew_secs,
         revocation_freshness: None,
+        verified: Some(mesh.verified_credentials()),
     };
     // Revocation freshness (opt-in): an acting org named in this node's
     // policy must have signed material here no older than its max age.
@@ -1770,6 +1784,9 @@ pub fn admit_protected_opening(
                 && subnet_export_facts
                     .as_ref()
                     .is_none_or(|facts| facts.is_current(mesh))
+                && caller_subnet.as_ref().is_none_or(|held| {
+                    mesh.subnet_context_for(inbound.from_node).as_ref() == Some(held)
+                })
         },
         |proof| (reg.provider_policy())(proof),
     );
@@ -2169,6 +2186,7 @@ fn precheck_protected_opening(
             floors: facts.floors.as_ref(),
             skew_secs: facts.skew_secs,
             revocation_freshness: None,
+            verified: Some(mesh.verified_credentials()),
         }
         .with_revocation_freshness(&freshness);
         precheck_org_admission(&ctx, &headers, clock)?;
@@ -6516,6 +6534,64 @@ impl MeshNode {
         )
     }
 
+    /// Register a private unary RPC handler that takes calls only from peers
+    /// admitted at this node to one of `callers`, or to a subnet inside one.
+    ///
+    /// `admission` says which organizations may call, and with it who can
+    /// discover the service, as in [`Self::serve_rpc_owner_scoped`],
+    /// [`Self::serve_rpc_granted`] and [`Self::serve_rpc_owner_or_granted`].
+    /// The subnets come on top: a grant alone is not enough. Being outside
+    /// does not hide the service, it only refuses the call.
+    ///
+    /// A caller gets in with [`Self::present_subnet_credentials`], once per
+    /// session. A call from outside is refused as
+    /// [`RpcStatus::AdmissionDenied`] before any signature is checked.
+    ///
+    /// Refused here when `callers` is empty, or names an authority this node
+    /// has no [`SubnetAuthorityConfig`] for: nobody could ever call.
+    ///
+    /// [`SubnetAuthorityConfig`]: crate::adapter::net::subnet::SubnetAuthorityConfig
+    pub fn serve_rpc_from_subnets<H: RpcHandler>(
+        self: &Arc<Self>,
+        service: &str,
+        handler: Arc<H>,
+        admission: OrgAdmission,
+        callers: Vec<SubnetRef>,
+        provider_policy: OrgProviderPolicy,
+    ) -> Result<ServeHandle, ServeError> {
+        let refuse = |why: String| Err(ServeError::InvalidProtectedRegistration(why));
+        let organizations = match admission {
+            OrgAdmission::OwnerDelegated => ProtectedAdmission::OwnerScoped { provider_policy },
+            OrgAdmission::CrossOrgGranted => ProtectedAdmission::Granted { provider_policy },
+            OrgAdmission::OwnerOrGranted => ProtectedAdmission::OwnerOrGranted { provider_policy },
+            OrgAdmission::PublicAuthenticated => {
+                return refuse("only an org-protected service can name its callers' subnets".into())
+            }
+        };
+        if callers.is_empty() {
+            return refuse(format!("{service} takes calls from no subnet at all"));
+        }
+        if let Some(unknown) = (callers.iter())
+            .find(|subnet| self.subnet_authority_config(&subnet.authority).is_none())
+        {
+            return refuse(format!(
+                "{service}: this node does not know the subnet authority {:?}",
+                unknown.authority
+            ));
+        }
+        if self.node_authority().is_none() {
+            return Err(ServeError::ProtectedAuthorityRequired(service.to_string()));
+        }
+        self.serve_rpc_unary_impl(
+            service,
+            handler,
+            ProtectedAdmission::FromSubnets {
+                callers: callers.into(),
+                organizations: Box::new(organizations),
+            },
+        )
+    }
+
     /// Test-only (review-7 RED negative control): register a protected service
     /// whose dispatch bypasses ONLY `verify_org_admission`. NOT a production API —
     /// compiled out without `cfg(test)`. Requires an installed authority and an
@@ -6799,97 +6875,17 @@ impl MeshNode {
         // provider policy captured WITH the handler (no name→policy side map, no
         // unknown-policy fallback). Public is a trivial allow-all; protected
         // carries the org-protected mode + explicit policy.
-        let reg = Arc::new(match mode {
-            ProtectedAdmission::Public => {
-                RegisteredRpcService::public(registration_id, Arc::from(service))
+        let reg = match mode.register(registration_id, Arc::from(service)) {
+            Ok(reg) => Arc::new(reg),
+            Err(e) => {
+                // Leave no dispatcher or tag behind. The serve wrappers have
+                // checked the mode already, so this does not happen.
+                self.unregister_rpc_inbound(channel_hash, registration_id);
+                self.rpc_local_services_arc()
+                    .remove_if(service, registration_id);
+                return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
             }
-            ProtectedAdmission::Protected {
-                admission,
-                provider_policy,
-            } => match RegisteredRpcService::protected(
-                registration_id,
-                Arc::from(service),
-                admission,
-                provider_policy,
-            ) {
-                Ok(reg) => reg,
-                Err(e) => {
-                    // Roll back the just-installed registration so no dispatcher
-                    // or tag is left behind (the mode is pre-validated in
-                    // `serve_rpc_protected`, so this is a belt-and-suspenders
-                    // path).
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-            // OA3-4b1: owner-scoped — internal private capability of this node's
-            // own org. `OwnerScoped` visibility (encrypted-only emission) +
-            // `OwnerDelegated` invocation authority.
-            ProtectedAdmission::OwnerScoped { provider_policy } => {
-                RegisteredRpcService::owner_scoped(
-                    registration_id,
-                    Arc::from(service),
-                    provider_policy,
-                )
-            }
-            // OA3-4b2: granted-audience — cross-org private capability.
-            // `GrantedAudience` visibility (encrypted-only emission) +
-            // `CrossOrgGranted` invocation authority.
-            ProtectedAdmission::Granted { provider_policy } => {
-                RegisteredRpcService::granted(registration_id, Arc::from(service), provider_policy)
-            }
-            ProtectedAdmission::OwnerOrGranted { provider_policy } => {
-                RegisteredRpcService::owner_or_granted(
-                    registration_id,
-                    Arc::from(service),
-                    provider_policy,
-                )
-            }
-            // D7: subnet-exported — an org-protected registration bound to
-            // one exact declared crossing, captured immutably.
-            ProtectedAdmission::SubnetExported {
-                admission,
-                export,
-                provider_policy,
-            } => match RegisteredRpcService::subnet_exported(
-                registration_id,
-                Arc::from(service),
-                admission,
-                export,
-                provider_policy,
-            ) {
-                Ok(reg) => reg,
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-            // Test-only (review-7 RED): a protected registration marked to bypass
-            // ONLY the org-admission engine. Same shape validation as a normal
-            // protected registration; the disabled flag is the sole difference.
-            #[cfg(test)]
-            ProtectedAdmission::ProtectedRedWitnessDisabled {
-                admission,
-                provider_policy,
-            } => match RegisteredRpcService::protected(
-                registration_id,
-                Arc::from(service),
-                admission,
-                provider_policy,
-            ) {
-                Ok(reg) => reg.with_red_witness_disabled(),
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-        });
+        };
         // E1.5 (Kyra #47 B2): the NODE-owned admission replay guard, shared
         // across every protected registration on this node — so `(caller,
         // call_id)` uniqueness holds provider-wide (across services AND across a
@@ -7416,82 +7412,17 @@ impl MeshNode {
         // `serve_rpc_unary_impl` construction (one truth for admission mode +
         // provider policy), so the streaming bridge branches on the same
         // `RegisteredRpcService` fact the unary bridge does.
-        let reg = Arc::new(match mode {
-            ProtectedAdmission::Public => {
-                RegisteredRpcService::public(registration_id, Arc::from(service))
+        let reg = match mode.register(registration_id, Arc::from(service)) {
+            Ok(reg) => Arc::new(reg),
+            Err(e) => {
+                // Leave no dispatcher or tag behind. The serve wrappers have
+                // checked the mode already, so this does not happen.
+                self.unregister_rpc_inbound(channel_hash, registration_id);
+                self.rpc_local_services_arc()
+                    .remove_if(service, registration_id);
+                return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
             }
-            ProtectedAdmission::Protected {
-                admission,
-                provider_policy,
-            } => match RegisteredRpcService::protected(
-                registration_id,
-                Arc::from(service),
-                admission,
-                provider_policy,
-            ) {
-                Ok(reg) => reg,
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-            ProtectedAdmission::OwnerScoped { provider_policy } => {
-                RegisteredRpcService::owner_scoped(
-                    registration_id,
-                    Arc::from(service),
-                    provider_policy,
-                )
-            }
-            ProtectedAdmission::Granted { provider_policy } => {
-                RegisteredRpcService::granted(registration_id, Arc::from(service), provider_policy)
-            }
-            ProtectedAdmission::OwnerOrGranted { provider_policy } => {
-                RegisteredRpcService::owner_or_granted(
-                    registration_id,
-                    Arc::from(service),
-                    provider_policy,
-                )
-            }
-            ProtectedAdmission::SubnetExported {
-                admission,
-                export,
-                provider_policy,
-            } => match RegisteredRpcService::subnet_exported(
-                registration_id,
-                Arc::from(service),
-                admission,
-                export,
-                provider_policy,
-            ) {
-                Ok(reg) => reg,
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-            #[cfg(test)]
-            ProtectedAdmission::ProtectedRedWitnessDisabled {
-                admission,
-                provider_policy,
-            } => match RegisteredRpcService::protected(
-                registration_id,
-                Arc::from(service),
-                admission,
-                provider_policy,
-            ) {
-                Ok(reg) => reg.with_red_witness_disabled(),
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-        });
+        };
         // E1.5: the NODE-owned admission replay guard, shared across every
         // protected registration on this node (same seam as unary).
         let admission_replay = self.rpc_admission_replay_arc();
@@ -7939,82 +7870,17 @@ impl MeshNode {
         // `serve_rpc_unary_impl` construction (one truth for admission mode +
         // provider policy), so every bridge branches on the same
         // `RegisteredRpcService` fact (contract 5, Stage 2 slice 2.2).
-        let reg = Arc::new(match mode {
-            ProtectedAdmission::Public => {
-                RegisteredRpcService::public(registration_id, Arc::from(service))
+        let reg = match mode.register(registration_id, Arc::from(service)) {
+            Ok(reg) => Arc::new(reg),
+            Err(e) => {
+                // Leave no dispatcher or tag behind. The serve wrappers have
+                // checked the mode already, so this does not happen.
+                self.unregister_rpc_inbound(channel_hash, registration_id);
+                self.rpc_local_services_arc()
+                    .remove_if(service, registration_id);
+                return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
             }
-            ProtectedAdmission::Protected {
-                admission,
-                provider_policy,
-            } => match RegisteredRpcService::protected(
-                registration_id,
-                Arc::from(service),
-                admission,
-                provider_policy,
-            ) {
-                Ok(reg) => reg,
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-            ProtectedAdmission::OwnerScoped { provider_policy } => {
-                RegisteredRpcService::owner_scoped(
-                    registration_id,
-                    Arc::from(service),
-                    provider_policy,
-                )
-            }
-            ProtectedAdmission::Granted { provider_policy } => {
-                RegisteredRpcService::granted(registration_id, Arc::from(service), provider_policy)
-            }
-            ProtectedAdmission::OwnerOrGranted { provider_policy } => {
-                RegisteredRpcService::owner_or_granted(
-                    registration_id,
-                    Arc::from(service),
-                    provider_policy,
-                )
-            }
-            ProtectedAdmission::SubnetExported {
-                admission,
-                export,
-                provider_policy,
-            } => match RegisteredRpcService::subnet_exported(
-                registration_id,
-                Arc::from(service),
-                admission,
-                export,
-                provider_policy,
-            ) {
-                Ok(reg) => reg,
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-            #[cfg(test)]
-            ProtectedAdmission::ProtectedRedWitnessDisabled {
-                admission,
-                provider_policy,
-            } => match RegisteredRpcService::protected(
-                registration_id,
-                Arc::from(service),
-                admission,
-                provider_policy,
-            ) {
-                Ok(reg) => reg.with_red_witness_disabled(),
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-        });
+        };
         // E1.5 (Kyra #47 B2): the NODE-owned admission replay guard, shared
         // across every protected registration on this node — so `(caller,
         // call_id)` uniqueness holds provider-wide (E1.8).
@@ -8593,82 +8459,17 @@ impl MeshNode {
         // E1.1: the immutable registration the bridge captures — the exact
         // `serve_rpc_unary_impl` construction (contract 5, Stage 2 slice
         // 2.2).
-        let reg = Arc::new(match mode {
-            ProtectedAdmission::Public => {
-                RegisteredRpcService::public(registration_id, Arc::from(service))
+        let reg = match mode.register(registration_id, Arc::from(service)) {
+            Ok(reg) => Arc::new(reg),
+            Err(e) => {
+                // Leave no dispatcher or tag behind. The serve wrappers have
+                // checked the mode already, so this does not happen.
+                self.unregister_rpc_inbound(channel_hash, registration_id);
+                self.rpc_local_services_arc()
+                    .remove_if(service, registration_id);
+                return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
             }
-            ProtectedAdmission::Protected {
-                admission,
-                provider_policy,
-            } => match RegisteredRpcService::protected(
-                registration_id,
-                Arc::from(service),
-                admission,
-                provider_policy,
-            ) {
-                Ok(reg) => reg,
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-            ProtectedAdmission::OwnerScoped { provider_policy } => {
-                RegisteredRpcService::owner_scoped(
-                    registration_id,
-                    Arc::from(service),
-                    provider_policy,
-                )
-            }
-            ProtectedAdmission::Granted { provider_policy } => {
-                RegisteredRpcService::granted(registration_id, Arc::from(service), provider_policy)
-            }
-            ProtectedAdmission::OwnerOrGranted { provider_policy } => {
-                RegisteredRpcService::owner_or_granted(
-                    registration_id,
-                    Arc::from(service),
-                    provider_policy,
-                )
-            }
-            ProtectedAdmission::SubnetExported {
-                admission,
-                export,
-                provider_policy,
-            } => match RegisteredRpcService::subnet_exported(
-                registration_id,
-                Arc::from(service),
-                admission,
-                export,
-                provider_policy,
-            ) {
-                Ok(reg) => reg,
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-            #[cfg(test)]
-            ProtectedAdmission::ProtectedRedWitnessDisabled {
-                admission,
-                provider_policy,
-            } => match RegisteredRpcService::protected(
-                registration_id,
-                Arc::from(service),
-                admission,
-                provider_policy,
-            ) {
-                Ok(reg) => reg.with_red_witness_disabled(),
-                Err(e) => {
-                    self.unregister_rpc_inbound(channel_hash, registration_id);
-                    self.rpc_local_services_arc()
-                        .remove_if(service, registration_id);
-                    return Err(ServeError::InvalidProtectedRegistration(e.to_string()));
-                }
-            },
-        });
+        };
         // E1.5 (Kyra #47 B2): the NODE-owned admission replay guard, shared
         // across every protected registration on this node (E1.8).
         let admission_replay = self.rpc_admission_replay_arc();
@@ -9874,6 +9675,23 @@ impl MeshNode {
         // is finalized + wire-validated, so a malformed protected call fails
         // before any subscription work. Once per (target, service); the reply
         // channel + hash come from the cached `RpcRoute` (an `Arc<str>` clone).
+        let is_protected = opts.org_proof_intent.is_some();
+        let deadline = opts.deadline;
+        let ready = async {
+            if is_protected {
+                let left = deadline.map_or(std::time::Duration::MAX, |at| {
+                    at.saturating_duration_since(Instant::now())
+                });
+                self.settle_in_subnet(target_node_id, left).await;
+            }
+            self.ensure_reply_subscription(
+                target_node_id,
+                service,
+                route.reply_channel.clone(),
+                route.reply_hash,
+            )
+            .await
+        };
         let subscribed = tokio::select! {
             biased;
             _ = &mut cancelled => {
@@ -9887,12 +9705,7 @@ impl MeshNode {
                     request_bytes_len,
                 ));
             }
-            r = self.ensure_reply_subscription(
-                target_node_id,
-                service,
-                route.reply_channel.clone(),
-                route.reply_hash,
-            ) => r,
+            r = ready => r,
         };
         if let Err(e) = subscribed {
             metrics_guard.record(CallOutcome::NoRoute);
@@ -11554,6 +11367,12 @@ enum ProtectedAdmission {
         export: SubnetExportBinding,
         provider_policy: OrgProviderPolicy,
     },
+    /// One of the private modes above, for callers admitted to one of
+    /// `callers` only. Unary only.
+    FromSubnets {
+        callers: Arc<[SubnetRef]>,
+        organizations: Box<ProtectedAdmission>,
+    },
     /// Test-only (review-7 RED negative control): a protected registration whose
     /// dispatch bypasses ONLY `verify_org_admission`. Not reachable from any
     /// production serve wrapper; compiled out entirely without `cfg(test)`.
@@ -11577,9 +11396,58 @@ impl ProtectedAdmission {
             Self::OwnerScoped { .. } => CapabilityVisibility::OwnerScoped,
             Self::Granted { .. } => CapabilityVisibility::GrantedAudience,
             Self::OwnerOrGranted { .. } => CapabilityVisibility::OwnerAndGranted,
+            Self::FromSubnets { organizations, .. } => organizations.visibility(),
             #[cfg(test)]
             Self::ProtectedRedWitnessDisabled { .. } => CapabilityVisibility::Public,
         }
+    }
+
+    /// The registration a bridge captures: the one mapping from a serve mode to
+    /// its visibility, admission and policy, whatever the call's shape.
+    fn register(
+        self,
+        id: u64,
+        service: Arc<str>,
+    ) -> Result<RegisteredRpcService, RegisteredServiceError> {
+        Ok(match self {
+            Self::Public => RegisteredRpcService::public(id, service),
+            Self::Protected {
+                admission,
+                provider_policy,
+            } => RegisteredRpcService::protected(id, service, admission, provider_policy)?,
+            Self::OwnerScoped { provider_policy } => {
+                RegisteredRpcService::owner_scoped(id, service, provider_policy)
+            }
+            Self::Granted { provider_policy } => {
+                RegisteredRpcService::granted(id, service, provider_policy)
+            }
+            Self::OwnerOrGranted { provider_policy } => {
+                RegisteredRpcService::owner_or_granted(id, service, provider_policy)
+            }
+            Self::SubnetExported {
+                admission,
+                export,
+                provider_policy,
+            } => RegisteredRpcService::subnet_exported(
+                id,
+                service,
+                admission,
+                export,
+                provider_policy,
+            )?,
+            Self::FromSubnets {
+                callers,
+                organizations,
+            } => (organizations.register(id, service)?).from_subnets(callers),
+            // Validated like the protected registration it is the control for;
+            // the flag is the only difference.
+            #[cfg(test)]
+            Self::ProtectedRedWitnessDisabled {
+                admission,
+                provider_policy,
+            } => RegisteredRpcService::protected(id, service, admission, provider_policy)?
+                .with_red_witness_disabled(),
+        })
     }
 
     /// The response-routing policy this registration mode carries.
@@ -11616,6 +11484,7 @@ impl ProtectedAdmission {
             | Self::OwnerScoped { .. }
             | Self::Granted { .. }
             | Self::OwnerOrGranted { .. }
+            | Self::FromSubnets { .. }
             | Self::SubnetExported { .. } => ResponseRouteFallback::DirectOnly,
             // The RED negative control must route exactly like the protected
             // registration it is the control FOR, or the witness would differ

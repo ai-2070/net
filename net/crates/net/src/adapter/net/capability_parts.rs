@@ -128,6 +128,44 @@ const PULL_INTERVAL_MS: u64 = 1_000;
 /// waits for its next `Want`.
 const MAX_PULL_WAITERS: usize = 16;
 
+/// When a peer that was given a new revision of this node's own parts gets a
+/// beacon of it. A receiver asks for what it knows of: without a beacon, one
+/// that lost the last change whole, which is often one packet, first heard of
+/// it at the next keep-alive. The others are for a peer that could not take
+/// anything yet at the first, or lost that too.
+const BEACON_AFTER: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+    Duration::from_secs(2),
+];
+
+/// The peers that are owed beacons of one of this node's own streams.
+#[derive(Default)]
+struct OwedBeacons(parking_lot::Mutex<HashMap<u64, (Instant, usize)>>);
+
+impl OwedBeacons {
+    /// `peer` was just given something new. What it was owed before is part of
+    /// that.
+    fn owe(&self, peer: u64) {
+        self.0.lock().insert(peer, (Instant::now(), 0));
+    }
+
+    /// The peers whose next beacon is due, counted as sent.
+    fn take_due(&self) -> Vec<u64> {
+        let mut owed = self.0.lock();
+        let mut due = Vec::new();
+        owed.retain(|peer, (since, sent)| {
+            if since.elapsed() >= BEACON_AFTER[*sent] {
+                due.push(*peer);
+                *sent += 1;
+            }
+            *sent < BEACON_AFTER.len()
+        });
+        due
+    }
+}
+
 /// Own parts sent back to back before a short pause (slice 5 pacing).
 pub(super) const EMIT_CHUNK: usize = 16;
 
@@ -1077,6 +1115,8 @@ pub(crate) struct CapabilityParts {
     /// peer node id with the session it was given on
     /// ([`Self::own_parts_for`]). Locked only after `own`.
     own_marks: parking_lot::Mutex<HashMap<u64, (u64, net_wire::cap_part::SentMark)>>,
+    /// Who gets a beacon of the own era soon.
+    beacons: OwedBeacons,
     /// Test seam: parts `(origin, revision, part_number)` not forwarded
     /// once each, to lose one on a link deterministically.
     #[cfg(any(test, feature = "fixtures"))]
@@ -1248,6 +1288,7 @@ impl CapabilityParts {
             own: parking_lot::Mutex::new(emit::PartEmitter::new()),
             org: org::OrgParts::new(),
             own_marks: parking_lot::Mutex::new(HashMap::new()),
+            beacons: OwedBeacons::default(),
             #[cfg(any(test, feature = "fixtures"))]
             forward_drops: parking_lot::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "fixtures"))]
@@ -1335,6 +1376,10 @@ impl CapabilityParts {
         let (parts, mark) = own.catch_up(given);
         match mark {
             Some(mark) => {
+                if given.map(|given| (given.era, given.revision)) != Some((mark.era, mark.revision))
+                {
+                    self.beacons.owe(peer);
+                }
                 marks.insert(peer, (session, mark));
             }
             None => {
@@ -1354,6 +1399,13 @@ impl CapabilityParts {
         {
             renew_held(&mut own, sign);
         }
+    }
+
+    /// Beacons of this node's own eras for `peer`, which attached: it may have
+    /// been given them before it could take them.
+    pub(super) fn owe_beacons(&self, peer: u64) {
+        self.beacons.owe(peer);
+        self.org.beacons.owe(peer);
     }
 
     /// Forget the own-era marks of every peer `is_peer` no longer names.
@@ -2673,10 +2725,11 @@ impl MeshNode {
         subprotocol_id: u16,
         events: Vec<Bytes>,
     ) {
-        let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
-            addr: p.addr(),
-            session: p.session.clone(),
-        }) else {
+        let Some(recipient) = ctx
+            .peers
+            .get(&peer)
+            .map(|p| PeerRecipient::of(&p, ctx.local_node_id))
+        else {
             return;
         };
         let sink = ctx.sink.clone();
@@ -2692,6 +2745,7 @@ impl MeshNode {
     /// only one beacon per stream.
     pub(super) async fn replay_capability_parts(
         peer: u64,
+        me: u64,
         parts: &CapabilityParts,
         peers: &dashmap::DashMap<u64, super::PeerInfo>,
         sink: &super::PeerSink,
@@ -2713,10 +2767,7 @@ impl MeshNode {
         // The fetches for the cached parts that have expired go first:
         // their answers are passed on to `peer` as they arrive.
         for (source, want) in pulls {
-            let Some(recipient) = peers.get(&source).map(|p| PeerRecipient {
-                addr: p.addr(),
-                session: p.session.clone(),
-            }) else {
+            let Some(recipient) = peers.get(&source).map(|p| PeerRecipient::of(&p, me)) else {
                 continue;
             };
             if let Ok(bytes) = RepairMessage::Want(want).encode() {
@@ -2729,22 +2780,10 @@ impl MeshNode {
                 .await;
             }
         }
-        // This node's own era (slice 5): the session push sent all of it
-        // when the session opened, possibly before the peer could take
-        // it; one beacon per pass tells the peer the current era and
-        // revision, from which it repairs whatever it lacks with `Want`s
-        // answered from the emitter. The org-scoped era has its own: without
-        // one, a peer that lost the push heard of this node's org services
-        // only at the next keep-alive.
-        let beacon = parts.own().beacon();
-        let org_beacon = parts.org().beacon();
-        if events.is_empty() && beacon.is_none() && org_beacon.is_none() {
+        if events.is_empty() {
             return;
         }
-        let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient {
-            addr: p.addr(),
-            session: p.session.clone(),
-        }) else {
+        let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient::of(&p, me)) else {
             return;
         };
         // Paced like this node's own parts: a relay holding many origins'
@@ -2755,21 +2794,41 @@ impl MeshNode {
             pacer.before_send().await;
             send_subprotocol_event(sink, &recipient, SUBPROTOCOL_CAPABILITY_PART, event).await;
         }
+    }
+
+    /// Send the beacons of this node's own eras that are due: one part each,
+    /// from which the peer learns the current era and revision, and repairs
+    /// whatever it lacks with `Want`s answered from the emitter.
+    async fn send_due_beacons(ctx: &DispatchCtx) {
+        let parts = &ctx.capability_parts;
+        let recipient = |peer: u64| {
+            ctx.peers
+                .get(&peer)
+                .map(|p| PeerRecipient::of(&p, ctx.local_node_id))
+        };
+        let due = parts.beacons.take_due();
+        let beacon = (!due.is_empty()).then(|| parts.own().beacon()).flatten();
         if let Some(beacon) = beacon {
-            pacer.before_send().await;
-            let len = beacon.len() as u64;
-            if send_subprotocol_event(sink, &recipient, SUBPROTOCOL_CAPABILITY_PART, beacon).await {
-                parts.note_parts_sent(1, len);
+            for to in due.into_iter().filter_map(recipient) {
+                let (part, len) = (beacon.clone(), beacon.len() as u64);
+                if send_subprotocol_event(&ctx.sink, &to, SUBPROTOCOL_CAPABILITY_PART, part).await {
+                    parts.note_parts_sent(1, len);
+                }
             }
         }
-        if let Some(beacon) = org_beacon {
-            pacer.before_send().await;
+        let due = parts.org().beacons.take_due();
+        let beacon = (!due.is_empty()).then(|| parts.org().beacon()).flatten();
+        if let Some(beacon) = beacon {
+            let frame = Bytes::from(beacon.frame());
             let subprotocol = super::SUBPROTOCOL_SCOPED_CAPABILITY_ANN;
-            if send_subprotocol_event(sink, &recipient, subprotocol, beacon.frame().into()).await {
-                parts.org().count(|c| {
-                    c.envelopes_sent += 1;
-                    c.envelopes_unicast += u64::from(matches!(beacon, org::OrgSend::Unicast(_)));
-                });
+            for to in due.into_iter().filter_map(recipient) {
+                if send_subprotocol_event(&ctx.sink, &to, subprotocol, frame.clone()).await {
+                    parts.org().count(|c| {
+                        c.envelopes_sent += 1;
+                        c.envelopes_unicast +=
+                            u64::from(matches!(beacon, org::OrgSend::Unicast(_)));
+                    });
+                }
             }
         }
     }
@@ -2779,6 +2838,7 @@ impl MeshNode {
     /// ack-range verdicts, the scheduler wake, the `peer_subnets`
     /// binding of direct speakers, and the repair client's `Want`s.
     async fn capability_parts_tick(ctx: &DispatchCtx) {
+        Self::send_due_beacons(ctx).await;
         Self::org_parts_tick(ctx).await;
         let parts = &ctx.capability_parts;
         let now = parts.now();
@@ -2820,7 +2880,7 @@ impl MeshNode {
             }
         }
         for origin in &pass.changed_origins {
-            ctx.ack_ranges_peer_cache.remove(origin);
+            ctx.control_support_cache.remove(origin);
         }
         if pass.rebuilt && ctx.enable_sensing_coalescing {
             ctx.sensing_overlay_changed.send_modify(|generation| {
@@ -2836,10 +2896,11 @@ impl MeshNode {
             let Ok(bytes) = RepairMessage::Want(want).encode() else {
                 continue;
             };
-            let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
-                addr: p.addr(),
-                session: p.session.clone(),
-            }) else {
+            let Some(recipient) = ctx
+                .peers
+                .get(&peer)
+                .map(|p| PeerRecipient::of(&p, ctx.local_node_id))
+            else {
                 continue;
             };
             send_subprotocol_event(
@@ -3166,7 +3227,7 @@ impl CapabilityParts {
 
     /// Whether the loss seam loses this inbound message.
     #[cfg(any(test, feature = "fixtures"))]
-    fn lost_on_the_link(&self) -> bool {
+    pub(super) fn lost_on_the_link(&self) -> bool {
         use std::sync::atomic::Ordering;
         let p = self.loss_per_million.load(Ordering::Relaxed);
         if p == 0 {
@@ -3189,7 +3250,7 @@ impl CapabilityParts {
     }
 
     #[cfg(not(any(test, feature = "fixtures")))]
-    fn lost_on_the_link(&self) -> bool {
+    pub(super) fn lost_on_the_link(&self) -> bool {
         false
     }
 

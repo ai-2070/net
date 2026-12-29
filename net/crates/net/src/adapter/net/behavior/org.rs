@@ -569,6 +569,12 @@ impl OrgMembershipCert {
         buf
     }
 
+    /// Feed `hasher` everything [`Self::verify`] reads.
+    pub(crate) fn hash_signed(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&self.signing_input());
+        hasher.update(&self.signature);
+    }
+
     /// Verify the certificate's signature and structural validity.
     ///
     /// Checks, in order: the validity window is well-formed

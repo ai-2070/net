@@ -349,3 +349,27 @@ async fn on_stream_terminal_reports_a_failed_send_half_once() {
         "the latched id cannot be reopened on this session, and says so typed"
     );
 }
+
+/// Closing right after the last send would drop what the peer still lacks and
+/// refuse the id from then on. A graceful close does neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_graceful_close_delivers_everything_and_the_stream_can_be_opened_again() {
+    let (host, alice) = connected_pair().await;
+    let inbox = host.open_stream_inbox(SID, 4_096).expect("a free stream");
+    for round in 1..=3 {
+        let stream = stream_to_host(&alice, &host);
+        let part = Bytes::from(vec![round; 4_000]);
+        for _ in 0..100 {
+            let sent = alice.send_blocking(&stream, std::slice::from_ref(&part));
+            sent.await.expect("the id is not refused");
+        }
+        (alice.close_stream_gracefully(&stream, Duration::from_secs(5)))
+            .await
+            .expect("closed");
+        for n in 0..100 {
+            let next = tokio::task::block_in_place(|| inbox.recv_timeout(Duration::from_secs(5)));
+            let next = next.unwrap_or_else(|| panic!("lost part {n}"));
+            assert_eq!(next.payload, part, "part {n} of round {round}");
+        }
+    }
+}

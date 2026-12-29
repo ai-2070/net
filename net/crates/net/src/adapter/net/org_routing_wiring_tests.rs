@@ -8178,7 +8178,7 @@ async fn a_peer_snapshot_retains_no_shard_and_drops_the_ingress_peer() {
     control.join().expect("control writer thread");
 
     // THE PROPERTY: the snapshot is owned, so the same writer proceeds.
-    let snapshot = snapshot_peers(&node.peers, Some(B), None);
+    let snapshot = snapshot_peers(&node.peers, Some(B), None, node.node_id);
     assert_eq!(
         snapshot.len(),
         1,

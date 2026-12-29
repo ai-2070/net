@@ -5,6 +5,24 @@ Each phase opens only on its own sign-off. Written at `master` `05c59f127`
 (2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16; code references
 refreshed at `a49b58e3a` on 2026-12-17.
 
+**2026-12-28: the core half of CC1 exists on a branch, ahead of its sign-off.**
+The vehicle testbed ([`VEHICLE_TESTBED_PLAN.md`](VEHICLE_TESTBED_PLAN.md)) found
+the same cost, and `db267400e` on `LZL0/car-subsytems` built the memo before this
+plan was read. It is `behavior/org_verified.rs`. What a reviewer needs to know:
+
+- **It differs from §2.2.** The key covers a caller's whole credential set, as one
+  blake3 over each credential's signing input and signature, not one key per
+  credential. A new combination of known credentials is therefore verified again.
+  Bounded as two generations of 4,096 keys, not as an LRU.
+- **The count in §1.3 was one short:** `self_verify_at` verified the owner
+  certificate twice, so it was 5 same-org and 6 cross-org. It is now 1.
+- **Measured** on the testbed's G90 (M1 Max, loopback, same-org): the median
+  protected call went from about 320 us to 120 us, and a public one takes 45.
+- **All eight witnesses have a test**, in `org_admission.rs`, `org_authority.rs` and
+  `org_verified.rs`. They are not pinned by name in `ci.yml`.
+- **Still missing before it may merge:** the independent review against I1 to I7
+  (D8), the leaf's half, and CC0's benchmark.
+
 **Updated 2026-12-16 (what moved).** Between the two heads, none of the files
 holding the admission engine, the proof codec or the credential types changed
 (`behavior/org_call.rs`, `behavior/org_admission.rs`, `org_admission_gate.rs`,

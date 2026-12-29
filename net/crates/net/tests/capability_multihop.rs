@@ -895,3 +895,101 @@ async fn a_peer_behind_a_mesh_relay_gets_no_replay_on_its_session() {
         session.stream_ids()
     );
 }
+
+// =========================================================================
+// Peers with a direct link to an origin are spared the relayed copies
+// =========================================================================
+
+/// Peers tell each other whom they have a direct link to, and a relay leaves
+/// out those with one to the origin. Two relay to everybody all the same. They
+/// carry the announcement to a peer whose link to the origin has broken while
+/// everybody still counts on it.
+#[tokio::test]
+async fn a_full_mesh_spares_copies_and_still_reaches_a_peer_cut_off_from_the_origin() {
+    let nodes = build_nodes(7).await;
+    for (i, a) in nodes.iter().enumerate() {
+        for b in &nodes[i + 1..] {
+            handshake_no_start(a, b).await;
+        }
+    }
+    start_all(&nodes.iter().collect::<Vec<_>>());
+    spares_copies_and_reaches_who_is_cut_off(&nodes).await;
+}
+
+/// The same for nodes that connect once they run. Their sessions count as
+/// routed ones, with nobody between.
+#[tokio::test]
+async fn a_full_mesh_of_nodes_connected_after_their_start_spares_copies_too() {
+    let nodes = build_nodes(7).await;
+    start_all(&nodes.iter().collect::<Vec<_>>());
+    for (i, a) in nodes.iter().enumerate() {
+        for b in &nodes[i + 1..] {
+            a.connect_via(b.local_addr(), b.public_key(), b.node_id())
+                .await
+                .expect("connect");
+        }
+    }
+    spares_copies_and_reaches_who_is_cut_off(&nodes).await;
+}
+
+async fn build_nodes(count: usize) -> Vec<Arc<MeshNode>> {
+    let mut nodes = Vec::new();
+    for _ in 0..count {
+        // Longer than the test: links are told when a session opens, not when
+        // the next heartbeat is due.
+        let cfg = test_config()
+            .with_min_announce_interval(Duration::from_millis(10))
+            .with_heartbeat_interval(Duration::from_secs(60))
+            .with_session_timeout(Duration::from_secs(300));
+        nodes.push(build_node_with(cfg).await);
+    }
+    nodes
+}
+
+async fn spares_copies_and_reaches_who_is_cut_off(nodes: &[Arc<MeshNode>]) {
+    let (origin, others) = nodes.split_first().expect("nodes");
+    let origin_id = origin.node_id();
+    let spared = || -> u64 { others.iter().map(|n| n.announcement_copies_spared()).sum() };
+
+    for round in 0..5 {
+        let tag = format!("round-{round}");
+        origin
+            .announce_capabilities(CapabilitySet::new().add_tag(&tag))
+            .await
+            .expect("announce");
+        let filter = CapabilityFilter::new().require_tag(&tag);
+        for node in others {
+            assert!(
+                wait_until(node, |n| n
+                    .find_nodes_by_filter(&filter)
+                    .contains(&origin_id))
+                .await,
+                "everyone hears round {round}"
+            );
+        }
+    }
+    let before = spared();
+    assert!(before > 0, "relays leave out peers that hear the origin");
+
+    // Each of them in turn, so that the ones that relay are among them.
+    for (i, cut_off) in others.iter().enumerate() {
+        origin.block_peer(cut_off.local_addr());
+        cut_off.block_peer(origin.local_addr());
+        let tag = format!("cut-off-{i}");
+        origin
+            .announce_capabilities(CapabilitySet::new().add_tag(&tag))
+            .await
+            .expect("announce");
+        let filter = CapabilityFilter::new().require_tag(&tag);
+        assert!(
+            wait_until(cut_off, |n| n
+                .find_nodes_by_filter(&filter)
+                .contains(&origin_id))
+            .await,
+            "peer {i} hears the origin through a relay"
+        );
+        origin.unblock_peer(&cut_off.local_addr());
+        cut_off.unblock_peer(&origin.local_addr());
+    }
+    assert!(spared() > before, "and went on leaving out the others");
+}

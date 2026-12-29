@@ -330,6 +330,8 @@ async fn flagship_two_watchers_one_stream_and_the_hop_rule() {
             .is_some_and(|latest| latest.status == AttestedStatus::Ready)
     })
     .await;
+    // It dies: R would drop the rows of a node that says it leaves.
+    p.block_peer(r.local_addr());
     p.shutdown().await.expect("shutdown P");
     // R's upstream continuity window (3 × max(cadence, aggregate D))
     // expires; A/B keep the rows and R's cache alive.
