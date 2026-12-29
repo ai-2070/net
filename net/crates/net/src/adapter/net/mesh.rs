@@ -14718,7 +14718,7 @@ async fn ask_path_size(
         }
     }
     if ask.also_small {
-        send_probe_on(sink, route, session, ProbeKind::Probe, !ask.nonce).await;
+        send_probe_on(sink, route, session, ProbeKind::Probe, ask.small_nonce()).await;
     }
 }
 
@@ -14747,7 +14747,7 @@ fn path_size_ask(sink: &PeerSink, peer: &PeerInfo, lost: bool) -> Option<net_wir
         search.doubt(now);
     }
     let before = search.get();
-    let ask = search.due(now, |window| session.heard_within(window));
+    let ask = search.due(now);
     if search.get() != before {
         tracing::debug!(
             peer = format!("{:#x}", peer.node_id),

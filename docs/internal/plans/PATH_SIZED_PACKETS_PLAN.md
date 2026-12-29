@@ -183,7 +183,8 @@ of control calls was 2.3 to 2.5 ms, against about 2 ms with 8 KB packets.
   A receiver ignores those, so nothing changes on the wire and, from the source, a 0.51 node
   answers. The probe may not be fragmented, and a relay passes it on in the same way.
 - **An answer raises the size. Silence alone proves nothing**, as the peer may be gone. A size
-  is too large when three tries went unanswered and a small probe sent with them came back.
+  is too large when three tries went unanswered and two of the small probes sent with
+  them came back. One can be the first to arrive after an outage.
 - **The size is confirmed** every 15 s, or a second after the last proof when packets
   time out. If that fails, it goes back to 1,232 bytes and searches again. A size that was
   too large is tried again after ten minutes.

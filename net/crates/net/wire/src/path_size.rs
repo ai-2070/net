@@ -23,9 +23,12 @@ const STEPS: [usize; 3] = [1_392, 1_452, 1_472];
 
 /// An unanswered probe is repeated after this.
 const ASK_AGAIN: Duration = Duration::from_millis(500);
-/// The size is too large if this many probes got no answer.
+/// The size is too large if this many probes got no answer, ...
 const TRIES: u32 = 3;
-/// How often to ask while the peer is not heard at all.
+/// ... and this many of the small ones that went with them did. One would not
+/// do: it can be the first to arrive after an outage that took all the others.
+const SMALL_ANSWERS: u32 = 2;
+/// How often to ask while the peer answers nothing at all.
 const ASK_SILENT_PEER: Duration = Duration::from_secs(5);
 /// How long an answer proves the size for.
 const PROVEN_FOR: Duration = Duration::from_secs(15);
@@ -41,9 +44,16 @@ pub struct Ask {
     pub nonce: u64,
     /// The size of the datagram, all headers but those of UDP and IP included.
     pub size: usize,
-    /// Send a small probe too. Its answer shows that the peer is there, and that
-    /// it is the size that is not.
+    /// Send a small probe too, with the nonce [`Self::small_nonce`]. Its answer
+    /// shows that the peer is there, and that it is the size that is not.
     pub also_small: bool,
+}
+
+impl Ask {
+    /// The nonce of the small probe that goes with this one.
+    pub fn small_nonce(&self) -> u64 {
+        !self.nonce
+    }
 }
 
 #[derive(Debug)]
@@ -51,7 +61,8 @@ struct Asked {
     nonce: u64,
     size: usize,
     tries: u32,
-    first_at: Instant,
+    /// How many small probes were answered.
+    small_answers: u32,
     last_at: Instant,
     /// This host itself cannot send it.
     refused: bool,
@@ -100,22 +111,20 @@ impl PathSize {
         self.size.store(start, Ordering::Relaxed);
     }
 
-    /// The probe to send now, if one is due. `heard_within` tells whether the
-    /// peer was heard in the time before `now`.
-    pub fn due(&self, now: Instant, heard_within: impl FnOnce(Duration) -> bool) -> Option<Ask> {
+    /// The probe to send now, if one is due.
+    pub fn due(&self, now: Instant) -> Option<Ask> {
         let mut search = self.search.lock();
         if let Some(asked) = &mut search.asked {
-            let wait = if asked.tries <= TRIES {
+            let wait = if asked.tries <= TRIES || asked.small_answers > 0 {
                 ASK_AGAIN
             } else {
                 ASK_SILENT_PEER
             };
-            let since = |at| now.saturating_duration_since(at);
             if !asked.refused {
-                if since(asked.last_at) < wait {
+                if now.saturating_duration_since(asked.last_at) < wait {
                     return None;
                 }
-                if asked.tries < TRIES || !heard_within(since(asked.first_at)) {
+                if asked.tries < TRIES || asked.small_answers < SMALL_ANSWERS {
                     asked.tries = asked.tries.saturating_add(1);
                     asked.last_at = now;
                     return Some(Ask {
@@ -138,9 +147,14 @@ impl PathSize {
         self.next(&mut search, now)
     }
 
-    /// Take an answer. Returns the next probe, if one is to follow at once.
+    /// Take an answer, to a small probe too. Returns the next probe, if one is
+    /// to follow at once.
     pub fn answered(&self, nonce: u64, now: Instant) -> Option<Ask> {
         let mut search = self.search.lock();
+        if let Some(asked) = (search.asked.as_mut()).filter(|asked| !asked.nonce == nonce) {
+            asked.small_answers += 1;
+            return None;
+        }
         let asked = search.asked.take_if(|asked| asked.nonce == nonce)?;
         if self.get().is_some_and(|size| asked.size > size) {
             self.size.store(asked.size, Ordering::Relaxed);
@@ -181,7 +195,7 @@ impl PathSize {
             nonce,
             size,
             tries: 1,
-            first_at: now,
+            small_answers: 0,
             last_at: now,
             refused: false,
         });
@@ -213,7 +227,6 @@ mod tests {
         takes: usize,
         /// Whether small packets arrive.
         alive: bool,
-        heard_at: Option<Instant>,
         asked: Vec<usize>,
     }
 
@@ -226,7 +239,6 @@ mod tests {
                 now,
                 takes,
                 alive: true,
-                heard_at: None,
                 asked: Vec::new(),
             }
         }
@@ -234,23 +246,15 @@ mod tests {
         fn run(&mut self, time: Duration) {
             let end = self.now + time;
             while self.now < end {
-                let (now, heard_at) = (self.now, self.heard_at);
-                let heard = |window| heard_at.is_some_and(|at| now - at <= window);
-                let mut ask = self.size.due(now, heard);
-                while let Some(Ask {
-                    nonce,
-                    size,
-                    also_small,
-                }) = ask
-                {
-                    self.asked.push(size);
-                    let arrives = self.alive && size <= self.takes;
-                    if arrives || (self.alive && also_small) {
-                        self.heard_at = Some(self.now);
+                let mut next = self.size.due(self.now);
+                while let Some(ask) = next.take() {
+                    self.asked.push(ask.size);
+                    if self.alive && ask.also_small {
+                        assert_eq!(self.size.answered(ask.small_nonce(), self.now), None);
                     }
-                    ask = arrives
-                        .then(|| self.size.answered(nonce, self.now))
-                        .flatten();
+                    if self.alive && ask.size <= self.takes {
+                        next = self.size.answered(ask.nonce, self.now);
+                    }
                 }
                 self.now += Duration::from_millis(25);
             }
@@ -282,7 +286,7 @@ mod tests {
         let size = PathSize::default();
         let now = Instant::now();
         size.begin(LEAST, 1_400, 0, now);
-        let mut ask = size.due(now, |_| true);
+        let mut ask = size.due(now);
         let mut sizes = Vec::new();
         while let Some(Ask { nonce, size: s, .. }) = ask {
             sizes.push(s);
@@ -293,7 +297,7 @@ mod tests {
 
         let least = PathSize::default();
         least.begin(LEAST, LEAST, 0, now);
-        assert_eq!(least.due(now, |_| true), None);
+        assert_eq!(least.due(now), None);
     }
 
     #[test]
@@ -341,13 +345,49 @@ mod tests {
     }
 
     #[test]
+    fn an_outage_is_not_a_smaller_path() {
+        // It takes the first probes, and ends before, between or after others.
+        for lasts in (0..40).map(|n| Duration::from_millis(n * 100)) {
+            for start in [LEAST, MOST] {
+                let mut path = Path::new(start, MOST);
+                path.alive = false;
+                path.run(lasts);
+                path.alive = true;
+                let mut least = path.get();
+                for _ in 0..100 {
+                    path.run(Duration::from_millis(100));
+                    least = least.min(path.get());
+                }
+                assert_eq!((least, path.get()), (start, MOST), "after {lasts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_small_answer_is_not_enough() {
+        let (size, start) = (PathSize::default(), Instant::now());
+        size.begin(MOST, MOST, 0, start);
+        let ask = size.due(start).unwrap();
+        for n in 1..10 {
+            if n == 5 {
+                size.answered(ask.small_nonce(), start);
+            }
+            let repeated = size.due(start + n * ASK_SILENT_PEER).unwrap();
+            assert_eq!((repeated.nonce, size.get()), (ask.nonce, Some(MOST)));
+        }
+        size.answered(ask.small_nonce(), start);
+        size.due(start + 10 * ASK_SILENT_PEER);
+        assert_eq!(size.get(), Some(LEAST));
+    }
+
+    #[test]
     fn a_late_answer_counts_and_a_wrong_one_does_not() {
         let size = PathSize::default();
         let now = Instant::now();
         size.begin(LEAST, MOST, 50, now);
-        let ask = size.due(now, |_| true).unwrap();
+        let ask = size.due(now).unwrap();
         let later = now + ASK_AGAIN;
-        assert_eq!(size.due(later, |_| true).unwrap().nonce, ask.nonce);
+        assert_eq!(size.due(later).unwrap().nonce, ask.nonce);
         assert_eq!(size.answered(ask.nonce + 1, later), None);
         assert_eq!(size.get(), Some(LEAST));
         assert_eq!(size.answered(ask.nonce, later).unwrap().size, 1_452);
@@ -360,10 +400,10 @@ mod tests {
         let size = PathSize::default();
         let now = Instant::now();
         size.begin(MOST, MOST, 0, now);
-        let ask = size.due(now, |_| true).unwrap();
+        let ask = size.due(now).unwrap();
         assert_eq!(ask.size, MOST);
         size.refused(ask.nonce);
-        let next = size.due(now, |_| false).unwrap();
+        let next = size.due(now).unwrap();
         assert_eq!((size.get(), next.size), (Some(LEAST), 1_392));
     }
 }
