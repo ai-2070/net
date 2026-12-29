@@ -2,9 +2,9 @@
 
 ## Status
 
-**In progress** (2026-12-29, revision 4), on `LZL0/path-sized-packets`. Phases 1 and 2
-are built, off by default, and [proven on cables](#measured-on-cables). Phase 3 follows on a
-branch of its own.
+**Built** (2026-12-29, revision 5), on `LZL0/path-sized-packets`. All three phases, on by
+default, and [proven on cables](#with-nothing-configured). Still open: a real 0.51 node,
+the leaf and the bindings, and `UDP_SEGMENT`.
 
 ## The gap
 
@@ -162,6 +162,47 @@ Small packets help, but half the pictures are still never sent. The likely cause
 the stream's credit: bytes that were lost hold their part of the window until the sender
 writes them off. That is not looked into yet, and is not part of this plan.
 
+### With nothing configured
+
+The same test after phase 3, with no setting on any node:
+
+| Frames lost | Update | Runs that passed |
+|---|---|---|
+| none | 112 MB/s | 3 of 3 |
+| 0.5 % | 110–112 MB/s | 3 of 3 |
+| 2 % | 108–110 MB/s | 3 of 3 |
+
+Without loss no sender waited longer than 43 ms, and all pictures arrived whole. The p99
+of control calls was 2.3 to 2.5 ms, against about 2 ms with 8 KB packets.
+
+### How phase 3 finds the size
+
+- **It starts at 1,232 bytes**, or at `max_datagram_bytes` towards a peer on loopback.
+  Then it asks for 1,392, 1,452, 1,472 and the maximum, one after the other.
+- **It asks with the session probe there is** (`0x0A03`), with bytes added behind the nonce.
+  A receiver ignores those, so nothing changes on the wire and, from the source, a 0.51 node
+  answers. The probe may not be fragmented, and a relay passes it on in the same way.
+- **An answer raises the size. Silence alone proves nothing**, as the peer may be gone. A size
+  is too large when three tries went unanswered and a small probe sent with them came back.
+- **The size is confirmed** every 15 s, or a second after the last proof when packets
+  time out. If that fails, it goes back to 1,232 bytes and searches again. A size that was
+  too large is tried again after ten minutes.
+- **It stays at 1,232 bytes** where the system cannot forbid fragmenting for one packet,
+  and for peers behind a TURN relay.
+- `find_datagram_size(false)` turns it off, and every packet may then be as large as
+  `max_datagram_bytes`, as in 0.51.
+
+**A resend is as large as the packet it repeats.** What was lost just before the size
+fell goes out again at the old size, and IPv4 fragments it.
+
+### What small packets broke
+
+A reliable stream kept 32 to 128 packets for resending, whatever their size, and a call
+needed a place for each of its packets at once. With 8 KB packets that refused calls over
+about 1 MB for good, on `master` as well. With small ones it was about 180 KB. A stream now
+keeps 1,024 packets or more, and a call with more than fit goes in parts. Batches are
+not held back by credit, so they stop at the bytes that they stopped at before.
+
 ## Alternatives considered
 
 - **Tell people to change the kernel's settings.** `TRANSFER.md` does. It needs root on
@@ -199,15 +240,22 @@ writes them off. That is not looked into yet, and is not part of this plan.
      settings. A 0.51 node still takes every event. The limits hold against a peer that
      opens groups and never ends them.
 3. **Finding the size**, and on by default.
+   - **Built** ([how](#how-phase-3-finds-the-size)). `tests/path_size.rs` finds the size
+     directly, through a relay and after it fell. On Linux it does so over real links of
+     9,000 and 1,500 bytes which then shrink; that test needs the rights to make networks, so
+     CI does not run it.
+   - **Not tested:** the code for Windows is only compiled, by CI.
    - **Proof:** a path whose size falls while it is in use goes on working. A relay
      between two sizes works.
 
 ## Decisions to make
 
-1. **Is it on by default in 0.52?** Proposed: phases 1 and 2 in 0.52 and off by default,
-   unless phase 1 shows that it costs little.
-2. **What about the leaf and the bindings?** Proposed: they follow in phase 3. They take
-   smaller packets today.
+1. **Is it on by default in 0.52?** Built so. Loopback keeps its large packets. Bulk data on
+   a network with 1,500-byte frames costs more processor time than before, which a link
+   faster than a gigabit will show. `UDP_SEGMENT` on Linux is the way to win that back.
+2. **What about the leaf and the bindings?** A leaf speaks through a data channel, which has
+   its own packet size. Nodes made by the bindings find the size, as it is the default,
+   but the bindings have no setting for it.
 
 ## Not in scope
 

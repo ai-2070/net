@@ -307,8 +307,8 @@ assumed too.
 - **Performance is improved throughout, not at the end.** Each slice leaves a
   benchmark behind. A change is kept when that benchmark shows a gain larger than
   the spread between repeated runs.
-- **Known candidates:** packets that fit the path
-  ([`PATH_SIZED_PACKETS_PLAN.md`](PATH_SIZED_PACKETS_PLAN.md)), route-hop envelopes made
+- **Known candidates:** many packets in one system call on Linux (`UDP_SEGMENT`, see
+  [`PATH_SIZED_PACKETS_PLAN.md`](PATH_SIZED_PACKETS_PLAN.md)), route-hop envelopes made
   by senders (see "What slice 5 found"), and dropping the old announcement format (see
   "What slice 4 found"). Announcing the contract version of protected services was
   looked at and is not planned.
@@ -543,15 +543,13 @@ had tested a peer that is only reachable through a relay:
   a clock 250 s off and a tolerance of 300 s, one lost packet hid a service for good:
   7 of 22 restarts never found everything. Now 160 of 160 do.
 
-**Open: a cable that loses packets stops large transfers on Linux.** A full packet of Net
-is 8 KB, which is six fragments on Ethernet. Linux keeps the rest of a broken one for
+**Fixed since: a cable that loses packets stopped large transfers on Linux.** A full packet of Net
+was 8 KB, six fragments on Ethernet. Linux keeps the rest of a broken one for
 30 s in 4 MiB, and once some 360 are in there it drops every larger datagram to that
-host. In the testbed that takes less than a second at a loss of 0.5 %. The update's streams
-then fail, and small calls go on. With packets that fit the cable the same update runs at
-its full 117 MB/s with 2 % lost. A setting of the kernel helps
-([`TRANSFER.md`](../../../net/crates/net/docs/cli/TRANSFER.md)); the fix is
-[`PATH_SIZED_PACKETS_PLAN.md`](PATH_SIZED_PACKETS_PLAN.md), whose first two phases are
-built. The testbed uses them with `VEHICLE_DATAGRAM=1232`.
+host. In the testbed that took less than a second at a loss of 0.5 %. The update's streams
+then failed, and small calls went on. A node now finds out how large a packet each path
+takes ([`PATH_SIZED_PACKETS_PLAN.md`](PATH_SIZED_PACKETS_PLAN.md)), and the same update runs
+at 108 to 112 MB/s with 0.5 or 2 % lost.
 
 **Not done: a gateway with subnet credentials.** The gateway here is a plain relay, and
 the testbed says so when it runs. A credentialed one forwards only route-hop envelopes,
