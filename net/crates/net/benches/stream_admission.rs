@@ -72,7 +72,7 @@ fn cycle(session: &Arc<NetSession>, epoch: u64, reliable: bool, positions: u32) 
             requested_reliable: reliable,
             lossy: false,
             credit: CreditMode::Windowed,
-            congestion: Congestion::AllPackets,
+            congestion: Congestion::EachPacket,
             reservation: None,
         }) {
             TxAdmission::Admitted(ticket) => break ticket,
