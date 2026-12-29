@@ -104,6 +104,7 @@ struct File {
     units: Vec<Unit>,
     layouts: BTreeMap<String, BTreeMap<String, Place>>,
     known_gaps: BTreeMap<String, String>,
+    gateway: String,
     endpoints: Vec<EndpointRow>,
     services: Vec<ServiceRow>,
 }
@@ -137,6 +138,8 @@ pub struct Topology {
     pub services: BTreeMap<String, Service>,
     /// What a call matrix finds today that the car should not allow.
     pub known_gaps: BTreeMap<String, String>,
+    /// The unit whose node joins the networks of the domains.
+    gateway: String,
 }
 
 impl Topology {
@@ -183,6 +186,9 @@ impl Topology {
                 })
                 .map_or(String::new(), |(node, _)| node.clone())
         };
+        if !units.contains_key(&file.gateway) {
+            return Err(format!("{} is no unit", file.gateway).into());
+        }
         let mut services = BTreeMap::new();
         let mut add = |service: Service| -> Result<(), Error> {
             let known = |unit: &String| units.contains_key(unit) && *unit != service.unit;
@@ -234,6 +240,7 @@ impl Topology {
             nodes,
             services,
             known_gaps: file.known_gaps,
+            gateway: file.gateway,
         })
     }
 
@@ -254,6 +261,20 @@ impl Topology {
 
     pub fn subnet_of(&self, node: &str) -> &[u8] {
         &self.nodes[node].subnet
+    }
+
+    /// The first number of its subnet: cockpit, assistance, motion and so on.
+    pub fn domain_of(&self, node: &str) -> u8 {
+        self.subnet_of(node)[0]
+    }
+
+    pub fn domains(&self) -> BTreeSet<u8> {
+        self.nodes.keys().map(|node| self.domain_of(node)).collect()
+    }
+
+    /// The node that joins the domains.
+    pub fn gateway(&self) -> &str {
+        self.node_of(&self.gateway)
     }
 
     /// The nodes that may call `service` over the network, for any of their

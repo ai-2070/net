@@ -451,11 +451,12 @@ fn nodes_of(topology: &Topology, units: &[&str]) -> Vec<String> {
     nodes.into_iter().map(str::to_owned).collect()
 }
 
-/// Everything sleeps but telematics and the body. The key arrives, the car
-/// wakes in waves, and may drive.
+/// Everything sleeps but telematics, the body, and the gateway between them. The
+/// key arrives, the car wakes in waves, and may drive.
 async fn key(car: &Arc<Car>, profile: &Profile) -> Result<Report, Error> {
     let mut report = Report::default();
-    let awake = nodes_of(&car.topology, &["telematics", "body"]);
+    let mut awake = nodes_of(&car.topology, &["telematics", "body"]);
+    awake.push(car.topology.gateway().to_owned());
     let (needy, needed) = profile.start_needs;
     let late = car.topology.services[needed].host.clone();
     let mut first = nodes_of(

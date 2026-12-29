@@ -219,6 +219,10 @@ rand = "0.10"
 anyhow = "1"
 schemars = "1"
 
+# The vehicle example puts nodes in network namespaces of their own.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["thread"] }
+
 [features]
 # R6: pass the core's `webrtc` transport through, so an SDK
 # consumer can build the browser-facing anchor whose enrollment

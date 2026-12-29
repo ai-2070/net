@@ -5,13 +5,21 @@
 //! ```text
 //! cargo run --release -p net-mesh-sdk --features net,cortex --example vehicle -- \
 //!     [--car g90] [--layout specialized] [--seed 1] [--calls 20000] [--seconds 5]
-//!     [--tape run.jsonl] [--driving [flood]]
+//!     [--tape run.jsonl] [--driving [flood]] [--scenario all] [--fault all]
+//!     [--domains] [--cables [--loss 0.5] [--mbit 100] [--delay-us 1000]] [--cpu 25]
 //! cargo run --release -p net-mesh-sdk --features net,cortex --example vehicle -- \
 //!     [--car g90] --replay run.jsonl
 //! ```
 //!
 //! Layouts: `specialized` for both, `central` and `central_partitioned` for the
 //! G90, `partitioned` for the W214.
+//!
+//! With `--domains`, nodes in different domains reach each other only through the
+//! car's gateway. With `--cables`, each domain also has a network of its own:
+//! Linux only, see `linux.sh`. A delay below a millisecond takes a kernel with
+//! high-resolution timers, and the one of Docker Desktop has none: any delay is
+//! some milliseconds there. With `--fault`, each node is a process, and `--cpu`
+//! gives each so many percent of one processor core, also on Linux only.
 //!
 //! It starts the car, tries every unit against every service, races several
 //! units for the brakes, and measures calls and then the car as it drives. With
@@ -23,9 +31,11 @@
 mod arbiter;
 mod bridge;
 mod car;
+mod cpu;
 mod faults;
 mod fleet;
 mod loads;
+mod network;
 mod runs;
 mod scenarios;
 mod topology;
@@ -84,11 +94,23 @@ async fn run() -> Result<(), Error> {
         .filter(|_| std::env::args().any(|arg| arg == "--skew"))
         .map(|(node, n)| (node.clone(), (car::noise(n) * 100.0) as i64 - 50))
         .collect();
+    let number = |name: &str| option(name).map_or(Ok(0.0), |number| number.parse::<f64>());
+    let cable = network::Cable {
+        delay_us: number("--delay-us")? as u32,
+        loss: number("--loss")?,
+        mbit: number("--mbit")? as u32,
+    };
+    let given = |name: &str| std::env::args().any(|arg| arg == name);
+    let cable = given("--cables").then_some(cable);
+    let domains = given("--domains") || cable.is_some();
     if let Some(name) = option("--fault") {
         drop(topology);
         let settings = fleet::Settings {
             seed,
             skew_ms: skew,
+            domains,
+            cable,
+            cpu: option("--cpu").map(|percent| percent.parse()).transpose()?,
             ..fleet::Settings::default()
         };
         let (fleet, woke) = fleet::Fleet::start(profile, &layout, settings).await?;
@@ -112,7 +134,8 @@ async fn run() -> Result<(), Error> {
             wrong => Err(format!("{wrong} wrong").into()),
         };
     }
-    let car = Car::start(topology, profile.policy, seed, &skew).await?;
+    let network = domains.then(|| network::Network::new(&topology, cable));
+    let car = Car::start(topology, profile.policy, seed, &skew, network.transpose()?).await?;
     let grants: usize = car
         .names()
         .map(|name| car.topology.rights_of(name).count())

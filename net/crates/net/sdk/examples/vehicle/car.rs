@@ -5,6 +5,7 @@
 //! runs a [`Car`] of which it turns only its own node on (see `fleet.rs`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -35,6 +36,7 @@ use net_sdk::subnet::{SubnetAuthorityConfig, SubnetRef, TopologySubnetId};
 use net_sdk::subnets::SubnetId;
 
 use super::arbiter::{fingerprint, Arbiter, Event, Input, Line, Policy, Tape};
+use super::network::{self, Network};
 use super::topology::{Error, Kind, Service, Topology};
 
 /// Every vehicle call has a deadline; the SDK's own is five minutes.
@@ -273,6 +275,8 @@ pub struct Car {
     /// Net's heartbeat, and the silence of which three are a failure. Net's own
     /// are 5 s and 30 s.
     pub timing_ms: Option<(u64, u64)>,
+    /// Without one, all are on loopback.
+    pub network: Option<Network>,
     psk: [u8; 32],
     org: OrgId,
     /// Not on a node: only who made the car can take rights back.
@@ -300,8 +304,10 @@ impl Car {
         policy_file: &str,
         seed: u64,
         skew_ms: &BTreeMap<String, i64>,
+        network: Option<Network>,
     ) -> Result<Self, Error> {
         let mut car = Self::provision(topology, policy_file, seed, skew_ms, 0).await?;
+        car.network = network;
         let provisioned = car.started.provisioned;
         let all: Vec<_> = car.parts.keys().cloned().collect();
         car.started = Started {
@@ -397,6 +403,7 @@ impl Car {
             policy,
             seed,
             timing_ms: None,
+            network: None,
             psk,
             org: org.org_id(),
             org_key: Some(org),
@@ -472,6 +479,7 @@ impl Car {
             policy,
             seed: saved.seed,
             timing_ms: None,
+            network: None,
             psk: saved.psk,
             org: OrgId::from_bytes(saved.org),
             org_key: None,
@@ -503,7 +511,7 @@ impl Car {
                 before.map(move |other| (new, other))
             })
             .collect();
-        connect(&pairs).await?;
+        self.connect(&pairs).await?;
         let connected = start.elapsed();
         self.attach(&pairs).await?;
         let attached = start.elapsed();
@@ -525,8 +533,9 @@ impl Car {
     /// The node loses its supply: it is off, and the others are not told.
     pub async fn crash(&self, name: &str) -> Result<(), Error> {
         let node = self.node(name);
-        for other in self.on.read().values() {
-            node.mesh.node().block_peer(other.mesh.local_addr());
+        for other in self.on.read().values().filter(|other| other.name != name) {
+            let address = self.contact(&node, other).address;
+            node.mesh.block_peer(&address)?;
         }
         drop(node);
         self.sleep(name).await
@@ -544,7 +553,9 @@ impl Car {
 
     pub async fn boot(&self, name: &str) -> Result<Node, Error> {
         let part = &self.parts[name];
-        let at = part.address.lock().clone();
+        let network = self.network.as_ref();
+        let at = network.and_then(|network| network.listens(name));
+        let at = at.or_else(|| part.address.lock().clone());
         let at = at.unwrap_or_else(|| "127.0.0.1:0".into());
         let mut boots = FileIncarnation::new(part.directory.join("boots"));
         let mut mesh = MeshBuilder::new(&at, &self.psk)?;
@@ -560,8 +571,11 @@ impl Car {
                 roots: vec![self.subnets.clone()],
                 maximum_grant_lifetime_secs: DAY,
             })
-            .build()
-            .await?;
+            .build();
+        let mesh = match network.and_then(|network| network.namespace(name)) {
+            Some(namespace) => inside(namespace, mesh).await?,
+            None => mesh.await?,
+        };
         *part.address.lock() = Some(mesh.local_addr().to_string());
         let (dir, member) = (part.directory.clone(), part.identity.entity_id().clone());
         let authority = tokio::task::spawn_blocking(move || NodeAuthority::open(&dir, &member));
@@ -616,6 +630,40 @@ impl Car {
             served: Vec::new(),
             buses: Vec::new(),
         })
+    }
+
+    /// `to`, as `from` reaches it.
+    fn contact(&self, from: &Node, to: &Node) -> Contact {
+        let mut contact = to.contact();
+        if let Some(network) = &self.network {
+            let next = network.next(&from.name, &to.name);
+            // The gateway may be waking with `to`; then it is not needed yet.
+            let was_at = || self.parts[next].address.lock().clone();
+            let address = network.address(&from.name, next).or_else(was_at);
+            contact.address = address.unwrap_or(contact.address);
+        }
+        contact
+    }
+
+    /// First those that reach each other, because the others need the gateway.
+    async fn connect(&self, pairs: &[(&Node, &Node)]) -> Result<(), Error> {
+        let direct = |(one, other): &&(&Node, &Node)| {
+            let network = self.network.as_ref();
+            network.is_none_or(|network| network.direct(&one.name, &other.name))
+        };
+        let (near, far): (Vec<_>, Vec<_>) = pairs.iter().partition(direct);
+        for pairs in [near, far] {
+            futures::stream::iter(pairs)
+                .map(|(from, to)| async move {
+                    from.dial(&self.contact(from, to)).await?;
+                    from.prove_identity_to(to.mesh.node_id()).await?;
+                    to.prove_identity_to(from.mesh.node_id()).await
+                })
+                .buffer_unordered(AT_ONCE)
+                .try_collect::<()>()
+                .await?;
+        }
+        Ok(())
     }
 
     fn subnet(&self, node: &str) -> SubnetRef {
@@ -1097,16 +1145,18 @@ async fn find_one(
 }
 
 /// A session for each of these pairs.
-async fn connect(pairs: &[(&Node, &Node)]) -> Result<(), Error> {
-    futures::stream::iter(pairs)
-        .map(|(from, to)| async move {
-            from.dial(&to.contact()).await?;
-            from.prove_identity_to(to.mesh.node_id()).await?;
-            to.prove_identity_to(from.mesh.node_id()).await
-        })
-        .buffer_unordered(AT_ONCE)
-        .try_collect()
-        .await
+/// A socket belongs to the network of the thread that makes it.
+async fn inside<T: Send + 'static>(
+    namespace: String,
+    making: impl Future<Output = net_sdk::error::Result<T>> + Send + 'static,
+) -> Result<T, Error> {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let made = network::enter(&namespace).and_then(|()| Ok(runtime.block_on(making)?));
+        let _ = tell.send(made);
+    });
+    told.await?
 }
 
 impl Bridged {

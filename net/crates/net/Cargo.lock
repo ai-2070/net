@@ -3567,6 +3567,7 @@ dependencies = [
  "postcard",
  "rand 0.10.5",
  "rcgen",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",

@@ -12,6 +12,9 @@ mod bridge;
 #[path = "../examples/vehicle/car.rs"]
 mod car;
 #[allow(dead_code)]
+#[path = "../examples/vehicle/cpu.rs"]
+mod cpu;
+#[allow(dead_code)]
 #[path = "../examples/vehicle/faults.rs"]
 mod faults;
 #[allow(dead_code)]
@@ -20,6 +23,9 @@ mod fleet;
 #[allow(dead_code)]
 #[path = "../examples/vehicle/loads.rs"]
 mod loads;
+#[allow(dead_code)]
+#[path = "../examples/vehicle/network.rs"]
+mod network;
 #[allow(dead_code)]
 #[path = "../examples/vehicle/runs.rs"]
 mod runs;
@@ -37,6 +43,7 @@ use std::time::Duration;
 use arbiter::{Arbiter, Event, Policy, Tape};
 use car::Car;
 use fleet::{Fleet, Settings};
+use network::Network;
 use runs::{Profile, G90, W214};
 use tokio::sync::RwLock;
 use topology::{Evidence, Topology};
@@ -76,7 +83,23 @@ async fn nothing_gets_through_a_w214_whose_cockpit_is_partitioned() {
     check_every_call(&W214, "partitioned").await;
 }
 
+/// With a network for each domain, joined at the gateway. Nodes of different
+/// domains have no session but through it, and nothing else changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_g90_of_separate_domains_answers_the_same() {
+    check_every_call_in(&G90, "specialized", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_w214_of_separate_domains_answers_the_same() {
+    check_every_call_in(&W214, "specialized", true).await;
+}
+
 async fn check_every_call(profile: &Profile, layout: &str) {
+    check_every_call_in(profile, layout, false).await;
+}
+
+async fn check_every_call_in(profile: &Profile, layout: &str, domains: bool) {
     let _machine = MACHINE.read().await;
     let topology = topology(profile, layout);
     let sources = topology.evidence();
@@ -101,8 +124,12 @@ async fn check_every_call(profile: &Profile, layout: &str) {
     assert_eq!(shared == 0, partitioned, "what sharing a computer opens");
 
     let skew = BTreeMap::new();
-    let car = Car::start(topology, profile.policy, 1, &skew).await;
+    let network = domains.then(|| Network::new(&topology, None).expect("a network"));
+    let car = Car::start(topology, profile.policy, 1, &skew, network).await;
     let car = car.expect("the car starts");
+    if let Some(network) = &car.network {
+        check_paths(&car, network);
+    }
     // The announcements of a node with 50 services took 10 s to go out.
     let found = car.started.found;
     assert!(found < Duration::from_secs(5), "found after {found:?}");
@@ -116,13 +143,30 @@ async fn check_every_call(profile: &Profile, layout: &str) {
     assert_eq!(tried, pairs);
 }
 
+/// Between domains, every packet goes to the gateway's address.
+fn check_paths(car: &Car, network: &Network) {
+    let gateway = car.topology.gateway();
+    let at = |name: &str| car.node(name).mesh.local_addr();
+    let mut through = 0;
+    for from in car.names() {
+        for to in car.names().filter(|to| *to != from) {
+            let sends_to = car.node(from).mesh.node().peer_addr(car.id_of(to));
+            let sends_to = sends_to.expect("a session");
+            let next = network.next(from, to);
+            assert_eq!(sends_to, at(next), "{from} to {to}");
+            through += usize::from(next == gateway && to != gateway);
+        }
+    }
+    assert!(through > 0, "every node is in one domain");
+}
+
 /// Three units race for the brakes, with clocks up to 40 ms apart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_race_is_decided_the_same_from_its_tape() {
     let _machine = MACHINE.write().await;
     let skew = [("assistance", 40), ("brake", -20)].map(|(node, ms)| (node.to_string(), ms));
     let skew = BTreeMap::from(skew);
-    let car = Car::start(topology(&G90, "specialized"), G90.policy, 7, &skew).await;
+    let car = Car::start(topology(&G90, "specialized"), G90.policy, 7, &skew, None).await;
     let car = car.expect("the car starts");
     runs::race(&car, &G90, 7).await.expect("everyone may ask");
     let tape = car.tape();
@@ -169,19 +213,28 @@ async fn a_race_is_decided_the_same_from_its_tape() {
 /// 60 ms apart. What is too slow is not checked: this machine may be busy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_g90_gets_through_every_scenario() {
-    check_scenarios(&G90, "specialized").await;
+    check_scenarios(&G90, "specialized", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_w214_gets_through_every_scenario() {
-    check_scenarios(&W214, "partitioned").await;
+    check_scenarios(&W214, "partitioned", false).await;
 }
 
-async fn check_scenarios(profile: &Profile, layout: &str) {
+/// Also with a network for each domain, where a node that restarts finds the
+/// others, and is found, through the gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_w214_of_separate_domains_gets_through_every_scenario() {
+    check_scenarios(&W214, "specialized", true).await;
+}
+
+async fn check_scenarios(profile: &Profile, layout: &str, domains: bool) {
     let _machine = MACHINE.write().await;
     let skew = [("assistance", 40), ("brake", -20), ("dynamics", 25)];
     let skew = BTreeMap::from(skew.map(|(node, ms)| (node.to_string(), ms)));
-    let car = Car::start(topology(profile, layout), profile.policy, 3, &skew).await;
+    let topology = topology(profile, layout);
+    let network = domains.then(|| Network::new(&topology, None).expect("a network"));
+    let car = Car::start(topology, profile.policy, 3, &skew, network).await;
     let car = Arc::new(car.expect("the car starts"));
     for name in scenarios::ALL {
         let report = scenarios::run(name, &car, profile).await;
@@ -204,9 +257,10 @@ fn a_node_of_a_fleet() {
     fleet::be_a_node(&runs::PROFILES).expect("a node");
 }
 
-async fn fleet_of(profile: &'static Profile, layout: &str) -> Fleet {
+async fn fleet_of(profile: &'static Profile, layout: &str, domains: bool) -> Fleet {
     let settings = Settings {
         seed: 5,
+        domains,
         arguments: ["a_node_of_a_fleet", "--exact"].map(String::from).into(),
         ..Settings::default()
     };
@@ -217,9 +271,9 @@ async fn fleet_of(profile: &'static Profile, layout: &str) -> Fleet {
 /// What goes wrong ends as the car's policy says. How long Net's own timers
 /// need is left out, as that says more about how busy this machine is, and so
 /// is another clock, which not every machine can give a process.
-async fn check_faults(profile: &'static Profile, layout: &str) {
+async fn check_faults(profile: &'static Profile, domains: bool) {
     let _machine = MACHINE.write().await;
-    let fleet = fleet_of(profile, layout).await;
+    let fleet = fleet_of(profile, "specialized", domains).await;
     for name in faults::ALL
         .into_iter()
         .filter(|name| !["timers", "clock"].contains(name))
@@ -232,20 +286,20 @@ async fn check_faults(profile: &'static Profile, layout: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_g90_survives_every_fault() {
-    check_faults(&G90, "specialized").await;
+async fn a_g90_of_separate_domains_survives_every_fault() {
+    check_faults(&G90, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_w214_survives_every_fault() {
-    check_faults(&W214, "specialized").await;
+    check_faults(&W214, false).await;
 }
 
 /// The flood's check finds a bridge that lets everything through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bridge_without_its_limit_is_found_out() {
     let _machine = MACHINE.write().await;
-    let fleet = fleet_of(&G90, "specialized").await;
+    let fleet = fleet_of(&G90, "specialized", false).await;
     let report = faults::run("babble-unlimited", &fleet, &G90).await;
     let report = report.expect("the sensor sends");
     let wrong = report.wrong.iter().any(|w| w.contains("are declared"));
@@ -255,13 +309,10 @@ async fn a_bridge_without_its_limit_is_found_out() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_sensor_is_read_beside_cameras_and_an_update() {
     let _machine = MACHINE.write().await;
-    let car = Car::start(
-        topology(&G90, "specialized"),
-        G90.policy,
-        1,
-        &BTreeMap::new(),
-    )
-    .await;
+    // Most of it goes through the gateway.
+    let topology = topology(&G90, "specialized");
+    let network = Network::new(&topology, None).expect("a network");
+    let car = Car::start(topology, G90.policy, 1, &BTreeMap::new(), Some(network)).await;
     let car = Arc::new(car.expect("the car starts"));
     let update = loads::Beside::named("update").expect("a load");
     let driven = loads::drive(&car, &G90, update, Duration::from_secs(1)).await;

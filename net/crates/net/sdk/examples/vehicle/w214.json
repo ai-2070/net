@@ -54,6 +54,7 @@
       "tester": {"units": ["tester"]}
     }
   },
+  "gateway": "gateway",
   "known_gaps": {
     "shared_computer": "Units on one node share its identity, so each can use the rights of the others."
   },

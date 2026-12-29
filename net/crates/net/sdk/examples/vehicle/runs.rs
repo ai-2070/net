@@ -228,12 +228,13 @@ pub fn handovers(tape: &Tape) -> String {
 
 /// Calls from the first in line for the brakes, one after another: to a public
 /// service, to one that asks for a grant, and to one that asks for a grant and
-/// a subnet. All three do the same.
+/// a subnet. All three do the same. In a car with a network for each domain, also
+/// a call from one domain to another.
 pub async fn one_at_a_time(
     car: &Car,
     profile: &Profile,
     calls: usize,
-) -> Result<[(&'static str, Times); 3], Error> {
+) -> Result<Vec<(&'static str, Times)>, Error> {
     let (unit, _) = profile.race[2];
     let caller = car.node_of(unit);
     let provider = car.id_of("brake");
@@ -244,6 +245,15 @@ pub async fn one_at_a_time(
         level: car.level_of(unit),
     };
     let (mut open, mut grant, mut subnet) = (Times::new()?, Times::new()?, Times::new()?);
+    // The same service if it has such a caller, or else any.
+    let far = car.network.as_ref().and_then(|network| {
+        let topology = &car.topology;
+        let twin = &topology.services[TWIN_OF];
+        ([twin].into_iter().chain(topology.services.values()))
+            .flat_map(|service| service.callers.iter().map(move |unit| (unit, service)))
+            .find(|(unit, service)| !network.direct(topology.node_of(unit), &service.host))
+    });
+    let mut through = Times::new()?;
     // Taking turns, so that whatever else the machine does hits all of them.
     for _ in 0..calls {
         let sent = Instant::now();
@@ -260,12 +270,19 @@ pub async fn one_at_a_time(
         let sent = Instant::now();
         car.call(unit, TWIN_OF, 0.0, Vec::new()).await?;
         subnet.add(sent);
+        if let Some((unit, service)) = far {
+            let sent = Instant::now();
+            car.call(unit, &service.name, 0.0, Vec::new()).await?;
+            through.add(sent);
+        }
     }
-    Ok([
+    let mut all = vec![
         ("public", open),
         ("grant", grant),
         ("grant and subnet", subnet),
-    ])
+    ];
+    all.extend(far.map(|_| ("and a gateway", through)));
+    Ok(all)
 }
 
 /// Every declared caller of every service in turn, `at_once` calls at a time,

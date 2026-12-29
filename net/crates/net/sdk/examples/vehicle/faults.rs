@@ -16,13 +16,15 @@ use super::topology::Error;
 /// How soon a node that starts again is of use to every other one.
 const BACK_WITHIN: Duration = Duration::from_secs(1);
 
-pub const ALL: [&str; 9] = [
-    "manager", "brake", "babble", "cockpit", "overload", "timers", "cut", "revoke", "clock",
+pub const ALL: [&str; 11] = [
+    "manager", "restarts", "brake", "babble", "cockpit", "overload", "timers", "cut", "gateway",
+    "revoke", "clock",
 ];
 
 pub async fn run(name: &str, fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
     match name {
         "manager" => manager(fleet, profile).await,
+        "restarts" => restarts(fleet, profile).await,
         "brake" => brake(fleet, profile).await,
         "babble" => babble(fleet, profile, true).await,
         // Not one of ALL: it has to come out wrong.
@@ -31,6 +33,7 @@ pub async fn run(name: &str, fleet: &Fleet, profile: &Profile) -> Result<Report,
         "overload" => overload(fleet).await,
         "timers" => timers(fleet).await,
         "cut" => cut(fleet, profile).await,
+        "gateway" => gateway(fleet).await,
         "revoke" => revoke(fleet, profile).await,
         "clock" => clock(fleet, profile).await,
         _ => Err(format!("no fault {name}").into()),
@@ -166,6 +169,55 @@ async fn holders(fleet: &Fleet, since: u64) -> Result<Vec<(u64, Applied)>, Error
         }
     }
     Ok(held)
+}
+
+/// One node is killed and started again, many times: what takes how long, and
+/// how much longer when it goes badly.
+async fn restarts(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
+    const TIMES: usize = 30;
+    let mut report = Report::default();
+    let node = fleet.node_of(profile.race[0].0).to_owned();
+    let mut took: [Vec<Duration>; 7] = Default::default();
+    for _ in 0..TIMES {
+        fleet.kill(&node)?;
+        pause(100).await;
+        let woke = fleet.wake(std::slice::from_ref(&node)).await?;
+        let ends = [
+            woke.up,
+            woke.dialed,
+            woke.proven,
+            woke.connected,
+            woke.serving,
+            woke.found,
+        ];
+        let mut before = Duration::ZERO;
+        for (took, end) in took.iter_mut().zip(ends) {
+            took.push(end - before);
+            before = end;
+        }
+        took[6].push(woke.found);
+    }
+    let parts = [
+        "its process",
+        "sessions",
+        "who it belongs to",
+        "its subnets",
+        "serving",
+        "finding and being found",
+        "in all",
+    ];
+    report.saw(format!("{node} starts again {TIMES} times"));
+    for (part, took) in parts.iter().zip(&mut took) {
+        took.sort();
+        report.saw(format!(
+            "  {part}: {:.0?}, one in ten over {:.0?}, {:.0?} at worst",
+            took[TIMES / 2],
+            took[TIMES * 9 / 10],
+            took[TIMES - 1]
+        ));
+    }
+    report.within(took[6][TIMES / 2], BACK_WITHIN, "one restart in two");
+    Ok(report)
 }
 
 /// The unit that holds the brakes is killed, and then the one that took over.
@@ -526,7 +578,17 @@ async fn detect(
         timing_ms: Some((every_ms, every_ms)),
         ..fleet.settings.clone()
     };
-    let fleet = fleet.again(settings).await?;
+    let fleet = match fleet.again(settings).await {
+        Ok(fleet) => fleet,
+        // Nodes that take each other for failed drop each other's services.
+        Err(error) if verdict_ms <= 5 * BUSY_MS => {
+            report.saw(format!(
+                "heartbeat and timeout of {every_ms} ms: THE CAR DOES NOT START: {error}"
+            ));
+            return Ok(());
+        }
+        Err(error) => return Err(format!("heartbeat of {every_ms} ms: {error}").into()),
+    };
     let others = fleet.names().len() - 1;
     // Enough for several verdicts.
     let for_ms = (6 * verdict_ms).max(2_000);
@@ -555,9 +617,11 @@ async fn detect(
         },
         after(dead).unwrap_or(f64::INFINITY)
     ));
+    // After 30 timeouts Net forgets a dead node, and then it is not failed.
+    let forgotten = Duration::from_millis(30 * every_ms);
     report.expect(
-        dead.is_some(),
-        format!("nobody noticed that {node} was dead"),
+        dead.is_some() || forgotten < limit,
+        format!("not every node noticed that {node} was dead"),
     );
     // A computer with two cores that are both taken leaves about this much.
     if verdict_ms > 5 * BUSY_MS {
@@ -589,11 +653,22 @@ async fn until_failed(
 /// The link between two nodes is cut while both live, and mended.
 async fn cut(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
     let mut report = Report::default();
-    let (unit, service) = profile.race[2];
-    let (one, other) = (
-        fleet.node_of(unit).to_owned(),
-        fleet.car.topology.services[service].host.clone(),
-    );
+    let host = |service: &str| &fleet.car.topology.services[service].host;
+    // There is a link between them, and it is not the gateway's.
+    let linked = |unit: &str, service: &str| {
+        let ends = [fleet.node_of(unit), host(service)];
+        ends[0] != ends[1]
+            && fleet.direct(ends[0], ends[1])
+            && !ends.contains(&fleet.car.topology.gateway())
+    };
+    let (unit, service) = match profile.race[2] {
+        (unit, service) if linked(unit, service) => (unit, service),
+        _ => (fleet.car.topology.services.values())
+            .flat_map(|s| s.callers.iter().map(move |unit| (&**unit, &*s.name)))
+            .find(|(unit, service)| linked(unit, service))
+            .ok_or("no two nodes share a network")?,
+    };
+    let (one, other) = (fleet.node_of(unit).to_owned(), host(service).clone());
     let past: Vec<_> = (one_call_each(fleet, None, &one).into_iter())
         .filter(|(_, _, called)| fleet.car.topology.services[called].host != one)
         .collect();
@@ -601,7 +676,7 @@ async fn cut(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
     start(fleet, &past).await?;
     pause(300).await;
     let cut = |cut| {
-        let (to_other, to_one) = (fleet.contact(&other).address, fleet.contact(&one).address);
+        let (to_other, to_one) = (fleet.address(&one, &other), fleet.address(&other, &one));
         futures::future::try_join(
             fleet.tell(
                 &one,
@@ -654,6 +729,76 @@ async fn cut(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
         watches.iter().filter(|c| !is_it(c)),
         "that link",
     );
+    Ok(report)
+}
+
+/// The node that joins the domains dies, and starts again. Each domain goes on
+/// by itself, and nobody has to do anything to reach the others again.
+async fn gateway(fleet: &Fleet) -> Result<Report, Error> {
+    let mut report = Report::default();
+    let topology = &fleet.car.topology;
+    let node = topology.gateway().to_owned();
+    let (mut inside, mut across) = (BTreeSet::new(), BTreeSet::new());
+    let mut calls = Vec::new();
+    for service in topology.services.values().filter(|s| s.host != node) {
+        for unit in &service.callers {
+            let from = topology.node_of(unit);
+            if from == node || !topology.crosses(unit, service) {
+                continue;
+            }
+            let direct = fleet.direct(from, &service.host);
+            let seen = if direct { &mut inside } else { &mut across };
+            if seen.insert(from.to_owned()) {
+                calls.push((from.to_owned(), unit.clone(), service.name.clone()));
+            }
+        }
+    }
+    if across.is_empty() {
+        report.saw("the car is one network, so no node joins its domains");
+        return Ok(report);
+    }
+    start(fleet, &calls).await?;
+    pause(300).await;
+    let killed = fleet.kill(&node)?;
+    tokio::time::sleep(OFF).await;
+    let woken = fleet.car.now_ns();
+    let woke = fleet.wake(std::slice::from_ref(&node)).await?;
+    pause(500).await;
+    let watches = end(fleet, &mut report).await?;
+    let crosses = |calls: &&Calls| {
+        let from = fleet.node_of(&calls.unit);
+        !fleet.direct(from, &topology.services[&calls.service].host)
+    };
+    let (mut noticed, mut again) = (0, 0);
+    for calls in watches.iter().filter(crosses) {
+        let what = format!("{} to {}", calls.unit, calls.service);
+        // One that was sent before the kill may still be answered after it, and
+        // one that still waits at the restart is sent again.
+        let settled = killed + SLACK_MS * 1_000_000;
+        let waits = woken - PATIENCE_MS * 1_000_000;
+        let through = (calls.calls.iter())
+            .filter(|c| c.error.is_none() && (settled..waits).contains(&c.sent_ns));
+        report.expect(through.count() == 0, format!("{what} got past the gateway"));
+        let first = (calls.calls.iter()).find(|c| c.error.is_some() && c.ended_ns >= killed);
+        noticed = noticed.max(first.map_or(u64::MAX, |c| c.ended_ns - killed));
+        let good = first_good(calls, woken).map_or(u64::MAX, |c| c.ended_ns - woken);
+        report.within(
+            Duration::from_nanos(good),
+            BACK_WITHIN,
+            &format!("{what} getting through again"),
+        );
+        again = again.max(good);
+    }
+    report.saw(format!(
+        "{} nodes call into another domain: they know after {:.0} ms at most, and get through \
+         again {:.0} ms after {node} starts again at most",
+        across.len(),
+        ms(noticed),
+        ms(again)
+    ));
+    let rest = watches.iter().filter(|calls| !crosses(calls));
+    others(&mut report, rest, "the gateway");
+    back(&mut report, &node, &woke);
     Ok(report)
 }
 
@@ -738,7 +883,7 @@ async fn clock(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
             fleet.clocks.lock().insert(node.clone(), off_by);
             let name = [node.clone()];
             let woke = tokio::time::timeout(Duration::from_secs(4), fleet.wake(&name)).await;
-            let mut fine = matches!(woke, Ok(Ok(_)));
+            let mut broken = !matches!(woke, Ok(Ok(_)));
             let mut line = match woke {
                 Ok(Ok(_)) => "it joins".to_owned(),
                 Ok(Err(why)) => format!("{why:.160}"),
@@ -754,16 +899,17 @@ async fn clock(fleet: &Fleet, profile: &Profile) -> Result<Report, Error> {
                 };
                 let calls = calls.first().ok_or("the watch is gone")?;
                 let (all, bad) = (calls.calls.len(), failed(calls));
+                // A rough cable loses one now and then.
+                broken |= bad > all / 10;
                 let why = calls.calls.iter().find_map(|call| call.error.clone());
                 line += &format!("; {what}: {} of {all}", all - bad);
                 line += &why.map_or(String::new(), |why| format!(" ({why:.160})"));
-                fine &= bad == 0;
             }
             let secs = off_by as f64 / 1_000.0;
             report.saw(format!("  {secs:+} s: {line}"));
             let allowed = off_by.unsigned_abs() < tolerance_secs.max(ALWAYS) * 1_000;
             report.expect(
-                fine || !allowed,
+                !broken || !allowed,
                 format!("{secs:+} s is allowed, and breaks it"),
             );
         }

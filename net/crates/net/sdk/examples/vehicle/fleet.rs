@@ -22,6 +22,8 @@ use net::adapter::net::NodeStatus;
 
 use super::bridge::{self, Crossed};
 use super::car::{every, Car, Contact, Node, DEADLINE};
+use super::cpu;
+use super::network::{self, Cable, Network};
 use super::runs::Profile;
 use super::scenarios::brake_for;
 use super::topology::{Error, Topology};
@@ -29,6 +31,8 @@ use super::topology::{Error, Topology};
 /// Set for the process of a node: where the first process listens, and which
 /// node this is.
 const CONTROL: &str = "VEHICLE_CONTROL";
+/// The network namespace of the node, if it has one.
+const NAMESPACE: &str = "VEHICLE_NAMESPACE";
 /// How many threads a node runs on. A control unit has a few cores.
 const WORKERS: usize = 2;
 /// The stream of the sensor that sends by itself.
@@ -140,11 +144,18 @@ pub fn be_a_node(profiles: &[&Profile]) -> Result<bool, Error> {
         return Ok(false);
     };
     let (address, node) = control.split_once(' ').ok_or("no node")?;
+    // The first process is not on the node's network, and what is connected
+    // stays so.
+    let control = std::net::TcpStream::connect(address)?;
+    control.set_nonblocking(true)?;
+    if let Ok(namespace) = std::env::var(NAMESPACE) {
+        network::enter(&namespace)?;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKERS)
         .enable_all()
         .build()?;
-    runtime.block_on(serve_node(address, node, profiles))?;
+    runtime.block_on(serve_node(control, node, profiles))?;
     Ok(true)
 }
 
@@ -163,8 +174,12 @@ struct Watching {
     calls: tokio::task::JoinHandle<Calls>,
 }
 
-async fn serve_node(address: &str, name: &str, profiles: &[&Profile]) -> Result<(), Error> {
-    let control = TcpStream::connect(address).await?;
+async fn serve_node(
+    control: std::net::TcpStream,
+    name: &str,
+    profiles: &[&Profile],
+) -> Result<(), Error> {
+    let control = TcpStream::from_std(control)?;
     control.set_nodelay(true)?;
     let (from, mut to) = control.into_split();
     let mut lines = BufReader::new(from).lines();
@@ -429,6 +444,12 @@ pub struct Settings {
     /// How long ago the car was made: by so much the clocks of its nodes are
     /// ahead of the one that dated their certificates.
     pub age_secs: i64,
+    /// Only the gateway reaches the nodes of every domain, by such cables or on
+    /// loopback.
+    pub domains: bool,
+    pub cable: Option<Cable>,
+    /// What each node has of one processor core, in percent.
+    pub cpu: Option<u32>,
     pub arguments: Vec<String>,
 }
 
@@ -453,6 +474,11 @@ pub struct Fleet {
 #[derive(Clone, Copy, Debug)]
 pub struct Woke {
     pub up: Duration,
+    /// It has a session with every other node.
+    pub dialed: Duration,
+    /// Each has proven to the other whom it belongs to.
+    pub proven: Duration,
+    /// And they are in their subnets.
     pub connected: Duration,
     pub serving: Duration,
     pub found: Duration,
@@ -465,7 +491,10 @@ impl Fleet {
         settings: Settings,
     ) -> Result<(Self, Woke), Error> {
         let topology = Topology::read(profile.topology, layout)?;
-        let fleet = Self {
+        let network = settings
+            .domains
+            .then(|| Network::new(&topology, settings.cable));
+        let mut fleet = Self {
             car: {
                 let Settings {
                     seed,
@@ -485,6 +514,7 @@ impl Fleet {
             addresses: Mutex::default(),
             next: AtomicU64::new(1),
         };
+        fleet.car.network = network.transpose()?;
         let all: Vec<_> = fleet.car.names().cloned().collect();
         for name in &all {
             fleet.car.save(name)?;
@@ -528,15 +558,21 @@ impl Fleet {
         let contacts: BTreeMap<_, _> = (self.on.lock().iter())
             .map(|(name, process)| (name.clone(), process.contact.clone()))
             .collect();
-        let others = |name: &String| -> Vec<Contact> {
-            let new = names.iter().take_while(|other| *other != name);
-            before
-                .iter()
-                .chain(new)
-                .map(|o| contacts[o].clone())
-                .collect()
-        };
-        self.each(names, |name| Do::Dial(others(name))).await?;
+        // First those they reach without the gateway: the others need it.
+        for direct in [true, false] {
+            let others = |name: &String| -> Vec<Contact> {
+                let new = names.iter().take_while(|other| *other != name);
+                (before.iter().chain(new))
+                    .filter(|other| self.direct(name, other) == direct)
+                    .map(|other| Contact {
+                        address: self.address(name, other),
+                        ..contacts[other].clone()
+                    })
+                    .collect()
+            };
+            self.each(names, |name| Do::Dial(others(name))).await?;
+        }
+        let dialed = start.elapsed();
         let all: Vec<_> = contacts.keys().cloned().collect();
         // Those that were there already have to do only with the new ones.
         let concerned = |name: &String| -> Vec<String> {
@@ -545,6 +581,7 @@ impl Fleet {
         };
         let ids = |name: &String| concerned(name).iter().map(|o| contacts[o].id).collect();
         self.each(&all, |name| Do::ProveTo(ids(name))).await?;
+        let proven = start.elapsed();
         self.each(&all, |name| Do::BeInSubnetAt(ids(name))).await?;
         let connected = start.elapsed();
         self.each(names, |_| Do::Serve).await?;
@@ -552,6 +589,8 @@ impl Fleet {
         self.each(&all, |name| Do::Find(concerned(name))).await?;
         Ok(Woke {
             up,
+            dialed,
+            proven,
             connected,
             serving,
             found: start.elapsed(),
@@ -565,6 +604,10 @@ impl Fleet {
             .args(&self.settings.arguments)
             .env(CONTROL, control)
             .stdout(std::process::Stdio::null());
+        let network = self.car.network.as_ref();
+        if let Some(namespace) = network.and_then(|network| network.namespace(name)) {
+            command.env(NAMESPACE, namespace);
+        }
         let wrong_by = self.clocks.lock().get(name).copied().unwrap_or(0);
         let ahead_ms = self.settings.age_secs * 1_000 + wrong_by;
         if ahead_ms != 0 {
@@ -576,6 +619,9 @@ impl Fleet {
                 .env("FAKETIME_DONT_FAKE_MONOTONIC", "1");
         }
         let process = command.spawn()?;
+        if let Some(percent) = self.settings.cpu {
+            cpu::limit(process.id(), percent)?;
+        }
         self.starting.lock().insert(name.to_owned(), process);
         Ok(())
     }
@@ -593,7 +639,9 @@ impl Fleet {
             layout: self.layout.clone(),
             directory: self.car.save(&node)?,
             timing_ms: self.settings.timing_ms,
-            address: self.addresses.lock().get(&node).cloned(),
+            address: (self.car.network.as_ref())
+                .and_then(|network| network.listens(&node))
+                .or_else(|| self.addresses.lock().get(&node).cloned()),
         };
         write_line(&mut to, &setup).await?;
         lines.next_line().await?.ok_or("no question")?;
@@ -639,8 +687,18 @@ impl Fleet {
         self.on.lock().keys().cloned().collect()
     }
 
-    pub fn contact(&self, node: &str) -> Contact {
-        self.on.lock()[node].contact.clone()
+    /// Where `from` sends what is for `to`.
+    pub fn address(&self, from: &str, to: &str) -> String {
+        let network = self.car.network.as_ref();
+        let next = network.map_or(to, |network| network.next(from, to));
+        let address = network.and_then(|network| network.address(from, next));
+        address.unwrap_or_else(|| self.on.lock()[next].contact.address.clone())
+    }
+
+    /// Whether they reach each other without the gateway's help.
+    pub fn direct(&self, one: &str, other: &str) -> bool {
+        let network = self.car.network.as_ref();
+        network.is_none_or(|network| network.direct(one, other))
     }
 
     pub fn node_of(&self, unit: &str) -> &str {
