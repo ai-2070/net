@@ -1,0 +1,14 @@
+net/crates/net/src/adapter/net/subnet_stay.rs
+  h_64425bc75e3f3d 145-155,394-395,401-402,689-704
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2d5c5535cc54c257dce0fba4fcd680170008c493",
+  "prompts": {},
+  "humans": {
+    "h_64425bc75e3f3d": {
+      "author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
