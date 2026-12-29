@@ -9623,10 +9623,6 @@ impl MeshNode {
         let relay = match opts.org_proof_intent.as_ref() {
             Some(intent) => {
                 check_provider_binding(self, target_node_id, intent)?;
-                let left = opts.deadline.map_or(std::time::Duration::MAX, |at| {
-                    at.saturating_duration_since(Instant::now())
-                });
-                self.settle_in_subnet(target_node_id, left).await;
                 attach_signed_admission(
                     self,
                     target_node_id,
@@ -9679,6 +9675,23 @@ impl MeshNode {
         // is finalized + wire-validated, so a malformed protected call fails
         // before any subscription work. Once per (target, service); the reply
         // channel + hash come from the cached `RpcRoute` (an `Arc<str>` clone).
+        let is_protected = opts.org_proof_intent.is_some();
+        let deadline = opts.deadline;
+        let ready = async {
+            if is_protected {
+                let left = deadline.map_or(std::time::Duration::MAX, |at| {
+                    at.saturating_duration_since(Instant::now())
+                });
+                self.settle_in_subnet(target_node_id, left).await;
+            }
+            self.ensure_reply_subscription(
+                target_node_id,
+                service,
+                route.reply_channel.clone(),
+                route.reply_hash,
+            )
+            .await
+        };
         let subscribed = tokio::select! {
             biased;
             _ = &mut cancelled => {
@@ -9692,12 +9705,7 @@ impl MeshNode {
                     request_bytes_len,
                 ));
             }
-            r = self.ensure_reply_subscription(
-                target_node_id,
-                service,
-                route.reply_channel.clone(),
-                route.reply_hash,
-            ) => r,
+            r = ready => r,
         };
         if let Err(e) = subscribed {
             metrics_guard.record(CallOutcome::NoRoute);

@@ -16,7 +16,7 @@ use net::adapter::net::subnet::{
 use net::adapter::net::{SubnetId, SubnetPolicy, SubnetRule};
 use net_sdk::identity::Identity;
 use net_sdk::mesh::{Mesh, MeshBuilder};
-use net_sdk::mesh_rpc::{ServeError, ServeHandle};
+use net_sdk::mesh_rpc::{RpcError, ServeError, ServeHandle};
 use net_sdk::org::types::{
     CoarseAdmissionReason, DispatcherScope, NodeAuthority, OrgDispatcherGrant, OrgKeypair,
     OrgMembershipCert, OwnerAudienceCredential,
@@ -527,4 +527,38 @@ async fn a_revocation_locks_out_only_whom_it_is_about() {
     let at = provider.node_id();
     let now = [&spared, &meant].map(|member| member.mesh.node().peer_session_id(at));
     assert_eq!(sessions, now, "nobody reconnected");
+}
+
+/// A call that waits for the attachment ends when it is cancelled.
+///
+/// RED when the wait came before the call could be cancelled: 300 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_that_waits_to_be_inside_can_be_cancelled() {
+    let org = Org::new();
+    let provider = org.member(1).await.mesh;
+    let member = org.member(2).await;
+    let (_served, ran) = serve(&provider, vec![org.at(DYNAMICS)]);
+    join(&member, &provider).await;
+    let inside = credentials(&org.subnets, &member, DYNAMICS);
+    // So that the attachment takes as long as it may.
+    provider.node().block_peer(member.mesh.local_addr());
+    let stays = member.mesh.stay_in_subnet(&inside, org.at(DYNAMICS));
+    stays.expect("well formed");
+
+    let client = &member.client;
+    let token = client.reserve_cancel_token();
+    let began = Instant::now();
+    let calls = client.call_bytes_deadline(SERVICE, "1".into(), 0, token);
+    let cancels = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client.cancel(token);
+    };
+    let (answer, ()) = tokio::join!(calls, cancels);
+    let took = began.elapsed();
+    assert!(
+        matches!(answer, Err(OrgSdkError::Rpc(RpcError::Cancelled))),
+        "{answer:?}"
+    );
+    assert!(took < Duration::from_millis(150), "after {took:?}");
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
 }
