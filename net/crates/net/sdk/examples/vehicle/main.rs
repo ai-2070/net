@@ -19,7 +19,8 @@
 //! Linux only, see `linux.sh`. A delay below a millisecond takes a kernel with
 //! high-resolution timers, and the one of Docker Desktop has none: any delay is
 //! some milliseconds there. With `--fault`, each node is a process, and `--cpu`
-//! gives each so many percent of one processor core, also on Linux only.
+//! gives each so many percent of one processor core, also on Linux only. With
+//! `VEHICLE_DATAGRAM=1232` in the environment, no node fills a datagram further.
 //!
 //! It starts the car, tries every unit against every service, races several
 //! units for the brakes, and measures calls and then the car as it drives. With

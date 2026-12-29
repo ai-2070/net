@@ -306,4 +306,5 @@ for 5 s. "Fragments" is what the kernel does with datagrams that lost one:
 
 When the streams fail, the gateway holds 364 broken datagrams in 4,194,912 bytes, the most
 it may. The rows with 1.3 KB are from a testbed that hands Net one event of 1,300 bytes at
-a time; that change is not committed.
+a time; that change is not committed. Since then Net can do the same by itself
+([plan](../plans/PATH_SIZED_PACKETS_PLAN.md)): set `VEHICLE_DATAGRAM=1232`.

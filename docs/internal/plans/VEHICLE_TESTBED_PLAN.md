@@ -550,7 +550,8 @@ host. In the testbed that takes less than a second at a loss of 0.5 %. The updat
 then fail, and small calls go on. With packets that fit the cable the same update runs at
 its full 117 MB/s with 2 % lost. A setting of the kernel helps
 ([`TRANSFER.md`](../../../net/crates/net/docs/cli/TRANSFER.md)); the fix is
-[`PATH_SIZED_PACKETS_PLAN.md`](PATH_SIZED_PACKETS_PLAN.md), and it is not built.
+[`PATH_SIZED_PACKETS_PLAN.md`](PATH_SIZED_PACKETS_PLAN.md), whose first two phases are
+built. The testbed uses them with `VEHICLE_DATAGRAM=1232`.
 
 **Not done: a gateway with subnet credentials.** The gateway here is a plain relay, and
 the testbed says so when it runs. A credentialed one forwards only route-hop envelopes,
