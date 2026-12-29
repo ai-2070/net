@@ -1,0 +1,36 @@
+net/crates/net/docs/ORGANIZATIONS.md
+  s_778d92749f7a73::t_576b55765553f0 63
+net/crates/net/cli/tests/open_mesh.rs
+  s_778d92749f7a73::t_e43a143a586f65 927-931,936-937,973-975
+  s_778d92749f7a73::t_47637e2fc5c01e 91-95,102-108,120-121,123-126,157-199,389,708-744,899-926,932-935,938-972,976
+docs/internal/plans/PUBLIC_MESH_JOIN_PLAN.md
+  s_778d92749f7a73::t_a48c8af3055731 6,438-440,443-446
+net/crates/net/cli/src/commands/wrap.rs
+  s_778d92749f7a73::t_30594ec906ef61 408,411-418
+net/crates/net/cli/src/commands/mcp.rs
+  s_778d92749f7a73::t_30594ec906ef61 210
+web/src/content/docs/reference/cli.md
+  s_778d92749f7a73::t_a48c8af3055731 599-613
+net/crates/net/cli/src/commands/joined.rs
+  s_778d92749f7a73::t_30594ec906ef61 66-70,207
+net/crates/net/cli/src/commands/open_mesh.rs
+  s_778d92749f7a73::t_30594ec906ef61 456-462,465,473-488,513,515,530
+net/crates/net/cli/src/commands/lifecycle.rs
+  s_778d92749f7a73::t_30594ec906ef61 901,1570-1574,3702,3866
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c36915382b03c8f9e1af1e26ea67c24dd9f3c910",
+  "prompts": {},
+  "sessions": {
+    "s_778d92749f7a73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "070546cd-8448-4306-a439-1fe8d4a3190d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
