@@ -142,6 +142,17 @@ impl AtPeer {
     }
 }
 
+/// Whether `answer` is about the credentials. The others are about a challenge
+/// that was spent or a session that was replaced.
+fn is_final(answer: &Result<(), SubnetAdmissionError>) -> bool {
+    use SubnetAuthError::{WrongChallenge, WrongSession};
+    match answer {
+        Ok(()) => true,
+        Err(SubnetAdmissionError::Refused(why)) => !matches!(why, WrongChallenge | WrongSession),
+        Err(_) => false,
+    }
+}
+
 fn doubled(first: Duration, times: u32, longest: Duration) -> Duration {
     first.saturating_mul(1 << times.min(16)).min(longest)
 }
@@ -380,15 +391,15 @@ impl MeshNode {
     }
 
     /// Wait until `peer` admits this node to the subnet of
-    /// [`Self::stay_in_subnet`]. Ends early if the peer refuses.
+    /// [`Self::stay_in_subnet`]. Ends early if the peer refuses the
+    /// credentials, and not if it refuses one exchange, which is repeated.
     pub async fn wait_in_subnet(
         &self,
         peer: u64,
         within: Duration,
     ) -> Result<(), SubnetAdmissionError> {
-        use SubnetAdmissionError::{Refused, Timeout};
-        let ends = |answer: &Result<(), _>| matches!(answer, Ok(()) | Err(Refused(_)));
-        self.subnet_answer(peer, within, ends)
+        use SubnetAdmissionError::Timeout;
+        self.subnet_answer(peer, within, is_final)
             .await
             .unwrap_or(Err(Timeout))
     }
@@ -672,6 +683,22 @@ mod tests {
             node.ends(&visit, Some(answer.clone()));
             node.wants(None);
             assert_eq!(node.next().is_some(), leaves, "after {answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_wait_ends_with_what_the_peer_says_about_the_credentials() {
+        use SubnetAdmissionError::{NoSession, Refused, Timeout};
+        for (answer, ends) in [
+            (Ok(()), true),
+            (Err(Refused(SubnetAuthError::Expired)), true),
+            (Err(Refused(SubnetAuthError::UnknownAuthority)), true),
+            (Err(Refused(SubnetAuthError::WrongChallenge)), false),
+            (Err(Refused(SubnetAuthError::WrongSession)), false),
+            (Err(Timeout), false),
+            (Err(NoSession), false),
+        ] {
+            assert_eq!(is_final(&answer), ends, "{answer:?}");
         }
     }
 
