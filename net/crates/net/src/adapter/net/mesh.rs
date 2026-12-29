@@ -14710,12 +14710,14 @@ async fn ask_path_size(
     );
     match sink.try_send_whole(&route.frame(&packet), route.addr) {
         Ok(_) => debit.commit(),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            session.path_size().not_sent(ask.nonce);
-        }
-        Err(error) => {
+        Err(error) if super::whole::never_whole(&error) => {
             tracing::trace!(size = ask.size, %error, "this host sends no such datagram");
             session.path_size().refused(ask.nonce);
+        }
+        // Such as a full socket, or a network that is down.
+        Err(error) => {
+            tracing::trace!(size = ask.size, %error, "the probe did not leave");
+            session.path_size().not_sent(ask.nonce);
         }
     }
     if ask.also_small {

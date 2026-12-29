@@ -20,8 +20,8 @@ pub(super) struct Whole {
 }
 
 impl Whole {
-    /// Send `packet` in one piece or not at all. An error that [`too_large`]
-    /// recognizes means that this host's own link does not take it.
+    /// Send `packet` in one piece or not at all. An error that [`never_whole`]
+    /// recognizes means that this host cannot.
     pub(super) fn try_send(
         &self,
         socket: &UdpSocket,
@@ -30,7 +30,8 @@ impl Whole {
     ) -> io::Result<usize> {
         let _on = self.on.lock();
         let v4 = is_v4(to);
-        set_whole(socket, v4, true)?;
+        set_whole(socket, v4, true)
+            .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
         let sent = socket.try_send_to(packet, to);
         let off = set_whole(socket, v4, false);
         sent.and_then(|bytes| off.map(|()| bytes))
@@ -69,6 +70,13 @@ pub(super) fn too_large(error: &io::Error) -> bool {
         let _ = error;
         false
     }
+}
+
+/// Whether `error`, from [`Whole::try_send`], is about the datagram's size: this
+/// host's link does not take it, or the system cannot send one that must not be
+/// cut up. Any other error may be gone the next time.
+pub(super) fn never_whole(error: &io::Error) -> bool {
+    too_large(error) || error.kind() == io::ErrorKind::Unsupported
 }
 
 /// Let IP cut up what `socket` sends, also in a system that finds the size
@@ -224,6 +232,23 @@ mod tests {
             assert_eq!(sent.unwrap(), 1_000);
             assert_eq!(to.recv(&mut buf).await.unwrap(), 1_000);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_network_that_is_down_says_nothing_about_the_size() {
+        let os = io::Error::from_raw_os_error;
+        assert!(never_whole(&os(libc::EMSGSIZE)));
+        assert!(never_whole(&io::ErrorKind::Unsupported.into()));
+        for error in [
+            libc::ENETUNREACH,
+            libc::ENOBUFS,
+            libc::ENETDOWN,
+            libc::EPERM,
+        ] {
+            assert!(!never_whole(&os(error)), "{}", os(error));
+        }
+        assert!(!never_whole(&io::ErrorKind::WouldBlock.into()));
     }
 
     #[test]
