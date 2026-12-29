@@ -55,6 +55,23 @@ impl Whole {
             sent => sent,
         }
     }
+
+    /// [`Self::or_retry`] for a sender that waits while the socket is full.
+    pub(super) async fn or_wait(
+        &self,
+        sent: io::Result<usize>,
+        socket: &UdpSocket,
+        packet: &[u8],
+        to: SocketAddr,
+    ) -> io::Result<usize> {
+        let mut sent = self.or_retry(sent, socket, packet, to);
+        while matches!(&sent, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+            socket.writable().await?;
+            // The option may be on again.
+            sent = self.or_retry(socket.try_send_to(packet, to), socket, packet, to);
+        }
+        sent
+    }
 }
 
 /// Whether `error` says that a datagram is too large to go out.
@@ -232,6 +249,27 @@ mod tests {
             assert_eq!(sent.unwrap(), 1_000);
             assert_eq!(to.recv(&mut buf).await.unwrap(), 1_000);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_full_socket_is_waited_for() {
+        let bind = || UdpSocket::bind("127.0.0.1:0");
+        let (from, to) = (bind().await.unwrap(), bind().await.unwrap());
+        let to_addr = to.local_addr().unwrap();
+        for failed in [
+            io::Error::from_raw_os_error(libc::EMSGSIZE),
+            io::ErrorKind::WouldBlock.into(),
+        ] {
+            let whole = Whole::default();
+            let sent = whole.or_wait(Err(failed), &from, &[9; 100], to_addr);
+            assert_eq!(sent.await.unwrap(), 100);
+            assert_eq!(to.recv(&mut [0; 200]).await.unwrap(), 100);
+        }
+        let down = Err(io::Error::from_raw_os_error(libc::ENETDOWN));
+        let whole = Whole::default();
+        let sent = whole.or_wait(down, &from, &[9; 100], to_addr).await;
+        assert_eq!(sent.unwrap_err().raw_os_error(), Some(libc::ENETDOWN));
     }
 
     #[cfg(unix)]

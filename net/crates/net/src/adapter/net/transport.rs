@@ -365,7 +365,10 @@ impl NetSocket {
     #[inline]
     pub async fn send_to(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
         let sent = self.socket.send_to(packet, target).await;
-        self.whole.or_retry(sent, &self.socket, packet, target)
+        if sent.is_ok() {
+            return sent;
+        }
+        (self.whole.or_wait(sent, &self.socket, packet, target)).await
     }
 
     /// Send a packet in one datagram that IP must not cut up, now or not at all.
