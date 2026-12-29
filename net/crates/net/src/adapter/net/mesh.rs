@@ -61856,7 +61856,8 @@ impl MeshNode {
     /// [`Self::send_on_stream`] for more packets than the stream's retransmit
     /// window holds: `events` in parts of up to `most` packets, one after the
     /// other. Only the first can be refused for backpressure, as nothing has been
-    /// sent by then; the others wait. A concurrent send can come between two
+    /// sent by then; the others wait, as long as any flush after the first
+    /// ([`COMMITTED_FLUSH_STALL_BUDGET`]). A concurrent send can come between two
     /// parts, as it can between two events.
     fn send_in_parts<'a>(
         &'a self,
@@ -61871,15 +61872,15 @@ impl MeshNode {
             while !events.is_empty() {
                 let (_, end) = Self::packets_up_to(events, packing, most);
                 let (part, rest) = events.split_at(end);
-                match self.send_on_stream(stream, part).await {
-                    Err(StreamError::Backpressure) if !first => {
-                        while let Err(error) = self.send_blocking(stream, part).await {
-                            if !matches!(error, StreamError::Backpressure) {
-                                return Err(error);
-                            }
-                        }
+                let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
+                let stall_deadline = tokio::time::Instant::now() + COMMITTED_FLUSH_STALL_BUDGET;
+                loop {
+                    match self.send_on_stream(stream, part).await {
+                        Err(StreamError::Backpressure) if !first => {}
+                        sent => break sent?,
                     }
-                    sent => sent?,
+                    let watch = || self.watch_stream(stream);
+                    await_credit_or_stall(&mut pacer, watch, stall_deadline).await?;
                 }
                 first = false;
                 events = rest;
