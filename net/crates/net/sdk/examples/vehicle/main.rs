@@ -101,6 +101,12 @@ async fn run() -> Result<(), Error> {
         mbit: number("--mbit")? as u32,
     };
     let given = |name: &str| std::env::args().any(|arg| arg == name);
+    let of_cables = ["--delay-us", "--loss", "--mbit"];
+    if let Some(ignored) = of_cables.into_iter().find(|name| given(name)) {
+        if !given("--cables") {
+            return Err(format!("{ignored} is about cables, and needs --cables").into());
+        }
+    }
     let cable = given("--cables").then_some(cable);
     let domains = given("--domains") || cable.is_some();
     if domains {
