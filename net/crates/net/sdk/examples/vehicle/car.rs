@@ -559,6 +559,12 @@ impl Car {
         let at = at.unwrap_or_else(|| "127.0.0.1:0".into());
         let mut boots = FileIncarnation::new(part.directory.join("boots"));
         let mut mesh = MeshBuilder::new(&at, &self.psk)?;
+        // In the environment, which a node that is a process of its own has too.
+        if let Ok(bytes) = std::env::var("VEHICLE_DATAGRAM") {
+            mesh = mesh
+                .max_datagram_bytes(bytes.parse()?)
+                .find_datagram_size(false);
+        }
         if let Some((heartbeat, timeout)) = self.timing_ms {
             mesh = mesh.heartbeat_ms(heartbeat).session_timeout_ms(timeout);
         }

@@ -26,5 +26,5 @@ docker run --rm \
 # giving each node its share of a processor.
 exec docker run --rm --init \
     --cap-add NET_ADMIN --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
-    -v net-vehicle-target:/target:ro \
+    -v net-vehicle-target:/target:ro ${VEHICLE_DATAGRAM:+-e VEHICLE_DATAGRAM} \
     net-vehicle "/target/${PROFILE:-release}/examples/vehicle" "$@"

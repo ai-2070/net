@@ -255,7 +255,9 @@ link overrun it, and what is lost is sent again. Raise the limit to 4 MiB
 A node with `CAP_NET_ADMIN` has that buffer without it. Relays need it most:
 all that crosses one arrives at one socket.
 
-A full packet of a transfer is 8 KB. On an Ethernet of 1,500-byte frames that is
+A node sends datagrams that the network takes whole, so this does not concern it
+unless that was turned off, or the sending node is older than 0.52. A full packet
+is then 8 KB. On an Ethernet of 1,500-byte frames that is
 six IP fragments, and Linux keeps the rest of a datagram that lost one for 30 s,
 in at most 4 MiB. Some 360 lost datagrams fill that. Then every larger datagram
 to that host is dropped until the old ones time out, transfers stop, and streams
@@ -266,6 +268,10 @@ sooner and make room for more:
 ```bash
 sysctl -w net.ipv4.ipfrag_time=1 net.ipv4.ipfrag_high_thresh=67108864
 ```
+
+Small datagrams cost more processor time per byte. On a fast network that never
+loses packets, a program that uses the SDK can have the large ones back with
+`MeshBuilder::find_datagram_size(false)`. The CLI has no option for it.
 
 ### Memory use
 

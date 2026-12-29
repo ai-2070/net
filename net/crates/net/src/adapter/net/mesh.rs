@@ -181,8 +181,13 @@ const LIVENESS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 /// accounting); every other control frame — including the variable-
 /// size `StreamAckRanges` — is packed by actual size via
 /// [`pack_control_events`].
-const GRANT_EVENTS_PER_PACKET: usize =
-    protocol::MAX_PAYLOAD_SIZE / (EventFrame::LEN_SIZE + STREAM_WINDOW_SIZE);
+#[cfg(test)]
+const GRANT_EVENTS_PER_PACKET: usize = grants_in(protocol::MAX_PAYLOAD_SIZE);
+
+/// How many grants fit into `room` bytes.
+const fn grants_in(room: usize) -> usize {
+    room / (EventFrame::LEN_SIZE + STREAM_WINDOW_SIZE)
+}
 
 /// Capability tag advertising support for positive SACK-range ACKs
 /// (`StreamAckRanges`, STREAM_ACK_BATCHING R-5). Auto-merged into
@@ -212,6 +217,12 @@ pub const ACK_RANGES_CAPABILITY_TAG: &str = "net.reliable.stream_ack_ranges@1";
 /// do not grow: it would refuse those packets, and they would have to be sent
 /// again. Announced like [`ACK_RANGES_CAPABILITY_TAG`].
 pub const REORDER_POOL_CAPABILITY_TAG: &str = "net.reliable.reorder_pool@1";
+
+/// Capability tag: this node puts together the events that a sender cut to
+/// keep its packets small, over UDP ([`net_wire::pieces`]). A node cuts events
+/// only for peers that announce it; every other peer gets one large datagram for
+/// each, as before. Announced like [`ACK_RANGES_CAPABILITY_TAG`].
+pub const EVENT_PIECES_CAPABILITY_TAG: &str = "net.event_pieces@1";
 
 /// Capability tag: this node takes pingwave batch datagrams
 /// ([`PINGWAVE_BATCH_MAGIC`]). A node forwards batches only to peers that
@@ -493,9 +504,28 @@ async fn await_credit_or_stall(
 }
 
 /// One batch producer's packets: `events` cut where the next one would
-/// overflow [`protocol::MAX_PAYLOAD_SIZE`], each with its wire bytes.
-pub(super) fn batch_packets(events: impl Iterator<Item = Bytes>) -> Vec<(Vec<Bytes>, u32)> {
-    batch_packets_within(events, protocol::MAX_PAYLOAD_SIZE)
+/// overflow `room`, each with its wire bytes. An event that is larger than
+/// `room` has a packet to itself.
+pub(super) fn batch_packets(
+    events: impl Iterator<Item = Bytes>,
+    room: usize,
+) -> Vec<(Vec<Bytes>, u32)> {
+    let mut packets = Vec::new();
+    let mut current: Vec<Bytes> = Vec::with_capacity(events.size_hint().0.min(64));
+    let mut size = 0usize;
+    for event in events {
+        let frame = EventFrame::LEN_SIZE + event.len();
+        if size + frame > room && !current.is_empty() {
+            packets.push((std::mem::take(&mut current), wire_bytes_for_payload(size)));
+            size = 0;
+        }
+        current.push(event);
+        size += frame;
+    }
+    if !current.is_empty() {
+        packets.push((current, wire_bytes_for_payload(size)));
+    }
+    packets
 }
 
 /// The inner payload a packet may carry when an 18-byte routing header
@@ -504,6 +534,205 @@ pub(super) fn batch_packets(events: impl Iterator<Item = Bytes>) -> Vec<(Vec<Byt
 /// header. Those of an older relay take [`protocol::MAX_PACKET_SIZE`], and
 /// batches still keep to that.
 const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEADER_SIZE;
+
+/// The least [`MeshNodeConfig::max_datagram_bytes`]: with its IPv6 and UDP
+/// headers such a datagram is 1,280 bytes, which every IPv6 path takes whole.
+pub const LEAST_MAX_DATAGRAM_BYTES: usize = net_wire::path_size::LEAST;
+
+/// The default [`MeshNodeConfig::max_datagram_bytes`], and the most: a full
+/// packet behind a routing header.
+pub const DEFAULT_MAX_DATAGRAM_BYTES: usize = protocol::MAX_PACKET_SIZE + ROUTING_HEADER_SIZE;
+
+/// What the frames of a packet's events may take for the packet to fit a
+/// datagram of `datagram` bytes, also when it goes behind a routing header: a
+/// packet that was sent directly may be sent again through a relay.
+const fn room_for_events(datagram: usize) -> usize {
+    datagram - ROUTING_HEADER_SIZE - PACKET_WIRE_OVERHEAD
+}
+
+const _: () = assert!(room_for_events(DEFAULT_MAX_DATAGRAM_BYTES) == protocol::MAX_PAYLOAD_SIZE);
+
+/// How a sender packs events for one peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Packing {
+    /// What the frames of a packet's events may take.
+    room: usize,
+    /// Events that are larger than this are cut into pieces of it. `None`: the
+    /// peer cannot put them together, and each has a packet to itself.
+    piece: Option<usize>,
+}
+
+// The receiver takes no smaller piece, so that an event has few.
+const _: () = assert!(
+    room_for_events(LEAST_MAX_DATAGRAM_BYTES) - EventFrame::LEN_SIZE - TURN_CHANNEL_HEADER
+        >= net_wire::pieces::LEAST_PIECE
+);
+
+/// What a TURN server's channel puts in front of a packet.
+const TURN_CHANNEL_HEADER: usize = 4;
+
+/// How a node packs what it sends.
+pub(super) struct Packer {
+    /// [`MeshNodeConfig::max_datagram_bytes`], in its range.
+    datagram: usize,
+    /// [`MeshNodeConfig::find_datagram_size`].
+    find: bool,
+    support: Arc<DashMap<u64, (ControlSupport, Instant)>>,
+    capability_fold: Arc<super::behavior::fold::Fold<super::behavior::fold::CapabilityFold>>,
+}
+
+impl Packer {
+    /// The size for `addr` before anything is known of the path. Loopback cuts
+    /// nothing up. A search corrects it, if the peer is not on this host after
+    /// all.
+    fn first_size(&self, addr: &PeerAddr) -> usize {
+        match addr {
+            PeerAddr::Udp(addr) if addr.ip().to_canonical().is_loopback() => self.datagram,
+            _ => LEAST_MAX_DATAGRAM_BYTES,
+        }
+    }
+
+    /// The largest datagram for the peer of `session` at `addr`.
+    fn datagram_towards(&self, session: &NetSession, addr: &PeerAddr) -> usize {
+        if self.find {
+            let found = session.path_size().get();
+            found.unwrap_or_else(|| self.first_size(addr))
+        } else {
+            self.datagram
+        }
+    }
+}
+
+/// What the events of one packet from `sink` on `session` to `addr` may take. A
+/// DataChannel cuts and repairs its messages itself.
+fn room_towards(sink: &PeerSink, session: &NetSession, addr: &PeerAddr) -> usize {
+    match sink.packer() {
+        Some(packer) if !is_data_channel(addr) => {
+            let relayed = matches!(addr, PeerAddr::Relayed { .. });
+            room_for_events(packer.datagram_towards(session, addr))
+                - if relayed { TURN_CHANNEL_HEADER } else { 0 }
+        }
+        _ => protocol::MAX_PAYLOAD_SIZE,
+    }
+}
+
+/// How to pack events of up to `largest` bytes from `sink` for `node_id` on
+/// `session` at `addr`. They are cut if the peer has said that it puts them
+/// together.
+fn packing_towards(
+    sink: &PeerSink,
+    node_id: u64,
+    session: &NetSession,
+    addr: &PeerAddr,
+    largest: usize,
+) -> Packing {
+    let room = room_towards(sink, session, addr);
+    let piece = room - EventFrame::LEN_SIZE;
+    let cuts = largest > piece
+        && !is_data_channel(addr)
+        && sink
+            .packer()
+            .is_some_and(|p| control_support(&p.support, &p.capability_fold, node_id).event_pieces);
+    Packing {
+        room,
+        piece: cuts.then_some(piece),
+    }
+}
+
+/// The packets of one send, in the order of their sequences.
+#[derive(Default)]
+struct Packets {
+    /// The events of each, and its wire bytes.
+    packets: Vec<(Vec<Bytes>, u32)>,
+    /// For each that carries a piece: the index of its event's first, and its
+    /// stamp, of which the `fragment_id` is not known before the sequences are.
+    /// Empty if no event was cut.
+    pieces: Vec<Option<(u64, FragmentStamp)>>,
+}
+
+impl Packets {
+    /// `events` packed for a peer, in order.
+    fn pack(events: impl Iterator<Item = Bytes>, packing: Packing) -> Self {
+        let Some(piece) = packing.piece else {
+            return Self {
+                packets: batch_packets(events, packing.room),
+                pieces: Vec::new(),
+            };
+        };
+        let mut all = Self::default();
+        let mut small = Vec::new();
+        for event in events {
+            if event.len() <= piece {
+                small.push(event);
+                continue;
+            }
+            all.add(batch_packets(small.drain(..), packing.room));
+            let first = all.packets.len() as u64;
+            for index in 0..event.len().div_ceil(piece) {
+                let (bytes, stamp) = net_wire::session::fragment_piece(&event, piece, 0, index);
+                let wire = wire_bytes_for_payload(EventFrame::LEN_SIZE + bytes.len());
+                all.packets.push((vec![bytes], wire));
+                all.pieces.push(Some((first, stamp)));
+            }
+        }
+        all.add(batch_packets(small.into_iter(), packing.room));
+        all
+    }
+
+    fn add(&mut self, packets: Vec<(Vec<Bytes>, u32)>) {
+        self.packets.extend(packets);
+        self.pieces.resize(self.packets.len(), None);
+    }
+
+    fn bytes(&self) -> u32 {
+        (self.packets.iter()).fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
+    }
+
+    /// Of packet `index`, if it carries a piece: the index of its event's first,
+    /// and its stamp without the `fragment_id`.
+    fn piece(&self, index: usize) -> Option<(u64, FragmentStamp)> {
+        *self.pieces.get(index)?
+    }
+
+    /// The stamp of packet `index`, in a send whose sequences are `first_seq`
+    /// and those that follow it.
+    fn stamp(&self, index: usize, first_seq: u64) -> Option<FragmentStamp> {
+        let (first, stamp) = self.piece(index)?;
+        Some(stamp_for(stamp, first_seq + first))
+    }
+}
+
+/// `stamp` for the event whose first piece has the sequence `event_from`.
+fn stamp_for(stamp: FragmentStamp, event_from: u64) -> FragmentStamp {
+    let fragment_id = net_wire::pieces::fragment_id_of(event_from);
+    FragmentStamp {
+        fragment_id,
+        ..stamp
+    }
+}
+
+/// Stamp the next packet that `builder` builds as a piece, if it is one.
+fn set_stamp(
+    builder: &mut super::pool::ThreadLocalPooledBuilder<'_>,
+    stamp: Option<FragmentStamp>,
+) {
+    if let Some(stamp) = stamp {
+        builder.set_fragment(stamp.fragment_id, stamp.fragment_offset, stamp.frag_flags);
+    }
+}
+
+/// Whether what goes to or came from `addr` goes over a DataChannel, which cuts
+/// and repairs messages by itself.
+fn is_data_channel(addr: &PeerAddr) -> bool {
+    #[cfg(feature = "webrtc")]
+    let over_rtc = matches!(addr, PeerAddr::Rtc(_));
+    #[cfg(not(feature = "webrtc"))]
+    let over_rtc = {
+        let _ = addr;
+        false
+    };
+    over_rtc
+}
 
 /// [`batch_packets`] for a packet that will travel behind a routing
 /// header (RENV-01). Batching used to fill packets to the full inner
@@ -516,9 +745,12 @@ const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEAD
 /// rather than sent to be lost.
 fn routed_batch_packets(
     events: impl Iterator<Item = Bytes>,
-) -> Result<Vec<(Vec<Bytes>, u32)>, AdapterError> {
-    let packets = batch_packets_within(events, ROUTED_MAX_PAYLOAD_SIZE);
-    for (events, _) in &packets {
+    packing: Packing,
+) -> Result<Packets, AdapterError> {
+    let room = packing.room.min(ROUTED_MAX_PAYLOAD_SIZE);
+    let piece = (packing.piece).map(|piece| piece.min(room - EventFrame::LEN_SIZE));
+    let packets = Packets::pack(events, Packing { room, piece });
+    for (events, _) in &packets.packets {
         if events.len() == 1 && EventFrame::LEN_SIZE + events[0].len() > ROUTED_MAX_PAYLOAD_SIZE {
             return Err(AdapterError::Fatal(format!(
                 "a {}-byte event does not fit a routed packet (at most {} bytes of event \
@@ -529,29 +761,6 @@ fn routed_batch_packets(
         }
     }
     Ok(packets)
-}
-
-/// [`batch_packets`] against an explicit payload `budget`.
-fn batch_packets_within(
-    events: impl Iterator<Item = Bytes>,
-    budget: usize,
-) -> Vec<(Vec<Bytes>, u32)> {
-    let mut packets = Vec::new();
-    let mut current: Vec<Bytes> = Vec::with_capacity(64);
-    let mut size = 0usize;
-    for event in events {
-        let frame = EventFrame::LEN_SIZE + event.len();
-        if size + frame > budget && !current.is_empty() {
-            packets.push((std::mem::take(&mut current), wire_bytes_for_payload(size)));
-            size = 0;
-        }
-        current.push(event);
-        size += frame;
-    }
-    if !current.is_empty() {
-        packets.push((current, wire_bytes_for_payload(size)));
-    }
-    packets
 }
 
 /// Admit a batch producer's whole batch as one run of consecutive sequences
@@ -584,7 +793,7 @@ pub(super) fn admit_batch(
         requested_reliable,
         lossy: false,
         credit: CreditMode::Unconditional,
-        congestion: false,
+        congestion: Congestion::Exempt,
         reservation: None,
     }) {
         TxAdmission::Admitted(ticket) => Ok(ticket),
@@ -990,6 +1199,8 @@ struct ControlSupport {
     ack_ranges: bool,
     /// [`SHARED_DATAGRAM_CAPABILITY_TAG`].
     shared_datagrams: bool,
+    /// [`EVENT_PIECES_CAPABILITY_TAG`].
+    event_pieces: bool,
 }
 
 /// [`ControlSupport`] of the peer `node_id`, from its tags in the capability
@@ -1011,6 +1222,7 @@ fn control_support(
     let support = ControlSupport {
         ack_ranges: has(ACK_RANGES_CAPABILITY_TAG),
         shared_datagrams: has(SHARED_DATAGRAM_CAPABILITY_TAG),
+        event_pieces: has(EVENT_PIECES_CAPABILITY_TAG),
     };
     cache.insert(node_id, (support, Instant::now()));
     support
@@ -1057,14 +1269,7 @@ fn peer_reassembles_fragments(
     node_id: u64,
     addr: &PeerAddr,
 ) -> bool {
-    #[cfg(feature = "webrtc")]
-    let over_rtc = matches!(addr, PeerAddr::Rtc(_));
-    #[cfg(not(feature = "webrtc"))]
-    let over_rtc = {
-        let _ = addr;
-        false
-    };
-    if !over_rtc {
+    if !is_data_channel(addr) {
         return false;
     }
     super::behavior::fold::capability::capability_tags_for(capability_fold, node_id)
@@ -1212,7 +1417,7 @@ fn split_shared_datagram(data: &Bytes) -> Option<(Bytes, Bytes)> {
 /// exceeds the budget still gets its own chunk — `build_subprotocol`
 /// enforces the hard cap — but the fixed-schema control frames here
 /// are all far below it.
-pub(super) fn pack_control_events(events: &[Bytes]) -> Vec<std::ops::Range<usize>> {
+pub(super) fn pack_control_events(events: &[Bytes], room: usize) -> Vec<std::ops::Range<usize>> {
     let mut chunks: Vec<std::ops::Range<usize>> = Vec::new();
     let mut start = 0usize;
     let mut acc = 0usize;
@@ -1222,7 +1427,7 @@ pub(super) fn pack_control_events(events: &[Bytes]) -> Vec<std::ops::Range<usize
         // would overflow — but only when the chunk already holds at
         // least one event (`i > start`), so an oversized lone event
         // still ships alone rather than producing an empty chunk.
-        if i > start && acc + framed > protocol::MAX_PAYLOAD_SIZE {
+        if i > start && acc + framed > room {
             chunks.push(start..i);
             start = i;
             acc = 0;
@@ -1260,7 +1465,7 @@ async fn emit_control_chunks(
     packets_ctr: &AtomicU64,
     events_ctr: &AtomicU64,
 ) {
-    for range in pack_control_events(events) {
+    for range in pack_control_events(events, room_towards(sink, session, &route.addr)) {
         let chunk = &events[range];
         let seq = session.next_control_tx_seq();
         let packet = builder.build_subprotocol(
@@ -1394,7 +1599,7 @@ use super::router::{NetRouter, RouterConfig};
 #[cfg(feature = "cortex")]
 use super::service_descriptions::{DescribeServiceError, ServiceDescription, ServiceDescriptions};
 use super::session::{
-    ControlDebitGuard, CreditMode, NetSession, StreamCloseOutcome, StreamDrainState,
+    Congestion, ControlDebitGuard, CreditMode, NetSession, StreamCloseOutcome, StreamDrainState,
     StreamLifetime, StreamState, StreamTerminalCause, TxAdmission, TxCallReservation, TxRequest,
     CONTROL_STREAM_ID,
 };
@@ -1422,6 +1627,7 @@ use super::transport::{
 use super::tx_progress::{RetryPacer, TxProgress, TxProgressWaiter};
 use super::Visibility;
 pub use capability_parts::CapabilityPartStats;
+use net_wire::reliability::FragmentStamp;
 use tokio::sync::oneshot;
 
 use crate::adapter::{Adapter, ShardPollResult};
@@ -4789,6 +4995,26 @@ pub struct MeshNodeConfig {
     /// ([`SHARED_DATAGRAM_CAPABILITY_TAG`]). Only towards peers that announce
     /// it too. Default `true`.
     pub enable_shared_datagrams: bool,
+    /// The largest datagram this node fills with events. A larger one than the
+    /// path takes is cut up by IP, and then one lost piece loses all of it. On
+    /// Linux a receiver that has lost some 360 of them drops every further
+    /// one for up to 30 s.
+    ///
+    /// It applies to what goes over UDP, except handshakes and sensing frames. An
+    /// event that is larger is cut into pieces if the peer announces
+    /// [`EVENT_PIECES_CAPABILITY_TAG`]; for any other it still goes in one larger
+    /// datagram. A receiver needs no support for the rest. From
+    /// [`LEAST_MAX_DATAGRAM_BYTES`], which fits every path, to
+    /// [`DEFAULT_MAX_DATAGRAM_BYTES`], the default.
+    ///
+    /// With [`Self::find_datagram_size`] this is only the most that is tried.
+    pub max_datagram_bytes: usize,
+    /// Find out how large a datagram the path to each peer takes in one piece,
+    /// and fill none that is larger. Until that is known a peer gets
+    /// [`LEAST_MAX_DATAGRAM_BYTES`], but one on this host
+    /// [`Self::max_datagram_bytes`]. Off, every peer gets the latter, which is
+    /// less work for bulk data over a network that loses nothing. Default `true`.
+    pub find_datagram_size: bool,
     /// This node's subnet. Defaults to [`SubnetId::GLOBAL`] — "no
     /// restriction." Visibility checks compare against this value on
     /// both the publish and subscribe paths.
@@ -5248,6 +5474,8 @@ impl MeshNodeConfig {
             capability_parts: capability_parts_default(),
             enable_stream_ack_ranges: true,
             enable_shared_datagrams: true,
+            max_datagram_bytes: DEFAULT_MAX_DATAGRAM_BYTES,
+            find_datagram_size: true,
             subnet: SubnetId::GLOBAL,
             subnet_policy: None,
             subnet_authorities: Vec::new(),
@@ -5471,6 +5699,18 @@ impl MeshNodeConfig {
     /// See [`Self::enable_shared_datagrams`].
     pub fn with_shared_datagrams(mut self, enable: bool) -> Self {
         self.enable_shared_datagrams = enable;
+        self
+    }
+
+    /// See [`Self::max_datagram_bytes`]. Brought into its range.
+    pub fn with_max_datagram_bytes(mut self, bytes: usize) -> Self {
+        self.max_datagram_bytes = bytes;
+        self
+    }
+
+    /// See [`Self::find_datagram_size`].
+    pub fn with_find_datagram_size(mut self, enable: bool) -> Self {
+        self.find_datagram_size = enable;
         self
     }
 
@@ -8726,7 +8966,8 @@ async fn run_route_withdrawal_flood(
         .collect();
     let stream_id = SUBPROTOCOL_ROUTE_WITHDRAW as u64;
     for (addr, session) in targets {
-        for events in events.chunks(MAX_WITHDRAWALS_PER_PACKET) {
+        let most = room_towards(&sink, &session, &addr) / (EventFrame::LEN_SIZE + events[0].len());
+        for events in events.chunks(most.min(MAX_WITHDRAWALS_PER_PACKET)) {
             let debit = outbound_subprotocol_tx_seq(
                 &session,
                 stream_id,
@@ -14442,37 +14683,164 @@ async fn send_probe_on(
     }
 }
 
+/// Ask on `session` whether the path takes a datagram of `ask.size` bytes: with
+/// a probe of that size, which IP must not cut up. A peer from before 0.52
+/// answers it too.
+async fn ask_path_size(
+    sink: &PeerSink,
+    route: &WireRoute,
+    session: &Arc<NetSession>,
+    ask: net_wire::path_size::Ask,
+) {
+    use super::handshake_payload::{encode_probe, ProbeKind, SUBPROTOCOL_SESSION_PROBE};
+    // A packet without a routing header is never as large as one with it.
+    let header = route.header.map_or(0, |_| ROUTING_HEADER_SIZE);
+    let packet = (ask.size - header).min(protocol::MAX_PACKET_SIZE);
+    let mut event = encode_probe(ProbeKind::Probe, ask.nonce).to_vec();
+    event.resize(packet - PACKET_WIRE_OVERHEAD - EventFrame::LEN_SIZE, 0);
+    let events = [Bytes::from(event)];
+    let stream_id = u64::from(SUBPROTOCOL_SESSION_PROBE);
+    let debit = outbound_subprotocol_tx_seq(session, stream_id, SUBPROTOCOL_SESSION_PROBE, &events);
+    let packet = session.thread_local_pool().get().build_subprotocol(
+        stream_id,
+        debit.seq(),
+        &events,
+        PacketFlags::NONE,
+        SUBPROTOCOL_SESSION_PROBE,
+    );
+    match sink.try_send_whole(&route.frame(&packet), route.addr) {
+        Ok(_) => debit.commit(),
+        Err(error) if super::whole::never_whole(&error) => {
+            tracing::trace!(size = ask.size, %error, "this host sends no such datagram");
+            session.path_size().refused(ask.nonce);
+        }
+        // Such as a full socket, or a network that is down.
+        Err(error) => {
+            tracing::trace!(size = ask.size, %error, "the probe did not leave");
+            session.path_size().not_sent(ask.nonce);
+        }
+    }
+    if ask.also_small {
+        send_probe_on(sink, route, session, ProbeKind::Probe, ask.small_nonce()).await;
+    }
+}
+
+/// The probe that is due in the search for the largest datagram that `peer` can
+/// be sent, if it goes over UDP. `lost`: packets to it have just been lost.
+fn path_size_ask(sink: &PeerSink, peer: &PeerInfo, lost: bool) -> Option<net_wire::path_size::Ask> {
+    let packer = sink.packer().filter(|packer| packer.find)?;
+    let addr = peer.addr();
+    if !matches!(addr, PeerAddr::Udp(_)) {
+        return None;
+    }
+    let (session, now) = (&peer.session, std::time::Instant::now());
+    let search = session.path_size();
+    if search.get().is_none() {
+        // The far end of a relay may be on another host than the relay.
+        let start = if peer.is_direct() {
+            packer.first_size(&addr)
+        } else {
+            LEAST_MAX_DATAGRAM_BYTES
+        };
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).ok()?;
+        search.begin(start, packer.datagram, u64::from_le_bytes(nonce), now);
+    }
+    if lost {
+        search.doubt(now);
+    }
+    let before = search.get();
+    let ask = search.due(now);
+    if search.get() != before {
+        tracing::debug!(
+            peer = format!("{:#x}", peer.node_id),
+            ?before,
+            "the path takes no datagram of this size any more"
+        );
+    }
+    ask
+}
+
+/// Send on what is for another node. A probe that asks how much the path takes
+/// goes in one piece from here too, or it would find only the first hop.
+fn relay_onwards(sink: &PeerSink, packet: &[u8], next_hop: PeerAddr) -> std::io::Result<usize> {
+    let asks_size = packet.len() > LEAST_MAX_DATAGRAM_BYTES
+        && matches!(next_hop, PeerAddr::Udp(_))
+        && (packet.get(ROUTING_HEADER_SIZE..ROUTING_HEADER_SIZE + protocol::HEADER_SIZE))
+            .and_then(protocol::NetHeader::from_bytes)
+            .is_some_and(|inner| {
+                inner.subprotocol_id == super::handshake_payload::SUBPROTOCOL_SESSION_PROBE
+            });
+    if asks_size {
+        sink.try_send_whole(packet, next_hop)
+    } else {
+        sink.try_send(packet, next_hop)
+    }
+}
+
 /// Send one event on subprotocol `subprotocol_id` — on the stream of the
-/// same id — through `peer`'s session, one packet: the send path of
+/// same id — through `peer`'s session: the send path of
 /// every announcement fan-out (forward, replay, capability-part repair).
-/// `true` when the datagram went out.
+/// `true` when it went out.
 async fn send_subprotocol_event(
     sink: &PeerSink,
     peer: &PeerRecipient,
     subprotocol_id: u16,
     event: Bytes,
 ) -> bool {
-    let session = &peer.session;
+    send_control(sink, peer, subprotocol_id, vec![event])
+        .await
+        .is_ok()
+}
+
+/// Send `events` to `peer` on `subprotocol_id`'s own stream, in as many packets
+/// as they need.
+///
+/// N1: the receiver charges a frame's wire bytes to the stream's credit ledger
+/// when it accounts the subprotocol, so this producer debits them. Pre-fix a
+/// control frame sharing an application stream's id moved the receiver's
+/// cumulative total without moving the sender's watermark, and the next grant
+/// refunded window for application bytes the receiver had never seen.
+///
+/// The debit is scoped to ONE packet. `send_datagram` is bounded transport
+/// admission: it refuses, it can exceed its deadline, and this whole future can
+/// be cancelled while suspended on it. Every one of those leaves the packet
+/// un-admitted, and the `?` / the cancellation drops `debit`, which returns the
+/// bytes and reclaims the sequence. Only an accepted datagram reaches `commit`.
+async fn send_control(
+    sink: &PeerSink,
+    peer: &PeerRecipient,
+    subprotocol_id: u16,
+    events: Vec<Bytes>,
+) -> Result<(), AdapterError> {
+    let (session, route) = (&peer.session, &peer.route);
     let stream_id = u64::from(subprotocol_id);
+    let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
+    let packing = packing_towards(sink, peer.node_id, session, &route.addr, largest);
+    let packets = Packets::pack(events.into_iter(), packing);
     let pool = session.thread_local_pool();
     let mut builder = pool.get();
-    let events = vec![event];
-    let debit = outbound_subprotocol_tx_seq(session, stream_id, subprotocol_id, &events);
-    let packet = builder.build_subprotocol(
-        stream_id,
-        debit.seq(),
-        &events,
-        PacketFlags::NONE,
-        subprotocol_id,
-    );
-    let framed = peer.route.frame(&packet);
-    let sent = send_datagram(sink, &framed, peer.route.addr).await.is_ok();
-    if sent {
+    // The sequence of the first piece of the event at hand. Another sender may
+    // take one in between, so it is not known before.
+    let mut event_from = 0;
+    for (index, (events, _)) in packets.packets.iter().enumerate() {
+        let debit = outbound_subprotocol_tx_seq(session, stream_id, subprotocol_id, events);
+        let seq = debit.seq();
+        let stamp = packets.piece(index).map(|(first, stamp)| {
+            if first == index as u64 {
+                event_from = seq;
+            }
+            stamp_for(stamp, event_from)
+        });
+        set_stamp(&mut builder, stamp);
+        let packet =
+            builder.build_subprotocol(stream_id, seq, events, PacketFlags::NONE, subprotocol_id);
+        send_datagram(sink, &route.frame(&packet), route.addr).await?;
         debit.commit();
     }
     drop(builder);
     session.touch();
-    sent
+    Ok(())
 }
 
 /// A peer's enrollment tenant (P0 slice 2); `None` for native sessions.
@@ -17684,7 +18052,7 @@ pub struct MeshNode {
     /// per-mesh drainer task ([`Self::spawn_stream_grant_drainer_loop`])
     /// pops the map and emits the grants batched per session —
     /// multi-event control frames, one packet per
-    /// [`GRANT_EVENTS_PER_PACKET`] chunk (STREAM_ACK_BATCHING B-1/
+    /// [`grants_in`] chunk (STREAM_ACK_BATCHING B-1/
     /// B-2). Latest-wins overwrite semantics make this safe —
     /// grants are authoritative (each carries the full
     /// `total_consumed`) so a later push subsumes any pending
@@ -18138,6 +18506,14 @@ impl MeshNode {
         #[cfg(feature = "dataforts")]
         let capability_set_cache =
             Arc::new(super::behavior::fold::capability_bridge::CapabilitySetCache::new());
+        let control_support_cache = Arc::new(DashMap::new());
+        let packer = Arc::new(Packer {
+            datagram: (config.max_datagram_bytes)
+                .clamp(LEAST_MAX_DATAGRAM_BYTES, DEFAULT_MAX_DATAGRAM_BYTES),
+            find: config.find_datagram_size,
+            support: Arc::clone(&control_support_cache),
+            capability_fold: Arc::clone(&capability_fold),
+        });
         let reservation_fold: Arc<
             super::behavior::fold::Fold<super::behavior::fold::ReservationFold>,
         > = Arc::new(super::behavior::fold::Fold::new());
@@ -18962,7 +19338,7 @@ impl MeshNode {
             .map_err(|e| AdapterError::Fatal(format!("invalid protected-call limits: {e}")))?,
             config,
             socket,
-            sink,
+            sink: sink.with_packer(packer),
             #[cfg(feature = "webrtc")]
             rtc_driver,
             #[cfg(feature = "webrtc")]
@@ -19471,7 +19847,7 @@ impl MeshNode {
             pending_stream_grants_notify: Arc::new(Notify::new()),
             control_stats: Arc::new(ControlPlaneStats::default()),
             tx_progress: Arc::new(TxProgress::default()),
-            control_support_cache: Arc::new(DashMap::new()),
+            control_support_cache,
             started: AtomicBool::new(false),
             self_weak,
             accept_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -36987,7 +37363,7 @@ impl MeshNode {
                     // wrong response at the moment this node should be
                     // dropping. Verbatim `send_to` semantics are not
                     // lost — UDP was always allowed to drop this.
-                    if let Err(e) = ctx.sink.try_send(&forwarded, next_hop) {
+                    if let Err(e) = relay_onwards(&ctx.sink, &forwarded, next_hop) {
                         tracing::debug!(
                             dest = format!("{:#x}", routing_header.dest_id),
                             reason = %e,
@@ -38674,6 +39050,18 @@ impl MeshNode {
             }
         }
 
+        // An event that was cut goes on once it is whole. The event plane's own
+        // are accounted further down, and put together there.
+        let mut parsed = parsed;
+        let decrypted = if parsed.header.subprotocol_id == 0 {
+            decrypted
+        } else {
+            match Self::take_piece(&mut parsed, decrypted, session) {
+                Some(whole) => whole,
+                None => return,
+            }
+        };
+
         // Check subprotocol — migration messages are sent as single event frames
         if parsed.header.subprotocol_id == SUBPROTOCOL_MIGRATION {
             // **R1-A: migration is a local effect too.** The
@@ -38754,6 +39142,25 @@ impl MeshNode {
             for payload in events {
                 let decoded = decode_probe(&payload);
                 if let Some((ProbeKind::Ack, nonce)) = decoded {
+                    let search = session.path_size();
+                    let before = search.get();
+                    let next = search.answered(nonce, std::time::Instant::now());
+                    if search.get() != before {
+                        tracing::debug!(
+                            peer = format!("{from_node:#x}"),
+                            size = search.get(),
+                            "the path takes larger datagrams"
+                        );
+                    }
+                    let peer = (ctx.peers.get(&from_node))
+                        .filter(|p| p.session.session_id() == session.session_id())
+                        .map(|p| (p.wire_route(ctx.local_node_id), Arc::clone(&p.session)));
+                    if let (Some(ask), Some((route, session))) = (next, peer) {
+                        let sink = ctx.sink.clone();
+                        tokio::spawn(async move {
+                            ask_path_size(&sink, &route, &session, ask).await;
+                        });
+                    }
                     let moved = ctx.proximity_graph.direct_rtts.reply(
                         node_id_to_graph_id(from_node),
                         session.session_id(),
@@ -39990,6 +40397,9 @@ impl MeshNode {
         // Only reassembly (RTC) reads it.
         #[cfg(not(feature = "webrtc"))]
         let _ = accepted;
+        let Some(decrypted) = Self::take_piece(&mut parsed, decrypted, session) else {
+            return;
+        };
         let events = EventFrame::read_events(decrypted, parsed.header.event_count);
 
         let stream_id = parsed.header.stream_id;
@@ -40792,6 +41202,41 @@ impl MeshNode {
         }
     }
 
+    /// The payload to go on with. That of a packet with one piece of a cut event is
+    /// the whole event once the others are there, and `None` before. Pieces from
+    /// a DataChannel are [`Self::reassemble_rtc_fragments`]'s.
+    ///
+    /// The packet has been accounted for: a piece crossed the wire, and its
+    /// sender's window comes back whatever becomes of the event.
+    #[inline]
+    fn take_piece(
+        parsed: &mut ParsedPacket,
+        payload: Bytes,
+        session: &NetSession,
+    ) -> Option<Bytes> {
+        use net_wire::pieces::Outcome;
+        if parsed.header.frag_flags & protocol::FRAG_FRAGMENTED == 0
+            || is_data_channel(&parsed.source)
+        {
+            return Some(payload);
+        }
+        match session.take_piece(&parsed.header, payload) {
+            Outcome::Whole(event) => {
+                parsed.header.frag_flags = 0;
+                Some(event)
+            }
+            Outcome::Waits => None,
+            Outcome::Dropped => {
+                tracing::debug!(
+                    stream_id = format!("{:#x}", parsed.header.stream_id),
+                    seq = parsed.header.sequence,
+                    "a piece of an event that cannot be completed"
+                );
+                None
+            }
+        }
+    }
+
     /// Does this node DISPATCH `subprotocol_id`, and therefore owe
     /// its sender receive-side accounting?
     ///
@@ -40938,7 +41383,7 @@ impl MeshNode {
     /// Drain the per-mesh pending-grant queue and emit the drained
     /// grants **batched per session** (STREAM_ACK_BATCHING B-1/B-2):
     /// one `StreamWindow` packet per session per drain cycle carrying
-    /// up to [`GRANT_EVENTS_PER_PACKET`] grant events (plus payload-
+    /// up to [`grants_in`] grant events (plus payload-
     /// budget spill), and one `StreamNack` packet per session for any
     /// piggybacked NACKs. Replaces the post-T1.1 one-packet-per-
     /// stream shape — with S busy streams to a peer that was up to
@@ -41037,7 +41482,8 @@ impl MeshNode {
                         build_session_control_events(&session, &grants, emit_ack_ranges);
                     let pool = session.thread_local_pool();
                     let mut builder = pool.get();
-                    for chunk in grant_entries.chunks(GRANT_EVENTS_PER_PACKET) {
+                    let most = grants_in(room_towards(&sink, &session, &route.addr));
+                    for chunk in grant_entries.chunks(most) {
                         // `Bytes` clone is a refcount bump — the chunk
                         // carries (stream_id, event) pairs so the
                         // post-send accounting below can find each
@@ -41238,6 +41684,7 @@ impl MeshNode {
         let addr_to_node = self.addr_to_node.clone();
         let grants = self.pending_stream_grants.clone();
         let grants_notify = self.pending_stream_grants_notify.clone();
+        let partition_filter = self.partition_filter.clone();
 
         tokio::spawn(async move {
             let mut last_full = Instant::now();
@@ -41283,6 +41730,7 @@ impl MeshNode {
                 // below (that could deadlock against a concurrent peer
                 // insert/remove on the same shard).
                 let mut work: Vec<DueResends> = Vec::new();
+                let mut asks = Vec::new();
                 for peer in peers.iter() {
                     // Asked each time: the peer may have moved to another
                     // channel, or to a route through a relay.
@@ -41296,6 +41744,12 @@ impl MeshNode {
                         },
                     );
                     let due = peer.value().session.collect_timed_out_retransmits();
+                    if let Some(ask) = path_size_ask(&sink, peer.value(), !due.is_empty()) {
+                        let route = peer.value().wire_route(local_id);
+                        if !partition_filter.contains(&route.addr) {
+                            asks.push((route, peer.value().session.clone(), ask));
+                        }
+                    }
                     if !due.is_empty() {
                         peer.value().session.note_awaiting_answer();
                         work.push((
@@ -41306,6 +41760,9 @@ impl MeshNode {
                     }
                 }
                 resend(&sink, work, &control_stats.retransmit_packets_sent).await;
+                for (route, session, ask) in asks {
+                    ask_path_size(&sink, &route, &session, ask).await;
+                }
 
                 // H-3: any stream whose reliable layer gave up
                 // retransmitting → tell the peer to fail its pending read
@@ -42534,6 +42991,29 @@ impl MeshNode {
             .ok_or_else(|| AdapterError::Connection("unknown peer".into()))
     }
 
+    /// The largest event that shares no more than a packet of its own towards
+    /// `node_id`, for a sender that may cut its data where it likes.
+    pub(crate) fn event_that_fits(&self, node_id: u64) -> usize {
+        let room = self
+            .peers
+            .get(&node_id)
+            .map_or(protocol::MAX_PAYLOAD_SIZE, |peer| {
+                room_towards(&self.sink, &peer.session, &peer.addr())
+            });
+        room - EventFrame::LEN_SIZE
+    }
+
+    /// The largest UDP datagram that this node fills for `node_id` at present
+    /// ([`MeshNodeConfig::find_datagram_size`]). `None` if it has no session with
+    /// it, or one that does not go over UDP.
+    pub fn datagram_size_towards(&self, node_id: u64) -> Option<usize> {
+        let peer = self.peers.get(&node_id)?;
+        let addr = peer.addr();
+        let over_udp = matches!(addr, PeerAddr::Udp(_));
+        let packer = self.sink.packer().filter(|_| over_udp)?;
+        Some(packer.datagram_towards(&peer.session, &addr))
+    }
+
     /// Send a batch of events to a specific peer by address.
     ///
     /// Reaches DIRECT peers only: the address is resolved through the
@@ -42581,17 +43061,28 @@ impl MeshNode {
         // A peer behind a relay hop gets a routing header on every
         // packet: budget for it (RENV-01).
         let events = batch.events.iter().map(|e| e.raw.clone());
+        let largest = batch.events.iter().map(|e| e.raw.len()).max();
+        let packing = packing_towards(
+            &self.sink,
+            node_id,
+            session,
+            &peer_addr,
+            largest.unwrap_or(0),
+        );
         let packets = if route.header.is_some() {
-            routed_batch_packets(events)?
+            routed_batch_packets(events, packing)?
         } else {
-            batch_packets(events)
+            Packets::pack(events, packing)
         };
-        let mut ticket = admit_batch(session, stream_id, &packets)?;
+        let mut ticket = admit_batch(session, stream_id, &packets.packets)?;
+        let first_seq = ticket.first_seq();
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
-        for (events, bytes) in &packets {
+        for (index, (events, bytes)) in packets.packets.iter().enumerate() {
             let (seq, flags) = (ticket.seq(), ticket.flags());
+            let stamp = packets.stamp(index, first_seq);
+            set_stamp(&mut builder, stamp);
             let packet = builder.build(stream_id, seq, events, flags);
             #[cfg(any(test, feature = "fixtures"))]
             let lost_for_test = matches!(
@@ -42604,7 +43095,7 @@ impl MeshNode {
                 send_datagram(&self.sink, &route.frame(&packet), peer_addr).await?;
             }
             ticket.commit(*bytes, || {
-                retransmit_descriptor(stream_id, seq, events, flags, None, None)
+                retransmit_descriptor(stream_id, seq, events, flags, stamp, None)
             });
         }
 
@@ -42646,8 +43137,19 @@ impl MeshNode {
             return Ok(());
         }
         // Every packet here carries the routing header (RENV-01).
-        let packets = routed_batch_packets(batch.events.iter().map(|e| e.raw.clone()))?;
-        let mut ticket = admit_batch(&session, stream_id, &packets)?;
+        let largest = batch.events.iter().map(|e| e.raw.len()).max();
+        let packets = routed_batch_packets(
+            batch.events.iter().map(|e| e.raw.clone()),
+            packing_towards(
+                &self.sink,
+                dest_node_id,
+                &session,
+                &next_hop,
+                largest.unwrap_or(0),
+            ),
+        )?;
+        let mut ticket = admit_batch(&session, stream_id, &packets.packets)?;
+        let first_seq = ticket.first_seq();
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
@@ -42656,8 +43158,10 @@ impl MeshNode {
         let routing_header = RoutingHeader::new(dest_node_id, self.node_id as u32, 8);
         let routing_bytes = routing_header.to_bytes();
 
-        for (events, bytes) in &packets {
+        for (index, (events, bytes)) in packets.packets.iter().enumerate() {
             let (seq, flags) = (ticket.seq(), ticket.flags());
+            let stamp = packets.stamp(index, first_seq);
+            set_stamp(&mut builder, stamp);
             // Build encrypted packet, then prepend routing header
             let net_packet = builder.build(stream_id, seq, events, flags);
             let mut routed = bytes::BytesMut::with_capacity(ROUTING_HEADER_SIZE + net_packet.len());
@@ -42670,7 +43174,7 @@ impl MeshNode {
             // Retransmits are rebuilt for the session's own route, which
             // is how every registered packet to this peer is recovered.
             ticket.commit(*bytes, || {
-                retransmit_descriptor(stream_id, seq, events, flags, None, None)
+                retransmit_descriptor(stream_id, seq, events, flags, stamp, None)
             });
         }
 
@@ -52359,6 +52863,7 @@ impl MeshNode {
         let partition_filter = ctx.partition_filter.clone();
         let (graph, me) = (ctx.proximity_graph.clone(), ctx.local_node_id);
 
+        let frame = Bytes::from(frame);
         tokio::spawn(async move {
             // Snapshot FIRST (HOLD-2 item 2): this path used the borrowed
             // session AFTER awaiting, so the shard stayed wedged for the whole
@@ -52370,29 +52875,9 @@ impl MeshNode {
                 if partition_filter.contains(&peer.route.addr) {
                     continue;
                 }
-                let session = &peer.session;
-                let stream_id = SUBPROTOCOL_SCOPED_CAPABILITY_ANN as u64;
-                let pool = session.thread_local_pool();
-                let mut builder = pool.get();
-                let events = vec![Bytes::copy_from_slice(&frame)];
-                let debit = outbound_subprotocol_tx_seq(
-                    session,
-                    stream_id,
-                    SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
-                    &events,
-                );
-                let packet = builder.build_subprotocol(
-                    stream_id,
-                    debit.seq(),
-                    &events,
-                    PacketFlags::NONE,
-                    SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
-                );
-                if send_datagram(&sink, &packet, peer.route.addr).await.is_ok() {
-                    debit.commit();
-                }
-                drop(builder);
-                session.touch();
+                let frame = frame.clone();
+                send_subprotocol_event(&sink, &peer, SUBPROTOCOL_SCOPED_CAPABILITY_ANN, frame)
+                    .await;
             }
         });
     }
@@ -52558,7 +53043,8 @@ impl MeshNode {
         for (pass, settle) in REPLAY_SETTLE.into_iter().enumerate() {
             tokio::time::sleep(settle).await;
             let first = pass == 0;
-            Self::replay_relay_announcements_once(peer, &relay, &parts, &peers, &sink, first).await;
+            Self::replay_relay_announcements_once(peer, me, &relay, &parts, &peers, &sink, first)
+                .await;
             Self::replay_capability_parts(peer, me, &parts, &peers, &sink, first).await;
         }
     }
@@ -52573,6 +53059,7 @@ impl MeshNode {
     /// whatever the first pass lost.
     async fn replay_relay_announcements_once(
         peer: u64,
+        me: u64,
         relay: &relay_announcements::RelayAnnouncements,
         parts: &capability_parts::CapabilityParts,
         peers: &DashMap<u64, PeerInfo>,
@@ -52610,41 +53097,18 @@ impl MeshNode {
         if held.is_empty() {
             return;
         }
-        let recipient = |p: &PeerInfo| (p.addr(), p.session.clone());
-        let Some((addr, session)) = peers.get(&peer).map(|p| recipient(&p)) else {
+        let Some(to) = peers.get(&peer).map(|p| PeerRecipient::of(&p, me)) else {
             return;
         };
-        let session = &session;
-        let stream_id = SUBPROTOCOL_CAPABILITY_ANN as u64;
         let mut pacer = capability_parts::Pacer::new();
         for payload in held {
             pacer.before_send().await;
             // A paced run can outlive the session it was for; a new one
             // gets its own replay.
-            if peers.get(&peer).map(|p| p.session.session_id()) != Some(session.session_id()) {
+            if peers.get(&peer).map(|p| p.session.session_id()) != Some(to.session.session_id()) {
                 return;
             }
-            let pool = session.thread_local_pool();
-            let mut builder = pool.get();
-            let events = vec![payload];
-            let debit = outbound_subprotocol_tx_seq(
-                session,
-                stream_id,
-                SUBPROTOCOL_CAPABILITY_ANN,
-                &events,
-            );
-            let packet = builder.build_subprotocol(
-                stream_id,
-                debit.seq(),
-                &events,
-                PacketFlags::NONE,
-                SUBPROTOCOL_CAPABILITY_ANN,
-            );
-            if send_datagram(sink, &packet, addr).await.is_ok() {
-                debit.commit();
-            }
-            drop(builder);
-            session.touch();
+            send_subprotocol_event(sink, &to, SUBPROTOCOL_CAPABILITY_ANN, payload).await;
         }
     }
 
@@ -55418,8 +55882,8 @@ impl MeshNode {
             None => return PeerPublishOutcome::NoSession,
         };
 
-        // This path builds ONE packet, unlike the batching/fragmenting stream
-        // sender. Refuse before opening a stream or charging credit: otherwise
+        // This path takes no more than fits ONE packet of the full size, unlike the
+        // batching/fragmenting stream sender. Refuse before opening a stream or charging credit: otherwise
         // the socket can report success for a datagram the peer cannot receive.
         let payload_bytes: usize = events.iter().map(|e| EventFrame::LEN_SIZE + e.len()).sum();
         if payload_bytes > protocol::MAX_PAYLOAD_SIZE {
@@ -55457,7 +55921,15 @@ impl MeshNode {
         // an unacknowledged publish to make room (RPC-06): a full window
         // refuses as backpressure, and so does the session's congestion
         // window.
-        let needed = wire_bytes_for_payload(payload_bytes);
+        //
+        // What does not fit a packet of the size for this peer goes in several, of
+        // which the admission takes the sequences, the credit and the room in the
+        // congestion window together. So nothing is refused after the first packet,
+        // and none of them waits while the caller holds up other subscribers.
+        let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
+        let packing = packing_towards(&self.sink, peer_node_id, &session, &dest_addr, largest);
+        let packets = Packets::pack(events.iter().cloned(), packing);
+        let needed = packets.bytes();
         let credit_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         // Bounded exponential backoff between credit attempts (review
         // finding 9): per fragment, a 1 ms fixed poll was up to 1 s of
@@ -55481,12 +55953,13 @@ impl MeshNode {
             match session.admit_tx(TxRequest {
                 stream_id,
                 lifetime: None,
-                positions: 1,
+                positions: packets.packets.len() as u32,
                 bytes: needed,
                 requested_reliable: reliable,
                 lossy: false,
                 credit: CreditMode::Windowed,
-                congestion: true,
+                // A caller that is told of backpressure sends all of it again.
+                congestion: Congestion::AllPackets,
                 reservation: None,
             }) {
                 TxAdmission::Admitted(ticket) => break ticket,
@@ -55536,106 +56009,110 @@ impl MeshNode {
                 }
             }
         };
-        let seq = ticket.seq();
+        let first_seq = ticket.first_seq();
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
-        // Acknowledgements that waited for a packet to this peer go in front.
-        let shares = route.header.is_none() && matches!(dest_addr, PeerAddr::Udp(_));
-        let ack = shares.then(|| {
-            let packet_bytes = HEADER_SIZE + payload_bytes + TAG_SIZE;
-            let riding = (self.pending_stream_grants.lock())
-                .take_for_a_ride(session.session_id(), packet_bytes);
-            self.build_riding_grants(&session, &mut builder, riding)
-        });
-        // Stamp `channel_hash` on the outbound packet header so the
-        // receiver can route per-channel. The mesh's pub/sub
-        // historically routed entirely via the subscriber roster
-        // and the wire-level `channel_hash` rode at 0, so per-
-        // channel inbound dispatchers (e.g. nRPC's
-        // `register_rpc_inbound`) couldn't differentiate. Stamping
-        // it makes the wire carry the channel identity the receiver
-        // needs; the roster path is unaffected (the receiver's
-        // shard-inbound queue still gets the event when no per-
-        // channel dispatcher is registered).
-        //
-        // The wire `NetHeader::channel_hash` is a `u16` fast-path hint
-        // — narrow the canonical [`ChannelHash`] (u64) to 16 bits for
-        // the wire. Wire-side collisions are benign (the receiver
-        // disambiguates via `ChannelConfigRegistry::get_by_wire_hash`
-        // (Option, None on collision — collision-safe policy) /
-        // `ChannelRegistry::get_all_by_wire_hash` (Vec, full collision
-        // set — used by receive-side dispatch fan-out) and re-keys on
-        // the canonical 64-bit hash for ACL / storage decisions).
-        builder.set_channel_hash(channel_hash as u16);
-        // Stamp our identity's origin_hash so the receiver can
-        // route per-chain logic (greedy cache, gravity heat
-        // counters, RYW tokens) against a real chain identifier
-        // rather than the protocol-level default of zero. The
-        // packet header carries a `u32` view of the `u64` keypair
-        // origin_hash; routing-hash collisions in the lower 32
-        // bits are benign for the chain-routing use case (the
-        // receiver compares full hashes when it matters).
-        builder.set_origin_hash(self.identity.origin_hash());
-        // The ticket's flags: the stream's effective mode, and the boundary
-        // statement if this sequence holds it.
-        let flags = ticket.flags();
-        let packet = builder.build_subprotocol(
-            stream_id, seq, events, flags, 0, /* subprotocol_id 0 = event-plane */
-        );
-
-        // Where every per-peer sender sends: the session's own wire route
-        // (a routing header to its relay when it crosses one). The RTO and
-        // NACK paths resend registered packets to that same route, so the
-        // first copy must go there too. This used to fall back to the
-        // routing table's next hop when there was no header: a stale or
-        // different entry there sent the first copy one way and its
-        // retransmits another (CODE_REVIEW_2026_10_28 AIB-4).
-        let (wire, next_hop) = match ack.flatten() {
-            Some(ack) => ([&ack[..], &packet[..]].concat().into(), route.addr),
-            None => (route.frame(&packet), route.addr),
+        let header = net_wire::reliability::HeaderStamp {
+            // Stamp `channel_hash` on the outbound packet header so the
+            // receiver can route per-channel. The mesh's pub/sub
+            // historically routed entirely via the subscriber roster
+            // and the wire-level `channel_hash` rode at 0, so per-
+            // channel inbound dispatchers (e.g. nRPC's
+            // `register_rpc_inbound`) couldn't differentiate. Stamping
+            // it makes the wire carry the channel identity the receiver
+            // needs; the roster path is unaffected (the receiver's
+            // shard-inbound queue still gets the event when no per-
+            // channel dispatcher is registered).
+            //
+            // The wire `NetHeader::channel_hash` is a `u16` fast-path hint
+            // — narrow the canonical [`ChannelHash`] (u64) to 16 bits for
+            // the wire. Wire-side collisions are benign (the receiver
+            // disambiguates via `ChannelConfigRegistry::get_by_wire_hash`
+            // (Option, None on collision — collision-safe policy) /
+            // `ChannelRegistry::get_all_by_wire_hash` (Vec, full collision
+            // set — used by receive-side dispatch fan-out) and re-keys on
+            // the canonical 64-bit hash for ACL / storage decisions).
+            channel_hash: channel_hash as u16,
+            // Stamp our identity's origin_hash so the receiver can
+            // route per-chain logic (greedy cache, gravity heat
+            // counters, RYW tokens) against a real chain identifier
+            // rather than the protocol-level default of zero. The
+            // packet header carries a `u32` view of the `u64` keypair
+            // origin_hash; routing-hash collisions in the lower 32
+            // bits are benign for the chain-routing use case (the
+            // receiver compares full hashes when it matters).
+            origin_hash: self.identity.origin_hash(),
+            subprotocol_id: 0,
         };
+        let mut dropped_for_test = false;
+        for (index, (events, wire_bytes)) in packets.packets.iter().enumerate() {
+            // Acknowledgements that waited for a packet to this peer go in front.
+            let shares =
+                index == 0 && route.header.is_none() && matches!(dest_addr, PeerAddr::Udp(_));
+            let ack = shares.then(|| {
+                let riding = (self.pending_stream_grants.lock())
+                    .take_for_a_ride(session.session_id(), *wire_bytes as usize);
+                self.build_riding_grants(&session, &mut builder, riding)
+            });
+            // The ticket's flags: the stream's effective mode, and the boundary
+            // statement if this sequence holds it.
+            let (seq, flags) = (ticket.seq(), ticket.flags());
+            let stamp = packets.stamp(index, first_seq);
+            builder.set_channel_hash(header.channel_hash);
+            builder.set_origin_hash(header.origin_hash);
+            set_stamp(&mut builder, stamp);
+            // Subprotocol 0 is the event plane.
+            let packet = builder.build_subprotocol(stream_id, seq, events, flags, 0);
 
-        #[cfg(any(test, feature = "fixtures"))]
-        let dropped_for_test = (reliable && self.publish_test_should_drop())
-            || match self.stream_deliver_test_verdict(&packet).await {
-                StreamDeliverVerdict::Deliver => false,
-                StreamDeliverVerdict::Lose => true,
-                StreamDeliverVerdict::Refuse => {
+            // Where every per-peer sender sends: the session's own wire route
+            // (a routing header to its relay when it crosses one). The RTO and
+            // NACK paths resend registered packets to that same route, so the
+            // first copy must go there too. This used to fall back to the
+            // routing table's next hop when there was no header: a stale or
+            // different entry there sent the first copy one way and its
+            // retransmits another (CODE_REVIEW_2026_10_28 AIB-4).
+            let wire = match ack.flatten() {
+                Some(ack) => [&ack[..], &packet[..]].concat().into(),
+                None => route.frame(&packet),
+            };
+
+            #[cfg(any(test, feature = "fixtures"))]
+            let lost = (reliable && self.publish_test_should_drop())
+                || match self.stream_deliver_test_verdict(&packet).await {
+                    StreamDeliverVerdict::Deliver => false,
+                    StreamDeliverVerdict::Lose => true,
+                    StreamDeliverVerdict::Refuse => {
+                        // Only what was refused whole may be sent again.
+                        let how = if index == 0 {
+                            PUBLISH_BACKPRESSURED
+                        } else {
+                            "refused after its first packet"
+                        };
+                        return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
+                            "publish: stream {stream_id:#x} {how}"
+                        )));
+                    }
+                };
+            #[cfg(not(any(test, feature = "fixtures")))]
+            let lost = false;
+            dropped_for_test |= lost;
+            if !lost {
+                if let Err(e) = self.sink.send(&wire, route.addr).await {
                     return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
-                        "publish: stream {:#x} {PUBLISH_BACKPRESSURED}",
-                        stream_id
+                        "publish send failed: {}",
+                        e
                     )));
                 }
-            };
-        #[cfg(not(any(test, feature = "fixtures")))]
-        let dropped_for_test = false;
-        if !dropped_for_test {
-            if let Err(e) = self.sink.send(&wire, next_hop).await {
-                return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
-                    "publish send failed: {}",
-                    e
-                )));
             }
+            // Wire-accepted: the bytes belong to the receiver, and a RELIABLE
+            // packet is kept so the peer's NACK (or the RTO) can rebuild it —
+            // with the header stamps this path sets, or the rebuild lands on
+            // the wrong channel and chain (APP_INTEGRATION_BLOCKERS_PLAN 3c).
+            ticket.commit(*wire_bytes, || {
+                retransmit_descriptor(stream_id, seq, events, flags, stamp, Some(header))
+            });
         }
-        // Wire-accepted: the bytes belong to the receiver, and a RELIABLE
-        // packet is kept so the peer's NACK (or the RTO) can rebuild it —
-        // with the header stamps this path sets, or the rebuild lands on
-        // the wrong channel and chain (APP_INTEGRATION_BLOCKERS_PLAN 3c).
-        ticket.commit(needed, || {
-            Arc::new(super::RetransmitDescriptor {
-                seq,
-                stream_id,
-                events: events.to_vec(),
-                flags,
-                fragment: None,
-                header: Some(net_wire::reliability::HeaderStamp {
-                    channel_hash: channel_hash as u16,
-                    origin_hash: self.identity.origin_hash(),
-                    subprotocol_id: 0,
-                }),
-            })
-        });
 
         drop(builder);
         // The packets this stream is still waiting out a timeout backoff
@@ -56014,15 +56491,11 @@ impl MeshNode {
         // and on the FFI announce path (`net_mesh_announce_capabilities`,
         // which `block_on`s this fan-out) it wedges the calling C / cgo
         // thread with it.
-        let (route, session) = {
-            let peer = self
-                .peers
-                .get(&node_id)
-                .ok_or_else(|| AdapterError::Connection("unknown peer".into()))?;
-            (peer.wire_route(self.node_id), Arc::clone(&peer.session))
-        };
-        let peer_addr = route.addr;
-        if self.partition_filter.contains(&peer_addr) {
+        let peer = (self.peers)
+            .get(&node_id)
+            .map(|peer| PeerRecipient::of(&peer, self.node_id))
+            .ok_or_else(|| AdapterError::Connection("unknown peer".into()))?;
+        if self.partition_filter.contains(&peer.route.addr) {
             return Ok(());
         }
 
@@ -56035,42 +56508,7 @@ impl MeshNode {
                 hook();
             }
         }
-        let stream_id = subprotocol_id as u64;
-
-        let pool = session.thread_local_pool();
-        let mut builder = pool.get();
-
-        // N1: the receiver charges this frame's wire bytes to the
-        // stream's credit ledger when it accounts the subprotocol, so
-        // this producer debits them. Pre-fix a control frame sharing
-        // an application stream's id moved the receiver's cumulative
-        // total without moving the sender's watermark, and the next
-        // grant refunded window for application bytes the receiver
-        // had never seen.
-        //
-        // The debit is scoped to THIS send. `send_datagram` below is
-        // bounded transport admission: it refuses, it can exceed its
-        // deadline, and this whole future can be cancelled while
-        // suspended on it. Every one of those leaves the packet
-        // un-admitted, and the `?` / the cancellation drops `debit`,
-        // which returns the bytes and reclaims the sequence. Only an
-        // accepted datagram reaches `commit`.
-        let debit = outbound_subprotocol_tx_seq(&session, stream_id, subprotocol_id, &events);
-
-        let packet = builder.build_subprotocol(
-            stream_id,
-            debit.seq(),
-            &events,
-            PacketFlags::NONE,
-            subprotocol_id,
-        );
-
-        send_datagram(&self.sink, &route.frame(&packet), peer_addr).await?;
-        debit.commit();
-
-        drop(builder);
-        session.touch();
-        Ok(())
+        send_control(&self.sink, &peer, subprotocol_id, events).await
     }
 
     // ── Capability announcements ──────────────────────────────────────
@@ -56532,6 +56970,7 @@ impl MeshNode {
             .add_tag(migration::MIGRATION_STREAM_TAG.to_string())
             .add_tag(crate::adapter::net::compute::large_moves::SNAPSHOT_REF_TAG.to_string())
             .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string())
+            .add_tag(EVENT_PIECES_CAPABILITY_TAG.to_string())
             .add_tag(PINGWAVE_BATCH_CAPABILITY_TAG.to_string());
         let limits = self.migration_limit_tags();
         let caps = limits.into_iter().fold(caps, |caps, tag| caps.add_tag(tag));
@@ -61181,7 +61620,47 @@ impl MeshNode {
         // message, or it is refused typed with nothing on the wire.
         // Reserved, not checked: two concurrent calls each saw the same
         // free slots (RPC-06).
-        let packets = Self::stream_call_packets(events, fragmenting);
+        let mut packing = if fragmenting {
+            Packing {
+                room: protocol::MAX_PAYLOAD_SIZE,
+                piece: Some(protocol::MAX_EVENT_SIZE),
+            }
+        } else {
+            let largest = events.iter().map(Bytes::len).max().unwrap_or(0);
+            packing_towards(
+                &self.sink,
+                stream.peer_node_id(),
+                &session,
+                &route.addr,
+                largest,
+            )
+        };
+        // The receiver of a blob orders its events by the sequences of their packets,
+        // and waits for those that hold only a part of one.
+        #[cfg(feature = "dataforts")]
+        if !fragmenting && super::dataforts::blob::is_transfer_stream_id(stream_id) {
+            packing.piece = None;
+        }
+        // Cut, an event takes a little more credit than one full packet, and a
+        // window without room for that would never let it go. Whoever opened the
+        // stream first has set that, and it need not be this handle.
+        if !fragmenting && packing.piece.is_some() {
+            let window = session.try_stream(stream_id).map_or(0, |s| s.tx_window()) as usize;
+            if window != 0 && window < net_wire::pieces::MOST_EVENT_WIRE_BYTES {
+                packing.piece = None;
+            }
+        }
+        let packets = Self::stream_call_packets(events, packing);
+        if requested_reliable
+            && packets > net_wire::reliability::ReliableStream::DEFAULT_MAX_PENDING
+        {
+            // It could wait for so many free slots for good.
+            let window = session.try_stream(stream_id).map_or(0, |s| s.tx_window());
+            let slots = net_wire::reliability::ReliableStream::max_pending_for_window(window);
+            if packets > slots {
+                return self.send_in_parts(stream, events, packing, slots / 2).await;
+            }
+        }
 
         // Refuses a stream that isn't open, or whose live state is a
         // different lifetime than the handle's (a close + reopen under the
@@ -61248,11 +61727,11 @@ impl MeshNode {
         let mut emitted = 0usize;
 
         for event in events {
-            // An over-cap event is its own message and its own
+            // An event that is cut is its own message and its own
             // group: it never shares a packet with a neighbour, so
             // whatever is pending flushes first and ordering within
             // the call is preserved.
-            if fragmenting && event.len() > protocol::MAX_EVENT_SIZE {
+            if let Some(piece) = packing.piece.filter(|piece| event.len() > *piece) {
                 if !current_batch.is_empty() {
                     self.flush_stream_batch(
                         &session,
@@ -61279,15 +61758,16 @@ impl MeshNode {
                     route,
                     scheduled,
                     event,
+                    piece,
                     &mut reservation,
                     &mut committed_any,
                 )
                 .await?;
-                emitted += event.len().div_ceil(protocol::MAX_EVENT_SIZE);
+                emitted += event.len().div_ceil(piece);
                 continue;
             }
             let frame_size = EventFrame::LEN_SIZE + event.len();
-            if current_size + frame_size > protocol::MAX_PAYLOAD_SIZE && !current_batch.is_empty() {
+            if current_size + frame_size > packing.room && !current_batch.is_empty() {
                 self.flush_stream_batch(
                     &session,
                     &mut builder,
@@ -61341,36 +61821,75 @@ impl MeshNode {
     /// for `events` (**R5-N2**).
     ///
     /// The batching rule of the flush loop, as arithmetic: an event
-    /// past the single-packet cap is its own group of
-    /// `ceil(len / MAX_EVENT_SIZE)` pieces and flushes whatever was
+    /// that is cut is its own group of
+    /// `ceil(len / piece)` pieces and flushes whatever was
     /// pending first, and everything else accumulates until the next
-    /// event would overflow `MAX_PAYLOAD_SIZE`. It exists so the
+    /// event would overflow the packet. It exists so the
     /// descriptor window can be asked to own the WHOLE call before
     /// any piece of it commits; the loop counts what it emits and
     /// debug-asserts the two agree.
-    fn stream_call_packets(events: &[Bytes], fragmenting: bool) -> usize {
+    fn stream_call_packets(events: &[Bytes], packing: Packing) -> usize {
+        Self::packets_up_to(events, packing, usize::MAX).0
+    }
+
+    /// How many of `events` go in up to `most` packets, but at least one, and the
+    /// number of those packets, which comes first.
+    fn packets_up_to(events: &[Bytes], packing: Packing, most: usize) -> (usize, usize) {
         let mut packets = 0usize;
+        // What the events in the last packet take, if it has room for more.
         let mut pending = 0usize;
-        for event in events {
-            if fragmenting && event.len() > protocol::MAX_EVENT_SIZE {
-                if pending > 0 {
-                    packets += 1;
-                    pending = 0;
-                }
-                packets += event.len().div_ceil(protocol::MAX_EVENT_SIZE);
-                continue;
-            }
+        for (index, event) in events.iter().enumerate() {
             let frame_size = EventFrame::LEN_SIZE + event.len();
-            if pending + frame_size > protocol::MAX_PAYLOAD_SIZE && pending > 0 {
-                packets += 1;
-                pending = 0;
+            let (more, left) = match packing.piece.filter(|piece| event.len() > *piece) {
+                Some(piece) => (event.len().div_ceil(piece), 0),
+                None if pending > 0 && pending + frame_size <= packing.room => {
+                    (0, pending + frame_size)
+                }
+                None => (1, frame_size),
+            };
+            if index > 0 && packets + more > most {
+                return (packets, index);
             }
-            pending += frame_size;
+            packets += more;
+            pending = left;
         }
-        if pending > 0 {
-            packets += 1;
-        }
-        packets
+        (packets, events.len())
+    }
+
+    /// [`Self::send_on_stream`] for more packets than the stream's retransmit
+    /// window holds: `events` in parts of up to `most` packets, one after the
+    /// other. Only the first can be refused for backpressure, as nothing has been
+    /// sent by then; the others wait, as long as any flush after the first
+    /// ([`COMMITTED_FLUSH_STALL_BUDGET`]). A concurrent send can come between two
+    /// parts, as it can between two events.
+    fn send_in_parts<'a>(
+        &'a self,
+        stream: &'a Stream,
+        mut events: &'a [Bytes],
+        packing: Packing,
+        most: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StreamError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let mut first = true;
+            while !events.is_empty() {
+                let (_, end) = Self::packets_up_to(events, packing, most);
+                let (part, rest) = events.split_at(end);
+                let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
+                let stall_deadline = tokio::time::Instant::now() + COMMITTED_FLUSH_STALL_BUDGET;
+                loop {
+                    match self.send_on_stream(stream, part).await {
+                        Err(StreamError::Backpressure) if !first => {}
+                        sent => break sent?,
+                    }
+                    let watch = || self.watch_stream(stream);
+                    await_credit_or_stall(&mut pacer, watch, stall_deadline).await?;
+                }
+                first = false;
+                events = rest;
+            }
+            Ok(())
+        })
     }
 
     /// Flush one built batch of a [`Self::send_on_stream`] call: acquire
@@ -61445,7 +61964,7 @@ impl MeshNode {
                 requested_reliable: stream.config().reliability.is_reliable(),
                 lossy: stream.config().lossy,
                 credit: CreditMode::Windowed,
-                congestion: true,
+                congestion: Congestion::EachPacket,
                 reservation: reservation.as_mut(),
             }) {
                 TxAdmission::Admitted(ticket) => ticket,
@@ -61512,8 +62031,9 @@ impl MeshNode {
         }
     }
 
-    /// Emit one over-cap stream event as a fragment group
-    /// (`S5_R5_BRIEF.md` §4). **The new seam this round adds.**
+    /// Emit one stream event as a fragment group of pieces of `piece_size`:
+    /// [`protocol::MAX_EVENT_SIZE`] over a DataChannel (`S5_R5_BRIEF.md` §4), and what
+    /// fits the path over UDP, where [`net_wire::pieces`] puts it together.
     ///
     /// It is a new function rather than a call into
     /// `rtc/fragment.rs` because that module is the RECEIVER: it
@@ -61568,22 +62088,25 @@ impl MeshNode {
         route: WireRoute,
         scheduled: bool,
         event: &Bytes,
+        piece_size: usize,
         reservation: &mut Option<TxCallReservation>,
         committed_any: &mut bool,
     ) -> Result<(), StreamError> {
         debug_assert!(
-            event.len() > protocol::MAX_EVENT_SIZE
-                && event.len() <= protocol::MAX_FRAGMENTED_EVENT_SIZE,
+            event.len() > piece_size && event.len() <= protocol::MAX_FRAGMENTED_EVENT_SIZE,
             "send_on_stream decided the size disposition before any piece \
              existed; reaching here outside the fragmentable band means that \
              decision was bypassed"
         );
-        let fragment_id = self.next_fragment_id();
-        let pieces = event.len().div_ceil(protocol::MAX_EVENT_SIZE);
+        let pieces = event.len().div_ceil(piece_size);
         // The group's wire bytes, charged once: the same per-packet
         // overhead each piece would have been charged separately.
         let group_bytes = (0..pieces)
-            .map(|index| net_wire::session::fragment_piece(event, 0, index).0.len())
+            .map(|index| {
+                net_wire::session::fragment_piece(event, piece_size, 0, index)
+                    .0
+                    .len()
+            })
             .fold(0u32, |sum, len| {
                 sum.saturating_add(wire_bytes_for_payload(EventFrame::LEN_SIZE + len))
             });
@@ -61602,7 +62125,7 @@ impl MeshNode {
                 requested_reliable: stream.config().reliability.is_reliable(),
                 lossy: stream.config().lossy,
                 credit: CreditMode::Windowed,
-                congestion: true,
+                congestion: Congestion::EachPacket,
                 reservation: reservation.as_mut(),
             }) {
                 TxAdmission::Admitted(ticket) => break ticket,
@@ -61626,11 +62149,30 @@ impl MeshNode {
             }
         };
 
-        ticket.set_fragment_group(event.clone(), fragment_id);
+        // A browser's half knows only the event plane, and tells events apart by a
+        // number that is new for each.
+        let over_rtc = is_data_channel(&route.addr);
+        let subprotocol_id = if over_rtc {
+            0
+        } else {
+            stream.config().subprotocol_id
+        };
+        let fragment_id = if over_rtc {
+            self.next_fragment_id()
+        } else {
+            net_wire::pieces::fragment_id_of(ticket.first_seq())
+        };
+        let header = (subprotocol_id != 0).then(|| net_wire::reliability::HeaderStamp {
+            channel_hash: 0,
+            origin_hash: self.identity.origin_hash(),
+            subprotocol_id,
+        });
+        ticket.set_fragment_group(event.clone(), piece_size, fragment_id, header);
         for index in 0..pieces {
             let seq = ticket.seq();
             let flags = ticket.flags();
-            let (piece, stamp) = net_wire::session::fragment_piece(event, fragment_id, index);
+            let (piece, stamp) =
+                net_wire::session::fragment_piece(event, piece_size, fragment_id, index);
             let batch = std::slice::from_ref(&piece);
             let piece_bytes = wire_bytes_for_payload(EventFrame::LEN_SIZE + piece.len());
             loop {
@@ -61645,14 +62187,15 @@ impl MeshNode {
                 // The stamp is one-shot: `build` consumes it, so it
                 // is set on every attempt.
                 builder.set_fragment(stamp.fragment_id, stamp.fragment_offset, stamp.frag_flags);
-                let packet = builder.build(stream_id, seq, batch, flags);
+                let packet =
+                    builder.build_subprotocol(stream_id, seq, batch, flags, subprotocol_id);
                 match self
                     .deliver_stream_packet(scheduled, &packet, route, stream_id)
                     .await
                 {
                     Ok(()) => {
                         ticket.commit(piece_bytes, || {
-                            retransmit_descriptor(stream_id, seq, batch, flags, Some(stamp), None)
+                            retransmit_descriptor(stream_id, seq, batch, flags, Some(stamp), header)
                         });
                         *committed_any = true;
                         break;
@@ -72180,6 +72723,7 @@ mod stream_ack_batching_tests {
         let all = ControlSupport {
             ack_ranges: true,
             shared_datagrams: true,
+            event_pieces: true,
         };
         cache.insert(1, (all, stale_at));
         cache.insert(2, (ControlSupport::default(), stale_at));
@@ -72474,7 +73018,7 @@ mod stream_ack_batching_tests {
             })
             .collect();
 
-        let ranges = pack_control_events(&events);
+        let ranges = pack_control_events(&events, protocol::MAX_PAYLOAD_SIZE);
 
         // Every event covered exactly once, in order, no gaps/overlap.
         let covered: usize = ranges.iter().map(|r| r.len()).sum();
@@ -72511,7 +73055,7 @@ mod stream_ack_batching_tests {
         let big = Bytes::from(vec![0u8; protocol::MAX_PAYLOAD_SIZE + 10]);
         let small = Bytes::from_static(b"x");
         let events = vec![small.clone(), big, small];
-        let ranges = pack_control_events(&events);
+        let ranges = pack_control_events(&events, protocol::MAX_PAYLOAD_SIZE);
         // small | big-alone | small — three chunks, none empty.
         assert_eq!(ranges.len(), 3);
         assert!(ranges.iter().all(|r| !r.is_empty()));
@@ -83789,8 +84333,10 @@ mod routed_batch_tests {
     #[test]
     fn routed_packets_fit_a_receive_buffer_with_their_routing_header() {
         let events: Vec<Bytes> = (0..40).map(|i| Bytes::from(vec![i as u8; 700])).collect();
-        let packets = routed_batch_packets(events.into_iter()).expect("all fit");
-        for (events, _) in &packets {
+        let room = protocol::MAX_PAYLOAD_SIZE;
+        let full = Packing { room, piece: None };
+        let packets = routed_batch_packets(events.into_iter(), full).expect("all fit");
+        for (events, _) in &packets.packets {
             let inner =
                 protocol::HEADER_SIZE + EventFrame::calculate_size(events) + protocol::TAG_SIZE;
             assert!(
@@ -83805,12 +84351,41 @@ mod routed_batch_tests {
         // routing header: refused, not sent to be truncated.
         let largest_direct = protocol::MAX_PAYLOAD_SIZE - EventFrame::LEN_SIZE;
         assert_eq!(
-            batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).len(),
+            batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct])), room).len(),
             1
         );
         assert!(
-            routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).is_err()
+            routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct])), full)
+                .is_err()
         );
+    }
+
+    /// Whatever the size, no packet of small events is over it, behind a
+    /// routing header or not, nothing is lost, and none could have taken the
+    /// next event too.
+    #[test]
+    fn batches_keep_to_the_largest_datagram() {
+        let events: Vec<Bytes> = (0..400)
+            .map(|i| Bytes::from(vec![i as u8; i * 7 % 300]))
+            .collect();
+        for most in [LEAST_MAX_DATAGRAM_BYTES, 1_472, DEFAULT_MAX_DATAGRAM_BYTES] {
+            let packets = batch_packets(events.iter().cloned(), room_for_events(most));
+            let datagram = |wire: u32| wire as usize + ROUTING_HEADER_SIZE;
+            for pair in packets.windows(2) {
+                let next = EventFrame::LEN_SIZE + pair[1].0[0].len();
+                assert!(datagram(pair[0].1) <= most);
+                assert!(datagram(pair[0].1) + next > most, "room was left");
+            }
+            assert!(datagram(packets.last().unwrap().1) <= most);
+            assert_eq!(
+                packets.into_iter().flat_map(|(e, _)| e).collect::<Vec<_>>(),
+                events
+            );
+        }
+        // One that does not fit has a packet to itself, as it always had.
+        let mixed = [vec![0; 10], vec![0; 5_000], vec![0; 10]].map(Bytes::from);
+        let packets = batch_packets(mixed.into_iter(), room_for_events(LEAST_MAX_DATAGRAM_BYTES));
+        assert_eq!(packets.len(), 3);
     }
 }
 

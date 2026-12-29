@@ -65,10 +65,10 @@ pub enum LeafError {
     ///
     /// Distinct from [`Self::Backpressure`] because the bounds are
     /// distinct: credit is bytes, and the retransmit window is a
-    /// count of descriptors. Tiny reliable messages exhaust the
-    /// second long before the first — 129 one-byte sends fit
-    /// comfortably inside a 64 KiB window and overrun a
-    /// 128-descriptor bound — and past it the wire evicts the
+    /// count of descriptors. Tiny reliable messages can exhaust the
+    /// second before the first — 1025 one-byte sends fit
+    /// comfortably inside a 128 KiB window and overrun a
+    /// 1024-descriptor bound — and past it the wire evicts the
     /// oldest still-unacknowledged descriptor, so the packet stays
     /// sent and becomes unrecoverable by NACK or RTO. A refusal the
     /// caller sees is the only disposition that keeps every

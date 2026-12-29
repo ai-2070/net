@@ -297,6 +297,8 @@ pub struct NetSession {
     /// Whether the peer makes room for windows above the default, and when
     /// that was last asked ([`Self::peer_takes_larger_windows`]).
     larger_windows: parking_lot::Mutex<(bool, Option<Instant>)>,
+    /// How large a datagram the path to the peer takes.
+    path_size: crate::path_size::PathSize,
     /// Out-of-order arrivals this session's reliable streams are
     /// holding, summed across streams.
     ///
@@ -308,6 +310,9 @@ pub struct NetSession {
     /// [`Self::hold_in_order_frame`] / [`Self::take_in_order_frame`]
     /// and by every path that drops a hold.
     inorder_held: AtomicUsize,
+    /// Cut events of which pieces are missing, except those of reliable
+    /// streams ([`StreamState::pieces`]).
+    pieces: parking_lot::Mutex<crate::pieces::AnyOrder>,
     /// Last activity timestamp (for session timeout)
     last_activity: AtomicU64,
     /// Last AUTHENTICATED inbound packet (heartbeats included). Unlike
@@ -532,7 +537,9 @@ impl NetSession {
             path: Arc::default(),
             reorder_pool: Arc::default(),
             larger_windows: Default::default(),
+            path_size: Default::default(),
             inorder_held: AtomicUsize::new(0),
+            pieces: Default::default(),
             last_activity: AtomicU64::new(current_timestamp()),
             // The handshake that created the session was itself inbound.
             last_inbound: AtomicU64::new(current_timestamp()),
@@ -1834,12 +1841,24 @@ impl NetSession {
                             return TxAdmission::DescriptorsFull;
                         }
                     });
-            let gated = tracked && req.congestion;
-            // Only the first position, which is the one to be sent now.
-            let cleared = if gated {
-                req.bytes.div_ceil(positions)
-            } else {
-                0
+            // Without byte credit to hold it back, a batch is held to this.
+            if tracked
+                && req.credit == CreditMode::Unconditional
+                && mode.unacknowledged_bytes() + u64::from(req.bytes)
+                    > ReliableStream::most_unacknowledged(state.tx_window())
+            {
+                if !from_call {
+                    mode.release_reserved(positions as usize);
+                }
+                state.window_was_full.store(true, Ordering::Relaxed);
+                return TxAdmission::DescriptorsFull;
+            }
+            let gated = tracked && req.congestion != Congestion::Exempt;
+            let cleared = match req.congestion {
+                _ if !gated => 0,
+                Congestion::AllPackets => req.bytes,
+                // Only the first position, which is the one to be sent now.
+                _ => req.bytes.div_ceil(positions),
             };
             let refusal = if gated && !mode.try_clear(cleared) {
                 Some(TxAdmission::CongestionFull)
@@ -1974,15 +1993,27 @@ pub struct TxRequest<'a> {
     pub lossy: bool,
     /// How the bytes are charged.
     pub credit: CreditMode,
-    /// Whether a reliable admission is held to the session's congestion
-    /// window. It is asked for one position at a time, when that is to be
-    /// sent: here for the first, and [`TxTicket::try_clear`] for the others.
-    /// A producer with no caller to hand a retryable refusal to passes
-    /// `false`: its packets still need retransmit slots, which it is refused
-    /// without, and still count in the window.
-    pub congestion: bool,
+    /// How a reliable admission is held to the session's congestion window.
+    pub congestion: Congestion,
     /// The call's own retransmit slots, if it reserved any up front.
     pub reservation: Option<&'a mut TxCallReservation>,
+}
+
+/// How [`NetSession::admit_tx`] holds a reliable send to the session's
+/// congestion window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Congestion {
+    /// Not at all, for a producer with no caller to hand a retryable refusal to.
+    /// Its packets still need retransmit slots, which it is refused without, and
+    /// still count in the window.
+    Exempt,
+    /// One position at a time, when that is to be sent: at admission for the
+    /// first, and [`TxTicket::try_clear`] for the others.
+    EachPacket,
+    /// All positions at admission. For a send that can be refused but not wait
+    /// halfway. It takes no more room than a single packet would need, as a
+    /// packet may always go beyond the window that has room left.
+    AllPackets,
 }
 
 /// How [`NetSession::admit_tx`] charges a send's bytes.
@@ -2073,24 +2104,32 @@ impl Drop for TxCallReservation {
     }
 }
 
+/// Credit for one event of any size, in one packet or in pieces: a stream that
+/// has less for good never sends it.
+const ONE_EVENT_BYTES: u32 = crate::pieces::MOST_EVENT_WIRE_BYTES as u32;
+
+const _: () = assert!(ONE_EVENT_BYTES as usize >= crate::protocol::MAX_PACKET_SIZE);
+
 /// Wire bytes the receiver charges for a packet that carries no events — a
 /// filler ([`TxTicket`]'s settlement).
 pub const FILLER_WIRE_BYTES: u32 =
     (crate::protocol::HEADER_SIZE + crate::protocol::TAG_SIZE) as u32;
 
 /// Piece `index` of `event` sent as fragment group `fragment_id`: its bytes
-/// and its stamp. Cut at [`crate::protocol::MAX_EVENT_SIZE`],
+/// and its stamp. Cut at `piece_size` bytes, which is
+/// [`crate::protocol::MAX_EVENT_SIZE`] towards a browser,
 /// [`crate::protocol::FRAG_FRAGMENTED`] on every piece and
 /// [`crate::protocol::FRAG_LAST`] on the last — the one cut the sender and a
 /// ticket settling the group's tail both use.
 pub fn fragment_piece(
     event: &Bytes,
+    piece_size: usize,
     fragment_id: u16,
     index: usize,
 ) -> (Bytes, crate::reliability::FragmentStamp) {
-    use crate::protocol::{FRAG_FRAGMENTED, FRAG_LAST, MAX_EVENT_SIZE};
-    let start = (index * MAX_EVENT_SIZE).min(event.len());
-    let end = (start + MAX_EVENT_SIZE).min(event.len());
+    use crate::protocol::{FRAG_FRAGMENTED, FRAG_LAST};
+    let start = (index * piece_size).min(event.len());
+    let end = (start + piece_size).min(event.len());
     let stamp = crate::reliability::FragmentStamp {
         fragment_id,
         // The fragmentation ceiling keeps every start offset inside the
@@ -2143,16 +2182,25 @@ pub struct TxTicket {
     base_flags: PacketFlags,
     /// Whether each owned position holds a reserved retransmit slot.
     tracked: bool,
-    /// Whether they are held to the congestion window.
-    congestion: bool,
-    /// What the next position has been given of it, in bytes.
+    /// How they are held to the congestion window.
+    congestion: Congestion,
+    /// What the next position has been given of it, in bytes, or all that are
+    /// left with [`Congestion::AllPackets`].
     cleared: u32,
-    /// The event and fragment id, when these positions are one fragment
-    /// group — what lets a drop complete the group instead of breaking it.
-    group: Option<(Bytes, u16)>,
+    /// The event, when these positions are one fragment group — what lets a
+    /// drop complete the group instead of breaking it.
+    group: Option<Box<Group>>,
     /// The bytes were debited without admission ([`CreditMode::Unconditional`]),
     /// so an unsent position gives them back as a control debit.
     unconditional: bool,
+}
+
+/// One event over the positions of a [`TxTicket`].
+struct Group {
+    event: Bytes,
+    piece_size: usize,
+    fragment_id: u16,
+    header: Option<crate::reliability::HeaderStamp>,
 }
 
 impl std::fmt::Debug for TxTicket {
@@ -2189,11 +2237,22 @@ impl TxTicket {
     }
 
     /// These positions are fragment group `fragment_id` of `event`, cut by
-    /// [`fragment_piece`]. If the ticket drops after the group's head was
-    /// committed, its reliable tail is handed to retransmit rather than
-    /// abandoned.
-    pub fn set_fragment_group(&mut self, event: Bytes, fragment_id: u16) {
-        self.group = Some((event, fragment_id));
+    /// [`fragment_piece`] at `piece_size`, in packets stamped with `header`. If
+    /// the ticket drops after the group's head was committed, its reliable
+    /// tail is handed to retransmit rather than abandoned.
+    pub fn set_fragment_group(
+        &mut self,
+        event: Bytes,
+        piece_size: usize,
+        fragment_id: u16,
+        header: Option<crate::reliability::HeaderStamp>,
+    ) {
+        self.group = Some(Box::new(Group {
+            event,
+            piece_size,
+            fragment_id,
+            header,
+        }));
     }
 
     fn flags_at(&self, seq: u64) -> PacketFlags {
@@ -2218,7 +2277,7 @@ impl TxTicket {
     /// room in the congestion window; ask again after an acknowledgement.
     /// [`NetSession::admit_tx`] has asked for the first position.
     pub fn try_clear(&mut self, bytes: u32) -> bool {
-        if !self.tracked || !self.congestion || self.cleared > 0 {
+        if !self.tracked || self.congestion != Congestion::EachPacket || self.cleared > 0 {
             return true;
         }
         let cleared = match self.session.try_stream(self.stream_id) {
@@ -2240,6 +2299,10 @@ impl TxTicket {
     /// when one is kept.
     pub fn commit(&mut self, bytes: u32, descriptor: impl FnOnce() -> Arc<RetransmitDescriptor>) {
         debug_assert!(self.settled < self.positions, "every position is settled");
+        let cleared = match self.congestion {
+            Congestion::AllPackets if self.settled + 1 < self.positions => bytes.min(self.cleared),
+            _ => self.cleared,
+        };
         if self.reliable() {
             let descriptor = descriptor();
             if let Some(state) = self.session.try_stream(self.stream_id) {
@@ -2248,11 +2311,11 @@ impl TxTicket {
                     if self.seq() < state.tx_resumed_at.load(Ordering::Acquire) {
                         // Written off in the meantime: the receiver drops it.
                         if self.tracked {
-                            mode.release_cleared(self.cleared);
+                            mode.release_cleared(cleared);
                             mode.release_reserved(1);
                         }
                     } else if self.tracked {
-                        mode.register_reserved(descriptor, self.cleared);
+                        mode.register_reserved(descriptor, cleared);
                     } else {
                         // Admitted before the stream kept descriptors; a
                         // concurrent upgrade may keep them now.
@@ -2261,7 +2324,7 @@ impl TxTicket {
                 }
             }
         }
-        self.cleared = 0;
+        self.cleared -= cleared;
         self.bytes_left = self.bytes_left.saturating_sub(bytes);
         self.settled += 1;
         if self.settled == self.positions {
@@ -2315,10 +2378,11 @@ impl Drop for TxTicket {
 
         // A reliable group whose head is on the wire: complete it.
         if reliable && self.settled > 0 {
-            if let Some((event, fragment_id)) = self.group.as_ref() {
+            if let Some(group) = self.group.as_ref() {
                 for seq in first_unsettled..end {
-                    let (piece, stamp) =
-                        fragment_piece(event, *fragment_id, (seq - self.first_seq) as usize);
+                    let index = (seq - self.first_seq) as usize;
+                    let (event, id) = (&group.event, group.fragment_id);
+                    let (piece, stamp) = fragment_piece(event, group.piece_size, id, index);
                     keep(
                         &mut mode,
                         Arc::new(RetransmitDescriptor {
@@ -2327,7 +2391,7 @@ impl Drop for TxTicket {
                             events: vec![piece],
                             flags: self.flags_at(seq),
                             fragment: Some(stamp),
-                            header: None,
+                            header: group.header,
                         }),
                     );
                 }
@@ -2917,6 +2981,25 @@ impl NetSession {
         *yes
     }
 
+    /// Take the piece of an event that a packet with this header carried, once
+    /// the stream has accepted the packet and it is its turn.
+    pub fn take_piece(
+        &self,
+        header: &crate::protocol::NetHeader,
+        payload: Bytes,
+    ) -> crate::pieces::Outcome {
+        use crate::pieces::{Outcome, Piece};
+        let Some(piece) = Piece::read(header, payload) else {
+            return Outcome::Dropped;
+        };
+        if header.flags.is_reliable() {
+            // Gone with its stream, if that was closed since.
+            return (self.streams.get(&header.stream_id))
+                .map_or(Outcome::Dropped, |state| state.pieces.lock().push(piece));
+        }
+        self.pieces.lock().push(piece)
+    }
+
     /// Whether this stream is holding any out-of-order arrival.
     ///
     /// The dispatch path asks before delivering an in-order packet
@@ -3382,6 +3465,12 @@ impl NetSession {
             && current_timestamp().saturating_sub(since) >= SILENT_AFTER.as_nanos() as u64
     }
 
+    /// How large a datagram the path to the peer takes, and the search for it.
+    #[inline]
+    pub fn path_size(&self) -> &crate::path_size::PathSize {
+        &self.path_size
+    }
+
     /// Has the far end sent an authenticated packet within `window`?
     pub fn heard_within(&self, window: Duration) -> bool {
         let last = self.last_inbound.load(Ordering::Acquire);
@@ -3752,6 +3841,8 @@ pub struct StreamState {
     /// link that is not reordering, which is why it is created lazily
     /// rather than allocated per stream. See [`InOrderBuffer`].
     inorder: parking_lot::Mutex<InOrderBuffer>,
+    /// The cut event that this reliable stream is in the middle of.
+    pieces: parking_lot::Mutex<crate::pieces::InOrder>,
 }
 
 /// The exact stream lifetime one arrival was accepted by (NR4).
@@ -4159,6 +4250,7 @@ impl StreamState {
             inorder: parking_lot::Mutex::new(InOrderBuffer::new(
                 (tx_window as usize).max(crate::protocol::MAX_PACKET_SIZE),
             )),
+            pieces: Default::default(),
         }
     }
 
@@ -4193,7 +4285,7 @@ impl StreamState {
     /// test unambiguous, fewer than `M` bytes go in flight until then — a
     /// fresh receiver cannot have consumed more than was sent.
     ///
-    /// A predecessor that was reported less than one packet leaves too little
+    /// A predecessor that was reported less than one event leaves too little
     /// for that test without starving the successor, so that nothing is kept
     /// back. A fresh receiver may then be taken for one that kept its stream.
     /// The window is a little too small after that, until the receiver has
@@ -4360,13 +4452,11 @@ impl StreamState {
 
     /// A predecessor's bytes may fill the window, and no grant for them come any
     /// more: it was lost, or the receiver has forgotten the stream. Let this
-    /// lifetime send one packet all the same. The grant for that tells what
+    /// lifetime send one event all the same. The grant for that tells what
     /// became of the others.
     fn lend(&self, continued: &mut Continuation) {
         let own = self.tx_bytes_sent().saturating_sub(continued.sent_before);
-        let least = self
-            .tx_window()
-            .min(crate::protocol::MAX_PACKET_SIZE as u32);
+        let least = self.tx_window().min(ONE_EVENT_BYTES);
         let least = u64::from(least).saturating_sub(own) as u32;
         let had = self.tx_credit_remaining.fetch_max(least, Ordering::AcqRel);
         if had < least {
@@ -5578,16 +5668,16 @@ impl StreamState {
 
     /// While the receiver is not known, fewer bytes of this lifetime than
     /// [`Continuation::reported`] may be on their way: keep back what a
-    /// write-off opened beyond that. But a packet, as only the grant for one
+    /// write-off opened beyond that. But an event, as only the grant for one
     /// tells what the receiver is. Nothing if too little was reported
     /// ([`Self::continue_from`]).
     fn withhold(&self, continued: &mut Continuation) {
-        if continued.reported <= crate::protocol::MAX_PACKET_SIZE as u64 {
+        if continued.reported <= u64::from(ONE_EVENT_BYTES) {
             return;
         }
         let own = self.tx_bytes_sent().saturating_sub(continued.carried_sent);
         let most = (continued.reported - 1).saturating_sub(own);
-        let most = most.max(crate::protocol::MAX_PACKET_SIZE as u64);
+        let most = most.max(u64::from(ONE_EVENT_BYTES));
         let most = u32::try_from(most).unwrap_or(u32::MAX);
         let had = self.tx_credit_remaining.fetch_min(most, Ordering::AcqRel);
         continued.withheld += had.saturating_sub(most);
@@ -6093,7 +6183,7 @@ mod tests {
             assert_eq!(state().tx_window(), window);
             assert_eq!(state().tx_credit_remaining(), window / 2);
             let slots = state().with_reliability(|r| r.retransmit_headroom());
-            assert_eq!(slots, Some(window as usize / 512));
+            assert_eq!(slots, Some((window as usize / 512).max(1_024)));
             fill(KIB);
             let sent = state().tx_bytes_sent();
             state().apply_authoritative_grant(sent - u64::from(window / 2) - 1);
@@ -8635,6 +8725,9 @@ mod tests {
         );
     }
 
+    /// The retransmit slots of a stream with a small window.
+    const SLOTS: usize = ReliableStream::DEFAULT_MAX_PENDING;
+
     fn admission_session(stream_id: u64, reliable: bool, window: u32) -> (Arc<NetSession>, u64) {
         let session = Arc::new(NetSession::new(
             test_keys(),
@@ -8655,7 +8748,7 @@ mod tests {
             requested_reliable: reliable,
             lossy: false,
             credit: CreditMode::Windowed,
-            congestion: true,
+            congestion: Congestion::EachPacket,
             reservation: None,
         }
     }
@@ -8771,7 +8864,8 @@ mod tests {
             session.resume_after_reset(35);
             // The group's head was sent. Of a group, that commits the rest.
             let mut group = admit(&session, request(35, 3, 300, reliable));
-            group.set_fragment_group(Bytes::from(vec![0; 20_000]), 1);
+            let most = crate::protocol::MAX_EVENT_SIZE;
+            group.set_fragment_group(Bytes::from(vec![0; 20_000]), most, 1, None);
             let d = tx_descriptor(&group);
             group.commit(100, || d);
             let single = admit(&session, request(35, 1, 100, reliable));
@@ -8810,7 +8904,7 @@ mod tests {
                 assert_eq!(state.tx_credit_remaining(), 1000, "{case}");
                 assert_eq!(
                     state.with_reliability(|r| (r.has_outstanding(), r.retransmit_headroom())),
-                    (false, reliable.then_some(32)),
+                    (false, reliable.then_some(SLOTS)),
                     "{case}: nothing is sent for them, and no slot stays taken"
                 );
             }
@@ -8868,7 +8962,7 @@ mod tests {
             assert_eq!(credit(), 700, "3, 4 and 5 are on their way");
             assert_eq!(
                 state().with_reliability(|r| r.retransmit_headroom()),
-                Some(32 - 4)
+                Some(SLOTS - 4)
             );
 
             // The one below was still being sent: it is written off as well.
@@ -8880,7 +8974,7 @@ mod tests {
             assert_eq!(waiting(), [3, 4, 5]);
             assert_eq!(
                 state().with_reliability(|r| r.retransmit_headroom()),
-                Some(32 - 3)
+                Some(SLOTS - 3)
             );
 
             grant(200, 5);
@@ -9168,7 +9262,7 @@ mod tests {
             TxAdmission::WindowFull
         ));
         assert!(matches!(
-            session.admit_tx(request(11, 33, 1, true)),
+            session.admit_tx(request(11, SLOTS as u32 + 1, 1, true)),
             TxAdmission::DescriptorsFull
         ));
         {
@@ -9178,7 +9272,7 @@ mod tests {
             assert!(!state.tx_promoted(), "no refusal claimed the boundary");
             assert_eq!(
                 state.with_reliability(|r| r.retransmit_headroom()),
-                Some(32),
+                Some(SLOTS),
                 "no refusal kept a retransmit slot"
             );
         }
@@ -9205,7 +9299,7 @@ mod tests {
         assert_eq!(state.current_tx_seq(), 0);
         assert_eq!(
             state.with_reliability(|r| r.retransmit_headroom()),
-            Some(32)
+            Some(SLOTS)
         );
     }
 
@@ -9257,6 +9351,7 @@ mod tests {
     /// admitted, drawn down by its packets, and returned when it ends.
     #[test]
     fn rpc06_call_reservations_are_held_drawn_and_returned() {
+        const HALF: usize = SLOTS / 2;
         let (session, epoch) = admission_session(7, true, 0);
         let lifetime = StreamLifetime {
             session_id: session.session_id(),
@@ -9270,13 +9365,13 @@ mod tests {
                 .unwrap()
         };
         let mut call = session
-            .reserve_tx_call(7, lifetime, 17, true)
-            .expect("17 of 32");
+            .reserve_tx_call(7, lifetime, HALF as u32 + 1, true)
+            .expect("one more than half");
         assert!(matches!(
-            session.reserve_tx_call(7, lifetime, 17, true),
+            session.reserve_tx_call(7, lifetime, HALF as u32 + 1, true),
             Err(TxAdmission::DescriptorsFull)
         ));
-        assert_eq!(headroom(), 15);
+        assert_eq!(headroom(), HALF - 1);
         for _ in 0..3 {
             let mut req = request(7, 1, 1, true);
             req.reservation = Some(&mut call);
@@ -9284,9 +9379,9 @@ mod tests {
             let d = tx_descriptor(&ticket);
             ticket.commit(1, || d);
         }
-        assert_eq!(headroom(), 15, "packets draw on the call's own slots");
+        assert_eq!(headroom(), HALF - 1, "packets draw on the call's own slots");
         drop(call);
-        assert_eq!(headroom(), 29, "the undrawn 14 came back");
+        assert_eq!(headroom(), SLOTS - 3, "the undrawn ones came back");
         // A call still in progress is owed to the peer: closing the stream
         // under it latches the id (RPC-04), and its reservation, dropped
         // afterwards, touches nothing.
@@ -9329,7 +9424,7 @@ mod tests {
         let d = tx_descriptor(&group);
         group.commit(PACKET, || d);
         let mut ungated = request(8, 1, 2 * PACKET, true);
-        ungated.congestion = false;
+        ungated.congestion = Congestion::Exempt;
         let ungated = admit(&session, ungated);
         assert!(group.try_clear(PACKET), "it counts once it is sent");
         drop((group, ungated));
@@ -9338,6 +9433,48 @@ mod tests {
         assert_eq!(session.path.in_flight(), 2 * small, "the rest was not sent");
         session.close_stream(9);
         assert_eq!(session.path.in_flight(), 0);
+    }
+
+    /// A send that takes its room for all packets at once is refused whole, or
+    /// is not held up halfway.
+    #[test]
+    fn a_send_of_several_packets_can_be_cleared_as_one() {
+        const PACKET: u32 = 8192;
+        let (session, _) = admission_session(8, true, 1 << 20);
+        session.open_stream_full(9, true, 1, 1 << 20);
+        let several = || {
+            let mut several = request(9, 3, 3 * PACKET, true);
+            several.congestion = Congestion::AllPackets;
+            session.admit_tx(several)
+        };
+        let mut held: Vec<_> = (0..31)
+            .map(|_| admit(&session, request(8, 1, PACKET, true)))
+            .collect();
+        let TxAdmission::Admitted(mut first) = several() else {
+            panic!("there is room for a packet");
+        };
+        assert_eq!(session.path.in_flight(), u64::from(34 * PACKET));
+        assert!(matches!(several(), TxAdmission::CongestionFull));
+        let state = session.try_stream(9).unwrap();
+        assert_eq!(state.tx_credit_remaining(), (1 << 20) - 3 * PACKET);
+        drop(state);
+        for sent in 1..=3u32 {
+            assert!(first.try_clear(PACKET), "packet {sent} waits for nothing");
+            let d = tx_descriptor(&first);
+            first.commit(PACKET, || d);
+            // What went is as small as its empty descriptor.
+            let in_flight = (34 - sent) * PACKET + sent * FILLER_WIRE_BYTES;
+            assert_eq!(session.path.in_flight(), u64::from(in_flight));
+        }
+        // The newest first: one with later ones on its stream leaves a filler.
+        (0..11).for_each(|_| drop(held.pop()));
+        let TxAdmission::Admitted(second) = several() else {
+            panic!("there is room again");
+        };
+        drop(second);
+        held.into_iter().rev().for_each(drop);
+        let sent = u64::from(3 * FILLER_WIRE_BYTES);
+        assert_eq!(session.path.in_flight(), sent, "the rest came back");
     }
 
     /// WIRE-06 — the boundary is the stream's, not the call's: if the packet
@@ -9359,6 +9496,36 @@ mod tests {
             .contains(PacketFlags::RELIABLE.with(PacketFlags::MODE_BOUNDARY)));
     }
 
+    /// A batch is not held back by credit, so it is by what is unacknowledged:
+    /// 1 MiB on a stream with the default window, in packets of any size.
+    #[test]
+    fn a_batch_is_refused_past_what_may_be_unacknowledged() {
+        for bytes in [8_192u32, 1_232] {
+            let (session, _) = admission_session(14, true, DEFAULT_STREAM_WINDOW_BYTES);
+            let events = vec![Bytes::from(vec![0; bytes as usize - 88])];
+            let mut sent = 0;
+            loop {
+                let mut batch = request(14, 1, bytes, true);
+                batch.credit = CreditMode::Unconditional;
+                batch.congestion = Congestion::Exempt;
+                match session.admit_tx(batch) {
+                    TxAdmission::Admitted(mut ticket) => {
+                        let mut d = (*tx_descriptor(&ticket)).clone();
+                        d.events = events.clone();
+                        ticket.commit(bytes, || Arc::new(d));
+                    }
+                    TxAdmission::DescriptorsFull => break,
+                    other => panic!("{other:?}"),
+                }
+                sent += bytes;
+            }
+            assert!(sent <= 1 << 20 && sent + bytes > 1 << 20, "{sent}");
+            let state = session.try_stream(14).unwrap();
+            let slots = state.with_reliability(|r| r.retransmit_headroom());
+            assert_eq!(slots, Some(SLOTS - (sent / bytes) as usize), "all are kept");
+        }
+    }
+
     /// WIRE-08 (the ledger half) — a group abandoned after its head refunds
     /// only the pieces that were never sent.
     #[test]
@@ -9373,7 +9540,7 @@ mod tests {
         assert_eq!(state.current_tx_seq(), 1, "the unsent tail was reclaimed");
         assert_eq!(
             state.with_reliability(|r| r.retransmit_headroom()),
-            Some(31)
+            Some(SLOTS - 1)
         );
     }
 
@@ -9440,7 +9607,7 @@ mod tests {
         );
         assert_eq!(
             state.with_reliability(|r| r.retransmit_headroom()),
-            Some(30)
+            Some(SLOTS - 2)
         );
         drop(state);
         assert_eq!(
@@ -9493,8 +9660,9 @@ mod tests {
         let (session, _) = admission_session(15, true, 1 << 20);
         let event = Bytes::from(vec![7u8; crate::protocol::MAX_EVENT_SIZE * 2 + 10]);
         let mut group = admit(&session, request(15, 3, 300, true));
-        group.set_fragment_group(event.clone(), 9);
-        let (head, stamp) = fragment_piece(&event, 9, 0);
+        let most = crate::protocol::MAX_EVENT_SIZE;
+        group.set_fragment_group(event.clone(), most, 9, None);
+        let (head, stamp) = fragment_piece(&event, most, 9, 0);
         let flags = group.flags();
         group.commit(100, || {
             Arc::new(RetransmitDescriptor {
@@ -9998,7 +10166,7 @@ mod tests {
             })
             .expect("written off");
         let left = sender.try_stream(58).expect("open").tx_credit_remaining();
-        assert!(left as usize + 5_000 <= crate::protocol::MAX_PACKET_SIZE);
+        assert!(left + 5_000 <= ONE_EVENT_BYTES);
     }
 
     /// The control frame in place of the first reliable packet was lost. Nobody
@@ -10123,7 +10291,7 @@ mod tests {
 
         fn admit(&mut self, positions: u32, each: u32) -> bool {
             let mut req = request(Self::ID, positions, positions * each, self.reliable);
-            req.congestion = false;
+            req.congestion = Congestion::Exempt;
             match self.sender.admit_tx(req) {
                 TxAdmission::Admitted(ticket) => self.tickets.push((ticket, each)),
                 _ => return false,
@@ -10517,12 +10685,12 @@ mod tests {
                 state.tx_credit_remaining() == 0 || state.tx_overdraft() == 0,
                 "{when}: debt is paid first"
             );
-            let bounded = |c: &Continuation| c.reported > crate::protocol::MAX_PACKET_SIZE as u64;
+            let bounded = |c: &Continuation| c.reported > u64::from(ONE_EVENT_BYTES);
             if let Some(c) = continued.filter(|c| strict && bounded(c)) {
                 let own = state.tx_bytes_sent() - c.carried_sent;
                 let credit = u64::from(state.tx_credit_remaining());
                 assert!(
-                    own + credit < c.reported || credit <= crate::protocol::MAX_PACKET_SIZE as u64,
+                    own + credit < c.reported || credit <= u64::from(ONE_EVENT_BYTES),
                     "{when}: what a fresh receiver reports stays below"
                 );
             }
@@ -10747,7 +10915,7 @@ mod tests {
         let (sender, _) = admission_session(53, true, 1_000);
         let send = || {
             let mut req = request(53, 1, 100, true);
-            req.congestion = false;
+            req.congestion = Congestion::Exempt;
             sender.admit_tx(req)
         };
         let TxAdmission::Admitted(mut kept) = send() else {
@@ -10925,7 +11093,7 @@ mod tests {
     }
 
     /// However often a stream is closed and opened again, what no grant was seen
-    /// for grows by a packet each time, not by a window.
+    /// for grows by an event each time, not by a window.
     #[test]
     fn reopening_does_not_get_around_the_window() {
         let (sender, _) = admission_session(68, false, 60_000);
@@ -10937,8 +11105,8 @@ mod tests {
                 ticket.commit(1_000, || d);
             }
             let sent = sender.try_stream(68).expect("open").tx_bytes_sent();
-            let packet = crate::protocol::MAX_PACKET_SIZE as u64;
-            assert!(sent <= 60_000 + reopened * packet, "{reopened}: {sent}");
+            let event = u64::from(ONE_EVENT_BYTES);
+            assert!(sent <= 60_000 + reopened * event, "{reopened}: {sent}");
             sender.close_stream(68);
             sender.open_stream_full(68, false, 1, 60_000);
         }
@@ -10968,11 +11136,11 @@ mod tests {
         send(25_000);
         sender.close_stream(61);
         sender.open_stream_full(61, false, 1, 20_000);
-        // 5,000 more than the window are on their way, and one packet is lent.
-        assert_eq!(balance(), (8_192, 0, 10_000));
+        // 5,000 more than the window are on their way, and one event is lent.
+        assert_eq!(balance(), (ONE_EVENT_BYTES, 0, 10_000));
         send(1_000);
         granted(&sender, 61, 8_000, 1);
-        assert_eq!(balance(), (7_192, 0, 10_000));
+        assert_eq!(balance(), (ONE_EVENT_BYTES - 1_000, 0, 10_000));
         // All of it arrived, also what was written off.
         granted(&sender, 61, 35_000, 2);
         assert_eq!(balance(), (19_000, 0, 0));

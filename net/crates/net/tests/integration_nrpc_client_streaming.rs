@@ -846,9 +846,9 @@ async fn upload_frames_wait_out_a_full_window() {
 #[cfg(feature = "fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_waits_for_a_real_full_retransmit_window_to_refill() {
-    // The retransmit window holds 128 packets (64 KiB / 512 B); twice that
-    // is sure to meet it full.
-    const CHUNKS: u32 = 300;
+    // More than the window holds, by its bytes and by its packets, so that the
+    // upload is sure to meet it full.
+    const CHUNKS: u32 = 2 * net_wire::reliability::ReliableStream::DEFAULT_MAX_PENDING as u32;
     let server = build_node().await;
     let caller = build_node().await;
     handshake_pair(&caller, &server).await;

@@ -61,6 +61,7 @@ mod handshake_payload;
 pub mod identity;
 mod mesh;
 mod session_membership;
+mod whole;
 // nRPC glue + metrics depend on the cortex fold types (RpcServerFold,
 // RpcClientPending, etc.) and the per-channel-hash inbound dispatcher
 // hook the cortex layer wires up. They're meaningless without
@@ -259,6 +260,7 @@ pub use mesh::{
     SensingReadinessOverlay, SensingRegistrationError, SessionPath, StartRefused,
     StreamInboundEvent, StreamInboundSink, StreamInbox, StreamTerminal, StreamTerminalSink,
     StreamTerminals, SubnetFloorQueryError, UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG,
+    DEFAULT_MAX_DATAGRAM_BYTES, EVENT_PIECES_CAPABILITY_TAG, LEAST_MAX_DATAGRAM_BYTES,
     NOISE_STATIC_KEY_CONTEXT, SHARED_DATAGRAM_CAPABILITY_TAG, TRANSFER_CHUNK_IDLE_TIMEOUT,
 };
 /// Exported only so the fixtures-gated ordered-egress accessors have nameable
@@ -1712,7 +1714,10 @@ impl Adapter for NetAdapter {
         if batch.events.is_empty() {
             return Ok(());
         }
-        let packets = mesh::batch_packets(batch.events.iter().map(|e| e.raw.clone()));
+        let packets = mesh::batch_packets(
+            batch.events.iter().map(|e| e.raw.clone()),
+            protocol::MAX_PAYLOAD_SIZE,
+        );
         // A reliable batch goes out as fast as the peer acknowledges it, a
         // part at a time, so it may be larger than the retransmit window.
         // One cut short (the caller's timeout, a dead peer) has been sent in
